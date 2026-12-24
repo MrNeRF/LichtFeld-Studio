@@ -15,6 +15,8 @@
 #include "core/tensor/internal/stream_lifetime.hpp"
 #include "gsplat/GeometryFeatures.h"
 #include "gsplat/Ops.h"
+#include "gsplat/Rasterization.h"
+#include "gsplat/SphericalHarmonics.h"
 #include "lfs/training/splat_dilation.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/grad_alpha.hpp"
@@ -941,7 +943,126 @@ namespace lfs::training {
         };
 
         thread_local GsplatThreadLocalCaches gsplat_thread_caches;
+
+        void dispatch_gsplat_rasterize_fwd(
+            const float* means,
+            const float* quats,
+            const float* scales,
+            const float* colors,
+            const float* opacities,
+            const float* backgrounds,
+            const float* bg_images,
+            const bool* masks,
+            const float* compensations,
+            const float* dilations,
+            const uint32_t C,
+            const uint32_t N,
+            const uint32_t n_isects,
+            const uint32_t channels,
+            const uint32_t image_width,
+            const uint32_t image_height,
+            const uint32_t tile_size,
+            const float* viewmats0,
+            const float* viewmats1,
+            const float* Ks,
+            const CameraModelType camera_model,
+            const UnscentedTransformParameters& ut_params,
+            const ShutterType rs_type,
+            const float* radial_coeffs,
+            const float* tangential_coeffs,
+            const float* thin_prism_coeffs,
+            const int32_t* tile_offsets,
+            const int32_t* flatten_ids,
+            float* renders,
+            float* alphas,
+            int32_t* last_ids,
+            cudaStream_t stream,
+            const gsplat_lfs::TileRange tiles,
+            const bool surface_depth,
+            const float2* camera_rays_oct,
+            const float* means2d,
+            const int32_t* radii) {
+#define LFS_LAUNCH_GSPLAT_FWD(CDIM)                                                   \
+    case CDIM:                                                                        \
+        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM>(      \
+            means, quats, scales, colors, opacities,                                  \
+            backgrounds, bg_images, masks, compensations, dilations,                  \
+            C, N, n_isects,                                                           \
+            image_width, image_height, tile_size,                                     \
+            viewmats0, viewmats1, Ks, camera_model,                                   \
+            ut_params, rs_type,                                                       \
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                      \
+            tile_offsets, flatten_ids,                                                \
+            renders, alphas, last_ids, stream, tiles, surface_depth, camera_rays_oct, \
+            means2d, radii);                                                          \
+        break;
+
+            switch (channels) {
+                LFS_LAUNCH_GSPLAT_FWD(1)
+                LFS_LAUNCH_GSPLAT_FWD(3)
+                LFS_LAUNCH_GSPLAT_FWD(4)
+                LFS_LAUNCH_GSPLAT_FWD(8)
+            default:
+                throw std::invalid_argument(
+                    std::format("gsplat_rasterize_forward: unsupported channel count {}", channels));
+            }
+#undef LFS_LAUNCH_GSPLAT_FWD
+        }
+
+        struct GsplatLossScratchState {
+            gsplat_lfs::DeadSortScratch scratch{};
+            std::array<size_t, 4> cursors{};
+            uint64_t frame_id = 0;
+
+            char* allocate(const size_t raw_size) {
+                if (raw_size == 0u) {
+                    return nullptr;
+                }
+                constexpr size_t kAlign = 256u;
+                if (raw_size > std::numeric_limits<size_t>::max() - (kAlign - 1u)) {
+                    return nullptr;
+                }
+                const size_t size = (raw_size + (kAlign - 1u)) & ~(kAlign - 1u);
+                for (size_t i = 0; i < scratch.count; ++i) {
+                    const size_t avail =
+                        scratch.regions[i].bytes > cursors[i] ? (scratch.regions[i].bytes - cursors[i]) : 0u;
+                    if (size <= avail) {
+                        char* const ptr = scratch.regions[i].data + cursors[i];
+                        cursors[i] += size;
+                        return ptr;
+                    }
+                }
+                // Overflow fallback to the active forward arena frame (e.g. tiny scenes whose
+                // VMM pair buffers are smaller than a full-res loss buffer) so callers never
+                // encounter false OOMs and storage frees cleanly on arena.end_frame.
+                auto& arena = core::GlobalArenaManager::instance().get_arena();
+                auto fallback = arena.get_allocator(frame_id, "gsplat.loss_phase");
+                return fallback(size);
+            }
+        };
     } // namespace
+
+    std::function<char*(size_t)> gsplat_begin_loss_phase(const GsplatRasterizeContext& ctx) {
+        const cudaStream_t stream = ctx.stream
+                                        ? ctx.stream
+                                        : (core::getCurrentCUDAStream()
+                                               ? core::getCurrentCUDAStream()
+                                               : ctx.means.stream());
+        auto state = std::make_shared<GsplatLossScratchState>();
+        state->scratch = gsplat_lfs::gsplat_dead_sort_scratch(ctx.flatten_ids_ptr);
+        state->frame_id = ctx.frame_id;
+        if (state->scratch.count > 0u) {
+            gsplat_lfs::record_intersect_scratch_use(stream);
+        }
+        return [state = std::move(state)](const size_t size) -> char* {
+            return state->allocate(size);
+        };
+    }
+
+    size_t gsplat_loss_phase_available_bytes(const GsplatRasterizeContext& ctx) noexcept {
+        const auto scratch = gsplat_lfs::gsplat_dead_sort_scratch(ctx.flatten_ids_ptr);
+        return scratch.count > 0u ? scratch.regions[0].bytes : 0u;
+    }
 
     std::expected<std::pair<RenderOutput, GsplatRasterizeContext>, std::string> gsplat_rasterize_forward(
         core::Camera& viewpoint_camera,
@@ -957,7 +1078,9 @@ namespace lfs::training {
         bool use_gut,
         const core::Tensor& bg_image,
         const GsplatTemporalSample* temporal,
-        bool surface_depth) {
+        bool surface_depth,
+        int render_width,
+        int render_height) {
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -966,9 +1089,15 @@ namespace lfs::training {
         uint64_t tuner_token = 0;
         try {
 
-            // Full image dimensions
-            const uint32_t full_image_height = static_cast<uint32_t>(viewpoint_camera.image_height());
-            const uint32_t full_image_width = static_cast<uint32_t>(viewpoint_camera.image_width());
+            // Full image dimensions (optional coarse-resolution override when > 0)
+            const int cam_image_height = viewpoint_camera.image_height();
+            const int cam_image_width = viewpoint_camera.image_width();
+            const uint32_t full_image_height =
+                (render_height > 0) ? static_cast<uint32_t>(render_height)
+                                    : static_cast<uint32_t>(cam_image_height);
+            const uint32_t full_image_width =
+                (render_width > 0) ? static_cast<uint32_t>(render_width)
+                                   : static_cast<uint32_t>(cam_image_width);
 
             // Render dimensions (0 = full image)
             const uint32_t image_width = (tile_width > 0) ? static_cast<uint32_t>(tile_width) : full_image_width;
@@ -982,7 +1111,17 @@ namespace lfs::training {
             const ::CameraModelType camera_model = undistorted ? CameraModelType::PINHOLE : static_cast<::CameraModelType>(static_cast<int>(viewpoint_camera.camera_model_type()));
 
             // Build K directly from intrinsics to avoid extra CUDA->CPU->CUDA roundtrips.
-            const auto [fx, fy, cx, cy] = viewpoint_camera.get_intrinsics();
+            auto [fx, fy, cx, cy] = viewpoint_camera.get_intrinsics();
+            if (render_width > 0 && cam_image_width > 0 && render_width != cam_image_width) {
+                const float sx = static_cast<float>(render_width) / static_cast<float>(cam_image_width);
+                fx *= sx;
+                cx *= sx;
+            }
+            if (render_height > 0 && cam_image_height > 0 && render_height != cam_image_height) {
+                const float sy = static_cast<float>(render_height) / static_cast<float>(cam_image_height);
+                fy *= sy;
+                cy *= sy;
+            }
             float k00 = fx;
             float k11 = fy;
             float k02 = cx - static_cast<float>(tile_x_offset);
@@ -1148,20 +1287,34 @@ namespace lfs::training {
                 if (src.device() != core::Device::CPU) {
                     can_cache_camera_rays = false;
                 }
-                if (src.device() == core::Device::CUDA && src.is_contiguous() &&
-                    copy_n == fixed_size) {
-                    dest = src;
+                if (src.device() == core::Device::CUDA) {
+                    core::Tensor src_contig = src.is_contiguous() ? src : src.contiguous();
+                    src_contig.sync_to_stream(fwd_stream);
+                    if (copy_n == fixed_size) {
+                        dest = src_contig;
+                        if (dest.stream() != fwd_stream) {
+                            dest.set_stream(fwd_stream);
+                        }
+                        return;
+                    }
+                    // Pad short CUDA distortion vectors directly on GPU to avoid a per-iter D2H sync.
+                    if (!dest.is_valid() || dest.numel() < fixed_size) {
+                        dest = core::Tensor::empty(
+                            {fixed_size}, core::Device::CUDA, core::DataType::Float32);
+                    }
                     if (dest.stream() != fwd_stream) {
                         dest.set_stream(fwd_stream);
                     }
+                    LFS_CUDA_CHECK(cudaMemsetAsync(
+                        dest.ptr<float>(), 0, fixed_size * sizeof(float), fwd_stream));
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(
+                        dest.ptr<float>(), src_contig.ptr<float>(),
+                        copy_n * sizeof(float), cudaMemcpyDeviceToDevice, fwd_stream));
                     return;
                 }
                 core::Tensor host = src;
                 if (!host.is_contiguous()) {
                     host = host.contiguous();
-                }
-                if (host.device() != core::Device::CPU) {
-                    host = host.cpu();
                 }
                 std::array<float, 6> padded{};
                 std::memcpy(padded.data(), host.ptr<float>(), copy_n * sizeof(float));
@@ -1297,7 +1450,6 @@ namespace lfs::training {
             const size_t radii_size = align(c_sz * n_sz * 2u * sizeof(int32_t));
             const size_t means2d_size = align(c_sz * n_sz * 2u * sizeof(float));
             const size_t depths_size = align(c_sz * n_sz * sizeof(float));
-            const size_t dirs_size = (sh_degree > 0) ? align(c_sz * n_sz * 3u * sizeof(float)) : 0;
             const size_t conics_size = align(c_sz * n_sz * 3u * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
             const size_t compensations_size = calc_compensations ? align(2u * c_sz * n_sz * sizeof(float)) : 0;
@@ -1307,7 +1459,7 @@ namespace lfs::training {
             const size_t colors_size = align(c_sz * n_sz * ch_sz * sizeof(float));
             const size_t last_ids_size = align(c_sz * h_sz * w_sz * sizeof(int32_t));
 
-            const size_t total_size = radii_size + means2d_size + depths_size + dirs_size +
+            const size_t total_size = radii_size + means2d_size + depths_size +
                                       conics_size + compensations_size + tiles_per_gauss_size +
                                       tile_offsets_size + colors_size + last_ids_size;
 
@@ -1323,7 +1475,7 @@ namespace lfs::training {
                 }));
             }
 
-            // Carve out buffers (aligned)
+            // Carve out buffers (aligned) — no dirs allocation; SH reads means + viewmats inline.
             char* ptr = blob;
             auto* radii_ptr_out = reinterpret_cast<int32_t*>(ptr);
             ptr += radii_size;
@@ -1331,8 +1483,6 @@ namespace lfs::training {
             ptr += means2d_size;
             auto* depths_ptr_out = reinterpret_cast<float*>(ptr);
             ptr += depths_size;
-            auto* dirs_ptr_out = reinterpret_cast<float*>(ptr);
-            ptr += dirs_size;
             auto* conics_ptr_out = reinterpret_cast<float*>(ptr);
             ptr += conics_size;
             float* compensations_ptr_out = nullptr;
@@ -1375,29 +1525,6 @@ namespace lfs::training {
                 gsplat_thread_caches.macro_bin_tuner.begin_forward(W, H, N, channels, fwd_stream);
             tuner_token = tuner_plan.token;
 
-            // Setup result struct
-            gsplat_lfs::RasterizeWithSHResult result{
-                .render_colors = render_colors_ptr_out,
-                .render_alphas = render_alphas_ptr_out,
-                .radii = radii_ptr_out,
-                .means2d = means2d_ptr_out,
-                .depths = depths_ptr_out,
-                .colors = colors_ptr_out,
-                .dirs = (sh_degree > 0) ? dirs_ptr_out : nullptr,
-                .conics = conics_ptr_out,
-                .tiles_per_gauss = tiles_per_gauss_ptr,
-                .tile_offsets = tile_offsets_ptr_out,
-                .last_ids = last_ids_ptr_out,
-                .compensations = compensations_ptr_out,
-                .dilations = dilations_ptr_out,
-                .isect_ids = nullptr,
-                .flatten_ids = nullptr,
-                .n_isects = 0,
-                .n_sort = 0,
-                .tile_size = tuner_plan.tile_size,
-                .max_auto_tile_size = tuner_plan.max_auto_tile_size,
-                .exact_sort_capacity = tuner_plan.exact_sort_capacity};
-
             // Camera-space rays depend on the intrinsics alone, so views of one camera share them.
             // Perfect pinhole rays are cheaper to compute than to read.
             std::shared_ptr<const gsplat_lfs::CameraRayOctEntry> camera_rays_oct_ref;
@@ -1411,55 +1538,180 @@ namespace lfs::training {
             const float2* const camera_rays_oct_ptr =
                 camera_rays_oct_ref ? camera_rays_oct_ref->data() : nullptr;
 
-            // Call raw pointer forward API
-            gsplat_lfs::rasterize_from_world_with_sh_fwd(
-                means_ptr,
-                quats_ptr,
-                scales_ptr,
-                opacities_ptr,
-                sh0_ptr,
-                shN_ptr,
-                sh_degree,
-                sh_layout_degree,
-                bg_color_ptr,
-                bg_image_ptr, // per-pixel background image
-                nullptr,      // masks
-                N,
-                C,
-                K,
-                image_width,
-                image_height,
-                tuner_plan.tile_size,
-                viewmat_ptr,
-                nullptr, // viewmats1 (rolling shutter)
-                K_ptr,
-                camera_model,
-                eps2d,
-                near_plane,
-                far_plane,
-                radius_clip,
-                scaling_modifier,
-                calc_compensations,
-                static_cast<int>(render_mode),
-                ut_params,
-                ShutterType::GLOBAL,
-                radial_ptr,
-                tangential_ptr,
-                thin_prism_ptr,
-                result,
-                fwd_stream, sh_value_bounds, surface_depth, camera_rays_oct_ptr);
-            // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
-            // never transfer ownership or free on error paths.
-            const uint32_t active_tile_size =
-                (result.tile_size > 0u) ? result.tile_size : tuner_plan.tile_size;
-            const uint32_t num_tiles_y = (H + active_tile_size - 1u) / active_tile_size;
-            const uint32_t num_tiles_x = (W + active_tile_size - 1u) / active_tile_size;
+            // Step 1: Projection
+            gsplat_lfs::projection_ut_3dgs_fused(
+                means_ptr, quats_ptr, scales_ptr, opacities_ptr,
+                viewmat_ptr, nullptr, K_ptr,
+                N, C, image_width, image_height,
+                eps2d, near_plane, far_plane, radius_clip,
+                calc_compensations, camera_model,
+                ut_params, ShutterType::GLOBAL,
+                radial_ptr, tangential_ptr, thin_prism_ptr,
+                radii_ptr_out, means2d_ptr_out, depths_ptr_out, conics_ptr_out,
+                compensations_ptr_out, dilations_ptr_out, fwd_stream);
+
+            // Step 2a: Queue tile-intersection Pass 1 + block scan + async count readback
+            // without synchronizing so SH evaluation runs on the GPU while host reads counts.
+            uint32_t active_tile_size = tuner_plan.tile_size;
+            uint32_t active_tile_width = (W + active_tile_size - 1u) / active_tile_size;
+            uint32_t active_tile_height = (H + active_tile_size - 1u) / active_tile_size;
+            const float* const slab_ptr = conics_ptr_out;
+
+            const auto count_state = gsplat_lfs::intersect_tile_count_async(
+                means2d_ptr_out, radii_ptr_out, nullptr, nullptr,
+                C, N, active_tile_size, active_tile_width, active_tile_height,
+                tiles_per_gauss_ptr, fwd_stream, {}, slab_ptr);
+
+            // Step 3 (overlapped with count D2H): evaluate SH directly from means + camera pose
+            // with radii > 0 culling (no dirs buffer!) and optional geometry features.
+            if (N > 0u) {
+                if (render_mode == GsplatRenderMode::RGB ||
+                    render_mode == GsplatRenderMode::RGB_D ||
+                    render_mode == GsplatRenderMode::RGB_ED ||
+                    render_mode == GsplatRenderMode::RGB_D_N) {
+                    gsplat_lfs::launch_spherical_harmonics_swizzled_fwd_kernel(
+                        sh_degree, sh_layout_degree, channels,
+                        means_ptr, viewmat_ptr, C, N,
+                        sh0_ptr, shN_ptr, nullptr, radii_ptr_out,
+                        colors_ptr_out, fwd_stream, sh_value_bounds);
+                }
+                if (channels != 3u) {
+                    gsplat_lfs::geometry_features_fwd(
+                        means_ptr, quats_ptr, scales_ptr, viewmat_ptr, colors_ptr_out,
+                        N, C, channels, camera_model, fwd_stream);
+                }
+            }
+
+            // Step 2b: Finish exact 2-stage 32-bit stable sort without 64-bit packed keys.
+            gsplat_lfs::ScopedIntersectOmitPackedKeys omit_packed_keys(true);
+            auto whole = gsplat_lfs::intersect_tile_finish_sort(
+                count_state, means2d_ptr_out, radii_ptr_out, depths_ptr_out,
+                /*sort=*/true, tiles_per_gauss_ptr, fwd_stream, tile_offsets_ptr_out,
+                tuner_plan.exact_sort_capacity, /*materialize_64bit_keys=*/false);
+
+            auto intersect_range = [&](const uint32_t ts, const uint32_t tw, const uint32_t th,
+                                       const gsplat_lfs::TileRange tiles) {
+                return gsplat_lfs::intersect_tile(
+                    means2d_ptr_out, radii_ptr_out, depths_ptr_out,
+                    nullptr, nullptr, C, N, ts, tw, th,
+                    true, tiles_per_gauss_ptr, fwd_stream, tile_offsets_ptr_out,
+                    tiles, slab_ptr, tuner_plan.exact_sort_capacity);
+            };
+
+            if (whole.n_isects > 0 && whole.n_sort == 0 &&
+                tuner_plan.max_auto_tile_size > active_tile_size) {
+                uint32_t candidate = active_tile_size;
+                while (candidate < tuner_plan.max_auto_tile_size) {
+                    if (candidate > UINT32_MAX / 2u) {
+                        break;
+                    }
+                    const uint32_t next_ts = candidate * 2u;
+                    if (next_ts > tuner_plan.max_auto_tile_size || (next_ts % 16u) != 0u) {
+                        break;
+                    }
+                    const uint32_t next_tw = (W + next_ts - 1u) / next_ts;
+                    const uint32_t next_th = (H + next_ts - 1u) / next_ts;
+                    if (static_cast<uint64_t>(next_tw) * next_th < 2u) {
+                        break;
+                    }
+                    const auto coarsened = intersect_range(next_ts, next_tw, next_th, {});
+                    active_tile_size = next_ts;
+                    active_tile_width = next_tw;
+                    active_tile_height = next_th;
+                    whole = coarsened;
+                    candidate = next_ts;
+                    if (whole.n_isects == 0 || whole.n_sort > 0) {
+                        break;
+                    }
+                }
+            }
+
+            // Step 4: Rasterize (single batch or recursive TileRange fallback)
+            const bool depth_only =
+                (render_mode == GsplatRenderMode::D || render_mode == GsplatRenderMode::ED);
+            const float* const render_backgrounds = depth_only ? nullptr : bg_color_ptr;
+            const float* const render_bg_images = depth_only ? nullptr : bg_image_ptr;
+
+            int64_t* final_isect_ids = nullptr;
+            int32_t* final_flatten_ids = nullptr;
+            int32_t final_n_sort = 0;
+            std::vector<gsplat_lfs::TileBatch> batches;
+
+            auto render_batch = [&](const gsplat_lfs::IntersectTileResult& batch,
+                                    const gsplat_lfs::TileRange tiles) {
+                final_isect_ids = batch.isect_ids;
+                final_flatten_ids = batch.flatten_ids;
+                final_n_sort = batch.n_sort;
+                const uint32_t raster_n_isects =
+                    batch.n_isects == 0 ? 0u : static_cast<uint32_t>(batch.n_sort);
+                dispatch_gsplat_rasterize_fwd(
+                    means_ptr, quats_ptr, scales_ptr, colors_ptr_out, opacities_ptr,
+                    render_backgrounds, render_bg_images, nullptr,
+                    compensations_ptr_out, dilations_ptr_out,
+                    C, N, raster_n_isects, channels,
+                    image_width, image_height, active_tile_size,
+                    viewmat_ptr, nullptr, K_ptr, camera_model,
+                    ut_params, ShutterType::GLOBAL,
+                    radial_ptr, tangential_ptr, thin_prism_ptr,
+                    tile_offsets_ptr_out, batch.flatten_ids,
+                    render_colors_ptr_out, render_alphas_ptr_out, last_ids_ptr_out,
+                    fwd_stream, tiles, surface_depth, camera_rays_oct_ptr,
+                    means2d_ptr_out, radii_ptr_out);
+                if (raster_n_isects > 0u) {
+                    gsplat_lfs::record_intersect_scratch_use(fwd_stream);
+                }
+            };
+
+            const int64_t total_n_isects = whole.n_isects;
+            if (whole.n_isects == 0 || whole.n_sort > 0) {
+                render_batch(whole, {});
+            } else {
+                auto visit = [&](auto&& self, const gsplat_lfs::TileRange tiles) -> void {
+                    const auto batch =
+                        intersect_range(active_tile_size, active_tile_width, active_tile_height, tiles);
+                    if (batch.n_isects > 0 && batch.n_sort == 0) {
+                        LFS_ASSERT(tiles.end - tiles.begin > 1u);
+                        const uint32_t mid = tiles.begin + (tiles.end - tiles.begin) / 2u;
+                        self(self, {tiles.begin, mid});
+                        self(self, {mid, tiles.end});
+                        return;
+                    }
+                    batches.push_back({tiles, batch.n_isects});
+                    render_batch(batch, tiles);
+                };
+                const uint32_t n_tiles_total = active_tile_width * active_tile_height;
+                const uint32_t mid = n_tiles_total / 2u;
+                visit(visit, {0u, mid});
+                visit(visit, {mid, n_tiles_total});
+                final_isect_ids = nullptr;
+                final_flatten_ids = nullptr;
+                final_n_sort = 0;
+            }
+
+            const uint32_t num_tiles_y = active_tile_height;
+            const uint32_t num_tiles_x = active_tile_width;
             gsplat_thread_caches.macro_bin_tuner.record_forward_outcome(
-                tuner_plan, active_tile_size, result.n_isects, result.n_sort,
-                !result.batches.empty());
+                tuner_plan, active_tile_size, total_n_isects, final_n_sort,
+                !batches.empty());
 
             RenderOutput render_output;
             render_output.alpha = cached_alpha_chw;
+
+            auto ensure_expected_depth = [&](const float* accum_depth_ptr) -> core::Tensor {
+                const core::TensorShape depth_shape = {
+                    1UL, static_cast<size_t>(H), static_cast<size_t>(W)};
+                if (!cached_depth_chw.is_valid() || cached_depth_chw.shape() != depth_shape) {
+                    cached_depth_chw =
+                        core::Tensor::empty(depth_shape, core::Device::CUDA, core::DataType::Float32);
+                }
+                if (cached_depth_chw.stream() != fwd_stream) {
+                    cached_depth_chw.set_stream(fwd_stream);
+                }
+                gsplat_lfs::expected_depth_fwd(
+                    accum_depth_ptr, render_alphas_ptr_out,
+                    cached_depth_chw.ptr<float>(), W * H, fwd_stream);
+                return cached_depth_chw;
+            };
 
             switch (render_mode) {
             case GsplatRenderMode::RGB:
@@ -1468,17 +1720,9 @@ namespace lfs::training {
             case GsplatRenderMode::D:
                 render_output.depth = cached_image_chw;
                 break;
-            case GsplatRenderMode::ED: {
-                const core::TensorShape depth_shape = {1UL, static_cast<size_t>(H), static_cast<size_t>(W)};
-                if (!cached_depth_chw.is_valid() || cached_depth_chw.shape() != depth_shape ||
-                    cached_depth_chw.stream() != fwd_stream) {
-                    cached_depth_chw = core::Tensor::empty(depth_shape, core::Device::CUDA, core::DataType::Float32);
-                    if (cached_depth_chw.stream() != fwd_stream)
-                        cached_depth_chw.set_stream(fwd_stream);
-                }
-                render_output.depth = cached_image_chw.div(cached_alpha_chw.clamp_min(1e-10f));
+            case GsplatRenderMode::ED:
+                render_output.depth = ensure_expected_depth(render_colors_ptr_out);
                 break;
-            }
             case GsplatRenderMode::RGB_D_N:
                 render_output.normal = cached_image_chw.slice(0, 4, 7);
                 [[fallthrough]];
@@ -1486,12 +1730,11 @@ namespace lfs::training {
                 render_output.image = cached_image_chw.slice(0, 0, 3);
                 render_output.depth = cached_image_chw.slice(0, 3, 4);
                 break;
-            case GsplatRenderMode::RGB_ED: {
+            case GsplatRenderMode::RGB_ED:
                 render_output.image = cached_image_chw.slice(0, 0, 3);
-                auto accum_depth = cached_image_chw.slice(0, 3, 4);
-                render_output.depth = accum_depth.div(cached_alpha_chw.clamp_min(1e-10f));
+                render_output.depth =
+                    ensure_expected_depth(render_colors_ptr_out + 3ULL * H * W);
                 break;
-            }
             }
 
             // NOTE: Background image blending is now handled inside gsplat kernel directly
@@ -1521,7 +1764,7 @@ namespace lfs::training {
             ctx.means2d_ptr = means2d_ptr_out;
             ctx.depths_ptr = depths_ptr_out;
             ctx.colors_ptr = colors_ptr_out;
-            ctx.dirs_ptr = (sh_degree > 0) ? dirs_ptr_out : nullptr;
+            ctx.dirs_ptr = nullptr;
             ctx.tile_offsets_ptr = tile_offsets_ptr_out;
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
@@ -1529,12 +1772,12 @@ namespace lfs::training {
             ctx.conics_ptr = conics_ptr_out;
 
             // Borrowed TLS VMM pointers (valid through backward; do not free)
-            ctx.isect_ids_ptr = result.isect_ids;
-            ctx.flatten_ids_ptr = result.flatten_ids;
-            ctx.n_isects = result.n_isects;
-            ctx.batches = std::move(result.batches);
+            ctx.isect_ids_ptr = final_isect_ids;
+            ctx.flatten_ids_ptr = final_flatten_ids;
+            ctx.n_isects = total_n_isects;
+            ctx.batches = std::move(batches);
             ctx.tiles_per_gauss_ptr = tiles_per_gauss_ptr;
-            ctx.n_sort = result.n_sort;
+            ctx.n_sort = final_n_sort;
 
             // Save input tensors for backward (these are references, not copies)
             ctx.means = means;
@@ -1618,7 +1861,7 @@ namespace lfs::training {
         }
     }
 
-    void gsplat_rasterize_backward(
+    std::optional<GsplatPendingShNStep> gsplat_rasterize_backward(
         const GsplatRasterizeContext& ctx,
         const core::Tensor& grad_image,
         const core::Tensor& grad_alpha,
@@ -1631,7 +1874,8 @@ namespace lfs::training {
         const core::Tensor& grad_normal,
         float flatten_weight,
         TemporalRasterTensors* temporal_gradient_scratch,
-        bool value_only_geometry_grad) {
+        bool value_only_geometry_grad,
+        bool discard_shN_grad) {
 
         // Get arena for temporary allocations
         auto& arena = core::GlobalArenaManager::instance().get_arena();
@@ -1692,17 +1936,21 @@ namespace lfs::training {
 
             const bool have_color_grad = channels == 3 && grad_image.is_valid() && grad_image.numel() > 0;
             const bool expected_depth = ctx.render_mode == GsplatRenderMode::ED || ctx.render_mode == GsplatRenderMode::RGB_ED;
+            const bool have_direct_depth_grad =
+                ctx.render_mode == GsplatRenderMode::D && grad_depth.is_valid() && grad_depth.numel() > 0;
+            const bool alias_v_render_colors = have_color_grad || have_direct_depth_grad;
             const bool have_alpha_grad = !expected_depth && grad_alpha.is_valid() && grad_alpha.numel() > 0;
             const size_t h_sz = H;
             const size_t w_sz = W;
             const size_t ch_sz = channels;
             const size_t n_sz = N;
-            size_t v_render_colors_size = have_color_grad ? 0 : align(h_sz * w_sz * ch_sz * sizeof(float));
+            const size_t v_render_colors_size =
+                alias_v_render_colors ? 0 : align(h_sz * w_sz * ch_sz * sizeof(float));
             // Expected depth adds its own alpha gradient to the caller's, so it needs a writable copy.
             // Without either gradient the backward takes a null pointer.
             const bool stage_alpha_grad =
                 expected_depth && (!value_only_geometry_grad || (grad_alpha.is_valid() && grad_alpha.numel() > 0));
-            size_t v_render_alphas_size = stage_alpha_grad ? align(h_sz * w_sz * sizeof(float)) : 0;
+            const size_t v_render_alphas_size = stage_alpha_grad ? align(h_sz * w_sz * sizeof(float)) : 0;
             // Gaussian gradients add straight into the optimizer's gradients.
             // Stage posed gradients for the temporal chain rule, or means alone for densification.
             const bool stage_densification = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
@@ -1714,8 +1962,8 @@ namespace lfs::training {
             if (stage_temporal && !ctx.temporal->gradient.is_valid())
                 throw std::invalid_argument("Temporal backward requires a motion gradient buffer");
 
-            size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + v_means_size +
-                                    v_quats_size + v_opacities_size;
+            const size_t staged_gauss_size = v_means_size + v_quats_size + v_opacities_size;
+            const size_t total_bwd_size = v_render_colors_size + v_render_alphas_size + staged_gauss_size;
 
             char* bwd_blob = total_bwd_size > 0 ? arena_allocator(total_bwd_size) : nullptr;
             if (total_bwd_size > 0 && bwd_blob == nullptr) {
@@ -1732,11 +1980,16 @@ namespace lfs::training {
             char* bwd_ptr = bwd_blob;
             float* v_render_colors_ptr = nullptr;
             float* v_render_alphas_ptr = nullptr;
-            if (!have_color_grad) {
+            if (have_color_grad) {
+                v_render_colors_ptr = const_cast<float*>(grad_image.ptr<float>());
+            } else if (have_direct_depth_grad) {
+                LFS_ASSERT_MSG(grad_depth.numel() == h_sz * w_sz && grad_depth.is_contiguous(),
+                               "GUT geometry gradient shape mismatch");
+                core::pin_operands({&grad_depth});
+                v_render_colors_ptr = const_cast<float*>(grad_depth.ptr<float>());
+            } else {
                 v_render_colors_ptr = reinterpret_cast<float*>(bwd_ptr);
                 bwd_ptr += v_render_colors_size;
-            } else {
-                v_render_colors_ptr = const_cast<float*>(grad_image.ptr<float>());
             }
             if (stage_alpha_grad) {
                 v_render_alphas_ptr = reinterpret_cast<float*>(bwd_ptr);
@@ -1744,6 +1997,7 @@ namespace lfs::training {
             } else if (have_alpha_grad) {
                 v_render_alphas_ptr = const_cast<float*>(grad_alpha.ptr<float>());
             }
+            char* const staged_gauss_ptr = bwd_ptr;
             auto& means_grad = optimizer.get_grad(ParamType::Means);
             auto& rotation_grad = optimizer.get_grad(ParamType::Rotation);
             auto& scaling_grad = optimizer.get_grad(ParamType::Scaling);
@@ -1751,42 +2005,73 @@ namespace lfs::training {
             for (auto* grad : {&means_grad, &rotation_grad, &scaling_grad, &opacity_grad}) {
                 grad->set_stream(stream);
             }
-            float* const v_means_ptr = stage_means ? reinterpret_cast<float*>(bwd_ptr) : means_grad.ptr<float>();
-            float* const v_quats_ptr = stage_temporal ? reinterpret_cast<float*>(bwd_ptr + v_means_size) : rotation_grad.ptr<float>();
+            float* const v_means_ptr = stage_means ? reinterpret_cast<float*>(staged_gauss_ptr) : means_grad.ptr<float>();
+            float* const v_quats_ptr = stage_temporal ? reinterpret_cast<float*>(staged_gauss_ptr + v_means_size) : rotation_grad.ptr<float>();
             float* const v_scales_ptr = scaling_grad.ptr<float>();
-            float* const v_opacities_ptr = stage_temporal ? reinterpret_cast<float*>(bwd_ptr + v_means_size + v_quats_size) : opacity_grad.ptr<float>();
+            float* const v_opacities_ptr = stage_temporal ? reinterpret_cast<float*>(staged_gauss_ptr + v_means_size + v_quats_size) : opacity_grad.ptr<float>();
 
-            if (total_bwd_size > 0) {
+            // Zero only slices not overwritten by D2D gradient copies (avoids 132-265 MB
+            // redundant v_render_colors and 33 MB v_render_alphas memsets).
+            if (staged_gauss_size > 0u) {
                 LFS_CUDA_CHECK_MSG(
-                    cudaMemsetAsync(bwd_blob, 0, total_bwd_size, stream),
-                    "gsplat backward gradient arena clear");
+                    cudaMemsetAsync(staged_gauss_ptr, 0, staged_gauss_size, stream),
+                    "gsplat backward staged Gaussian gradient clear");
             }
 
-            if (channels != 3) {
-                const size_t plane_bytes = static_cast<size_t>(H) * W * sizeof(float);
-                auto copy_grad = [&](const core::Tensor& grad, int offset, int count) {
-                    if (!grad.is_valid() || grad.numel() == 0)
-                        return;
-                    LFS_ASSERT_MSG(grad.numel() == static_cast<size_t>(count) * H * W && grad.is_contiguous(), "GUT geometry gradient shape mismatch");
-                    core::pin_operands({&grad});
-                    LFS_CUDA_CHECK(cudaMemcpyAsync(v_render_colors_ptr + static_cast<size_t>(offset) * H * W,
-                                                   grad.ptr<float>(), count * plane_bytes, cudaMemcpyDeviceToDevice, stream));
-                };
-                if (channels > 1)
-                    copy_grad(grad_image, 0, 3);
-                copy_grad(grad_depth, channels == 1 ? 0 : 3, 1);
-                if (channels == 8)
-                    copy_grad(grad_normal, 4, 3);
-                if (expected_depth) {
-                    if (grad_alpha.is_valid() && grad_alpha.numel()) {
-                        core::pin_operands({&grad_alpha});
-                        LFS_CUDA_CHECK(cudaMemcpyAsync(v_render_alphas_ptr, grad_alpha.ptr<float>(), plane_bytes, cudaMemcpyDeviceToDevice, stream));
+            const size_t plane_bytes = h_sz * w_sz * sizeof(float);
+            if (!alias_v_render_colors) {
+                if (channels == 3u) {
+                    LFS_CUDA_CHECK_MSG(
+                        cudaMemsetAsync(v_render_colors_ptr, 0, 3u * plane_bytes, stream),
+                        "gsplat backward empty RGB gradient clear");
+                } else {
+                    auto copy_or_zero_grad = [&](const core::Tensor& grad, const int offset, const int count) -> bool {
+                        float* const dst = v_render_colors_ptr + static_cast<size_t>(offset) * h_sz * w_sz;
+                        const size_t bytes = static_cast<size_t>(count) * plane_bytes;
+                        if (!grad.is_valid() || grad.numel() == 0) {
+                            LFS_CUDA_CHECK_MSG(
+                                cudaMemsetAsync(dst, 0, bytes, stream),
+                                "gsplat backward missing geometry gradient clear");
+                            return false;
+                        }
+                        LFS_ASSERT_MSG(grad.numel() == static_cast<size_t>(count) * h_sz * w_sz && grad.is_contiguous(),
+                                       "GUT geometry gradient shape mismatch");
+                        core::pin_operands({&grad});
+                        LFS_CUDA_CHECK(cudaMemcpyAsync(
+                            dst, grad.ptr<float>(), bytes, cudaMemcpyDeviceToDevice, stream));
+                        return true;
+                    };
+                    if (channels > 1u) {
+                        (void)copy_or_zero_grad(grad_image, 0, 3);
                     }
-                    const size_t depth_offset = channels == 1 ? 0 : 3ULL * H * W;
-                    gsplat_lfs::expected_depth_bwd(
-                        ctx.render_colors_ptr + depth_offset, ctx.render_alphas_ptr,
-                        v_render_colors_ptr + depth_offset,
-                        value_only_geometry_grad ? nullptr : v_render_alphas_ptr, H * W, stream);
+                    const bool has_depth_grad = copy_or_zero_grad(grad_depth, channels == 1u ? 0 : 3, 1);
+                    if (channels == 8u) {
+                        (void)copy_or_zero_grad(grad_normal, 4, 3);
+                        LFS_CUDA_CHECK_MSG(
+                            cudaMemsetAsync(v_render_colors_ptr + 7u * h_sz * w_sz, 0, plane_bytes, stream),
+                            "gsplat backward padding plane clear");
+                    }
+                    if (expected_depth) {
+                        if (stage_alpha_grad) {
+                            if (grad_alpha.is_valid() && grad_alpha.numel() > 0) {
+                                core::pin_operands({&grad_alpha});
+                                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                                    v_render_alphas_ptr, grad_alpha.ptr<float>(),
+                                    plane_bytes, cudaMemcpyDeviceToDevice, stream));
+                            } else {
+                                LFS_CUDA_CHECK_MSG(
+                                    cudaMemsetAsync(v_render_alphas_ptr, 0, plane_bytes, stream),
+                                    "gsplat backward expected-depth alpha gradient clear");
+                            }
+                        }
+                        if (has_depth_grad) {
+                            const size_t depth_offset = channels == 1u ? 0u : 3ULL * h_sz * w_sz;
+                            gsplat_lfs::expected_depth_bwd(
+                                ctx.render_colors_ptr + depth_offset, ctx.render_alphas_ptr,
+                                v_render_colors_ptr + depth_offset,
+                                value_only_geometry_grad ? nullptr : v_render_alphas_ptr, H * W, stream);
+                        }
+                    }
                 }
             }
             UnscentedTransformParameters ut_params;
@@ -1821,12 +2106,20 @@ namespace lfs::training {
             // SH gradients add straight into the optimizer's sh0 / shN
             // gradients; an [N, K, 3] staging buffer would cost 192 B per
             // Gaussian at degree 3.
+            // An optimizer armed for it steps SH-rest straight from the color gradients, once this backward is done,
+            // and needs no SH-rest gradient. Depth-only renders have no color gradients.
+            const bool renders_color =
+                ctx.render_mode != GsplatRenderMode::D && ctx.render_mode != GsplatRenderMode::ED;
+            const bool defer_shN_step =
+                !discard_shN_grad &&
+                optimizer.begin_fused_shN_step(gaussian_model, ctx.sh_degree) && renders_color && !stage_temporal &&
+                n_sz == static_cast<size_t>(gaussian_model.size());
             gsplat_lfs::ShGradientTarget sh_grads;
             {
                 auto& sh0_grad = optimizer.get_grad(ParamType::Sh0);
                 sh0_grad.set_stream(stream);
                 sh_grads.sh0 = sh0_grad.ptr<float>();
-                if (K > 1) {
+                if (K > 1 && !defer_shN_step && !discard_shN_grad) {
                     auto& shN_grad = optimizer.get_grad(ParamType::ShN);
                     if (shN_grad.is_valid() && shN_grad.numel() > 0) {
                         shN_grad.set_stream(stream);
@@ -1843,69 +2136,72 @@ namespace lfs::training {
                 camera_rays_oct_ptr = ctx.camera_rays_oct_ref->data();
             }
 
-            // Call backward with raw pointers
-            gsplat_lfs::rasterize_from_world_with_sh_bwd(
-                ctx.means.ptr<float>(),
-                ctx.quats.ptr<float>(),
-                ctx.scales.ptr<float>(),
-                ctx.opacities.ptr<float>(),
-                ctx.sh0.ptr<float>(),
-                ctx.shN_ptr,
-                ctx.sh_degree,
-                ctx.sh_layout_degree,
-                bg_color_ptr,
-                bg_image_ptr, // per-pixel background image
-                nullptr,      // masks
-                N,
-                1, // C
-                K,
-                ctx.image_width,
-                ctx.image_height,
-                ctx.tile_size,
-                ctx.viewmat_ptr,
-                nullptr, // viewmats1
-                ctx.K_ptr,
-                ctx.camera_model,
-                ctx.eps2d,
-                ctx.near_plane,
-                ctx.far_plane,
-                ctx.radius_clip,
-                ctx.scaling_modifier,
-                ctx.calc_compensations,
-                static_cast<int>(ctx.render_mode),
-                ut_params,
-                ShutterType::GLOBAL,
-                ctx.radial_ptr,
-                ctx.tangential_ptr,
-                ctx.thin_prism_ptr,
-                ctx.render_alphas_ptr,
-                ctx.last_ids_ptr,
-                ctx.tile_offsets_ptr,
-                ctx.flatten_ids_ptr,
-                // Batched contexts have no retained list; backward replays each leaf.
-                static_cast<uint32_t>(ctx.n_sort),
-                ctx.colors_ptr,
-                ctx.dirs_ptr,
-                ctx.radii_ptr,
-                ctx.means2d_ptr,
-                ctx.depths_ptr,
-                ctx.compensations_ptr,
-                ctx.dilations_ptr,
-                v_render_colors_ptr,
-                v_render_alphas_ptr,
-                v_means_ptr,
-                v_quats_ptr,
-                v_scales_ptr,
-                v_opacities_ptr,
-                nullptr, // SH gradients: sh_grads
-                densification_rows.weight,
-                densification_rows.error,
-                pixel_error_map_ptr,
-                edge_weight_map_ptr,
-                edge_score_out_ptr,
-                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
-                ctx.tuner_exact_sort_capacity, camera_rays_oct_ptr);
+            // Call backward with raw pointers (suppress 64-bit packed keys on batched replay)
+            {
+                gsplat_lfs::ScopedIntersectOmitPackedKeys omit_packed_keys(true);
+                gsplat_lfs::rasterize_from_world_with_sh_bwd(
+                    ctx.means.ptr<float>(),
+                    ctx.quats.ptr<float>(),
+                    ctx.scales.ptr<float>(),
+                    ctx.opacities.ptr<float>(),
+                    ctx.sh0.ptr<float>(),
+                    ctx.shN_ptr,
+                    ctx.sh_degree,
+                    ctx.sh_layout_degree,
+                    bg_color_ptr,
+                    bg_image_ptr, // per-pixel background image
+                    nullptr,      // masks
+                    N,
+                    1, // C
+                    K,
+                    ctx.image_width,
+                    ctx.image_height,
+                    ctx.tile_size,
+                    ctx.viewmat_ptr,
+                    nullptr, // viewmats1
+                    ctx.K_ptr,
+                    ctx.camera_model,
+                    ctx.eps2d,
+                    ctx.near_plane,
+                    ctx.far_plane,
+                    ctx.radius_clip,
+                    ctx.scaling_modifier,
+                    ctx.calc_compensations,
+                    static_cast<int>(ctx.render_mode),
+                    ut_params,
+                    ShutterType::GLOBAL,
+                    ctx.radial_ptr,
+                    ctx.tangential_ptr,
+                    ctx.thin_prism_ptr,
+                    ctx.render_alphas_ptr,
+                    ctx.last_ids_ptr,
+                    ctx.tile_offsets_ptr,
+                    ctx.flatten_ids_ptr,
+                    // Batched contexts have no retained list; backward replays each leaf.
+                    static_cast<uint32_t>(ctx.n_sort),
+                    ctx.colors_ptr,
+                    ctx.dirs_ptr,
+                    ctx.radii_ptr,
+                    ctx.means2d_ptr,
+                    ctx.depths_ptr,
+                    ctx.compensations_ptr,
+                    ctx.dilations_ptr,
+                    v_render_colors_ptr,
+                    v_render_alphas_ptr,
+                    v_means_ptr,
+                    v_quats_ptr,
+                    v_scales_ptr,
+                    v_opacities_ptr,
+                    nullptr, // SH gradients: sh_grads
+                    densification_rows.weight,
+                    densification_rows.error,
+                    pixel_error_map_ptr,
+                    edge_weight_map_ptr,
+                    edge_score_out_ptr,
+                    stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
+                    ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
+                    ctx.tuner_exact_sort_capacity, camera_rays_oct_ptr);
+            }
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)
@@ -1959,12 +2255,27 @@ namespace lfs::training {
                 shares.set_stream(stream);
             }
 
+            // The color gradients of the whole frame, batched or not, are still in this thread's workspace: nothing
+            // since the SH backward has requested it, and the same size returns it untouched. Only the next backward
+            // requests it again.
+            std::optional<GsplatPendingShNStep> pending_shN_step;
+            if (defer_shN_step) {
+                pending_shN_step = GsplatPendingShNStep{
+                    .color_grad = static_cast<const float*>(gsplat_lfs::ensure_gsplat_color_grad_workspace(
+                        n_sz * ch_sz * sizeof(float), stream)),
+                    .channels = channels,
+                    .means = ctx.means,
+                    .viewmat = ctx.viewmat_ptr,
+                    .stream = stream};
+            }
+
             gsplat_thread_caches.macro_bin_tuner.end_backward(
                 ctx, stream, scratch_gen_before_bwd);
 
             // Isect/flatten ids stay in the TLS VMM cache for the next forward.
             // Arena still ends with the frame.
             arena.end_frame(ctx.frame_id, stream);
+            return pending_shN_step;
         } catch (...) {
             gsplat_thread_caches.macro_bin_tuner.abort_forward(ctx.tuner_token);
             arena.end_frame(ctx.frame_id, stream);

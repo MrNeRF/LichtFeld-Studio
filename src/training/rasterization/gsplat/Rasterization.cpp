@@ -6,6 +6,7 @@
 #include "Common.h"
 #include "GeometryFeatures.h"
 #include "Ops.h"
+#include "SphericalHarmonics.h"
 #include "core/error.hpp"
 
 #include <cassert>
@@ -50,6 +51,152 @@ namespace gsplat_lfs {
                     .detection = LFS_SOURCE_SITE_CURRENT(),
                 }));
             }
+        }
+        void dispatch_rasterize_fwd(
+            const float* means,
+            const float* quats,
+            const float* scales,
+            const float* colors,
+            const float* opacities,
+            const float* backgrounds,
+            const float* bg_images,
+            const bool* masks,
+            const float* compensations,
+            const float* dilations,
+            uint32_t C,
+            uint32_t N,
+            uint32_t n_isects,
+            uint32_t channels,
+            uint32_t image_width,
+            uint32_t image_height,
+            uint32_t tile_size,
+            const float* viewmats0,
+            const float* viewmats1,
+            const float* Ks,
+            CameraModelType camera_model,
+            const UnscentedTransformParameters& ut_params,
+            ShutterType rs_type,
+            const float* radial_coeffs,
+            const float* tangential_coeffs,
+            const float* thin_prism_coeffs,
+            const int32_t* tile_offsets,
+            const int32_t* flatten_ids,
+            float* renders,
+            float* alphas,
+            int32_t* last_ids,
+            cudaStream_t stream,
+            TileRange tiles,
+            bool surface_depth,
+            const float2* camera_rays_oct,
+            const float* means2d,
+            const int32_t* radii) {
+#define __LAUNCH_KERNEL__(CDIM)                                                       \
+    case CDIM:                                                                        \
+        launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM>(                  \
+            means, quats, scales, colors, opacities,                                  \
+            backgrounds, bg_images, masks, compensations, dilations,                  \
+            C, N, n_isects,                                                           \
+            image_width, image_height, tile_size,                                     \
+            viewmats0, viewmats1, Ks, camera_model,                                   \
+            ut_params, rs_type,                                                       \
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                      \
+            tile_offsets, flatten_ids,                                                \
+            renders, alphas, last_ids, stream, tiles, surface_depth, camera_rays_oct, \
+            means2d, radii);                                                          \
+        break;
+
+            switch (channels) {
+                __LAUNCH_KERNEL__(1)
+                __LAUNCH_KERNEL__(3)
+                __LAUNCH_KERNEL__(4)
+                __LAUNCH_KERNEL__(8)
+            default:
+                fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
+                assert(false && "Unsupported number of channels");
+            }
+#undef __LAUNCH_KERNEL__
+        }
+
+        void dispatch_rasterize_bwd(
+            const float* means,
+            const float* quats,
+            const float* scales,
+            const float* colors,
+            const float* opacities,
+            const float* backgrounds,
+            const float* bg_images,
+            const bool* masks,
+            const float* compensations,
+            const float* dilations,
+            uint32_t C,
+            uint32_t N,
+            uint32_t n_isects,
+            uint32_t channels,
+            uint32_t image_width,
+            uint32_t image_height,
+            uint32_t tile_size,
+            const float* viewmats0,
+            const float* viewmats1,
+            const float* Ks,
+            CameraModelType camera_model,
+            const UnscentedTransformParameters& ut_params,
+            ShutterType rs_type,
+            const float* radial_coeffs,
+            const float* tangential_coeffs,
+            const float* thin_prism_coeffs,
+            const int32_t* tile_offsets,
+            const int32_t* flatten_ids,
+            const float* render_alphas,
+            const int32_t* last_ids,
+            const float* v_render_colors,
+            const float* v_render_alphas,
+            float* v_means,
+            float* v_quats,
+            float* v_scales,
+            float* v_colors,
+            float* v_opacities,
+            float* densification_weight,
+            float* densification_error,
+            const float* densification_error_map,
+            const float* edge_weight_map,
+            float* edge_score_out,
+            cudaStream_t stream,
+            TileRange tiles,
+            bool surface_depth,
+            bool value_only_geometry_grad,
+            const float2* camera_rays_oct,
+            const float* means2d,
+            const int32_t* radii) {
+#define __LAUNCH_KERNEL__(CDIM)                                                                                       \
+    case CDIM:                                                                                                        \
+        launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>(                                                  \
+            means, quats, scales, colors, opacities,                                                                  \
+            backgrounds, bg_images, masks, compensations, dilations,                                                  \
+            C, N, n_isects,                                                                                           \
+            image_width, image_height, tile_size,                                                                     \
+            viewmats0, viewmats1, Ks, camera_model,                                                                   \
+            ut_params, rs_type,                                                                                       \
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                                                      \
+            tile_offsets, flatten_ids,                                                                                \
+            render_alphas, last_ids,                                                                                  \
+            v_render_colors, v_render_alphas,                                                                         \
+            v_means, v_quats, v_scales, v_colors, v_opacities,                                                        \
+            densification_weight, densification_error,                                                                \
+            densification_error_map,                                                                                  \
+            edge_weight_map, edge_score_out, stream, tiles, surface_depth, value_only_geometry_grad, camera_rays_oct, \
+            means2d, radii);                                                                                          \
+        break;
+
+            switch (channels) {
+                __LAUNCH_KERNEL__(1)
+                __LAUNCH_KERNEL__(3)
+                __LAUNCH_KERNEL__(4)
+                __LAUNCH_KERNEL__(8)
+            default:
+                fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
+                assert(false && "Unsupported number of channels");
+            }
+#undef __LAUNCH_KERNEL__
         }
     } // namespace
 
@@ -102,30 +249,17 @@ namespace gsplat_lfs {
         validate_raster_bounds(C, image_width, image_height, tile_size,
                                "rasterize_to_pixels_from_world_3dgs_fwd");
 
-#define __LAUNCH_KERNEL__(CDIM)                                                        \
-    case CDIM:                                                                         \
-        launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM>(                   \
-            means, quats, scales, colors, opacities,                                   \
-            backgrounds, bg_images, masks, compensations, dilations,                   \
-            C, N, n_isects,                                                            \
-            image_width, image_height, tile_size,                                      \
-            viewmats0, viewmats1, Ks, camera_model,                                    \
-            ut_params, rs_type,                                                        \
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                       \
-            tile_offsets, flatten_ids,                                                 \
-            renders, alphas, last_ids, stream, tiles, surface_depth, camera_rays_oct); \
-        break;
-
-        switch (channels) {
-            __LAUNCH_KERNEL__(1)
-            __LAUNCH_KERNEL__(3)
-            __LAUNCH_KERNEL__(4)
-            __LAUNCH_KERNEL__(8)
-        default:
-            fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
-            assert(false && "Unsupported number of channels");
-        }
-#undef __LAUNCH_KERNEL__
+        dispatch_rasterize_fwd(
+            means, quats, scales, colors, opacities,
+            backgrounds, bg_images, masks, compensations, dilations,
+            C, N, n_isects, channels,
+            image_width, image_height, tile_size,
+            viewmats0, viewmats1, Ks, camera_model,
+            ut_params, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+            tile_offsets, flatten_ids,
+            renders, alphas, last_ids, stream, tiles, surface_depth, camera_rays_oct,
+            nullptr, nullptr);
     }
 
     //=========================================================================
@@ -195,35 +329,22 @@ namespace gsplat_lfs {
             return;
         }
 
-#define __LAUNCH_KERNEL__(CDIM)                                                                                        \
-    case CDIM:                                                                                                         \
-        launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>(                                                   \
-            means, quats, scales, colors, opacities,                                                                   \
-            backgrounds, bg_images, masks, compensations, dilations,                                                   \
-            C, N, n_isects,                                                                                            \
-            image_width, image_height, tile_size,                                                                      \
-            viewmats0, viewmats1, Ks, camera_model,                                                                    \
-            ut_params, rs_type,                                                                                        \
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                                                       \
-            tile_offsets, flatten_ids,                                                                                 \
-            render_alphas, last_ids,                                                                                   \
-            v_render_colors, v_render_alphas,                                                                          \
-            v_means, v_quats, v_scales, v_colors, v_opacities,                                                         \
-            densification_weight, densification_error,                                                                 \
-            densification_error_map,                                                                                   \
-            edge_weight_map, edge_score_out, stream, tiles, surface_depth, value_only_geometry_grad, camera_rays_oct); \
-        break;
-
-        switch (channels) {
-            __LAUNCH_KERNEL__(1)
-            __LAUNCH_KERNEL__(3)
-            __LAUNCH_KERNEL__(4)
-            __LAUNCH_KERNEL__(8)
-        default:
-            fprintf(stderr, "GSPLAT ERROR: Unsupported number of channels: %u\n", channels);
-            assert(false && "Unsupported number of channels");
-        }
-#undef __LAUNCH_KERNEL__
+        dispatch_rasterize_bwd(
+            means, quats, scales, colors, opacities,
+            backgrounds, bg_images, masks, compensations, dilations,
+            C, N, n_isects, channels,
+            image_width, image_height, tile_size,
+            viewmats0, viewmats1, Ks, camera_model,
+            ut_params, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+            tile_offsets, flatten_ids,
+            render_alphas, last_ids,
+            v_render_colors, v_render_alphas,
+            v_means, v_quats, v_scales, v_colors, v_opacities,
+            densification_weight, densification_error,
+            densification_error_map,
+            edge_weight_map, edge_score_out, stream, tiles, surface_depth,
+            value_only_geometry_grad, camera_rays_oct, nullptr, nullptr);
     }
 
     //=========================================================================
@@ -358,15 +479,13 @@ namespace gsplat_lfs {
         }
         result.tile_size = active_tile_size;
 
-        // Step 3: Compute viewing directions and evaluate SH
+        // Step 3: Evaluate SH directly from means + camera pose with radii > 0 cull
         if (render_mode == 0 || render_mode >= 3) {
-            if (sh_degree > 0) {
-                compute_view_dirs(means, viewmats0, C, N, result.dirs, stream);
-            }
-            spherical_harmonics_swizzled_fwd(
-                sh_degree, sh_layout_degree, sh_degree > 0 ? result.dirs : nullptr,
-                sh0, shN, nullptr, static_cast<int64_t>(C) * N,
-                result.colors, channels, stream, sh_value_bounds);
+            launch_spherical_harmonics_swizzled_fwd_kernel(
+                sh_degree, sh_layout_degree, channels,
+                means, viewmats0, C, N,
+                sh0, shN, nullptr, result.radii,
+                result.colors, stream, sh_value_bounds);
         }
         if (channels != 3) {
             geometry_features_fwd(means, quats, scales, viewmats0, result.colors,
@@ -375,6 +494,10 @@ namespace gsplat_lfs {
 
         const float* render_backgrounds = (render_mode == 1 || render_mode == 2) ? nullptr : backgrounds;
         const float* render_bg_images = (render_mode == 1 || render_mode == 2) ? nullptr : bg_images;
+        // Certified conservative 2D bounds for CTA / 8x8 quadrant AABB culling (global shutter only).
+        const bool use_aabb_cull = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
+        const float* const cull_means2d = use_aabb_cull ? result.means2d : nullptr;
+        const int32_t* const cull_radii = use_aabb_cull ? result.radii : nullptr;
 
         auto render = [&](const IntersectTileResult& batch, TileRange tiles) {
             result.isect_ids = batch.isect_ids;
@@ -382,7 +505,11 @@ namespace gsplat_lfs {
             result.n_sort = batch.n_sort;
             const uint32_t raster_n_isects =
                 batch.n_isects == 0 ? 0u : static_cast<uint32_t>(batch.n_sort);
-            rasterize_to_pixels_from_world_3dgs_fwd(
+            gsplat_lfs::debug_validate_cuda_pointer(result.colors, "colors");
+            gsplat_lfs::debug_validate_cuda_pointer(result.render_colors, "renders");
+            gsplat_lfs::debug_validate_cuda_pointer(result.render_alphas, "alphas");
+            gsplat_lfs::debug_validate_cuda_pointer(result.last_ids, "last_ids");
+            dispatch_rasterize_fwd(
                 means, quats, scaled_scales, result.colors, opacities,
                 render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
                 C, N, raster_n_isects, channels,
@@ -392,7 +519,8 @@ namespace gsplat_lfs {
                 radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                 result.tile_offsets, result.flatten_ids,
                 result.render_colors, result.render_alphas, result.last_ids,
-                stream, tiles, surface_depth, camera_rays_oct);
+                stream, tiles, surface_depth, camera_rays_oct,
+                cull_means2d, cull_radii);
             if (raster_n_isects > 0u) {
                 record_intersect_scratch_use(stream);
             }
@@ -526,8 +654,25 @@ namespace gsplat_lfs {
             cudaMemsetAsync(v_colors, 0, color_bytes, stream),
             "gsplat backward color-gradient initialization");
 
+        const bool use_aabb_cull = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
+        const float* const cull_means2d = use_aabb_cull ? means2d : nullptr;
+        const int32_t* const cull_radii = use_aabb_cull ? radii : nullptr;
+
         auto render_backward = [&](TileRange tiles) {
-            rasterize_to_pixels_from_world_3dgs_bwd(
+            if (n_isects == 0u) {
+                return;
+            }
+            gsplat_lfs::debug_validate_cuda_pointer(means, "means");
+            gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
+            gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
+            gsplat_lfs::debug_validate_cuda_pointer(colors, "colors");
+            gsplat_lfs::debug_validate_cuda_pointer(opacities, "opacities");
+            gsplat_lfs::debug_validate_cuda_pointer(v_means, "v_means");
+            gsplat_lfs::debug_validate_cuda_pointer(v_quats, "v_quats");
+            gsplat_lfs::debug_validate_cuda_pointer(v_scales, "v_scales");
+            gsplat_lfs::debug_validate_cuda_pointer(v_colors, "v_colors");
+            gsplat_lfs::debug_validate_cuda_pointer(v_opacities, "v_opacities");
+            dispatch_rasterize_bwd(
                 means, quats, scales, colors, opacities,
                 render_backgrounds, render_bg_images, masks, compensations, dilations,
                 C, N, n_isects, channels,
@@ -541,10 +686,9 @@ namespace gsplat_lfs {
                 v_means, v_quats, v_scales, v_colors, v_opacities,
                 densification_weight, densification_error, densification_error_map,
                 edge_weight_map, edge_score_out,
-                stream, tiles, surface_depth, value_only_geometry_grad, camera_rays_oct);
-            if (n_isects > 0u) {
-                record_intersect_scratch_use(stream);
-            }
+                stream, tiles, surface_depth, value_only_geometry_grad, camera_rays_oct,
+                cull_means2d, cull_radii);
+            record_intersect_scratch_use(stream);
         };
         if (batches.empty()) {
             render_backward({});
@@ -573,21 +717,18 @@ namespace gsplat_lfs {
                                   N, C, channels, camera_model, stream);
         }
 
-        // Backward through SH
+        // Backward through SH directly from means + camera pose (avoids dirs buffer reads)
         if (render_mode == 0 || render_mode >= 3) {
-            spherical_harmonics_swizzled_bwd(
-                K, sh_degree, sh_layout_degree,
-                dirs,
-                sh0,
-                shN,
-                nullptr, // masks
-                v_colors,
-                static_cast<int64_t>(C) * N,
+            launch_spherical_harmonics_swizzled_bwd_from_means_kernel(
+                sh_degree, sh_layout_degree, channels,
+                means, viewmats0, C, N,
+                sh0, shN, nullptr, v_colors,
+                static_cast<int32_t>(K),
                 false, // compute_v_dirs
                 v_sh_coeffs,
                 nullptr, // v_dirs
-                channels,
-                stream, sh_value_bounds, sh_grads);
+                stream, sh_value_bounds,
+                sh_grads.sh0, sh_grads.shN, sh_grads.shN_slots);
         }
 
         // Apply scaling modifier to scale gradients

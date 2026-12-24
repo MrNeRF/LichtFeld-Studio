@@ -55,7 +55,10 @@ namespace gsplat_lfs {
         int32_t* last_ids, // [C, image_height, image_width]
         cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
         // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
-        const float2* camera_rays_oct = nullptr);
+        const float2* camera_rays_oct = nullptr,
+        // Optional conservative 2D bounds [C, N, 2] for CTA / 8x8 quadrant AABB culling
+        const float* means2d = nullptr,
+        const int32_t* radii = nullptr);
 
     /////////////////////////////////////////////////
     // rasterize_to_pixels_from_world_3dgs - Backward
@@ -115,7 +118,10 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
         bool value_only_geometry_grad = false,
         // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
-        const float2* camera_rays_oct = nullptr);
+        const float2* camera_rays_oct = nullptr,
+        // Optional conservative 2D bounds [C, N, 2] for CTA / 8x8 quadrant AABB culling
+        const float* means2d = nullptr,
+        const int32_t* radii = nullptr);
 
     /////////////////////////////////////////////////
     // rasterize_to_indices_3dgs

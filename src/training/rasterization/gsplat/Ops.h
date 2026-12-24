@@ -6,6 +6,7 @@
 
 #include "Common.h"
 #include "TileBatch.h"
+#include <array>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <tuple>
@@ -90,6 +91,99 @@ namespace gsplat_lfs {
         int32_t* isect_offsets = nullptr, TileRange tiles = {}, const float* slabs = nullptr,
         bool exact_sort_capacity = false,
         size_t min_pair_budget = 0); // [C * tile_h * tile_w + 1]
+
+    struct IntersectCountState {
+        uint32_t C = 0;
+        uint32_t N = 0;
+        uint32_t nnz = 0;
+        uint32_t n_elements = 0;
+        uint32_t tile_size = 0;
+        uint32_t tile_width = 0;
+        uint32_t tile_height = 0;
+        uint32_t n_tiles = 0;
+        uint32_t tile_n_bits = 0;
+        uint32_t cam_n_bits = 0;
+        uint32_t n_blocks = 0;
+        size_t budget = 0;
+        size_t min_pair_budget = 0;
+        TileRange tiles = {};
+        const float* slabs = nullptr;
+        bool packed = false;
+        bool single_tile = false;
+        bool empty = true;
+    };
+
+    // Pass 1 of intersect_tile: queues per-Gaussian tile counting, block-count scan,
+    // and async D2H readback of (n_isects, n_vis) without synchronizing. Callers can
+    // enqueue independent stream work (e.g. SH evaluation) before intersect_tile_finish_sort
+    // so host count readback and Stage 1/2 launch latency are completely hidden.
+    [[nodiscard]] IntersectCountState intersect_tile_count_async(
+        const float* means2d,
+        const int32_t* radii,
+        const int32_t* camera_ids,
+        const int32_t* gaussian_ids,
+        uint32_t C,
+        uint32_t N,
+        uint32_t tile_size,
+        uint32_t tile_width,
+        uint32_t tile_height,
+        int32_t* tiles_per_gauss_out,
+        cudaStream_t stream = nullptr,
+        TileRange tiles = {},
+        const float* slabs = nullptr,
+        size_t min_pair_budget = 0);
+
+    // Stage 1 + Stage 2 of intersect_tile: waits on the count event from
+    // intersect_tile_count_async and runs the 2-stage 32-bit stable radix sort.
+    // Set materialize_64bit_keys=false when the caller only consumes tile_offsets
+    // and flatten_ids (skips allocating/writing the legacy 64-bit isect_ids buffer).
+    [[nodiscard]] IntersectTileResult intersect_tile_finish_sort(
+        const IntersectCountState& state,
+        const float* means2d,
+        const int32_t* radii,
+        const float* depths,
+        bool sort,
+        int32_t* tiles_per_gauss_out,
+        cudaStream_t stream = nullptr,
+        int32_t* isect_offsets = nullptr,
+        bool exact_sort_capacity = false,
+        bool materialize_64bit_keys = true);
+
+    // RAII thread-local guard that tells intersect_tile() calls within its scope
+    // that the caller does not read result.isect_ids, avoiding 64-bit key allocation.
+    class ScopedIntersectOmitPackedKeys {
+    public:
+        explicit ScopedIntersectOmitPackedKeys(bool omit = true) noexcept;
+        ~ScopedIntersectOmitPackedKeys() noexcept;
+        ScopedIntersectOmitPackedKeys(const ScopedIntersectOmitPackedKeys&) = delete;
+        ScopedIntersectOmitPackedKeys& operator=(const ScopedIntersectOmitPackedKeys&) = delete;
+
+    private:
+        bool previous_ = false;
+    };
+
+    struct DeadSortScratchRegion {
+        char* data = nullptr;
+        size_t bytes = 0;
+    };
+
+    struct DeadSortScratch {
+        std::array<DeadSortScratchRegion, 4> regions{};
+        size_t count = 0;
+        size_t total_bytes = 0;
+    };
+
+    // Returns committed TLS VMM sort buffers that do not overlap live_flatten_ids
+    // and are dead between forward and backward on this thread.
+    [[nodiscard]] DeadSortScratch gsplat_dead_sort_scratch(
+        const int32_t* live_flatten_ids) noexcept;
+
+    void expected_depth_fwd(
+        const float* depth_accum,
+        const float* alpha,
+        float* expected_depth_out,
+        uint32_t pixels,
+        cudaStream_t stream = nullptr);
 
     struct IntersectScratchSnapshot {
         size_t cum_tiles_bytes = 0;

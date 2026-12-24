@@ -236,8 +236,9 @@ namespace gsplat_lfs {
     // direction d (splat frame), so the factor keeps the splat's integrated contribution when every squared scale
     // grows by sigma2. Evaluated in normalized double precision via FTZ-proof bit decoding so tiny scales never
     // flush N to zero under --use_fast_math.
-    inline __device__ float mip_compensation(const vec3 scale, const vec4 quat, const vec3 view_dir, const double sigma2) {
-        const vec3 d = glm::transpose(quat_to_rotmat(quat)) * view_dir;
+    inline __device__ float mip_compensation_rot(
+        const vec3 scale, const mat3& R_splat, const vec3 view_dir, const double sigma2) {
+        const vec3 d = glm::transpose(R_splat) * view_dir;
         const double dx2 = static_cast<double>(d.x) * static_cast<double>(d.x);
         const double dy2 = static_cast<double>(d.y) * static_cast<double>(d.y);
         const double dz2 = static_cast<double>(d.z) * static_cast<double>(d.z);
@@ -260,6 +261,39 @@ namespace gsplat_lfs {
         return (n_dilated > 0.0 && isfinite(n_dilated))
                    ? static_cast<float>(sqrt(fmax(0.0, n / n_dilated)))
                    : 1.0f;
+    }
+
+    inline __device__ float mip_compensation(const vec3 scale, const vec4 quat, const vec3 view_dir, const double sigma2) {
+        return mip_compensation_rot(scale, quat_to_rotmat(quat), view_dir, sigma2);
+    }
+
+    // One row of the FP64 matrix (row + tail) times v, rounded to FP32. Error-free products and sums keep the
+    // result within one ulp of the FP64 product, so depth order and bounds do not depend on FP32 cancellation.
+    // The _rn intrinsics are never contracted or reassociated.
+    inline __device__ float dot3_compensated(const glm::fvec3& row, const glm::fvec3& tail, const glm::fvec3& v) {
+        const float p0 = __fmul_rn(row.x, v.x);
+        const float p1 = __fmul_rn(row.y, v.y);
+        const float p2 = __fmul_rn(row.z, v.z);
+        const float e0 = __fmaf_rn(row.x, v.x, -p0);
+        const float e1 = __fmaf_rn(row.y, v.y, -p1);
+        const float e2 = __fmaf_rn(row.z, v.z, -p2);
+        const auto two_sum_error = [](const float a, const float b, const float sum) {
+            const float b_part = __fsub_rn(sum, a);
+            return __fadd_rn(__fsub_rn(a, __fsub_rn(sum, b_part)), __fsub_rn(b, b_part));
+        };
+        const float s01 = __fadd_rn(p0, p1);
+        const float s = __fadd_rn(s01, p2);
+        const float sum_error = two_sum_error(p0, p1, s01) + two_sum_error(s01, p2, s);
+        return __fadd_rn(s, (e0 + e1 + e2) + sum_error + glm::dot(tail, v));
+    }
+
+    inline __device__ glm::fvec3 rotate_compensated(
+        const glm::fmat3& R, const glm::fmat3& R_tail, const glm::fvec3& v) {
+        const auto row = [&](const int r) {
+            return dot3_compensated(glm::fvec3(R[0][r], R[1][r], R[2][r]),
+                                    glm::fvec3(R_tail[0][r], R_tail[1][r], R_tail[2][r]), v);
+        };
+        return glm::fvec3(row(0), row(1), row(2));
     }
 
     struct UnsupportedCameraModel {};
@@ -352,14 +386,19 @@ namespace gsplat_lfs {
     }
 
     // Everything the global-shutter projection needs from a camera, independent of the Gaussian.
+    // Built once per camera by prepare_global_shutter_camera_kernel into ~360 B scratch so the
+    // per-Gaussian kernel never runs the FP64 fisheye fold solver or visible-max-angle bisection.
     template <class CameraModel>
     struct GlobalShutterCamera {
         glm::fmat3 R_inv;
         glm::dmat3 R_w2c_d;
         glm::fmat3 R_w2c;
+        glm::fmat3 R_w2c_tail; // R_w2c_d - R_w2c, for rotate_compensated
         glm::fvec3 cam_o;
         vec2 focal_length;
         vec2 principal_point;
+        float reach2;
+        float theta_vis_max;
         CameraModel model;
     };
 
@@ -388,14 +427,51 @@ namespace gsplat_lfs {
         const double det_R = glm::determinant(R_inv_d);
         const glm::dmat3 R_w2c_d = fabs(det_R) > 1e-6 ? glm::inverse(R_inv_d) : glm::transpose(R_inv_d);
         const glm::fmat3 R_w2c(R_w2c_d);
+        const glm::fmat3 R_w2c_tail(R_w2c_d - glm::dmat3(R_w2c));
+        auto model = make_ut_camera_model<CAMERA>(
+            cid, image_width, image_height, rs_type, focal_length, principal_point,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs);
+        float reach2 = 0.0f;
+        float theta_vis_max = 0.0f;
+        if constexpr (CAMERA == UtCamera::OpenCVFisheye || CAMERA == UtCamera::ThinPrismFisheye) {
+            const glm::fvec2 corner(
+                fmaxf(principal_point.x, static_cast<float>(image_width) - principal_point.x) /
+                    fabsf(focal_length.x),
+                fmaxf(principal_point.y, static_cast<float>(image_height) - principal_point.y) /
+                    fabsf(focal_length.y));
+            const float r_corner = numerically_stable_norm2(corner.x, corner.y);
+            reach2 = 1.1f * glm::dot(corner, corner);
+            theta_vis_max = detail::fisheye_visible_max_angle(model, r_corner);
+        }
         return {
-            R_inv, R_w2c_d, R_w2c, cam_o, focal_length, principal_point,
-            make_ut_camera_model<CAMERA>(
-                cid, image_width, image_height, rs_type, focal_length, principal_point,
-                radial_coeffs, tangential_coeffs, thin_prism_coeffs)};
+            R_inv, R_w2c_d, R_w2c, R_w2c_tail, cam_o, focal_length, principal_point,
+            reach2, theta_vis_max, model};
     }
 
-    template <UtCamera CAMERA, bool kGlobalShutter, typename scalar_t>
+    template <UtCamera CAMERA>
+    __global__ void prepare_global_shutter_camera_kernel(
+        const uint32_t C,
+        const float* __restrict__ viewmats,
+        const float* __restrict__ Ks,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const ShutterType rs_type,
+        const float* __restrict__ radial_coeffs,
+        const float* __restrict__ tangential_coeffs,
+        const float* __restrict__ thin_prism_coeffs,
+        GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>* __restrict__ out_cameras) {
+        const uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
+        if (cid >= C) {
+            return;
+        }
+        using GlobalCamera = GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>;
+        new (&out_cameras[cid]) GlobalCamera(make_global_shutter_camera<CAMERA>(
+            cid, viewmats, Ks, image_width, image_height, rs_type,
+            radial_coeffs, tangential_coeffs, thin_prism_coeffs));
+    }
+
+    // kMipFilter = false drops the FP64 mip filter from the kernel; the caller must pass dilations_out = nullptr.
+    template <UtCamera CAMERA, bool kGlobalShutter, bool kMipFilter, typename scalar_t>
     __global__ void projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -418,71 +494,48 @@ namespace gsplat_lfs {
         const scalar_t* __restrict__ radial_coeffs,     // [C, 6] or [C, 4] optional
         const scalar_t* __restrict__ tangential_coeffs, // [C, 2] optional
         const scalar_t* __restrict__ thin_prism_coeffs, // [C, 2] optional
+        // precomputed global-shutter cameras [C] (used only when kGlobalShutter)
+        const GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>* __restrict__ prepared_cameras,
         // outputs
         int32_t* __restrict__ radii,          // [C, N, 2]
         scalar_t* __restrict__ means2d,       // [C, N, 2]
         scalar_t* __restrict__ depths,        // [C, N]
         scalar_t* __restrict__ conics,        // [C, N, 3]
         scalar_t* __restrict__ compensations, // [C, N] optional
-        scalar_t* __restrict__ dilations      // [C, N] optional: mip filter on, world variance added to s^2
+        scalar_t* __restrict__ dilations_out  // [C, N] optional: mip filter on, world variance added to s^2
     ) {
+        scalar_t* __restrict__ const dilations = kMipFilter ? dilations_out : nullptr;
         // parallelize over C * N.
         const uint32_t n_elements = C * N;
         const uint32_t idx = cg::this_grid().thread_rank();
-
-        using GlobalCamera = GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>;
-        static_assert(std::is_trivially_destructible_v<GlobalCamera> && alignof(GlobalCamera) <= 16);
-        [[maybe_unused]] alignas(16) unsigned char local_camera[kGlobalShutter ? sizeof(GlobalCamera) : 1];
-        [[maybe_unused]] GlobalCamera* global_camera = nullptr;
-        if constexpr (kGlobalShutter) {
-            // A single camera is built once per block in shared memory. With several cameras a block can
-            // span more than one, so every thread builds its own.
-            __shared__ __align__(16) unsigned char s_camera[sizeof(GlobalCamera)];
-            const bool single_camera = C == 1u;
-            global_camera = reinterpret_cast<GlobalCamera*>(single_camera ? &s_camera[0] : &local_camera[0]);
-            if (single_camera ? threadIdx.x == 0 : idx < n_elements) {
-                new (global_camera) GlobalCamera(make_global_shutter_camera<CAMERA>(
-                    single_camera ? 0u : idx / N, viewmats0, Ks, image_width, image_height, rs_type,
-                    radial_coeffs, tangential_coeffs, thin_prism_coeffs));
-            }
-            // Every thread of the block has to get here, so the range check comes after the barrier.
-            if (single_camera) {
-                __syncthreads();
-            }
-        }
         if (idx >= n_elements) {
             return;
         }
         const uint32_t cid = C == 1u ? 0u : idx / N; // camera id
         const uint32_t gid = idx - cid * N;          // gaussian id
 
-        // shift pointers to the current gaussian
         const glm::fvec3 mean = glm::make_vec3(means + gid * 3);
-        const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
-        const glm::fvec3 scale = glm::fvec3(
-            expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
-        const glm::fvec4 quat_raw(
-            quats[gid * 4 + 0],
-            quats[gid * 4 + 1],
-            quats[gid * 4 + 2],
-            quats[gid * 4 + 3]); // w,x,y,z quaternion
-        vec4 quat_unit;
-        if (!isfinite(mean.x) || !isfinite(mean.y) || !isfinite(mean.z) ||
-            !isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z) ||
-            !normalize_quat_safe(quat_raw, quat_unit)) {
+        if (!isfinite(mean.x) || !isfinite(mean.y) || !isfinite(mean.z)) {
             radii[idx * 2] = 0;
             radii[idx * 2 + 1] = 0;
             return;
         }
-        const glm::fquat quat{quat_unit[0], quat_unit[1], quat_unit[2], quat_unit[3]};
 
         constexpr bool pinhole = CAMERA == UtCamera::PerfectPinhole || CAMERA == UtCamera::OpenCVPinhole;
 
         // projection: exact 3D tangent-cone footprint bounds for global shutter;
         // rolling shutter retains the unscented transform.
         if constexpr (kGlobalShutter) {
-            const GlobalCamera& camera = *global_camera;
-            const vec3 mean_c = glm::fvec3(camera.R_w2c_d * glm::dvec3(mean - camera.cam_o));
+            using GlobalCamera = GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>;
+            static_assert(std::is_trivially_destructible_v<GlobalCamera> && alignof(GlobalCamera) <= 16);
+            const GlobalCamera& camera = prepared_cameras[cid];
+
+            // 1. Cheap depth cull before touching opacities, scales, quats, or mip Jacobian.
+            vec3 mean_c;
+            if constexpr (CAMERA == UtCamera::PerfectPinhole)
+                mean_c = rotate_compensated(camera.R_w2c, camera.R_w2c_tail, mean - camera.cam_o);
+            else
+                mean_c = glm::fvec3(camera.R_w2c_d * glm::dvec3(mean - camera.cam_o));
             const float depth = pinhole ? mean_c.z : glm::length(mean_c);
             if (!isfinite(mean_c.x) || !isfinite(mean_c.y) || !isfinite(mean_c.z) ||
                 !(depth >= near_plane && depth <= far_plane)) {
@@ -491,16 +544,42 @@ namespace gsplat_lfs {
                 return;
             }
             if constexpr (CAMERA == UtCamera::Unsupported) {
-                // should never reach here
                 assert(false);
                 return;
             }
+
+            // 2. Cheap raw-opacity cull before loading scales/quats or evaluating mip (compensation <= 1).
+            const float raw_opacity = opacities != nullptr ? activated_opacity(opacities[gid]) : 1.0f;
+            if (!(raw_opacity >= ALPHA_THRESHOLD) || !isfinite(raw_opacity)) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+
+            // 3. Load scales & quats only for depth- and raw-opacity-surviving Gaussians; build R_splat once.
+            const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
+            const glm::fvec3 scale = glm::fvec3(
+                expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
+            const glm::fvec4 quat_raw(
+                quats[gid * 4 + 0],
+                quats[gid * 4 + 1],
+                quats[gid * 4 + 2],
+                quats[gid * 4 + 3]); // w,x,y,z quaternion
+            vec4 quat_unit;
+            if (!isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z) ||
+                !normalize_quat_safe(quat_raw, quat_unit)) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+            const glm::fmat3 R_splat = quat_to_rotmat_unit(quat_unit);
 
             float sigma2 = 0.f;
             float compensation = 1.f;
             auto compute_mip = [&](auto const& camera_model) {
                 if (dilations == nullptr)
                     return;
+                const vec3 view_dir = camera.R_inv * glm::normalize(mean_c);
                 double sigma2_d = 0.0;
                 const double det_J = view_plane_area_jacobian_camera_space(camera_model, mean_c);
                 if (det_J > 0.0 && isfinite(det_J)) {
@@ -510,8 +589,7 @@ namespace gsplat_lfs {
                         sigma2 = static_cast<float>(variance);
                     }
                 }
-                const vec3 view_dir = camera.R_inv * glm::normalize(mean_c);
-                compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2_d);
+                compensation = mip_compensation_rot(scale, R_splat, view_dir, sigma2_d);
             };
 
             auto run_exact = [&](auto const& camera_model, auto&& compute_bounds) {
@@ -522,7 +600,7 @@ namespace gsplat_lfs {
                 if (dilations != nullptr) {
                     dilations[idx] = sigma2;
                 }
-                float opacity = opacities != nullptr ? activated_opacity(opacities[gid]) : 1.0f;
+                float opacity = raw_opacity;
                 if (dilations != nullptr)
                     opacity *= compensation;
                 if (!(opacity >= ALPHA_THRESHOLD) || !isfinite(opacity)) {
@@ -538,7 +616,7 @@ namespace gsplat_lfs {
                     radii[idx * 2 + 1] = 0;
                     return;
                 }
-                const glm::fmat3 R_c = camera.R_w2c * glm::mat3_cast(quat);
+                const glm::fmat3 R_c = camera.R_w2c * R_splat;
                 const FootprintDisc disc = compute_footprint_disc(mean_c, R_c, eff_scale, r2);
                 if (!disc.valid) {
                     radii[idx * 2] = 0;
@@ -601,7 +679,9 @@ namespace gsplat_lfs {
                 });
             } else if constexpr (CAMERA == UtCamera::OpenCVFisheye || CAMERA == UtCamera::ThinPrismFisheye) {
                 run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
-                    return footprint_bounds_fisheye(disc, camera_model, image_width, image_height, aabb, slab);
+                    return footprint_bounds_fisheye_precomp(
+                        disc, camera_model, image_width, image_height, camera.reach2, camera.theta_vis_max,
+                        aabb, slab);
                 });
             } else if constexpr (CAMERA == UtCamera::Equirectangular) {
                 const uint32_t full_image_width = static_cast<uint32_t>(camera.focal_length.x);
@@ -613,6 +693,23 @@ namespace gsplat_lfs {
                 });
             }
         } else {
+            const glm::fvec3 scale_raw = glm::make_vec3(scales + gid * 3);
+            const glm::fvec3 scale = glm::fvec3(
+                expf(scale_raw.x), expf(scale_raw.y), expf(scale_raw.z));
+            const glm::fvec4 quat_raw(
+                quats[gid * 4 + 0],
+                quats[gid * 4 + 1],
+                quats[gid * 4 + 2],
+                quats[gid * 4 + 3]); // w,x,y,z quaternion
+            vec4 quat_unit;
+            if (!isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z) ||
+                !normalize_quat_safe(quat_raw, quat_unit)) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+            const glm::fquat quat{quat_unit[0], quat_unit[1], quat_unit[2], quat_unit[3]};
+
             // shift pointers to the current camera. note that glm is colume-major.
             const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};
             const vec2 principal_point = {Ks[cid * 9 + 2], Ks[cid * 9 + 5]};
@@ -760,13 +857,17 @@ namespace gsplat_lfs {
         }
     }
 
-    template <UtCamera CAMERA, bool kGlobalShutter>
-    void launch_projection_ut_shutter(const ProjectionUTLaunch& a, const dim3 grid, const dim3 threads) {
-        projection_ut_3dgs_fused_kernel<CAMERA, kGlobalShutter, float><<<grid, threads, 0, a.stream>>>(
+    template <UtCamera CAMERA, bool kGlobalShutter, bool kMipFilter = true>
+    void launch_projection_ut_shutter(
+        const ProjectionUTLaunch& a,
+        const dim3 grid,
+        const dim3 threads,
+        const GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>* prepared_cameras) {
+        projection_ut_3dgs_fused_kernel<CAMERA, kGlobalShutter, kMipFilter, float><<<grid, threads, 0, a.stream>>>(
             a.C, a.N, a.means, a.quats, a.scales, a.opacities, a.viewmats0, a.viewmats1, a.Ks, a.image_width,
             a.image_height, a.eps2d, a.near_plane, a.far_plane, a.radius_clip, a.ut_params, a.rs_type,
-            a.radial_coeffs, a.tangential_coeffs, a.thin_prism_coeffs, a.radii, a.means2d, a.depths, a.conics,
-            a.compensations, a.dilations);
+            a.radial_coeffs, a.tangential_coeffs, a.thin_prism_coeffs, prepared_cameras, a.radii, a.means2d,
+            a.depths, a.conics, a.compensations, a.dilations);
         LFS_CUDA_LAUNCH_CHECK(a.stream, "gsplat.projection_ut_3dgs_fused");
     }
 
@@ -780,10 +881,28 @@ namespace gsplat_lfs {
         const dim3 threads(256);
         const dim3 grid((n_elements + threads.x - 1) / threads.x);
         const bool global_shutter = (a.rs_type == ShutterType::GLOBAL && a.viewmats1 == nullptr);
-        if (global_shutter)
-            launch_projection_ut_shutter<CAMERA, true>(a, grid, threads);
-        else
-            launch_projection_ut_shutter<CAMERA, false>(a, grid, threads);
+        if (global_shutter) {
+            using GlobalCamera = GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>;
+            const size_t cam_bytes = checked_bytes(
+                static_cast<size_t>(a.C), sizeof(GlobalCamera), "gsplat projection camera scratch");
+            auto* const prepared =
+                static_cast<GlobalCamera*>(ensure_gsplat_ray_workspace(cam_bytes, a.stream));
+            const uint32_t prep_threads = a.C < 32u ? a.C : 32u;
+            const uint32_t prep_blocks = (a.C + prep_threads - 1u) / prep_threads;
+            prepare_global_shutter_camera_kernel<CAMERA><<<prep_blocks, prep_threads, 0, a.stream>>>(
+                a.C, a.viewmats0, a.Ks, a.image_width, a.image_height, a.rs_type,
+                a.radial_coeffs, a.tangential_coeffs, a.thin_prism_coeffs, prepared);
+            LFS_CUDA_LAUNCH_CHECK(a.stream, "gsplat.prepare_global_shutter_camera");
+            if constexpr (CAMERA == UtCamera::PerfectPinhole) {
+                if (a.dilations == nullptr) {
+                    launch_projection_ut_shutter<CAMERA, true, false>(a, grid, threads, prepared);
+                    return;
+                }
+            }
+            launch_projection_ut_shutter<CAMERA, true>(a, grid, threads, prepared);
+        } else {
+            launch_projection_ut_shutter<CAMERA, false>(a, grid, threads, nullptr);
+        }
     }
 
 #endif // GSPLAT_DEFINE_PROJECTION_UT_KERNEL

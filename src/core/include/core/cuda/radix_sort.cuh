@@ -13,12 +13,16 @@
 // PTX-only builds still JIT-compile on every new GPU and driver.
 //
 // The policies below are CUB's own (same tuning, same selection by the
-// device's PTX version); only the chain below SM 7.0 is gone. 8- and 16-bit
-// keys keep the classic passes, which their SM 7.x/8.x policies select.
+// device's PTX version); only the chain below SM 7.0 is gone. On SM 8.x,
+// small keys (8- and 16-bit) with <=4-byte values also enable CUB's 8-bit
+// Onesweep policy (Policy900's small-key tuning, ~35 KB static smem, pure
+// SM 7.0+ instructions) so 16-bit tile sorts run in 2 Onesweep passes
+// instead of classic upsweep/scan/downsweep.
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/util_device.cuh>
 #include <cub/version.cuh>
+#include <type_traits>
 
 namespace lfs::core::cuda {
 
@@ -39,6 +43,12 @@ namespace lfs::core::cuda {
         struct Policy800 : Cub::Policy800, cub::ChainedPolicy<800, Policy800, Policy700> {
             using cub::ChainedPolicy<800, Policy800, Policy700>::ActivePolicy;
             using cub::ChainedPolicy<800, Policy800, Policy700>::Invoke;
+            static constexpr bool kSmallKeyOnesweep = sizeof(KeyT) < 4 && sizeof(ValueT) <= 4;
+            enum { ONESWEEP = sizeof(KeyT) >= sizeof(uint32_t) || kSmallKeyOnesweep };
+            using OnesweepPolicy = std::conditional_t<
+                kSmallKeyOnesweep,
+                typename Cub::Policy900::OnesweepSmallKeyPolicy,
+                typename Cub::Policy800::OnesweepPolicy>;
         };
         struct Policy900 : Cub::Policy900, cub::ChainedPolicy<900, Policy900, Policy800> {
             using cub::ChainedPolicy<900, Policy900, Policy800>::ActivePolicy;

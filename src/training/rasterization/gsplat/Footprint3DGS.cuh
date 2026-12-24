@@ -266,10 +266,11 @@ namespace gsplat_lfs {
             if (!(s > 0.0) || !isfinite(s))
                 return false;
 
-            const glm::dvec3 c0 = dc0 / s;
-            const glm::dvec3 a = da / s;
-            const glm::dvec3 b = db / s;
-            const double den = (min_z / s) * (max_z / s);
+            const double inv_s = 1.0 / s;
+            const glm::dvec3 c0 = dc0 * inv_s;
+            const glm::dvec3 a = da * inv_s;
+            const glm::dvec3 b = db * inv_s;
+            const double den = (min_z * inv_s) * (max_z * inv_s);
             if (!(den > 0.0) || !isfinite(den))
                 return false;
 
@@ -291,6 +292,92 @@ namespace gsplat_lfs {
                 focal.y * focal.y * fmax(ca_y * ca_y + cb_y * cb_y - ab_y * ab_y, 0.0) * inv2);
             return isfinite(centre.x) && isfinite(centre.y) &&
                    isfinite(cov.x) && isfinite(cov.y) && isfinite(cov.z);
+        }
+
+        // FP32 counterpart of pinhole_ellipse + ellipse_bounds for well-conditioned discs. Returns false when the
+        // disc needs the FP64 path (grazing or crossing the camera plane, or out of FP32 range).
+        //
+        // With everything divided by c0.z, the projected semi-axes A = c.xy * a.z - a.xy and B = c.xy * b.z - b.xy
+        // give the image ellipse directly: its half-width along n is sqrt(p1^2 + p2^2 - (p2 * a.z - p1 * b.z)^2) / den
+        // with p1 = n.A, p2 = n.B and den = 1 - a.z^2 - b.z^2. The subtraction keeps at least the fraction den of
+        // p1^2 + p2^2, so den >= 0.25 bounds every relative error here by a few dozen ulp. Rounding of A and B and of
+        // the centre offset is proportional to the axis magnitudes; kAxisError covers it more than twice over, and
+        // the distance-proportional margin is 1.5x the FP64 one, so these bounds always contain the FP64 bounds.
+        inline __device__ bool pinhole_bounds_fp32(
+            const FootprintDisc& d,
+            const glm::fvec2& focal,
+            const glm::fvec2& pp,
+            glm::fvec4& aabb,
+            glm::fvec3& slab) {
+            constexpr float kMaxDepthSpread2 = 0.75f;
+            constexpr float kAxisError = 1e-5f;
+            if (!(d.c0.z > 1e-18f && d.c0.z < 1e18f))
+                return false;
+            const float inv_z = 1.0f / d.c0.z;
+            const float az = d.a.z * inv_z;
+            const float bz = d.b.z * inv_z;
+            const float spread2 = az * az + bz * bz;
+            if (!(spread2 <= kMaxDepthSpread2))
+                return false;
+            const float inv_den = 1.0f / (1.0f - spread2);
+
+            const glm::fvec2 c(d.c0.x * inv_z, d.c0.y * inv_z);
+            const glm::fvec2 a(d.a.x * inv_z, d.a.y * inv_z);
+            const glm::fvec2 b(d.b.x * inv_z, d.b.y * inv_z);
+            const glm::fvec2 scale(focal.x * inv_den, focal.y * inv_den);
+            const glm::fvec2 axis_a(scale.x * fmaf(c.x, az, -a.x), scale.y * fmaf(c.y, az, -a.y));
+            const glm::fvec2 axis_b(scale.x * fmaf(c.x, bz, -b.x), scale.y * fmaf(c.y, bz, -b.y));
+            const glm::fvec2 centre(
+                focal.x * c.x + (axis_a.x * az + axis_b.x * bz) + pp.x,
+                focal.y * c.y + (axis_a.y * az + axis_b.y * bz) + pp.y);
+
+            const glm::fvec2 axis_error(
+                kAxisError * (fabsf(axis_a.x) + fabsf(axis_b.x) + fabsf(scale.x) * (fabsf(a.x) + fabsf(b.x))),
+                kAxisError * (fabsf(axis_a.y) + fabsf(axis_b.y) + fabsf(scale.y) * (fabsf(a.y) + fabsf(b.y))));
+            const glm::fvec2 pad(
+                fmaxf(2e-3f, 1.5e-5f * (fabsf(focal.x) + fabsf(pp.x) + fabsf(centre.x))) + axis_error.x,
+                fmaxf(2e-3f, 1.5e-5f * (fabsf(focal.y) + fabsf(pp.y) + fabsf(centre.y))) + axis_error.y);
+
+            const glm::fvec2 cross_ab(axis_b.x * az - axis_a.x * bz, axis_b.y * az - axis_a.y * bz);
+            const float cov_xx =
+                fmaxf(axis_a.x * axis_a.x + axis_b.x * axis_b.x - cross_ab.x * cross_ab.x, 0.0f);
+            const float cov_yy =
+                fmaxf(axis_a.y * axis_a.y + axis_b.y * axis_b.y - cross_ab.y * cross_ab.y, 0.0f);
+            const glm::fvec2 half(sqrtf(cov_xx) + pad.x, sqrtf(cov_yy) + pad.y);
+            const glm::fvec4 box(centre.x - half.x, centre.y - half.y, centre.x + half.x, centre.y + half.y);
+            // Also rejects overflow of the squared axes. 1e9 px keeps every square below inside FP32 range.
+            if (!(fabsf(box.x) < 1e9f && fabsf(box.y) < 1e9f && fabsf(box.z) < 1e9f && fabsf(box.w) < 1e9f))
+                return false;
+            aabb = box;
+            slab = glm::fvec3(0.0f);
+
+            // Any unit n gives a valid slab because its half-width is evaluated for that n; the minor axis only
+            // makes it tight. The major axis is formed without cancellation from the larger of its two columns.
+            const float cov_max = fmaxf(cov_xx, cov_yy);
+            if (!(cov_max > 1e-30f))
+                return true; // The box is already as tight as the margin.
+            const float inv_max = 1.0f / cov_max;
+            const float half_diff = 0.5f * (cov_xx - cov_yy) * inv_max;
+            const float cov_xy =
+                (axis_a.x * axis_a.y + axis_b.x * axis_b.y - cross_ab.x * cross_ab.y) * inv_max;
+            const float radius = sqrtf(half_diff * half_diff + cov_xy * cov_xy);
+            const float along = radius + fabsf(half_diff);
+            const float len2 = along * along + cov_xy * cov_xy;
+            glm::fvec2 n(1.0f, 0.0f);
+            if (len2 > 1e-20f) {
+                const float inv_len = rsqrtf(len2);
+                n = half_diff >= 0.0f ? glm::fvec2(-cov_xy * inv_len, along * inv_len)
+                                      : glm::fvec2(-along * inv_len, cov_xy * inv_len);
+            }
+            const float p1 = n.x * axis_a.x + n.y * axis_a.y;
+            const float p2 = n.x * axis_b.x + n.y * axis_b.y;
+            const float p3 = p2 * az - p1 * bz;
+            const float width =
+                sqrtf(fmaxf(p1 * p1 + p2 * p2 - p3 * p3, 0.0f)) + fabsf(n.x) * pad.x + fabsf(n.y) * pad.y;
+            const float centre_proj = n.x * centre.x + n.y * centre.y;
+            const float inv_width = 1.0f / (1.001f * width + 0.0125f + 1.2e-5f * fabsf(centre_proj));
+            slab = glm::fvec3(n.x * inv_width, n.y * inv_width, centre_proj * inv_width);
+            return true;
         }
 
         inline __device__ float interval_mul_lo(
@@ -1269,40 +1356,62 @@ namespace gsplat_lfs {
         return isfinite(u) && isfinite(v) && (u * u + v * v <= 1.0f + 1e-5f);
     }
 
-    // Exact conservative pixel AABB [lo.x, lo.y, hi.x, hi.y] + narrow-axis slab for PerfectPinhole.
-    inline __device__ bool footprint_bounds_perfect_pinhole(
-        const FootprintDisc& d,
-        const glm::fvec2& focal,
-        const glm::fvec2& pp,
-        const uint32_t width,
-        const uint32_t height,
-        glm::fvec4& aabb,
-        glm::fvec3& slab) {
-        aabb = glm::fvec4(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
-        slab = glm::fvec3(0.0f);
-        if (!d.valid)
-            return false;
-        if (d.inside)
-            return true;
-        if (!(detail::disc_max_z(d) > 0.0f))
-            return false;
+    struct PinholeFootprintBounds {
+        glm::fvec4 aabb;
+        glm::fvec3 slab;
+        bool hit;
+    };
 
+    // The two exact PerfectPinhole paths below are rare, so they stay out of line and take and return only the
+    // values they need: a reference to the caller's locals would pin them to stack memory on the FP32 path too,
+    // and every register they use counts towards the calling kernel.
+
+    // Exact conservative pixel AABB + narrow-axis slab in FP64 for a disc strictly in front of z = 0. No hit if the
+    // inputs exceed the range of the FP64 formulation.
+    static __device__ __noinline__ PinholeFootprintBounds pinhole_ellipse_bounds_exact(
+        const glm::fvec3 c0,
+        const glm::fvec3 a,
+        const glm::fvec3 b,
+        const glm::fvec2 focal,
+        const glm::fvec2 pp) {
+        PinholeFootprintBounds out{glm::fvec4(0.0f), glm::fvec3(0.0f), false};
+        FootprintDisc d{};
+        d.c0 = c0;
+        d.a = a;
+        d.b = b;
+        d.valid = true;
         glm::dvec2 centre;
         glm::dvec3 cov;
-        if (detail::pinhole_ellipse(d, glm::dvec2(focal), glm::dvec2(pp), centre, cov)) {
-            // Conservative numerical margin covering FP32 pixel-center unprojection rounding
-            // ((px - pp) / focal) near image edges and large principal-point offsets.
-            const glm::dvec2 pad(
-                fmax(1e-3, 1e-5 * (fabs(static_cast<double>(focal.x)) +
-                                   fabs(static_cast<double>(pp.x)) + fabs(centre.x))),
-                fmax(1e-3, 1e-5 * (fabs(static_cast<double>(focal.y)) +
-                                   fabs(static_cast<double>(pp.y)) + fabs(centre.y))));
-            detail::ellipse_bounds(centre, cov, pad, aabb, slab);
-            return true;
-        }
+        if (!detail::pinhole_ellipse(d, glm::dvec2(focal), glm::dvec2(pp), centre, cov))
+            return out;
+        // Conservative numerical margin covering FP32 pixel-center unprojection rounding
+        // ((px - pp) / focal) near image edges and large principal-point offsets.
+        const glm::dvec2 pad(
+            fmax(1e-3, 1e-5 * (fabs(static_cast<double>(focal.x)) +
+                               fabs(static_cast<double>(pp.x)) + fabs(centre.x))),
+            fmax(1e-3, 1e-5 * (fabs(static_cast<double>(focal.y)) +
+                               fabs(static_cast<double>(pp.y)) + fabs(centre.y))));
+        detail::ellipse_bounds(centre, cov, pad, out.aabb, out.slab);
+        out.hit = true;
+        return out;
+    }
 
-        // Disc crosses or grazes z = 0: clip the circumscribed octagon directly against
-        // the 5 homogeneous frustum planes (z >= 0 and the 4 image border planes).
+    // Disc crosses or grazes z = 0: clip the circumscribed octagon directly against
+    // the 5 homogeneous frustum planes (z >= 0 and the 4 image border planes).
+    static __device__ __noinline__ PinholeFootprintBounds pinhole_clipped_bounds(
+        const glm::fvec3 c0,
+        const glm::fvec3 a,
+        const glm::fvec3 b,
+        const glm::fvec2 focal,
+        const glm::fvec2 pp,
+        const uint32_t width,
+        const uint32_t height) {
+        PinholeFootprintBounds out{
+            glm::fvec4(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height)), glm::fvec3(0.0f), true};
+        FootprintDisc d{};
+        d.c0 = c0;
+        d.a = a;
+        d.b = b;
         glm::fvec3 poly_a[16];
         glm::fvec3 poly_b[16];
         float v_scale = 0.0f;
@@ -1312,7 +1421,7 @@ namespace gsplat_lfs {
             v_scale = fmaxf(v_scale, fmaxf(fabsf(poly_a[k].x), fmaxf(fabsf(poly_a[k].y), fabsf(poly_a[k].z))));
         }
         if (!(v_scale > 0.0f) || !isfinite(v_scale))
-            return true;
+            return out;
         const float inv_s = 1.0f / v_scale;
 #pragma unroll
         for (int k = 0; k < detail::kRimSamples; ++k) {
@@ -1335,23 +1444,60 @@ namespace gsplat_lfs {
         n = detail::clip_polygon_halfspace(poly_a, n, glm::fvec3(-1.0f, 0.0f, u_max), u_eps, poly_b, 16);
         n = detail::clip_polygon_halfspace(poly_b, n, glm::fvec3(0.0f, 1.0f, -v_min), v_eps, poly_a, 16);
         n = detail::clip_polygon_halfspace(poly_a, n, glm::fvec3(0.0f, -1.0f, v_max), v_eps, poly_b, 16);
-        if (n == 0)
-            return false;
+        if (n == 0) {
+            out.hit = false;
+            return out;
+        }
 
         glm::fvec2 lo(1e30f), hi(-1e30f);
         for (int i = 0; i < n; ++i) {
             if (!(poly_b[i].z > 1e-7f))
-                return true; // Clipped polygon reaches the camera origin: fail open to full image.
+                return out; // Clipped polygon reaches the camera origin: fail open to full image.
             const glm::fvec2 px(
                 focal.x * (poly_b[i].x / poly_b[i].z) + pp.x,
                 focal.y * (poly_b[i].y / poly_b[i].z) + pp.y);
             if (!detail::finite_vec2(px))
-                return true;
+                return out;
             lo = glm::min(lo, px);
             hi = glm::max(hi, px);
         }
-        aabb = glm::fvec4(lo - 1e-2f, hi + 1e-2f);
-        return true;
+        out.aabb = glm::fvec4(lo - 1e-2f, hi + 1e-2f);
+        return out;
+    }
+
+    // Conservative pixel AABB [lo.x, lo.y, hi.x, hi.y] + narrow-axis slab for PerfectPinhole: FP32 for ordinary
+    // splats, FP64 for those that graze the camera plane or leave the FP32 range, clipping for those that cross it.
+    inline __device__ bool footprint_bounds_perfect_pinhole(
+        const FootprintDisc& d,
+        const glm::fvec2& focal,
+        const glm::fvec2& pp,
+        const uint32_t width,
+        const uint32_t height,
+        glm::fvec4& aabb,
+        glm::fvec3& slab) {
+        aabb = glm::fvec4(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
+        slab = glm::fvec3(0.0f);
+        if (!d.valid)
+            return false;
+        if (d.inside)
+            return true;
+        if (!(detail::disc_max_z(d) > 0.0f))
+            return false;
+        if (detail::pinhole_bounds_fp32(d, focal, pp, aabb, slab))
+            return true;
+        // The FP64 ellipse needs the whole disc farther from z = 0 than 1e-3 of its depth. The FP32 test sits just
+        // below that, so rounding can only send a disc to the ellipse needlessly; it is then clipped like the others.
+        if (detail::disc_min_z(d) > 0.999e-3f * d.c0.z) {
+            const PinholeFootprintBounds exact = pinhole_ellipse_bounds_exact(d.c0, d.a, d.b, focal, pp);
+            if (exact.hit) {
+                aabb = exact.aabb;
+                slab = exact.slab;
+                return true;
+            }
+        }
+        const PinholeFootprintBounds clipped = pinhole_clipped_bounds(d.c0, d.a, d.b, focal, pp, width, height);
+        aabb = clipped.aabb;
+        return clipped.hit;
     }
 
     // Exact conservative pixel AABB + narrow-axis slab for OpenCVPinhole (rational radial + tangential + prism).
@@ -1467,13 +1613,16 @@ namespace gsplat_lfs {
         return true;
     }
 
-    // Exact conservative pixel AABB + narrow-axis slab for OpenCVFisheye and ThinPrismFisheye.
+    // Exact conservative pixel AABB + narrow-axis slab for OpenCVFisheye and ThinPrismFisheye,
+    // using caller-precomputed (reach2, theta_vis_max) so per-Gaussian threads skip the 14-step bisection.
     template <class FisheyeModel>
-    inline __device__ bool footprint_bounds_fisheye(
+    inline __device__ bool footprint_bounds_fisheye_precomp(
         const FootprintDisc& d,
         const FisheyeModel& cam,
         const uint32_t width,
         const uint32_t height,
+        const float reach2,
+        const float theta_vis_max,
         glm::fvec4& aabb,
         glm::fvec3& slab) {
         aabb = glm::fvec4(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
@@ -1485,12 +1634,6 @@ namespace gsplat_lfs {
 
         const glm::fvec2 focal(cam.parameters.focal_length[0], cam.parameters.focal_length[1]);
         const glm::fvec2 pp(cam.parameters.principal_point[0], cam.parameters.principal_point[1]);
-        const glm::fvec2 corner(
-            fmaxf(pp.x, static_cast<float>(width) - pp.x) / fabsf(focal.x),
-            fmaxf(pp.y, static_cast<float>(height) - pp.y) / fabsf(focal.y));
-        const float r_corner = numerically_stable_norm2(corner.x, corner.y);
-        const float reach2 = 1.1f * glm::dot(corner, corner);
-        const float theta_vis_max = detail::fisheye_visible_max_angle(cam, r_corner);
 
         // Certified exclusion BEFORE rim sampling or back-pole fallback:
         // 1) Dual-ball angular lower bound (B(mean_c, r_ell) and B(c0, r_disc)) > theta_vis_max.
@@ -1560,6 +1703,27 @@ namespace gsplat_lfs {
         aabb = box;
         slab = detail::rim_slab(mid, ha, hb, pad);
         return true;
+    }
+
+    // Exact conservative pixel AABB + narrow-axis slab for OpenCVFisheye and ThinPrismFisheye.
+    template <class FisheyeModel>
+    inline __device__ bool footprint_bounds_fisheye(
+        const FootprintDisc& d,
+        const FisheyeModel& cam,
+        const uint32_t width,
+        const uint32_t height,
+        glm::fvec4& aabb,
+        glm::fvec3& slab) {
+        const glm::fvec2 focal(cam.parameters.focal_length[0], cam.parameters.focal_length[1]);
+        const glm::fvec2 pp(cam.parameters.principal_point[0], cam.parameters.principal_point[1]);
+        const glm::fvec2 corner(
+            fmaxf(pp.x, static_cast<float>(width) - pp.x) / fabsf(focal.x),
+            fmaxf(pp.y, static_cast<float>(height) - pp.y) / fabsf(focal.y));
+        const float r_corner = numerically_stable_norm2(corner.x, corner.y);
+        const float reach2 = 1.1f * glm::dot(corner, corner);
+        const float theta_vis_max = detail::fisheye_visible_max_angle(cam, r_corner);
+        return footprint_bounds_fisheye_precomp(
+            d, cam, width, height, reach2, theta_vis_max, aabb, slab);
     }
 
     // Exact conservative pixel AABB + narrow-axis slab for Equirectangular (with tile-offset support).

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -137,9 +138,19 @@ namespace lfs::training {
     // The caller zeros these bytes once; each call adds a view without clearing them.
     lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, lfs::core::Tensor& scores);
 
+    // Exposes dead forward sort scratch (committed TLS VMM key & inactive value buffers,
+    // with frame-arena overflow fallback) as a bump allocator for the loss phase between
+    // forward and backward, matching fast_lfs::rasterization::begin_loss_phase. Calling
+    // again rewinds the scratch cursors so photometric_loss_ can reuse space freed by
+    // intermediate loss workspaces.
+    std::function<char*(size_t)> gsplat_begin_loss_phase(const GsplatRasterizeContext& ctx);
+    [[nodiscard]] size_t gsplat_loss_phase_available_bytes(const GsplatRasterizeContext& ctx) noexcept;
+
     // Forward pass with optional tiling (tile_width/height=0 = full image)
     // mip_filter: optimization.mip_filter, the smaller dilation plus opacity compensation
     // bg_image is optional - if provided, uses per-pixel background blending instead of solid color
+    // render_width/render_height: optional coarse-resolution override (0 = camera full size;
+    // scales intrinsics proportionally without mutating viewpoint_camera).
     std::expected<std::pair<RenderOutput, GsplatRasterizeContext>, std::string> gsplat_rasterize_forward(
         lfs::core::Camera& viewpoint_camera,
         lfs::core::SplatData& gaussian_model,
@@ -154,10 +165,32 @@ namespace lfs::training {
         bool use_gut = false,
         const lfs::core::Tensor& bg_image = {},
         const GsplatTemporalSample* temporal = nullptr,
-        bool surface_depth = false);
+        bool surface_depth = false,
+        int render_width = 0,
+        int render_height = 0);
 
-    // Explicit backward pass - computes gradients and accumulates into optimizer
-    void gsplat_rasterize_backward(
+    // The SH-rest optimizer step an armed 3DGUT backward leaves to its caller, so that the backward itself never
+    // writes the model. The color gradients stay in this thread's workspace and the pose stays the camera's: take
+    // the step on the same thread, before its next gsplat backward, and before anything moves, adds or removes
+    // splats, changes the active SH degree or changes the camera.
+    struct GsplatPendingShNStep {
+        const float* color_grad = nullptr; // [N, channels] dL/dcolor, RGB first
+        uint32_t channels = 0;
+        lfs::core::Tensor means;        // [N, 3] positions the colors were evaluated at
+        const float* viewmat = nullptr; // row-major world-to-camera
+        cudaStream_t stream = nullptr;
+
+        // Writes the model's SH-rest and its moments: the caller holds the lock the optimizer step needs.
+        void take(AdamOptimizer& optimizer) const {
+            optimizer.step_shN_from_color_grad(color_grad, channels, means.ptr<float>(), viewmat, stream);
+        }
+    };
+
+    // Explicit backward pass - computes gradients and accumulates into optimizer.
+    // After AdamOptimizer::arm_fused_shN_step it writes no SH-rest gradient if the optimizer can step from the color
+    // gradients, and returns that step instead. The caller must take it before AdamOptimizer::step of the iteration.
+    // discard_shN_grad: no optimizer step follows, so the SH-rest gradient is neither allocated nor written.
+    std::optional<GsplatPendingShNStep> gsplat_rasterize_backward(
         const GsplatRasterizeContext& ctx,
         const lfs::core::Tensor& grad_image,
         const lfs::core::Tensor& grad_alpha,
@@ -170,7 +203,8 @@ namespace lfs::training {
         const lfs::core::Tensor& grad_normal = {},
         float flatten_weight = 0.f,
         TemporalRasterTensors* temporal_gradient_scratch = nullptr,
-        bool value_only_geometry_grad = false);
+        bool value_only_geometry_grad = false,
+        bool discard_shN_grad = false);
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;
