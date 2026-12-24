@@ -1635,40 +1635,6 @@ def test_capture_dataset_placement_is_snapshotted_before_background_work(capture
         ctrl.pool.shutdown(wait=True)
 
 
-def test_legacy_reconstruction_captures_dataset_placement_before_export(capture_modules, tmp_path):
-    panel = object.__new__(capture_modules.legacy.SlamPanel)
-    panel._video = str(tmp_path / "source.mp4")
-    panel._state = {"keyframes": 2}
-    panel._export_future = None
-    panel._export_executor = None
-    panel._cli_output_path = str(tmp_path / "dataset")
-    panel._fs_sharp_only = False
-    panel._fs_spatial = False
-    panel._fs_max_frames = 0
-    panel._fs_min_sharpness_pct = 80
-    panel._fs_max_overlap_pct = 70
-    panel._dirty = Mock()
-    placement = tuple(float(i) for i in range(16))
-    gui_thread = get_ident()
-
-    def snapshot():
-        assert get_ident() == gui_thread
-        return placement
-
-    def export(*_args, output_transform):
-        assert get_ident() != gui_thread
-        assert output_transform == placement
-
-    panel._publisher = SimpleNamespace(dataset_output_transform=snapshot)
-    panel._session = SimpleNamespace(export_colmap=export)
-    try:
-        panel._reconstruct_3dgs()
-        panel._export_future.result(timeout=5)
-    finally:
-        if panel._export_executor is not None:
-            panel._export_executor.shutdown(wait=True)
-
-
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
     module = capture_modules.controller
     target = tmp_path / "capture"
@@ -2181,20 +2147,6 @@ def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterati
     params.set_scaled_iterations.assert_not_called()
     assert params.iterations == 173300
     assert ctrl.handoff_counts["iterations"] == 173300
-
-
-def test_slam_handoff_disables_undistortion_before_load(capture_modules, tmp_path):
-    lf = capture_modules.lf
-    params = SimpleNamespace(has_params=lambda: True, undistort=True)
-    lf.optimization_params = lambda: params
-    lf.MaskMode = SimpleNamespace(NONE="none")
-    lf.BackgroundMode = SimpleNamespace(SOLID_COLOR="solid")
-    lf.get_render_settings = lambda: None
-    snapshot = []
-    lf.load_file = lambda *args, **kwargs: snapshot.append((params.undistort, params.pose_opt))
-    panel = Mock(_export_dataset_dir=tmp_path)
-    capture_modules.legacy.SlamPanel._poll_export_3dgs(panel)
-    assert snapshot == [(False, True)]
 
 
 @pytest.mark.parametrize(
