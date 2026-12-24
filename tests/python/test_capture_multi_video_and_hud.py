@@ -590,7 +590,9 @@ def test_extraction_snaps_exclusions_and_last_frame_to_local_timestamps(capture_
     False,
     pytest.param(True, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows path equality")),
 ])
-def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capture_modules, monkeypatch, tmp_path, case_only):
+@pytest.mark.parametrize("panoramic", [False, True])
+def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(
+        capture_modules, monkeypatch, tmp_path, case_only, panoramic):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source_kind = "video"
     ctrl.lens_count = 1
@@ -605,6 +607,7 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     ctrl.source = object()
     ctrl.input_color = "original"
     ctrl.clip_input_colors = {a["video"]: "builtin:sony-slog3"}
+    ctrl.metadata = {"equirectangular_tracking": panoramic}
     assert a["output"] != b["output"] and b["mode"] == "fps"
     ctrl.clips.reverse()
     assert ctrl.extraction.settings(ctrl, 1)["interval"] == "3"
@@ -623,10 +626,10 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     assert ctrl.extraction.poll(ctrl)
     assert "destination_overlap" in ctrl.error
     writer.assert_not_called()
-    assert {call.args[0]["video"] for call in prepare.call_args_list} == {a["video"], b["video"]}
-    for call in prepare.call_args_list:
-        assert call.args[0]["color_transform"] == "original"
-        assert call.args[0]["clip_color_transforms"] == {a["video"]: "builtin:sony-slog3"}
+    assert {call.args[0]["video"]: call.args[0]["color_transform"] for call in prepare.call_args_list} == {
+        a["video"]: "hdr_to_sdr" if panoramic else "builtin:sony-slog3",
+        b["video"]: "hdr_to_sdr" if panoramic else "original",
+    }
     assert not list(tmp_path.iterdir())
 
     ctrl.extraction.select_clip(ctrl, 0)
@@ -6179,7 +6182,8 @@ def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(ca
     probe_release = Event()
     if scenario == "selected_export":
         target = SimpleNamespace(
-            kind="video", lens_count=1, duration=1, video_paths=[queued], clips=lambda: [])
+            kind="video", lens_count=1, duration=1, video_paths=[queued],
+            clips=lambda: [{"assume_equirectangular": True, "log_profile": "sony-slog3"}])
 
         def open_video(*_args, **kwargs):
             if not kwargs.get("index_variable_rate"):
@@ -6226,6 +6230,7 @@ def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(ca
         assert ex.poll(ctrl)
         prepared = [call.args[0] for call in api._prepare_clip.call_args_list if call.args[0]["video"] == queued]
         assert len(prepared) == 1
+        assert prepared[0]["color_transform"] == ("hdr_to_sdr" if scenario == "selected_export" else "auto")
         assert queued not in ex.pending_queue_settings
         assert queued not in ex.queue_errors
         assert ex.queue_info[queued] == (True, False)

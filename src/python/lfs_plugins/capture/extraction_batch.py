@@ -45,8 +45,6 @@ class ExtractionBatch:
     export_failure: str
     pending_queue_settings: dict
     queued_source_color_arguments: Callable[[object], dict]
-    input_color: str
-    clip_input_colors: dict[str, str]
 
     def run(self, progress):
         results = {}
@@ -124,7 +122,12 @@ class ExtractionBatch:
                         if Path(key).is_dir():
                             input_path = str(canonical[0])
                         source_clips = job_source.clips()
-                        if source_clips and source_clips[0].get("exact_video_times"):
+                        clip = source_clips[0] if source_clips else {}
+                        metadata = getattr(job_source, "metadata", None)
+                        panoramic = clip.get("assume_equirectangular") or (
+                            callable(metadata) and metadata().get("equirectangular_tracking"))
+                        opts = {**opts, "color_transform": "hdr_to_sdr" if panoramic else "auto"}
+                        if clip.get("exact_video_times"):
                             timeline = (job_source.frame_times(), 0)
                 if export_segments:
                     reviewed = clip_index in reviewed_clips
@@ -132,10 +135,6 @@ class ExtractionBatch:
                         opts = {**opts, "mask": False}
                     opts = validated(opts, validation_labels)
                     mask_args = (mask_spec if reviewed else None, *timeline) if timeline is not None else ()
-                    # The native clip exporter resolves the requested policy from the
-                    # actual stream and can report when HDR conversion falls back.
-                    opts["color_transform"] = "auto" if job_source is not source else self.input_color
-                    opts["clip_color_transforms"] = {} if job_source is not source else self.clip_input_colors
                     extract = lf.capture._prepare_clip(
                         {**opts, "video": input_path, "sparse_reviewed_masks": reviewed}, export_segments, *mask_args)
                 else:
