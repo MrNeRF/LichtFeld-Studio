@@ -2060,6 +2060,7 @@ namespace {
             params.dataset.data_path = directory.path;
             params.optimization.strategy = "mrnf";
             params.optimization.apply_classic_mrnf_schedule_defaults();
+            params.optimization.training_schedule = "linear";
             if (automatic)
                 params.optimization.apply_automatic_schedule(1);
             const auto started = params.optimization;
@@ -2078,6 +2079,7 @@ namespace {
             ASSERT_TRUE(resumed.has_value()) << resumed.error();
             const auto expect_same_schedule = [&](const OptimizationParameters& actual) {
                 EXPECT_EQ(actual.fast_schedule, automatic);
+                EXPECT_EQ(actual.training_schedule, automatic ? "fast" : "linear");
                 for (const auto& field : lfs::core::param::step_counts)
                     EXPECT_EQ(actual.*field.member, started.*field.member) << field.name;
                 for (const auto& field : lfs::core::param::step_lists)
@@ -2086,6 +2088,11 @@ namespace {
                 EXPECT_EQ(actual.image_count_scaler, started.image_count_scaler);
             };
             expect_same_schedule(resumed->optimization);
+            // Older checkpoints do not name the schedule, so it follows from the steps.
+            auto unnamed = started.to_json();
+            ASSERT_EQ(unnamed.erase("training_schedule"), 1u);
+            expect_same_schedule(
+                lfs::core::parse_checkpoint_params_json(nlohmann::json{{"optimization", unnamed}}.dump()).optimization);
 
             lfs::core::Scene scene;
             add_checkpoint_test_camera(scene);

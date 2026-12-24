@@ -134,6 +134,9 @@ namespace lfs::vis {
             const lfs::core::param::OptimizationParameters& automatic);
         // Puts MRNF on the classic schedule, for a user who takes over the steps. Does nothing during a run.
         void useClassicSchedule();
+        // Switches MRNF to the fast or the linear schedule. Fast discards a typed iteration count and the step lock of
+        // the command line. Does nothing for other strategies, unknown names and during a run.
+        void setTrainingSchedule(std::string_view schedule);
         // Lets auto-scaling replace default steps that came from a config file or an older project.
         void releaseImportedSteps();
         [[nodiscard]] bool isCliStepLocked(std::string_view strategy) const;
@@ -234,14 +237,18 @@ namespace lfs::vis {
                 const auto previous_mask_modes = maskModesLocked();
                 const bool previous_undistort = active.undistort;
                 const float previous_image_scaler = active.image_count_scaler;
+                const std::string previous_schedule = active.training_schedule;
                 const bool previous_scaler_enabled = active.steps_scaler > 0.0f;
                 const bool previous_automatic_support = mrnf_current_.supports_automatic_schedule();
                 std::optional<lfs::core::param::OptimizationParameters> automatic;
                 if (mrnf_current_.fast_schedule && !run_in_progress)
                     automatic = mrnf_current_;
                 fn(active);
+                const bool training_schedule_changed = active.training_schedule != previous_schedule;
                 if (automatic)
                     leaveAutomaticScheduleOnIterationEdit(*automatic);
+                if (training_schedule_changed && !run_in_progress && &active == &mrnf_current_)
+                    applyTrainingScheduleLocked(std::string(active.training_schedule));
                 const auto mask_modes = maskModesLocked();
                 for (size_t role = 0; role < mask_modes.size(); ++role) {
                     if (mask_modes[role] != previous_mask_modes[role]) {
@@ -255,11 +262,13 @@ namespace lfs::vis {
                 const bool automatic_support_changed =
                     mrnf_current_.supports_automatic_schedule() != previous_automatic_support;
                 const bool baseline_changed = strategy_changed || automatic_support_changed ||
+                                              training_schedule_changed ||
                                               updated_active.image_count_scaler != previous_image_scaler ||
                                               (updated_active.steps_scaler > 0.0f) != previous_scaler_enabled;
                 if (baseline_changed)
                     bumpScheduleRevision();
-                reconcile_needed = undistort_changed || strategy_changed || automatic_support_changed;
+                reconcile_needed = undistort_changed || strategy_changed || automatic_support_changed ||
+                                   training_schedule_changed;
                 if (state) {
                     if (source)
                         state->source = std::move(source);
@@ -267,15 +276,8 @@ namespace lfs::vis {
                 }
                 markDirty();
             }
-            if (reconcile_needed) {
-                std::function<void()> callback;
-                {
-                    std::lock_guard lock(auto_schedule_callback_mutex_);
-                    callback = auto_schedule_reconcile_callback_;
-                }
-                if (callback)
-                    callback();
-            }
+            if (reconcile_needed)
+                requestScheduleReconciliation();
         }
 
         void setAutoScheduleReconcileCallback(std::function<void()> callback) {
@@ -284,6 +286,16 @@ namespace lfs::vis {
         }
 
     private:
+        // Call without params_mutex_.
+        void requestScheduleReconciliation() const {
+            std::function<void()> callback;
+            {
+                std::lock_guard lock(auto_schedule_callback_mutex_);
+                callback = auto_schedule_reconcile_callback_;
+            }
+            if (callback)
+                callback();
+        }
         [[nodiscard]] StepScheduleState captureStepScheduleStateLocked() const;
         [[nodiscard]] std::optional<std::array<lfs::core::param::OptimizationParameters, 3>>
         buildRestoredStepScheduleCandidatesLocked(
@@ -292,6 +304,8 @@ namespace lfs::vis {
         static size_t temporalRoleIndex(std::string_view strategy);
         // A typed iteration count selects the classic schedule. `before` is the MRNF preset before the edit.
         void leaveAutomaticScheduleOnIterationEdit(const lfs::core::param::OptimizationParameters& before);
+        // Gives MRNF the steps of the named schedule.
+        void applyTrainingScheduleLocked(std::string_view schedule);
         // Current mask modes in temporal_auto_roles order.
         [[nodiscard]] std::array<lfs::core::param::MaskMode, lfs::io::project::temporal_auto_roles.size()>
         maskModesLocked() const;
@@ -299,7 +313,8 @@ namespace lfs::vis {
         std::filesystem::path temporal_auto_dataset_;
         bool loaded_ = false;
         std::optional<std::string> cli_step_locked_strategy_;
-        // The MRNF steps come from the user, a config file or an older project, so auto-scaling keeps the classic schedule.
+        // The MRNF steps come from a config file or an older project, so auto-scaling keeps the classic schedule. A count
+        // the user types selects the linear schedule instead.
         bool mrnf_steps_pinned_ = false;
         std::string active_strategy_ = std::string(lfs::core::param::kStrategyMRNF);
 

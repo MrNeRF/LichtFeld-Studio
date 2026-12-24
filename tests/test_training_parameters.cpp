@@ -5,6 +5,7 @@
 #include "core/checkpoint_format.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "core/property_registry.hpp"
 #include "python/lfs/py_params.hpp"
@@ -1363,4 +1364,120 @@ TEST_F(TrainingParametersTest, MaxElongationRatioJsonLegacyFallbackValidationAnd
     lidar_frozen.freeze_all_but_colors();
     EXPECT_FLOAT_EQ(lidar_frozen.max_flatness_ratio, 0.0f);
     EXPECT_FLOAT_EQ(lidar_frozen.max_elongation_ratio, 0.0f);
+}
+
+TEST(TrainingScheduleTest, ScheduleNamesAreCanonical) {
+    using lfs::core::param::canonical_training_schedule_name;
+    using lfs::core::param::is_valid_training_schedule_name;
+    for (const auto* const name : {"", "fast", "default", "auto"})
+        EXPECT_EQ(canonical_training_schedule_name(name), "fast") << name;
+    for (const auto* const name : {"linear", "classic"})
+        EXPECT_EQ(canonical_training_schedule_name(name), "linear") << name;
+    for (const auto* const name : {"quick", "Fast", "LINEAR", "fast ", "30000"}) {
+        EXPECT_EQ(canonical_training_schedule_name(name), "") << name;
+        EXPECT_FALSE(is_valid_training_schedule_name(name)) << name;
+        auto params = OptimizationParameters::mrnf_defaults();
+        params.training_schedule = name;
+        const auto error = params.validate();
+        EXPECT_NE(error.find("training_schedule must be 'fast' or 'linear'"), std::string::npos) << error;
+    }
+    EXPECT_EQ(lfs::core::param::kTrainingScheduleDefault, "fast");
+
+    // Only MRNF has a fast schedule.
+    EXPECT_EQ(OptimizationParameters::mrnf_defaults().training_schedule, "fast");
+    EXPECT_EQ(OptimizationParameters::lidar_defaults().training_schedule, "fast");
+    EXPECT_EQ(OptimizationParameters::mcmc_defaults().training_schedule, "linear");
+    EXPECT_EQ(OptimizationParameters::igs_plus_defaults().training_schedule, "linear");
+}
+
+// Versions up to 0.5.5 store neither the choice nor a marker. Their runs are linear and must stay so.
+TEST_F(TrainingParametersTest, StoredRunsWithoutAScheduleStayLinear) {
+    for (const auto* const strategy : {"mrnf", "mcmc", "igs+"}) {
+        SCOPED_TRACE(strategy);
+        const auto saved = OptimizationParameters::defaults_for_strategy(strategy);
+        auto json = saved.to_json();
+        ASSERT_EQ(json.erase("training_schedule"), 1u);
+        ASSERT_FALSE(json.contains("fast_schedule"));
+        const auto restored = OptimizationParameters::from_json(json);
+        EXPECT_EQ(restored.training_schedule, "linear");
+        EXPECT_FALSE(restored.fast_schedule);
+        for (const auto& field : lfs::core::param::step_counts)
+            EXPECT_EQ(restored.*field.member, saved.*field.member) << field.name;
+        EXPECT_TRUE(restored.validate().empty()) << restored.validate();
+        EXPECT_EQ(restored.to_json().at("training_schedule"), "linear");
+    }
+
+    // Runs with the marker but no choice are automatic ones.
+    auto automatic = OptimizationParameters::mrnf_defaults();
+    automatic.apply_automatic_schedule(600);
+    auto json = automatic.to_json();
+    json.erase("training_schedule");
+    EXPECT_EQ(OptimizationParameters::from_json(json).to_json(), automatic.to_json());
+}
+
+TEST_F(TrainingParametersTest, StoredScheduleNamesAreCanonicalOrRejected) {
+    auto json = OptimizationParameters::mrnf_defaults().to_json();
+    for (const auto& [stored, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"fast", "fast"},
+             {"auto", "fast"},
+             {"linear", "linear"},
+             {"classic", "linear"}}) {
+        json["training_schedule"] = stored;
+        EXPECT_EQ(OptimizationParameters::from_json(json).training_schedule, expected) << stored;
+    }
+
+    // A run saved with an unknown name still opens, on the schedule of its steps.
+    json["training_schedule"] = "quick";
+    EXPECT_EQ(OptimizationParameters::from_json(json).training_schedule, "linear");
+    auto automatic = OptimizationParameters::mrnf_defaults();
+    automatic.apply_automatic_schedule(600);
+    auto automatic_json = automatic.to_json();
+    automatic_json["training_schedule"] = "quick";
+    EXPECT_EQ(OptimizationParameters::from_json(automatic_json).to_json(), automatic.to_json());
+
+    // A parameter file with that name is a mistake to report.
+    const auto path = std::filesystem::temp_directory_path() / "lfs_training_parameters_unknown_schedule.json";
+    std::ofstream(path) << json.dump();
+    const auto rejected = lfs::core::param::read_optim_params_from_json(path);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_NE(rejected.error().find("training_schedule"), std::string::npos) << rejected.error();
+}
+
+TEST_F(TrainingParametersTest, ApplyTrainingScheduleSetsTheStepsForTheDataset) {
+    for (const float scaler : {1.0f, 2.0f}) {
+        SCOPED_TRACE(scaler);
+        auto fast = OptimizationParameters::mrnf_defaults();
+        fast.apply_automatic_schedule(static_cast<size_t>(300.0f * scaler));
+        auto linear = OptimizationParameters::mrnf_defaults();
+        linear.apply_classic_mrnf_schedule_defaults(scaler);
+        linear.training_schedule = "linear";
+
+        auto params = fast;
+        params.apply_training_schedule("linear");
+        EXPECT_EQ(params.to_json(), linear.to_json());
+        params.apply_training_schedule("quick");
+        EXPECT_EQ(params.to_json(), linear.to_json());
+        params.apply_training_schedule("fast");
+        EXPECT_EQ(params.to_json(), fast.to_json());
+    }
+
+    // A run length the user chose is linear already and stays.
+    auto typed = OptimizationParameters::mrnf_defaults();
+    typed.iterations = 12'000;
+    typed.apply_training_schedule("linear");
+    EXPECT_EQ(typed.iterations, 12'000u);
+
+    // Runs that cannot be automatic keep their steps and remember the choice.
+    auto gut = OptimizationParameters::mrnf_defaults();
+    gut.gut = true;
+    gut.apply_training_schedule("fast");
+    EXPECT_EQ(gut.training_schedule, "fast");
+    EXPECT_FALSE(gut.fast_schedule);
+    EXPECT_EQ(gut.iterations, 30'000u);
+    auto mcmc = OptimizationParameters::mcmc_defaults();
+    mcmc.apply_training_schedule("fast");
+    EXPECT_FALSE(mcmc.fast_schedule);
+    EXPECT_EQ(mcmc.iterations, OptimizationParameters::mcmc_defaults().iterations);
 }

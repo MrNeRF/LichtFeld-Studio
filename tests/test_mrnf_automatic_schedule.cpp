@@ -24,11 +24,13 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -82,8 +84,8 @@ namespace {
 
     // View counts behind some lengths of the automatic schedule.
     constexpr size_t kViewsFor16k = 162;
-    constexpr size_t kViewsFor24k = 450;
-    constexpr size_t kViewsFor32k = 600;
+    constexpr size_t kViewsFor20k = 450;
+    constexpr size_t kViewsFor24k = 600;
 
     OptimizationParameters automatic_params(const size_t views) {
         auto params = OptimizationParameters::mrnf_defaults();
@@ -240,18 +242,23 @@ namespace {
 
 } // namespace
 
-TEST(MrnfAutomaticScheduleTest, IterationsGrowInProportionAbove300Views) {
+TEST(MrnfAutomaticScheduleTest, IterationsGrowSlowerThanTheViewCountAbove300Views) {
     for (const auto [views, iterations] : std::initializer_list<std::pair<size_t, size_t>>{
              {0, 16'000},
              {1, 16'000},
              {162, 16'000},
              {300, 16'000},
-             {301, 16'053},
-             {450, 24'000},
-             {600, 32'000},
-             {900, 48'000},
-             {1'000, 53'333},
-             {3'000, 160'000}}) {
+             {301, 16'000},
+             {302, 16'100},
+             {450, 20'400},
+             {600, 24'300},
+             {900, 30'900},
+             {1'000, 32'900},
+             {1'194, 36'600},
+             {1'667, 44'800},
+             {3'000, 63'700},
+             {5'603, 92'700},
+             {13'946, 160'100}}) {
         SCOPED_TRACE(views);
         EXPECT_EQ(automatic_mrnf_target_iterations(views), iterations);
         const auto params = automatic_params(views);
@@ -264,6 +271,17 @@ TEST(MrnfAutomaticScheduleTest, IterationsGrowInProportionAbove300Views) {
         EXPECT_FLOAT_EQ(params.steps_scaler, params.image_count_scaler);
         EXPECT_TRUE(params.validate().empty()) << params.validate();
     }
+
+    // More views never shorten the run, and it always ends on a multiple of 100.
+    size_t shorter = 0;
+    for (size_t views = 1; views <= 20'000; ++views) {
+        const size_t iterations = automatic_mrnf_target_iterations(views);
+        ASSERT_GE(iterations, shorter) << views;
+        ASSERT_EQ(iterations % 100, 0u) << views;
+        shorter = iterations;
+    }
+    EXPECT_EQ(automatic_mrnf_target_iterations(std::numeric_limits<size_t>::max()),
+              static_cast<size_t>(std::numeric_limits<int>::max()));
 
     // Longer runs refine less often, within limits.
     EXPECT_EQ(fast_schedule_refine_every(16'000), 125u);
@@ -296,14 +314,18 @@ TEST(MrnfAutomaticScheduleTest, EveryStepValueFollowsTheRunLength) {
 
     // Starts and warm-ups never get longer than on the classic schedule.
     const auto large = automatic_params(1'000);
-    EXPECT_EQ(large.morton_reorder_interval, 8'889u);
-    EXPECT_EQ(large.eval_steps, (std::vector<size_t>{24'000, 53'333}));
-    EXPECT_EQ(large.save_steps, std::vector<size_t>{53'333});
+    EXPECT_EQ(large.stop_refine, 29'610u);
+    EXPECT_EQ(large.grow_until_iter, 28'294u);
+    EXPECT_EQ(large.refine_every, 161u);
+    EXPECT_EQ(large.morton_reorder_interval, 5'483u);
+    EXPECT_EQ(large.eval_steps, (std::vector<size_t>{15'000, 32'900}));
+    EXPECT_EQ(large.save_steps, std::vector<size_t>{32'900});
     EXPECT_EQ(large.calibration_correction_start_iteration(), 1'000);
-    EXPECT_EQ(large.resolved_gradient_loss_start_step(53'333), 2'000);
-    EXPECT_EQ(large.resolved_ppisp_warmup_steps(53'333), 500);
-    EXPECT_EQ(large.resolved_bilateral_grid_warmup_steps(53'333), 1'000);
-    EXPECT_EQ(large.resolved_mrnf_ghost_prune_start_iter(53'333), 3'000);
+    EXPECT_EQ(large.resolved_gradient_loss_start_step(32'900), 2'000);
+    EXPECT_EQ(large.resolved_ppisp_warmup_steps(32'900), 500);
+    EXPECT_EQ(large.resolved_bilateral_grid_warmup_steps(32'900), 1'000);
+    EXPECT_EQ(large.resolved_mrnf_ghost_prune_start_iter(32'900), 3'000);
+    EXPECT_EQ(large.resolved_ppisp_controller_activation_step(32'900), 27'965);
 
     for (const auto& classic : {OptimizationParameters::mrnf_defaults(), OptimizationParameters::mcmc_defaults(),
                                 OptimizationParameters::igs_plus_defaults()}) {
@@ -372,7 +394,7 @@ TEST(MrnfAutomaticScheduleTest, TheMarkerIsStoredOnlyWhenSet) {
     EXPECT_FALSE(classic.to_json().contains("fast_schedule"));
     EXPECT_FALSE(OptimizationParameters::from_json(classic.to_json()).fast_schedule);
 
-    const auto automatic = automatic_params(kViewsFor32k);
+    const auto automatic = automatic_params(kViewsFor24k);
     const auto json = automatic.to_json();
     ASSERT_TRUE(json.contains("fast_schedule"));
     EXPECT_EQ(json.at("fast_schedule"), true);
@@ -410,11 +432,11 @@ TEST(MrnfAutomaticScheduleTest, ARunWithoutStepValuesIsAutomatic) {
         EXPECT_TRUE(small.fast_schedule);
         EXPECT_EQ(small.iterations, 16'000u);
         EXPECT_EQ(small.stop_refine, 14'400u);
-        const auto large = opened_in_app(*params, kViewsFor32k);
+        const auto large = opened_in_app(*params, kViewsFor24k);
         EXPECT_TRUE(large.fast_schedule);
-        EXPECT_EQ(large.iterations, 32'000u);
-        EXPECT_EQ(large.stop_refine, 28'800u);
-        EXPECT_EQ(large.refine_every, 159u);
+        EXPECT_EQ(large.iterations, 24'300u);
+        EXPECT_EQ(large.stop_refine, 21'870u);
+        EXPECT_EQ(large.refine_every, 145u);
     }
 }
 
@@ -436,8 +458,10 @@ TEST(MrnfAutomaticScheduleTest, AnyStepValueFromTheUserGivesTheClassicSchedule) 
         EXPECT_TRUE(steps_are_pinned(*params));
         EXPECT_EQ(params->optimization.iterations, iterations);
         EXPECT_FALSE(params->optimization.fast_schedule);
+        EXPECT_EQ(params->optimization.training_schedule, "linear");
         const auto opened = opened_in_app(*params, kViewsFor16k);
         EXPECT_FALSE(opened.fast_schedule);
+        EXPECT_EQ(opened.training_schedule, "linear");
         EXPECT_EQ(opened.iterations, iterations);
         EXPECT_EQ(opened.fast_lr_compression(), 1.0f);
     }
@@ -474,17 +498,19 @@ TEST(MrnfAutomaticScheduleTest, AnyStepValueFromTheUserGivesTheClassicSchedule) 
     }
 
     // --iter also ends the automatic schedule of a config file that an automatic run saved.
-    auto file = automatic_params(kViewsFor32k);
+    auto file = automatic_params(kViewsFor24k);
     file.remove_step_scaling(); // files hold unscaled steps
     const auto saved = file.to_json();
     const auto as_saved = parse_cli_with_config(saved);
     ASSERT_TRUE(as_saved);
     EXPECT_TRUE(as_saved->optimization.fast_schedule);
-    EXPECT_EQ(as_saved->optimization.iterations, 32'000u);
-    EXPECT_EQ(as_saved->optimization.stop_refine, 28'800u);
+    EXPECT_EQ(as_saved->optimization.training_schedule, "fast");
+    EXPECT_EQ(as_saved->optimization.iterations, 24'300u);
+    EXPECT_EQ(as_saved->optimization.stop_refine, 21'870u);
     const auto pinned = parse_cli_with_config(saved, {"-i", "20000"});
     ASSERT_TRUE(pinned);
     EXPECT_FALSE(pinned->optimization.fast_schedule);
+    EXPECT_EQ(pinned->optimization.training_schedule, "linear");
     EXPECT_EQ(pinned->optimization.iterations, 20'000u);
     EXPECT_EQ(pinned->optimization.stop_refine, defaults.stop_refine);
     EXPECT_EQ(pinned->optimization.refine_every, defaults.refine_every);
@@ -497,8 +523,119 @@ TEST(MrnfAutomaticScheduleTest, AnyStepValueFromTheUserGivesTheClassicSchedule) 
     manager.modifyActiveParams([](OptimizationParameters& active) { active.iterations = 20'000; });
     const auto typed = manager.copyActiveParams();
     EXPECT_FALSE(typed.fast_schedule);
+    EXPECT_EQ(typed.training_schedule, "linear");
     EXPECT_EQ(typed.iterations, 20'000u);
     EXPECT_EQ(typed.stop_refine, defaults.stop_refine);
+}
+
+TEST(MrnfAutomaticScheduleTest, TheScheduleFlagSelectsTheSteps) {
+    for (const auto& flags : std::vector<std::vector<std::string>>{{"--schedule", "fast"},
+                                                                   {"--schedule", "auto"},
+                                                                   {"--schedule", "default"},
+                                                                   {"--training-schedule", "fast"}}) {
+        SCOPED_TRACE(std::format("{} {}", flags[0], flags[1]));
+        const auto params = parse_cli(flags);
+        ASSERT_TRUE(params);
+        EXPECT_FALSE(steps_are_pinned(*params));
+        EXPECT_TRUE(params->overrides.has_optimization_key("training_schedule"));
+        EXPECT_EQ(params->optimization.training_schedule, "fast");
+        for (const auto [views, iterations] :
+             std::initializer_list<std::pair<size_t, size_t>>{{kViewsFor16k, 16'000}, {kViewsFor24k, 24'300}}) {
+            const auto opened = opened_in_app(*params, views);
+            EXPECT_EQ(opened.training_schedule, "fast");
+            EXPECT_TRUE(opened.fast_schedule);
+            EXPECT_EQ(opened.iterations, iterations);
+        }
+    }
+
+    for (const auto& flags : std::vector<std::vector<std::string>>{{"--schedule", "linear"},
+                                                                   {"--schedule", "classic"},
+                                                                   {"--training-schedule", "linear"}}) {
+        SCOPED_TRACE(std::format("{} {}", flags[0], flags[1]));
+        const auto params = parse_cli(flags);
+        ASSERT_TRUE(params);
+        EXPECT_FALSE(steps_are_pinned(*params)) << "the linear run still follows the view count";
+        EXPECT_EQ(params->optimization.training_schedule, "linear");
+        EXPECT_FALSE(params->optimization.fast_schedule);
+        for (const auto [views, scaler] :
+             std::initializer_list<std::pair<size_t, float>>{{kViewsFor16k, 1.0f}, {kViewsFor24k, 2.0f}}) {
+            auto expected = OptimizationParameters::mrnf_defaults();
+            expected.apply_classic_mrnf_schedule_defaults(scaler);
+            const auto opened = opened_in_app(*params, views);
+            EXPECT_EQ(opened.training_schedule, "linear");
+            EXPECT_EQ(capture_step_schedule(opened), capture_step_schedule(expected));
+            EXPECT_EQ(opened.fast_lr_compression(), 1.0f);
+        }
+    }
+
+    // Linear goes together with a run length.
+    const auto typed = parse_cli({"--schedule", "linear", "-i", "20000"});
+    ASSERT_TRUE(typed);
+    EXPECT_EQ(typed->optimization.training_schedule, "linear");
+    EXPECT_EQ(typed->optimization.iterations, 20'000u);
+    EXPECT_EQ(opened_in_app(*typed, kViewsFor24k).iterations, 20'000u);
+
+    // It also ends the automatic schedule of a config file that an automatic run saved.
+    auto file = automatic_params(kViewsFor24k);
+    file.remove_step_scaling();
+    const auto linear = parse_cli_with_config(file.to_json(), {"--schedule", "linear"});
+    ASSERT_TRUE(linear);
+    EXPECT_EQ(linear->optimization.training_schedule, "linear");
+    EXPECT_FALSE(linear->optimization.fast_schedule);
+    EXPECT_EQ(capture_step_schedule(linear->optimization),
+              capture_step_schedule(OptimizationParameters::mrnf_defaults()));
+}
+
+TEST(MrnfAutomaticScheduleTest, TheScheduleFlagRejectsUnknownNamesAndFixedRunLengths) {
+    const auto error = [](const std::vector<std::string>& flags) {
+        std::vector<const char*> argv{"LichtFeld-Studio", "-d", "/tmp/dataset", "-o", "/tmp/out"};
+        for (const auto& flag : flags)
+            argv.push_back(flag.c_str());
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+        EXPECT_FALSE(parsed.has_value());
+        return parsed ? std::string{} : parsed.error();
+    };
+    for (const char* const name : {"quick", "Fast", "30000", ""}) {
+        SCOPED_TRACE(name);
+        const auto message = error({"--schedule", name});
+        EXPECT_NE(message.find("'fast'"), std::string::npos) << message;
+        EXPECT_NE(message.find("'linear'"), std::string::npos) << message;
+    }
+    for (const auto& length : std::vector<std::vector<std::string>>{
+             {"-i", "20000"},
+             {"--iter", "30000"},
+             {"--steps-scaler", "2"}}) {
+        SCOPED_TRACE(length[0]);
+        for (const char* const name : {"fast", "auto"}) {
+            const auto message = error({"--schedule", name, length[0], length[1]});
+            EXPECT_NE(message.find("--schedule fast cannot be combined with --iter or --steps-scaler"), std::string::npos)
+                << message;
+            EXPECT_NE(message.find("--schedule linear"), std::string::npos) << message;
+        }
+    }
+}
+
+TEST(MrnfAutomaticScheduleTest, AResumedRunChangesItsScheduleOnlyWhenAsked) {
+    const auto resumed = [](const OptimizationParameters& saved, const std::vector<std::string>& flags) {
+        const auto cli = parse_cli(flags);
+        TrainingParameters run;
+        run.optimization = OptimizationParameters::from_json(saved.to_json());
+        if (cli)
+            apply_explicit_training_overrides(run, cli->overrides);
+        return run.optimization;
+    };
+    const auto fast = automatic_params(kViewsFor24k);
+    auto linear = OptimizationParameters::mrnf_defaults();
+    linear.apply_classic_mrnf_schedule_defaults(2.0f);
+    linear.training_schedule = "linear";
+
+    EXPECT_EQ(resumed(fast, {}).to_json(), fast.to_json());
+    EXPECT_EQ(resumed(fast, {"--schedule", "fast"}).to_json(), fast.to_json());
+    EXPECT_EQ(resumed(linear, {}).to_json(), linear.to_json());
+    EXPECT_EQ(resumed(linear, {"--schedule", "linear"}).to_json(), linear.to_json());
+    // Either way the steps belong to the views of the saved run.
+    EXPECT_EQ(resumed(fast, {"--schedule", "linear"}).to_json(), linear.to_json());
+    EXPECT_EQ(resumed(linear, {"--schedule", "fast"}).to_json(), fast.to_json());
 }
 
 TEST(MrnfAutomaticScheduleTest, LargeCapturesKeepPersistentGrowth) {
@@ -526,12 +663,13 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
     const double classic_integral = cumulative_decay_integral(classic, strategy.refine_rate_scale());
 
     // Fewer or more refinements than the classic run, each with a rate that makes up for it.
-    for (const size_t views : {kViewsFor16k, size_t{375}, kViewsFor32k, size_t{900}, size_t{1'200}}) {
+    for (const size_t views : {kViewsFor16k, size_t{375}, kViewsFor24k, size_t{900}, size_t{1'200},
+                               size_t{5'603}, size_t{13'946}}) {
         auto params = classic;
         params.apply_automatic_schedule(views);
         strategy.set_optimization_params(params);
         const double scale = strategy.refine_rate_scale();
-        EXPECT_GE(scale, 0.55) << views;
+        EXPECT_GE(scale, 0.15) << views;
         EXPECT_LE(scale, 1.50) << views;
         EXPECT_NEAR(cumulative_decay_integral(params, scale), classic_integral, 0.06 * classic_integral) << views;
     }
@@ -654,10 +792,23 @@ TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRa
              {1, 1.5f},
              {kViewsFor16k, 1.5f},
              {375, 1.5f},
-             {kViewsFor24k, 1.25f},
-             {kViewsFor32k, 1.0f},
-             {3'000, 1.0f}})
+             {kViewsFor20k, 1.5f},
+             {kViewsFor24k, 1.5f},
+             {3'000, 1.5f},
+             {13'946, 1.5f}})
         EXPECT_FLOAT_EQ(automatic_params(views).fast_lr_compression(), expected) << views;
+    // It compares with the classic run on the same views: 30,000 steps up to 300 views, 60,000 on 600.
+    for (const auto [views, iterations, expected] : std::initializer_list<std::tuple<size_t, size_t, float>>{
+             {kViewsFor16k, 24'000, 1.25f},
+             {kViewsFor16k, 30'000, 1.0f},
+             {kViewsFor16k, 48'000, 1.0f},
+             {kViewsFor24k, 30'000, 1.5f},
+             {kViewsFor24k, 48'000, 1.25f},
+             {kViewsFor24k, 60'000, 1.0f}}) {
+        auto longer = automatic_params(views);
+        longer.iterations = iterations;
+        EXPECT_FLOAT_EQ(longer.fast_lr_compression(), expected) << views << ' ' << iterations;
+    }
 
     const auto automatic = automatic_params(kViewsFor16k);
     auto same_steps_classic = automatic;
@@ -708,14 +859,18 @@ TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRa
 }
 
 TEST(MrnfAutomaticScheduleTest, RateBoostsHoldInSetupAndLateAnneal) {
-    for (const auto [views, boost] : std::initializer_list<std::pair<size_t, double>>{
-             {kViewsFor16k, 1.5},
-             {kViewsFor24k, 1.25},
-             {kViewsFor32k, 1.0}}) {
-        SCOPED_TRACE(views);
-        const auto params = rate_test_params(views, true);
+    // The boost shrinks when a run is longer than the schedule asks for.
+    for (const auto [views, iterations, boost] : std::initializer_list<std::tuple<size_t, size_t, double>>{
+             {kViewsFor16k, 16'000, 1.5},
+             {kViewsFor24k, 24'300, 1.5},
+             {kViewsFor24k, 48'000, 1.25},
+             {kViewsFor24k, 60'000, 1.0}}) {
+        SCOPED_TRACE(iterations);
+        auto params = rate_test_params(views, true);
+        params.iterations = iterations;
         const auto rates = schedule_rates(params);
-        const auto classic_params = rate_test_params(views, false);
+        auto classic_params = rate_test_params(views, false);
+        classic_params.iterations = iterations;
         const auto classic = schedule_rates(classic_params);
         for (const auto& [type, stored_rate] : std::initializer_list<std::pair<ParamType, double>>{
                  {ParamType::ShN, params.shs_lr / 20.0f},

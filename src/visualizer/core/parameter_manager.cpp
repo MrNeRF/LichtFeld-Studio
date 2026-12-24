@@ -670,8 +670,49 @@ namespace lfs::vis {
         if (!mrnf_current_.fast_schedule)
             return;
         mrnf_current_ = classicSchedule(mrnf_current_);
+        mrnf_current_.training_schedule = std::string(core::param::kTrainingScheduleLinear);
         bumpScheduleRevision();
         markDirty();
+    }
+
+    void ParameterManager::setTrainingSchedule(const std::string_view schedule) {
+        const auto canonical = core::param::canonical_training_schedule_name(schedule);
+        if (canonical.empty() || runInProgress())
+            return;
+        {
+            std::lock_guard lock(params_mutex_);
+            if (!core::param::is_mrnf_strategy(active_strategy_))
+                return;
+            applyTrainingScheduleLocked(canonical);
+            bumpScheduleRevision();
+            markDirty();
+        }
+        requestScheduleReconciliation();
+    }
+
+    void ParameterManager::applyTrainingScheduleLocked(const std::string_view schedule) {
+        const auto canonical = core::param::canonical_training_schedule_name(schedule);
+        if (canonical.empty())
+            return;
+        auto& params = mrnf_current_;
+        params.training_schedule = std::string(canonical);
+        if (canonical == core::param::kTrainingScheduleLinear) {
+            if (params.fast_schedule)
+                params = classicSchedule(params);
+            return;
+        }
+        mrnf_steps_pinned_ = false;
+        if (cli_step_locked_strategy_ == core::param::kStrategyMRNF)
+            cli_step_locked_strategy_.reset();
+        // Clips train on the classic schedule, so the choice waits for the next still dataset.
+        if (!params.supports_automatic_schedule() || params.fast_schedule || !temporal_auto_dataset_.empty())
+            return;
+        const size_t views = core::param::views_for_image_count_scaler(params.image_count_scaler);
+        // Edits move along with the default steps, but nothing carries over from a typed run length.
+        if (params.iterations == unedited_classic(params).iterations)
+            apply_automatic_schedule_to_params(params, views);
+        else
+            params.apply_automatic_schedule(views);
     }
 
     void ParameterManager::releaseImportedSteps() {
@@ -688,7 +729,8 @@ namespace lfs::vis {
         classic.apply_classic_mrnf_schedule_defaults(before.image_count_scaler);
         carry_step_edits(edited, before, classic, 1.0);
         edited = std::move(classic);
-        mrnf_steps_pinned_ = true; // The classic default is a choice too when someone types it.
+        // The classic default is a choice too when someone types it.
+        edited.training_schedule = std::string(core::param::kTrainingScheduleLinear);
     }
 
     bool ParameterManager::isCliStepLocked(const std::string_view strategy) const {
@@ -729,12 +771,14 @@ namespace lfs::vis {
     }
 
     ParameterManager::StepScheduleState ParameterManager::captureStepScheduleStateLocked() const {
+        // Undo brings back the schedule choice along with its steps.
+        const auto capture = [](const OptimizationParameters& params) {
+            auto fields = core::param::capture_step_schedule(params);
+            fields["training_schedule"] = params.training_schedule;
+            return fields;
+        };
         return StepScheduleState{
-            .schedules = {
-                core::param::capture_step_schedule(mcmc_current_),
-                core::param::capture_step_schedule(mrnf_current_),
-                core::param::capture_step_schedule(igs_current_),
-            },
+            .schedules = {capture(mcmc_current_), capture(mrnf_current_), capture(igs_current_)},
             .temporal_auto = temporal_auto_,
         };
     }
@@ -755,6 +799,7 @@ namespace lfs::vis {
         try {
             for (size_t i = 0; i < candidates.size(); ++i) {
                 core::param::restore_step_schedule(candidates[i], target.schedules[i]);
+                target.schedules[i].at("training_schedule").get_to(candidates[i].training_schedule);
                 if (!candidates[i].validate().empty())
                     return std::nullopt;
             }
@@ -892,7 +937,11 @@ namespace lfs::vis {
                     state.source.reset();
                 }
                 bool scaled = false;
-                if (params.supports_automatic_schedule() &&
+                const bool wants_fast =
+                    params.supports_automatic_schedule() &&
+                    core::param::canonical_training_schedule_name(params.training_schedule) ==
+                        core::param::kTrainingScheduleFast;
+                if (wants_fast &&
                     (params.fast_schedule || (!prepared.mrnf_steps_pinned_ && has_default_iterations(params)))) {
                     scaled = apply_automatic_schedule_to_params(params, image_count);
                 } else {
@@ -901,7 +950,7 @@ namespace lfs::vis {
                         scaled = true;
                     }
                     // Scaling turns a disabled factor into a normal one, which must not look like the default next time.
-                    if (params.supports_automatic_schedule() && params.steps_scaler <= 0.0f)
+                    if (wants_fast && params.steps_scaler <= 0.0f)
                         prepared.mrnf_steps_pinned_ = true;
                     scaled = apply_scaler_to_params(params, new_scaler) || scaled;
                 }

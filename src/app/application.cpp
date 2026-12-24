@@ -1057,7 +1057,8 @@ namespace lfs::app {
             responder.join();
         }
 
-        // Gives a new MRNF run the automatic schedule, unless the user set a step value or the classic run is no longer.
+        // Sets the steps of a new MRNF run for its view count, on the fast or the linear schedule, unless the user set a
+        // step value.
         void resolveHeadlessSchedule(core::param::TrainingParameters& params, const core::Scene& scene) {
             auto& opt = params.optimization;
             if (!opt.supports_automatic_schedule()) {
@@ -1065,13 +1066,35 @@ namespace lfs::app {
                     opt.apply_classic_mrnf_schedule_defaults();
                 return;
             }
-            if (params.cli_step_values_set || core::param::has_explicit_steps(params.overrides))
+            const bool linear = core::param::canonical_training_schedule_name(opt.training_schedule) ==
+                                core::param::kTrainingScheduleLinear;
+            if (params.cli_step_values_set || core::param::has_explicit_steps(params.overrides)) {
+                if (!linear && !opt.fast_schedule && params.overrides.has_optimization_key("training_schedule"))
+                    LOG_WARN("The fast schedule was requested, but the given step values replace it: training {} iterations",
+                             opt.iterations);
                 return;
+            }
             const size_t views = scene.getActiveTrainingViewCount(opt.undistort);
-            if (views == 0 || core::param::automatic_mrnf_target_iterations(views) >= opt.iterations)
+            if (views == 0)
                 return;
+            if (linear) {
+                if (opt.fast_schedule)
+                    opt.apply_classic_mrnf_schedule_defaults();
+                const float scaler = core::param::image_count_scaler_for_views(views);
+                // A project already holds the steps for the views it was saved with, so only the difference applies.
+                const float previous = opt.steps_scaler > 0.0f ? opt.image_count_scaler : 1.0f;
+                if (scaler != previous) {
+                    const float user_scaler = opt.steps_scaler > 0.0f ? opt.steps_scaler / previous : 1.0f;
+                    opt.scale_steps(scaler / previous);
+                    opt.image_count_scaler = scaler;
+                    opt.steps_scaler = user_scaler * scaler;
+                    LOG_INFO("Linear MRNF schedule for {} training views: {} iterations (scaler {:.2f})",
+                             views, opt.iterations, scaler);
+                }
+                return;
+            }
             opt.apply_automatic_schedule(views, &params.overrides);
-            LOG_INFO("Automatic MRNF schedule for {} training views: {} iterations, refinement every {} steps until {}",
+            LOG_INFO("Fast MRNF schedule for {} training views: {} iterations, refinement every {} steps until {}",
                      views, opt.iterations, opt.refine_every, opt.stop_refine);
         }
 

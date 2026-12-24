@@ -144,6 +144,14 @@
           <option value="lidar" data-tooltip="training.tooltip.opt.training_profile.lidar">{{label_training_profile_lidar}}</option>
         </select>
       </div>
+      <div class="setting-row" data-tooltip="training.tooltip.training_schedule"
+           data-if="!pv_search_active && show_training_schedule">
+        <span class="prop-label">{{label_training_schedule}}</span>
+        <select data-value="training_schedule">
+          <option value="fast" data-tooltip="training.tooltip.opt.training_schedule.fast">{{label_training_schedule_fast}}</option>
+          <option value="linear" data-tooltip="training.tooltip.opt.training_schedule.linear">{{label_training_schedule_linear}}</option>
+        </select>
+      </div>
       <div class="setting-row"
            data-for="row : pv_basic_struct_rows"
            data-attr-data-tooltip="row.tooltip_key">

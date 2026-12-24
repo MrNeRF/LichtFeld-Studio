@@ -140,6 +140,7 @@ BESPOKE_OR_HIDDEN = {
     "init_opacity": "scrub slider",
     "depth_loss_mode": "bespoke fixed-value string select",
     "training_profile": "bespoke profile preset select",
+    "training_schedule": "bespoke schedule preset select",
     "strategy": "strategy conflict-confirmation select",
     "ppisp_controller_activation_step": "derived -1 schedule semantics",
     "bg_modulation": "legacy mirror controlled by bg_mode",

@@ -957,6 +957,7 @@
       "steps_scaler": "step-based training settings をまとめてスケールします。Auto mode では有効な training image 1 枚あたり約 100 iteration、最小 30,000 iteration を使います。 時系列データセットの自動設定では、有効な撮影時刻ごとに 100 回、合計で最低 6,000 回反復します。",
       "densify_vram": "VRAMが尽きるまでに高密度化がどこまで増やせるかを、リファインごとに測定します。バーは現在のガウシアン数と収まる最大数を比べます。学習ステップとリファインのために、常に一部のVRAMを空けておきます。",
       "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "training_schedule": "MRNF の学習イテレーション数とリファインのタイミングを選択します。「高速」のイテレーション数は「リニア」の約半分です。SfM プロファイルで、GUT と LiDAR 事前情報を使わない場合に選択できます。",
       "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
       "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
       "export_sky_shell": "学習した天空球を独立したガウシアンシェルとして書き出します。",
@@ -1004,9 +1005,13 @@
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
     "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
     "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "tooltip.opt.training_schedule.fast": "高速: 学習画像 300 枚までは 16,000 イテレーション、それを超えると枚数に比例して増えます。リファインと学習率は短い学習に合わせて調整されます",
+    "tooltip.opt.training_schedule.linear": "リニア: 学習画像 1 枚あたり 100 イテレーション、最小 30,000 イテレーションの従来のスケジュールです",
     "options.depth_loss.metric": "Metric (meters)",
     "options.training_profile.sfm": "SfM",
-    "options.training_profile.lidar": "LiDAR"
+    "options.training_profile.lidar": "LiDAR",
+    "options.training_schedule.fast": "高速",
+    "options.training_schedule.linear": "リニア"
   },
   "rendering": "レンダリング",
   "scene": {
@@ -2314,6 +2319,7 @@
     "ppisp_enable_controller": "コントローラー有効化:",
     "disabled": "無効",
     "training_profile": "Profile:",
+    "training_schedule": "スケジュール:",
     "use_lidar_priors": "  LiDAR GPU Priors:",
     "lidar_solid_field": "  LiDAR Solid Field:",
     "lidar_solid_opacity": "  LiDAR Solid Opacity:",

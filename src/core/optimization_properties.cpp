@@ -523,6 +523,13 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.training_profile")
             .flags(PROP_NEEDS_RESTART)
             .all_strategies()
+            .string_prop(&OptimizationParameters::training_schedule,
+                         "training_schedule", "Training Schedule", d.training_schedule,
+                         "Training schedule preset: fast (16k + sublinear scaling) or linear (classic 30k, 10k per 100 images)")
+            .locale("training_params.training_schedule")
+            .tooltip("training.tooltip.training_schedule")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
             .bool_prop(&OptimizationParameters::flat_init,
                        "flat_init", "Flat Surfel Init", d.flat_init,
                        "Initialize Gaussians as flat surfels aligned to point-cloud surface normals")

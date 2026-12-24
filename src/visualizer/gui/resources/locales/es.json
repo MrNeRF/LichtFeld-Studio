@@ -957,6 +957,7 @@
       "steps_scaler": "Escala conjuntamente ajustes de entrenamiento basados en pasos. Auto usa unas 100 iteraciones por imagen activa, con un mínimo de 30.000 iteraciones. Para conjuntos de datos temporales, el modo automático usa 100 iteraciones por instante de captura activo, con un mínimo de 6000.",
       "densify_vram": "Cuánto puede crecer aún la densificación antes de quedarse sin VRAM, medido en cada refinamiento. La barra compara las gaussianas actuales con el máximo que cabe. Siempre queda algo de VRAM libre para los pasos de entrenamiento y los refinamientos.",
       "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "training_schedule": "Define cuántas iteraciones entrena MRNF y cuándo refina. Rápida usa aproximadamente la mitad de iteraciones que Lineal. Disponible con el perfil SfM, sin GUT ni priors LiDAR.",
       "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
       "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
       "export_sky_shell": "Exporta la esfera celeste aprendida como una envolvente gaussiana independiente.",
@@ -1004,9 +1005,13 @@
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
     "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
     "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "tooltip.opt.training_schedule.fast": "Rápida: 16.000 iteraciones para hasta 300 imágenes de entrenamiento y proporcionalmente más a partir de ahí. El refinamiento y las tasas de aprendizaje están ajustados a la ejecución más corta",
+    "tooltip.opt.training_schedule.linear": "Lineal: la planificación clásica, con 100 iteraciones por imagen de entrenamiento y un mínimo de 30.000",
     "options.depth_loss.metric": "Metric (meters)",
     "options.training_profile.sfm": "SfM",
-    "options.training_profile.lidar": "LiDAR"
+    "options.training_profile.lidar": "LiDAR",
+    "options.training_schedule.fast": "Rápida",
+    "options.training_schedule.linear": "Lineal"
   },
   "rendering": "Renderizado",
   "scene": {
@@ -2314,6 +2319,7 @@
     "ppisp_enable_controller": "Activar Controlador:",
     "disabled": "Desactivado",
     "training_profile": "Profile:",
+    "training_schedule": "Planificación:",
     "use_lidar_priors": "  LiDAR GPU Priors:",
     "lidar_solid_field": "  LiDAR Solid Field:",
     "lidar_solid_opacity": "  LiDAR Solid Opacity:",

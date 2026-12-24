@@ -957,6 +957,7 @@
       "steps_scaler": "一起缩放基于 step 的训练设置。Auto 模式按每张有效训练图像约 100 次迭代，最低 30,000 次迭代。 对于时序数据集，自动模式为每个不同的有效采集时刻分配 100 次迭代，总数至少为 6,000 次。",
       "densify_vram": "在显存耗尽之前密度化还能增长多少，每次细化时测量。进度条把当前高斯数量与能容纳的最大数量进行比较。始终会为训练步骤和细化保留一部分空闲显存。",
       "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "training_schedule": "选择 MRNF 的训练迭代次数和细化时机。“快速”的迭代次数约为“线性”的一半。适用于 SfM 配置，且未启用 GUT 和 LiDAR 先验。",
       "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
       "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
       "export_sky_shell": "将学习得到的天空球导出为独立的高斯球壳。",
@@ -1004,9 +1005,13 @@
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
     "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
     "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "tooltip.opt.training_schedule.fast": "快速：不超过 300 张训练图像时迭代 16,000 次，超过后按图像数量成比例增加。细化和学习率已针对较短的训练进行调整",
+    "tooltip.opt.training_schedule.linear": "线性：经典计划，每张训练图像迭代 100 次，最少 30,000 次",
     "options.depth_loss.metric": "Metric (meters)",
     "options.training_profile.sfm": "SfM",
-    "options.training_profile.lidar": "LiDAR"
+    "options.training_profile.lidar": "LiDAR",
+    "options.training_schedule.fast": "快速",
+    "options.training_schedule.linear": "线性"
   },
   "rendering": "渲染",
   "scene": {
@@ -2314,6 +2319,7 @@
     "ppisp_enable_controller": "启用控制器:",
     "disabled": "已禁用",
     "training_profile": "Profile:",
+    "training_schedule": "训练计划:",
     "use_lidar_priors": "  LiDAR GPU Priors:",
     "lidar_solid_field": "  LiDAR Solid Field:",
     "lidar_solid_opacity": "  LiDAR Solid Opacity:",

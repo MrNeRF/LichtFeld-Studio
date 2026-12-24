@@ -575,6 +575,39 @@ namespace {
         EXPECT_EQ(reopened.mrnf_current.iterations, 30'000u);
     }
 
+    TEST(ProjectChapterTest, TheScheduleChoiceRoundTripsAndOlderProjectsStayLinear) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.mrnf_session.apply_automatic_schedule(600);
+        snapshot.mrnf_current = snapshot.mrnf_session;
+        snapshot.mrnf_current.apply_training_schedule("linear");
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto saved = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto restored = require_result(saved.snapshot());
+        EXPECT_EQ(restored.mrnf_session.training_schedule, "fast");
+        EXPECT_EQ(restored.mrnf_session.iterations, 24'300u);
+        EXPECT_EQ(restored.mrnf_current.training_schedule, "linear");
+        EXPECT_FALSE(restored.mrnf_current.fast_schedule);
+        EXPECT_EQ(restored.mrnf_current.iterations, 60'000u);
+
+        // Projects saved by versions up to 0.5.5 hold neither the choice nor the marker.
+        snapshot.mrnf_session = snapshot.mrnf_current =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        ASSERT_EQ(snapshot.mrnf_current.training_schedule, "fast");
+        ASSERT_TRUE(saved.set_snapshot(snapshot));
+        for (const auto* const path : {"presets.mrnf.session", "presets.mrnf.current", "presets.mcmc.current"}) {
+            EXPECT_TRUE(require_result(saved.dom().remove(std::format("{}.training_schedule", path)))) << path;
+            EXPECT_FALSE(saved.dom().get_json(std::format("{}.fast_schedule", path)).has_value()) << path;
+        }
+        const auto older_chapter = require_result(ParametersChapter::from_bytes(saved.to_bytes()));
+        restored = require_result(older_chapter.snapshot());
+        for (const auto* const preset : {&restored.mrnf_session, &restored.mrnf_current, &restored.mcmc_current}) {
+            EXPECT_EQ(preset->training_schedule, "linear") << preset->strategy;
+            EXPECT_FALSE(preset->fast_schedule) << preset->strategy;
+            EXPECT_EQ(preset->iterations, 30'000u) << preset->strategy;
+        }
+    }
+
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
         ParametersChapter chapter;
         auto snapshot = parameter_snapshot();

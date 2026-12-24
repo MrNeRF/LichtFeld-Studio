@@ -957,6 +957,7 @@
       "steps_scaler": "Schaalt step-gebaseerde trainingsinstellingen samen. Auto-modus gebruikt ongeveer 100 iteraties per actieve trainingsafbeelding, met een minimum van 30.000 iteraties. Bij temporele datasets gebruikt de automatische modus 100 iteraties per actief opnametijdstip, met een minimum van 6.000.",
       "densify_vram": "Hoe ver de verdichting nog kan groeien voordat het VRAM op is, gemeten bij elke verfijning. De balk vergelijkt de huidige Gaussians met het maximum dat past. Er blijft altijd wat VRAM vrij voor trainingsstappen en verfijningen.",
       "training_profile": "Selects the training profile preset (SfM vs LiDAR). LiDAR initializes flat surfels along LiDAR normals, enforces surface flatness during training, and uses GPU-projected metric LiDAR depth and normal supervision.",
+      "training_schedule": "Bepaalt hoeveel iteraties MRNF traint en wanneer het verfijnt. Snel gebruikt ongeveer half zoveel iteraties als Lineair. Beschikbaar met het SfM-profiel, zonder GUT of LiDAR-priors.",
       "use_lidar_priors": "Projects metric depth and surface normal priors directly on the GPU from the seed LiDAR point cloud instead of loading disk depth/normal sidecars.",
       "lidar_solid_field": "Builds an analytic LiDAR solid field for foreground/sky separation and planar dropout bridging.",
       "export_sky_shell": "Exporteert de geleerde hemelbol als een afzonderlijke schil van Gaussische elementen.",
@@ -1004,9 +1005,13 @@
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
     "tooltip.opt.training_profile.sfm": "Standard SfM / photo-based 3D Gaussian Splatting defaults",
     "tooltip.opt.training_profile.lidar": "LiDAR: initializes flat surfels aligned to LiDAR surface normals, enforces surface flatness during training, and supervises metric LiDAR depth and normals on GPU",
+    "tooltip.opt.training_schedule.fast": "Snel: 16.000 iteraties voor maximaal 300 trainingsafbeeldingen, daarboven naar verhouding meer. Verfijning en leersnelheden zijn afgestemd op de kortere training",
+    "tooltip.opt.training_schedule.linear": "Lineair: het klassieke schema met 100 iteraties per trainingsafbeelding en een minimum van 30.000",
     "options.depth_loss.metric": "Metric (meters)",
     "options.training_profile.sfm": "SfM",
-    "options.training_profile.lidar": "LiDAR"
+    "options.training_profile.lidar": "LiDAR",
+    "options.training_schedule.fast": "Snel",
+    "options.training_schedule.linear": "Lineair"
   },
   "rendering": "Renderen",
   "scene": {
@@ -2314,6 +2319,7 @@
     "ppisp_enable_controller": "Controller inschakelen:",
     "disabled": "Uitgeschakeld",
     "training_profile": "Profile:",
+    "training_schedule": "Schema:",
     "use_lidar_priors": "  LiDAR GPU Priors:",
     "lidar_solid_field": "  LiDAR Solid Field:",
     "lidar_solid_opacity": "  LiDAR Solid Opacity:",

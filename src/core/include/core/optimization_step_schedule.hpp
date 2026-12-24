@@ -38,9 +38,12 @@ namespace lfs::core::param {
     [[nodiscard]] LFS_CORE_API bool valid_temporal_step_source(std::string_view strategy, const nlohmann::json& fields);
 
     // The automatic schedule of MRNF, which trains a run whose steps the user left alone.
-    inline constexpr size_t kAutomaticMrnfBaseIterations = 16000; // Up to 300 training views, in proportion above
-    inline constexpr float kAutomaticMrnfLrBoostCap = 1.5f;       // Limit of OptimizationParameters::fast_lr_compression()
-    inline constexpr float kAutomaticMrnfGrowBoost = 1.5f;        // Growth per refinement relative to the classic schedule
+    // Up to 300 training views. Above, the run grows slower than the view count, with (views / 300)^kAutomaticMrnfScaleExponent.
+    inline constexpr size_t kAutomaticMrnfBaseIterations = 16000;
+    inline constexpr double kAutomaticMrnfScaleExponent = 0.60;
+    inline constexpr size_t kAutomaticMrnfStepQuantum = 100; // Runs above 300 views end on a multiple of this
+    inline constexpr float kAutomaticMrnfLrBoostCap = 1.5f;  // Limit of OptimizationParameters::fast_lr_compression()
+    inline constexpr float kAutomaticMrnfGrowBoost = 1.5f;   // Growth per refinement relative to the classic schedule
 
     // Step factor of a dataset: 1 up to 300 training views, views / 300 above.
     [[nodiscard]] LFS_CORE_API float image_count_scaler_for_views(size_t num_train_views) noexcept;

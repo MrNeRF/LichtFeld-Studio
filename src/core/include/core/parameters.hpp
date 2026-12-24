@@ -225,6 +225,24 @@ namespace lfs::core {
             return !canonical_training_profile_name(profile).empty();
         }
 
+        inline constexpr std::string_view kTrainingScheduleFast = "fast";
+        inline constexpr std::string_view kTrainingScheduleLinear = "linear";
+        inline constexpr std::string_view kTrainingScheduleDefault = kTrainingScheduleFast;
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            if (schedule.empty() || schedule == kTrainingScheduleFast || schedule == "default" || schedule == "auto")
+                return kTrainingScheduleFast;
+            if (schedule == kTrainingScheduleLinear || schedule == "classic")
+                return kTrainingScheduleLinear;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            return !canonical_training_schedule_name(schedule).empty();
+        }
+
         [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
             return mode == "metric";
         }
@@ -442,6 +460,9 @@ namespace lfs::core {
             bool undistort = false;
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
+            // The schedule the user wants: fast or linear. MRNF with GUT, LiDAR or frozen geometry trains on the linear
+            // steps and keeps the choice for later.
+            std::string training_schedule = std::string(kTrainingScheduleFast);
             // Records that apply_automatic_schedule() set the steps, so a resumed run trains on the same way. No option.
             bool fast_schedule = false;
 
@@ -513,8 +534,11 @@ namespace lfs::core {
             // Sets every step of the automatic MRNF schedule for this many training views, except the keys in overrides.
             // Starts from mrnf_defaults(), so repeated calls give the same steps. Does nothing for other strategies.
             void apply_automatic_schedule(size_t num_train_views, const ExplicitTrainingOverrides* overrides = nullptr);
-            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset.
+            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset. Keeps training_schedule.
             void apply_classic_mrnf_schedule_defaults(float image_scaler = 1.0f);
+            // Selects the fast or linear schedule and sets its steps for the current step factor of the dataset.
+            // Ignores unknown names.
+            void apply_training_schedule(std::string_view schedule);
             // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
             // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
             // of the run and fits its grid over the last third. Call once the iteration count is final.
@@ -524,8 +548,9 @@ namespace lfs::core {
                        scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
                        rotation_lr <= 0.0f && opacity_lr <= 0.0f;
             }
-            // Learning-rate factor that makes up for the fewer steps of the automatic schedule: 30,000 over iterations,
-            // from 1 to kAutomaticMrnfLrBoostCap; 1 on the classic schedule. Apply it to a rate in use, never to a field.
+            // Learning-rate factor that makes up for the fewer steps of the automatic schedule: the steps of the classic
+            // run on the same dataset over iterations, from 1 to kAutomaticMrnfLrBoostCap; 1 on the classic schedule.
+            // Apply it to a rate in use, never to a field.
             [[nodiscard]] float fast_lr_compression() const;
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;

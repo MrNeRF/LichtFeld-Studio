@@ -174,6 +174,8 @@ DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth", "metric")
 DEFAULT_DEPTH_LOSS_MODE = "ssi"
 TRAINING_PROFILE_VALUES = ("sfm", "lidar")
 DEFAULT_TRAINING_PROFILE = "sfm"
+TRAINING_SCHEDULE_VALUES = ("fast", "linear")
+DEFAULT_TRAINING_SCHEDULE = "fast"
 
 
 def _training_profile_or_default(profile):
@@ -183,6 +185,30 @@ def _training_profile_or_default(profile):
     if value in ("sfm", "default", "standard", ""):
         return "sfm"
     return DEFAULT_TRAINING_PROFILE
+
+
+def _training_schedule_or_default(schedule):
+    value = str(schedule or "").strip().lower()
+    if value in ("linear", "classic"):
+        return "linear"
+    if value in ("fast", "default", "auto", ""):
+        return "fast"
+    return DEFAULT_TRAINING_SCHEDULE
+
+
+def _supports_training_schedule(params):
+    """Whether these settings can train on either schedule: MRNF without GUT, LiDAR,
+    frozen geometry and temporal data."""
+    return bool(
+        params is not None
+        and params.has_params()
+        and params.strategy == "mrnf"
+        and _training_profile_or_default(getattr(params, "training_profile", DEFAULT_TRAINING_PROFILE)) != "lidar"
+        and not getattr(params, "gut", False)
+        and not getattr(params, "use_lidar_priors", False)
+        and not getattr(params, "colors_only", False)
+        and not getattr(params, "temporal_training", False)
+    )
 
 
 def _depth_loss_mode_or_default(mode):
@@ -465,6 +491,18 @@ class TrainingPanel(Panel):
         model.bind_func(
             "label_training_profile_lidar",
             lambda: tr_fallback("training.options.training_profile.lidar", "LiDAR"),
+        )
+        model.bind_func(
+            "label_training_schedule",
+            lambda: tr_fallback("training_params.training_schedule", "Schedule:"),
+        )
+        model.bind_func(
+            "label_training_schedule_fast",
+            lambda: tr_fallback("training.options.training_schedule.fast", "Fast"),
+        )
+        model.bind_func(
+            "label_training_schedule_linear",
+            lambda: tr_fallback("training.options.training_schedule.linear", "Linear"),
         )
         model.bind_func("label_strategy", lambda: tr("training_params.strategy"))
         model.bind_func(
@@ -749,6 +787,9 @@ class TrainingPanel(Panel):
         )
 
         model.bind_func(
+            "show_training_schedule", lambda: _supports_training_schedule(p())
+        )
+        model.bind_func(
             "dep_mask_mode",
             lambda: p() is not None and p().has_params() and p().mask_mode.value != 0,
         )
@@ -991,6 +1032,15 @@ class TrainingPanel(Panel):
                 else DEFAULT_TRAINING_PROFILE
             ),
             lambda v: self._set_training_profile(v),
+        )
+        model.bind(
+            "training_schedule",
+            lambda: (
+                _training_schedule_or_default(getattr(p(), "training_schedule", DEFAULT_TRAINING_SCHEDULE))
+                if p() and p().has_params()
+                else DEFAULT_TRAINING_SCHEDULE
+            ),
+            lambda v: self._set_training_schedule(v),
         )
         model.bind(
             "strategy",
@@ -2483,6 +2533,21 @@ class TrainingPanel(Panel):
             params.training_profile = value
         self._refresh_strategy_values()
 
+    def _set_training_schedule(self, val_str):
+        if not self._can_edit_configuration():
+            return
+        params = lf.optimization_params()
+        if not params or not params.has_params():
+            return
+        value = _training_schedule_or_default(val_str)
+        if value == _training_schedule_or_default(getattr(params, "training_schedule", DEFAULT_TRAINING_SCHEDULE)):
+            return
+        if hasattr(params, "apply_training_schedule"):
+            params.apply_training_schedule(value)
+        else:
+            params.training_schedule = value
+        self._refresh_strategy_values()
+
     def _set_depth_loss_mode(self, val_str):
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -2548,6 +2613,8 @@ class TrainingPanel(Panel):
             return None
         if prop == "bg_color":
             return params.builtin_default(prop)
+        if prop == "training_schedule":
+            return DEFAULT_TRAINING_SCHEDULE if _supports_training_schedule(params) else None
         if prop == "gut" and params.strategy == "igs+":
             return None
         info = params.prop_info(prop)
@@ -2561,6 +2628,10 @@ class TrainingPanel(Panel):
             return False
         self._scrub_fields.prepare_reset(prop)
         params = lf.optimization_params()
+        if prop == "training_schedule":
+            # Every step follows the schedule, so apply it instead of writing one value.
+            self._set_training_schedule(value)
+            return _training_schedule_or_default(getattr(params, prop, DEFAULT_TRAINING_SCHEDULE)) == value
         committed = (-1.0 if property_view.canonical_strategy_name(params.strategy) == "mrnf"
                      and prop in ("grow_fraction", "shs_lr") else value)
         if prop == "bg_color":

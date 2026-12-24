@@ -150,6 +150,7 @@
   "surface_consistent_depth": false,
   "thin_structure_weight": 0.0,
   "training_profile": "sfm",
+  "training_schedule": "linear",
   "tv_loss_weight": 5.0,
   "undistort": false,
   "use_alpha_as_mask": true,

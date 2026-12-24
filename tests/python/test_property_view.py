@@ -831,6 +831,7 @@ def test_auto_advanced_roster_and_exclusions_follow_declaration_order(lf):
         "init_opacity",
         "depth_loss_mode",
         "training_profile",
+        "training_schedule",
         "strategy",
         "ppisp_controller_activation_step",
         "bg_modulation",

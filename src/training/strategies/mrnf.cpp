@@ -4087,7 +4087,7 @@ namespace lfs::training {
                                   ? (_params->stop_refine - _params->start_refine)
                                   : every;
         const double num_refines = std::max(1.0, static_cast<double>(window) / static_cast<double>(every));
-        return std::clamp(175.0 / num_refines, 0.55, 1.50);
+        return std::clamp(175.0 / num_refines, 0.15, 1.50);
     }
 
     OpacityDecayScales MRNF::opacity_decay_scales() const noexcept {

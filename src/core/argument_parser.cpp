@@ -104,6 +104,8 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", Enum},
             OptimizationCliBinding{"--profile", "training_profile", String},
+            OptimizationCliBinding{"--schedule", "training_schedule", String, false,
+                                   "; fast cannot be combined with --iter or --steps-scaler"},
             OptimizationCliBinding{"--flat-init", "flat_init", Bool},
             OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
             OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
@@ -1005,6 +1007,7 @@ namespace {
             ::args::ValueFlag<float> normal_end_fraction(mask_group, "normal_end_fraction", lfs::core::args::optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
             ::args::ValueFlag<std::string> normal_loss_space(mask_group, "normal_loss_space", lfs::core::args::optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
             ::args::ValueFlag<std::string> training_profile(mask_group, "profile", lfs::core::args::optimization_cli_help("--profile"), {"profile", "training-profile"});
+            ::args::ValueFlag<std::string> training_schedule(mask_group, "schedule", lfs::core::args::optimization_cli_help("--schedule"), {"schedule", "training-schedule"});
             ::args::Flag flat_init(mask_group, "flat_init", lfs::core::args::optimization_cli_help("--flat-init"), {"flat-init"});
             ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::core::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
             ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::core::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
@@ -1805,6 +1808,21 @@ namespace {
                 }
             }
 
+            if (training_schedule) {
+                const auto schedule = ::args::get(training_schedule);
+                const auto canonical = lfs::core::param::canonical_training_schedule_name(schedule);
+                if (schedule.empty() || canonical.empty()) {
+                    return std::unexpected(std::format(
+                        "ERROR: Invalid training schedule '{}'. Valid schedules are: 'fast', 'linear' (aliases: auto, default, classic)",
+                        schedule));
+                }
+                if (canonical == lfs::core::param::kTrainingScheduleFast &&
+                    cli_option_present({"-i", "--iter", "--steps-scaler"})) {
+                    return std::unexpected("--schedule fast cannot be combined with --iter or --steps-scaler; "
+                                           "use --schedule linear or omit --schedule");
+                }
+            }
+
             if (config_file) {
                 params.optimization.config_file = ::args::get(config_file);
                 if (!strategy) {
@@ -2007,6 +2025,7 @@ namespace {
                                         ppisp_holdout_appearance_val = cli_option_present({"--ppisp-holdout-appearance"}) ? std::optional<std::string>(::args::get(ppisp_holdout_appearance)) : std::optional<std::string>(),
                                         normal_loss_space_val = parsed_normal_loss_space,
                                         training_profile_val = cli_option_present({"--profile", "--training-profile"}) ? std::optional<std::string>(::args::get(training_profile)) : std::optional<std::string>(),
+                                        training_schedule_val = cli_option_present({"--schedule", "--training-schedule"}) ? std::optional<std::string>(::args::get(training_schedule)) : std::optional<std::string>(),
                                         flat_init_flag = bool(flat_init),
                                         flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
                                         flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
@@ -2135,9 +2154,17 @@ namespace {
                     opt.apply_training_profile(*training_profile_val);
                 }
 
-                // Also over a config file that an automatic run saved.
-                if (opt.fast_schedule && (iterations_val || steps_scaler_val))
-                    opt.apply_classic_mrnf_schedule_defaults();
+                const auto schedule = training_schedule_val
+                                          ? lfs::core::param::canonical_training_schedule_name(*training_schedule_val)
+                                          : std::string_view{};
+                if (schedule == lfs::core::param::kTrainingScheduleLinear || iterations_val || steps_scaler_val) {
+                    // Also over a config file that an automatic run saved.
+                    if (opt.fast_schedule)
+                        opt.apply_classic_mrnf_schedule_defaults();
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
+                } else if (schedule == lfs::core::param::kTrainingScheduleFast) {
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleFast);
+                }
                 if (steps_scaler_val) {
                     opt.steps_scaler = *steps_scaler_val;
                     opt.image_count_scaler = 1.f;
@@ -2153,6 +2180,9 @@ namespace {
                                              morton_reorder_interval_val.has_value() ||
                                              color_variance_warmup_iters_val.has_value() ||
                                              (eval_steps_val && !eval_steps_val->empty());
+                // The other step flags keep the linear steps too.
+                if (!training_schedule_val && params.cli_step_values_set && !opt.fast_schedule)
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
                 note_opt("iterations", iterations_val.has_value());
                 setVal(resize_factor_val, ds.resize_factor);
                 note_ds("resize_factor", resize_factor_explicit);
@@ -2471,6 +2501,7 @@ namespace {
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
                 note_opt("training_profile", training_profile_val.has_value());
+                note_opt("training_schedule", training_schedule_val.has_value());
                 note_opt("flat_init", flat_init_flag);
                 note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
                 note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
