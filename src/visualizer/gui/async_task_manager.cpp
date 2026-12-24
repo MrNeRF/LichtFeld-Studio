@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/async_task_manager.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/collision.hpp"
 #include "core/data_loading_service.hpp"
 #include "core/error_bus.hpp"
@@ -80,7 +81,6 @@
 #include <fstream>
 #include <functional>
 #include <future>
-#include <glm/gtc/constants.hpp>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -5076,8 +5076,11 @@ namespace lfs::vis::gui {
         geometry.center_y = node.camera->center_y();
         geometry.width = static_cast<float>(node.camera->camera_width());
         geometry.height = static_cast<float>(node.camera->camera_height());
-        geometry.model = node.camera->camera_model_type();
+        // An undistorted camera's intrinsics are a pinhole's, whatever lens took its image.
+        geometry.model = core::calibratedCameraModel(
+            node.camera->camera_model_type(), node.camera->is_undistort_prepared());
         if (rotation.size() < 9 || translation.size() < 3 ||
+            !std::isfinite(geometry.focal_x) || !std::isfinite(geometry.focal_y) ||
             geometry.focal_x <= 0.0F || geometry.focal_y <= 0.0F ||
             geometry.width <= 0.0F || geometry.height <= 0.0F) {
             return geometry;
@@ -5095,22 +5098,7 @@ namespace lfs::vis::gui {
         geometry.center = glm::vec3(camera_to_world[3]);
         geometry.forward = glm::normalize(
             glm::vec3(camera_to_world * glm::vec4{0.0F, 0.0F, 1.0F, 0.0F}));
-        if (geometry.model == core::CameraModelType::EQUIRECTANGULAR) {
-            geometry.fov = glm::pi<float>();
-        } else if (geometry.model == core::CameraModelType::FISHEYE ||
-                   geometry.model == core::CameraModelType::THIN_PRISM_FISHEYE) {
-            geometry.fov = std::clamp(
-                std::max(geometry.width / (2.0F * geometry.focal_x),
-                         geometry.height / (2.0F * geometry.focal_y)),
-                glm::radians(1.0F),
-                glm::half_pi<float>());
-        } else {
-            geometry.fov = std::max({
-                std::atan(geometry.width / (2.0F * geometry.focal_x)),
-                std::atan(geometry.height / (2.0F * geometry.focal_y)),
-                glm::radians(1.0F),
-            });
-        }
+        geometry.fov = core::computeCameraHalfFov(*node.camera);
         geometry.pose_valid =
             std::isfinite(geometry.center.x) && std::isfinite(geometry.center.y) &&
             std::isfinite(geometry.center.z) && std::isfinite(geometry.forward.x) &&
@@ -5121,6 +5109,9 @@ namespace lfs::vis::gui {
     bool AsyncTaskManager::sameCameraSelectionGeometry(
         const CameraSelectionState::CameraGeometry& first,
         const CameraSelectionState::CameraGeometry& second) {
+        // No operation reads an unusable camera, and its NaN values would never compare equal.
+        if (!first.pose_valid && !second.pose_valid)
+            return first.model == second.model;
         if (first.focal_x != second.focal_x || first.focal_y != second.focal_y ||
             first.center_x != second.center_x || first.center_y != second.center_y ||
             first.width != second.width || first.height != second.height ||

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numbers>
 #include <span>
 #include <tuple>
@@ -221,6 +222,118 @@ namespace {
         EXPECT_NEAR(max_x, kEquirectSphereRadius, 1e-3f);
         EXPECT_NEAR(max_y, kEquirectSphereRadius, 1e-3f);
         EXPECT_NEAR(max_z, kEquirectSphereRadius, 1e-3f);
+    }
+
+    TEST(CameraLensGeometryTest, HalfFovFollowsTheCalibratedLens) {
+        using namespace lfs::core;
+        constexpr float kPi = std::numbers::pi_v<float>;
+        constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+        constexpr float kInf = std::numeric_limits<float>::infinity();
+
+        const auto half_fov = [](const CameraModelType model, const int width, const int height,
+                                 const float fx, const float fy,
+                                 const std::vector<float>& radial = {}, const std::vector<float>& tangential = {}) {
+            std::array<float, 12> distortion{};
+            const int count = packCameraDistortion(model, radial, tangential, std::span<float, 12>(distortion));
+            return computeCameraHalfFov(model, width, height, fx, fy, width * 0.5f, height * 0.5f,
+                                        distortion.data(), count);
+        };
+        // Angle at which increasing(theta) reaches the normalized image edge.
+        const auto edge_angle = [](const double edge, const auto& increasing) {
+            double lo = 0.0, hi = 0.5 * std::numbers::pi;
+            for (int i = 0; i < 60; ++i) {
+                const double mid = 0.5 * (lo + hi);
+                (increasing(mid) < edge ? lo : hi) = mid;
+            }
+            return static_cast<float>(lo);
+        };
+
+        // Pinhole: the wider axis decides, in either orientation, down to the one-degree minimum.
+        EXPECT_NEAR(half_fov(CameraModelType::PINHOLE, 1600, 900, 800.0f, 900.0f), 0.25f * kPi, 1e-6f);
+        EXPECT_NEAR(half_fov(CameraModelType::PINHOLE, 900, 1600, 900.0f, 800.0f), 0.25f * kPi, 1e-6f);
+        EXPECT_FLOAT_EQ(half_fov(CameraModelType::PINHOLE, 100, 100, 1e6f, 1e6f), kPi / 180.0f);
+
+        // A panorama sees the whole sphere. Its loaders store a placeholder focal length.
+        EXPECT_FLOAT_EQ(half_fov(CameraModelType::EQUIRECTANGULAR, 4096, 2048, 20.0f, 20.0f), kPi);
+        EXPECT_FLOAT_EQ(half_fov(CameraModelType::EQUIRECTANGULAR, 4096, 2048, 0.0f, 0.0f), kPi);
+
+        // Fisheye: the image edge lies at radius 1, which is also its angle only without distortion.
+        const auto fisheye = [&](const std::vector<float>& radial) {
+            return half_fov(CameraModelType::FISHEYE, 1600, 1200, 800.0f, 800.0f, radial);
+        };
+        EXPECT_NEAR(fisheye({}), 1.0f, 1e-5f);
+        for (const double k1 : {0.1, -0.05}) {
+            const float expected = edge_angle(1.0, [k1](const double t) { return t * (1.0 + k1 * t * t); });
+            EXPECT_GT(std::abs(expected - 1.0f), 0.05f);
+            EXPECT_NEAR(fisheye({static_cast<float>(k1)}), expected, 1e-5f);
+            EXPECT_NEAR(half_fov(CameraModelType::THIN_PRISM_FISHEYE, 1600, 1200, 800.0f, 800.0f,
+                                 {static_cast<float>(k1), 0.0f, 0.0f, 0.0f}),
+                        expected, 1e-5f);
+        }
+        // Prism terms shift the two ends of an axis apart; the half angle is their mean.
+        const float right = edge_angle(1.0, [](const double t) { return t + 0.05 * t * t; });
+        const float left = edge_angle(1.0, [](const double t) { return t - 0.05 * t * t; });
+        EXPECT_NEAR(half_fov(CameraModelType::THIN_PRISM_FISHEYE, 1600, 1200, 800.0f, 800.0f, {},
+                             {0.0f, 0.0f, 0.05f, 0.0f}),
+                    0.5f * (left + right), 1e-5f);
+        // A 200-degree lens counts as a hemisphere.
+        EXPECT_FLOAT_EQ(half_fov(CameraModelType::FISHEYE, 2880, 2880, 825.0f, 825.0f), 0.5f * kPi);
+
+        // Undistortion leaves the model name and coefficients of the source lens beside pinhole intrinsics.
+        for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE,
+                                 CameraModelType::PINHOLE}) {
+            EXPECT_EQ(calibratedCameraModel(model, false), model);
+            EXPECT_EQ(calibratedCameraModel(model, true), CameraModelType::PINHOLE);
+            const std::array<float, 4> source_distortion{0.1f, 0.0f, 0.0f, 0.0f};
+            EXPECT_NEAR(computeCameraHalfFov(calibratedCameraModel(model, true), 1600, 1200, 800.0f, 800.0f,
+                                             800.0f, 600.0f, source_distortion.data(), 4),
+                        0.25f * kPi, 1e-6f);
+        }
+
+        // Unusable intrinsics give the minimum, unusable coefficients and principal points a finite angle.
+        for (const auto model : {CameraModelType::PINHOLE, CameraModelType::FISHEYE,
+                                 CameraModelType::THIN_PRISM_FISHEYE, CameraModelType::ORTHO}) {
+            for (const float focal : {0.0f, -800.0f, kNan, kInf}) {
+                EXPECT_FLOAT_EQ(half_fov(model, 1600, 1200, focal, 800.0f), kPi / 180.0f);
+                EXPECT_FLOAT_EQ(half_fov(model, 1600, 1200, 800.0f, focal), kPi / 180.0f);
+            }
+            EXPECT_FLOAT_EQ(half_fov(model, 0, 1200, 800.0f, 800.0f), kPi / 180.0f);
+            EXPECT_FLOAT_EQ(half_fov(model, 1600, -1, 800.0f, 800.0f), kPi / 180.0f);
+        }
+        EXPECT_NEAR(fisheye({kNan, kInf}), 1.0f, 1e-5f);
+        EXPECT_NEAR(computeCameraHalfFov(CameraModelType::FISHEYE, 1600, 1200, 800.0f, 800.0f, kNan, kNan, nullptr, 0),
+                    1.0f, 1e-5f);
+    }
+
+    TEST(CameraLensGeometryTest, UndistortedFisheyeCameraHasThePinholeHalfFov) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "requires CUDA";
+
+        using namespace lfs::core;
+        const auto camera = makeSyntheticCamera(
+            CameraModelType::FISHEYE, 1600, 1200, 800.0f, 800.0f, {0.1f, 0.0f, 0.0f, 0.0f}, {}, 1);
+        const float native = computeCameraHalfFov(*camera);
+        EXPECT_NEAR(native * (1.0f + 0.1f * native * native), 1.0f, 1e-4f);
+
+        UndistortParams params{};
+        params.src_fx = params.src_fy = 800.0f;
+        params.src_cx = 800.0f;
+        params.src_cy = 600.0f;
+        params.src_width = 1600;
+        params.src_height = 1200;
+        params.dst_fx = params.dst_fy = 500.0f;
+        params.dst_cx = 500.0f;
+        params.dst_cy = 400.0f;
+        params.dst_width = 1000;
+        params.dst_height = 800;
+        params.model_type = CameraModelType::FISHEYE;
+        camera->adopt_undistortion(params, Camera::UndistortDestination::Explicit);
+        EXPECT_FLOAT_EQ(computeCameraHalfFov(*camera), native);
+        camera->prepare_undistortion();
+        ASSERT_TRUE(camera->is_undistort_prepared());
+        ASSERT_EQ(camera->camera_model_type(), CameraModelType::FISHEYE);
+        EXPECT_NEAR(computeCameraHalfFov(*camera), std::atan(1.0f), 1e-6f);
     }
 
     TEST(CameraLensPickTest, PickingMatchesRenderedLensGeometryAcrossAllModels) {
