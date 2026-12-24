@@ -14,11 +14,13 @@
 #include "strategy_utils.hpp"
 #include "support_envelope.hpp"
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 
 namespace lfs::training::sh_value {
     class ShNMutationBatch;
@@ -47,6 +49,7 @@ class MRNFStrategyTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFStrategyTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFStrategyTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
 class MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+class MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
 class MRNFStrategyTest_EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores_Test;
 class MRNFStrategyTest_GrowAndSplitResetsOptimizerStateForParents_Test;
 class MRNFStrategyTest_SHDegree0KeepsShNEmptyAndFusedAdamUsableAfterGrowth_Test;
@@ -90,6 +93,16 @@ namespace lfs::training {
 
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
     lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
+
+    // Multipliers of opacity_decay for a transparent and for a fully opaque splat.
+    struct OpacityDecayScales {
+        float haze = 1.0f;
+        float solid = 1.0f;
+        friend bool operator==(const OpacityDecayScales&, const OpacityDecayScales&) = default;
+    };
+
+    // The fast schedule's split: the full rate on haze, the 30k schedule's per-step rate on solid splats.
+    [[nodiscard]] OpacityDecayScales fast_opacity_decay_scales(float rate_scale, size_t refine_every) noexcept;
 
     class MRNF : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
@@ -167,6 +180,23 @@ namespace lfs::training {
         void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> fn) override {
             _blob_seed_reject_fn = std::move(fn);
         }
+        void set_coarse_resolution_cap(float cap_fraction) override;
+        [[nodiscard]] float coarse_resolution_cap() const noexcept { return _coarse_resolution_cap; }
+        [[nodiscard]] int full_res_blob_views_seen() const noexcept { return _full_res_blob_views_seen; }
+        [[nodiscard]] int full_res_blob_unique_views_seen() const noexcept {
+            return static_cast<int>(_full_res_blob_view_uids.size());
+        }
+        // True once the blob seeder has seen what the sampler will show it.
+        [[nodiscard]] bool blob_views_complete() const noexcept;
+        [[nodiscard]] double refine_rate_scale() const noexcept;
+        [[nodiscard]] OpacityDecayScales opacity_decay_scales() const noexcept;
+        [[nodiscard]] double current_peak_half_life_steps() const { return peak_half_life_steps(); }
+        [[nodiscard]] int current_growth_capacity(int iter) const { return growth_capacity(iter); }
+        [[nodiscard]] bool is_persistent_growth_active() const { return persistent_growth(); }
+        [[nodiscard]] size_t current_exchange_quota(int iter, size_t active, size_t freed) const {
+            return exchange_quota(iter, active, freed);
+        }
+        [[nodiscard]] size_t current_retire_quota(int iter, int first_iter, int stop, size_t live) const;
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -204,6 +234,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
         friend class ::MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
         friend class ::MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+        friend class ::MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeMarksSplitParentsAndChildrenNewborn_Test;
         friend class ::MRNFStrategyTest_RemoveGaussiansKeepsGrowthExchangeStateAligned_Test;
@@ -238,6 +269,7 @@ namespace lfs::training {
 
         // Growth at the cap (mrnf_growth.cpp).
         void fold_step_error(int iter);
+        void fold_step_stats_dense(int iter);
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
@@ -378,7 +410,9 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* precomputed_free_indices = nullptr,
+            size_t* precomputed_free_offset = nullptr);
         [[nodiscard]] mrnf_strategy::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;
@@ -474,6 +508,11 @@ namespace lfs::training {
         double _scale_lr_current = 0.0;
         double _mean_lr_gamma = 1.0;
         double _scale_lr_gamma = 1.0;
+
+        // Set by the trainer during the fast schedule's coarse stage; 1 at full resolution.
+        float _coarse_resolution_cap = 1.0f;
+        int _full_res_blob_views_seen = 0;                // full-resolution draws, repeats included
+        std::unordered_set<int> _full_res_blob_view_uids; // the distinct views among them
     };
 
 } // namespace lfs::training

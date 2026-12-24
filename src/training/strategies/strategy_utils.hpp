@@ -45,6 +45,12 @@ namespace lfs::training {
     // Initialize Gaussians (move to GPU, pre-allocate capacity, etc.)
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap = 0);
 
+    // Learning-rate factor of a parameter group in a fast MRNF run: fast_lr_compression() for opacity, scale, SH-rest
+    // and rotation. 1 for means and sh0, and in every other run.
+    [[nodiscard]] double fast_group_lr_boost(
+        const lfs::core::param::OptimizationParameters& params,
+        ParamType type);
+
     // Create optimizer for splat data
     std::unique_ptr<AdamOptimizer> create_optimizer(
         lfs::core::SplatData& splat_data,

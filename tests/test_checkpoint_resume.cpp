@@ -41,6 +41,7 @@
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/scene.hpp"
@@ -2046,6 +2047,57 @@ namespace {
         ASSERT_TRUE(initialized.has_value()) << initialized.error();
         EXPECT_EQ(trainer.get_current_iteration(), iteration);
         EXPECT_EQ(trainer.get_strategy().get_model().size(), source->size());
+    }
+
+    // Versions up to 0.5.5 know no automatic schedule and store no marker for it. Their MRNF runs must resume on the
+    // steps they started with, although a new run on this one camera would be automatic.
+    TEST(TrainerCheckpointResumeTest, ResumedMrnfRunKeepsTheScheduleItStartedWith) {
+        using lfs::core::param::OptimizationParameters;
+        for (const bool automatic : {false, true}) {
+            SCOPED_TRACE(automatic);
+            const lfs::test::licht::TemporaryDirectory directory("lfs-trainer-resume-schedule");
+            auto params = make_params_json_test_params(directory.path);
+            params.dataset.data_path = directory.path;
+            params.optimization.strategy = "mrnf";
+            params.optimization.apply_classic_mrnf_schedule_defaults();
+            if (automatic)
+                params.optimization.apply_automatic_schedule(1);
+            const auto started = params.optimization;
+            ASSERT_EQ(started.iterations, automatic ? 16'000u : 30'000u);
+            ASSERT_EQ(started.to_json().contains("fast_schedule"), automatic);
+
+            auto source = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+            lfs::training::MRNF strategy(*source);
+            strategy.initialize(params.optimization);
+            const auto saved = lfs::test::write_checkpoint_fixture(
+                directory.path, 5, strategy, params, nullptr, nullptr, nullptr);
+            ASSERT_TRUE(saved.has_value()) << saved.error();
+
+            const auto checkpoint = lfs::test::checkpoint_fixture_path(directory.path);
+            auto resumed = lfs::core::load_checkpoint_params(checkpoint);
+            ASSERT_TRUE(resumed.has_value()) << resumed.error();
+            const auto expect_same_schedule = [&](const OptimizationParameters& actual) {
+                EXPECT_EQ(actual.fast_schedule, automatic);
+                for (const auto& field : lfs::core::param::step_counts)
+                    EXPECT_EQ(actual.*field.member, started.*field.member) << field.name;
+                for (const auto& field : lfs::core::param::step_lists)
+                    EXPECT_EQ(actual.*field.member, started.*field.member) << field.name;
+                EXPECT_EQ(actual.steps_scaler, started.steps_scaler);
+                EXPECT_EQ(actual.image_count_scaler, started.image_count_scaler);
+            };
+            expect_same_schedule(resumed->optimization);
+
+            lfs::core::Scene scene;
+            add_checkpoint_test_camera(scene);
+            scene.setTrainingModelNode(scene.addSplat("Model", make_checkpoint_test_splat(1, lfs::core::Device::CUDA)));
+            lfs::training::Trainer trainer(scene);
+            resumed->resume_checkpoint = checkpoint;
+            const auto initialized = trainer.initialize(*resumed);
+            ASSERT_TRUE(initialized.has_value()) << initialized.error();
+            EXPECT_EQ(trainer.get_current_iteration(), 5);
+            expect_same_schedule(trainer.getParams().optimization);
+            trainer.shutdown();
+        }
     }
 
     TEST(TrainerCheckpointFrozenMaskTest, LoadedRangesReplacePreexistingOptimizerMask) {

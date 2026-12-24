@@ -13,6 +13,7 @@ set(LFS_TRAINING_KERNEL_SOURCES
     components/temporal_motion_cuda.cu
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
+    kernels/coarse_downsample.cu
     kernels/thin_structure.cu
     kernels/blob_seeding.cu
     kernels/gradient_residual.cu
@@ -141,6 +142,7 @@ set(TRAINING_NEW_SOURCES
         training_snapshot_service.cpp
         progress.cpp
         training_cropbox_mask.cpp
+        camera_priority_scheduler.cpp
         trainer.cpp
         trainer_popspa.cpp
         lidar/lidar_prior_projection.cu

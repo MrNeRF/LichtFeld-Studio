@@ -550,6 +550,31 @@ namespace {
         EXPECT_FALSE(require_result(legacy_chapter.snapshot()).dataset.colmap_from_scene);
     }
 
+    TEST(ProjectChapterTest, ClassicScheduleClearsTheStoredAutomaticMarker) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        for (auto* const preset : {&snapshot.mrnf_session, &snapshot.mrnf_current})
+            preset->apply_automatic_schedule(185);
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto saved = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        const auto automatic = require_result(saved.snapshot());
+        EXPECT_TRUE(automatic.mrnf_session.fast_schedule);
+        EXPECT_TRUE(automatic.mrnf_current.fast_schedule);
+        EXPECT_EQ(automatic.mrnf_current.iterations, lfs::core::param::kAutomaticMrnfBaseIterations);
+        EXPECT_FALSE(automatic.mcmc_current.fast_schedule);
+
+        for (auto* const preset : {&snapshot.mrnf_session, &snapshot.mrnf_current})
+            preset->apply_classic_mrnf_schedule_defaults();
+        ASSERT_TRUE(saved.set_snapshot(snapshot));
+        auto reopened_chapter = require_result(ParametersChapter::from_bytes(saved.to_bytes()));
+        for (const auto* const path : {"presets.mrnf.session.fast_schedule", "presets.mrnf.current.fast_schedule"})
+            EXPECT_FALSE(reopened_chapter.dom().get_json(path).has_value()) << path;
+        const auto reopened = require_result(reopened_chapter.snapshot());
+        EXPECT_FALSE(reopened.mrnf_session.fast_schedule);
+        EXPECT_FALSE(reopened.mrnf_current.fast_schedule);
+        EXPECT_EQ(reopened.mrnf_current.iterations, 30'000u);
+    }
+
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
         ParametersChapter chapter;
         auto snapshot = parameter_snapshot();

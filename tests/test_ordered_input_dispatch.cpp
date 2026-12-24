@@ -6,6 +6,7 @@
 #include "core/events.hpp"
 #include "core/image_io.hpp"
 #include "core/native_fs.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/point_cloud.hpp"
 #include "core/services.hpp"
 #include "gui/bounds_gizmo.hpp"
@@ -4595,15 +4596,15 @@ namespace lfs::vis {
 
         viewer_->getTrainerManager()->setTrainer(
             std::make_unique<lfs::training::Trainer>(scene));
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'053u);
 
         const auto changed = scene.setCameraTrainingFlags(reduced);
         ASSERT_TRUE(changed);
         ASSERT_TRUE(*changed);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'000u);
         const auto start_snapshot = viewer_->getTrainerManager()->pendingTrainingParams(
             viewer_->getTrainerManager()->getTrainer()->getParams());
-        EXPECT_EQ(start_snapshot.optimization.iterations, 30'000u);
+        EXPECT_EQ(start_snapshot.optimization.iterations, 16'000u);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
     }
 
@@ -4632,7 +4633,7 @@ namespace lfs::vis {
 
         viewer_->getTrainerManager()->setTrainer(
             std::make_unique<lfs::training::Trainer>(scene));
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 32'000u);
         op::undoHistory().clear();
         const auto selected =
             scene_manager.setCameraGroupTrainingSelectionWithHistory(group, first_half);
@@ -4640,20 +4641,20 @@ namespace lfs::vis {
         ASSERT_EQ(*selected,
                   SceneManager::CameraTrainingCommitOutcome::Changed);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'000u);
         const auto start_snapshot = viewer_->getTrainerManager()->pendingTrainingParams(
             viewer_->getTrainerManager()->getTrainer()->getParams());
-        EXPECT_EQ(start_snapshot.optimization.iterations, 30'000u);
+        EXPECT_EQ(start_snapshot.optimization.iterations, 16'000u);
 
         ASSERT_TRUE(op::undoHistory().undo().success);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 600u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 32'000u);
         EXPECT_TRUE(scene.getNodeById(cameras.front())->training_enabled);
         EXPECT_TRUE(scene.getNodeById(cameras.back())->training_enabled);
 
         ASSERT_TRUE(op::undoHistory().redo().success);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'000u);
         EXPECT_TRUE(scene.getNodeById(cameras.front())->training_enabled);
         EXPECT_FALSE(scene.getNodeById(cameras.back())->training_enabled);
     }
@@ -4688,7 +4689,7 @@ namespace lfs::vis {
         auto* const trainer_manager = viewer_->getTrainerManager();
         trainer_manager->setTrainer(
             std::make_unique<lfs::training::Trainer>(scene));
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 16'000u);
         parameters->modifyActiveParams([](auto& params) {
             params.iterations =
                 static_cast<size_t>(std::numeric_limits<int>::max());
@@ -4763,46 +4764,49 @@ namespace lfs::vis {
 
         auto* const trainer_manager = viewer_->getTrainerManager();
         trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 60'200u);
-        ASSERT_EQ(parameters->copyActiveParams().refine_every, 327u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 60'200);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 32'107u);
+        ASSERT_EQ(parameters->copyActiveParams().refine_every, 160u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 32'107);
         op::undoHistory().clear();
 
         const auto applied =
             scene_manager.setCameraGroupTrainingSelectionWithHistory(group, every_second);
         ASSERT_TRUE(applied) << applied.error().user_message();
         ASSERT_EQ(scene.getActiveTrainingViewCount(false), 301u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
-        EXPECT_EQ(parameters->copyActiveParams().refine_every, 164u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'100);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'053u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 125u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 16'053);
 
         // Unrelated non-schedule edits between apply and undo must survive exact schedule restore.
         parameters->modifyActiveParams([](auto& params) { params.lambda_dssim = 0.42f; });
 
         ASSERT_TRUE(op::undoHistory().undo().success);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 602u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'200u);
-        EXPECT_EQ(parameters->copyActiveParams().refine_every, 327u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 32'107u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 160u);
         EXPECT_FLOAT_EQ(parameters->copyActiveParams().lambda_dssim, 0.42f);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 60'200);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 32'107);
 
         // Subsequent reconciliation must keep the exact restored schedule.
         const auto after_reconcile = trainer_manager->reconcileTrainingSchedule(false);
         EXPECT_EQ(after_reconcile.outcome, AutoSchedulePolicy::Outcome::Unchanged);
-        EXPECT_EQ(parameters->copyActiveParams().refine_every, 327u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 160u);
 
         ASSERT_TRUE(op::undoHistory().redo().success);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 301u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
-        EXPECT_EQ(parameters->copyActiveParams().refine_every, 164u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'053u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 125u);
 
         // An independent manual schedule edit must not be overwritten by undo.
         parameters->modifyActiveParams([](auto& params) { params.refine_every = 200; });
         ASSERT_TRUE(trainer_manager->setAutoScheduleLocked(false).outcome ==
                     AutoSchedulePolicy::Outcome::Unchanged);
+        // Leaving Auto moves the edit to the classic run length in proportion.
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 30'100u);
+        ASSERT_EQ(parameters->copyActiveParams().refine_every, 375u);
         ASSERT_TRUE(op::undoHistory().undo().success);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 602u);
-        EXPECT_EQ(parameters->copyActiveParams().refine_every, 200u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 375u);
     }
 
     TEST_F(ScenePanelRefreshTest, IncrementalSceneMutationsThenEveryNReconcilesWithoutDrift) {
@@ -4826,18 +4830,18 @@ namespace lfs::vis {
 
         auto* const trainer_manager = viewer_->getTrainerManager();
         trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 120'000u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 120'000);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 64'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 64'000);
 
         for (int index = 1199; index >= 1000; --index) {
             const auto disabled =
                 scene_manager.setCameraTrainingEnabledWithHistory(cameras[index], false);
             ASSERT_TRUE(disabled) << disabled.error().user_message();
             EXPECT_EQ(parameters->copyActiveParams().iterations,
-                      static_cast<size_t>(index) * 100u);
+                      lfs::core::param::automatic_mrnf_target_iterations(static_cast<size_t>(index)));
         }
         ASSERT_EQ(scene.getActiveTrainingViewCount(false), 1000u);
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 100'000u);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 53'333u);
 
         // Now run Every 2 on the remaining 1000 enabled cameras via a batch selection.
         std::unordered_set<core::NodeId> half_of_thousand;
@@ -4847,8 +4851,8 @@ namespace lfs::vis {
             scene_manager.setCameraGroupTrainingSelectionWithHistory(group, half_of_thousand);
         ASSERT_TRUE(selected) << selected.error().user_message();
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 500u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 50'000u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 50'000);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 26'667u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 26'667);
     }
 
     TEST_F(ScenePanelRefreshTest, PublicStartPreflightRejectsEmptyTrainingSplitBeforeProjectPrep) {
@@ -4881,7 +4885,7 @@ namespace lfs::vis {
         trainer->setParams(defaults);
         auto* const trainer_manager = viewer_->getTrainerManager();
         trainer_manager->setTrainer(std::move(trainer));
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 32'000u);
 
         // Disable all Training cameras while leaving all 300 Validation cameras enabled.
         const auto disabled =
@@ -4889,7 +4893,7 @@ namespace lfs::vis {
         ASSERT_TRUE(disabled) << disabled.error().user_message();
         // Auto schedule continues counting the enabled Validation cameras.
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'000u);
 
         // Public Viewer::startTraining rejects synchronously before project preparation starts.
         const auto started = viewer_->startTraining();
@@ -4999,7 +5003,7 @@ namespace lfs::vis {
 
         auto* const trainer_manager = viewer_->getTrainerManager();
         trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
-        ASSERT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 16'000u);
 
         // Unlocked Auto blocks legacy auto_scale_steps.
         ASSERT_FALSE(trainer_manager->setAutoScheduleLocked(false).failed());
@@ -5012,13 +5016,13 @@ namespace lfs::vis {
         trainer_manager->markAutoScheduleStaticManualOverride();
         EXPECT_EQ(trainer_manager->applyLegacyAutoScaleSteps(600, false).outcome,
                   AutoSchedulePolicy::Outcome::Skipped);
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 16'000u);
 
         // With resume_manual=true, legacy call clears static override and applies cleanly.
         EXPECT_EQ(trainer_manager->applyLegacyAutoScaleSteps(600, true).outcome,
                   AutoSchedulePolicy::Outcome::Applied);
         EXPECT_FALSE(trainer_manager->autoScheduleStaticManualOverride());
-        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 32'000u);
     }
 
     TEST_F(ScenePanelRefreshTest, TemporalUndoDoesNotRestoreObsoleteScheduleWhenObservationBecomesUnavailable) {

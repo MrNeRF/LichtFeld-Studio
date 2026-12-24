@@ -152,6 +152,10 @@ namespace lfs::training {
                                                          float /*opacity*/ = 0.25f) { return 0; }
         // Optional predicate invoked before blob-seed injection; returns true to reject a seed (e.g. sky clouds).
         virtual void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> /*fn*/) {}
+
+        // Fast schedule, default no-op for strategies that do not implement it.
+        // Caps growth capacity to cap_fraction * max_cap and pauses blob seeding while coarse (< 1.0).
+        virtual void set_coarse_resolution_cap(float /*cap_fraction*/) {}
     };
 
     class TemporalMotionState;

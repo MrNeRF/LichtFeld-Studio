@@ -3886,6 +3886,9 @@ namespace lfs::io::project {
             merged.erase("ppisp_sidecar_path");
             merged.erase("config_file");
             merged.erase("headless");
+            if (known.is_object() && !known.contains("fast_schedule")) {
+                merged.erase("fast_schedule");
+            }
             if (path == "dataset" && !known.contains("colmap_from_scene"))
                 merged.erase("colmap_from_scene");
             return dom_.set_json(path, std::move(merged));

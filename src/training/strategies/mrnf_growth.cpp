@@ -59,6 +59,89 @@ namespace lfs::training {
             n, coverage_views);
     }
 
+    // Single-pass fused dense equivalent of fold_step_error + zero_frozen + lazy blend_peak_update
+    // for non-sparse backward paths (--gut / tests). Gates global writes on non-zero per-step inputs.
+    void MRNF::fold_step_stats_dense(const int iter) {
+        using namespace lfs::core;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0)
+            return;
+        auto& info = _splat_data->_densification_info;
+        const bool do_err =
+            info.is_valid() && info.ndim() == 2 &&
+            info.shape()[0] >= densification_row_count() && info.shape()[1] == n &&
+            _refine_weight_max.is_valid() && _refine_weight_max.numel() == n;
+        const bool do_peak =
+            peak_rows_on() &&
+            _blend_peak.is_valid() && _blend_peak.numel() == n &&
+            _step_blend_peak.is_valid() && _step_blend_peak.numel() == n &&
+            _renders.is_valid() && _renders.numel() == n;
+        if (!do_err && !do_peak)
+            return;
+
+        float* coverage_views = nullptr;
+        if (do_err && growth_exchange_active(iter)) {
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n) {
+                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
+            }
+            coverage_views = _exchange_window_views.ptr<float>();
+        }
+
+        float inv_peak_scale = 1.0f;
+        if (do_peak) {
+            const double half_life = peak_half_life_steps();
+            _blend_peak_scale *= std::pow(0.5, 1.0 / half_life);
+            if (_blend_peak_scale < 1e-3) {
+                flush_blend_peak_scale();
+            }
+            inv_peak_scale = static_cast<float>(1.0 / _blend_peak_scale);
+        }
+
+        const cudaStream_t s = getCurrentCUDAStream();
+        const auto frozen_mask = do_err ? make_frozen_mask(*_splat_data, n, _splat_data->means().device()) : Tensor();
+        if (do_err) {
+            _refine_weight_max.sync_to_stream(s);
+            info.sync_to_stream(s);
+            if (_exchange_window_views.is_valid() && coverage_views != nullptr) {
+                _exchange_window_views.sync_to_stream(s);
+            }
+            if (frozen_mask.is_valid()) {
+                frozen_mask.sync_to_stream(s);
+            }
+        }
+        if (do_peak) {
+            _step_blend_peak.sync_to_stream(s);
+            _blend_peak.sync_to_stream(s);
+            _renders.sync_to_stream(s);
+        }
+
+        mrnf_strategy::launch_fold_step_stats_dense(
+            do_err ? _refine_weight_max.ptr<float>() : nullptr,
+            do_err ? info.ptr<float>() : nullptr,
+            coverage_views,
+            frozen_mask.is_valid() ? frozen_mask.ptr<bool>() : nullptr,
+            frozen_mask.is_valid() ? frozen_mask.numel() : 0,
+            do_peak ? _step_blend_peak.ptr<float>() : nullptr,
+            do_peak ? _blend_peak.ptr<float>() : nullptr,
+            do_peak ? _renders.ptr<float>() : nullptr,
+            inv_peak_scale,
+            n,
+            s);
+
+        if (do_err) {
+            _refine_weight_max.set_stream(s);
+            info.set_stream(s);
+            if (_exchange_window_views.is_valid() && coverage_views != nullptr) {
+                _exchange_window_views.set_stream(s);
+            }
+        }
+        if (do_peak) {
+            _step_blend_peak.set_stream(s);
+            _blend_peak.set_stream(s);
+            _renders.set_stream(s);
+        }
+    }
+
     // Turns the window's error sum into the mean over the views that saw an error, so a splat seen
     // from many views does not outrank one seen from few for that alone.
     void MRNF::average_refine_error_over_views() {
@@ -96,17 +179,28 @@ namespace lfs::training {
     // later than the final growth barrier, even for a partial pass.
     int MRNF::growth_capacity(const int iter) const {
         const int cap = _params->max_cap;
-        if (!_views || surfel_mode() || cap <= 0 || _initial_active >= static_cast<size_t>(cap) ||
-            !growth_exchange_active(iter))
+        if (cap <= 0)
             return cap;
+        const auto apply_coarse_cap = [this, iter, cap](const int base_cap) -> int {
+            if (_coarse_resolution_cap >= 1.0f || !growth_exchange_active(iter))
+                return base_cap;
+            const int min_floor = static_cast<int>(std::min<size_t>(_initial_active, static_cast<size_t>(cap)));
+            const int coarse_cap = std::max(
+                min_floor,
+                static_cast<int>(std::floor(static_cast<double>(cap) * static_cast<double>(_coarse_resolution_cap))));
+            return std::min(base_cap, coarse_cap);
+        };
+        if (!_views || surfel_mode() || _initial_active >= static_cast<size_t>(cap) ||
+            !growth_exchange_active(iter))
+            return apply_coarse_cap(cap);
         const size_t every = std::max<size_t>(1, _params->refine_every);
         const size_t stop = std::min({_params->iterations, _params->grow_until_iter, _params->stop_refine});
         const size_t last = stop > 0 ? ((stop - 1) / every) * every : 0;
         const size_t horizon = std::min(_views->size(), last > 0 ? last - 1 : 0);
         const size_t draws = static_cast<size_t>(std::max(0, iter - 1));
         if (draws >= horizon)
-            return cap;
-        return static_cast<int>(_initial_active + (cap - _initial_active) * draws / horizon);
+            return apply_coarse_cap(cap);
+        return apply_coarse_cap(static_cast<int>(_initial_active + (cap - _initial_active) * draws / horizon));
     }
 
     bool MRNF::at_cap(const size_t active) const {
@@ -122,18 +216,9 @@ namespace lfs::training {
         if (n == 0 || !_refine_weight_max.is_valid() || _refine_weight_max.numel() != n) {
             return;
         }
-        if ((_refine_weight_max > 0.0f).count_nonzero() == 0) {
-            return;
-        }
-        const size_t active = active_count();
-        const float error_scale = std::max(
-            (_free_mask.is_valid() ? _refine_weight_max.masked_fill(_free_mask.slice(0, 0, n), 0.0f)
-                                   : _refine_weight_max)
-                    .sum_scalar() /
-                static_cast<float>(std::max<size_t>(active, 1)),
-            std::numeric_limits<float>::min());
         mrnf_strategy::SubsurfaceBurialGrowthArgs burial{};
         bool use_burial = false;
+        const cudaStream_t s = getCurrentCUDAStream();
         if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) &&
             _splat_data->means().device() == Device::CUDA &&
             _splat_data->means().shape()[0] == n &&
@@ -145,7 +230,6 @@ namespace lfs::training {
             _ray_depth_state.device() == Device::CUDA &&
             _ray_depth_state.shape()[0] == n &&
             _ray_depth_state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride)) {
-            const cudaStream_t s = getCurrentCUDAStream();
             _support_envelope.grid().sync_to_stream(s);
             _ray_depth_state.sync_to_stream(s);
             burial.env = _support_envelope.kernel_params();
@@ -159,6 +243,35 @@ namespace lfs::training {
             burial.faint_opacity_cutoff = 0.05f;
             use_burial = true;
         }
+        if (_refine_weight_max.device() == Device::CUDA &&
+            (!_free_mask.is_valid() || _free_mask.device() == Device::CUDA)) {
+            _refine_weight_max.sync_to_stream(s);
+            const bool* free_ptr = nullptr;
+            if (_free_mask.is_valid() && _free_mask.numel() >= n) {
+                _free_mask.sync_to_stream(s);
+                free_ptr = _free_mask.ptr<bool>();
+            }
+            mrnf_strategy::launch_fold_need_gpu_stats(
+                _refine_weight_max.ptr<float>(),
+                free_ptr,
+                MRNF_NEED_ERROR_MAX,
+                MRNF_REFINE_NEED_POWER,
+                n,
+                s,
+                use_burial ? &burial : nullptr);
+            _refine_weight_max.set_stream(s);
+            return;
+        }
+        if ((_refine_weight_max > 0.0f).count_nonzero() == 0) {
+            return;
+        }
+        const size_t active = active_count();
+        const float error_scale = std::max(
+            (_free_mask.is_valid() ? _refine_weight_max.masked_fill(_free_mask.slice(0, 0, n), 0.0f)
+                                   : _refine_weight_max)
+                    .sum_scalar() /
+                static_cast<float>(std::max<size_t>(active, 1)),
+            std::numeric_limits<float>::min());
         mrnf_strategy::launch_fold_need(_refine_weight_max.ptr<float>(), error_scale, MRNF_NEED_ERROR_MAX,
                                         MRNF_REFINE_NEED_POWER, n, nullptr, use_burial ? &burial : nullptr);
     }
@@ -181,7 +294,8 @@ namespace lfs::training {
         constexpr double pi = 3.14159265358979323846;
         const double end = static_cast<double>(_params->grow_until_iter);
         const double u = end > 0.0 ? std::clamp(static_cast<double>(iter) / end, 0.0, 1.0) : 1.0;
-        const auto quota = static_cast<size_t>(std::floor(MRNF_EXCHANGE_SHARE * 0.5 * (1.0 + std::cos(pi * u)) *
+        const double share = MRNF_EXCHANGE_SHARE * refine_rate_scale();
+        const auto quota = static_cast<size_t>(std::floor(share * 0.5 * (1.0 + std::cos(pi * u)) *
                                                           static_cast<double>(active)));
         const auto credit = static_cast<size_t>(std::floor(MRNF_EXCHANGE_FREED_CREDIT * static_cast<double>(freed)));
         // During a long pass, exchange at most one population per pass.

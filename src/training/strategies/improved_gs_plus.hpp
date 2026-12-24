@@ -83,6 +83,10 @@ namespace lfs::training {
 
         lfs::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
+        void on_edge_score_accumulated_sparse(
+            int iter, const uint32_t* visible_indices, size_t n_visible, void* stream) override;
+        bool fold_step_stats_sparse(
+            int backward_iter, const uint32_t* visible_indices, size_t n_visible, void* stream) override;
 
         // Get count of active (non-free) Gaussians
         size_t active_count() const;
@@ -127,7 +131,9 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* precomputed_free_indices = nullptr,
+            size_t* precomputed_free_offset = nullptr);
 
         struct PendingFailureSnapshot {
             bool valid = false;
@@ -167,6 +173,8 @@ namespace lfs::training {
         lfs::core::Tensor _edge_score_sum;
         lfs::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
+        bool _edge_view_scores_clean = false;
+        bool _step_stats_folded_sparse = false;
         lfs::core::Tensor _error_score_max;
         bool _precompute_valid = false;
 

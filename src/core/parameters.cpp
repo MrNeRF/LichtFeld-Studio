@@ -487,6 +487,8 @@ namespace lfs::core {
                 }
                 if (const auto image_count_scaler = stored_image_count_scaler(json, params.steps_scaler))
                     params.image_count_scaler = *image_count_scaler;
+                if (const auto marker = json.find("fast_schedule"); marker != json.end())
+                    params.fast_schedule = marker->get<bool>() && is_mrnf_strategy(params.strategy);
 
                 if (json.contains("eval_steps")) {
                     params.eval_steps.clear();
@@ -629,6 +631,8 @@ namespace lfs::core {
         }
 
         namespace {
+            constexpr size_t kScheduleBaseViews = 300;
+
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
                 for (const auto& field : step_counts) {
@@ -653,6 +657,12 @@ namespace lfs::core {
                 fields[field.name] = p.*field.member;
             for (const auto& field : core::param::step_lists)
                 fields[field.name] = p.*field.member;
+            // The automatic schedule also sets two warm-ups that step scaling leaves alone.
+            if (p.fast_schedule) {
+                fields["fast_schedule"] = true;
+                fields["exposure_correction_grid_start_iter"] = p.exposure_correction_grid_start_iter;
+                fields["ppisp_warmup_steps"] = p.ppisp_warmup_steps;
+            }
             return fields;
         }
 
@@ -663,6 +673,16 @@ namespace lfs::core {
                 fields.at(field.name).get_to(p.*field.member);
             for (const auto& field : core::param::step_lists)
                 fields.at(field.name).get_to(p.*field.member);
+            const bool automatic = fields.value("fast_schedule", false);
+            if (automatic) {
+                fields.at("exposure_correction_grid_start_iter").get_to(p.exposure_correction_grid_start_iter);
+                fields.at("ppisp_warmup_steps").get_to(p.ppisp_warmup_steps);
+            } else if (p.fast_schedule) {
+                const auto defaults = OptimizationParameters::defaults_for_strategy(p.strategy);
+                p.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+                p.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            }
+            p.fast_schedule = automatic;
         }
 
         bool valid_temporal_step_source(const std::string_view strategy, const nlohmann::json& fields) {
@@ -689,6 +709,36 @@ namespace lfs::core {
             } catch (const nlohmann::json::exception&) {
                 return false;
             }
+        }
+
+        float image_count_scaler_for_views(const size_t num_train_views) noexcept {
+            return num_train_views <= kScheduleBaseViews
+                       ? 1.0f
+                       : static_cast<float>(num_train_views) / static_cast<float>(kScheduleBaseViews);
+        }
+
+        size_t views_for_image_count_scaler(const float image_count_scaler) noexcept {
+            const double views = static_cast<double>(image_count_scaler) * static_cast<double>(kScheduleBaseViews);
+            if (!std::isfinite(views) || views <= static_cast<double>(kScheduleBaseViews))
+                return kScheduleBaseViews;
+            return static_cast<size_t>(std::llround(std::min(views, 0x1p53)));
+        }
+
+        size_t automatic_mrnf_target_iterations(const size_t num_train_views) noexcept {
+            const double target = std::round(static_cast<float>(kAutomaticMrnfBaseIterations) *
+                                             image_count_scaler_for_views(num_train_views));
+            return static_cast<size_t>(std::min(target, static_cast<double>(std::numeric_limits<int>::max())));
+        }
+
+        size_t fast_schedule_refine_every(const size_t target_iterations) noexcept {
+            const double interval = 125.0 * std::pow(static_cast<double>(target_iterations) / 16000.0, 0.35);
+            return static_cast<size_t>(std::llround(std::clamp(interval, 100.0, 240.0)));
+        }
+
+        bool has_explicit_steps(const ExplicitTrainingOverrides& overrides) {
+            const auto given = [&overrides](const auto& field) { return overrides.has_optimization_key(field.name); };
+            return overrides.has_optimization_key("steps_scaler") ||
+                   std::ranges::any_of(step_counts, given) || std::ranges::any_of(step_lists, given);
         }
 
         void OptimizationParameters::scale_steps(const float ratio) {
@@ -738,6 +788,9 @@ namespace lfs::core {
         }
 
         int OptimizationParameters::calibration_correction_start_iteration() const {
+            if (fast_schedule)
+                return std::clamp(static_cast<int>(std::lround(0.033 * static_cast<double>(iterations))),
+                                  300, CALIBRATION_CORRECTION_START_ITER);
             // A scaler of zero or below means no step scaling; the field never starts on the untrained scene.
             const float scaler = steps_scaler > 0.f ? steps_scaler : 1.f;
             return std::max(1, static_cast<int>(std::lround(CALIBRATION_CORRECTION_START_ITER * scaler)));
@@ -750,7 +803,74 @@ namespace lfs::core {
             scale_steps(steps_scaler);
         }
 
+        bool OptimizationParameters::supports_automatic_schedule() const {
+            return is_mrnf_strategy(strategy) && !gut && !use_lidar_priors && !colors_only &&
+                   canonical_training_profile_name(training_profile) != kTrainingProfileLidar;
+        }
+
+        void OptimizationParameters::apply_automatic_schedule(
+            const size_t num_train_views, const ExplicitTrainingOverrides* const overrides) {
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto given = [overrides](const std::string_view key) {
+                return overrides && overrides->has_optimization_key(key);
+            };
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts) {
+                if (!given(field.name))
+                    this->*field.member = defaults.*field.member;
+            }
+
+            fast_schedule = true;
+            image_count_scaler = steps_scaler = image_count_scaler_for_views(num_train_views);
+            iterations = automatic_mrnf_target_iterations(num_train_views);
+            const auto share = [this](const double fraction) {
+                return static_cast<size_t>(std::llround(fraction * static_cast<double>(iterations)));
+            };
+            if (!given("stop_refine"))
+                stop_refine = share(0.90);
+            if (!given("grow_until_iter"))
+                grow_until_iter = std::min(share(0.86), stop_refine);
+            if (!given("refine_every"))
+                refine_every = fast_schedule_refine_every(iterations);
+            if (!given("morton_reorder_interval"))
+                morton_reorder_interval = std::clamp<size_t>(share(1.0 / 6.0), 2'500, 10'000);
+            if (!given("eval_steps")) // The first one just before the middle of the run, on a multiple of 500
+                eval_steps = {share(0.45 / 500.0) * 500, iterations};
+            if (!given("save_steps"))
+                save_steps = {iterations};
+            if (!given("exposure_correction_grid_start_iter"))
+                exposure_correction_grid_start_iter = static_cast<int>(std::clamp<size_t>(share(0.033), 300, 1'000));
+            if (!given("ppisp_warmup_steps"))
+                ppisp_warmup_steps = static_cast<int>(std::clamp<size_t>(share(0.030), 200, 500));
+        }
+
+        void OptimizationParameters::apply_classic_mrnf_schedule_defaults(const float image_scaler) {
+            fast_schedule = false;
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts)
+                this->*field.member = defaults.*field.member;
+            for (const auto& field : step_lists)
+                this->*field.member = defaults.*field.member;
+            exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+            ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            image_count_scaler = steps_scaler = image_scaler;
+            if (image_scaler != 1.0f)
+                scale_steps(image_scaler);
+        }
+
+        float OptimizationParameters::fast_lr_compression() const {
+            if (!fast_schedule || !is_mrnf_strategy(strategy))
+                return 1.0f;
+            constexpr float classic_iterations = 30'000.0f;
+            return std::clamp(classic_iterations / static_cast<float>(std::max<size_t>(iterations, 1)),
+                              1.0f, kAutomaticMrnfLrBoostCap);
+        }
+
         void OptimizationParameters::freeze_all_but_colors() {
+            fast_schedule = false; // Its short warm-ups would replace the ones set below
             enable_sparsity = false;
             means_lr = means_lr_end = 0.0f;
             scaling_lr = scaling_lr_end = 0.0f;
@@ -820,9 +940,40 @@ namespace lfs::core {
             if (ppisp_controller_activation_step >= 0)
                 return ppisp_controller_activation_step;
 
+            if (fast_schedule) {
+                const int tail = std::clamp(static_cast<int>(std::lround(0.15 * total_iterations)), 1500, 5000);
+                return tail >= total_iterations ? 0 : total_iterations - tail;
+            }
             const float clamped_scaler = std::max(steps_scaler, 1.0f);
             const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
             return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
+        }
+
+        namespace {
+            // A start or warm-up step of the automatic schedule: a share of the run, at most the classic step.
+            int automatic_step(const double fraction, const int total_iterations, const int minimum, const int classic) {
+                return std::clamp(static_cast<int>(std::lround(fraction * std::max(1, total_iterations))), minimum, classic);
+            }
+        } // namespace
+
+        int OptimizationParameters::resolved_gradient_loss_start_step(const int total_iterations) const noexcept {
+            constexpr int classic = 2000;
+            return fast_schedule ? automatic_step(0.067, total_iterations, 500, classic) : classic;
+        }
+
+        int OptimizationParameters::resolved_ppisp_warmup_steps(const int total_iterations) const noexcept {
+            return fast_schedule ? std::min(ppisp_warmup_steps, automatic_step(0.030, total_iterations, 200, 500))
+                                 : ppisp_warmup_steps;
+        }
+
+        int OptimizationParameters::resolved_bilateral_grid_warmup_steps(const int total_iterations) const noexcept {
+            constexpr int classic = 1000;
+            return fast_schedule ? automatic_step(0.033, total_iterations, 300, classic) : classic;
+        }
+
+        int OptimizationParameters::resolved_mrnf_ghost_prune_start_iter(const int total_iterations) const noexcept {
+            constexpr int classic = 3000;
+            return fast_schedule ? automatic_step(0.10, total_iterations, 800, classic) : classic;
         }
 
         bool is_eval_mask_box(const std::string_view spec) {
@@ -1023,6 +1174,8 @@ namespace lfs::core {
             // Residue not represented by scalar registry properties.
             opt_json["image_count_scaler"] = image_count_scaler;
             opt_json["image_count_scaler_total"] = steps_scaler;
+            if (fast_schedule)
+                opt_json["fast_schedule"] = true;
             opt_json["eval_steps"] = eval_steps;
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
@@ -1331,6 +1484,9 @@ namespace lfs::core {
         }
 
         void TrainingParameters::apply_temporal_defaults() {
+            // Clips train on the classic schedule.
+            if (optimization.fast_schedule)
+                optimization.apply_classic_mrnf_schedule_defaults();
             for (const auto& [id, field] : temporal_calibration_properties()) {
                 if (!overrides.has_optimization_key(id))
                     optimization.*field = false;

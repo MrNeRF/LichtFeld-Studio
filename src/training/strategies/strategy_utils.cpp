@@ -311,6 +311,22 @@ namespace lfs::training {
         lfs::training::sh_value::apply_shN_value_quant(splat_data);
     }
 
+    double fast_group_lr_boost(
+        const lfs::core::param::OptimizationParameters& params,
+        const ParamType type) {
+        if (!params.fast_schedule || !lfs::core::param::is_mrnf_strategy(params.strategy))
+            return 1.0;
+        switch (type) {
+        case ParamType::Opacity:
+        case ParamType::Scaling:
+        case ParamType::ShN:
+        case ParamType::Rotation: return params.fast_lr_compression();
+        case ParamType::Means:
+        case ParamType::Sh0: break;
+        }
+        return 1.0;
+    }
+
     std::unique_ptr<AdamOptimizer> create_optimizer(
         lfs::core::SplatData& splat_data,
         const lfs::core::param::OptimizationParameters& params) {
@@ -326,10 +342,11 @@ namespace lfs::training {
         // Set per-parameter learning rates (matching legacy MCMC strategy)
         config.param_lrs["means"] = params.means_lr * splat_data.get_scene_scale();
         config.param_lrs["sh0"] = params.shs_lr;
-        config.param_lrs["shN"] = params.shs_lr / 20.0f; // ShN uses reduced LR (1/20 of SH0)
-        config.param_lrs["scaling"] = params.scaling_lr;
-        config.param_lrs["rotation"] = params.rotation_lr;
-        config.param_lrs["opacity"] = params.opacity_lr;
+        // ShN uses reduced LR (1/20 of SH0)
+        config.param_lrs["shN"] = params.shs_lr / 20.0f * fast_group_lr_boost(params, ParamType::ShN);
+        config.param_lrs["scaling"] = params.scaling_lr * fast_group_lr_boost(params, ParamType::Scaling);
+        config.param_lrs["rotation"] = params.rotation_lr * fast_group_lr_boost(params, ParamType::Rotation);
+        config.param_lrs["opacity"] = params.opacity_lr * fast_group_lr_boost(params, ParamType::Opacity);
         config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
         config.fixed_geometry = params.colors_only;
 

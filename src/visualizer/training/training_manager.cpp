@@ -1027,6 +1027,8 @@ namespace lfs::vis {
             return {.outcome = AutoSchedulePolicy::Outcome::Unchanged, .error = {}};
         if (!locked) {
             auto_schedule_policy_.setLocked(false);
+            if (parameters)
+                parameters->useClassicSchedule();
             static_cast<void>(revalidateObsoleteAutoScheduleError());
             if (viewer_)
                 python::bump_scene_generation();
@@ -1037,6 +1039,7 @@ namespace lfs::vis {
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
 
+        parameters->releaseImportedSteps();
         auto result = executeAutoSchedule(
             *parameters,
             autoSchedulePrepareOptions({}, false, resume_manual, true));
@@ -1066,6 +1069,7 @@ namespace lfs::vis {
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
         auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
+        parameters->releaseImportedSteps();
         auto result = executeAutoSchedule(
             *parameters, autoSchedulePrepareOptions({}, false));
         publishAutoScheduleResult(result, false);

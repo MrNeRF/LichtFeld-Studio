@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "core/argument_parser.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
@@ -26,7 +27,6 @@
 #include <random>
 #include <span>
 #include <string_view>
-#include <tuple>
 
 namespace {
 
@@ -395,7 +395,10 @@ namespace {
         EXPECT_EQ(manager.dirtySerial(), serial);
         mrnf.iterations = 30000;
         manager.autoScaleSteps(600);
-        EXPECT_EQ(mrnf.iterations, 60000u);
+        EXPECT_TRUE(mrnf.fast_schedule);
+        EXPECT_EQ(mrnf.iterations, 32000u);
+        EXPECT_EQ(manager.getCurrentParams("mcmc").iterations, 60000u);
+        EXPECT_EQ(manager.getCurrentParams("igs+").iterations, 60000u);
         EXPECT_EQ(manager.dirtySerial(), serial + 1);
     }
 
@@ -404,14 +407,14 @@ namespace {
         ASSERT_TRUE(manager.ensureLoaded());
         manager.autoScaleSteps(600);
         auto& p = manager.getCurrentParams("mrnf");
-        ASSERT_EQ(p.iterations, 60000u);
+        ASSERT_EQ(p.iterations, 32000u);
         p.color_variance_weight = 1.0f;
-        p.color_variance_warmup_iters = 59999;
+        p.color_variance_warmup_iters = 31999;
         ASSERT_TRUE(p.validate().empty()) << p.validate();
         const auto serial = manager.dirtySerial();
         EXPECT_THROW(manager.autoScaleSteps(300), std::invalid_argument);
-        EXPECT_EQ(p.iterations, 60000u);
-        EXPECT_EQ(p.color_variance_warmup_iters, 59999u);
+        EXPECT_EQ(p.iterations, 32000u);
+        EXPECT_EQ(p.color_variance_warmup_iters, 31999u);
         EXPECT_EQ(manager.dirtySerial(), serial);
     }
 
@@ -420,7 +423,9 @@ namespace {
         ASSERT_TRUE(manager.ensureLoaded());
         manager.autoScaleSteps(480);
         manager.autoScaleSteps(560);
-        EXPECT_EQ(manager.getCurrentParams("mrnf").refine_every, 305u);
+        EXPECT_EQ(manager.getCurrentParams("mcmc").refine_every, 187u);
+        EXPECT_EQ(manager.getCurrentParams("mrnf").iterations, 29867u);
+        EXPECT_EQ(manager.getCurrentParams("mrnf").refine_every, 156u);
     }
 
     TEST(ParameterManagerTest, PartialConfigPreservesOmittedDatasetFields) {
@@ -893,19 +898,22 @@ namespace {
     TEST(ParameterManagerTest, PpispAutoControllerTracksImageScaledSchedule) {
         lfs::vis::ParameterManager manager;
         ASSERT_TRUE(manager.ensureLoaded());
-        for (const auto [camera_count, expected_iterations, expected_activation] : {
-                 std::tuple{size_t{300}, size_t{30'000}, 25'000},
-                 std::tuple{size_t{600}, size_t{60'000}, 50'000},
-                 std::tuple{size_t{900}, size_t{90'000}, 75'000},
-             }) {
-            manager.autoScaleSteps(camera_count);
-            const auto params = manager.copyActiveParams();
-            EXPECT_EQ(params.iterations, expected_iterations);
+        const auto check = [&](const std::string_view strategy, const size_t iterations, const int activation) {
+            SCOPED_TRACE(strategy);
+            const auto& params = manager.getCurrentParams(strategy);
+            EXPECT_EQ(params.iterations, iterations);
             EXPECT_EQ(params.ppisp_controller_activation_step, -1);
-            EXPECT_EQ(params.resolved_ppisp_controller_activation_step(
-                          params.resolved_total_iterations()),
-                      expected_activation);
-        }
+            EXPECT_EQ(params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()), activation);
+        };
+        manager.autoScaleSteps(300);
+        check("mrnf", 16'000, 13'600);
+        check("mcmc", 30'000, 25'000);
+        manager.autoScaleSteps(600);
+        check("mrnf", 32'000, 27'200);
+        check("mcmc", 60'000, 50'000);
+        manager.autoScaleSteps(900);
+        check("mrnf", 48'000, 43'000);
+        check("mcmc", 90'000, 75'000);
     }
 
     TEST(ParameterManagerTest,
@@ -1084,6 +1092,7 @@ namespace {
             if (ratio != 1.0f)
                 params.scale_steps(ratio);
         };
+        // MRNF too: none of these starts from the default steps, so the user chose them and they scale as before.
         for (const auto strategy : {"mcmc", "mrnf", "igs+"}) {
             for (const float factor : {-1.0f, 0.0f, 0.5f, 1.0f, 1.1f, 2.0f}) {
                 for (const size_t count : {185u, 301u, 600u, 901u}) {
@@ -1112,17 +1121,113 @@ namespace {
         ASSERT_TRUE(manager.ensureLoaded());
         manager.autoScaleSteps(1200);
 
-        const auto& params = manager.getActiveParams();
-        const float user_scaler = params.steps_scaler / params.image_count_scaler;
+        const auto& mrnf = manager.getCurrentParams("mrnf");
+        const auto& mcmc = manager.getCurrentParams("mcmc");
+        const float user_scaler = mcmc.steps_scaler / mcmc.image_count_scaler;
+        EXPECT_EQ(mrnf.iterations, 64'000u);
         for (size_t count = 1199; count >= 1000; --count) {
             manager.autoScaleSteps(count);
-            EXPECT_EQ(params.iterations, 100 * count) << count;
+            EXPECT_EQ(mcmc.iterations, 100 * count) << count;
+            EXPECT_EQ(mrnf.iterations, lfs::core::param::automatic_mrnf_target_iterations(count)) << count;
         }
 
         manager.autoScaleSteps(500);
-        EXPECT_EQ(params.iterations, 50'000u);
-        EXPECT_FLOAT_EQ(params.image_count_scaler, 500.0f / 300.0f);
-        EXPECT_FLOAT_EQ(params.steps_scaler, user_scaler * params.image_count_scaler);
+        EXPECT_EQ(mcmc.iterations, 50'000u);
+        EXPECT_FLOAT_EQ(mcmc.image_count_scaler, 500.0f / 300.0f);
+        EXPECT_FLOAT_EQ(mcmc.steps_scaler, user_scaler * mcmc.image_count_scaler);
+        auto fresh = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        fresh.apply_automatic_schedule(500);
+        EXPECT_EQ(mrnf.to_json(), fresh.to_json());
+    }
+
+    TEST(ParameterManagerTest, EditedStepsMoveWithTheAutomaticSchedule) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.autoScaleSteps(300);
+        manager.modifyActiveParams([](auto& params) { params.stop_refine = 10'000; });
+        EXPECT_TRUE(manager.copyActiveParams().fast_schedule);
+        manager.autoScaleSteps(600);
+        auto params = manager.copyActiveParams();
+        EXPECT_TRUE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 32'000u);
+        EXPECT_EQ(params.stop_refine, 20'000u);
+        EXPECT_EQ(params.refine_every, 159u);
+
+        // A typed iteration count is kept and takes the run back to the classic schedule for good.
+        manager.modifyActiveParams([](auto& active) { active.iterations = 24'000; });
+        params = manager.copyActiveParams();
+        EXPECT_FALSE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 24'000u);
+        EXPECT_EQ(params.refine_every, 326u);
+        manager.autoScaleSteps(300);
+        params = manager.copyActiveParams();
+        EXPECT_FALSE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 12'000u);
+        EXPECT_EQ(params.refine_every, 163u);
+    }
+
+    TEST(ParameterManagerTest, TypingTheClassicCountKeepsTheClassicSchedule) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.autoScaleSteps(300);
+        ASSERT_EQ(manager.copyActiveParams().iterations, 16'000u);
+        manager.modifyActiveParams([](auto& params) { params.iterations = 30'000; });
+        manager.autoScaleSteps(300); // what starting a run does
+        auto params = manager.copyActiveParams();
+        EXPECT_FALSE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 30'000u);
+        manager.autoScaleSteps(302);
+        params = manager.copyActiveParams();
+        EXPECT_FALSE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 30'200u);
+
+        // Resetting the iterations or locking Auto again releases the count.
+        manager.releaseImportedSteps();
+        manager.autoScaleSteps(300);
+        params = manager.copyActiveParams();
+        EXPECT_TRUE(params.fast_schedule);
+        EXPECT_EQ(params.iterations, 16'000u);
+    }
+
+    // A project saved before the automatic schedule existed has no marker.
+    TEST(ParameterManagerTest, OlderProjectWithADatasetKeepsTheClassicSchedule) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        const auto captured = manager.capturePendingProjectState();
+        ASSERT_TRUE(captured);
+        ASSERT_FALSE(captured->mrnf_current.fast_schedule);
+        for (const bool has_dataset : {true, false}) {
+            SCOPED_TRACE(has_dataset);
+            auto snapshot = *captured;
+            snapshot.dataset.data_path = has_dataset ? "/tmp/older-project" : "";
+            ASSERT_TRUE(manager.restorePendingProjectState(snapshot));
+            manager.autoScaleSteps(600);
+            const auto params = manager.copyActiveParams();
+            EXPECT_EQ(params.fast_schedule, !has_dataset);
+            EXPECT_EQ(params.iterations, has_dataset ? 60'000u : 32'000u);
+        }
+    }
+
+    TEST(AutoSchedulePolicyTest, ClipsTrainOnTheClassicSchedule) {
+        lfs::core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto group = scene.addCameraGroup("Training", dataset, 100);
+        for (int index = 0; index < 100; ++index)
+            scene.addCamera(std::format("Observation {}", index), group,
+                            make_auto_schedule_camera(index, static_cast<double>(index)));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            SCOPED_TRACE(repeat);
+            ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+            EXPECT_TRUE(parameters.copyActiveParams().fast_schedule);
+            EXPECT_EQ(parameters.copyActiveParams().iterations, 16'000u);
+            ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene, true).failed());
+            EXPECT_FALSE(parameters.copyActiveParams().fast_schedule);
+            EXPECT_EQ(parameters.copyActiveParams().iterations, 10'000u);
+        }
     }
 
     TEST(AutoSchedulePolicyTest, ProspectiveEveryThirdCameraUsesSingleScalingPath) {
@@ -1140,11 +1245,12 @@ namespace {
         ASSERT_TRUE(parameters.ensureLoaded());
         lfs::vis::AutoSchedulePolicy policy;
         ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 48'000u);
+        EXPECT_EQ(parameters.getCurrentParams("mcmc").iterations, 90'000u);
         EXPECT_EQ(parameters.copyActiveParams().ppisp_controller_activation_step, -1);
         EXPECT_EQ(parameters.copyActiveParams().resolved_ppisp_controller_activation_step(
                       parameters.copyActiveParams().resolved_total_iterations()),
-                  75'000);
+                  43'000);
 
         std::vector<lfs::core::Scene::CameraTrainingFlag> every_third;
         every_third.reserve(camera_ids.size());
@@ -1172,9 +1278,10 @@ namespace {
                 EXPECT_EQ(actual.*field.member, expected.*field.member) << role << ':' << field.name;
         }
         const auto active = parameters.copyActiveParams();
-        EXPECT_EQ(active.iterations, 30'000u);
+        EXPECT_EQ(active.iterations, 16'000u);
+        EXPECT_EQ(parameters.getCurrentParams("mcmc").iterations, 30'000u);
         EXPECT_EQ(active.ppisp_controller_activation_step, -1);
-        EXPECT_EQ(active.resolved_ppisp_controller_activation_step(active.resolved_total_iterations()), 25'000);
+        EXPECT_EQ(active.resolved_ppisp_controller_activation_step(active.resolved_total_iterations()), 13'600);
     }
 
     TEST(AutoSchedulePolicyTest, ProspectiveMaskComposesWithUserScaler) {
@@ -1227,12 +1334,12 @@ namespace {
 
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 100u);
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 16'000u);
 
         parameters.modifyActiveParams([](auto& params) { params.undistort = true; });
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
         EXPECT_EQ(scene.getActiveTrainingViewCount(true), 600u);
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
     }
 
     TEST(AutoSchedulePolicyTest, FailedProspectiveCommitIsAtomicAndSingleFailureResolvesLater) {
@@ -1272,11 +1379,11 @@ namespace {
         auto unresolved = policy.recordFailure(std::move(failed));
         EXPECT_TRUE(unresolved.failed());
         EXPECT_FALSE(policy.unresolvedError().empty());
-        parameters.getCurrentParams("mrnf").iterations = 30'000;
+        parameters.getCurrentParams("mrnf").iterations = 16'000;
         const auto repaired = apply_auto_schedule(policy, parameters, scene);
         EXPECT_FALSE(repaired.failed()) << repaired.error;
         EXPECT_TRUE(policy.unresolvedError().empty());
-        EXPECT_EQ(parameters.getCurrentParams("mrnf").iterations, 60'000u);
+        EXPECT_EQ(parameters.getCurrentParams("mrnf").iterations, 32'000u);
     }
 
     TEST(AutoSchedulePolicyTest, EligibilityLocksPreserveTheSchedule) {
@@ -1291,7 +1398,7 @@ namespace {
         lfs::vis::AutoSchedulePolicy policy;
 
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
         const auto eligible_params = parameters.copyActiveParams().to_json();
         const auto eligible_generation = policy.generation();
         // TrainerManager maps Running, Paused, and Finished to eligible=false.
@@ -1309,7 +1416,7 @@ namespace {
         policy.setLocked(false);
         EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
                   lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
 
         policy.setLocked(true);
         policy.setStaticManualOverride(true);
@@ -1349,7 +1456,7 @@ namespace {
         lfs::vis::AutoSchedulePolicy policy;
         policy.bindDataset("/tmp/dataset-a");
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
 
         policy.setStaticManualOverride(true);
         const auto same_dataset_generation = policy.generation();
@@ -1362,13 +1469,13 @@ namespace {
         policy.setStaticManualOverride(false);
         EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
                   lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
 
         // Replacing presets at the same camera count invalidates the cached marker.
         parameters.resetToDefaults();
         EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
         ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
 
         policy.setStaticManualOverride(true);
         const auto before_dataset_change = policy.generation();
@@ -1376,14 +1483,14 @@ namespace {
         EXPECT_GT(policy.generation(), before_dataset_change);
         EXPECT_FALSE(policy.staticManualOverride());
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
 
         parameters.resetToDefaults();
         policy.setStaticManualOverride(true);
         policy.clearSession();
         EXPECT_FALSE(policy.staticManualOverride());
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
     }
 
     TEST(AutoSchedulePolicyTest, ConfigImportAndPresetReplacementInvalidateCachedMarker) {
@@ -1397,7 +1504,7 @@ namespace {
         ASSERT_TRUE(parameters.ensureLoaded());
         lfs::vis::AutoSchedulePolicy policy;
         ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 48'000u);
         EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
                   lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
 
@@ -1418,6 +1525,7 @@ namespace {
         ASSERT_TRUE(imported) << imported.error().detail();
         EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
 
+        // The file spells the steps out, so they count as the user's.
         const auto after_import = apply_auto_schedule(policy, parameters, scene);
         EXPECT_TRUE(after_import.applied());
         EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
@@ -1486,7 +1594,7 @@ namespace {
         ASSERT_TRUE(parameters.ensureLoaded());
         lfs::vis::AutoSchedulePolicy policy;
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 16'000u);
 
         policy.setStaticManualOverride(true);
         for (int index = 300; index < 600; ++index)
@@ -1494,7 +1602,7 @@ namespace {
                             make_auto_schedule_camera(index));
         EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
                   lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 16'000u);
 
         auto relock = policy.prepare(
             parameters, scene,
@@ -1506,7 +1614,7 @@ namespace {
         policy.finishRelock();
         EXPECT_TRUE(policy.locked());
         EXPECT_FALSE(policy.staticManualOverride());
-        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 32'000u);
     }
 
     TEST(AutoSchedulePolicyTest, TemporalManualStateIsPerStrategyAndRelockIsAtomic) {
@@ -1751,8 +1859,8 @@ namespace {
         EXPECT_EQ(manager.getActiveParams().to_json(), seeded);
         manager.clearSession();
         manager.autoScaleSteps(600);
-        EXPECT_EQ(manager.getActiveParams().iterations,
-                  2 * lfs::core::param::OptimizationParameters::mrnf_defaults().iterations);
+        EXPECT_TRUE(manager.getActiveParams().fast_schedule);
+        EXPECT_EQ(manager.getActiveParams().iterations, 32'000u);
     }
 
     // Catches a lock that outlives imports or is read back from a project file.

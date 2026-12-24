@@ -1134,6 +1134,9 @@ set(TEST_FILES
     test_pipelined_loader.cpp
     test_pipelined_loader_ledger.cpp
     test_pipelined_loader_sidecar_jpeg2k.cpp
+    test_camera_outlier_guard.cpp
+    test_gut_fused_shN.cpp
+    test_mrnf_automatic_schedule.cpp
     test_image_sharpen.cpp
     test_image_input_lut.cpp
     test_operator_return_value.cpp

@@ -46,7 +46,7 @@ namespace lfs::core::args {
 
         // Registry ranges are UI-clamp semantics; CLI acceptance is intentionally wider.
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
-            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; cannot be combined with --steps-scaler"},
+            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; cannot be combined with --steps-scaler; setting it trains MRNF on its classic schedule instead of the automatic one"},
             OptimizationCliBinding{"--strategy", "strategy", String, false, "; legacy aliases: mnrf, lfs"},
             OptimizationCliBinding{"--sh-degree", "sh_degree", Integer},
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", Integer},
@@ -2135,6 +2135,9 @@ namespace {
                     opt.apply_training_profile(*training_profile_val);
                 }
 
+                // Also over a config file that an automatic run saved.
+                if (opt.fast_schedule && (iterations_val || steps_scaler_val))
+                    opt.apply_classic_mrnf_schedule_defaults();
                 if (steps_scaler_val) {
                     opt.steps_scaler = *steps_scaler_val;
                     opt.image_count_scaler = 1.f;

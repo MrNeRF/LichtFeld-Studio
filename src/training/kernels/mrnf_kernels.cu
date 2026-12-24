@@ -44,11 +44,211 @@ namespace lfs::training::mrnf_strategy {
             return logf(p / (1.0f - p));
         }
 
-        struct positive_weight {
-            __host__ __device__ bool operator()(const float w) const {
-                return w > 0.0f;
-            }
+        // Unsigned bits that order like the float: a larger key has larger bits.
+        // Matches cub::Traits<float>::TwiddleIn bit-for-bit.
+        __host__ __device__ __forceinline__ uint32_t orderable_bits(const uint32_t bits) {
+            return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        }
+
+        __host__ __device__ __forceinline__ uint32_t float_bits_from_orderable(const uint32_t bits) {
+            return (bits & 0x80000000u) ? (bits & 0x7fffffffu) : ~bits;
+        }
+
+        constexpr int kBoundsRadixBits = 8;
+        constexpr int kBoundsRadixBins = 1 << kBoundsRadixBits;
+
+        struct AscRadixState {
+            uint32_t prefix;
+            uint32_t remaining;
         };
+
+        struct MedianRadixState {
+            uint32_t prefix;
+            uint32_t remaining;
+            uint32_t total;
+        };
+
+        __global__ void percentile_bounds_hist_kernel(
+            const float* __restrict__ means,
+            const bool* __restrict__ include_mask,
+            const size_t N,
+            const AscRadixState* __restrict__ state,
+            const int shift,
+            uint32_t* __restrict__ histogram) {
+            __shared__ uint32_t s_hist[6][kBoundsRadixBins];
+            for (int bin = threadIdx.x; bin < kBoundsRadixBins; bin += blockDim.x) {
+#pragma unroll
+                for (int q = 0; q < 6; ++q)
+                    s_hist[q][bin] = 0u;
+            }
+            __syncthreads();
+
+            uint32_t pref[6];
+#pragma unroll
+            for (int q = 0; q < 6; ++q)
+                pref[q] = state[q].prefix;
+            const uint32_t decided =
+                (shift + kBoundsRadixBits >= 32) ? 0u : (0xffffffffu << (shift + kBoundsRadixBits));
+            const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+            if (shift == 24) {
+                for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < N; i += stride) {
+                    if (include_mask != nullptr && !include_mask[i])
+                        continue;
+                    const float x = means[i * 3u + 0u];
+                    const float y = means[i * 3u + 1u];
+                    const float z = means[i * 3u + 2u];
+                    const uint32_t kx = orderable_bits(__float_as_uint(x));
+                    const uint32_t ky = orderable_bits(__float_as_uint(y));
+                    const uint32_t kz = orderable_bits(__float_as_uint(z));
+                    atomicAdd(&s_hist[0][(kx >> 24) & 0xffu], 1u);
+                    atomicAdd(&s_hist[2][(ky >> 24) & 0xffu], 1u);
+                    atomicAdd(&s_hist[4][(kz >> 24) & 0xffu], 1u);
+                }
+            } else {
+                for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < N; i += stride) {
+                    if (include_mask != nullptr && !include_mask[i])
+                        continue;
+                    const float x = means[i * 3u + 0u];
+                    const float y = means[i * 3u + 1u];
+                    const float z = means[i * 3u + 2u];
+                    const uint32_t k[3] = {
+                        orderable_bits(__float_as_uint(x)),
+                        orderable_bits(__float_as_uint(y)),
+                        orderable_bits(__float_as_uint(z)),
+                    };
+#pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        const uint32_t ka = k[a];
+                        const uint32_t digit = (ka >> shift) & 0xffu;
+                        if (((ka ^ pref[2 * a + 0]) & decided) == 0u)
+                            atomicAdd(&s_hist[2 * a + 0][digit], 1u);
+                        if (((ka ^ pref[2 * a + 1]) & decided) == 0u)
+                            atomicAdd(&s_hist[2 * a + 1][digit], 1u);
+                    }
+                }
+            }
+            __syncthreads();
+
+            for (int bin = threadIdx.x; bin < kBoundsRadixBins; bin += blockDim.x) {
+                if (shift == 24) {
+#pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        const uint32_t c = s_hist[2 * a][bin];
+                        if (c != 0u)
+                            atomicAdd(&histogram[(2 * a) * kBoundsRadixBins + bin], c);
+                    }
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 6; ++q) {
+                        const uint32_t c = s_hist[q][bin];
+                        if (c != 0u)
+                            atomicAdd(&histogram[q * kBoundsRadixBins + bin], c);
+                    }
+                }
+            }
+        }
+
+        __global__ void percentile_bounds_pick_kernel(
+            AscRadixState* __restrict__ state,
+            uint32_t* __restrict__ histogram,
+            const int shift) {
+            const int q = threadIdx.x;
+            if (q >= 6)
+                return;
+            const int src_q = (shift == 24) ? (q & ~1) : q;
+            const uint32_t* const hist_in = histogram + src_q * kBoundsRadixBins;
+            const uint32_t rem = state[q].remaining;
+            uint32_t below = 0u;
+            for (int d = 0; d < kBoundsRadixBins; ++d) {
+                const uint32_t c = hist_in[d];
+                if (below + c > rem) {
+                    state[q].prefix |= static_cast<uint32_t>(d) << shift;
+                    state[q].remaining = rem - below;
+                    break;
+                }
+                below += c;
+            }
+            __syncthreads();
+            uint32_t* const hist_clear = histogram + q * kBoundsRadixBins;
+            for (int d = 0; d < kBoundsRadixBins; ++d)
+                hist_clear[d] = 0u;
+        }
+
+        __global__ void median_geomean_hist_kernel(
+            const float* __restrict__ scaling_raw,
+            const bool* __restrict__ include_mask,
+            const size_t N,
+            const MedianRadixState* __restrict__ state,
+            const int shift,
+            uint32_t* __restrict__ histogram) {
+            if (shift < 24 && state->total == 0u)
+                return;
+            __shared__ uint32_t s_hist[kBoundsRadixBins];
+            for (int bin = threadIdx.x; bin < kBoundsRadixBins; bin += blockDim.x)
+                s_hist[bin] = 0u;
+            __syncthreads();
+
+            const uint32_t pref = state->prefix;
+            const uint32_t decided =
+                (shift + kBoundsRadixBits >= 32) ? 0u : (0xffffffffu << (shift + kBoundsRadixBits));
+            const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+
+            for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < N; i += stride) {
+                if (include_mask != nullptr && !include_mask[i])
+                    continue;
+                const float s0 = scaling_raw[i * 3u + 0u];
+                const float s1 = scaling_raw[i * 3u + 1u];
+                const float s2 = scaling_raw[i * 3u + 2u];
+                const float g = expf((s0 + s1 + s2) * (1.0f / 3.0f));
+                if (!isfinite(g) || !(g > 0.0f))
+                    continue;
+                const uint32_t key = orderable_bits(__float_as_uint(g));
+                if (shift == 24 || (((key ^ pref) & decided) == 0u))
+                    atomicAdd(&s_hist[(key >> shift) & 0xffu], 1u);
+            }
+            __syncthreads();
+
+            for (int bin = threadIdx.x; bin < kBoundsRadixBins; bin += blockDim.x) {
+                const uint32_t c = s_hist[bin];
+                if (c != 0u)
+                    atomicAdd(&histogram[bin], c);
+            }
+        }
+
+        __global__ void median_geomean_pick_kernel(
+            MedianRadixState* __restrict__ state,
+            uint32_t* __restrict__ histogram,
+            const int shift) {
+            if (shift == 24) {
+                uint32_t total = 0u;
+                for (int d = 0; d < kBoundsRadixBins; ++d)
+                    total += histogram[d];
+                state->total = total;
+                state->prefix = 0u;
+                state->remaining = total / 2u;
+                if (total == 0u) {
+                    for (int d = 0; d < kBoundsRadixBins; ++d)
+                        histogram[d] = 0u;
+                    return;
+                }
+            } else if (state->total == 0u) {
+                return;
+            }
+            const uint32_t rem = state->remaining;
+            uint32_t below = 0u;
+            for (int d = 0; d < kBoundsRadixBins; ++d) {
+                const uint32_t c = histogram[d];
+                if (below + c > rem) {
+                    state->prefix |= static_cast<uint32_t>(d) << shift;
+                    state->remaining = rem - below;
+                    break;
+                }
+                below += c;
+            }
+            for (int d = 0; d < kBoundsRadixBins; ++d)
+                histogram[d] = 0u;
+        }
 
     } // namespace
 
@@ -269,7 +469,8 @@ namespace lfs::training::mrnf_strategy {
         const float* __restrict__ reach,
         float log_soft_elongation,
         const bool* __restrict__ planar_surfel_mask,
-        size_t planar_surfel_mask_size) {
+        size_t planar_surfel_mask_size,
+        float opacity_decay_solid) {
 
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
@@ -306,6 +507,11 @@ namespace lfs::training::mrnf_strategy {
                     // Legacy non-LiDAR opaque-preserving decay.
                     eff_delta = opacity_delta * one_minus * one_minus;
                 }
+            } else if (opacity_decay_solid >= 0.0f) {
+                // Translucent splats take the full decay, solid ones their own rate.
+                const float solid_delta = opacity_decay_solid * t_shrink;
+                const float h = fmaxf(1.0f - op, 0.0f);
+                eff_delta = solid_delta + (opacity_delta - solid_delta) * h * h;
             }
             if (eff_delta != 0.0f || isinf(raw_opacities[idx])) {
                 raw_opacities[idx] = d_logit(op - eff_delta);
@@ -386,10 +592,15 @@ namespace lfs::training::mrnf_strategy {
         const bool scale_decay_rendered_only,
         const float max_elongation_ratio,
         const bool* planar_surfel_mask,
-        size_t planar_surfel_mask_size) {
+        size_t planar_surfel_mask_size,
+        const float opacity_decay_solid) {
 
         if (N == 0)
             return;
+
+        // Equal rates take the plain path, whose rounding the taper would not reproduce.
+        const float solid_decay =
+            opacity_decay_solid >= 0.0f && opacity_decay_solid != opacity_decay ? opacity_decay_solid : -1.0f;
 
         float log_soft_elongation = 0.0f;
         if (std::isfinite(max_elongation_ratio) && max_elongation_ratio > 1.0f) {
@@ -407,13 +618,13 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, true, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, true, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             } else {
@@ -421,13 +632,13 @@ namespace lfs::training::mrnf_strategy {
                     mrnf_decay_kernel<true, false, true><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 } else {
                     mrnf_decay_kernel<true, false, false><<<blocks, threads, 0, s>>>(
                         raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                         opacity_decay, scale_decay, train_t, N, rendered_count, reach,
-                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                        log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                     LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_with_rendered_count");
                 }
             }
@@ -436,26 +647,16 @@ namespace lfs::training::mrnf_strategy {
                 mrnf_decay_kernel<false, true, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             } else {
                 mrnf_decay_kernel<false, false, false><<<blocks, threads, 0, s>>>(
                     raw_opacities, log_scales, frozen_mask, frozen_mask_size,
                     opacity_decay, scale_decay, train_t, N, nullptr, reach,
-                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size);
+                    log_soft_elongation, planar_surfel_mask, planar_surfel_mask_size, solid_decay);
                 LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.decay_without_rendered_count");
             }
         }
-    }
-
-    __global__ void extract_axis_kernel(
-        const float* __restrict__ means,
-        float* __restrict__ output,
-        int axis,
-        size_t N) {
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx < N)
-            output[idx] = means[idx * 3 + axis];
     }
 
     std::pair<size_t, size_t> percentile_bounds_ranks(const size_t n, const float percentile) {
@@ -477,51 +678,76 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         float percentile,
         MRNFBounds* bounds,
-        void* stream) {
+        void* stream,
+        const bool* include_mask,
+        size_t active_n) {
 
         LFS_ASSERT(bounds != nullptr);
-        const auto [low_idx, high_idx] = percentile_bounds_ranks(N, percentile);
         cudaStream_t s = resolve_stream(stream);
 
-        const int n_int = static_cast<int>(N);
+        size_t eff_n = N;
+        if (include_mask != nullptr) {
+            if (active_n > 0) {
+                eff_n = active_n;
+            } else if (N > 0) {
+                eff_n = static_cast<size_t>(
+                    thrust::count(thrust::cuda::par.on(s), include_mask, include_mask + N, true));
+            }
+        }
+        const auto [low_idx, high_idx] = percentile_bounds_ranks(eff_n, percentile);
 
-        const size_t values_bytes = cuda_scratch::checked_bytes(
-            N, sizeof(float), "MRNF percentile values");
-        cuda_scratch::DeviceBuffer input_buffer(values_bytes, s, "mrnf.percentile.input");
-        cuda_scratch::DeviceBuffer sorted_buffer(values_bytes, s, "mrnf.percentile.sorted");
-        auto* d_input = input_buffer.as<float>();
-        auto* d_sorted = sorted_buffer.as<float>();
+        // 4-pass masked on-the-fly 6-way 8-bit radix select: ~6 KB scratch, 1 D2H sync,
+        // 0 full sorts, bit-exact with cub::DeviceRadixSort::SortKeys.
+        cuda_scratch::DeviceBuffer state_buf(6 * sizeof(AscRadixState), s, "mrnf.percentile.state");
+        cuda_scratch::DeviceBuffer hist_buf(
+            6 * kBoundsRadixBins * sizeof(uint32_t), s, "mrnf.percentile.hist");
+        auto* d_state = state_buf.as<AscRadixState>();
+        auto* d_hist = hist_buf.as<uint32_t>();
 
-        cuda_scratch::CubWorkspace cub_workspace(
-            "cub::DeviceRadixSort::SortKeys", s,
-            [&](void* workspace, size_t& workspace_bytes) {
-                return lfs::core::cuda::DeviceRadixSort::SortKeys(
-                    workspace, workspace_bytes, d_input, d_sorted, n_int, 0, 32, s);
-            });
+        AscRadixState h_init[6];
+        for (int a = 0; a < 3; ++a) {
+            h_init[2 * a + 0] = {0u, static_cast<uint32_t>(low_idx)};
+            h_init[2 * a + 1] = {0u, static_cast<uint32_t>(high_idx)};
+        }
+        LFS_CUDA_CHECK_MSG(
+            cudaMemcpyAsync(d_state, h_init, sizeof(h_init), cudaMemcpyHostToDevice, s),
+            "MRNF percentile state upload");
+        LFS_CUDA_CHECK_MSG(
+            cudaMemsetAsync(d_hist, 0, 6 * kBoundsRadixBins * sizeof(uint32_t), s),
+            "MRNF percentile hist clear");
 
         constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        int device = 0;
+        int sms = 0;
+        LFS_CUDA_CHECK(cudaGetDevice(&device));
+        LFS_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        const int blocks = static_cast<int>(std::min<size_t>(
+            (N + threads - 1) / threads, static_cast<size_t>(std::max(sms, 1)) * 8));
 
-        float h_low, h_high;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            percentile_bounds_hist_kernel<<<blocks, threads, 0, s>>>(
+                means, include_mask, N, d_state, shift, d_hist);
+            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.percentile_hist");
+            percentile_bounds_pick_kernel<<<1, 6, 0, s>>>(d_state, d_hist, shift);
+            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.percentile_pick");
+        }
+
+        AscRadixState h_out[6]{};
+        LFS_CUDA_CHECK_MSG(
+            cudaMemcpyAsync(h_out, d_state, sizeof(h_out), cudaMemcpyDeviceToHost, s),
+            "MRNF percentile state readback");
+        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(s), "MRNF percentile stream sync");
+
         float extents[3], centers[3];
-
-        for (int axis = 0; axis < 3; ++axis) {
-            extract_axis_kernel<<<blocks, threads, 0, s>>>(means, d_input, axis, N);
-            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "MRNF percentile axis extraction");
-            cub_workspace.run([&](void* workspace, size_t& workspace_bytes) {
-                return lfs::core::cuda::DeviceRadixSort::SortKeys(
-                    workspace, workspace_bytes, d_input, d_sorted, n_int, 0, 32, s);
-            });
-            LFS_CUDA_CHECK_MSG(
-                cudaMemcpyAsync(&h_low, d_sorted + low_idx, sizeof(float), cudaMemcpyDeviceToHost, s),
-                "MRNF percentile low readback");
-            LFS_CUDA_CHECK_MSG(
-                cudaMemcpyAsync(&h_high, d_sorted + high_idx, sizeof(float), cudaMemcpyDeviceToHost, s),
-                "MRNF percentile high readback");
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(s), "MRNF percentile stream sync");
-
-            centers[axis] = (h_low + h_high) * 0.5f;
-            extents[axis] = (h_high - h_low) * 0.5f;
+        for (int a = 0; a < 3; ++a) {
+            const uint32_t lo_bits = float_bits_from_orderable(h_out[2 * a + 0].prefix);
+            const uint32_t hi_bits = float_bits_from_orderable(h_out[2 * a + 1].prefix);
+            float h_low = 0.0f;
+            float h_high = 0.0f;
+            std::memcpy(&h_low, &lo_bits, sizeof(float));
+            std::memcpy(&h_high, &hi_bits, sizeof(float));
+            centers[a] = (h_low + h_high) * 0.5f;
+            extents[a] = (h_high - h_low) * 0.5f;
         }
 
         for (int i = 0; i < 3; ++i) {
@@ -535,45 +761,13 @@ namespace lfs::training::mrnf_strategy {
         bounds->max_extent = sorted_ext[2];
     }
 
-    __global__ void geomean_extent_kernel(
-        const float* __restrict__ scaling_raw,
-        float* __restrict__ extents,
-        size_t N) {
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx >= N)
-            return;
-        const float s0 = scaling_raw[idx * 3 + 0];
-        const float s1 = scaling_raw[idx * 3 + 1];
-        const float s2 = scaling_raw[idx * 3 + 2];
-        const float g = expf((s0 + s1 + s2) * (1.0f / 3.0f));
-        extents[idx] = (isfinite(g) && g > 0.0f) ? g : 0.0f;
-    }
-
-    __global__ void fill_pos_inf_kernel(float* data, size_t n) {
-        const size_t i = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (i < n)
-            data[i] = INFINITY;
-    }
-
-    __global__ void store_positive_median_kernel(
-        const float* __restrict__ sorted,
-        const int* __restrict__ count,
-        float* __restrict__ out) {
-        const int c = *count;
-        if (c <= 0) {
-            *out = 0.0f;
-            return;
-        }
-        const float m = sorted[c / 2];
-        *out = (isfinite(m) && m > 0.0f) ? m : 0.0f;
-    }
-
     void launch_median_geomean_extent(
         const float* scaling_raw,
         size_t N,
         float* out_median,
         bool* out_valid,
-        void* stream) {
+        void* stream,
+        const bool* include_mask) {
 
         LFS_ASSERT(out_median != nullptr);
         LFS_ASSERT(out_valid != nullptr);
@@ -585,84 +779,55 @@ namespace lfs::training::mrnf_strategy {
                        "MRNF median-extent input exceeds CUB's int item-count limit");
 
         cudaStream_t s = resolve_stream(stream);
-        const int n_int = static_cast<int>(N);
+        cuda_scratch::DeviceBuffer state_buf(sizeof(MedianRadixState), s, "mrnf.median_extent.state");
+        cuda_scratch::DeviceBuffer hist_buf(
+            kBoundsRadixBins * sizeof(uint32_t), s, "mrnf.median_extent.hist");
+        auto* d_state = state_buf.as<MedianRadixState>();
+        auto* d_hist = hist_buf.as<uint32_t>();
+        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(d_state, 0, sizeof(MedianRadixState), s),
+                           "MRNF median-extent state clear");
+        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(d_hist, 0, kBoundsRadixBins * sizeof(uint32_t), s),
+                           "MRNF median-extent hist clear");
+
         constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        int device = 0;
+        int sms = 0;
+        LFS_CUDA_CHECK(cudaGetDevice(&device));
+        LFS_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        const int blocks = static_cast<int>(std::min<size_t>(
+            (N + threads - 1) / threads, static_cast<size_t>(std::max(sms, 1)) * 8));
 
-        const size_t values_bytes = cuda_scratch::checked_bytes(
-            N, sizeof(float), "MRNF median geomean extents");
-        cuda_scratch::DeviceBuffer extents_buf(values_bytes, s, "mrnf.median_extent.input");
-        cuda_scratch::DeviceBuffer selected_buf(values_bytes, s, "mrnf.median_extent.selected");
-        cuda_scratch::DeviceBuffer sorted_buf(values_bytes, s, "mrnf.median_extent.sorted");
-        cuda_scratch::DeviceBuffer count_buf(sizeof(int), s, "mrnf.median_extent.count");
-        cuda_scratch::DeviceBuffer median_buf(sizeof(float), s, "mrnf.median_extent.scalar");
-
-        auto* d_ext = extents_buf.as<float>();
-        auto* d_sel = selected_buf.as<float>();
-        auto* d_sorted = sorted_buf.as<float>();
-        auto* d_count = count_buf.as<int>();
-        auto* d_median = median_buf.as<float>();
-        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(d_count, 0, sizeof(int), s),
-                           "MRNF median-extent count zero");
-        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(d_median, 0, sizeof(float), s),
-                           "MRNF median-extent scalar zero");
-
-        geomean_extent_kernel<<<blocks, threads, 0, s>>>(scaling_raw, d_ext, N);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.geomean_extent");
-        fill_pos_inf_kernel<<<blocks, threads, 0, s>>>(d_sel, N);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.median_extent_fill_inf");
-
-        // Named predicate, kept from the PR #1840 Windows fix: this CUB call sits inside a
-        // host lambda, where nvcc+MSVC rejected a braced temporary. Do not inline it back.
-        const positive_weight positive_pred;
-        auto select_op = [&](void* workspace, size_t& workspace_bytes) {
-            return cub::DeviceSelect::If(
-                workspace, workspace_bytes, d_ext, d_sel, d_count,
-                n_int, positive_pred, s);
-        };
-        size_t select_bytes = 0;
-        LFS_CUDA_CHECK_MSG(select_op(nullptr, select_bytes), "MRNF median-extent select size");
-        if (select_bytes > 0) {
-            cuda_scratch::CubWorkspace select_ws(
-                "cub::DeviceSelect::If", s, select_op);
-            select_ws.run(select_op);
-        } else {
-            LFS_CUDA_CHECK_MSG(select_op(nullptr, select_bytes), "MRNF median-extent select");
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            median_geomean_hist_kernel<<<blocks, threads, 0, s>>>(
+                scaling_raw, include_mask, N, d_state, shift, d_hist);
+            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.median_extent_hist");
+            median_geomean_pick_kernel<<<1, 1, 0, s>>>(d_state, d_hist, shift);
+            LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.median_extent_pick");
         }
 
-        auto sort_op = [&](void* workspace, size_t& workspace_bytes) {
-            return lfs::core::cuda::DeviceRadixSort::SortKeys(
-                workspace, workspace_bytes, d_sel, d_sorted, n_int, 0, 32, s);
-        };
-        size_t sort_bytes = 0;
-        LFS_CUDA_CHECK_MSG(sort_op(nullptr, sort_bytes), "MRNF median-extent sort size");
-        if (sort_bytes > 0) {
-            cuda_scratch::CubWorkspace sort_ws(
-                "cub::DeviceRadixSort::SortKeys", s, sort_op);
-            sort_ws.run(sort_op);
-        } else {
-            LFS_CUDA_CHECK_MSG(sort_op(nullptr, sort_bytes), "MRNF median-extent sort");
-        }
-
-        store_positive_median_kernel<<<1, 1, 0, s>>>(d_sorted, d_count, d_median);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.store_positive_median");
+        MedianRadixState h_state{};
         LFS_CUDA_CHECK_MSG(
-            cudaMemcpyAsync(out_median, d_median, sizeof(float), cudaMemcpyDeviceToHost, s),
-            "MRNF median-extent readback");
+            cudaMemcpyAsync(&h_state, d_state, sizeof(h_state), cudaMemcpyDeviceToHost, s),
+            "MRNF median-extent state readback");
         LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(s), "MRNF median-extent stream sync");
-        *out_valid = std::isfinite(*out_median) && *out_median > 0.0f;
+        if (h_state.total == 0u) {
+            *out_median = 0.0f;
+            *out_valid = false;
+            return;
+        }
+        const uint32_t m_bits = float_bits_from_orderable(h_state.prefix);
+        float m = 0.0f;
+        std::memcpy(&m, &m_bits, sizeof(float));
+        if (std::isfinite(m) && m > 0.0f) {
+            *out_median = m;
+            *out_valid = true;
+        } else {
+            *out_median = 0.0f;
+            *out_valid = false;
+        }
     }
 
     namespace {
-        // Unsigned bits that order like the float: a larger key has larger bits.
-        __host__ __device__ __forceinline__ uint32_t orderable_bits(const uint32_t bits) {
-            return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-        }
-
-        __host__ __device__ __forceinline__ uint32_t float_bits_from_orderable(const uint32_t bits) {
-            return (bits & 0x80000000u) ? (bits & 0x7fffffffu) : ~bits;
-        }
-
         // Non-positive and NaN weights get 0, below every real key.
         __global__ void gumbel_key_bits_kernel(
             const float* __restrict__ weights,

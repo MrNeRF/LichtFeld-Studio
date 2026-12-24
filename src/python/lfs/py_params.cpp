@@ -9,6 +9,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_defaults.hpp"
 #include "core/property_display_name.hpp"
@@ -191,6 +192,10 @@ namespace lfs::python {
         // Capacity-dependent defaults follow the current capacity, not edited rates.
         if (meta.id != "max_cap")
             source.max_cap = active.max_cap;
+        if (active.fast_schedule) {
+            source.apply_automatic_schedule(core::param::views_for_image_count_scaler(active.image_count_scaler));
+            return resolve_optimization_default(meta, source);
+        }
         // Resetting iterations removes a manual override but retains dataset scaling.
         const float scale = meta.id == "iterations" ? active.image_count_scaler : active.steps_scaler;
         if (std::isfinite(scale) && scale > 0.0f && scale != 1.0f)
@@ -815,8 +820,22 @@ namespace lfs::python {
             if (const auto* const manager = get_parameter_manager())
                 manual_temporal_strategy = manager->getActiveStrategy();
         }
+        const bool selects_schedule = !vis::ParameterManager::runInProgress() && !temporal_training_scene();
         modify_params([&](auto& p) {
-            auto candidate = p.scaled_to_iterations(target);
+            // Before a run, a new count scales the classic schedule. The default count brings back the default steps
+            // themselves, because scaling a shorter schedule back up would round them.
+            auto source = p;
+            if (selects_schedule && target != p.iterations) {
+                if (p.fast_schedule) {
+                    source = vis::ParameterManager::classicSchedule(p);
+                } else if (core::param::is_mrnf_strategy(p.strategy)) {
+                    auto defaults = p;
+                    defaults.apply_classic_mrnf_schedule_defaults(p.image_count_scaler);
+                    if (target == defaults.iterations)
+                        source = std::move(defaults);
+                }
+            }
+            auto candidate = source.scaled_to_iterations(target);
             auto candidate_ref = PropertyObjectRef::cpp(&candidate);
             meta->setter(candidate_ref, new_value);
             if (const auto error = candidate.validate(); !error.empty())
@@ -1635,10 +1654,13 @@ namespace lfs::python {
             .def(
                 "apply_step_scaling",
                 [](PyOptimizationParams&, float new_scaler) {
-                    modify_params([new_scaler](auto& opt) {
-                        auto candidate = opt;
+                    const bool selects_schedule = !vis::ParameterManager::runInProgress();
+                    modify_params([new_scaler, selects_schedule](auto& opt) {
+                        auto candidate = selects_schedule && opt.fast_schedule
+                                             ? vis::ParameterManager::classicSchedule(opt)
+                                             : opt;
                         const float clamped = std::max(0.0f, new_scaler);
-                        const float prev = opt.steps_scaler;
+                        const float prev = candidate.steps_scaler;
                         if (clamped > 0.0f) {
                             const float ratio = (prev > 0.0f) ? (clamped / prev) : clamped;
                             candidate.scale_steps(ratio);

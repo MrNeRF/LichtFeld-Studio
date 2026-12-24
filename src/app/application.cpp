@@ -22,6 +22,7 @@
 #include "core/legacy_settings_migration.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/pinned_memory_allocator.hpp"
@@ -1056,6 +1057,24 @@ namespace lfs::app {
             responder.join();
         }
 
+        // Gives a new MRNF run the automatic schedule, unless the user set a step value or the classic run is no longer.
+        void resolveHeadlessSchedule(core::param::TrainingParameters& params, const core::Scene& scene) {
+            auto& opt = params.optimization;
+            if (!opt.supports_automatic_schedule()) {
+                if (opt.fast_schedule)
+                    opt.apply_classic_mrnf_schedule_defaults();
+                return;
+            }
+            if (params.cli_step_values_set || core::param::has_explicit_steps(params.overrides))
+                return;
+            const size_t views = scene.getActiveTrainingViewCount(opt.undistort);
+            if (views == 0 || core::param::automatic_mrnf_target_iterations(views) >= opt.iterations)
+                return;
+            opt.apply_automatic_schedule(views, &params.overrides);
+            LOG_INFO("Automatic MRNF schedule for {} training views: {} iterations, refinement every {} steps until {}",
+                     views, opt.iterations, opt.refine_every, opt.stop_refine);
+        }
+
         int runHeadlessWithTCP(std::unique_ptr<lfs::core::param::TrainingParameters> params) {
             if (params->dataset.data_path.empty() &&
                 !params->resume_checkpoint &&
@@ -1104,6 +1123,7 @@ namespace lfs::app {
                         LOG_ERROR("Failed to load training data: {}", result.error());
                         return 1;
                     }
+                    resolveHeadlessSchedule(*params, scene);
 
                     if (const auto result = training::initializeTrainingModel(*params, scene); !result) {
                         LOG_ERROR("Failed to initialize model: {}", result.error());
@@ -1728,6 +1748,7 @@ namespace lfs::app {
                         LOG_ERROR("Failed to load training data: {}", result.error());
                         return 1;
                     }
+                    resolveHeadlessSchedule(*params, scene);
 
                     if (const auto result = training::initializeTrainingModel(*params, scene); !result) {
                         LOG_ERROR("Failed to initialize model: {}", result.error());

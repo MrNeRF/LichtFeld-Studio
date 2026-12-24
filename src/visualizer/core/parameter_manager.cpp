@@ -7,19 +7,20 @@
 #include "core/optimization_properties.hpp"
 #include "core/optimization_step_schedule.hpp"
 #include "core/scene.hpp"
+#include "core/services.hpp"
 #include "io/project_chapters.hpp"
+#include "training/training_manager.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace lfs::vis {
 
     namespace {
-        constexpr size_t BASE_IMAGE_COUNT = 300;
-
         lfs::Error parameter_project_error(const lfs::ErrorCode code,
                                            std::string message) {
             return lfs::make_error(lfs::ErrorInit{
@@ -51,6 +52,65 @@ namespace lfs::vis {
         }
 
         using core::param::OptimizationParameters;
+
+        // Moves the steps the user edited from one schedule to another: `current` started out as `previous`, and the
+        // steps in which they differ replace those of `next`, times `ratio`.
+        void carry_step_edits(const OptimizationParameters& current, const OptimizationParameters& previous,
+                              OptimizationParameters& next, const double ratio) {
+            const auto scaled = [ratio](const size_t step) {
+                return static_cast<size_t>(std::llround(std::min(static_cast<double>(step) * ratio, 0x1p62)));
+            };
+            for (const auto& field : core::param::step_counts) {
+                if (current.*field.member != previous.*field.member)
+                    next.*field.member = std::max(field.minimum, scaled(current.*field.member));
+            }
+            for (const auto& field : core::param::step_lists) {
+                if (current.*field.member == previous.*field.member)
+                    continue;
+                std::set<size_t> steps;
+                for (const size_t step : current.*field.member) {
+                    if (const size_t moved = scaled(step); moved > 0)
+                        steps.insert(moved);
+                }
+                (next.*field.member).assign(steps.begin(), steps.end());
+            }
+            for (const auto member : {&OptimizationParameters::exposure_correction_grid_start_iter,
+                                      &OptimizationParameters::ppisp_warmup_steps}) {
+                if (current.*member != previous.*member)
+                    next.*member = current.*member;
+            }
+        }
+
+        double iteration_ratio(const OptimizationParameters& next, const OptimizationParameters& previous) {
+            return static_cast<double>(next.iterations) / static_cast<double>(previous.iterations);
+        }
+
+        OptimizationParameters unedited_automatic(OptimizationParameters p) {
+            p.apply_automatic_schedule(core::param::views_for_image_count_scaler(p.image_count_scaler));
+            return p;
+        }
+
+        OptimizationParameters unedited_classic(OptimizationParameters p) {
+            p.apply_classic_mrnf_schedule_defaults(p.image_count_scaler);
+            return p;
+        }
+
+        // Whether the iteration count is the classic default for the dataset, so no one chose it.
+        bool has_default_iterations(const OptimizationParameters& p) {
+            return std::abs(p.steps_scaler - p.image_count_scaler) <= 1e-4f * p.image_count_scaler &&
+                   p.iterations == unedited_classic(p).iterations;
+        }
+
+        bool apply_automatic_schedule_to_params(OptimizationParameters& p, const size_t image_count) {
+            if (p.fast_schedule && p.image_count_scaler == core::param::image_count_scaler_for_views(image_count))
+                return false;
+            const auto previous = p.fast_schedule ? unedited_automatic(p) : unedited_classic(p);
+            auto next = p;
+            next.apply_automatic_schedule(image_count);
+            carry_step_edits(p, previous, next, iteration_ratio(next, previous));
+            p = std::move(next);
+            return true;
+        }
 
         OptimizationParameters temporal_schedule(const OptimizationParameters& source, const size_t target) {
             if (source.iterations == target)
@@ -217,6 +277,9 @@ namespace lfs::vis {
         igs_current_references_ =
             snapshot.igs_current_references;
         temporal_auto_ = snapshot.temporal_auto;
+        // A project of an older version that already had a dataset keeps the schedule it was saved with.
+        mrnf_steps_pinned_ = mrnf_current_.supports_automatic_schedule() && !mrnf_current_.fast_schedule &&
+                             (!snapshot.dataset.data_path.empty() || mrnf_current_.image_count_scaler != 1.0f);
         temporal_auto_dataset_.clear();
         dataset_config_ = snapshot.dataset;
         mask_mode_explicit_ = snapshot.mask_mode_explicit;
@@ -334,6 +397,7 @@ namespace lfs::vis {
         temporal_auto_ = {};
         temporal_auto_dataset_.clear();
         cli_step_locked_strategy_.reset();
+        mrnf_steps_pinned_ = false;
         active_strategy_ = std::string(lfs::core::param::kStrategyMRNF);
         mcmc_session_ = lfs::core::param::OptimizationParameters::mcmc_defaults();
         mcmc_current_ = mcmc_session_;
@@ -399,6 +463,8 @@ namespace lfs::vis {
         mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] =
             !mask_mode_explicit && !params.dataset.camera_masks.empty() &&
             opt.mask_mode == core::param::MaskMode::Ignore;
+        if (core::param::is_mrnf_strategy(active_strategy_))
+            mrnf_steps_pinned_ = !opt.fast_schedule && core::param::has_explicit_steps(params.overrides);
         *session = opt;
         *current = opt;
         *session_references = {};
@@ -448,6 +514,7 @@ namespace lfs::vis {
         } else if (lfs::core::param::is_mrnf_strategy(active_strategy_)) {
             mrnf_session_ = params;
             mrnf_current_ = params;
+            mrnf_steps_pinned_ = !params.fast_schedule;
             mrnf_session_references_ = {};
             mrnf_current_references_ = {};
         } else if (active_strategy_ == "igs+") {
@@ -528,6 +595,10 @@ namespace lfs::vis {
         } else if (lfs::core::param::is_mrnf_strategy(active_strategy_)) {
             assign(mrnf_session_);
             assign(mrnf_current_);
+            // A config file lists the keys it sets; a restored run lists none and keeps its schedule.
+            mrnf_steps_pinned_ = !mrnf_current_.fast_schedule &&
+                                 (params.overrides.optimization_json.empty() ||
+                                  core::param::has_explicit_steps(params.overrides));
             mrnf_session_references_ = {};
             mrnf_current_references_ = {};
         } else if (active_strategy_ == "igs+") {
@@ -567,9 +638,7 @@ namespace lfs::vis {
     }
 
     float ParameterManager::imageCountScaler(const size_t image_count) noexcept {
-        return (image_count <= BASE_IMAGE_COUNT)
-                   ? 1.0f
-                   : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
+        return core::param::image_count_scaler_for_views(image_count);
     }
 
     size_t ParameterManager::temporalTargetIterations(const size_t distinct_times) {
@@ -578,6 +647,48 @@ namespace lfs::vis {
         if (distinct_times > std::numeric_limits<int>::max() / steps_per_time)
             throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
         return std::max(minimum_steps, distinct_times * steps_per_time);
+    }
+
+    bool ParameterManager::runInProgress() {
+        const auto* const trainer = services().trainerOrNull();
+        return trainer && (trainer->isTrainingActive() ||
+                           (trainer->hasTrainer() && !trainer->isFinished() && trainer->getCurrentIteration() > 0));
+    }
+
+    lfs::core::param::OptimizationParameters ParameterManager::classicSchedule(
+        const lfs::core::param::OptimizationParameters& automatic) {
+        const auto previous = unedited_automatic(automatic);
+        auto classic = unedited_classic(automatic);
+        carry_step_edits(automatic, previous, classic, iteration_ratio(classic, previous));
+        return classic;
+    }
+
+    void ParameterManager::useClassicSchedule() {
+        if (runInProgress())
+            return;
+        std::lock_guard lock(params_mutex_);
+        if (!mrnf_current_.fast_schedule)
+            return;
+        mrnf_current_ = classicSchedule(mrnf_current_);
+        bumpScheduleRevision();
+        markDirty();
+    }
+
+    void ParameterManager::releaseImportedSteps() {
+        std::lock_guard lock(params_mutex_);
+        mrnf_steps_pinned_ = false;
+    }
+
+    void ParameterManager::leaveAutomaticScheduleOnIterationEdit(
+        const lfs::core::param::OptimizationParameters& before) {
+        auto& edited = mrnf_current_;
+        if (!edited.fast_schedule || edited.iterations == before.iterations)
+            return;
+        auto classic = edited;
+        classic.apply_classic_mrnf_schedule_defaults(before.image_count_scaler);
+        carry_step_edits(edited, before, classic, 1.0);
+        edited = std::move(classic);
+        mrnf_steps_pinned_ = true; // The classic default is a choice too when someone types it.
     }
 
     bool ParameterManager::isCliStepLocked(const std::string_view strategy) const {
@@ -743,6 +854,7 @@ namespace lfs::vis {
         PreparedAutoScale prepared;
         prepared.candidates_ = {mcmc_current_, mrnf_current_, igs_current_};
         prepared.temporal_auto_ = temporal_auto_;
+        prepared.mrnf_steps_pinned_ = mrnf_steps_pinned_;
         prepared.source_serial_ = dirtySerial();
         for (size_t i = 0; i < prepared.candidates_.size(); ++i) {
             auto& params = prepared.candidates_[i];
@@ -753,6 +865,11 @@ namespace lfs::vis {
             }
             auto& state = prepared.temporal_auto_[i];
             if (temporal_target) {
+                // Clips train on the classic schedule.
+                if (params.fast_schedule) {
+                    params = classicSchedule(params);
+                    prepared.changed_ = true;
+                }
                 const bool resume = state.manual && resume_manual && io::project::temporal_auto_roles[i] == active_strategy_;
                 if (state.manual && !resume)
                     continue;
@@ -774,7 +891,21 @@ namespace lfs::vis {
                     restore_step_schedule(params, *state.source);
                     state.source.reset();
                 }
-                if (!apply_scaler_to_params(params, new_scaler) && !was_temporal)
+                bool scaled = false;
+                if (params.supports_automatic_schedule() &&
+                    (params.fast_schedule || (!prepared.mrnf_steps_pinned_ && has_default_iterations(params)))) {
+                    scaled = apply_automatic_schedule_to_params(params, image_count);
+                } else {
+                    if (params.fast_schedule) {
+                        params = classicSchedule(params);
+                        scaled = true;
+                    }
+                    // Scaling turns a disabled factor into a normal one, which must not look like the default next time.
+                    if (params.supports_automatic_schedule() && params.steps_scaler <= 0.0f)
+                        prepared.mrnf_steps_pinned_ = true;
+                    scaled = apply_scaler_to_params(params, new_scaler) || scaled;
+                }
+                if (!scaled && !was_temporal)
                     continue;
             }
             if (const auto error = params.validate(); !error.empty())
@@ -792,6 +923,7 @@ namespace lfs::vis {
         if (!prepared.changed_)
             return AutoScaleCommitResult::Unchanged;
         temporal_auto_ = std::move(prepared.temporal_auto_);
+        mrnf_steps_pinned_ = prepared.mrnf_steps_pinned_;
         mcmc_current_ = std::move(prepared.candidates_[0]);
         mrnf_current_ = std::move(prepared.candidates_[1]);
         igs_current_ = std::move(prepared.candidates_[2]);

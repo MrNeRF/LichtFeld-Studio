@@ -113,6 +113,9 @@ namespace lfs::training::mrnf_strategy {
      *        when true on row idx, applies pure (1 - op)^2 opacity-decay relief and 0.35 + 0.65*(1 - op^2)
      *        scale-decay relief while keeping non-planar/floater decay unchanged
      * @param planar_surfel_mask_size — number of entries in planar_surfel_mask
+     * @param opacity_decay_solid — opacity decay rate of a fully opaque splat. The rate falls from opacity_decay at
+     *        opacity 0 to this at opacity 1 with (1 - op)^2. Negative or equal to opacity_decay: one rate for all.
+     *        Rows under opaque_preserving or planar_surfel_mask relief keep their own taper.
      */
     void launch_mrnf_decay(
         float* raw_opacities,
@@ -130,7 +133,8 @@ namespace lfs::training::mrnf_strategy {
         bool scale_decay_rendered_only = false,
         float max_elongation_ratio = 0.0f,
         const bool* planar_surfel_mask = nullptr,
-        size_t planar_surfel_mask_size = 0);
+        size_t planar_surfel_mask_size = 0,
+        float opacity_decay_solid = -1.0f);
 
     /**
      * Compute percentile-based bounding box on GPU.
@@ -149,7 +153,9 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         float percentile,
         MRNFBounds* bounds,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const bool* include_mask = nullptr,
+        size_t active_n = 0);
 
     std::pair<size_t, size_t> percentile_bounds_ranks(size_t n, float percentile);
 
@@ -159,7 +165,8 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         float* out_median,
         bool* out_valid,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const bool* include_mask = nullptr);
 
     /**
      * Gumbel-top-k sampling — weighted sampling without replacement.
@@ -244,6 +251,33 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
+    // Dense single-pass fused equivalent of fold_step_error + zero_frozen + lazy blend_peak_update,
+    // gating all global writes on non-zero per-step inputs.
+    void launch_fold_step_stats_dense(
+        float* refine_weight,
+        float* densification_info,
+        float* coverage_views,
+        const bool* frozen_mask,
+        size_t frozen_n,
+        float* step_peak,
+        float* peak,
+        float* renders,
+        float inv_peak_scale,
+        size_t N,
+        void* stream = nullptr);
+
+    // Fused single-pass edge-score normalize + accumulate + zero, skipping zero entries.
+    // Divides non-zero finite non-frozen values by `denom` when `denom > 0`, and clears
+    // all non-zero/NaN entries in `edge_view_scores` back to 0.
+    void launch_normalize_accumulate_and_zero_edge_scores(
+        float* edge_view_scores,
+        float* edge_score_sum,
+        const bool* frozen_mask,
+        size_t frozen_n,
+        float denom,
+        size_t N,
+        void* stream = nullptr);
+
     // refine_weight = refine_weight / max(view count, 1), with the count in row 3.
     void launch_refine_error_view_mean(
         float* refine_weight,
@@ -251,7 +285,7 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    size_t sort_int64_temp_bytes(size_t count);
+    size_t sort_int64_temp_bytes(size_t count, int end_bit = 64);
 
     void launch_sort_int64(
         const int64_t* in,
@@ -259,7 +293,8 @@ namespace lfs::training::mrnf_strategy {
         size_t count,
         void* temp_storage,
         size_t temp_bytes,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        int end_bit = 64);
 
     void launch_update_opportunities(float* error, float* mass, float* views,
                                      float* window_error, const float* window_mass,
@@ -284,6 +319,17 @@ namespace lfs::training::mrnf_strategy {
     void launch_fold_need(
         float* error_inout,
         float error_scale,
+        float error_max,
+        float power,
+        size_t N,
+        void* stream = nullptr,
+        const SubsurfaceBurialGrowthArgs* burial = nullptr);
+
+    // Zero-sync GPU-side variant of fold_need: reduces active mean error & positive count
+    // directly into a 16-byte device struct and transforms error_inout in place.
+    void launch_fold_need_gpu_stats(
+        float* error_inout,
+        const bool* free_mask,
         float error_max,
         float power,
         size_t N,

@@ -270,6 +270,8 @@ namespace lfs::core {
             return lhs == rhs;
         }
 
+        struct ExplicitTrainingOverrides;
+
         struct LFS_CORE_API OptimizationParameters {
             size_t iterations = 30'000;
             size_t sh_degree_interval = 1'000;
@@ -440,6 +442,8 @@ namespace lfs::core {
             bool undistort = false;
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
+            // Records that apply_automatic_schedule() set the steps, so a resumed run trains on the same way. No option.
+            bool fast_schedule = false;
 
             // MRNF strategy specific parameters
             float grow_fraction = 0.07f;
@@ -504,6 +508,13 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Whether the automatic schedule may train these parameters: MRNF without GUT, LiDAR and frozen geometry.
+            [[nodiscard]] bool supports_automatic_schedule() const;
+            // Sets every step of the automatic MRNF schedule for this many training views, except the keys in overrides.
+            // Starts from mrnf_defaults(), so repeated calls give the same steps. Does nothing for other strategies.
+            void apply_automatic_schedule(size_t num_train_views, const ExplicitTrainingOverrides* overrides = nullptr);
+            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset.
+            void apply_classic_mrnf_schedule_defaults(float image_scaler = 1.0f);
             // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
             // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
             // of the run and fits its grid over the last third. Call once the iteration count is final.
@@ -513,6 +524,9 @@ namespace lfs::core {
                        scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
                        rotation_lr <= 0.0f && opacity_lr <= 0.0f;
             }
+            // Learning-rate factor that makes up for the fewer steps of the automatic schedule: 30,000 over iterations,
+            // from 1 to kAutomaticMrnfLrBoostCap; 1 on the classic schedule. Apply it to a rate in use, never to a field.
+            [[nodiscard]] float fast_lr_compression() const;
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -521,6 +535,10 @@ namespace lfs::core {
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
             [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
+            [[nodiscard]] int resolved_gradient_loss_start_step(int total_iterations) const noexcept;
+            [[nodiscard]] int resolved_ppisp_warmup_steps(int total_iterations) const noexcept;
+            [[nodiscard]] int resolved_bilateral_grid_warmup_steps(int total_iterations) const noexcept;
+            [[nodiscard]] int resolved_mrnf_ghost_prune_start_iter(int total_iterations) const noexcept;
 
             nlohmann::json to_json() const;
             // Reads stored parameters: a key left out takes the strategy's default, except that calibration

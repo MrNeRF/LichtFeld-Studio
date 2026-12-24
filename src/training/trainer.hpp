@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "camera_priority_scheduler.hpp"
 #include "checkpoint.hpp"
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
@@ -794,6 +795,13 @@ namespace lfs::training {
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
         void update_camera_loss_heatmap(const lfs::core::Camera& camera,
                                         const lfs::core::Tensor& image_loss);
+        // Outlier photos color their frustums and are named in the log once per run; training never uses the flags.
+        void start_camera_outlier_detection(std::span<const size_t> drawn_views);
+        void update_camera_outlier_telemetry(const lfs::core::Camera& camera,
+                                             const lfs::core::Tensor& photo_loss,
+                                             int iter);
+        void check_camera_outliers(int iter);
+        void reset_camera_outlier_baseline(int iter);
         void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
         void publish_camera_loss_heatmap_snapshot();
         // sessions.tsv in the output folder when the photos span two or more capture days.
@@ -1072,6 +1080,14 @@ namespace lfs::training {
             cudaStream_t producer_stream = nullptr;
             bool copy_in_flight = false;
             bool dirty = false;
+            lfs::core::Tensor telemetry_gpu; // kernels::CameraLossTelemetry per slot
+            lfs::core::Tensor telemetry_stage_cpu;
+            cudaEvent_t telemetry_ready_event = nullptr;
+            cudaEvent_t telemetry_done_event = nullptr;
+            bool telemetry_copy_in_flight = false;
+            std::size_t telemetry_snapshot_iter = 0;
+            std::unique_ptr<CameraOutlierDetector> outliers; // training thread only
+            std::vector<std::size_t> outlier_slots;          // the detector's camera -> its slot
 
             ~CameraLossHeatmapState();
         };
@@ -1138,6 +1154,10 @@ namespace lfs::training {
         std::unique_ptr<TrainingProgress> progress_;
         size_t train_dataset_size_ = 0;
         std::shared_ptr<CameraLossHeatmapState> camera_loss_heatmap_;
+        // Decided once per run: views of split photographs, clips, LiDAR priors and a skybox all train at full
+        // resolution only, and a run never switches resolution from one drawn camera to the next.
+        bool coarse_curriculum_allowed_for_run_ = false;
+        bool coarse_phase_active_ = false;
 
         // Pre-loaded mask from pipelined dataloader (used in train_step)
         // Sidecars are not ring-backed; if that changes, carry their ring lease here too.
@@ -1493,6 +1513,14 @@ namespace lfs::training {
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
         std::uint64_t mutation_epoch_ = 0;
+        // Tracks the last step that left scaling_raw elongation-clamped so steady-state
+        // steps skip redundant pre-step full-N enforce_model_elongation scans.
+        std::uint64_t last_elongation_clamped_epoch_ = ~std::uint64_t{0};
+        int last_elongation_clamped_iter_ = -1;
+        float last_elongation_max_ratio_ = 0.0f;
+        float last_elongation_min_thickness_ = 0.0f;
+        bool last_elongation_crop_frozen_ = false;
+        bool last_elongation_has_frozen_ = false;
         // Where the last failed train_step stopped.
         MutationStamp failed_step_{};
 
