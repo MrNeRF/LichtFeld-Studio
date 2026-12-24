@@ -507,7 +507,15 @@ class Extraction:
         composite_frames = {}
         try:
             for opts, segments, selection, frames, clip_index in self._jobs(s, batch=batch, retry=retry):
-                jobs.append((opts.copy(), segments, selection, clip_index))
+                opts = opts.copy()
+                if segments:
+                    # Use the known clip identity before handing off to the worker. Loading
+                    # or changing an unrelated LUT cannot affect this extraction job.
+                    clip = s.clips[clip_index]
+                    panoramic = clip.get("assume_equirectangular") or (s.metadata or {}).get("equirectangular_tracking")
+                    opts["color_transform"] = ("hdr_to_sdr" if panoramic else
+                                               s.clip_input_color(clip_index) or s.input_color)
+                jobs.append((opts, segments, selection, clip_index))
                 if frames is not None:
                     composite_frames[opts["video"]] = array("Q", frames).tobytes()
             if not jobs:
@@ -573,7 +581,7 @@ class Extraction:
             clip_timelines, reviewed_clips, mask_spec, range_revision, control,
             open_cancellation, keep_going, validation_labels, empty_selection,
             occupied, overlap, export_failure, self.pending_queue_settings.copy(),
-            s.queued_source_color_arguments, s.input_color, s.clip_input_colors.copy(),
+            s.queued_source_color_arguments,
         )
 
         s._stop_timeline_transport()
