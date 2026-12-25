@@ -3447,6 +3447,8 @@ TEST(MRNFStrategyTest, SparseStepStatsFoldMatchesDenseAcrossSteps) {
     }
 
     // Flush via for_each_gaussian_row (same contract as Morton reorder / refine)
+    dense_strat.for_each_gaussian_row([](Tensor&) {});
+    EXPECT_DOUBLE_EQ(dense_strat._blend_peak_scale, 1.0);
     sparse_strat.for_each_gaussian_row([](Tensor&) {});
     EXPECT_DOUBLE_EQ(sparse_strat._blend_peak_scale, 1.0);
 

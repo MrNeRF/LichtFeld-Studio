@@ -4705,6 +4705,9 @@ namespace lfs::training {
     }
 
     void Trainer::settle_model() {
+        if (!strategy_) {
+            return;
+        }
         auto& model = strategy_->get_model();
         if (popspa_optimizer_)
             popspa_optimizer_->flush_lazy_adam(training_stream_);
@@ -4717,6 +4720,9 @@ namespace lfs::training {
     }
 
     void Trainer::publish_settled_model() {
+        if (!strategy_) {
+            return;
+        }
         const std::unique_lock model_lock(model_access_mutex_);
         waitForModelReaders();
         settle_model();

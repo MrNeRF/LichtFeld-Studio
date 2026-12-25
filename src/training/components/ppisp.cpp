@@ -899,28 +899,31 @@ namespace lfs::training {
             LFS_CUDA_CHECK(cudaMemsetAsync(loss, 0, sizeof(float), stream));
         }
 
+        const auto grad_ptr = [&rehome](lfs::core::Tensor& grad) -> float* {
+            if (!grad.is_valid())
+                return nullptr;
+            rehome(grad);
+            return grad.ptr<float>();
+        };
+
         if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
             exposure_params_.sync_to_stream(stream);
             color_params_.sync_to_stream(stream);
-            rehome(exposure_grad_);
-            rehome(color_grad_);
             kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
-                                                 exposure_grad_.ptr<float>(), color_grad_.ptr<float>(), loss,
+                                                 grad_ptr(exposure_grad_), grad_ptr(color_grad_), loss,
                                                  num_frames_, config_.exposure_mean, config_.color_mean, stream);
         }
         if (vignetting_steps()) {
             vignetting_params_.sync_to_stream(stream);
-            rehome(vignetting_grad_);
             kernels::launch_ppisp_vignetting_reg(
-                vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), loss, num_cameras_,
+                vignetting_params_.ptr<float>(), grad_ptr(vignetting_grad_), loss, num_cameras_,
                 config_.vig_center, config_.vig_channel, config_.vig_non_pos,
                 kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
                 vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
         }
         if (config_.train_crf && config_.crf_channel > 0.0f) {
             crf_params_.sync_to_stream(stream);
-            rehome(crf_grad_);
-            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), crf_grad_.ptr<float>(), loss, num_cameras_,
+            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), grad_ptr(crf_grad_), loss, num_cameras_,
                                           config_.crf_channel, stream);
         }
         return need_loss ? vig_reg_loss_ : lfs::core::Tensor{};

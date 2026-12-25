@@ -1922,7 +1922,7 @@ namespace lfs::vis {
         ASSERT_TRUE(selected) << selected.error().user_message();
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 101u);
         EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
-                  30'000u);
+                  16'000u);
 
         int trainer_ready_events = 0;
         size_t views_at_ready = 0;
@@ -1946,8 +1946,8 @@ namespace lfs::vis {
 
         EXPECT_EQ(trainer_ready_events, 1);
         EXPECT_EQ(views_at_ready, 101u);
-        EXPECT_EQ(iterations_at_ready, 30'000u);
-        EXPECT_EQ(total_at_ready, 30'000);
+        EXPECT_EQ(iterations_at_ready, 16'000u);
+        EXPECT_EQ(total_at_ready, 16'000);
 
         group = find_training_group();
         ASSERT_NE(group, nullptr);
@@ -1959,8 +1959,8 @@ namespace lfs::vis {
         }
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 101u);
         EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
-                  30'000u);
-        EXPECT_EQ(viewer.getTrainerManager()->getTotalIterations(), 30'000);
+                  16'000u);
+        EXPECT_EQ(viewer.getTrainerManager()->getTotalIterations(), 16'000);
     }
 
     TEST_F(CameraMaskApplyTest, EveryNCompletionReconcilesAndFreezesActualTrainerInitialization) {
@@ -1992,8 +1992,8 @@ namespace lfs::vis {
         ASSERT_NE(trainer_manager, nullptr);
         ASSERT_EQ(trainer_manager->getState(), TrainingState::Ready);
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 302u);
-        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 30'200u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'200);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 16'100u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 16'100);
 
         const core::SceneNode* group = nullptr;
         for (const auto* node : scene.getNodes()) {
@@ -2028,8 +2028,8 @@ namespace lfs::vis {
         ASSERT_TRUE(selection_state);
         ASSERT_EQ(selection_state->status, JobStatus::Completed) << selection_state->error;
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 151u);
-        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 30'000u);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'000);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 16'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 16'000);
 
         // Hold render_mutex_ briefly so initialization remains in Starting while we verify
         // that mask mutations, undo/redo, and parameter edits cannot race initialization.
@@ -2038,7 +2038,7 @@ namespace lfs::vis {
         std::unique_lock init_gate(trainer->getRenderMutex());
         ASSERT_TRUE(trainer_manager->startTraining());
         ASSERT_EQ(trainer_manager->getState(), TrainingState::Starting);
-        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'000);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 16'000);
 
         const auto blocked_toggle =
             viewer.getSceneManager()->setCameraTrainingEnabledWithHistory(first_camera_id, false);
@@ -2101,10 +2101,10 @@ namespace lfs::vis {
         ASSERT_TRUE(init_result) << lfs::format_for_developer(init_result.error());
 
         EXPECT_TRUE(started_captured.load(std::memory_order_acquire));
-        EXPECT_EQ(started_event_total, 30'000);
+        EXPECT_EQ(started_event_total, 16'000);
         EXPECT_TRUE(initialized_at_start);
-        EXPECT_EQ(initialized_iterations, 30'000u);
-        EXPECT_EQ(initialized_total, 30'000);
+        EXPECT_EQ(initialized_iterations, 16'000u);
+        EXPECT_EQ(initialized_total, 16'000);
         EXPECT_EQ(initialized_dataset_size, 151u);
 
         trainer_manager->stopTraining();
