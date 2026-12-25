@@ -595,8 +595,11 @@ namespace {
         fs::create_directories(path.parent_path());
         const int compression = std::clamp(png_compression, 0, 9);
         const int bit_depth = std::is_same_v<PixelT, uint16_t> ? 16 : 8;
-        if (!lfs::core::save_png(path, data.data(), width, height, channels, bit_depth, compression))
+        lfs::io::ScopedAtomicOutputFile atomic_output(path);
+        if (!lfs::core::save_png(atomic_output.temp_path(), data.data(), width, height, channels, bit_depth, compression))
             throw std::runtime_error("Failed to write image output: " + path_to_string(path));
+        if (auto committed = atomic_output.commit(); !committed)
+            throw std::runtime_error("Failed to commit image output: " + committed.error().message);
     }
 
     VectorMap tensor_to_vector3(const lfs::core::Tensor& tensor, int fallback_width,

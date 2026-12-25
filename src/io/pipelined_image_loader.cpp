@@ -63,9 +63,7 @@
 namespace lfs::io {
 
     namespace {
-        using core::stb_file::stb_is_16_bit;
         using core::stb_file::stb_load;
-        using core::stb_file::stb_load_16;
 
         // Run-local cache payload: processed float32 depth, with no normalization.
         constexpr std::array<uint8_t, 8> FLOAT_DEPTH_MAGIC{'L', 'F', 'D', 'E', 'P', 'T', 'H', 1};
@@ -3514,6 +3512,8 @@ namespace lfs::io {
             .prior_target_height = pair.prior_target_height,
             .depth_own_size = pair.depth_own_size,
             .normal_own_size = pair.normal_own_size,
+            .depth_failed = pair.depth_failed,
+            .normal_failed = pair.normal_failed,
         };
         pair.depth_ready_event = nullptr;
         pair.normal_ready_event = nullptr;
@@ -4833,9 +4833,21 @@ namespace lfs::io {
                     });
                     const bool explicit_tiff_mask = item.is_mask && (extension == ".tif" || extension == ".tiff");
                     // nvimagecodec and the uint8 path truncate to 8 bits; 16-bit
-                    // depth priors must keep their precision.
-                    const bool depth_16bit =
-                        item.is_depth && stb_is_16_bit(item.path);
+                    // depth priors must keep their precision. Open once so the
+                    // probe and decode read the same file handle.
+                    std::optional<core::stb_file::StbFile> depth_file;
+                    int depth_open_errno = 0;
+                    bool depth_16bit = false;
+                    if (item.is_depth) {
+                        errno = 0;
+                        depth_file.emplace(item.path);
+                        if (depth_file->get()) {
+                            depth_16bit = stbi_is_16_bit_from_file(depth_file->get()) != 0;
+                            std::rewind(depth_file->get());
+                        } else {
+                            depth_open_errno = errno;
+                        }
+                    }
 
                     // Depth sidecars keep their first-touch 16-bit PNG precision by
                     // decoding with stb before the processed tensor is transcoded.
@@ -4927,25 +4939,64 @@ namespace lfs::io {
                         lfs::core::Tensor gpu_gray;
                         if (depth_16bit) {
                             int channels = 0;
-                            stbi_us* const gray16 = stb_load_16(item.path, &src_w, &src_h, &channels, 1);
-                            if (!gray16)
-                                throw std::runtime_error("Failed to decode 16-bit depth");
-                            const lfs::core::TensorShape shape(
-                                {static_cast<size_t>(src_h), static_cast<size_t>(src_w)});
-                            // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
-                            auto cpu_tensor = lfs::core::Tensor::from_blob(
-                                gray16, shape, lfs::core::Device::CPU, lfs::core::DataType::Float16);
-                            auto gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
-                            synchronize_async_upload_before_free(gpu_staging.stream(), "depth");
-                            stbi_image_free(gray16);
-                            gpu_gray = lfs::core::Tensor::empty(
-                                shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-                            cuda::launch_uint16_hwc_to_float32_hwc(
-                                reinterpret_cast<const uint16_t*>(gpu_staging.data_ptr()),
-                                gpu_gray.ptr<float>(),
-                                static_cast<size_t>(src_h), static_cast<size_t>(src_w), 1,
-                                aux_stream);
+                            stbi_us* const gray16 =
+                                depth_file && depth_file->get()
+                                    ? stbi_load_from_file_16(depth_file->get(), &src_w, &src_h, &channels, 1)
+                                    : nullptr;
+                            depth_file.reset();
+                            if (gray16) {
+                                const lfs::core::TensorShape shape(
+                                    {static_cast<size_t>(src_h), static_cast<size_t>(src_w)});
+                                // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
+                                auto cpu_tensor = lfs::core::Tensor::from_blob(
+                                    gray16, shape, lfs::core::Device::CPU, lfs::core::DataType::Float16);
+                                auto gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
+                                synchronize_async_upload_before_free(gpu_staging.stream(), "depth");
+                                stbi_image_free(gray16);
+                                gpu_gray = lfs::core::Tensor::empty(
+                                    shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                                cuda::launch_uint16_hwc_to_float32_hwc(
+                                    reinterpret_cast<const uint16_t*>(gpu_staging.data_ptr()),
+                                    gpu_gray.ptr<float>(),
+                                    static_cast<size_t>(src_h), static_cast<size_t>(src_w), 1,
+                                    aux_stream);
+                            } else {
+                                const char* const stb_reason = stbi_failure_reason();
+                                const std::string stb_detail =
+                                    stb_reason && *stb_reason
+                                        ? std::string(stb_reason)
+                                        : (depth_open_errno != 0 ? std::strerror(depth_open_errno) : "unknown stb error");
+                                float* fallback_gray = nullptr;
+                                int fb_w = 0;
+                                int fb_h = 0;
+                                try {
+                                    std::tie(fallback_gray, fb_w, fb_h) =
+                                        lfs::core::load_image_gray_high_bitdepth(item.path);
+                                } catch (const std::exception& e) {
+                                    throw std::runtime_error(std::format(
+                                        "Failed to decode 16-bit depth (stb: {}; codec: {})",
+                                        stb_detail, e.what()));
+                                }
+                                const std::unique_ptr<float, decltype(&lfs::core::free_image_float)> owned(
+                                    fallback_gray, &lfs::core::free_image_float);
+                                if (!fallback_gray || fb_w <= 0 || fb_h <= 0) {
+                                    throw std::runtime_error(std::format(
+                                        "Failed to decode 16-bit depth (stb: {})", stb_detail));
+                                }
+                                src_w = fb_w;
+                                src_h = fb_h;
+                                float_depth = true;
+                                auto cpu_tensor = lfs::core::Tensor::from_blob(
+                                    fallback_gray,
+                                    lfs::core::TensorShape(
+                                        {static_cast<size_t>(src_h), static_cast<size_t>(src_w)}),
+                                    lfs::core::Device::CPU,
+                                    lfs::core::DataType::Float32);
+                                gpu_gray = cpu_tensor.to(lfs::core::Device::CUDA, aux_stream);
+                                synchronize_async_upload_before_free(gpu_gray.stream(), "depth");
+                            }
                         } else {
+                            depth_file.reset();
                             const auto [gray_data, w, h] = load_grayscale_stb(item.path);
                             if (gray_data) {
                                 src_w = w;
@@ -5106,24 +5157,70 @@ namespace lfs::io {
                     // and world->camera rotation are all inverted in one GPU
                     // kernel; the loss re-normalizes per pixel, so resampling
                     // shrinkage is fine.
-                    const bool normal_16bit = stb_is_16_bit(item.path);
+                    errno = 0;
+                    std::optional<core::stb_file::StbFile> normal_file(std::in_place, item.path);
+                    const int normal_open_errno = normal_file->get() ? 0 : errno;
+                    bool normal_16bit = false;
+                    if (normal_file->get()) {
+                        normal_16bit = stbi_is_16_bit_from_file(normal_file->get()) != 0;
+                        std::rewind(normal_file->get());
+                    }
                     bool normal_float = false;
                     lfs::core::Tensor gpu_staging;
                     if (normal_16bit) {
-                        stbi_us* const rgb16 = stb_load_16(item.path, &src_w, &src_h, &channels, 3);
-                        if (!rgb16)
-                            throw std::runtime_error("Failed to decode 16-bit normal map");
-                        // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
-                        auto cpu_tensor = lfs::core::Tensor::from_blob(
-                            rgb16,
-                            lfs::core::TensorShape(
-                                {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
-                            lfs::core::Device::CPU, lfs::core::DataType::Float16);
-                        gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
-                        synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
-                        stbi_image_free(rgb16);
+                        stbi_us* const rgb16 =
+                            stbi_load_from_file_16(normal_file->get(), &src_w, &src_h, &channels, 3);
+                        normal_file.reset();
+                        if (rgb16) {
+                            // Float16 is only a 2-byte container for the uint16 samples (no UInt16 dtype).
+                            auto cpu_tensor = lfs::core::Tensor::from_blob(
+                                rgb16,
+                                lfs::core::TensorShape(
+                                    {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
+                                lfs::core::Device::CPU, lfs::core::DataType::Float16);
+                            gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
+                            synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
+                            stbi_image_free(rgb16);
+                        } else {
+                            const char* const stb_reason = stbi_failure_reason();
+                            const std::string stb_detail =
+                                stb_reason && *stb_reason
+                                    ? std::string(stb_reason)
+                                    : (normal_open_errno != 0 ? std::strerror(normal_open_errno) : "unknown stb error");
+                            uint16_t* fallback_rgb16 = nullptr;
+                            int fb_w = 0;
+                            int fb_h = 0;
+                            int fb_c = 0;
+                            try {
+                                std::tie(fallback_rgb16, fb_w, fb_h, fb_c) =
+                                    lfs::core::load_image_u16(item.path, 1, 0);
+                            } catch (const std::exception& e) {
+                                throw std::runtime_error(std::format(
+                                    "Failed to decode 16-bit normal map (stb: {}; codec: {})",
+                                    stb_detail, e.what()));
+                            }
+                            const std::unique_ptr<uint16_t, decltype(&lfs::core::free_image)> owned(
+                                fallback_rgb16, &lfs::core::free_image);
+                            if (!fallback_rgb16 || fb_w <= 0 || fb_h <= 0 || fb_c != 3) {
+                                throw std::runtime_error(std::format(
+                                    "Failed to decode 16-bit normal map (stb: {})", stb_detail));
+                            }
+                            src_w = fb_w;
+                            src_h = fb_h;
+                            auto cpu_tensor = lfs::core::Tensor::from_blob(
+                                fallback_rgb16,
+                                lfs::core::TensorShape(
+                                    {static_cast<size_t>(src_h), static_cast<size_t>(src_w), 3}),
+                                lfs::core::Device::CPU, lfs::core::DataType::Float16);
+                            gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
+                            synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
+                        }
                     } else {
-                        stbi_uc* const rgb8 = stb_load(item.path, &src_w, &src_h, &channels, 3);
+                        stbi_uc* const rgb8 =
+                            normal_file->get()
+                                ? stbi_load_from_file(normal_file->get(), &src_w, &src_h, &channels, 3)
+                                : nullptr;
+                        normal_file.reset();
                         if (rgb8) {
                             auto cpu_tensor = lfs::core::Tensor::from_blob(
                                 rgb8,
@@ -5134,13 +5231,18 @@ namespace lfs::io {
                             synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
                             stbi_image_free(rgb8);
                         } else {
+                            const char* const stb_reason = stbi_failure_reason();
+                            const std::string stb_detail =
+                                normal_open_errno != 0
+                                    ? std::strerror(normal_open_errno)
+                                    : (stb_reason && *stb_reason ? std::string(stb_reason) : "unknown stb error");
                             // TIFF priors are accepted by dataset loading but unsupported by stb.
                             // Keep native precision through the shared decoder and fused GPU transform.
                             auto [pixels, width, height, count] = lfs::core::load_image_float(item.path);
                             const std::unique_ptr<float, decltype(&lfs::core::free_image_float)> owned(
                                 pixels, &lfs::core::free_image_float);
                             if (!pixels || count != 3)
-                                throw std::runtime_error("Failed to decode normal map");
+                                throw std::runtime_error(std::format("Failed to decode normal map (stb: {})", stb_detail));
                             src_w = width;
                             src_h = height;
                             normal_float = true;

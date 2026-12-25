@@ -1167,6 +1167,7 @@ namespace lfs::training {
         int pipelined_prior_target_height_ = 0;
         bool pipelined_depth_own_size_ = false;
         bool pipelined_normal_own_size_ = false;
+        bool pipelined_normal_failed_ = false;
         std::optional<bool> pipelined_prior_step_hint_ = std::nullopt;
 
         // Bilateral grid for appearance modeling (optional)

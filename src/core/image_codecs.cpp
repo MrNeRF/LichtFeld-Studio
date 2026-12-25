@@ -1224,6 +1224,37 @@ namespace lfs::core::image_codecs {
             return true;
         }
 
+        bool png_has_iend_trailer(std::FILE* const file) {
+            static constexpr std::array<std::uint8_t, 12> kPngIendChunk{
+                0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+#ifdef _WIN32
+            if (_fseeki64(file, 0, SEEK_END) != 0)
+                return false;
+            const std::int64_t file_size = _ftelli64(file);
+#else
+            if (fseeko(file, 0, SEEK_END) != 0)
+                return false;
+            const std::int64_t file_size = static_cast<std::int64_t>(ftello(file));
+#endif
+            // 8-byte PNG signature + 25-byte IHDR chunk + 12-byte IEND chunk.
+            if (file_size < 45)
+                return false;
+            const std::size_t tail_len = static_cast<std::size_t>(std::min<std::int64_t>(file_size, 64));
+#ifdef _WIN32
+            if (_fseeki64(file, file_size - static_cast<std::int64_t>(tail_len), SEEK_SET) != 0)
+                return false;
+#else
+            if (fseeko(file, static_cast<off_t>(file_size - static_cast<std::int64_t>(tail_len)), SEEK_SET) != 0)
+                return false;
+#endif
+            std::array<std::uint8_t, 64> tail{};
+            if (std::fread(tail.data(), 1, tail_len, file) != tail_len)
+                return false;
+            return std::search(tail.begin(), tail.begin() + static_cast<std::ptrdiff_t>(tail_len),
+                               kPngIendChunk.begin(), kPngIendChunk.end()) !=
+                   tail.begin() + static_cast<std::ptrdiff_t>(tail_len);
+        }
+
         bool probe_png_file(const std::filesystem::path& path, Probe& result, std::string& error) {
             auto* file = open_binary_file(path);
             if (!file) {
@@ -1254,10 +1285,15 @@ namespace lfs::core::image_codecs {
             const int channels = color_type == PNG_COLOR_TYPE_GRAY ? 1 : color_type == PNG_COLOR_TYPE_GRAY_ALPHA                                ? 2
                                                                      : color_type == PNG_COLOR_TYPE_PALETTE || color_type == PNG_COLOR_TYPE_RGB ? 3
                                                                                                                                                 : 4;
+            png_destroy_read_struct(&png, &info, nullptr);
+            const bool has_iend = png_has_iend_trailer(file);
+            std::fclose(file);
+            if (!has_iend) {
+                error = "PNG file is truncated (missing IEND chunk)";
+                return false;
+            }
             result = {static_cast<int>(width), static_cast<int>(height), channels,
                       bit_depth == 16 ? SampleType::UInt16 : SampleType::UInt8};
-            png_destroy_read_struct(&png, &info, nullptr);
-            std::fclose(file);
             return true;
         }
 
@@ -1913,8 +1949,11 @@ namespace lfs::core::image_codecs {
             ok = ok && write_png_chunk(file, "IDAT", checksum.data(), checksum.size()) &&
                  write_png_chunk(file, "IEND", nullptr, 0);
             const bool closed = std::fclose(file) == 0;
-            if (!ok || !closed)
+            if (!ok || !closed) {
+                std::error_code ec;
+                lfs::core::native_fs::remove(path, ec);
                 error = "Could not write PNG output " + path_to_utf8(path);
+            }
             return ok && closed;
         }
     } // namespace
@@ -1976,6 +2015,8 @@ namespace lfs::core::image_codecs {
         if (setjmp(png_jmpbuf(png))) {
             std::fclose(file);
             png_destroy_write_struct(&png, &info);
+            std::error_code ec;
+            lfs::core::native_fs::remove(path, ec);
             error = "PNG encode failed";
             return false;
         }
@@ -2007,6 +2048,10 @@ namespace lfs::core::image_codecs {
         const bool encoded = write_png_pixels(png, info, rows.data());
         png_destroy_write_struct(&png, &info);
         const bool closed = std::fclose(file) == 0;
+        if (!encoded || !closed) {
+            std::error_code ec;
+            lfs::core::native_fs::remove(path, ec);
+        }
         if (!encoded)
             error = "PNG encode failed";
         else if (!closed)

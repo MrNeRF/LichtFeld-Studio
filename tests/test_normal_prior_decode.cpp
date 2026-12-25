@@ -5,9 +5,12 @@
 #include <gtest/gtest.h>
 
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/failure_report.hpp"
+#include "core/logger.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -301,3 +304,79 @@ INSTANTIATE_TEST_SUITE_P(Formats, PipelinedNormalDecode,
                          ::testing::Combine(::testing::Values(NormalEncoding::Png8, NormalEncoding::Png16, NormalEncoding::Jpeg8,
                                                               NormalEncoding::Tiff8, NormalEncoding::Tiff16, NormalEncoding::TiffFloat),
                                             ::testing::Bool()));
+
+TEST(NormalPriorDecodeTest, Truncated16BitPngRejectedByProbeAndDegradesAtWarnLevel) {
+    using namespace lfs::core;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lfs_normal_truncated_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{dir};
+
+    std::vector<uint8_t> rgb8(normal_pixels * 3, 128);
+    std::vector<uint16_t> rgb16(normal_pixels * 3, 32768);
+    const auto rgb_path = dir / "image.png";
+    const auto normal_path = dir / "normal16.png";
+    ASSERT_TRUE(save_png(rgb_path, rgb8.data(), normal_width, normal_height, 3, 8, 1));
+    ASSERT_TRUE(save_png(normal_path, rgb16.data(), normal_width, normal_height, 3, 16, 1));
+
+    // Complete 16-bit PNG probes cleanly.
+    const auto [w, h, c] = get_image_info(normal_path);
+    EXPECT_EQ(w, normal_width);
+    EXPECT_EQ(h, normal_height);
+    EXPECT_EQ(c, 3);
+
+    // Truncate the tail (removing the PNG IEND chunk and part of IDAT) to simulate
+    // an interrupted write. Probing must reject it so auto-generate can replace it.
+    const auto full_size = std::filesystem::file_size(normal_path);
+    ASSERT_GT(full_size, 128u);
+    std::filesystem::resize_file(normal_path, full_size / 2);
+    EXPECT_THROW((void)get_image_info(normal_path), std::runtime_error);
+
+    // In PipelinedImageLoader with optional sidecar policy, decoding the truncated
+    // 16-bit normal map must degrade cleanly at Warn level (not Error) and flag normal_failed.
+    reset_failure_report_dedup_for_testing();
+    std::atomic<int> warn_reports{0};
+    std::atomic<int> error_reports{0};
+    const auto log_token = Logger::get().add_log_handler(
+        [&](const LogLevel level, const SourceSite&, const std::string_view message) {
+            if (message.find("optional sidecar degradation") == std::string_view::npos) {
+                return;
+            }
+            if (level == LogLevel::Warn) {
+                warn_reports.fetch_add(1, std::memory_order_relaxed);
+            } else if (level >= LogLevel::Error) {
+                error_reports.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    struct LogGuard {
+        LogHandlerToken token;
+        ~LogGuard() { Logger::get().remove_log_handler(token); }
+    } log_guard{log_token};
+
+    lfs::io::PipelinedLoaderConfig cfg;
+    cfg.io_threads = 1;
+    cfg.cold_process_threads = 1;
+    cfg.decoder_pool_size = 1;
+    cfg.output_queue_size = 2;
+    cfg.prefetch_count = 2;
+    lfs::io::PipelinedImageLoader loader(cfg);
+    lfs::io::ImageRequest req;
+    req.path = rgb_path;
+    req.normal_path = normal_path;
+    req.sequence_id = 1;
+    loader.prefetch({req});
+
+    auto ready = loader.try_get_for(std::chrono::seconds(20));
+    ASSERT_TRUE(ready.has_value());
+    EXPECT_FALSE(ready->normal.has_value());
+    EXPECT_TRUE(ready->normal_failed);
+    EXPECT_EQ(loader.get_stats().aggregate_sidecar_tally.normal.failed, 1u);
+    EXPECT_EQ(warn_reports.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(error_reports.load(std::memory_order_relaxed), 0);
+}

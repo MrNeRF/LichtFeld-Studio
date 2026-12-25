@@ -657,6 +657,37 @@ TEST_F(ColmapImageLayoutTest, BrokenDepthIsIgnoredUnlessDepthLoadingIsEnabled) {
         lfs::io::read_colmap_cameras_and_images_text(dataset_dir, "images", {.load_depths = true});
     ASSERT_FALSE(with_depth.has_value());
     EXPECT_EQ(with_depth.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+
+    const auto with_auto_depth = lfs::io::read_colmap_cameras_and_images_text(
+        dataset_dir, "images", {.load_depths = true, .depth_auto_generate = true});
+    ASSERT_TRUE(with_auto_depth.has_value()) << with_auto_depth.error().format();
+    ASSERT_EQ(std::get<0>(with_auto_depth->value).size(), 1u);
+    EXPECT_FALSE(std::get<0>(with_auto_depth->value)[0]->has_depth());
+}
+
+TEST_F(ColmapImageLayoutTest, CorruptNormalFailsWithoutAutoGenerateAndClearsWithAutoGenerate) {
+    const fs::path dataset_dir = temp_dir_ / "broken_normal_dataset";
+    write_minimal_colmap_text_dataset(dataset_dir, "frame_0000.png");
+    write_png(dataset_dir / "images" / "frame_0000.png");
+    const fs::path normal_path = dataset_dir / "normals" / "frame_0000.png";
+    fs::create_directories(normal_path.parent_path());
+    std::array<uint16_t, 8 * 8 * 3> pixels{};
+    pixels.fill(32768);
+    ASSERT_TRUE(lfs::core::save_png(normal_path, pixels.data(), 8, 8, 3, 16, 1));
+    const auto full_size = fs::file_size(normal_path);
+    ASSERT_GT(full_size, 40u);
+    fs::resize_file(normal_path, full_size / 2);
+
+    const auto without_auto =
+        lfs::io::read_colmap_cameras_and_images_text(dataset_dir, "images", {.load_normals = true});
+    ASSERT_FALSE(without_auto.has_value());
+    EXPECT_EQ(without_auto.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+
+    const auto with_auto = lfs::io::read_colmap_cameras_and_images_text(
+        dataset_dir, "images", {.load_normals = true, .normal_auto_generate = true});
+    ASSERT_TRUE(with_auto.has_value()) << with_auto.error().format();
+    ASSERT_EQ(std::get<0>(with_auto->value).size(), 1u);
+    EXPECT_FALSE(std::get<0>(with_auto->value)[0]->has_normal());
 }
 
 TEST_F(ColmapImageLayoutTest, AmbiguousMaskOnlyFailsWhenMaskLoadingEnabled) {

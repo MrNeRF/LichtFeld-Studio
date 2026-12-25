@@ -46,12 +46,21 @@ namespace lfs::core {
         }
 
         [[nodiscard]] FailureReportSeverity to_failure_report_severity(const Severity severity) noexcept {
-            return severity == Severity::Fatal ? FailureReportSeverity::Critical
-                                               : FailureReportSeverity::Error;
+            switch (severity) {
+            case Severity::Warning: return FailureReportSeverity::Warning;
+            case Severity::Fatal: return FailureReportSeverity::Critical;
+            case Severity::Error: return FailureReportSeverity::Error;
+            }
+            return FailureReportSeverity::Error;
         }
 
         [[nodiscard]] LogLevel to_log_level(const FailureReportSeverity severity) noexcept {
-            return severity == FailureReportSeverity::Critical ? LogLevel::Critical : LogLevel::Error;
+            switch (severity) {
+            case FailureReportSeverity::Warning: return LogLevel::Warn;
+            case FailureReportSeverity::Critical: return LogLevel::Critical;
+            case FailureReportSeverity::Error: return LogLevel::Error;
+            }
+            return LogLevel::Error;
         }
 
         [[nodiscard]] bool capture_stack_policy(const ErrorCode code) noexcept {

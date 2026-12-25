@@ -187,6 +187,8 @@ namespace lfs::io {
         int prior_target_height = 0;
         bool depth_own_size = false;
         bool normal_own_size = false;
+        bool depth_failed = false;
+        bool normal_failed = false;
     };
 
     // Terminal, exactly-once outcome for one accepted prefetch() sequence.

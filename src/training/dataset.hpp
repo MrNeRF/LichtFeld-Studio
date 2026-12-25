@@ -285,6 +285,7 @@ namespace lfs::training {
         int prior_target_height = 0;
         bool depth_own_size = false;
         bool normal_own_size = false;
+        bool normal_failed = false;
         // When sidecar prefetching is strided, tags whether this example was
         // selected as a prior step so Trainer stays aligned even when decode
         // completions arrive out of order.
@@ -696,7 +697,8 @@ namespace lfs::training {
                 if (ready.depth && ready.depth->is_valid()) {
                     example.depth = std::move(*ready.depth);
                     example.depth_own_size = ready.depth_own_size;
-                } else if (pending_meta.requested_depth && aux_config_.load_depths && cam->has_depth()) {
+                } else if (!ready.depth_failed && pending_meta.requested_depth && aux_config_.load_depths &&
+                           cam->has_depth()) {
                     auto depth = cam->read_depth_prior(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width());
@@ -704,6 +706,7 @@ namespace lfs::training {
                         example.depth = std::move(depth);
                     }
                 }
+                example.normal_failed = ready.normal_failed;
                 if (ready.normal && ready.normal->is_valid()) {
                     example.normal = std::move(*ready.normal);
                     example.normal_own_size = ready.normal_own_size;

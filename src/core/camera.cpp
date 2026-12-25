@@ -1356,7 +1356,13 @@ namespace lfs::core {
                     .path = path,
                     .stream = stream,
                 };
-                depth = load_image_cached(params);
+                try {
+                    depth = load_image_cached(params);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Depth map {} could not be loaded: {}",
+                             lfs::core::path_to_utf8(path), e.what());
+                    return {};
+                }
                 if (!depth.is_valid())
                     return {};
                 if (depth.device() != Device::CUDA) {
@@ -1428,7 +1434,13 @@ namespace lfs::core {
                     .path = path,
                     .stream = stream,
                 };
-                normal = load_image_cached(params);
+                try {
+                    normal = load_image_cached(params);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Normal map for {} could not be loaded from {}: {}", image_name,
+                             lfs::core::path_to_utf8(path), e.what());
+                    return {};
+                }
                 if (normal.is_valid() && normal.device() != Device::CUDA) {
                     normal = normal.to(Device::CUDA, stream);
                     if (stream)

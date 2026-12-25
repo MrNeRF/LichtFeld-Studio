@@ -1682,6 +1682,7 @@ namespace lfs::training {
         pipelined_prior_target_height_ = 0;
         pipelined_depth_own_size_ = false;
         pipelined_normal_own_size_ = false;
+        pipelined_normal_failed_ = false;
         pipelined_prior_step_hint_.reset();
 
         photometric_loss_ = {};
@@ -6701,6 +6702,7 @@ namespace lfs::training {
         pipelined_prior_target_height_ = 0;
         pipelined_depth_own_size_ = false;
         pipelined_normal_own_size_ = false;
+        pipelined_normal_failed_ = false;
         pipelined_prior_step_hint_.reset();
         photometric_loss_ = {};
         loss_accumulator_ = {};
@@ -13376,7 +13378,7 @@ namespace lfs::training {
                                        pipelined_normal_.numel() > 0) {
                                 target_normal = pipelined_normal_;
                                 normal_own_size = pipelined_normal_own_size_;
-                            } else if (normal_prior_usable_ && cam->has_normal()) {
+                            } else if (normal_prior_usable_ && !pipelined_normal_failed_ && cam->has_normal()) {
                                 target_normal = cam->read_normal_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
@@ -15932,34 +15934,41 @@ namespace lfs::training {
             }
             evaluate_solid_bg_hole_sealing();
 
-            if (lidar_priors_active_ && (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals)) {
+            if (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals) {
                 const size_t total_iters = static_cast<size_t>(std::max(1, get_total_iterations()));
-                const size_t prior_end = std::max<size_t>(1, (total_iters * 45) / 100);
                 const float total_f = static_cast<float>(total_iters);
-                const size_t normal_start = static_cast<size_t>(
-                    std::max(0, static_cast<int>(params_.optimization.normal_start_fraction * total_f)));
-                const size_t normal_end =
-                    params_.optimization.normal_end_fraction >= 1.0f
-                        ? 0
-                        : static_cast<size_t>(
-                              std::max(1, static_cast<int>(std::ceil(params_.optimization.normal_end_fraction * total_f))));
                 aux_pipeline_config.prior_initial_iter =
                     static_cast<size_t>(std::max(0, current_iteration_.load()));
-                aux_pipeline_config.depth_stride = static_cast<size_t>(kLidarPriorStride);
-                aux_pipeline_config.depth_end_iter = prior_end;
-                aux_pipeline_config.normal_stride = static_cast<size_t>(kLidarPriorStride);
-                aux_pipeline_config.normal_start_iter = normal_start;
-                aux_pipeline_config.normal_end_iter = normal_end;
-                const size_t n_train_views = train_dataset_ ? train_dataset_->size() : 0;
-                if (n_train_views > 0) {
-                    const double expected_depth_visits =
-                        static_cast<double>(prior_end) /
-                        (static_cast<double>(kLidarPriorStride) * static_cast<double>(n_train_views));
-                    if (expected_depth_visits <= 1.2) {
-                        aux_pipeline_config.skip_sidecar_cache = true;
-                        LOG_INFO("Skipping depth/normal sidecar cache re-encoding "
-                                 "(expected {:.2f} visits/view across {} views)",
-                                 expected_depth_visits, n_train_views);
+                if (aux_pipeline_config.load_normals) {
+                    const size_t normal_start =
+                        params_.optimization.normal_start_fraction >= 1.0f
+                            ? total_iters
+                            : static_cast<size_t>(
+                                  std::max(0, static_cast<int>(params_.optimization.normal_start_fraction * total_f)));
+                    const size_t normal_end =
+                        params_.optimization.normal_end_fraction >= 1.0f
+                            ? 0
+                            : static_cast<size_t>(
+                                  std::max(1, static_cast<int>(std::ceil(params_.optimization.normal_end_fraction * total_f))));
+                    aux_pipeline_config.normal_start_iter = normal_start;
+                    aux_pipeline_config.normal_end_iter = normal_end;
+                }
+                if (lidar_priors_active_) {
+                    const size_t prior_end = std::max<size_t>(1, (total_iters * 45) / 100);
+                    aux_pipeline_config.depth_stride = static_cast<size_t>(kLidarPriorStride);
+                    aux_pipeline_config.depth_end_iter = prior_end;
+                    aux_pipeline_config.normal_stride = static_cast<size_t>(kLidarPriorStride);
+                    const size_t n_train_views = train_dataset_ ? train_dataset_->size() : 0;
+                    if (n_train_views > 0) {
+                        const double expected_depth_visits =
+                            static_cast<double>(prior_end) /
+                            (static_cast<double>(kLidarPriorStride) * static_cast<double>(n_train_views));
+                        if (expected_depth_visits <= 1.2) {
+                            aux_pipeline_config.skip_sidecar_cache = true;
+                            LOG_INFO("Skipping depth/normal sidecar cache re-encoding "
+                                     "(expected {:.2f} visits/view across {} views)",
+                                     expected_depth_visits, n_train_views);
+                        }
                     }
                 }
             }
@@ -16325,6 +16334,7 @@ namespace lfs::training {
                 pipelined_prior_target_height_ = example.prior_target_height;
                 pipelined_depth_own_size_ = example.depth_own_size;
                 pipelined_normal_own_size_ = example.normal_own_size;
+                pipelined_normal_failed_ = example.normal_failed;
                 pipelined_prior_step_hint_ = example.prior_step_hint;
                 if (pipelined_depth_.is_valid()) {
                     pipelined_depth_.set_stream(training_stream_);
