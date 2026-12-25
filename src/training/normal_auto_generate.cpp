@@ -86,14 +86,15 @@ namespace lfs::training {
             const std::filesystem::path& image_path,
             const std::string& image_name,
             const std::filesystem::path& dataset_root,
-            const std::filesystem::path& images_dir) {
+            const std::filesystem::path& images_dir,
+            const std::string_view extension) {
             auto rel = lfs::io::sidecar_relative_path_normalized(image_path, dataset_root, images_dir);
             if (rel.empty()) {
                 rel = lfs::core::utf8_to_path(image_name);
                 if (rel.empty())
                     rel = image_path.filename();
             }
-            rel.replace_extension(".png");
+            rel.replace_extension(extension);
             return rel;
         }
 
@@ -361,11 +362,14 @@ namespace lfs::training {
                 continue;
             const auto image_path = resolve_generation_image_path(
                 *cam, dataset_root, training_folder, source_folder);
-            const auto rel = relative_prior_filename(image_path, cam->image_name(), dataset_root, source_images_dir);
             jobs.push_back(PriorMapJob{
                 .image_path = image_path,
-                .depth_output_path = needs_depth ? depth_dir / rel : std::filesystem::path{},
-                .normal_output_path = needs_normal ? normal_dir / rel : std::filesystem::path{},
+                .depth_output_path =
+                    needs_depth ? depth_dir / relative_prior_filename(image_path, cam->image_name(), dataset_root, source_images_dir, ".png")
+                                : std::filesystem::path{},
+                .normal_output_path =
+                    needs_normal ? normal_dir / relative_prior_filename(image_path, cam->image_name(), dataset_root, source_images_dir, ".jpg")
+                                 : std::filesystem::path{},
             });
         }
 

@@ -5151,19 +5151,26 @@ namespace lfs::io {
                     int src_h = 0;
                     int channels = 0;
                     // nvimagecodec truncates to 8 bits; 16-bit normal priors
-                    // must keep their precision, so normal priors decode on CPU.
-                    // The v = n*0.5 + 0.5 file encoding (with the sRGB display
-                    // transform when the startup probe detected it), Y/Z flip,
-                    // and world->camera rotation are all inverted in one GPU
-                    // kernel; the loss re-normalizes per pixel, so resampling
-                    // shrinkage is fine.
-                    errno = 0;
-                    std::optional<core::stb_file::StbFile> normal_file(std::in_place, item.path);
-                    const int normal_open_errno = normal_file->get() ? 0 : errno;
+                    // must keep their precision, so 16-bit priors decode on CPU.
+                    // 8-bit JPEG/PNG normal priors use libjpeg-turbo/libpng via
+                    // load_image() for fast SIMD decoding directly into HWC uint8.
+                    auto ext_lower = lfs::core::path_to_utf8(item.path.extension());
+                    std::transform(ext_lower.begin(), ext_lower.end(), ext_lower.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const bool is_jpeg_normal = (ext_lower == ".jpg" || ext_lower == ".jpeg");
+                    const bool is_tiff_normal = (ext_lower == ".tif" || ext_lower == ".tiff");
+
                     bool normal_16bit = false;
-                    if (normal_file->get()) {
-                        normal_16bit = stbi_is_16_bit_from_file(normal_file->get()) != 0;
-                        std::rewind(normal_file->get());
+                    int normal_open_errno = 0;
+                    std::optional<core::stb_file::StbFile> normal_file;
+                    if (!is_jpeg_normal && !is_tiff_normal) {
+                        errno = 0;
+                        normal_file.emplace(item.path);
+                        normal_open_errno = normal_file->get() ? 0 : errno;
+                        if (normal_file->get()) {
+                            normal_16bit = stbi_is_16_bit_from_file(normal_file->get()) != 0;
+                            std::rewind(normal_file->get());
+                        }
                     }
                     bool normal_float = false;
                     lfs::core::Tensor gpu_staging;
@@ -5216,12 +5223,22 @@ namespace lfs::io {
                             synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
                         }
                     } else {
-                        stbi_uc* const rgb8 =
-                            normal_file->get()
-                                ? stbi_load_from_file(normal_file->get(), &src_w, &src_h, &channels, 3)
-                                : nullptr;
                         normal_file.reset();
-                        if (rgb8) {
+                        unsigned char* rgb8 = nullptr;
+                        std::string decode_err;
+                        if (!is_tiff_normal) {
+                            try {
+                                std::tie(rgb8, src_w, src_h, channels) = lfs::core::load_image(item.path, 1, 0);
+                            } catch (const std::exception& e) {
+                                decode_err = e.what();
+                                LOG_DEBUG("[PipelinedImageLoader] Fast normal decode failed for {}, falling back to float decoder: {}",
+                                          lfs::core::path_to_utf8(item.path), decode_err);
+                                rgb8 = nullptr;
+                            }
+                        }
+                        if (rgb8 && src_w > 0 && src_h > 0 && channels == 3) {
+                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> owned(
+                                rgb8, &lfs::core::free_image);
                             auto cpu_tensor = lfs::core::Tensor::from_blob(
                                 rgb8,
                                 lfs::core::TensorShape(
@@ -5229,20 +5246,18 @@ namespace lfs::io {
                                 lfs::core::Device::CPU, lfs::core::DataType::UInt8);
                             gpu_staging = cpu_tensor.to(lfs::core::Device::CUDA, sidecar_stream);
                             synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
-                            stbi_image_free(rgb8);
                         } else {
-                            const char* const stb_reason = stbi_failure_reason();
-                            const std::string stb_detail =
-                                normal_open_errno != 0
-                                    ? std::strerror(normal_open_errno)
-                                    : (stb_reason && *stb_reason ? std::string(stb_reason) : "unknown stb error");
-                            // TIFF priors are accepted by dataset loading but unsupported by stb.
-                            // Keep native precision through the shared decoder and fused GPU transform.
+                            if (rgb8)
+                                lfs::core::free_image(rgb8);
+                            // TIFF or non-3ch priors: keep native precision through load_image_float.
                             auto [pixels, width, height, count] = lfs::core::load_image_float(item.path);
                             const std::unique_ptr<float, decltype(&lfs::core::free_image_float)> owned(
                                 pixels, &lfs::core::free_image_float);
-                            if (!pixels || count != 3)
-                                throw std::runtime_error(std::format("Failed to decode normal map (stb: {})", stb_detail));
+                            if (!pixels || count != 3) {
+                                throw std::runtime_error(std::format(
+                                    "Failed to decode normal map ({})",
+                                    decode_err.empty() ? "unsupported format" : decode_err));
+                            }
                             src_w = width;
                             src_h = height;
                             normal_float = true;

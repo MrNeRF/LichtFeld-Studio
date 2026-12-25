@@ -98,8 +98,10 @@ namespace lfs::io {
         "normals",
     };
 
-    inline constexpr std::array<const char*, 3> NORMAL_SEARCH_EXTENSIONS = {
+    inline constexpr std::array<const char*, 5> NORMAL_SEARCH_EXTENSIONS = {
         ".png",
+        ".jpg",
+        ".jpeg",
         ".tif",
         ".tiff",
     };

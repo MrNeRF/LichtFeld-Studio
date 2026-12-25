@@ -61,7 +61,10 @@ namespace lfs::core::nn::models {
         int exact_enc_h = 0;         // Optional exact encoder height (multiple of patch_size)
         int exact_enc_w = 0;         // Optional exact encoder width (multiple of patch_size)
         Da3Intrinsics intrinsics{};  // Optional intrinsics for metric scaling & normal derivation
-        bool compute_normal = true;  // Compute edge-aware OpenCV camera-space unit normals on GPU
+        // Optional per-batch-item intrinsics (length B). Overrides `intrinsics` when non-empty.
+        std::vector<Da3Intrinsics> batch_intrinsics{};
+        bool compute_normal = true;      // Compute edge-aware OpenCV camera-space unit normals on GPU
+        bool compute_global_desc = true; // Compute final-layer CLS + mean patch global descriptor
         float normal_edge_rel_thresh = 0.06f;
         bool suppress_depth_edges = false; // Optional 4-neighbor depth-discontinuity mask attenuation
     };
@@ -92,7 +95,7 @@ namespace lfs::core::nn::models {
         static lfs::Result<Da3Metric> load(const WeightFile& file, Device device,
                                            std::optional<DataType> compute = std::nullopt);
 
-        // `image` is [1, 3, H, W] RGB in [0, 1] on CUDA.
+        // `image` is [B, 3, H, W] (B >= 1) RGB in [0, 1] on CUDA.
         lfs::Result<Da3Outputs> forward(const Tensor& image,
                                         const Da3ForwardOptions& options = {});
 
@@ -114,6 +117,24 @@ namespace lfs::core::nn::models {
                                int& token_w);
 
     private:
+        struct BlockWeights {
+            const Tensor* norm1_w = nullptr;
+            const Tensor* norm1_b = nullptr;
+            const Tensor* qkv_w = nullptr;
+            const Tensor* qkv_b = nullptr;
+            const Tensor* proj_w = nullptr;
+            const Tensor* proj_b = nullptr;
+            const Tensor* ls1_gamma = nullptr;
+            const Tensor* norm2_w = nullptr;
+            const Tensor* norm2_b = nullptr;
+            const Tensor* fc1_w = nullptr;
+            const Tensor* fc1_b = nullptr;
+            const Tensor* fc2_w = nullptr;
+            const Tensor* fc2_b = nullptr;
+            const Tensor* ls2_gamma = nullptr;
+        };
+
+        void ensure_block_weights();
         const Tensor& w(std::string_view name) const;
         Tensor conv1x1(const Tensor& x, std::string_view weight, std::string_view bias,
                        Activation activation = Activation::None);
@@ -125,7 +146,7 @@ namespace lfs::core::nn::models {
                        Activation activation = Activation::None);
         Tensor transformer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias);
         Tensor res_conv_unit(const Tensor& x, std::string_view prefix);
-        Tensor vit_block(const Tensor& x, int index);
+        Tensor vit_block(const Tensor& x, int index, Tensor* out_slot = nullptr);
         Tensor interpolate_pos_embed(int batch, int token_h, int token_w, DataType dtype,
                                      cudaStream_t stream);
         Tensor ensure_workspace(std::size_t bytes, const Tensor& like);
@@ -133,6 +154,7 @@ namespace lfs::core::nn::models {
         Da3Config config_;
         std::unordered_map<std::string, Tensor> weights_;
         std::unordered_map<std::string, Tensor> weight_taps_;
+        std::vector<BlockWeights> block_weights_;
         Tensor workspace_;
         Tensor position_cache_;
         int position_cache_h_ = 0;

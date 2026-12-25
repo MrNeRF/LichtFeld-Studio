@@ -279,3 +279,96 @@ TEST(Da3Test, DefaultPrincipalPointAndMultiStreamForward) {
     }
     EXPECT_GT(valid_normals, d1.size() / 2);
 }
+
+TEST(Da3Test, BatchedForwardMatchesSingleItem) {
+    if (!has_cuda())
+        GTEST_SKIP() << "CUDA device unavailable";
+    const auto weights = lfs::core::nn::models::defaultDa3WeightsPath();
+    if (weights.empty() || !std::filesystem::is_regular_file(weights))
+        GTEST_SKIP() << "DA3 weights not cached locally";
+
+    auto loaded = Da3Metric::load(weights, Device::CUDA);
+    ASSERT_TRUE(loaded.has_value()) << std::string(loaded.error().detail());
+
+    constexpr int B = 4;
+    constexpr int H = 192, W = 256;
+    const size_t plane = static_cast<size_t>(H) * W;
+    std::vector<float> batch_img(static_cast<size_t>(B) * 3 * plane);
+    std::vector<Da3Intrinsics> intrinsics_vec;
+    intrinsics_vec.reserve(B);
+    for (int b = 0; b < B; ++b) {
+        intrinsics_vec.push_back(Da3Intrinsics{
+            200.0f + 15.0f * float(b),
+            200.0f + 15.0f * float(b),
+            0.5f * float(W),
+            0.5f * float(H),
+        });
+        float* dst = batch_img.data() + static_cast<size_t>(b) * 3 * plane;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t p = static_cast<size_t>(y) * W + x;
+                dst[0 * plane + p] = float((x + b * 37) % W) / float(W);
+                dst[1 * plane + p] = float((y + b * 23) % H) / float(H);
+                dst[2 * plane + p] = 0.2f + 0.15f * float(b);
+            }
+        }
+    }
+
+    auto batch_rgb = Tensor::from_vector(batch_img, TensorShape({size_t(B), 3, H, W}), Device::CUDA);
+    Da3ForwardOptions batch_opts;
+    batch_opts.num_tokens = 256;
+    batch_opts.batch_intrinsics = intrinsics_vec;
+    batch_opts.compute_normal = true;
+    batch_opts.compute_global_desc = false;
+    batch_opts.suppress_depth_edges = true;
+    auto batch_out = loaded->forward(batch_rgb, batch_opts);
+    ASSERT_TRUE(batch_out.has_value()) << std::string(batch_out.error().detail());
+    ASSERT_EQ(batch_out->depth.shape(), TensorShape({size_t(B), H, W}));
+    ASSERT_EQ(batch_out->normal.shape(), TensorShape({size_t(B), H, W, 3}));
+    ASSERT_EQ(batch_out->mask.shape(), TensorShape({size_t(B), H, W}));
+
+    const auto bd = batch_out->depth.to(Device::CPU).contiguous().to_vector();
+    const auto bn = batch_out->normal.to(Device::CPU).contiguous().to_vector();
+    const auto bm = batch_out->mask.to(Device::CPU).contiguous().to_vector();
+
+    for (int b = 0; b < B; ++b) {
+        std::vector<float> single_img(batch_img.begin() + static_cast<ptrdiff_t>(b * 3 * plane),
+                                      batch_img.begin() + static_cast<ptrdiff_t>((b + 1) * 3 * plane));
+        auto single_rgb = Tensor::from_vector(single_img, TensorShape({1, 3, H, W}), Device::CUDA);
+        Da3ForwardOptions single_opts;
+        single_opts.num_tokens = 256;
+        single_opts.intrinsics = intrinsics_vec[static_cast<size_t>(b)];
+        single_opts.compute_normal = true;
+        single_opts.compute_global_desc = false;
+        single_opts.suppress_depth_edges = true;
+        auto single_out = loaded->forward(single_rgb, single_opts);
+        ASSERT_TRUE(single_out.has_value()) << std::string(single_out.error().detail());
+
+        const auto sd = single_out->depth.to(Device::CPU).contiguous().to_vector();
+        const auto sn = single_out->normal.to(Device::CPU).contiguous().to_vector();
+        const auto sm = single_out->mask.to(Device::CPU).contiguous().to_vector();
+
+        double max_rel_depth_err = 0.0;
+        double min_normal_cos = 1.0;
+        size_t normal_checked = 0;
+        for (size_t p = 0; p < plane; ++p) {
+            const float z_ref = sd[p];
+            const float z_bat = bd[static_cast<size_t>(b) * plane + p];
+            const double rel = std::abs(double(z_bat) - double(z_ref)) / std::max(1e-3, double(z_ref));
+            max_rel_depth_err = std::max(max_rel_depth_err, rel);
+            if (sm[p] > 0.9f && bm[static_cast<size_t>(b) * plane + p] > 0.9f) {
+                const size_t ni = (static_cast<size_t>(b) * plane + p) * 3;
+                const double dot = double(sn[3 * p + 0]) * bn[ni + 0] +
+                                   double(sn[3 * p + 1]) * bn[ni + 1] +
+                                   double(sn[3 * p + 2]) * bn[ni + 2];
+                if (std::isfinite(dot)) {
+                    min_normal_cos = std::min(min_normal_cos, dot);
+                    ++normal_checked;
+                }
+            }
+        }
+        EXPECT_LT(max_rel_depth_err, 5e-3) << "batch item " << b;
+        EXPECT_GT(normal_checked, plane / 4) << "batch item " << b;
+        EXPECT_GT(min_normal_cos, 0.995) << "batch item " << b;
+    }
+}

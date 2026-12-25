@@ -235,4 +235,93 @@ namespace lfs::preprocessing {
         };
     }
 
+    LensPriors estimate_lens_priors_gpu(const std::vector<float>& source_rgb,
+                                        const LensCamera& source,
+                                        const LensCamera& grid,
+                                        const std::vector<LensFace>& faces,
+                                        const bool need_depth,
+                                        const bool need_normals,
+                                        const LensFaceBatchGpuInference& infer_batch,
+                                        const int max_batch) {
+        assert(source_rgb.size() == static_cast<std::size_t>(source.width) * source.height * 3);
+        assert(!faces.empty());
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const std::size_t face_count = faces.size();
+        const std::size_t pixels = static_cast<std::size_t>(grid.width) * grid.height;
+        const std::size_t face_size = static_cast<std::size_t>(faces.front().size);
+        const std::size_t face_pixels = face_size * face_size;
+        const std::size_t chunk_cap = static_cast<std::size_t>(std::max(1, max_batch));
+
+        const auto lens = Tensor::from_vector(
+            source_rgb, TensorShape({static_cast<size_t>(source.height), static_cast<size_t>(source.width), 3}),
+            Device::CUDA);
+        auto distance = Tensor::empty({face_count, pixels}, Device::CUDA);
+        auto weight = Tensor::empty({face_count, pixels}, Device::CUDA);
+        Tensor normal;
+        if (need_normals) {
+            normal = Tensor::empty({face_count, pixels, 3}, Device::CUDA);
+        }
+
+        for (std::size_t start = 0; start < face_count; start += chunk_cap) {
+            const std::size_t count = std::min(chunk_cap, face_count - start);
+            std::vector<LensFace> chunk_faces(faces.begin() + static_cast<std::ptrdiff_t>(start),
+                                              faces.begin() + static_cast<std::ptrdiff_t>(start + count));
+            auto faces_nchw = Tensor::empty({count, 3, face_size, face_size}, Device::CUDA);
+            faces_nchw.set_stream(stream);
+            for (std::size_t i = 0; i < count; ++i) {
+                sample_lens_face_nchw(
+                    lens.ptr<float>(), source, chunk_faces[i],
+                    faces_nchw.ptr<float>() + i * 3 * face_pixels, stream);
+            }
+            const auto batch_out = infer_batch(faces_nchw, chunk_faces);
+            const auto d_c = batch_out.depth.contiguous();
+            const auto m_c = batch_out.mask.contiguous();
+            Tensor n_c;
+            if (need_normals && batch_out.normals.is_valid()) {
+                n_c = batch_out.normals.contiguous();
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t k = start + i;
+                project_face_depth_to_lens(
+                    grid, chunk_faces[i],
+                    d_c.ptr<float>() + i * face_pixels,
+                    n_c.is_valid() ? (n_c.ptr<float>() + i * face_pixels * 3) : nullptr,
+                    m_c.ptr<float>() + i * face_pixels,
+                    distance.ptr<float>() + k * pixels,
+                    normal.is_valid() ? (normal.ptr<float>() + k * pixels * 3) : nullptr,
+                    weight.ptr<float>() + k * pixels, stream);
+            }
+        }
+
+        Tensor scales;
+        if (need_depth && face_count > 1) {
+            scales = Tensor::from_vector(
+                align_face_scales(distance.to_vector(), weight.to_vector(), face_count, pixels),
+                TensorShape({face_count}), Device::CUDA);
+        }
+        auto out_distance = Tensor::empty({pixels}, Device::CUDA);
+        Tensor out_normal;
+        if (need_normals) {
+            out_normal = Tensor::empty({pixels, 3}, Device::CUDA);
+        }
+        blend_lens_faces(
+            distance.ptr<float>(),
+            normal.is_valid() ? normal.ptr<float>() : nullptr,
+            weight.ptr<float>(),
+            scales.is_valid() ? scales.ptr<float>() : nullptr,
+            static_cast<int>(face_count),
+            static_cast<int>(pixels),
+            out_distance.ptr<float>(),
+            out_normal.is_valid() ? out_normal.ptr<float>() : nullptr,
+            stream);
+
+        return LensPriors{
+            .width = grid.width,
+            .height = grid.height,
+            .distance = need_depth ? out_distance.to_vector() : std::vector<float>{},
+            .normal = out_normal.is_valid() ? out_normal.to_vector() : std::vector<float>{},
+            .faces = static_cast<int>(face_count),
+        };
+    }
+
 } // namespace lfs::preprocessing

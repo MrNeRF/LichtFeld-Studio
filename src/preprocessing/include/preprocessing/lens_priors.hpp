@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/tensor.hpp"
 #include "training/kernels/depth_loss.hpp"
 
 #include <cuda_runtime.h>
@@ -12,7 +13,7 @@
 
 namespace lfs::core {
     class Camera;
-}
+} // namespace lfs::core
 
 namespace lfs::preprocessing {
 
@@ -75,5 +76,26 @@ namespace lfs::preprocessing {
                                                   const LensCamera& grid,
                                                   int face_size,
                                                   const LensFaceInference& infer);
+
+    // GPU-resident batched outputs for a chunk of square faces ([B, size, size] depth/mask,
+    // optional [B, size, size, 3] normals). Keeps all face resampling, inference, projection,
+    // and blending on the GPU without per-face host round-trips.
+    struct LensFaceBatchGpu {
+        core::Tensor depth;   // [B, size, size] float32 CUDA
+        core::Tensor normals; // [B, size, size, 3] float32 CUDA (optional if !need_normals)
+        core::Tensor mask;    // [B, size, size] float32 CUDA
+    };
+
+    using LensFaceBatchGpuInference =
+        std::function<LensFaceBatchGpu(const core::Tensor& faces_nchw, const std::vector<LensFace>& faces)>;
+
+    [[nodiscard]] LensPriors estimate_lens_priors_gpu(const std::vector<float>& source_rgb,
+                                                      const LensCamera& source,
+                                                      const LensCamera& grid,
+                                                      const std::vector<LensFace>& faces,
+                                                      bool need_depth,
+                                                      bool need_normals,
+                                                      const LensFaceBatchGpuInference& infer_batch,
+                                                      int max_batch = 6);
 
 } // namespace lfs::preprocessing

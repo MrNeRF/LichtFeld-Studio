@@ -179,8 +179,8 @@ TEST(NormalAutoGenerateIntegration, GeneratesOnlyMissingAndAssociatesCameras) {
     EXPECT_TRUE(cam_a->has_normal());
     EXPECT_TRUE(cam_b->has_normal());
     EXPECT_TRUE(cam_c->has_normal());
-    EXPECT_TRUE(fs::is_regular_file(normals / "b.png"));
-    EXPECT_TRUE(fs::is_regular_file(normals / "c.png"));
+    EXPECT_TRUE(fs::is_regular_file(normals / "b.jpg"));
+    EXPECT_TRUE(fs::is_regular_file(normals / "c.jpg"));
 
     requested.clear();
     const auto second = lfs::training::ensure_training_prior_maps(
@@ -294,7 +294,7 @@ TEST(NormalAutoGenerateIntegration, PrefersFullResolutionImagesFolder) {
     EXPECT_TRUE(outcome.generated);
     ASSERT_EQ(seen.size(), 1u);
     EXPECT_EQ(seen[0].image_path, orig_a);
-    EXPECT_EQ(seen[0].normal_output_path, root / "normals" / "a.png");
+    EXPECT_EQ(seen[0].normal_output_path, root / "normals" / "a.jpg");
     EXPECT_TRUE(cam->has_normal());
 
     fs::remove_all(root);
@@ -346,7 +346,7 @@ TEST(NormalAutoGenerateIntegration, OverwritesExistingMapWhenCameraHasNone) {
     fs::create_directories(images);
     const auto img = images / "stale.jpg";
     write_file(img);
-    write_file(normals / "stale.png", "stale");
+    write_file(normals / "stale.jpg", "stale");
 
     auto cam = make_camera("stale.jpg", img);
     ASSERT_FALSE(cam->has_normal());
@@ -374,9 +374,9 @@ TEST(NormalAutoGenerateIntegration, OverwritesExistingMapWhenCameraHasNone) {
 
     ASSERT_FALSE(outcome.failed);
     ASSERT_EQ(outputs.size(), 1u);
-    EXPECT_EQ(outputs[0], normals / "stale.png");
+    EXPECT_EQ(outputs[0], normals / "stale.jpg");
     EXPECT_TRUE(cam->has_normal());
-    std::ifstream in(normals / "stale.png");
+    std::ifstream in(normals / "stale.jpg");
     std::string body;
     in >> body;
     EXPECT_EQ(body, "fresh");
@@ -516,7 +516,7 @@ TEST(PriorAutoGenerateIntegration, OneJobPerImageCarriesOnlyMissingMaps) {
     EXPECT_EQ(seen[0].depth_output_path, root / "depth" / "a.png");
     EXPECT_TRUE(seen[0].normal_output_path.empty());
     EXPECT_EQ(seen[1].depth_output_path, root / "depth" / "b.png");
-    EXPECT_EQ(seen[1].normal_output_path, root / "normals" / "b.png");
+    EXPECT_EQ(seen[1].normal_output_path, root / "normals" / "b.jpg");
     for (const auto& cam : cameras) {
         EXPECT_TRUE(cam->has_depth()) << cam->image_name();
         EXPECT_TRUE(cam->has_normal()) << cam->image_name();
@@ -585,8 +585,8 @@ TEST(NormalAutoGenerateIntegration, DefaultImagesConfigWithoutImagesDirUsesDatas
     pp.image_paths = {img_a, img_b};
     const auto plan = lfs::preprocessing::build_preprocess_plan(pp);
     ASSERT_EQ(plan.jobs.size(), 2u);
-    EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/rgb/a.png");
-    EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/rgb/b.png");
+    EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/rgb/a.jpg");
+    EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/rgb/b.jpg");
 
     std::vector<lfs::training::PriorMapJob> seen;
     const auto outcome = lfs::training::ensure_training_prior_maps(
@@ -604,11 +604,11 @@ TEST(NormalAutoGenerateIntegration, DefaultImagesConfigWithoutImagesDirUsesDatas
     EXPECT_TRUE(outcome.generated);
     ASSERT_EQ(seen.size(), 2u);
     EXPECT_EQ(seen[0].image_path, img_a);
-    EXPECT_EQ(seen[0].normal_output_path, root / "normals/rgb/a.png");
+    EXPECT_EQ(seen[0].normal_output_path, root / "normals/rgb/a.jpg");
     EXPECT_EQ(seen[1].image_path, img_b);
-    EXPECT_EQ(seen[1].normal_output_path, root / "normals/rgb/b.png");
-    EXPECT_EQ(cam_a->normal_path(), root / "normals/rgb/a.png");
-    EXPECT_EQ(cam_b->normal_path(), root / "normals/rgb/b.png");
+    EXPECT_EQ(seen[1].normal_output_path, root / "normals/rgb/b.jpg");
+    EXPECT_EQ(cam_a->normal_path(), root / "normals/rgb/a.jpg");
+    EXPECT_EQ(cam_b->normal_path(), root / "normals/rgb/b.jpg");
 
     fs::remove_all(root);
 }
@@ -651,8 +651,8 @@ TEST(NormalAutoGenerateIntegration, MultiFolderImagesUseConsistentRelativeKeysAc
             pp.image_paths = {img_0, img_1};
             const auto plan = lfs::preprocessing::build_preprocess_plan(pp);
             ASSERT_EQ(plan.jobs.size(), 2u);
-            EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/rgb/session/cam0/frame.png");
-            EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/rgb/session/cam1/frame.png");
+            EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/rgb/session/cam0/frame.jpg");
+            EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/rgb/session/cam1/frame.jpg");
 
             std::vector<lfs::training::PriorMapJob> seen;
             const auto outcome = lfs::training::ensure_training_prior_maps(
@@ -721,17 +721,17 @@ TEST(NormalAutoGenerateIntegration, ExplicitMultiComponentImagesFolderAssociates
     ASSERT_FALSE(outcome.failed);
     EXPECT_TRUE(outcome.generated);
     ASSERT_EQ(seen.size(), 2u);
-    EXPECT_EQ(seen[0].normal_output_path, root / "normals/cam0/frame.png");
-    EXPECT_EQ(seen[1].normal_output_path, root / "normals/cam1/frame.png");
-    EXPECT_EQ(cam_0->normal_path(), root / "normals/cam0/frame.png");
-    EXPECT_EQ(cam_1->normal_path(), root / "normals/cam1/frame.png");
+    EXPECT_EQ(seen[0].normal_output_path, root / "normals/cam0/frame.jpg");
+    EXPECT_EQ(seen[1].normal_output_path, root / "normals/cam1/frame.jpg");
+    EXPECT_EQ(cam_0->normal_path(), root / "normals/cam0/frame.jpg");
+    EXPECT_EQ(cam_1->normal_path(), root / "normals/cam1/frame.jpg");
 
     auto reloaded = lfs::io::Loader::create()->load(root, {.load_normals = true});
     ASSERT_TRUE(reloaded) << reloaded.error().format();
     const auto& loaded_cams = std::get<lfs::io::LoadedScene>(reloaded->data).cameras;
     ASSERT_EQ(loaded_cams.size(), 2u);
-    EXPECT_EQ(loaded_cams[0]->normal_path(), root / "normals/cam0/frame.png");
-    EXPECT_EQ(loaded_cams[1]->normal_path(), root / "normals/cam1/frame.png");
+    EXPECT_EQ(loaded_cams[0]->normal_path(), root / "normals/cam0/frame.jpg");
+    EXPECT_EQ(loaded_cams[1]->normal_path(), root / "normals/cam1/frame.jpg");
 
     fs::remove_all(root);
 }
@@ -845,8 +845,8 @@ TEST(NormalAutoGenerateIntegration, MixedImagesAndExtraFolderKeepDistinctNormalM
     pp.image_paths = {img_images, img_extra};
     const auto plan = lfs::preprocessing::build_preprocess_plan(pp);
     ASSERT_EQ(plan.jobs.size(), 2u);
-    EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/extra/frame.png");
-    EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/frame.png");
+    EXPECT_EQ(plan.jobs[0].normals_path, root / "normals/extra/frame.jpg");
+    EXPECT_EQ(plan.jobs[1].normals_path, root / "normals/frame.jpg");
 
     auto cam_images = make_camera("frame.png", img_images);
     auto cam_extra = make_camera("frame.png", img_extra);
@@ -870,15 +870,15 @@ TEST(NormalAutoGenerateIntegration, MixedImagesAndExtraFolderKeepDistinctNormalM
 
     ASSERT_FALSE(outcome.failed);
     EXPECT_TRUE(outcome.generated);
-    EXPECT_EQ(cam_images->normal_path(), root / "normals/frame.png");
-    EXPECT_EQ(cam_extra->normal_path(), root / "normals/extra/frame.png");
+    EXPECT_EQ(cam_images->normal_path(), root / "normals/frame.jpg");
+    EXPECT_EQ(cam_extra->normal_path(), root / "normals/extra/frame.jpg");
 
     auto reloaded = lfs::io::Loader::create()->load(root, {.load_normals = true});
     ASSERT_TRUE(reloaded) << reloaded.error().format();
     const auto& loaded_cams = std::get<lfs::io::LoadedScene>(reloaded->data).cameras;
     ASSERT_EQ(loaded_cams.size(), 2u);
-    EXPECT_EQ(loaded_cams[0]->normal_path(), root / "normals/frame.png");
-    EXPECT_EQ(loaded_cams[1]->normal_path(), root / "normals/extra/frame.png");
+    EXPECT_EQ(loaded_cams[0]->normal_path(), root / "normals/frame.jpg");
+    EXPECT_EQ(loaded_cams[1]->normal_path(), root / "normals/extra/frame.jpg");
 
     fs::remove_all(root);
 }

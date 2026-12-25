@@ -1657,27 +1657,29 @@ namespace lfs::core::nn {
                            float cy, float edge_rel_thresh) {
         LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::CUDA &&
                            depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
-                           depth.shape()[0] == 1,
-                       "depth_to_normal expects [1, H, W] float32 CUDA depth");
+                           depth.shape()[0] >= 1,
+                       "depth_to_normal expects [B, H, W] float32 CUDA depth");
         LFS_ASSERT_MSG(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f &&
                            std::isfinite(cx) && std::isfinite(cy),
                        "depth_to_normal requires finite positive intrinsics");
         const Tensor d_c = depth.contiguous();
+        const int b = static_cast<int>(d_c.shape()[0]);
         const int h = static_cast<int>(d_c.shape()[1]);
         const int w = static_cast<int>(d_c.shape()[2]);
         Tensor m_s;
         const Tensor* m_c = nullptr;
         if (mask != nullptr && mask->is_valid()) {
             LFS_ASSERT_MSG(mask->device() == Device::CUDA && mask->dtype() == DataType::Float32 &&
-                               mask->ndim() == 3 && mask->shape()[0] == 1 &&
+                               mask->ndim() == 3 && mask->shape()[0] == static_cast<std::size_t>(b) &&
                                mask->shape()[1] == static_cast<std::size_t>(h) &&
                                mask->shape()[2] == static_cast<std::size_t>(w),
-                           "depth_to_normal mask must match [1, H, W] float32 CUDA depth");
+                           "depth_to_normal mask must match [B, H, W] float32 CUDA depth");
             m_s = mask->contiguous();
             m_c = &m_s;
         }
         auto out = empty_like_shape(
-            d_c, TensorShape{std::vector<std::size_t>{1, static_cast<std::size_t>(h),
+            d_c, TensorShape{std::vector<std::size_t>{static_cast<std::size_t>(b),
+                                                      static_cast<std::size_t>(h),
                                                       static_cast<std::size_t>(w), 3}});
         pin_operands({&d_c, m_c});
         const cudaStream_t stream =
@@ -1685,7 +1687,8 @@ namespace lfs::core::nn {
                 : prepare_inputs_for_stream({&d_c}, out.stream());
         out.set_stream(stream);
         kernels::depth_to_normal(d_c.ptr<float>(), m_c ? m_c->ptr<float>() : nullptr,
-                                 out.ptr<float>(), h, w, fx, fy, cx, cy, edge_rel_thresh, stream);
+                                 out.ptr<float>(), h, w, fx, fy, cx, cy, edge_rel_thresh, stream,
+                                 b);
         return out;
     }
 
@@ -1693,13 +1696,14 @@ namespace lfs::core::nn {
                                 float rel_hi) {
         LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::CUDA &&
                            depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
-                           depth.shape()[0] == 1,
-                       "suppress_depth_edges expects [1, H, W] float32 CUDA depth");
+                           depth.shape()[0] >= 1,
+                       "suppress_depth_edges expects [B, H, W] float32 CUDA depth");
         LFS_ASSERT_MSG(mask.is_valid() && mask.device() == Device::CUDA &&
                            mask.dtype() == DataType::Float32 && mask.shape() == depth.shape(),
-                       "suppress_depth_edges mask must match [1, H, W] float32 CUDA depth");
+                       "suppress_depth_edges mask must match [B, H, W] float32 CUDA depth");
         const Tensor d_c = depth.contiguous();
         const Tensor m_c = mask.contiguous();
+        const int b = static_cast<int>(d_c.shape()[0]);
         const int h = static_cast<int>(d_c.shape()[1]);
         const int w = static_cast<int>(d_c.shape()[2]);
         auto out = empty_like_shape(d_c, d_c.shape());
@@ -1707,7 +1711,7 @@ namespace lfs::core::nn {
         const cudaStream_t stream = prepare_inputs_for_stream({&d_c, &m_c}, out.stream());
         out.set_stream(stream);
         kernels::suppress_depth_edges(d_c.ptr<float>(), m_c.ptr<float>(), out.ptr<float>(), h, w,
-                                      rel_lo, rel_hi, stream);
+                                      rel_lo, rel_hi, stream, b);
         return out;
     }
 

@@ -11,12 +11,25 @@
 namespace lfs::core::nn::kernels {
     void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
                                  float* y, int rows, int cols, float eps, cudaStream_t stream);
+    void layer_norm_fp32_welford_to_fp16(const float* x, const float* weight, const float* bias,
+                                         void* y_f16, int rows, int cols, float eps,
+                                         cudaStream_t stream);
+    void residual_add_scaled_fp16_to_fp32(const float* x, const void* res_f16, const float* gamma,
+                                          float* y_f32, int rows, int cols, cudaStream_t stream);
+    void concat_cls_add_pe(const void* cls, const void* tokens, const void* pe, void* out,
+                           int batch, int num_patches, int embed_dim, DataType dtype,
+                           cudaStream_t stream);
+    void scale_batch_slices_f32(float* data, const float* scales, int batch, int slice_elems,
+                                cudaStream_t stream);
+    void hwc_to_nchw_f32(const float* hwc, float* nchw, int batch, int height, int width,
+                         cudaStream_t stream);
     void gemm_fp16_splitk2(const void* x, const void* weight, const void* bias, void* y,
                            int rows, int cols, int inner, cudaStream_t stream);
     void add_channel_bias_half(void* values, const void* bias, int channels, int pixels,
                                cudaStream_t stream);
     void normalize_rgb(const float* input, const float* mean, const float* stddev,
-                       void* output, int pixels, DataType dtype, cudaStream_t stream);
+                       void* output, int pixels, DataType dtype, cudaStream_t stream,
+                       int batch = 1);
     struct DeformableLevels {
         int height[4]{};
         int width[4]{};
@@ -247,16 +260,16 @@ namespace lfs::core::nn::kernels {
     void residual_scale(const void* x, const void* hidden, const void* gamma, void* y, int rows,
                         int cols, DataType dtype, cudaStream_t stream);
 
-    // Edge-aware OpenCV camera-space unit normals [1, H, W, 3] from metric/canonical depth [1, H, W].
+    // Edge-aware OpenCV camera-space unit normals [B, H, W, 3] from metric/canonical depth [B, H, W].
     // Normals point toward the camera (dot(n, ray) < 0); invalid/sky pixels output (0, 0, 0).
     void depth_to_normal(const float* depth, const float* mask, float* normal,
                          int height, int width, float fx, float fy, float cx, float cy,
-                         float edge_rel_thresh, cudaStream_t stream);
+                         float edge_rel_thresh, cudaStream_t stream, int batch = 1);
 
     // Suppress mask values along 4-neighbor depth discontinuities (linear ramp 1 -> 0 over [rel_lo, rel_hi]).
     void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
                               int height, int width, float rel_lo, float rel_hi,
-                              cudaStream_t stream);
+                              cudaStream_t stream, int batch = 1);
 
     // 3x3 convex upsampling (up_factor x up_factor) of 2D tangent coordinates + Unit3 expmap at (0,0,1).
     // tangent_low: [1, 2, lh, lw] fp32; weight_logits: [1, 9*up*up, lh, lw] fp32.

@@ -1092,6 +1092,12 @@ namespace lfs::core {
         return image_codecs::write_png(p, data, w, h, channels, bit_depth, compression_level, {}, error);
     }
 
+    bool save_jpeg(const std::filesystem::path& p, const uint8_t* data, const int w, const int h,
+                   const int channels, const int quality, const bool full_chroma) {
+        std::string error;
+        return image_codecs::write_jpeg(p, data, w, h, channels, quality, {}, error, full_chroma);
+    }
+
     float image_quantization_step(const std::filesystem::path& p) {
         image_codecs::Probe probe;
         std::string error;

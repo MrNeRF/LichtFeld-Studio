@@ -317,3 +317,91 @@ TEST(LensPriors, LookupPinholeSourceReturnsCalibratedPinholeIntrinsics) {
     EXPECT_NEAR(pinhole->cx, 61.0f, 1e-4f);
     EXPECT_NEAR(pinhole->cy, 39.5f, 1e-4f);
 }
+
+TEST(LensPriors, GpuBatchedMatchesSphereDepthAndNormals) {
+    using namespace lfs::core;
+    using namespace lfs::preprocessing;
+    const auto camera = panorama(256);
+    const auto faces = plan_lens_faces(camera, kFaceSize);
+    ASSERT_EQ(faces.size(), 6u);
+
+    const std::vector<float> image(static_cast<size_t>(camera.width) * camera.height * 3, 0.5f);
+
+    int batch_calls = 0;
+    auto make_batch_infer = [&](const bool need_normals) -> LensFaceBatchGpuInference {
+        return [&, need_normals](const Tensor& batch_nchw, const std::vector<LensFace>& req_faces) -> LensFaceBatchGpu {
+            ++batch_calls;
+            EXPECT_EQ(batch_nchw.shape(), TensorShape({req_faces.size(), 3, kFaceSize, kFaceSize}));
+            const size_t B = req_faces.size();
+            const size_t pix = static_cast<size_t>(kFaceSize) * kFaceSize;
+            std::vector<float> depth(B * pix);
+            std::vector<float> mask(B * pix, 1.0f);
+            std::vector<float> normal;
+            if (need_normals)
+                normal.resize(B * pix * 3);
+            const float half = 0.5f * static_cast<float>(kFaceSize);
+            for (size_t b = 0; b < B; ++b) {
+                const float focal = req_faces[b].focal;
+                const float scale = 1.0f + 0.15f * static_cast<float>(b);
+                for (int y = 0; y < kFaceSize; ++y) {
+                    for (int x = 0; x < kFaceSize; ++x) {
+                        const size_t idx = b * pix + static_cast<size_t>(y) * kFaceSize + x;
+                        const float rx = (x + 0.5f - half) / focal;
+                        const float ry = (y + 0.5f - half) / focal;
+                        const float len = std::sqrt(rx * rx + ry * ry + 1.0f);
+                        depth[idx] = scale * kRadius / len;
+                        if (need_normals) {
+                            normal[idx * 3 + 0] = -rx / len;
+                            normal[idx * 3 + 1] = -ry / len;
+                            normal[idx * 3 + 2] = -1.0f / len;
+                        }
+                    }
+                }
+            }
+            LensFaceBatchGpu out;
+            out.depth = Tensor::from_vector(depth, TensorShape({B, kFaceSize, kFaceSize}), Device::CUDA);
+            out.mask = Tensor::from_vector(mask, TensorShape({B, kFaceSize, kFaceSize}), Device::CUDA);
+            if (need_normals)
+                out.normals = Tensor::from_vector(normal, TensorShape({B, kFaceSize, kFaceSize, 3}), Device::CUDA);
+            return out;
+        };
+    };
+
+    const auto full = estimate_lens_priors_gpu(image, camera, camera, faces,
+                                               /*need_depth=*/true, /*need_normals=*/true,
+                                               make_batch_infer(true));
+    EXPECT_EQ(batch_calls, 1);
+    EXPECT_EQ(full.faces, 6);
+    ASSERT_EQ(full.distance.size(), static_cast<size_t>(camera.width) * camera.height);
+    ASSERT_EQ(full.normal.size(), static_cast<size_t>(camera.width) * camera.height * 3);
+
+    auto rays_gpu = Tensor::empty({static_cast<size_t>(camera.height), static_cast<size_t>(camera.width), 3},
+                                  Device::CUDA);
+    lens_rays(camera, rays_gpu.ptr<float>(), rays_gpu.stream());
+    const auto rays = rays_gpu.to_vector();
+
+    std::vector<double> errors, dots;
+    for (size_t p = 0; p < full.distance.size(); ++p) {
+        if (!std::isfinite(rays[3 * p]) || !(full.distance[p] > 0.0f))
+            continue;
+        errors.push_back(std::abs(full.distance[p] - kRadius) / kRadius);
+        const double dot = full.normal[3 * p + 0] * rays[3 * p + 0] +
+                           full.normal[3 * p + 1] * rays[3 * p + 1] +
+                           full.normal[3 * p + 2] * rays[3 * p + 2];
+        dots.push_back(dot);
+    }
+    std::sort(errors.begin(), errors.end());
+    std::sort(dots.begin(), dots.end(), std::greater<>());
+    ASSERT_FALSE(errors.empty());
+    EXPECT_LT(errors[errors.size() * 99 / 100], 0.01);
+    EXPECT_LT(dots[dots.size() * 99 / 100], -0.999);
+
+    // Normals-only mode skips depth scale alignment and still produces exact unit normals.
+    const auto normals_only = estimate_lens_priors_gpu(image, camera, camera, faces,
+                                                       /*need_depth=*/false, /*need_normals=*/true,
+                                                       make_batch_infer(true));
+    EXPECT_TRUE(normals_only.distance.empty());
+    ASSERT_EQ(normals_only.normal.size(), full.normal.size());
+    for (size_t i = 0; i < normals_only.normal.size(); ++i)
+        EXPECT_NEAR(normals_only.normal[i], full.normal[i], 1e-4f);
+}

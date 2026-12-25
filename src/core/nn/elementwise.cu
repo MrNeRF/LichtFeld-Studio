@@ -852,12 +852,13 @@ namespace lfs::core::nn::kernels {
                 values[index] = __hadd(values[index], bias[index / pixels]);
         }
 
-        __global__ void normalize_rgb_kernel(const float* input, const float* mean,
-                                             const float* stddev, void* output, int pixels,
-                                             bool is_half) {
-            const int index = blockIdx.x * blockDim.x + threadIdx.x;
-            if (index < 3 * pixels) {
-                const int channel = index / pixels;
+        __global__ void normalize_rgb_kernel(const float* __restrict__ input,
+                                             const float* __restrict__ mean,
+                                             const float* __restrict__ stddev, void* __restrict__ output,
+                                             int pixels, long long total, bool is_half) {
+            const long long index = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (index < total) {
+                const int channel = static_cast<int>((index / pixels) % 3);
                 const float normalized = __fdiv_rn(input[index] - mean[channel], stddev[channel]);
                 device::st_strided(output, index, normalized, is_half);
             }
@@ -881,13 +882,16 @@ namespace lfs::core::nn::kernels {
                     left.m2 + right.m2 + delta * delta * left.count * right_share, count};
         }
 
-        __global__ void layer_norm_welford_kernel(const float* x, const float* weight,
-                                                  const float* bias, float* y, int cols,
+        template <bool kOutHalf>
+        __global__ void layer_norm_welford_kernel(const float* __restrict__ x,
+                                                  const float* __restrict__ weight,
+                                                  const float* __restrict__ bias,
+                                                  void* __restrict__ y, int cols,
                                                   float eps) {
             const int tid = threadIdx.x;
             const int lane = tid % 32;
             const int warp = tid / 32;
-            const int base = blockIdx.x * cols;
+            const long long base = static_cast<long long>(blockIdx.x) * cols;
             Moments moments;
             for (int start = tid * 4; start < cols; start += 512) {
 #pragma unroll
@@ -918,8 +922,81 @@ namespace lfs::core::nn::kernels {
             }
             const float mean = shared[0].mean;
             const float inverse = rsqrtf(shared[0].m2 * __frcp_rn(static_cast<float>(cols)) + eps);
-            for (int col = tid; col < cols; col += 128)
-                y[base + col] = weight[col] * (inverse * (x[base + col] - mean)) + bias[col];
+            for (int col = tid; col < cols; col += 128) {
+                const float v = weight[col] * (inverse * (x[base + col] - mean)) + bias[col];
+                if constexpr (kOutHalf) {
+                    static_cast<__half*>(y)[base + col] = __float2half_rn(v);
+                } else {
+                    static_cast<float*>(y)[base + col] = v;
+                }
+            }
+        }
+
+        __global__ void residual_add_scaled_fp16_to_fp32_kernel(
+            const float* __restrict__ x, const __half* __restrict__ res_f16,
+            const float* __restrict__ gamma, float* __restrict__ y_f32,
+            long long total, int cols) {
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx < total) {
+                const int col = static_cast<int>(idx % cols);
+                y_f32[idx] = fmaf(__half2float(res_f16[idx]), gamma[col], x[idx]);
+            }
+        }
+
+        template <bool kIsHalf>
+        __global__ void concat_cls_add_pe_kernel(const void* __restrict__ cls,
+                                                 const void* __restrict__ tokens,
+                                                 const void* __restrict__ pe,
+                                                 void* __restrict__ out,
+                                                 int batch, int num_patches, int embed_dim) {
+            const int seq = num_patches + 1;
+            const long long total = static_cast<long long>(batch) * seq * embed_dim;
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= total)
+                return;
+            const int d = static_cast<int>(idx % embed_dim);
+            const long long bt = idx / embed_dim;
+            const int t = static_cast<int>(bt % seq);
+            const int b = static_cast<int>(bt / seq);
+            const long long pe_idx = static_cast<long long>(t) * embed_dim + d;
+            float val = 0.0f;
+            if (t == 0) {
+                val = device::ld_strided(cls, d, kIsHalf);
+            } else {
+                const long long tok_idx =
+                    (static_cast<long long>(b) * num_patches + (t - 1)) * embed_dim + d;
+                val = device::ld_strided(tokens, tok_idx, kIsHalf);
+            }
+            val += device::ld_strided(pe, pe_idx, kIsHalf);
+            device::st_strided(out, idx, val, kIsHalf);
+        }
+
+        __global__ void scale_batch_slices_f32_kernel(float* __restrict__ data,
+                                                      const float* __restrict__ scales,
+                                                      int batch, int slice_elems) {
+            const long long total = static_cast<long long>(batch) * slice_elems;
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx < total) {
+                const int b = static_cast<int>(idx / slice_elems);
+                data[idx] *= scales[b];
+            }
+        }
+
+        __global__ void hwc_to_nchw_f32_kernel(const float* __restrict__ hwc,
+                                               float* __restrict__ nchw,
+                                               int batch, int height, int width) {
+            const long long pixels = static_cast<long long>(height) * width;
+            const long long total = static_cast<long long>(batch) * pixels;
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= total)
+                return;
+            const int b = static_cast<int>(idx / pixels);
+            const long long p = idx - static_cast<long long>(b) * pixels;
+            const long long src = idx * 3;
+            const long long dst_base = static_cast<long long>(b) * 3 * pixels + p;
+            nchw[dst_base] = hwc[src + 0];
+            nchw[dst_base + pixels] = hwc[src + 1];
+            nchw[dst_base + 2 * pixels] = hwc[src + 2];
         }
 
         __global__ void resize2d_scaled_kernel(const void* __restrict__ input,
@@ -1120,16 +1197,75 @@ namespace lfs::core::nn::kernels {
     }
 
     void normalize_rgb(const float* input, const float* mean, const float* stddev,
-                       void* output, int pixels, DataType dtype, cudaStream_t stream) {
-        normalize_rgb_kernel<<<(3 * pixels + 255) / 256, 256, 0, stream>>>(
-            input, mean, stddev, output, pixels, dtype == DataType::Float16);
+                       void* output, int pixels, DataType dtype, cudaStream_t stream,
+                       int batch) {
+        const long long total = static_cast<long long>(batch) * 3 * pixels;
+        if (total <= 0)
+            return;
+        normalize_rgb_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
+            input, mean, stddev, output, pixels, total, dtype == DataType::Float16);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.normalize_rgb");
     }
 
     void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
                                  float* y, int rows, int cols, float eps, cudaStream_t stream) {
-        layer_norm_welford_kernel<<<rows, 128, 0, stream>>>(x, weight, bias, y, cols, eps);
+        layer_norm_welford_kernel<false><<<rows, 128, 0, stream>>>(x, weight, bias, y, cols, eps);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_welford");
+    }
+
+    void layer_norm_fp32_welford_to_fp16(const float* x, const float* weight, const float* bias,
+                                         void* y_f16, int rows, int cols, float eps,
+                                         cudaStream_t stream) {
+        layer_norm_welford_kernel<true><<<rows, 128, 0, stream>>>(x, weight, bias, y_f16, cols, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_welford_fp16");
+    }
+
+    void residual_add_scaled_fp16_to_fp32(const float* x, const void* res_f16, const float* gamma,
+                                          float* y_f32, int rows, int cols, cudaStream_t stream) {
+        const long long total = static_cast<long long>(rows) * cols;
+        if (total <= 0)
+            return;
+        residual_add_scaled_fp16_to_fp32_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
+            x, static_cast<const __half*>(res_f16), gamma, y_f32, total, cols);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.residual_add_scaled_fp16_to_fp32");
+    }
+
+    void concat_cls_add_pe(const void* cls, const void* tokens, const void* pe, void* out,
+                           int batch, int num_patches, int embed_dim, DataType dtype,
+                           cudaStream_t stream) {
+        const long long total = static_cast<long long>(batch) * (num_patches + 1) * embed_dim;
+        if (total <= 0)
+            return;
+        const unsigned int blocks = static_cast<unsigned int>((total + 255) / 256);
+        if (dtype == DataType::Float16) {
+            concat_cls_add_pe_kernel<true><<<blocks, 256, 0, stream>>>(
+                cls, tokens, pe, out, batch, num_patches, embed_dim);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.concat_cls_add_pe");
+        } else {
+            concat_cls_add_pe_kernel<false><<<blocks, 256, 0, stream>>>(
+                cls, tokens, pe, out, batch, num_patches, embed_dim);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.concat_cls_add_pe");
+        }
+    }
+
+    void scale_batch_slices_f32(float* data, const float* scales, int batch, int slice_elems,
+                                cudaStream_t stream) {
+        const long long total = static_cast<long long>(batch) * slice_elems;
+        if (total <= 0)
+            return;
+        scale_batch_slices_f32_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
+            data, scales, batch, slice_elems);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.scale_batch_slices_f32");
+    }
+
+    void hwc_to_nchw_f32(const float* hwc, float* nchw, int batch, int height, int width,
+                         cudaStream_t stream) {
+        const long long total = static_cast<long long>(batch) * height * width;
+        if (total <= 0)
+            return;
+        hwc_to_nchw_f32_kernel<<<static_cast<unsigned int>((total + 255) / 256), 256, 0, stream>>>(
+            hwc, nchw, batch, height, width);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.hwc_to_nchw_f32");
     }
 
     void rms_norm(const void* x, const void* weight, void* y, int rows, int cols, float eps,
@@ -2010,9 +2146,15 @@ namespace lfs::core::nn::kernels {
                                                const float edge_rel_thresh) {
             const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            const int b = static_cast<int>(blockIdx.z);
             if (x >= width || y >= height)
                 return;
 
+            const long long plane_offset = static_cast<long long>(b) * height * width;
+            depth += plane_offset;
+            if (mask != nullptr)
+                mask += plane_offset;
+            normal += plane_offset * 3;
             const int idx = y * width + x;
             float* out = normal + static_cast<long long>(idx) * 3;
             float zc = 0.0f;
@@ -2113,8 +2255,13 @@ namespace lfs::core::nn::kernels {
                                                     const float rel_lo, const float rel_hi) {
             const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            const int b = static_cast<int>(blockIdx.z);
             if (x >= width || y >= height)
                 return;
+            const long long plane_offset = static_cast<long long>(b) * height * width;
+            depth += plane_offset;
+            mask_in += plane_offset;
+            mask_out += plane_offset;
             const int idx = y * width + x;
             const float m = mask_in[idx];
             const float zc = depth[idx];
@@ -2226,12 +2373,12 @@ namespace lfs::core::nn::kernels {
 
     void depth_to_normal(const float* depth, const float* mask, float* normal,
                          int height, int width, float fx, float fy, float cx, float cy,
-                         float edge_rel_thresh, cudaStream_t stream) {
+                         float edge_rel_thresh, cudaStream_t stream, int batch) {
         NvtxRange nvtx("nn.op/depth_to_normal");
-        if (height <= 0 || width <= 0)
+        if (height <= 0 || width <= 0 || batch <= 0)
             return;
         const dim3 block(16, 16);
-        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16, batch);
         depth_to_normal_kernel<<<grid, block, 0, stream>>>(
             depth, mask, normal, height, width, 1.0f / fx, 1.0f / fy, cx, cy, edge_rel_thresh);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.depth_to_normal");
@@ -2239,12 +2386,12 @@ namespace lfs::core::nn::kernels {
 
     void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
                               int height, int width, float rel_lo, float rel_hi,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, int batch) {
         NvtxRange nvtx("nn.op/suppress_depth_edges");
-        if (height <= 0 || width <= 0)
+        if (height <= 0 || width <= 0 || batch <= 0)
             return;
         const dim3 block(16, 16);
-        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16, batch);
         suppress_depth_edges_kernel<<<grid, block, 0, stream>>>(
             depth, mask_in, mask_out, height, width, rel_lo, rel_hi);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.suppress_depth_edges");

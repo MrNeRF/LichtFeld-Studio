@@ -91,6 +91,8 @@ namespace lfs::core {
     // bit_depth 8 or 16; data is native-endian u8/u16 interleaved.
     LFS_CORE_API bool save_png(const std::filesystem::path& p, const void* data, int w, int h,
                                int channels, int bit_depth, int compression_level);
+    LFS_CORE_API bool save_jpeg(const std::filesystem::path& p, const uint8_t* data, int w, int h,
+                                int channels, int quality = 95, bool full_chroma = false);
 
     LFS_CORE_API void save_image(const std::filesystem::path& path, Tensor image,
                                  const std::optional<std::string>& metadata_comment = {});
