@@ -460,6 +460,7 @@ namespace lfs::vis {
         offscreen_interop_.reset();
         if (rendering_manager_) {
             rendering_manager_->releaseSceneModelResources();
+            rendering_manager_->setShaderService(nullptr);
         }
 
         // Clear event handlers before destroying components to prevent use-after-free

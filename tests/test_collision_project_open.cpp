@@ -156,8 +156,16 @@ namespace lfs::vis {
         void changeParameters() { viewer->getParameterManager()->markDirty(); }
         void queueStopThenOpen() { viewer->pending_training_action_ = VisualizerImpl::PendingTrainingAction::OpenProject; }
         void attachShaders() {
+            if (auto* rendering = viewer->getRenderingManager())
+                rendering->setShaderService(nullptr);
+            if (auto* gui = viewer->getGuiManager())
+                gui->sequencer().setShaderService(nullptr);
             viewer->shader_service_ = std::make_unique<shaders::ShaderService>(
                 viewer->getScene(), shaders::HostLinkerFactory{}, [] {});
+            if (auto* rendering = viewer->getRenderingManager())
+                rendering->setShaderService(viewer->shader_service_.get());
+            if (auto* gui = viewer->getGuiManager())
+                gui->sequencer().setShaderService(viewer->shader_service_.get());
         }
     };
 
