@@ -61,6 +61,9 @@ namespace lfs::vis::screen {
         [[nodiscard]] std::uint64_t screenEpoch() const override { return epoch_.load(); }
         [[nodiscard]] std::optional<ViewSettings> viewSettings(ViewId view) const override;
         bool editViewSettings(ViewId view, const std::function<void(ViewSettings&)>& edit) override;
+        // An animation step, such as drifting haze. The change callback would mark the view fully
+        // dirty and render its splats again every frame.
+        bool animateViewSettings(ViewId view, const std::function<void(ViewSettings&)>& edit) override;
 
         void setViewSettingsChangedCallback(std::function<void(ViewId)> callback) {
             std::lock_guard lock(mutex_);

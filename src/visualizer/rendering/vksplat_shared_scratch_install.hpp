@@ -16,8 +16,8 @@ namespace lfs::vis {
     // CPU recording that holds the arena, so training retains its chosen share.
     // Navigation retains its one-step minimum for inexpensive frames; idle
     // preview cadence adapts to the full measured cost of every viewer turn.
-    inline constexpr double kNavigationTrainingShare = 0.30;
-    inline constexpr double kIdlePreviewTrainingShare = 0.89;
+    inline constexpr double kNavigationTrainingShare = 0.50;
+    inline constexpr double kIdlePreviewTrainingShare = 0.96;
     // Above this a full-quality frame cannot be interactive; while the camera
     // moves the viewport keeps the last complete frame and renders once the
     // camera rests, so training stalls once per rest instead of once per frame.

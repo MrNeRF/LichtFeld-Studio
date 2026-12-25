@@ -122,9 +122,12 @@ namespace lfs::core {
         }
 
         [[nodiscard]] LogLevel log_level(const FailureReportSeverity severity) {
-            return severity == FailureReportSeverity::Critical
-                       ? LogLevel::Critical
-                       : LogLevel::Error;
+            switch (severity) {
+            case FailureReportSeverity::Warning: return LogLevel::Warn;
+            case FailureReportSeverity::Critical: return LogLevel::Critical;
+            case FailureReportSeverity::Error: return LogLevel::Error;
+            }
+            return LogLevel::Error;
         }
 
     } // namespace
@@ -262,7 +265,7 @@ namespace lfs::core {
                                                ? capture_host_stacktrace(report.stacktrace_skip_frames)
                                                : std::string{};
             const auto formatted = format_failure_report(report, stacktrace);
-            if (decision.count == 1) {
+            if (decision.count == 1 && severity != FailureReportSeverity::Warning) {
                 if (const auto writer = g_writer.load(std::memory_order_acquire))
                     writer(formatted);
             }

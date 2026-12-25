@@ -15,14 +15,25 @@
 #include <algorithm>
 #include <array>
 #include <assimp/Importer.hpp>
+#include <assimp/ProgressHandler.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <format>
+#include <fstream>
+#include <future>
+#include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
 #include <limits>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <sstream>
 #include <string_view>
+#include <unordered_map>
 
 namespace lfs::io {
 
@@ -414,6 +425,1225 @@ namespace lfs::io {
             return result;
         }
 
+        bool is_cancelled(const LoadOptions& options) {
+            return options.cancel_requested && options.cancel_requested();
+        }
+
+        class AssimpProgressAdapter final : public Assimp::ProgressHandler {
+        public:
+            explicit AssimpProgressAdapter(const LoadOptions& options)
+                : options_(options) {}
+
+            bool Update(const float percentage = -1.f) override {
+                if (is_cancelled(options_)) {
+                    cancelled_ = true;
+                    return false;
+                }
+                if (options_.progress && percentage >= 0.0f && percentage <= 1.0f) {
+                    options_.progress(percentage * 30.0f, "Loading mesh file...");
+                }
+                return true;
+            }
+
+            [[nodiscard]] bool cancelled() const { return cancelled_; }
+
+        private:
+            const LoadOptions& options_;
+            bool cancelled_ = false;
+        };
+
+        std::string nonfinite_vertices_message() {
+            const auto& localization = lfs::event::LocalizationManager::getInstance();
+            return localization.hasKey("io.mesh_nonfinite_vertices")
+                       ? LOC("io.mesh_nonfinite_vertices")
+                       : "Mesh contains non-finite vertex coordinates.";
+        }
+
+        std::string no_triangle_faces_message() {
+            const auto& localization = lfs::event::LocalizationManager::getInstance();
+            return localization.hasKey("io.mesh_no_triangle_faces")
+                       ? LOC("io.mesh_no_triangle_faces")
+                       : "The mesh file contains no triangle faces.";
+        }
+
+        bool is_identity_mat4(const glm::mat4& m) {
+            constexpr float kEps = 1e-7f;
+            const float* ptr = glm::value_ptr(m);
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    const float expected = (c == r) ? 1.0f : 0.0f;
+                    if (std::abs(ptr[c * 4 + r] - expected) > kEps)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        glm::mat4 parse_gltf_node_transform(const nlohmann::json& node) {
+            if (const auto it = node.find("matrix"); it != node.end() && it->is_array() && it->size() == 16) {
+                glm::mat4 m(1.0f);
+                float* ptr = glm::value_ptr(m);
+                for (size_t i = 0; i < 16; ++i)
+                    ptr[i] = (*it)[i].get<float>();
+                return m;
+            }
+            glm::vec3 t(0.0f);
+            if (const auto it = node.find("translation"); it != node.end() && it->is_array() && it->size() == 3) {
+                t = {(*it)[0].get<float>(), (*it)[1].get<float>(), (*it)[2].get<float>()};
+            }
+            glm::quat q(1.0f, 0.0f, 0.0f, 0.0f);
+            if (const auto it = node.find("rotation"); it != node.end() && it->is_array() && it->size() == 4) {
+                // glTF stores quaternions as [x, y, z, w].
+                q = glm::quat((*it)[3].get<float>(), (*it)[0].get<float>(), (*it)[1].get<float>(), (*it)[2].get<float>());
+            }
+            glm::vec3 s(1.0f);
+            if (const auto it = node.find("scale"); it != node.end() && it->is_array() && it->size() == 3) {
+                s = {(*it)[0].get<float>(), (*it)[1].get<float>(), (*it)[2].get<float>()};
+            }
+            glm::mat4 m = glm::mat4_cast(q);
+            m[0] *= s.x;
+            m[1] *= s.y;
+            m[2] *= s.z;
+            m[3] = glm::vec4(t, 1.0f);
+            return m;
+        }
+
+        // Fast zero-Assimp streaming loader for standard binary glTF 2.0 (.glb) meshes.
+        // Returns false to fall back to Assimp for unsupported extensions or features (e.g. Draco, normal maps).
+        bool try_load_glb_fast(const std::filesystem::path& path,
+                               const LoadOptions& options,
+                               const std::chrono::high_resolution_clock::time_point start_time,
+                               Result<LoadResult>& out_result) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext != ".glb")
+                return false;
+
+            std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+            if (!file)
+                return false;
+
+            uint32_t header[3] = {};
+            if (!file.read(reinterpret_cast<char*>(header), sizeof(header)))
+                return false;
+            constexpr uint32_t kGlbMagic = 0x46546C67u;  // "glTF"
+            constexpr uint32_t kJsonChunk = 0x4E4F534Au; // "JSON"
+            constexpr uint32_t kBinChunk = 0x004E4942u;  // "BIN\0"
+            if (header[0] != kGlbMagic || header[1] != 2u)
+                return false;
+
+            uint32_t json_hdr[2] = {};
+            if (!file.read(reinterpret_cast<char*>(json_hdr), sizeof(json_hdr)) || json_hdr[1] != kJsonChunk || json_hdr[0] == 0)
+                return false;
+
+            std::string json_text(json_hdr[0], '\0');
+            if (!file.read(json_text.data(), static_cast<std::streamsize>(json_hdr[0])))
+                return false;
+
+            const auto doc = nlohmann::json::parse(json_text, nullptr, false);
+            if (doc.is_discarded() || !doc.is_object())
+                return false;
+
+            if (const auto req_it = doc.find("extensionsRequired"); req_it != doc.end() && req_it->is_array()) {
+                for (const auto& req : *req_it) {
+                    if (!req.is_string() || req.get<std::string>() != "KHR_materials_unlit")
+                        return false;
+                }
+            }
+
+            uint64_t bin_file_offset = 0;
+            uint64_t bin_byte_length = 0;
+            uint32_t bin_hdr[2] = {};
+            if (file.read(reinterpret_cast<char*>(bin_hdr), sizeof(bin_hdr))) {
+                if (bin_hdr[1] == kBinChunk) {
+                    bin_file_offset = static_cast<uint64_t>(file.tellg());
+                    bin_byte_length = bin_hdr[0];
+                }
+            }
+            if (bin_byte_length == 0)
+                return false;
+
+            const auto buffers_it = doc.find("buffers");
+            const auto views_it = doc.find("bufferViews");
+            const auto accessors_it = doc.find("accessors");
+            const auto meshes_it = doc.find("meshes");
+            if (buffers_it == doc.end() || !buffers_it->is_array() || buffers_it->size() != 1 ||
+                (*buffers_it)[0].contains("uri") ||
+                views_it == doc.end() || !views_it->is_array() ||
+                accessors_it == doc.end() || !accessors_it->is_array() ||
+                meshes_it == doc.end() || !meshes_it->is_array() || meshes_it->empty()) {
+                return false;
+            }
+
+            const auto& buffer_views = *views_it;
+            const auto& accessors = *accessors_it;
+            const auto& meshes_json = *meshes_it;
+
+            // Fall back to Assimp if any material needs normal-map tangent generation.
+            if (!options.mesh_geometry_only) {
+                if (const auto mats_it = doc.find("materials"); mats_it != doc.end() && mats_it->is_array()) {
+                    for (const auto& m : *mats_it) {
+                        if (m.contains("normalTexture"))
+                            return false;
+                    }
+                }
+            }
+
+            struct AccessorInfo {
+                uint64_t file_offset = 0;
+                uint64_t count = 0;
+                uint32_t component_type = 0;
+                uint32_t num_components = 0;
+                uint32_t elem_size = 0;
+                uint32_t stride = 0;
+            };
+
+            const auto resolve_accessor = [&](const size_t idx, AccessorInfo& out) -> bool {
+                if (idx >= accessors.size())
+                    return false;
+                const auto& acc = accessors[idx];
+                if (!acc.is_object() || acc.contains("sparse") || !acc.contains("bufferView"))
+                    return false;
+                const size_t bv_idx = acc["bufferView"].get<size_t>();
+                if (bv_idx >= buffer_views.size())
+                    return false;
+                const auto& bv = buffer_views[bv_idx];
+                if (!bv.is_object() || bv.value("buffer", 0) != 0)
+                    return false;
+
+                const std::string type = acc.value("type", "");
+                uint32_t ncomp = 0;
+                if (type == "SCALAR")
+                    ncomp = 1;
+                else if (type == "VEC2")
+                    ncomp = 2;
+                else if (type == "VEC3")
+                    ncomp = 3;
+                else if (type == "VEC4")
+                    ncomp = 4;
+                else
+                    return false;
+
+                const uint32_t ctype = acc.value("componentType", 0u);
+                uint32_t csize = 0;
+                if (ctype == 5121u)
+                    csize = 1; // UNSIGNED_BYTE
+                else if (ctype == 5123u)
+                    csize = 2; // UNSIGNED_SHORT
+                else if (ctype == 5125u)
+                    csize = 4; // UNSIGNED_INT
+                else if (ctype == 5126u)
+                    csize = 4; // FLOAT
+                else
+                    return false;
+
+                const uint64_t count = acc.value("count", uint64_t{0});
+                const uint64_t bv_offset = bv.value("byteOffset", uint64_t{0});
+                const uint64_t bv_length = bv.value("byteLength", uint64_t{0});
+                const uint64_t acc_offset = acc.value("byteOffset", uint64_t{0});
+                const uint32_t elem_size = ncomp * csize;
+                const uint32_t stride = bv.value("byteStride", uint32_t{0});
+                const uint32_t eff_stride = stride ? stride : elem_size;
+                if (eff_stride < elem_size)
+                    return false;
+                const uint64_t needed = count == 0 ? 0 : (count - 1) * eff_stride + elem_size;
+                if (acc_offset + needed > bv_length || bv_offset + bv_length > bin_byte_length)
+                    return false;
+
+                out = AccessorInfo{
+                    .file_offset = bin_file_offset + bv_offset + acc_offset,
+                    .count = count,
+                    .component_type = ctype,
+                    .num_components = ncomp,
+                    .elem_size = elem_size,
+                    .stride = eff_stride};
+                return true;
+            };
+
+            struct PrimInstance {
+                AccessorInfo pos;
+                std::optional<AccessorInfo> nrm;
+                std::optional<AccessorInfo> uv;
+                std::optional<AccessorInfo> col;
+                std::optional<AccessorInfo> idx;
+                glm::mat4 world{1.0f};
+                bool identity = true;
+                size_t material_index = 0;
+            };
+
+            std::vector<PrimInstance> instances;
+            bool unsupported_primitive = false;
+
+            const auto collect_mesh = [&](const size_t mesh_idx, const glm::mat4& world) {
+                if (mesh_idx >= meshes_json.size()) {
+                    unsupported_primitive = true;
+                    return;
+                }
+                const auto& mesh_j = meshes_json[mesh_idx];
+                const auto prims_it = mesh_j.find("primitives");
+                if (prims_it == mesh_j.end() || !prims_it->is_array()) {
+                    unsupported_primitive = true;
+                    return;
+                }
+                for (const auto& prim : *prims_it) {
+                    if (prim.value("mode", 4) != 4 || prim.contains("targets") || prim.contains("extensions")) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+                    const auto attrs_it = prim.find("attributes");
+                    if (attrs_it == prim.end() || !attrs_it->is_object() || !attrs_it->contains("POSITION")) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+                    PrimInstance inst;
+                    if (!resolve_accessor((*attrs_it)["POSITION"].get<size_t>(), inst.pos) ||
+                        inst.pos.component_type != 5126u || inst.pos.num_components != 3u) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+                    if (inst.pos.count == 0)
+                        continue;
+
+                    if (prim.contains("indices")) {
+                        AccessorInfo idx_info;
+                        if (!resolve_accessor(prim["indices"].get<size_t>(), idx_info) ||
+                            idx_info.num_components != 1u ||
+                            (idx_info.component_type != 5121u && idx_info.component_type != 5123u && idx_info.component_type != 5125u) ||
+                            (idx_info.count % 3) != 0) {
+                            unsupported_primitive = true;
+                            return;
+                        }
+                        inst.idx = idx_info;
+                    } else if ((inst.pos.count % 3) != 0) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+
+                    if (!options.mesh_geometry_only) {
+                        if (attrs_it->contains("NORMAL")) {
+                            AccessorInfo nrm_info;
+                            if (!resolve_accessor((*attrs_it)["NORMAL"].get<size_t>(), nrm_info) ||
+                                nrm_info.component_type != 5126u || nrm_info.num_components != 3u ||
+                                nrm_info.count != inst.pos.count) {
+                                unsupported_primitive = true;
+                                return;
+                            }
+                            inst.nrm = nrm_info;
+                        }
+                        if (attrs_it->contains("TEXCOORD_0")) {
+                            AccessorInfo uv_info;
+                            if (!resolve_accessor((*attrs_it)["TEXCOORD_0"].get<size_t>(), uv_info) ||
+                                uv_info.component_type != 5126u || uv_info.num_components != 2u ||
+                                uv_info.count != inst.pos.count) {
+                                unsupported_primitive = true;
+                                return;
+                            }
+                            inst.uv = uv_info;
+                        }
+                        if (attrs_it->contains("COLOR_0")) {
+                            AccessorInfo col_info;
+                            if (!resolve_accessor((*attrs_it)["COLOR_0"].get<size_t>(), col_info) ||
+                                (col_info.num_components != 3u && col_info.num_components != 4u) ||
+                                (col_info.component_type != 5126u && col_info.component_type != 5121u && col_info.component_type != 5123u) ||
+                                col_info.count != inst.pos.count) {
+                                unsupported_primitive = true;
+                                return;
+                            }
+                            inst.col = col_info;
+                        }
+                    }
+
+                    inst.world = world;
+                    inst.identity = is_identity_mat4(world);
+                    inst.material_index = prim.value("material", size_t{0});
+                    instances.push_back(inst);
+                }
+            };
+
+            if (const auto nodes_it = doc.find("nodes"); nodes_it != doc.end() && nodes_it->is_array() && !nodes_it->empty()) {
+                const auto& nodes = *nodes_it;
+                const auto visit = [&](auto&& self, const size_t node_idx, const glm::mat4& parent) -> void {
+                    if (unsupported_primitive || node_idx >= nodes.size()) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+                    const auto& node = nodes[node_idx];
+                    if (node.contains("skin")) {
+                        unsupported_primitive = true;
+                        return;
+                    }
+                    const glm::mat4 world = parent * parse_gltf_node_transform(node);
+                    if (node.contains("mesh")) {
+                        collect_mesh(node["mesh"].get<size_t>(), world);
+                    }
+                    if (const auto ch_it = node.find("children"); ch_it != node.end() && ch_it->is_array()) {
+                        for (const auto& child : *ch_it) {
+                            self(self, child.get<size_t>(), world);
+                        }
+                    }
+                };
+                if (const auto scenes_it = doc.find("scenes"); scenes_it != doc.end() && scenes_it->is_array() && !scenes_it->empty()) {
+                    const size_t scene_idx = doc.value("scene", size_t{0});
+                    if (scene_idx >= scenes_it->size())
+                        return false;
+                    const auto& scene_j = (*scenes_it)[scene_idx];
+                    if (const auto roots_it = scene_j.find("nodes"); roots_it != scene_j.end() && roots_it->is_array()) {
+                        for (const auto& r : *roots_it) {
+                            visit(visit, r.get<size_t>(), glm::mat4(1.0f));
+                        }
+                    }
+                } else {
+                    for (size_t i = 0; i < nodes.size(); ++i)
+                        visit(visit, i, glm::mat4(1.0f));
+                }
+            } else {
+                for (size_t i = 0; i < meshes_json.size(); ++i)
+                    collect_mesh(i, glm::mat4(1.0f));
+            }
+
+            if (unsupported_primitive)
+                return false;
+
+            if (instances.empty()) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, no_triangle_faces_message(), path);
+                return true;
+            }
+
+            uint64_t total_verts = 0;
+            uint64_t total_faces = 0;
+            bool any_normals = false;
+            bool any_texcoords = false;
+            bool any_colors = false;
+            for (const auto& inst : instances) {
+                total_verts += inst.pos.count;
+                const uint64_t icount = inst.idx ? inst.idx->count : inst.pos.count;
+                total_faces += icount / 3;
+                any_normals |= inst.nrm.has_value();
+                any_texcoords |= inst.uv.has_value();
+                any_colors |= inst.col.has_value();
+            }
+
+            if (total_faces == 0) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, no_triangle_faces_message(), path);
+                return true;
+            }
+            if (total_verts > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+                return false;
+
+            // Validate texture image sources before allocating giant tensors so external/exotic URIs fall back cleanly.
+            struct MaterialTexRefs {
+                std::optional<size_t> albedo_img;
+                std::optional<size_t> mr_img;
+            };
+            std::vector<Material> materials;
+            std::vector<MaterialTexRefs> mat_tex_refs;
+            if (const auto mats_it = doc.find("materials"); mats_it != doc.end() && mats_it->is_array() && !mats_it->empty()) {
+                const auto textures_it = doc.find("textures");
+                const auto images_it = doc.find("images");
+                const auto resolve_image_idx = [&](const nlohmann::json& tex_info) -> std::optional<size_t> {
+                    if (!tex_info.is_object() || !tex_info.contains("index"))
+                        return std::nullopt;
+                    const size_t tex_idx = tex_info["index"].get<size_t>();
+                    if (textures_it == doc.end() || !textures_it->is_array() || tex_idx >= textures_it->size())
+                        return std::nullopt;
+                    const auto& tex = (*textures_it)[tex_idx];
+                    if (!tex.contains("source"))
+                        return std::nullopt;
+                    const size_t img_idx = tex["source"].get<size_t>();
+                    if (images_it == doc.end() || !images_it->is_array() || img_idx >= images_it->size())
+                        return std::nullopt;
+                    return img_idx;
+                };
+
+                materials.reserve(mats_it->size());
+                mat_tex_refs.reserve(mats_it->size());
+                for (const auto& mj : *mats_it) {
+                    Material mat;
+                    mat.name = mj.value("name", "");
+                    mat.metallic = 1.0f;
+                    mat.roughness = 1.0f;
+                    mat.double_sided = mj.value("doubleSided", false);
+                    const std::string alpha_mode = mj.value("alphaMode", "OPAQUE");
+                    if (alpha_mode == "MASK")
+                        mat.alpha_mode = lfs::core::AlphaMode::Mask;
+                    else if (alpha_mode == "BLEND")
+                        mat.alpha_mode = lfs::core::AlphaMode::Blend;
+                    mat.alpha_cutoff = std::clamp(mj.value("alphaCutoff", 0.5f), 0.0f, 1.0f);
+                    if (!std::isfinite(mat.alpha_cutoff))
+                        mat.alpha_cutoff = 0.5f;
+
+                    MaterialTexRefs refs;
+                    if (const auto pbr_it = mj.find("pbrMetallicRoughness"); pbr_it != mj.end() && pbr_it->is_object()) {
+                        if (const auto bcf_it = pbr_it->find("baseColorFactor"); bcf_it != pbr_it->end() && bcf_it->is_array() && bcf_it->size() == 4) {
+                            mat.base_color = {(*bcf_it)[0].get<float>(), (*bcf_it)[1].get<float>(),
+                                              (*bcf_it)[2].get<float>(), (*bcf_it)[3].get<float>()};
+                        }
+                        mat.metallic = pbr_it->value("metallicFactor", 1.0f);
+                        mat.roughness = pbr_it->value("roughnessFactor", 1.0f);
+                        if (pbr_it->contains("baseColorTexture")) {
+                            refs.albedo_img = resolve_image_idx((*pbr_it)["baseColorTexture"]);
+                        }
+                        if (pbr_it->contains("metallicRoughnessTexture")) {
+                            refs.mr_img = resolve_image_idx((*pbr_it)["metallicRoughnessTexture"]);
+                        }
+                    }
+                    if (!mj.contains("emissiveTexture")) {
+                        if (const auto em_it = mj.find("emissiveFactor"); em_it != mj.end() && em_it->is_array() && em_it->size() == 3) {
+                            mat.emissive = {(*em_it)[0].get<float>(), (*em_it)[1].get<float>(), (*em_it)[2].get<float>()};
+                        }
+                    }
+                    if (!options.mesh_geometry_only) {
+                        for (const auto opt_img : {refs.albedo_img, refs.mr_img}) {
+                            if (opt_img) {
+                                const auto& img_j = (*images_it)[*opt_img];
+                                if (!img_j.contains("bufferView"))
+                                    return false; // External URI texture: fall back cleanly to Assimp.
+                                const size_t bv_idx = img_j["bufferView"].get<size_t>();
+                                if (bv_idx >= buffer_views.size())
+                                    return false;
+                            }
+                        }
+                    }
+                    materials.push_back(std::move(mat));
+                    mat_tex_refs.push_back(refs);
+                }
+            }
+            if (materials.empty()) {
+                materials.emplace_back();
+                mat_tex_refs.emplace_back();
+            }
+
+            if (is_cancelled(options)) {
+                out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                return true;
+            }
+            if (options.progress) {
+                options.progress(10.0f, "Streaming GLB geometry...");
+            }
+
+            auto vertices = Tensor::empty({static_cast<size_t>(total_verts), size_t{3}}, Device::CPU, DataType::Float32);
+            auto indices = Tensor::empty({static_cast<size_t>(total_faces), size_t{3}}, Device::CPU, DataType::Int32);
+            Tensor normals, texcoords, colors;
+            if (any_normals)
+                normals = Tensor::zeros({static_cast<size_t>(total_verts), size_t{3}}, Device::CPU, DataType::Float32);
+            if (any_texcoords)
+                texcoords = Tensor::zeros({static_cast<size_t>(total_verts), size_t{2}}, Device::CPU, DataType::Float32);
+            if (any_colors)
+                colors = Tensor::ones({static_cast<size_t>(total_verts), size_t{4}}, Device::CPU, DataType::Float32);
+
+            auto read_tight_or_strided = [&](const AccessorInfo& acc, char* dst, const size_t dst_stride) -> bool {
+                file.seekg(static_cast<std::streamoff>(acc.file_offset), std::ios::beg);
+                if (!file)
+                    return false;
+                if (acc.stride == dst_stride && acc.elem_size == dst_stride) {
+                    return static_cast<bool>(file.read(dst, static_cast<std::streamsize>(acc.count * dst_stride)));
+                }
+                const size_t total_bytes = static_cast<size_t>((acc.count - 1) * acc.stride + acc.elem_size);
+                std::vector<char> raw(total_bytes);
+                if (!file.read(raw.data(), static_cast<std::streamsize>(total_bytes)))
+                    return false;
+                for (uint64_t i = 0; i < acc.count; ++i) {
+                    std::memcpy(dst + i * dst_stride, raw.data() + i * acc.stride, acc.elem_size);
+                }
+                return true;
+            };
+
+            float* vptr = vertices.ptr<float>();
+            int32_t* iptr = indices.ptr<int32_t>();
+            float* nptr = any_normals ? normals.ptr<float>() : nullptr;
+            float* uvptr = any_texcoords ? texcoords.ptr<float>() : nullptr;
+            float* cptr = any_colors ? colors.ptr<float>() : nullptr;
+
+            std::vector<lfs::core::Submesh> submeshes;
+            submeshes.reserve(instances.size());
+
+            uint64_t v_offset = 0;
+            uint64_t f_offset = 0;
+
+            for (size_t inst_idx = 0; inst_idx < instances.size(); ++inst_idx) {
+                if (is_cancelled(options)) {
+                    out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                    return true;
+                }
+                const auto& inst = instances[inst_idx];
+                const uint64_t nv = inst.pos.count;
+                const uint64_t icount = inst.idx ? inst.idx->count : nv;
+                const uint64_t nf = icount / 3;
+
+                // Positions
+                float* dst_v = vptr + v_offset * 3;
+                if (!read_tight_or_strided(inst.pos, reinterpret_cast<char*>(dst_v), 3 * sizeof(float))) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB vertex buffer", path);
+                    return true;
+                }
+                const glm::mat3 linear(inst.world);
+                const float det = glm::determinant(linear);
+                const bool mirrored = !inst.identity && det < 0.0f;
+                if (!inst.identity) {
+                    for (uint64_t i = 0; i < nv; ++i) {
+                        const glm::vec4 p = inst.world * glm::vec4(dst_v[i * 3 + 0], dst_v[i * 3 + 1], dst_v[i * 3 + 2], 1.0f);
+                        dst_v[i * 3 + 0] = p.x;
+                        dst_v[i * 3 + 1] = p.y;
+                        dst_v[i * 3 + 2] = p.z;
+                    }
+                }
+                for (uint64_t i = 0; i < nv * 3; ++i) {
+                    if (!std::isfinite(dst_v[i])) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, nonfinite_vertices_message(), path);
+                        return true;
+                    }
+                }
+
+                // Indices
+                int32_t* dst_i = iptr + f_offset * 3;
+                if (inst.idx) {
+                    const auto& idx_acc = *inst.idx;
+                    if (idx_acc.component_type == 5125u && idx_acc.stride == 4u) {
+                        if (!read_tight_or_strided(idx_acc, reinterpret_cast<char*>(dst_i), sizeof(uint32_t))) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB index buffer", path);
+                            return true;
+                        }
+                        for (uint64_t k = 0; k < icount; ++k) {
+                            const uint32_t raw_idx = static_cast<uint32_t>(dst_i[k]);
+                            if (raw_idx >= nv) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB index out of vertex bounds", path);
+                                return true;
+                            }
+                            dst_i[k] = static_cast<int32_t>(raw_idx + v_offset);
+                        }
+                    } else {
+                        std::vector<uint8_t> raw_idx(static_cast<size_t>((icount - 1) * idx_acc.stride + idx_acc.elem_size));
+                        file.seekg(static_cast<std::streamoff>(idx_acc.file_offset), std::ios::beg);
+                        if (!file.read(reinterpret_cast<char*>(raw_idx.data()), static_cast<std::streamsize>(raw_idx.size()))) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB index buffer", path);
+                            return true;
+                        }
+                        for (uint64_t k = 0; k < icount; ++k) {
+                            uint32_t val = 0;
+                            const uint8_t* ptr = raw_idx.data() + k * idx_acc.stride;
+                            if (idx_acc.component_type == 5121u) {
+                                val = ptr[0];
+                            } else if (idx_acc.component_type == 5123u) {
+                                uint16_t u16 = 0;
+                                std::memcpy(&u16, ptr, sizeof(u16));
+                                val = u16;
+                            } else {
+                                std::memcpy(&val, ptr, sizeof(val));
+                            }
+                            if (val >= nv) {
+                                out_result = make_error(ErrorCode::CORRUPTED_DATA, "GLB index out of vertex bounds", path);
+                                return true;
+                            }
+                            dst_i[k] = static_cast<int32_t>(val + v_offset);
+                        }
+                    }
+                } else {
+                    for (uint64_t k = 0; k < icount; ++k) {
+                        dst_i[k] = static_cast<int32_t>(k + v_offset);
+                    }
+                }
+                if (mirrored) {
+                    for (uint64_t f = 0; f < nf; ++f) {
+                        std::swap(dst_i[f * 3 + 1], dst_i[f * 3 + 2]);
+                    }
+                }
+
+                // Normals
+                if (inst.nrm && nptr) {
+                    float* dst_n = nptr + v_offset * 3;
+                    if (!read_tight_or_strided(*inst.nrm, reinterpret_cast<char*>(dst_n), 3 * sizeof(float))) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB normal buffer", path);
+                        return true;
+                    }
+                    if (!inst.identity && det != 0.0f) {
+                        const glm::mat3 nmat = glm::transpose(glm::inverse(linear));
+                        for (uint64_t i = 0; i < nv; ++i) {
+                            glm::vec3 n = nmat * glm::vec3(dst_n[i * 3 + 0], dst_n[i * 3 + 1], dst_n[i * 3 + 2]);
+                            const float len = glm::length(n);
+                            if (len > 0.0f)
+                                n /= len;
+                            dst_n[i * 3 + 0] = n.x;
+                            dst_n[i * 3 + 1] = n.y;
+                            dst_n[i * 3 + 2] = n.z;
+                        }
+                    }
+                }
+
+                // Texcoords (glTF UV top-left matches Assimp + aiProcess_FlipUVs directly).
+                if (inst.uv && uvptr) {
+                    float* dst_uv = uvptr + v_offset * 2;
+                    if (!read_tight_or_strided(*inst.uv, reinterpret_cast<char*>(dst_uv), 2 * sizeof(float))) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB texcoord buffer", path);
+                        return true;
+                    }
+                }
+
+                // Vertex colors (glTF COLOR_0 is already linear).
+                if (inst.col && cptr) {
+                    const auto& col_acc = *inst.col;
+                    float* dst_c = cptr + v_offset * 4;
+                    if (col_acc.component_type == 5126u && col_acc.num_components == 4u && col_acc.stride == 16u) {
+                        if (!read_tight_or_strided(col_acc, reinterpret_cast<char*>(dst_c), 4 * sizeof(float))) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB color buffer", path);
+                            return true;
+                        }
+                    } else {
+                        std::vector<uint8_t> raw_c(static_cast<size_t>((nv - 1) * col_acc.stride + col_acc.elem_size));
+                        file.seekg(static_cast<std::streamoff>(col_acc.file_offset), std::ios::beg);
+                        if (!file.read(reinterpret_cast<char*>(raw_c.data()), static_cast<std::streamsize>(raw_c.size()))) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated GLB color buffer", path);
+                            return true;
+                        }
+                        for (uint64_t i = 0; i < nv; ++i) {
+                            const uint8_t* src = raw_c.data() + i * col_acc.stride;
+                            float rgba[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                            for (uint32_t c = 0; c < col_acc.num_components; ++c) {
+                                if (col_acc.component_type == 5126u) {
+                                    std::memcpy(&rgba[c], src + c * 4, 4);
+                                } else if (col_acc.component_type == 5121u) {
+                                    rgba[c] = static_cast<float>(src[c]) / 255.0f;
+                                } else {
+                                    uint16_t u16 = 0;
+                                    std::memcpy(&u16, src + c * 2, 2);
+                                    rgba[c] = static_cast<float>(u16) / 65535.0f;
+                                }
+                            }
+                            std::memcpy(dst_c + i * 4, rgba, sizeof(rgba));
+                        }
+                    }
+                }
+
+                submeshes.push_back({static_cast<size_t>(f_offset * 3),
+                                     static_cast<size_t>(nf * 3),
+                                     std::min(inst.material_index, materials.size() - 1)});
+                v_offset += nv;
+                f_offset += nf;
+
+                if (options.progress) {
+                    const float frac = static_cast<float>(inst_idx + 1) / static_cast<float>(instances.size());
+                    options.progress(10.0f + frac * 40.0f, "Streaming GLB geometry...");
+                }
+            }
+
+            // Decode embedded textures in parallel.
+            std::vector<lfs::core::TextureImage> texture_images;
+            if (!options.mesh_geometry_only) {
+                if (options.progress) {
+                    options.progress(55.0f, "Decoding embedded textures...");
+                }
+                const auto images_it = doc.find("images");
+                std::unordered_map<size_t, uint32_t> img_to_slot;
+                std::vector<std::vector<uint8_t>> encoded_blobs;
+                const auto queue_image = [&](const std::optional<size_t> img_idx) -> uint32_t {
+                    if (!img_idx || images_it == doc.end())
+                        return 0;
+                    if (const auto it = img_to_slot.find(*img_idx); it != img_to_slot.end())
+                        return it->second;
+                    const auto& img_j = (*images_it)[*img_idx];
+                    const size_t bv_idx = img_j["bufferView"].get<size_t>();
+                    const auto& bv = buffer_views[bv_idx];
+                    const uint64_t bv_off = bv.value("byteOffset", uint64_t{0});
+                    const uint64_t bv_len = bv.value("byteLength", uint64_t{0});
+                    if (bv_len == 0 || bv_off + bv_len > bin_byte_length)
+                        return 0;
+                    std::vector<uint8_t> blob(static_cast<size_t>(bv_len));
+                    file.seekg(static_cast<std::streamoff>(bin_file_offset + bv_off), std::ios::beg);
+                    if (!file.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(bv_len)))
+                        return 0;
+                    encoded_blobs.push_back(std::move(blob));
+                    const uint32_t slot = static_cast<uint32_t>(encoded_blobs.size());
+                    img_to_slot[*img_idx] = slot;
+                    return slot;
+                };
+                for (size_t mi = 0; mi < materials.size(); ++mi) {
+                    materials[mi].albedo_tex = queue_image(mat_tex_refs[mi].albedo_img);
+                    materials[mi].metallic_roughness_tex = queue_image(mat_tex_refs[mi].mr_img);
+                }
+
+                if (!encoded_blobs.empty()) {
+                    if (is_cancelled(options)) {
+                        out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                        return true;
+                    }
+                    std::vector<std::future<lfs::core::TextureImage>> futures;
+                    futures.reserve(encoded_blobs.size());
+                    for (auto& blob : encoded_blobs) {
+                        futures.push_back(std::async(std::launch::async, [blob = std::move(blob)]() {
+                            mesh::TextureLoader loader;
+                            auto td = loader.load_from_memory(blob.data(), blob.size());
+                            lfs::core::TextureImage img;
+                            img.pixels = std::move(td.pixels);
+                            img.width = td.width;
+                            img.height = td.height;
+                            img.channels = td.channels;
+                            return img;
+                        }));
+                    }
+                    texture_images.reserve(futures.size());
+                    for (auto& fut : futures) {
+                        texture_images.push_back(fut.get());
+                    }
+                }
+            }
+
+            if (is_cancelled(options)) {
+                out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                return true;
+            }
+
+            auto mesh_data = std::make_shared<MeshData>();
+            mesh_data->vertices = std::move(vertices);
+            mesh_data->indices = std::move(indices);
+            if (any_normals)
+                mesh_data->normals = std::move(normals);
+            if (any_texcoords)
+                mesh_data->texcoords = std::move(texcoords);
+            if (any_colors)
+                mesh_data->colors = std::move(colors);
+            mesh_data->materials = std::move(materials);
+            mesh_data->submeshes = std::move(submeshes);
+            mesh_data->texture_images = std::move(texture_images);
+
+            if (!options.mesh_geometry_only && !mesh_data->has_normals()) {
+                if (options.progress) {
+                    options.progress(85.0f, "Computing mesh normals...");
+                }
+                mesh_data->compute_normals();
+            }
+
+            if (options.progress) {
+                options.progress(100.0f, "Mesh loading complete");
+            }
+
+            const auto end_time = std::chrono::high_resolution_clock::now();
+            const auto load_time = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+
+            LOG_INFO("Loaded GLB mesh (fast path): {} vertices, {} faces, {} textures in {}ms",
+                     mesh_data->vertex_count(), mesh_data->face_count(),
+                     mesh_data->texture_images.size(), load_time.count());
+
+            out_result = LoadResult{
+                .data = std::move(mesh_data),
+                .scene_center = Tensor::zeros({3}, Device::CPU),
+                .loader_used = "Mesh",
+                .load_time = load_time,
+                .warnings = {},
+                .georeference = std::nullopt};
+            return true;
+        }
+
+        // Fast zero-Assimp streaming loader for standard binary_little_endian .ply triangle/polygon meshes.
+        // Returns false to fall back to Assimp for ASCII or non-standard PLY layouts.
+        bool try_load_binary_ply_mesh_fast(const std::filesystem::path& path,
+                                           const LoadOptions& options,
+                                           const std::chrono::high_resolution_clock::time_point start_time,
+                                           Result<LoadResult>& out_result) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+            if (ext != ".ply")
+                return false;
+
+            std::ifstream file(lfs::core::native_fs::native_path(path), std::ios::binary);
+            if (!file)
+                return false;
+
+            auto ply_type_size = [](const std::string& t) -> int {
+                if (t == "char" || t == "uchar" || t == "int8" || t == "uint8")
+                    return 1;
+                if (t == "short" || t == "ushort" || t == "int16" || t == "uint16")
+                    return 2;
+                if (t == "int" || t == "uint" || t == "int32" || t == "uint32" || t == "float" || t == "float32")
+                    return 4;
+                if (t == "double" || t == "float64")
+                    return 8;
+                return 0;
+            };
+
+            std::string line;
+            if (!std::getline(file, line))
+                return false;
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line != "ply")
+                return false;
+
+            bool binary_le = false;
+            std::string current_element;
+            uint64_t vertex_count = 0;
+            uint64_t face_count = 0;
+            size_t vertex_stride = 0;
+            int x_off = -1, y_off = -1, z_off = -1;
+            int nx_off = -1, ny_off = -1, nz_off = -1;
+            int r_off = -1, g_off = -1, b_off = -1, a_off = -1;
+            bool color_is_float = false;
+            bool color_is_uchar = false;
+            bool alpha_is_float = false;
+            bool alpha_is_uchar = false;
+            int face_prop_count = 0;
+            int face_cnt_size = 0;
+            int face_idx_size = 0;
+            bool face_idx_unsigned = false;
+            bool saw_vertex = false;
+            bool saw_face = false;
+
+            while (std::getline(file, line)) {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line == "end_header")
+                    break;
+                if (line.empty() || line.starts_with("comment ") || line.starts_with("obj_info "))
+                    continue;
+                std::istringstream iss(line);
+                std::string tok;
+                iss >> tok;
+                if (tok == "format") {
+                    std::string fmt;
+                    iss >> fmt;
+                    if (fmt != "binary_little_endian")
+                        return false;
+                    binary_le = true;
+                } else if (tok == "element") {
+                    std::string name;
+                    uint64_t count = 0;
+                    iss >> name >> count;
+                    current_element = name;
+                    if (name == "vertex") {
+                        if (saw_face)
+                            return false;
+                        saw_vertex = true;
+                        vertex_count = count;
+                    } else if (name == "face") {
+                        if (!saw_vertex)
+                            return false;
+                        saw_face = true;
+                        face_count = count;
+                    } else if (!saw_face) {
+                        return false; // Unknown element before face changes byte offset.
+                    }
+                } else if (tok == "property") {
+                    if (current_element == "vertex") {
+                        std::string type, name;
+                        iss >> type;
+                        if (type == "list")
+                            return false;
+                        iss >> name;
+                        const int sz = ply_type_size(type);
+                        if (sz == 0)
+                            return false;
+                        const bool is_f32 = (type == "float" || type == "float32");
+                        const bool is_u8 = (type == "uchar" || type == "uint8");
+                        if (name == "x" && is_f32)
+                            x_off = static_cast<int>(vertex_stride);
+                        else if (name == "y" && is_f32)
+                            y_off = static_cast<int>(vertex_stride);
+                        else if (name == "z" && is_f32)
+                            z_off = static_cast<int>(vertex_stride);
+                        else if (name == "nx" && is_f32)
+                            nx_off = static_cast<int>(vertex_stride);
+                        else if (name == "ny" && is_f32)
+                            ny_off = static_cast<int>(vertex_stride);
+                        else if (name == "nz" && is_f32)
+                            nz_off = static_cast<int>(vertex_stride);
+                        else if ((name == "red" || name == "r") && (is_u8 || is_f32)) {
+                            r_off = static_cast<int>(vertex_stride);
+                            color_is_float |= is_f32;
+                            color_is_uchar |= is_u8;
+                        } else if ((name == "green" || name == "g") && (is_u8 || is_f32)) {
+                            g_off = static_cast<int>(vertex_stride);
+                            color_is_float |= is_f32;
+                            color_is_uchar |= is_u8;
+                        } else if ((name == "blue" || name == "b") && (is_u8 || is_f32)) {
+                            b_off = static_cast<int>(vertex_stride);
+                            color_is_float |= is_f32;
+                            color_is_uchar |= is_u8;
+                        } else if ((name == "alpha" || name == "a") && (is_u8 || is_f32)) {
+                            a_off = static_cast<int>(vertex_stride);
+                            alpha_is_float = is_f32;
+                            alpha_is_uchar = is_u8;
+                        }
+                        vertex_stride += static_cast<size_t>(sz);
+                    } else if (current_element == "face") {
+                        ++face_prop_count;
+                        if (face_prop_count > 1)
+                            return false; // Extra per-face properties: fall back to Assimp.
+                        std::string list_kw, cnt_type, idx_type, name;
+                        iss >> list_kw >> cnt_type >> idx_type >> name;
+                        if (list_kw != "list" || (name != "vertex_indices" && name != "vertex_index"))
+                            return false;
+                        face_cnt_size = ply_type_size(cnt_type);
+                        face_idx_size = ply_type_size(idx_type);
+                        if ((face_cnt_size != 1 && face_cnt_size != 2 && face_cnt_size != 4) ||
+                            (face_idx_size != 2 && face_idx_size != 4))
+                            return false;
+                        face_idx_unsigned = (idx_type == "uint" || idx_type == "uint32" || idx_type == "ushort" || idx_type == "uint16");
+                    }
+                }
+            }
+
+            if (!binary_le || !saw_vertex || !saw_face ||
+                vertex_count == 0 || vertex_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+                face_count == 0 || x_off < 0 || y_off < 0 || z_off < 0 || face_prop_count != 1) {
+                return false;
+            }
+            const bool has_normals = !options.mesh_geometry_only && nx_off >= 0 && ny_off >= 0 && nz_off >= 0;
+            const bool has_colors = !options.mesh_geometry_only && r_off >= 0 && g_off >= 0 && b_off >= 0 &&
+                                    !(color_is_float && color_is_uchar);
+            const bool has_alpha = has_colors && a_off >= 0 &&
+                                   ((color_is_float && alpha_is_float) || (color_is_uchar && alpha_is_uchar));
+
+            if (is_cancelled(options)) {
+                out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                return true;
+            }
+            if (options.progress) {
+                options.progress(10.0f, "Streaming PLY vertices...");
+            }
+
+            auto vertices = Tensor::empty({static_cast<size_t>(vertex_count), size_t{3}}, Device::CPU, DataType::Float32);
+            Tensor normals, colors;
+            if (has_normals)
+                normals = Tensor::empty({static_cast<size_t>(vertex_count), size_t{3}}, Device::CPU, DataType::Float32);
+            if (has_colors)
+                colors = Tensor::empty({static_cast<size_t>(vertex_count), size_t{4}}, Device::CPU, DataType::Float32);
+
+            float* vptr = vertices.ptr<float>();
+            float* nptr = has_normals ? normals.ptr<float>() : nullptr;
+            float* cptr = has_colors ? colors.ptr<float>() : nullptr;
+
+            // Precompute sRGB -> linear LUT matching vertex_colors_are_srgb() for uchar colors.
+            std::array<float, 256> srgb_lut{};
+            for (int i = 0; i < 256; ++i) {
+                srgb_lut[i] = std::pow(static_cast<float>(i) / 255.0f, 2.2f);
+            }
+
+            constexpr size_t kChunkBytes = 4 * 1024 * 1024;
+            const size_t verts_per_chunk = std::max<size_t>(1, kChunkBytes / vertex_stride);
+            std::vector<uint8_t> vbuf(verts_per_chunk * vertex_stride);
+
+            uint64_t v_read = 0;
+            while (v_read < vertex_count) {
+                if (is_cancelled(options)) {
+                    out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                    return true;
+                }
+                const uint64_t batch = std::min<uint64_t>(verts_per_chunk, vertex_count - v_read);
+                if (!file.read(reinterpret_cast<char*>(vbuf.data()), static_cast<std::streamsize>(batch * vertex_stride))) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated PLY vertex data", path);
+                    return true;
+                }
+                for (uint64_t i = 0; i < batch; ++i) {
+                    const uint8_t* rec = vbuf.data() + i * vertex_stride;
+                    float xyz[3];
+                    std::memcpy(&xyz[0], rec + x_off, 4);
+                    std::memcpy(&xyz[1], rec + y_off, 4);
+                    std::memcpy(&xyz[2], rec + z_off, 4);
+                    if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, nonfinite_vertices_message(), path);
+                        return true;
+                    }
+                    const uint64_t dst_idx = v_read + i;
+                    vptr[dst_idx * 3 + 0] = xyz[0];
+                    vptr[dst_idx * 3 + 1] = xyz[1];
+                    vptr[dst_idx * 3 + 2] = xyz[2];
+
+                    if (nptr) {
+                        std::memcpy(&nptr[dst_idx * 3 + 0], rec + nx_off, 4);
+                        std::memcpy(&nptr[dst_idx * 3 + 1], rec + ny_off, 4);
+                        std::memcpy(&nptr[dst_idx * 3 + 2], rec + nz_off, 4);
+                    }
+                    if (cptr) {
+                        if (color_is_uchar) {
+                            cptr[dst_idx * 4 + 0] = srgb_lut[rec[r_off]];
+                            cptr[dst_idx * 4 + 1] = srgb_lut[rec[g_off]];
+                            cptr[dst_idx * 4 + 2] = srgb_lut[rec[b_off]];
+                            cptr[dst_idx * 4 + 3] = has_alpha ? (static_cast<float>(rec[a_off]) / 255.0f) : 1.0f;
+                        } else {
+                            float rgb[3];
+                            std::memcpy(&rgb[0], rec + r_off, 4);
+                            std::memcpy(&rgb[1], rec + g_off, 4);
+                            std::memcpy(&rgb[2], rec + b_off, 4);
+                            cptr[dst_idx * 4 + 0] = std::pow(std::clamp(rgb[0], 0.0f, 1.0f), 2.2f);
+                            cptr[dst_idx * 4 + 1] = std::pow(std::clamp(rgb[1], 0.0f, 1.0f), 2.2f);
+                            cptr[dst_idx * 4 + 2] = std::pow(std::clamp(rgb[2], 0.0f, 1.0f), 2.2f);
+                            float alpha = 1.0f;
+                            if (has_alpha)
+                                std::memcpy(&alpha, rec + a_off, 4);
+                            cptr[dst_idx * 4 + 3] = alpha;
+                        }
+                    }
+                }
+                v_read += batch;
+                if (options.progress) {
+                    options.progress(10.0f + 35.0f * static_cast<float>(v_read) / static_cast<float>(vertex_count),
+                                     "Streaming PLY vertices...");
+                }
+            }
+
+            // Stream face lists using a 4 MB buffered reader.
+            std::vector<uint8_t> fbuf(kChunkBytes);
+            size_t fpos = 0;
+            size_t flen = 0;
+            auto ensure_bytes = [&](const size_t need) -> bool {
+                if (flen - fpos >= need)
+                    return true;
+                const size_t rem = flen - fpos;
+                if (rem > 0 && fpos > 0)
+                    std::memmove(fbuf.data(), fbuf.data() + fpos, rem);
+                fpos = 0;
+                flen = rem;
+                if (need > fbuf.size())
+                    fbuf.resize(need);
+                while (flen < need) {
+                    file.read(reinterpret_cast<char*>(fbuf.data() + flen),
+                              static_cast<std::streamsize>(fbuf.size() - flen));
+                    const auto got = static_cast<size_t>(file.gcount());
+                    if (got == 0)
+                        return false;
+                    flen += got;
+                }
+                return true;
+            };
+
+            std::vector<int32_t> tri_indices;
+            tri_indices.reserve(static_cast<size_t>(face_count) * 3);
+            std::vector<int32_t> poly_scratch;
+
+            for (uint64_t f = 0; f < face_count; ++f) {
+                if ((f & 0xFFFFu) == 0) {
+                    if (is_cancelled(options)) {
+                        out_result = make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+                        return true;
+                    }
+                    if (options.progress) {
+                        options.progress(45.0f + 35.0f * static_cast<float>(f) / static_cast<float>(face_count),
+                                         "Streaming PLY faces...");
+                    }
+                }
+                if (!ensure_bytes(static_cast<size_t>(face_cnt_size))) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated PLY face count", path);
+                    return true;
+                }
+                uint32_t nverts = 0;
+                if (face_cnt_size == 1) {
+                    nverts = fbuf[fpos];
+                } else if (face_cnt_size == 2) {
+                    uint16_t u16 = 0;
+                    std::memcpy(&u16, fbuf.data() + fpos, 2);
+                    nverts = u16;
+                } else {
+                    std::memcpy(&nverts, fbuf.data() + fpos, 4);
+                }
+                fpos += static_cast<size_t>(face_cnt_size);
+
+                const size_t idx_bytes = static_cast<size_t>(nverts) * static_cast<size_t>(face_idx_size);
+                if (!ensure_bytes(idx_bytes)) {
+                    out_result = make_error(ErrorCode::CORRUPTED_DATA, "Truncated PLY face indices", path);
+                    return true;
+                }
+
+                auto read_index = [&](const uint32_t k) -> int64_t {
+                    const uint8_t* ptr = fbuf.data() + fpos + static_cast<size_t>(k) * static_cast<size_t>(face_idx_size);
+                    if (face_idx_size == 4) {
+                        if (face_idx_unsigned) {
+                            uint32_t u32 = 0;
+                            std::memcpy(&u32, ptr, 4);
+                            return static_cast<int64_t>(u32);
+                        }
+                        int32_t i32 = 0;
+                        std::memcpy(&i32, ptr, 4);
+                        return static_cast<int64_t>(i32);
+                    }
+                    if (face_idx_unsigned) {
+                        uint16_t u16 = 0;
+                        std::memcpy(&u16, ptr, 2);
+                        return static_cast<int64_t>(u16);
+                    }
+                    int16_t i16 = 0;
+                    std::memcpy(&i16, ptr, 2);
+                    return static_cast<int64_t>(i16);
+                };
+
+                if (nverts == 3) {
+                    const int64_t i0 = read_index(0);
+                    const int64_t i1 = read_index(1);
+                    const int64_t i2 = read_index(2);
+                    if (i0 < 0 || i1 < 0 || i2 < 0 ||
+                        static_cast<uint64_t>(i0) >= vertex_count ||
+                        static_cast<uint64_t>(i1) >= vertex_count ||
+                        static_cast<uint64_t>(i2) >= vertex_count) {
+                        out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY face index out of bounds", path);
+                        return true;
+                    }
+                    tri_indices.push_back(static_cast<int32_t>(i0));
+                    tri_indices.push_back(static_cast<int32_t>(i1));
+                    tri_indices.push_back(static_cast<int32_t>(i2));
+                } else if (nverts > 3) {
+                    poly_scratch.resize(nverts);
+                    for (uint32_t k = 0; k < nverts; ++k) {
+                        const int64_t v = read_index(k);
+                        if (v < 0 || static_cast<uint64_t>(v) >= vertex_count) {
+                            out_result = make_error(ErrorCode::CORRUPTED_DATA, "PLY face index out of bounds", path);
+                            return true;
+                        }
+                        poly_scratch[k] = static_cast<int32_t>(v);
+                    }
+                    for (uint32_t k = 1; k + 1 < nverts; ++k) {
+                        tri_indices.push_back(poly_scratch[0]);
+                        tri_indices.push_back(poly_scratch[k]);
+                        tri_indices.push_back(poly_scratch[k + 1]);
+                    }
+                }
+                fpos += idx_bytes;
+            }
+
+            if (tri_indices.empty()) {
+                out_result = make_error(ErrorCode::CORRUPTED_DATA, no_triangle_faces_message(), path);
+                return true;
+            }
+
+            const size_t tri_count = tri_indices.size() / 3;
+            auto indices = Tensor::empty({tri_count, size_t{3}}, Device::CPU, DataType::Int32);
+            std::memcpy(indices.ptr<int32_t>(), tri_indices.data(), tri_indices.size() * sizeof(int32_t));
+            tri_indices.clear();
+            tri_indices.shrink_to_fit();
+
+            auto mesh_data = std::make_shared<MeshData>();
+            mesh_data->vertices = std::move(vertices);
+            mesh_data->indices = std::move(indices);
+            if (has_normals)
+                mesh_data->normals = std::move(normals);
+            if (has_colors)
+                mesh_data->colors = std::move(colors);
+            mesh_data->materials.emplace_back();
+            mesh_data->submeshes.push_back({0, tri_count * 3, 0});
+
+            if (!options.mesh_geometry_only && !mesh_data->has_normals()) {
+                if (options.progress) {
+                    options.progress(85.0f, "Computing mesh normals...");
+                }
+                mesh_data->compute_normals();
+            }
+
+            if (options.progress) {
+                options.progress(100.0f, "Mesh loading complete");
+            }
+
+            const auto end_time = std::chrono::high_resolution_clock::now();
+            const auto load_time = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
+
+            LOG_INFO("Loaded PLY mesh (fast path): {} vertices, {} faces in {}ms",
+                     mesh_data->vertex_count(), mesh_data->face_count(), load_time.count());
+
+            out_result = LoadResult{
+                .data = std::move(mesh_data),
+                .scene_center = Tensor::zeros({3}, Device::CPU),
+                .loader_used = "Mesh",
+                .load_time = load_time,
+                .warnings = {},
+                .georeference = std::nullopt};
+            return true;
+        }
+
     } // namespace
 
     Result<LoadResult> MeshLoader::load(
@@ -431,6 +1661,18 @@ namespace lfs::io {
             return make_error(ErrorCode::PATH_NOT_FOUND, "Mesh file does not exist", path);
         }
 
+        if (is_cancelled(options)) {
+            return make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+        }
+
+        {
+            Result<LoadResult> fast_result;
+            if (try_load_glb_fast(path, options, start_time, fast_result) ||
+                try_load_binary_ply_mesh_fast(path, options, start_time, fast_result)) {
+                return fast_result;
+            }
+        }
+
         constexpr unsigned int IMPORT_FLAGS =
             aiProcess_Triangulate |
             aiProcess_GenSmoothNormals |
@@ -445,8 +1687,14 @@ namespace lfs::io {
             aiProcess_SortByPType;
 
         Assimp::Importer importer;
+        auto* progress_handler = new AssimpProgressAdapter(options);
+        importer.SetProgressHandler(progress_handler);
         const aiScene* scene = importer.ReadFile(
             lfs::core::path_to_native_utf8(path), options.mesh_geometry_only ? GEOMETRY_IMPORT_FLAGS : IMPORT_FLAGS);
+
+        if (progress_handler->cancelled() || is_cancelled(options)) {
+            return make_error(ErrorCode::CANCELLED, "Mesh loading cancelled", path);
+        }
 
         if (!scene || (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !scene->mRootNode) {
             return make_error(ErrorCode::CORRUPTED_DATA,

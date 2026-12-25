@@ -15,8 +15,10 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,8 +37,48 @@ namespace lfs::core {
 
     class TensorCompletion;
 
+    enum class ExportFormat;
     using NodeId = int32_t;
     constexpr NodeId NULL_NODE = -1;
+
+    // Identifies a camera across a dataset reload: its image, calibration and capture
+    // time, and which repeat of those it is in load order.
+    struct CameraReloadIdentity {
+        std::filesystem::path image_path;
+        std::string image_name;
+        std::optional<double> capture_seconds;
+        int camera_id = 0;
+        size_t occurrence = 0;
+
+        auto operator<=>(const CameraReloadIdentity&) const = default;
+    };
+
+    // Identifies cameras taken in order, numbering the repeats of each.
+    class CameraReloadIdentities {
+    public:
+        static bool less(const Camera& lhs, const Camera& rhs) {
+            if (lhs.image_name() != rhs.image_name())
+                return lhs.image_name() < rhs.image_name();
+            return lhs.uid() < rhs.uid();
+        }
+
+        [[nodiscard]] CameraReloadIdentity next(const Camera& camera, const std::filesystem::path& image_path) {
+            CameraReloadIdentity identity{
+                .image_path = image_path.lexically_normal(),
+                .image_name = camera.image_name(),
+                .capture_seconds = camera.capture_seconds(),
+                .camera_id = camera.camera_id(),
+            };
+            identity.occurrence = repeats_[identity]++;
+            return identity;
+        }
+
+    private:
+        std::map<CameraReloadIdentity, size_t> repeats_;
+    };
+
+    // Train/eval membership by camera reload identity.
+    using CameraSplitByIdentity = std::map<CameraReloadIdentity, CameraSplit>;
 
     [[nodiscard]] LFS_CORE_API std::string makeUniqueNodeName(
         const std::unordered_set<std::string>& existing_names,
@@ -90,6 +132,9 @@ namespace lfs::core {
         PointCloud = 2,
     };
 
+    enum class CropRole : uint8_t { Primary,
+                                    Secondary };
+
     struct CropBoxData {
         glm::vec3 min{-1.0f, -1.0f, -1.0f};
         glm::vec3 max{1.0f, 1.0f, 1.0f};
@@ -98,6 +143,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     struct EllipsoidData {
@@ -107,6 +153,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     inline constexpr std::size_t kMaxCropPolygonVertices = crop_polygon::kMaxVertices;
@@ -122,6 +169,7 @@ namespace lfs::core {
         glm::vec3 color{1.0f, 1.0f, 0.0f};
         float line_width = 2.0f;
         float flash_intensity = 0.0f;
+        CropRole role = CropRole::Primary;
     };
 
     struct GeoreferencePose {
@@ -233,6 +281,16 @@ namespace lfs::core {
         lfs::core::prop::AnimatableProperty<bool> visible{true};
         lfs::core::prop::AnimatableProperty<bool> locked{false};
 
+        [[nodiscard]] std::optional<CropRole> cropRole() const {
+            if (cropbox)
+                return cropbox->role;
+            if (ellipsoid)
+                return ellipsoid->role;
+            if (crop_polygon)
+                return crop_polygon->role;
+            return std::nullopt;
+        }
+
         [[nodiscard]] const glm::mat4& transform() const { return local_transform.get(); }
         [[nodiscard]] bool isExternalPreview() const { return external_preview_; }
 
@@ -251,9 +309,21 @@ namespace lfs::core {
             bool valid = false;
             bool has_bounds = false;
         };
+        struct PointCloudBoundsCache {
+            const PointCloud* point_cloud = nullptr;
+            const void* means = nullptr;
+            size_t count = 0;
+            uint64_t content_generation = 0;
+            uint64_t revision = 0;
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+            bool valid = false;
+            bool has_bounds = false;
+        };
         mutable std::mutex model_bounds_mutex_;
         mutable ModelBoundsCache model_bounds_cache_;
         mutable ModelBoundsCache reveal_bounds_cache_;
+        mutable PointCloudBoundsCache point_cloud_bounds_cache_;
         Scene* scene_ = nullptr;
     };
 
@@ -295,14 +365,14 @@ namespace lfs::core {
                 PayloadHydrationState::NotApplicable;
             std::optional<GeoreferencePose> georef_pose;
 
-            std::unique_ptr<lfs::core::SplatData> model;
-            std::shared_ptr<lfs::core::PointCloud> point_cloud;
-            std::shared_ptr<lfs::core::MeshData> mesh;
-            std::unique_ptr<CropBoxData> cropbox;
-            std::unique_ptr<EllipsoidData> ellipsoid;
-            std::shared_ptr<lfs::core::Camera> camera;
-            std::unique_ptr<KeyframeData> keyframe;
-            std::unique_ptr<CropPolygonData> crop_polygon;
+            std::unique_ptr<lfs::core::SplatData> model{};
+            std::shared_ptr<lfs::core::PointCloud> point_cloud{};
+            std::shared_ptr<lfs::core::MeshData> mesh{};
+            std::unique_ptr<CropBoxData> cropbox{};
+            std::unique_ptr<EllipsoidData> ellipsoid{};
+            std::shared_ptr<lfs::core::Camera> camera{};
+            std::unique_ptr<KeyframeData> keyframe{};
+            std::unique_ptr<CropPolygonData> crop_polygon{};
             std::shared_ptr<const CollisionVolume> collision{};
         };
 
@@ -325,6 +395,21 @@ namespace lfs::core {
         struct CameraTrainingCounts {
             size_t enabled = 0;
             size_t total = 0;
+            size_t enabled_views = 0;
+            size_t total_views = 0;
+        };
+
+        struct CameraTrainingFlag {
+            NodeId camera_id = NULL_NODE;
+            bool enabled = false;
+
+            friend bool operator==(const CameraTrainingFlag&, const CameraTrainingFlag&) = default;
+        };
+
+        enum class CameraTrainingMaskError : uint8_t {
+            InvalidCamera,
+            ExternalPreview,
+            DuplicateCamera,
         };
 
         enum class MutationType : uint32_t {
@@ -339,6 +424,7 @@ namespace lfs::core {
             CLEARED = 1 << 8,
             CAMERA_TRAINING_CHANGED = 1 << 9,
             CAMERA_MASK_CHANGED = 1 << 10,
+            CAMERA_IMAGE_AVAILABILITY_CHANGED = 1 << 11,
         };
 
         void notifyMutation(MutationType type, bool transient = false);
@@ -364,6 +450,7 @@ namespace lfs::core {
         Scene(Scene&&) = default;
         Scene& operator=(Scene&&) = default;
 
+        [[nodiscard]] std::optional<std::string_view> cameraRemovalError(NodeId id) const;
         void removeNode(std::string name, bool keep_children = false);
         void removeNodeById(NodeId id, bool keep_children = false);
         [[nodiscard]] std::vector<std::pair<Uuid, std::unique_ptr<lfs::core::SplatData>>> detachSplatModelsForRemoval(
@@ -440,14 +527,17 @@ namespace lfs::core {
         // Scene-owner thread only. Render/visibility invalidation is not a content edit.
         [[nodiscard]] std::optional<CollisionSourceIdentity> collisionSourceIdentity(NodeId id) const;
         [[nodiscard]] struct CollisionSource captureCollisionSource(NodeId id, CollisionSourceIdentity* identity = nullptr) const;
-        NodeId addCropBox(const std::string& name, NodeId parent_id);
-        NodeId addEllipsoid(const std::string& name, NodeId parent_id);
-        // Returns the existing polygon of parent_id, or NULL_NODE for an invalid outline.
+        // Each returns the parent's existing volume of the same role and shape instead of a second one.
+        NodeId addCropBox(const std::string& name, NodeId parent_id, CropRole role = CropRole::Primary);
+        NodeId addEllipsoid(const std::string& name, NodeId parent_id, CropRole role = CropRole::Primary);
+        // Returns the existing polygon of parent_id with data.role, or NULL_NODE for an invalid outline.
         NodeId addCropPolygon(const std::string& name, NodeId parent_id, CropPolygonData data,
                               const glm::mat4& local_transform = glm::mat4(1.0f));
         NodeId addDataset(const std::string& name);
         NodeId addCameraGroup(const std::string& name, NodeId parent, size_t camera_count);
-        NodeId addCamera(const std::string& name, NodeId parent, std::shared_ptr<lfs::core::Camera> camera);
+        NodeId addCamera(const std::string& name, NodeId parent,
+                         std::shared_ptr<lfs::core::Camera> camera,
+                         bool training_enabled = true);
         NodeId addKeyframeGroup(const std::string& name, NodeId parent = NULL_NODE);
         NodeId addKeyframe(const std::string& name, NodeId parent, std::unique_ptr<KeyframeData> data);
         // Identity-preserving insert for history and future SCNG hydration only.
@@ -474,8 +564,15 @@ namespace lfs::core {
             bool install_selection) noexcept;
         void removeKeyframeNodes();
         [[nodiscard]] bool reparent(NodeId node, NodeId new_parent);
+        enum class ReparentLockPolicy { Respect,
+                                        PreserveForReplacement };
+        [[nodiscard]] bool reparent(NodeId node, NodeId new_parent, ReparentLockPolicy lock_policy, size_t index = SIZE_MAX,
+                                    std::optional<glm::mat4> replacement_local_transform = std::nullopt);
         [[nodiscard]] bool moveNode(NodeId node, NodeId new_parent, int index);
-        [[nodiscard]] std::string duplicateNode(const std::string& name);
+        // Numbered sequences require the caller's node map to attach their playback source.
+        [[nodiscard]] std::string duplicateNode(const std::string& name,
+                                                std::unordered_map<NodeId, NodeId>* duplicated_nodes = nullptr,
+                                                const std::unordered_set<NodeId>& streamed_frames = {});
         [[nodiscard]] std::string mergeGroup(NodeId group_id);
         [[nodiscard]] std::string mergeGroup(std::string group_name);
         [[nodiscard]] const glm::mat4& getWorldTransform(NodeId node) const;
@@ -508,6 +605,8 @@ namespace lfs::core {
         // Robust local bounds for reveal timing; ignores the most distant sampled splats.
         [[nodiscard]] bool getNodeRevealBounds(NodeId id, glm::vec3& out_min, glm::vec3& out_max) const;
 
+        [[nodiscard]] NodeId getCropForRole(NodeId owner_id, CropRole role, NodeType type) const;
+        // The *ForSplat lookups return the primary volume: the splat's crop or the training ROI.
         [[nodiscard]] NodeId getCropBoxForSplat(NodeId splat_id) const;
         [[nodiscard]] NodeId getOrCreateCropBoxForSplat(NodeId splat_id);
         [[nodiscard]] CropBoxData* getCropBoxData(NodeId cropbox_id);
@@ -631,6 +730,7 @@ namespace lfs::core {
         // Gallery imports retain source precision independently of the render cache.
         void preserveSourceModels() { preserve_source_models_ = true; }
         [[nodiscard]] bool isConsolidated() const { return consolidated_; }
+        void setConsolidatedAntialiased(bool antialiased);
         // Copy one SPLAT node's combined-model range (walks NULL_NODE slots).
         [[nodiscard]] std::unique_ptr<lfs::core::SplatData>
         extractConsolidatedNodeModel(const Uuid& uuid) const;
@@ -640,12 +740,15 @@ namespace lfs::core {
             NodeId id = NULL_NODE;
             size_t gaussian_count = 0;
             int active_sh_degree = -1; // Legacy snapshots fall back to the combined degree.
+            bool antialiased = false;
         };
 
         struct ConsolidatedCompactionSnapshot {
             std::shared_ptr<const lfs::core::SplatData> model;
             std::vector<ConsolidatedNodeSlot> slots;
             uint64_t generation = 0;
+            uint64_t deleted_mask_version = 0;
+            Tensor deleted_mask;
             SplatTensorAllocator allocator;
         };
 
@@ -655,14 +758,15 @@ namespace lfs::core {
             std::vector<ConsolidatedNodeSlot>& compacted_slots);
         [[nodiscard]] bool installConsolidatedCompaction(const std::shared_ptr<lfs::core::SplatData>& model,
                                                          std::vector<ConsolidatedNodeSlot> slots,
-                                                         uint64_t generation);
+                                                         uint64_t generation,
+                                                         std::optional<uint64_t> expected_deleted_mask_version = std::nullopt);
 
         struct VisibleSplatNodeSlot {
             const SceneNode* node = nullptr;
             size_t slot_index = 0;
         };
         [[nodiscard]] std::vector<VisibleSplatNodeSlot> getVisibleSplatNodeSlots() const;
-        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots() const;
+        [[nodiscard]] std::vector<VisibleSplatNodeSlot> getCombinedSplatNodeSlots(const SplatData* expected_model = nullptr) const;
 
         struct SplatSnapshot {
             std::shared_ptr<lfs::core::SplatData> data;
@@ -670,6 +774,7 @@ namespace lfs::core {
             size_t row_offset = 0;
             size_t row_count = 0;
             int active_sh_degree = 0;
+            bool antialiased = false;
             // Worker-side extraction; never touches the live Scene.
             [[nodiscard]] LFS_CORE_API std::shared_ptr<lfs::core::SplatData> materialize() const;
         };
@@ -679,6 +784,9 @@ namespace lfs::core {
 
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> getVisibleSelectionIndices() const;
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> getVisibleSelectionMask() const;
+        // UI-thread identity of the installed node graph.
+        [[nodiscard]] uint64_t replacementEpoch() const noexcept { return collision_scene_epoch_; }
+
         [[nodiscard]] uint64_t renderGeneration() const noexcept {
             return render_generation_.load(std::memory_order_acquire);
         }
@@ -697,6 +805,7 @@ namespace lfs::core {
         enum class MergeStorageMode {
             Clone,
             BorrowSingleIdentity,
+            CloneGroupPlayback,
         };
 
         [[nodiscard]] static std::unique_ptr<lfs::core::SplatData> mergeSplatsWithTransforms(
@@ -716,6 +825,7 @@ namespace lfs::core {
 
         std::vector<glm::mat4> getVisibleNodeTransforms() const;
         [[nodiscard]] std::vector<int> getVisibleNodeActiveShDegrees() const;
+        [[nodiscard]] std::vector<uint8_t> getVisibleNodeAntialiased() const;
         std::shared_ptr<lfs::core::Tensor> getTransformIndices() const;
         [[nodiscard]] int getVisibleNodeIndex(const std::string& name) const;
         [[nodiscard]] int getVisibleNodeIndex(NodeId node_id) const;
@@ -797,7 +907,7 @@ namespace lfs::core {
         [[nodiscard]] const lfs::core::Tensor& getSceneCenter() const { return scene_center_; }
         [[nodiscard]] bool imagesHaveAlpha() const { return images_have_alpha_; }
 
-        [[nodiscard]] bool hasTrainingData() const;
+        [[nodiscard]] bool hasTrainingData(bool include_temporal = true) const;
 
         [[nodiscard]] std::shared_ptr<lfs::core::Camera> getCameraByUid(int uid);
         [[nodiscard]] std::shared_ptr<const lfs::core::Camera> getCameraByUid(int uid) const;
@@ -808,26 +918,51 @@ namespace lfs::core {
         [[nodiscard]] std::uint64_t cameraListGeneration() const noexcept {
             return camera_list_generation_;
         }
+        [[nodiscard]] std::uint64_t cameraTrainingGeneration() const noexcept {
+            return camera_training_generation_;
+        }
         [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getActiveCameras() const;
+        [[nodiscard]] static bool contributesTrainingImage(const SceneNode& node,
+                                                           bool training_enabled) noexcept;
+        [[nodiscard]] static bool contributesTrainingImage(const SceneNode& node) noexcept {
+            return contributesTrainingImage(node, node.training_enabled);
+        }
         // Rebases every camera node's asset paths from old_root to new_root and
         // refreshes the SceneNode mirror strings. Returns the number of cameras
         // touched.
         size_t rebaseCameraAssetPaths(const std::filesystem::path& old_root,
                                       const std::filesystem::path& new_root);
+        // Synchronizes each camera SceneNode mirror string (image/mask/depth_path) with
+        // its underlying Camera object after out-of-band discovery. Returns nodes updated.
+        size_t syncCameraAssetPaths(bool emit_mask_mutation = true, bool transient = true);
         // Aligns each camera's has_image with whether its image_path is a regular
         // file. Empty image_path is left unchanged (dummy/test cameras). Returns
         // the image names of cameras whose files are currently missing.
         std::vector<std::string> revalidateCameraImagePresence();
+        [[nodiscard]] bool setCameraImageAvailable(NodeId camera_id, bool available);
+        // Points the camera at another photograph, available when the path is not empty.
+        void setCameraImageSource(NodeId camera_id, std::filesystem::path image_path);
         [[nodiscard]] size_t getActiveCameraCount() const;
-        [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id) const;
+        [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
+        [[nodiscard]] size_t getProspectiveTrainingViewCount(
+            bool undistort, std::span<const CameraTrainingFlag> overrides) const;
+        [[nodiscard]] lfs::Result<std::unordered_set<double>>
+        getProspectiveTrainingCaptureTimes(std::span<const CameraTrainingFlag> overrides = {}) const;
+        [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id, bool undistort = false) const;
         void setCameraTrainingEnabled(const std::string& name, bool enabled);
         void setCameraTrainingEnabled(NodeId id, bool enabled);
+        [[nodiscard]] std::vector<CameraTrainingFlag>
+        getCameraTrainingToggleFlags(NodeId camera_id, bool enabled) const;
         // Sets the global training selection in one scene mutation.  A camera
         // is enabled exactly when its id occurs in enabled_camera_ids.
         [[nodiscard]] bool setCameraTrainingSelection(const std::unordered_set<NodeId>& enabled_camera_ids);
         // Sets the direct camera children of a camera group in one scene mutation.
         [[nodiscard]] bool setCameraGroupTrainingSelection(NodeId camera_group_id,
                                                            const std::unordered_set<NodeId>& enabled_camera_ids);
+        [[nodiscard]] std::expected<void, CameraTrainingMaskError>
+        validateCameraTrainingFlags(std::span<const CameraTrainingFlag> flags) const;
+        [[nodiscard]] std::expected<bool, CameraTrainingMaskError>
+        setCameraTrainingFlags(std::span<const CameraTrainingFlag> flags);
         void setAllCameraTrainingEnabled(bool enabled);
         void invertAllCameraTrainingEnabled();
 
@@ -850,7 +985,7 @@ namespace lfs::core {
         [[nodiscard]] NodeId getTrainingModelNodeId() const;
 
         void setTrainingModel(std::unique_ptr<lfs::core::SplatData> splat_data, const std::string& name);
-        void syncTrainingModelTopology(size_t gaussian_count);
+        void syncTrainingModelTopology(size_t gaussian_count, bool notify_viewport = true);
 
         size_t getNodeCount() const { return nodes_.size(); }
         size_t getTotalGaussianCount() const;
@@ -862,21 +997,28 @@ namespace lfs::core {
         bool hasNodes() const { return !nodes_.empty(); }
 
         std::vector<const SceneNode*> getVisibleNodes() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
         [[nodiscard]] std::vector<std::shared_ptr<const lfs::core::Camera>> getVisibleCameras() const;
         // Immutable snapshot; the training thread and the UI read it concurrently.
         [[nodiscard]] std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>>
         getVisibleCamerasCached() const;
         [[nodiscard]] std::vector<glm::mat4> getVisibleCameraSceneTransforms() const;
+        void setTemporalCameraFrame(std::optional<double> seconds);
+        [[nodiscard]] std::optional<double> temporalCameraFrame() const;
         [[nodiscard]] std::optional<glm::mat4> getCameraSceneTransformByUid(int uid) const;
 
-        void invalidateCache() {
+        void invalidateCache(const bool notify_viewport = true) {
             // Visibility rebuilds caches too; only geometry writers advance collision content.
             bounds_generation_.fetch_add(1, std::memory_order_release);
             model_cache_valid_.store(false, std::memory_order_release);
             transform_cache_valid_.store(false, std::memory_order_release);
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
-            publishRenderInvalidation();
+            if (notify_viewport) {
+                publishRenderInvalidation();
+            } else {
+                render_generation_.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
         void invalidateTransformCache() {
             transform_cache_valid_.store(false, std::memory_order_release);
@@ -941,6 +1083,7 @@ namespace lfs::core {
         int transaction_depth_ = 0;
         int transient_transaction_depth_ = 0;
         std::uint64_t camera_list_generation_ = 0;
+        std::uint64_t camera_training_generation_ = 0;
         void flushMutations();
         void removeConsolidatedNodeData(NodeId id);
         void rebuildConsolidatedTransformIndices() const;
@@ -984,6 +1127,8 @@ namespace lfs::core {
         mutable std::atomic<bool> transform_cache_valid_{false};
         mutable std::mutex camera_cache_mutex_;
         mutable std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>> cached_visible_cameras_;
+        std::optional<double> temporal_camera_frame_;
+        [[nodiscard]] bool isCameraVisibleInViewport(const SceneNode& node) const;
         mutable uint64_t cached_visible_cameras_render_generation_ = 0;
         mutable uint64_t cached_visible_cameras_camera_list_generation_ = 0;
         mutable std::shared_ptr<const std::vector<std::shared_ptr<lfs::core::Camera>>> cached_all_cameras_;

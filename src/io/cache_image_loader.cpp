@@ -20,18 +20,27 @@
 #include "core/tensor_backend.hpp"
 #include "core/tensor_image.hpp"
 #include "masked_image_fill.hpp"
+#include "video/cube_lut_tensor.hpp"
 #include <stb_image.h>
 #if LFS_HAS_CUDA
+#include "core/pinned_memory_allocator.hpp"
 #include "io/cuda/masked_image_fill.hpp"
 #include "io/nvcodec_image_loader.hpp"
 #include <cuda_runtime.h>
+#endif
+#ifdef __linux__
+#include <sys/sysinfo.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 
 #include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <memory>
@@ -41,9 +50,6 @@
 #include <type_traits>
 
 namespace lfs::io {
-
-    namespace {
-    } // namespace
 
 #if LFS_HAS_CUDA
     namespace {
@@ -58,6 +64,31 @@ namespace lfs::io {
         if (const auto memory = core::host_metrics::memory())
             return memory->total_bytes;
         return DEFAULT_FALLBACK_MEMORY_GB * BYTES_PER_GB;
+    }
+
+    HostMemorySnapshot get_host_memory_snapshot() {
+        HostMemorySnapshot snap;
+        snap.total_ram = DEFAULT_FALLBACK_MEMORY_GB * BYTES_PER_GB;
+        snap.available_ram = DEFAULT_FALLBACK_AVAILABLE_GB * BYTES_PER_GB;
+        if (const auto memory = core::host_metrics::memory()) {
+            snap.total_ram = memory->total_bytes;
+            snap.available_ram = memory->available_bytes;
+        }
+#ifdef __linux__
+        struct sysinfo info;
+        if (sysinfo(&info) == 0) {
+            snap.total_swap = static_cast<std::size_t>(info.totalswap) * info.mem_unit;
+            snap.free_swap = static_cast<std::size_t>(info.freeswap) * info.mem_unit;
+        }
+#elif defined(_WIN32)
+        MEMORYSTATUSEX mem_info;
+        mem_info.dwLength = sizeof(MEMORYSTATUSEX);
+        if (GlobalMemoryStatusEx(&mem_info) && mem_info.ullTotalPageFile > 0) {
+            snap.total_swap = static_cast<std::size_t>(mem_info.ullTotalPageFile);
+            snap.free_swap = static_cast<std::size_t>(mem_info.ullAvailPageFile);
+        }
+#endif
+        return snap;
     }
 
     std::size_t get_available_physical_memory() {
@@ -103,6 +134,7 @@ namespace lfs::io {
         clear_cpu_cache();
         cache_mode_ = CacheMode::Undetermined;
         num_expected_images_ = 0;
+        warned_8bit_input_lut_ = false;
     }
 
     void CacheLoader::clear_cpu_cache() {
@@ -162,6 +194,25 @@ namespace lfs::io {
         const std::filesystem::path& path,
         const LoadParams& params,
         const bool include_output_format) const {
+        const std::string input_lut_suffix =
+            params.input_lut
+                ? std::format("_lut{:016x}_{}", params.input_lut->contentHash(),
+                              params.output_uint8 ? "u8" : "f")
+                : std::string{};
+        const auto mask_suffix = [&]() -> std::string {
+            if (!params.mask_grayscale)
+                return {};
+            std::string suffix = "_mask";
+            std::error_code ec;
+            const auto sz = lfs::core::native_fs::file_size(path, ec);
+            if (!ec)
+                suffix += "#" + std::to_string(sz);
+            ec.clear();
+            const auto mtime = lfs::core::native_fs::last_write_time(path, ec);
+            if (!ec)
+                suffix += "@" + std::to_string(mtime.time_since_epoch().count());
+            return suffix;
+        };
         if (params.undistort) {
             constexpr std::uint64_t offset = 14695981039346656037ULL;
             constexpr std::uint64_t prime = 1099511628211ULL;
@@ -208,14 +259,16 @@ namespace lfs::io {
                 key << (params.output_uint8 ? "_u8" : "_f32");
             if (include_output_format && params.decode_16bit)
                 key << "_decode16";
-            return params.mask_grayscale ? key.str() + "_mask" : key.str();
+            key << input_lut_suffix;
+            return key.str() + mask_suffix();
         }
         auto key = std::format("{}:rf{}_mw{}", lfs::core::path_to_utf8(path), params.resize_factor, params.max_width);
         if (include_output_format)
             key += params.output_uint8 ? "_u8" : "_f32";
         if (include_output_format && params.decode_16bit)
             key += "_decode16";
-        return params.mask_grayscale ? key + "_mask" : key;
+        key += input_lut_suffix;
+        return key + mask_suffix();
     }
 
     namespace {
@@ -246,10 +299,31 @@ namespace lfs::io {
         template <typename T>
         lfs::core::Tensor upload_hwc(const T* data, const int width, const int height, const int channels) {
             using namespace lfs::core;
-            const auto cpu = Tensor::from_blob(
-                const_cast<T*>(data),
-                TensorShape({static_cast<size_t>(height), static_cast<size_t>(width), static_cast<size_t>(channels)}),
-                Device::CPU, std::is_same_v<T, uint16_t> ? DataType::Float16 : DataType::UInt8);
+            const TensorShape shape({static_cast<size_t>(height), static_cast<size_t>(width), static_cast<size_t>(channels)});
+            const DataType dtype = std::is_same_v<T, float>      ? DataType::Float32
+                                   : std::is_same_v<T, uint16_t> ? DataType::Float16
+                                                                 : DataType::UInt8;
+#if LFS_HAS_CUDA
+            // Stage pageable decoder buffers through pinned host memory so the copy stays
+            // asynchronous on the caller's stream. The allocator reuses the block after the copy.
+            if (TensorExecutionTarget::current().backend() == GpuBackend::CUDA) {
+                const size_t bytes = shape.elements() * sizeof(T);
+                const cudaStream_t stream = getCurrentCUDAStream();
+                void* const pinned = stream && bytes > 0 ? PinnedMemoryAllocator::instance().allocate(bytes) : nullptr;
+                if (pinned) {
+                    std::memcpy(pinned, data, bytes);
+                    auto gpu = Tensor::empty(shape, Device::GPU, dtype);
+                    gpu.set_stream(stream);
+                    const cudaError_t status = cudaMemcpyAsync(gpu.data_ptr(), pinned, bytes, cudaMemcpyHostToDevice, stream);
+                    PinnedMemoryAllocator::instance().deallocate(pinned, stream);
+                    if (status != cudaSuccess)
+                        throw std::runtime_error(std::string("Pinned image upload failed: ") + cudaGetErrorString(status));
+                    gpu.set_name("io.image.gpu_staging");
+                    return gpu;
+                }
+            }
+#endif
+            const auto cpu = Tensor::from_blob(const_cast<T*>(data), shape, Device::CPU, dtype);
             auto gpu = cpu.to(Device::GPU);
             gpu.set_name("io.image.gpu_staging");
             return gpu;
@@ -265,11 +339,16 @@ namespace lfs::io {
             const auto [target_width, target_height] = resized_image_dimensions(
                 static_cast<int>(W), static_cast<int>(H), resize_factor, max_width);
             if (exact_mask_alpha && C == 4) {
-                Tensor chw = Tensor::empty({C, H, W}, Device::GPU, DataType::Float32);
-                const auto conversion = sixteen_bit
-                                            ? lfs::gpu_ops::ImageConversion::U16HWCToF32CHWExactMaskAlpha
-                                            : lfs::gpu_ops::ImageConversion::U8HWCToF32CHWExactMaskAlpha;
-                ops->convert(hwc, chw, conversion, H, W, C, {});
+                Tensor chw;
+                if (hwc.dtype() == DataType::Float32) {
+                    chw = hwc.permute({2, 0, 1}).contiguous();
+                } else {
+                    chw = Tensor::empty({C, H, W}, Device::GPU, DataType::Float32);
+                    const auto conversion = sixteen_bit
+                                                ? lfs::gpu_ops::ImageConversion::U16HWCToF32CHWExactMaskAlpha
+                                                : lfs::gpu_ops::ImageConversion::U8HWCToF32CHWExactMaskAlpha;
+                    ops->convert(hwc, chw, conversion, H, W, C, {});
+                }
                 if (static_cast<size_t>(target_width) != W || static_cast<size_t>(target_height) != H)
                     chw = ops->resize(chw, target_height, target_width,
                                       lfs::gpu_ops::Resample::LanczosFloatCHW, LANCZOS_KERNEL_SIZE);
@@ -294,6 +373,13 @@ namespace lfs::io {
                 return output;
             }
             auto output = Tensor::empty({C, H, W}, Device::GPU, output_uint8 ? DataType::UInt8 : DataType::Float32);
+            if (hwc.dtype() == DataType::Float32) {
+                auto chw = hwc.permute({2, 0, 1}).contiguous();
+                if (!output_uint8)
+                    return chw;
+                ops->convert(chw, output, lfs::gpu_ops::ImageConversion::F32CHWToU8CHW, H, W, C, {});
+                return output;
+            }
             const auto conversion = sixteen_bit
                                         ? (output_uint8 ? lfs::gpu_ops::ImageConversion::U16HWCToU8CHW : lfs::gpu_ops::ImageConversion::U16HWCToF32CHW)
                                         : (output_uint8 ? lfs::gpu_ops::ImageConversion::U8HWCToU8CHW : lfs::gpu_ops::ImageConversion::U8HWCToF32CHW);
@@ -301,23 +387,28 @@ namespace lfs::io {
             return output;
         }
 
+        // Undistorts and applies the input LUT in floating point, then rounds to the requested format.
         // Every tensor here, the result included, lives on the caller's stream, which the kernels run on.
-        lfs::core::Tensor undistort_cached_rgb(lfs::core::Tensor tensor, const LoadParams& params) {
+        lfs::core::Tensor finish_cached_rgb(lfs::core::Tensor tensor, const LoadParams& params) {
             using namespace lfs::core;
             const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
             const CUDAStreamGuard guard(stream);
             if (tensor.dtype() == DataType::UInt8) {
                 tensor = tensor.to(DataType::Float32) / 255.0f;
             }
-            tensor = tensor.clamp(0.0f, 1.0f).contiguous();
-            const auto scaled = lfs::core::prepare_undistort_params(
-                *params.undistort,
-                static_cast<int>(tensor.shape()[2]),
-                static_cast<int>(tensor.shape()[1]),
-                params.resize_factor,
-                params.max_width);
-            tensor = lfs::core::undistort_image(
-                tensor, scaled, params.cuda_stream);
+            if (params.undistort) {
+                // A LUT's input domain may reach beyond [0, 1].
+                tensor = (params.input_lut ? tensor : tensor.clamp(0.0f, 1.0f)).contiguous();
+                const auto scaled = lfs::core::prepare_undistort_params(
+                    *params.undistort,
+                    static_cast<int>(tensor.shape()[2]),
+                    static_cast<int>(tensor.shape()[1]),
+                    params.resize_factor,
+                    params.max_width);
+                tensor = lfs::core::undistort_image(tensor, scaled, params.cuda_stream);
+            }
+            if (params.input_lut)
+                video::applyCubeLut(tensor, *params.input_lut);
             if (params.output_uint8) {
                 auto uint8_tensor = Tensor::empty(tensor.shape(), Device::GPU, DataType::UInt8);
                 const auto* ops = shared_image_ops(*gpu_backend_of(tensor));
@@ -331,6 +422,14 @@ namespace lfs::io {
         }
 
     } // namespace
+
+    void warn_about_8bit_input_lut(const std::filesystem::path& path, std::atomic<bool>& warned) {
+        if (warned.load(std::memory_order_relaxed) || lfs::core::image_quantization_step(path) != 1.0f / 255.0f)
+            return;
+        if (!warned.exchange(true))
+            LOG_WARN("The input LUT converts 8-bit images, which can show banding in the shadows. "
+                     "Importing the 10-bit video with the same input color, or 16-bit images, avoids it.");
+    }
 
     const char* masked_image_fill_error() {
         const auto& localization = lfs::event::LocalizationManager::getInstance();
@@ -355,6 +454,69 @@ namespace lfs::io {
             std::vector<T> filled(data, data + static_cast<size_t>(width) * height * channels);
             fill_masked_image_host(filled.data(), width, height, channels, false, fill);
             return upload_hwc(filled.data(), width, height, channels);
+        }
+
+        // Runs the calling thread's CUDA work on the requested stream or its own image queue.
+        class ImageExecutionScope {
+        public:
+            explicit ImageExecutionScope([[maybe_unused]] void* const requested_stream) {
+#if LFS_HAS_CUDA
+                if (lfs::core::TensorExecutionTarget::current().backend() == lfs::core::GpuBackend::CUDA)
+                    guard_.emplace(image_execution_stream(requested_stream));
+#endif
+            }
+
+        private:
+#if LFS_HAS_CUDA
+            std::optional<lfs::core::CUDAStreamGuard> guard_;
+#endif
+        };
+
+        // Uploads decoded pixels, [H,W,C], and fills the pixels a mask ignores.
+        template <typename T>
+        lfs::core::Tensor stage_image(const T* data, const int width, const int height, const int channels,
+                                      const MaskedImageFill* const fill) {
+            if (fill && fills_on_host())
+                return upload_filled_on_host(data, width, height, channels, *fill);
+            auto staging = upload_hwc(data, width, height, channels);
+#if LFS_HAS_CUDA
+            if (fill) {
+                if (lfs::core::gpu_backend_of(staging) != lfs::core::GpuBackend::CUDA)
+                    throw std::runtime_error(masked_image_fill_error());
+                fill_masked_image(staging, *fill, staging.stream());
+            }
+#endif
+            return staging;
+        }
+
+        template <typename T>
+        lfs::core::Tensor stage_rgb(const T* data, const int width, const int height, const int channels,
+                                    const LoadParams& params) {
+            assert(data && channels == 3);
+            return stage_image(data, width, height, channels, params.masked_fill);
+        }
+
+        // [3,H,W] in floating point, where float files keep their range and 16-bit files every level.
+        // Undistortion consumes source pixels at their original resolution.
+        lfs::core::Tensor load_rgb_float_cpu_decoded(const std::filesystem::path& path, const LoadParams& params) {
+            using namespace lfs::core;
+            const ImageExecutionScope scope(params.cuda_stream);
+            auto [data, width, height, channels] = load_image_float(path);
+            const std::unique_ptr<float, decltype(&free_image_float)> pixels(data, &free_image_float);
+            if (!pixels || width <= 0 || height <= 0 || channels <= 0)
+                throw std::runtime_error("Failed to decode image: " + path_to_utf8(path));
+            std::vector<float> rgb;
+            if (channels != 3) {
+                // Grey files repeat their first channel; alpha is dropped.
+                const size_t count = static_cast<size_t>(width) * height;
+                rgb.resize(count * 3);
+                for (size_t i = 0; i < count; ++i)
+                    for (size_t c = 0; c < 3; ++c)
+                        rgb[i * 3 + c] = pixels.get()[i * channels + (channels > 3 ? c : 0)];
+            }
+            const auto staging = stage_rgb(rgb.empty() ? pixels.get() : rgb.data(), width, height, 3, params);
+            return hwc_to_chw(staging, params.undistort ? 1 : params.resize_factor,
+                              params.undistort ? 0 : params.max_width, false);
         }
 
         bool is_tiff_mask(const std::filesystem::path& path) {
@@ -405,44 +567,16 @@ namespace lfs::io {
 
     lfs::core::Tensor upload_rgb_image(const unsigned char* data, const int width, const int height, const int channels,
                                        const LoadParams& params) {
-        assert(data && channels == 3);
-#if LFS_HAS_CUDA
-        std::optional<lfs::core::CUDAStreamGuard> execution_scope;
-        if (lfs::core::TensorExecutionTarget::current().backend() == lfs::core::GpuBackend::CUDA)
-            execution_scope.emplace(image_execution_stream(params.cuda_stream));
-#endif
-        const bool host_fill = params.masked_fill && fills_on_host();
-        auto staging = host_fill ? upload_filled_on_host(data, width, height, channels, *params.masked_fill)
-                                 : upload_hwc(data, width, height, channels);
-        if (params.masked_fill && !host_fill) {
-#if LFS_HAS_CUDA
-            if (lfs::core::gpu_backend_of(staging) != lfs::core::GpuBackend::CUDA)
-                throw std::runtime_error(masked_image_fill_error());
-            fill_masked_image(staging, *params.masked_fill, staging.stream());
-#endif
-        }
-        return hwc_to_chw(staging, params.resize_factor, params.max_width, params.output_uint8);
+        const ImageExecutionScope scope(params.cuda_stream);
+        return hwc_to_chw(stage_rgb(data, width, height, channels, params), params.resize_factor, params.max_width,
+                          params.output_uint8);
     }
 
     lfs::core::Tensor upload_rgb_image(const std::uint16_t* data, const int width, const int height, const int channels,
                                        const LoadParams& params) {
-        assert(data && channels == 3);
-#if LFS_HAS_CUDA
-        std::optional<lfs::core::CUDAStreamGuard> execution_scope;
-        if (lfs::core::TensorExecutionTarget::current().backend() == lfs::core::GpuBackend::CUDA)
-            execution_scope.emplace(image_execution_stream(params.cuda_stream));
-#endif
-        const bool host_fill = params.masked_fill && fills_on_host();
-        auto staging = host_fill ? upload_filled_on_host(data, width, height, channels, *params.masked_fill)
-                                 : upload_hwc(data, width, height, channels);
-        if (params.masked_fill && !host_fill) {
-#if LFS_HAS_CUDA
-            if (lfs::core::gpu_backend_of(staging) != lfs::core::GpuBackend::CUDA)
-                throw std::runtime_error(masked_image_fill_error());
-            fill_masked_image(staging, *params.masked_fill, staging.stream());
-#endif
-        }
-        return hwc_to_chw(staging, params.resize_factor, params.max_width, params.output_uint8);
+        const ImageExecutionScope scope(params.cuda_stream);
+        return hwc_to_chw(stage_rgb(data, width, height, channels, params), params.resize_factor, params.max_width,
+                          params.output_uint8);
     }
 
     lfs::core::Tensor load_rgb_image_cpu_decoded(
@@ -451,6 +585,20 @@ namespace lfs::io {
             if (!data || channels != 3)
                 throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
         };
+        if (params.input_lut)
+            return finish_cached_rgb(load_rgb_float_cpu_decoded(path, params), params);
+        if (params.undistort && !decode_16bit && !params.decode_16bit &&
+            lfs::core::image_quantization_step(path) == 1.0f / 255.0f) {
+            // An 8-bit file decodes and uploads at 8 bits; the device widens it to the exact values a
+            // 16-bit decode gives.
+            auto [data, width, height, channels] = lfs::core::load_image(path, 1, 0);
+            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
+            require_rgb(data, channels);
+            const ImageExecutionScope scope(params.cuda_stream);
+            const auto staging = stage_rgb(owned.get(), width, height, channels, params);
+            return finish_cached_rgb(staging.permute({2, 0, 1}).contiguous().to(lfs::core::DataType::Float32).mul(257.0f).mul(1.0f / 65535.f),
+                                     params);
+        }
         if (decode_16bit || params.decode_16bit || params.undistort) {
             auto [data, width, height, channels] = lfs::core::load_image_u16(path, 1, 0);
             const std::unique_ptr<uint16_t, decltype(&lfs::core::free_image)> owned(data, &lfs::core::free_image);
@@ -461,7 +609,7 @@ namespace lfs::io {
                 raw.resize_factor = 1;
                 raw.max_width = 0;
                 raw.output_uint8 = false;
-                return undistort_cached_rgb(upload_rgb_image(owned.get(), width, height, channels, raw), params);
+                return finish_cached_rgb(upload_rgb_image(owned.get(), width, height, channels, raw), params);
             }
             return upload_rgb_image(owned.get(), width, height, channels, params);
         }
@@ -481,7 +629,7 @@ namespace lfs::io {
             execution_scope.emplace(stream);
         const auto* const image_ops = shared_image_ops(backend);
         const auto upload = [&](const Tensor& cpu) {
-            return backend == GpuBackend::CUDA ? cpu.to(Device::CUDA, stream)
+            return backend == GpuBackend::CUDA ? cpu.to(Device::GPU, stream)
                                                : cpu.to(Device::GPU);
         };
         const auto normalize_bytes = [&](const Tensor& bytes) {
@@ -569,43 +717,55 @@ namespace lfs::io {
     lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, const int resize_factor, const int max_width, void* const cuda_stream,
         const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill,
-        const bool force_masked_fill) {
+        const lfs::core::MaskSampling mask_sampling, const bool invert_three_class_alpha, const bool decode_float) {
         using namespace lfs::core;
-#if LFS_HAS_CUDA
-        std::optional<CUDAStreamGuard> execution_scope;
-        if (TensorExecutionTarget::current().backend() == GpuBackend::CUDA)
-            execution_scope.emplace(image_execution_stream(cuda_stream));
-#endif
+        const ImageExecutionScope scope(cuda_stream);
         const auto finish = [&](const auto* data, const int width, const int height, const int channels) {
-            (void)force_masked_fill;
             if (!data || channels != 4)
                 throw std::runtime_error("Failed to decode RGBA image: " + path_to_utf8(path));
-            const bool host_fill = masked_fill && fills_on_host();
-            auto staging = host_fill ? upload_filled_on_host(data, width, height, channels, *masked_fill)
-                                     : upload_hwc(data, width, height, channels);
-            if (masked_fill && !host_fill) {
-#if LFS_HAS_CUDA
-                if (gpu_backend_of(staging) != GpuBackend::CUDA)
-                    throw std::runtime_error(masked_image_fill_error());
-                fill_masked_image(staging, *masked_fill, static_cast<cudaStream_t>(cuda_stream));
-#endif
-            }
+            const auto staging = stage_image(data, width, height, channels, masked_fill);
             auto result = hwc_to_chw(staging, resize_factor, max_width, false, exact_mask_alpha);
-            if (masked_fill && !host_fill) {
+            const int target_height = static_cast<int>(result.shape()[1]);
+            const int target_width = static_cast<int>(result.shape()[2]);
+            const bool resized = target_height != height || target_width != width;
+            const bool three_class = mask_sampling == MaskSampling::ThreeClass;
+            if (three_class) {
+                // Every output pixel takes the class that covers most of it on the source grid.
+                auto alpha = resized ? hwc_to_chw(staging.slice(2, 3, 4).contiguous(), 1, 0, false).squeeze(0)
+                                     : result.slice(0, 3, 4).squeeze(0).contiguous();
+                if (invert_three_class_alpha)
+                    shared_image_ops(*gpu_backend_of(alpha))->mask(alpha, gpu_ops::MaskTransform::Invert, 0.f);
+                alpha = resize_three_class_mask(alpha, target_height, target_width, cuda_stream);
+                result = Tensor::cat({result.slice(0, 0, 3), alpha.unsqueeze(0)}, 0).contiguous();
+            }
+            if (!masked_fill)
+                return result;
+            // Fill again on the output grid. The three-class alpha is already inverted.
+            MaskedImageFill output_fill = *masked_fill;
+            output_fill.invert = output_fill.invert && !(three_class && invert_three_class_alpha && output_fill.alpha);
+            if (!fills_on_host()) {
 #if LFS_HAS_CUDA
                 auto result_hwc = result.permute({1, 2, 0}).contiguous();
-                fill_masked_image(result_hwc, *masked_fill, static_cast<cudaStream_t>(cuda_stream));
+                fill_masked_image(result_hwc, output_fill, result_hwc.stream());
                 result = result_hwc.permute({2, 0, 1}).contiguous();
 #endif
-            } else if (host_fill &&
-                       (!exact_mask_alpha || result.shape()[1] != static_cast<size_t>(height) ||
-                        result.shape()[2] != static_cast<size_t>(width))) {
-                // Refill on the output grid, as CUDA does. Exact alpha on the source grid would
-                // classify every pixel as above and find the same nearest kept pixels.
-                fill_masked_planar_image(result, *masked_fill);
+            } else if (!exact_mask_alpha || three_class || resized) {
+                // Exact alpha on the source grid would classify every pixel as above and find the
+                // same nearest kept pixels.
+                fill_masked_planar_image(result, output_fill);
             }
             return result;
         };
+        if (decode_float) {
+            auto [data, width, height, channels] = load_image_float(path);
+            const std::unique_ptr<float, decltype(&free_image_float)> owned(data, &free_image_float);
+            if (data && channels == 4) {
+                const size_t samples = static_cast<size_t>(width) * height * 4;
+                for (size_t i = 3; i < samples; i += 4)
+                    data[i] = static_cast<float>(std::lround(std::clamp(data[i], 0.0f, 1.0f) * 65535.0f)) / 65535.0f;
+            }
+            return finish(owned.get(), width, height, channels);
+        }
         if (decode_16bit) {
             auto [data, width, height, channels] = load_image_with_alpha_u16(path, 1, 0);
             const std::unique_ptr<uint16_t, decltype(&free_image)> owned(data, &free_image);
@@ -729,8 +889,11 @@ namespace lfs::io {
     lfs::core::Tensor CacheLoader::load_cached_image(const std::filesystem::path& path, const LoadParams& params) {
         using namespace lfs::core;
 
-        // Hardware decode and its layout kernels write CUDA storage. Viewer
-        // image loading on another tensor backend uses the existing CPU cache.
+        if (params.input_lut)
+            warn_about_8bit_input_lut(path, warned_8bit_input_lut_);
+
+            // Hardware decode and its layout kernels write CUDA storage. Viewer
+            // image loading on another tensor backend uses the existing CPU cache.
 #if LFS_HAS_CUDA
         if (TensorExecutionTarget::current().backend() == GpuBackend::CUDA) {
             determine_nv_image_codec();
@@ -878,7 +1041,7 @@ namespace lfs::io {
 
                 if (from_cache) {
                     if (is_jpeg2k) {
-                        // An undistorted image cached losslessly: the decode and the conversions all run on the
+                        // An undistorted or LUT-converted image cached losslessly: the decode and the conversions all run on the
                         // caller's stream, which the result carries.
                         const CUDAStreamGuard guard(static_cast<cudaStream_t>(params.cuda_stream));
                         auto tensor = nvcodec.decode_jpeg2k_16bit_from_memory_gpu(
@@ -905,10 +1068,10 @@ namespace lfs::io {
                     params.undistort ? 1 : params.resize_factor,
                     params.undistort ? 0 : params.max_width,
                     params.cuda_stream,
-                    DecodeFormat::RGB, params.output_uint8);
+                    DecodeFormat::RGB, params.output_uint8 && !params.input_lut);
 
-                if (params.undistort)
-                    tensor = undistort_cached_rgb(std::move(tensor), params);
+                if (params.undistort || params.input_lut)
+                    tensor = finish_cached_rgb(std::move(tensor), params);
 
                 if (!params.skip_blob_cache) {
                     bool should_cache = false;
@@ -922,15 +1085,19 @@ namespace lfs::io {
 
                     if (should_cache) {
                         std::vector<uint8_t> cache_bytes;
-                        if (params.undistort) {
+                        if (params.undistort || params.input_lut) {
                             try {
                                 // The encoder reads its input on the caller's stream, where the conversion runs too.
                                 const CUDAStreamGuard guard(static_cast<cudaStream_t>(params.cuda_stream));
-                                const auto encode_tensor = tensor.dtype() == DataType::UInt8
-                                                               ? tensor.to(DataType::Float32) / 255.0f
-                                                               : tensor;
-                                cache_bytes = nvcodec.encode_to_jpeg2k(
-                                    encode_tensor, RgbLayout::CHW, params.cuda_stream);
+                                if (tensor.dtype() == DataType::UInt8) {
+                                    auto normalized = tensor.to(DataType::Float32);
+                                    normalized.div_(255.0f);
+                                    cache_bytes = nvcodec.encode_to_jpeg2k(
+                                        normalized, RgbLayout::CHW, params.cuda_stream);
+                                } else {
+                                    cache_bytes = nvcodec.encode_to_jpeg2k(
+                                        tensor, RgbLayout::CHW, params.cuda_stream);
+                                }
                             } catch (const std::exception& enc_err) {
                                 LOG_DEBUG("[CacheLoader] JPEG 2000 encode failed: {}", enc_err.what());
                             } catch (...) {

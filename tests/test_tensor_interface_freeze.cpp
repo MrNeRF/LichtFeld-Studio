@@ -14,6 +14,7 @@
 #include "core/tensor_trace.hpp"
 
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <istream>
 #include <memory>
@@ -505,7 +506,7 @@ namespace {
     LFS_FREEZE(waitForCUDAStream, void (*)(cudaStream_t, cudaStream_t));
     LFS_FREEZE(prepare_inputs_for_stream, cudaStream_t (*)(std::initializer_list<const T*>, std::optional<cudaStream_t>));
     LFS_FREEZE(set_cuda_event_acquire_failure_for_testing, void (*)(bool) noexcept);
-    LFS_FREEZE(bridgeStreams, void (*)(cudaStream_t, cudaStream_t));
+    LFS_FREEZE(bridgeStreams, bool (*)(cudaStream_t, cudaStream_t));
     LFS_FREEZE(retire_stream, void (*)(cudaStream_t) noexcept);
     LFS_FREEZE(unretire_stream, void (*)(cudaStream_t) noexcept);
     LFS_FREEZE(is_stream_retired, bool (*)(cudaStream_t) noexcept);
@@ -961,7 +962,7 @@ namespace {
         CudaEventPool::instance().stats();
         CudaEventPool::instance().pooled_count();
         set_cuda_event_acquire_failure_for_testing(false);
-        bridgeStreams(stream, stream);
+        { bridgeStreams(stream, stream) } -> std::same_as<bool>;
         retire_stream(stream);
         unretire_stream(stream);
         is_stream_retired(stream);

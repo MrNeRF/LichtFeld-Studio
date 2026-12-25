@@ -3,20 +3,18 @@
 #include "ray_depth.hpp"
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
+#include "program_portable.hpp"
 #include "ray_depth_program.hpp"
 #include <array>
 
 namespace lfs::training {
     namespace {
-        void dispatch(const RayDepthStep& step, std::string_view function) {
+        const portable::Program program(ray_depth_program_entries);
+
+        void dispatch(const RayDepthStep& step, const char* const function) {
             using namespace core;
             if (!step.state.is_valid())
                 return;
-            const auto backend = *gpu_backend_of(step.state);
-            GpuBackendScope scope(backend);
-            auto program = GpuKernelModule::load(ray_depth_program_entries(), backend);
-            if (!program)
-                throw Exception(std::move(program).error());
             struct Parameters {
                 uint64_t addresses[10]{};
                 uint32_t count, frozen_count, crop_count, far_count;
@@ -28,9 +26,7 @@ namespace lfs::training {
                                       Binding{24, &step.rotations}, Binding{32, &step.gradient}, Binding{40, &step.camera},
                                       Binding{48, &step.proposals, rw}, Binding{56, p.frozen_count ? &step.frozen : nullptr},
                                       Binding{64, p.crop_count ? &step.crop : nullptr}, Binding{72, p.far_count ? &step.far_mask : nullptr}};
-            auto result = (*program)->dispatch({.function = function, .arguments = {std::as_bytes(std::span(&p, 1)), bindings}, .groups = {(p.count + 255) / 256, 1, 1}, .group = {256, 1, 1}});
-            if (!result)
-                throw Exception(std::move(result).error());
+            program.run(function, step.state, std::as_bytes(std::span(&p, 1)), bindings, {(p.count + 255) / 256, 1, 1});
         }
     } // namespace
     void ray_depth_propose(const RayDepthStep& step) { dispatch(step, "propose"); }

@@ -16,11 +16,19 @@ namespace lfs::training::kernels {
         lfs::core::Tensor horizontal;
         lfs::core::Tensor reduction;
         size_t band_bytes = size_t{16} << 20;
+        // Step scratch a backend may use instead of `horizontal`. It is reserved already, so its bands can be
+        // larger at no cost.
+        size_t borrowed_band_bytes = size_t{64} << 20;
+        lfs::gpu_ops::StepScratchAllocator step_scratch;
+        size_t step_scratch_bytes = 0;
         [[nodiscard]] size_t band_rows(size_t height, size_t width) const;
         void ensure_size(size_t band_rows, size_t width, bool masked = false);
+        void ensure_reduction(bool masked);
     };
 
     float structure_base_denominator(const lfs::core::Tensor& base_weight, int height, int width, bool valid_padding);
+    // The same number as a Float32 [1] on the GPU, for a base weight that changes every step.
+    lfs::core::Tensor structure_base_denominator_gpu(const lfs::core::Tensor& base_weight);
 
     // structure_base_denominator reads its base weight's sum back from the GPU. A camera's base weight is made from
     // its mask and crop box weight, which rarely change, so this keeps each camera's denominator together with what
@@ -81,6 +89,10 @@ namespace lfs::training::kernels {
         lfs::core::Tensor partial;
         lfs::core::Tensor totals;
         lfs::core::Tensor loss;
+        // haar_detail only.
+        lfs::core::Tensor haar_loss;
+        lfs::core::Tensor haar_p[2], haar_t[2], haar_m[2];
+        lfs::core::Tensor haar_gll;
         void ensure_allocated();
     };
 
@@ -100,5 +112,23 @@ namespace lfs::gpu_ops {
         void (*photometric_weight)(In, In, Out, float, bool);
         void (*densification_weight)(Out, In, float);
         Tensor (*gradient_residual)(In, In, In, Out, float, training::kernels::GradientResidualWorkspace&);
+
+        // photometric_weight and gradient_residual with an optional Float32 [H, W] solid-angle measure per pixel.
+        // An optional extra_gradient is added to `gradient` in the same pass.
+        void (*measured_photometric_weight)(In structure, In base_weight, In measure, Out weight, float gain,
+                                            bool valid_padding) = nullptr;
+        Tensor (*measured_gradient_residual)(In image, In target, In pixel_weight, In measure, In extra_gradient,
+                                             Out gradient, float weight,
+                                             training::kernels::GradientResidualWorkspace&) = nullptr;
+        // The loss of gradient_residual without its gradient.
+        Tensor (*gradient_residual_value)(In image, In target, In pixel_weight, float weight,
+                                          training::kernels::GradientResidualWorkspace&) = nullptr;
+        // Loss on the luminance detail of a two-level Haar transform. Adds its gradient to `gradient`; measure is
+        // optional.
+        Tensor (*haar_detail)(In image, In target, In pixel_weight, In measure, Out gradient, float weight,
+                              training::kernels::GradientResidualWorkspace&) = nullptr;
+        // Raises the [H, W] densification error where the render has less local contrast than the photo.
+        // valid_mask is optional.
+        void (*contrast_deficit)(In image, In target, In valid_mask, Out error_map, float weight) = nullptr;
     };
 } // namespace lfs::gpu_ops

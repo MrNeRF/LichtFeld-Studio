@@ -50,6 +50,15 @@ def _clamp(value, lower, upper):
     return min(max(value, lower), upper)
 
 
+def _depth_near_floor():
+    is_orthographic = getattr(lf, "is_orthographic", None)
+    try:
+        orthographic = callable(is_orthographic) and bool(is_orthographic())
+    except Exception:
+        orthographic = False
+    return -_DEPTH_MAX if orthographic else _DEPTH_MIN
+
+
 def _normalize_mode(value):
     value = str(value or "").strip().lower()
     if value in {"gray", "grayscale"}:
@@ -84,6 +93,7 @@ class DepthViewControlsController:
         self._has_scene = False
         self._depth_near = _DEFAULT_DEPTH_NEAR
         self._depth_far = _DEFAULT_DEPTH_FAR
+        self._depth_near_floor = _DEPTH_MIN
         self._mode = _DEFAULT_MODE
         self._render_mode = "rgb"
         self._has_gaussians = False
@@ -209,7 +219,12 @@ class DepthViewControlsController:
         except Exception:
             mode = self._mode
 
-        self._depth_near = _clamp(_parse_float(near, _DEFAULT_DEPTH_NEAR), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        self._depth_near_floor = _depth_near_floor()
+        self._depth_near = _clamp(
+            _parse_float(near, _DEFAULT_DEPTH_NEAR),
+            self._depth_near_floor,
+            _DEPTH_MAX - _DEPTH_GAP,
+        )
         self._depth_far = _clamp(
             _parse_float(far, _DEFAULT_DEPTH_FAR),
             self._depth_near + _DEPTH_GAP,
@@ -225,6 +240,7 @@ class DepthViewControlsController:
             ("has_gaussians", self._has_gaussians),
             ("depth_near", round(self._depth_near, 3)),
             ("depth_far", round(self._depth_far, 3)),
+            ("depth_near_floor", self._depth_near_floor),
             ("mode", self._mode),
         )
 
@@ -240,10 +256,10 @@ class DepthViewControlsController:
         return [name for name, value in state_items if previous.get(name) != value]
 
     def _near_slider_bounds(self):
-        return _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP
+        return self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP
 
     def _far_slider_bounds(self):
-        return _DEPTH_MIN + _DEPTH_GAP, _DEPTH_MAX
+        return self._depth_near_floor + _DEPTH_GAP, _DEPTH_MAX
 
     def _scene_available(self):
         getter = getattr(lf, "has_scene", None)
@@ -301,18 +317,18 @@ class DepthViewControlsController:
 
     def _set_depth_near(self, value):
         self._refresh_state()
-        near = _clamp(_parse_float(value, self._depth_near), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        near = _clamp(_parse_float(value, self._depth_near), self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
         far = max(self._depth_far, near + _DEPTH_GAP)
         self._apply_depth_range(near, far)
 
     def _set_depth_far(self, value):
         self._refresh_state()
-        far = _clamp(_parse_float(value, self._depth_far), _DEPTH_MIN + _DEPTH_GAP, _DEPTH_MAX)
+        far = _clamp(_parse_float(value, self._depth_far), self._depth_near_floor + _DEPTH_GAP, _DEPTH_MAX)
         near = min(self._depth_near, far - _DEPTH_GAP)
         self._apply_depth_range(near, far)
 
     def _apply_depth_range(self, near, far):
-        self._depth_near = _clamp(near, _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        self._depth_near = _clamp(near, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
         self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
         try:
             lf.set_depth_view_range(self._depth_near, self._depth_far)
@@ -339,10 +355,10 @@ class DepthViewControlsController:
         direction = 1 if direction > 0 else -1
         delta = _DEPTH_STEP * direction
         if target == "near":
-            near = _clamp(self._depth_near + delta, _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+            near = _clamp(self._depth_near + delta, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
             far = max(self._depth_far, near + _DEPTH_GAP)
         elif target == "far":
-            far = _clamp(self._depth_far + delta, _DEPTH_MIN + _DEPTH_GAP, _DEPTH_MAX)
+            far = _clamp(self._depth_far + delta, self._depth_near_floor + _DEPTH_GAP, _DEPTH_MAX)
             near = min(self._depth_near, far - _DEPTH_GAP)
         self._apply_depth_range(near, far)
 

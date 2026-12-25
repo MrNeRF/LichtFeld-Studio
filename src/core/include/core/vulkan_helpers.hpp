@@ -54,6 +54,8 @@ namespace lfs::core {
             features12.shaderInt8 = VK_TRUE;
             features12.timelineSemaphore = VK_TRUE;
             features12.bufferDeviceAddress = VK_TRUE;
+            // Shader parameters keep the layout of their C++ struct in a uniform block. Vulkan 1.2 requires it.
+            features12.uniformBufferStandardLayout = VK_TRUE;
             features13.synchronization2 = VK_TRUE;
         }
     };
@@ -196,6 +198,7 @@ namespace lfs::core {
         require(f12.shaderInt8, "shaderInt8");
         require(f12.timelineSemaphore, "timelineSemaphore");
         require(f12.bufferDeviceAddress, "bufferDeviceAddress");
+        require(f12.uniformBufferStandardLayout, "uniformBufferStandardLayout");
         require(f13.synchronization2, "synchronization2");
         require(floats.shaderSignedZeroInfNanPreserveFloat32,
                 "shaderSignedZeroInfNanPreserveFloat32");

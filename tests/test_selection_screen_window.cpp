@@ -848,15 +848,10 @@ namespace {
         const std::vector<bool> expected{true, false, true};
         ASSERT_EQ(runCuda(points, config, identity_rows, origin), expected);
 
-        // 1.0e-5f is the boundary itself: the predicate admits only scales
-        // strictly greater, so it belongs on the invalid side and pins a
-        // future '>' -> '>=' slip.
+        // Raster targets below full size scale a valid zoom down, so any positive scale counts.
         for (const float invalid : {0.0f,
                                     -0.0f,
                                     -5.0f,
-                                    1.0e-9f,
-                                    1.0e-6f,
-                                    1.0e-5f,
                                     std::numeric_limits<float>::quiet_NaN(),
                                     std::numeric_limits<float>::infinity()}) {
             ScreenWindowConfig degenerate = config;
@@ -1037,10 +1032,11 @@ namespace {
         const float expected_py =
             (std::asin(0.0f) / pi + 0.5f) * static_cast<float>(kImageHeight);
 
+        // Screen positions count from the centre of the first pixel.
         const auto actual = runShapeProjector({0.0f, 0.0f, 1.0f}, equirect, identity_rows, origin);
         ASSERT_EQ(actual.size(), 2u);
-        EXPECT_NEAR(actual[0], expected_px, 1.0e-4f);
-        EXPECT_NEAR(actual[1], expected_py, 1.0e-4f);
+        EXPECT_NEAR(actual[0], expected_px - 0.5f, 1.0e-4f);
+        EXPECT_NEAR(actual[1], expected_py - 0.5f, 1.0e-4f);
 
         // Control: the same splat is behind the camera in pinhole, so the shape
         // projector must still write an invalid screen position.
@@ -1084,8 +1080,9 @@ namespace {
                 continue;
             }
             ++compared;
-            EXPECT_NEAR(actual[i * 2], projected.px, 1.0e-3f) << "point=" << i;
-            EXPECT_NEAR(actual[i * 2 + 1], projected.py, 1.0e-3f) << "point=" << i;
+            // Screen positions count from the centre of the first pixel, the window from its corner.
+            EXPECT_NEAR(actual[i * 2], projected.px - 0.5f, 1.0e-3f) << "point=" << i;
+            EXPECT_NEAR(actual[i * 2 + 1], projected.py - 0.5f, 1.0e-3f) << "point=" << i;
         }
         EXPECT_GT(compared, kRandomPointCount / 2);
     }

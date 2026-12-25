@@ -1,0 +1,14 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_Q16_CODE_SLANGH
+#define LFS_Q16_CODE_SLANGH
+// The 16-bit codes of the SH value store. DeviceCodec16 in sh_value_codec.cuh, bit for bit. Needs rounded_math.slangh.
+float minNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a : min(a, b); }
+float maxNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a : max(a, b); }
+uint q16Code(float value, float lo, float hi) {
+    float scaled = roundedMul(roundedMul(65535.0f, roundedSub(value,lo)), 1.0f / maxNumber(roundedSub(hi,lo), 1e-20f));
+    float base = floor(scaled);
+    return uint(minNumber(maxNumber(base + (scaled - base >= 0.5f ? 1.0f : 0.0f), 0.0f), 65535.0f));
+}
+float q16Value(uint code, float lo, float hi) { return fma(hi - lo, float(code) * (1.0f / 65535.0f), lo); }
+#endif

@@ -7,6 +7,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/native_lens.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "core/transform_utils.hpp"
@@ -32,6 +33,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <limits>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <stdexcept>
 #include <type_traits>
@@ -42,7 +44,7 @@ namespace lfs::python {
 
     namespace {
         template <typename F>
-        auto point_cloud_access(core::Scene* scene, F&& access) -> std::invoke_result_t<F> {
+        auto scene_access(core::Scene* scene, const char* operation, F&& access) -> std::invoke_result_t<F> {
             using T = std::invoke_result_t<F>;
             if (scene)
                 reject_viewer_work_in_node_execute();
@@ -50,7 +52,7 @@ namespace lfs::python {
             if (!viewer || viewer->isOnViewerThread())
                 return access();
             const core::TaskContext context{
-                .name = "python.point_cloud.access",
+                .name = operation,
                 .domain = lfs::ErrorDomain::Python,
                 .operation_id = lfs::OperationId::generate(),
                 .site = LFS_SOURCE_SITE_CURRENT(),
@@ -74,6 +76,11 @@ namespace lfs::python {
                     }
                 },
                 cancelled));
+        }
+
+        template <typename F>
+        auto point_cloud_access(core::Scene* scene, F&& access) {
+            return scene_access(scene, "python.point_cloud.access", std::forward<F>(access));
         }
 
         void register_scene_node_properties() {
@@ -365,9 +372,21 @@ namespace lfs::python {
         });
     }
 
+    namespace {
+        void bump_point_cloud_revision(core::PointCloud& pc, const bool replaced_all_buffers) {
+            if (pc.render_cache_revision != 0) {
+                ++pc.render_cache_revision;
+            } else if (replaced_all_buffers) {
+                pc.render_cache_revision = 1;
+            }
+        }
+    } // namespace
+
     PyTensor PyPointCloud::means() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            // Handing out a mutable view allows in-place Python edits without a setter.
+            pc->render_cache_revision = 0;
             return PyTensor(pc->means, false);
         });
     }
@@ -375,6 +394,7 @@ namespace lfs::python {
     PyTensor PyPointCloud::colors() const {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
+            pc->render_cache_revision = 0;
             return PyTensor(pc->colors, false);
         });
     }
@@ -457,7 +477,8 @@ namespace lfs::python {
     void PyPointCloud::normalize_colors() {
         return point_cloud_access(scene_, [&] {
             const auto pc = retain_data();
-            return pc->normalize_colors();
+            pc->normalize_colors();
+            bump_point_cloud_revision(*pc, false);
         });
     }
 
@@ -479,11 +500,13 @@ namespace lfs::python {
             pc->means = pc->means.is_valid() ? pc->means[mask_dev] : pc->means;
             pc->colors = pc->colors.is_valid() ? pc->colors[mask_dev] : pc->colors;
             pc->normals = pc->normals.is_valid() ? pc->normals[mask_dev] : pc->normals;
+            pc->reflectivity = pc->reflectivity.is_valid() ? pc->reflectivity[mask_dev] : pc->reflectivity;
             pc->sh0 = pc->sh0.is_valid() ? pc->sh0[mask_dev] : pc->sh0;
             pc->shN = pc->shN.is_valid() ? pc->shN[mask_dev] : pc->shN;
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[mask_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[mask_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[mask_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -508,11 +531,13 @@ namespace lfs::python {
             pc->means = pc->means.is_valid() ? pc->means[idx_dev] : pc->means;
             pc->colors = pc->colors.is_valid() ? pc->colors[idx_dev] : pc->colors;
             pc->normals = pc->normals.is_valid() ? pc->normals[idx_dev] : pc->normals;
+            pc->reflectivity = pc->reflectivity.is_valid() ? pc->reflectivity[idx_dev] : pc->reflectivity;
             pc->sh0 = pc->sh0.is_valid() ? pc->sh0[idx_dev] : pc->sh0;
             pc->shN = pc->shN.is_valid() ? pc->shN[idx_dev] : pc->shN;
             pc->opacity = pc->opacity.is_valid() ? pc->opacity[idx_dev] : pc->opacity;
             pc->scaling = pc->scaling.is_valid() ? pc->scaling[idx_dev] : pc->scaling;
             pc->rotation = pc->rotation.is_valid() ? pc->rotation[idx_dev] : pc->rotation;
+            bump_point_cloud_revision(*pc, true);
 
             if (scene_) {
                 scene_->setPointCloudModified(true);
@@ -536,6 +561,7 @@ namespace lfs::python {
 
             pc->means = pts.to(core::Device::GPU);
             pc->colors = cols.to(core::Device::GPU);
+            bump_point_cloud_revision(*pc, true);
 
             const int64_t n = pc->size();
             if (node) {
@@ -562,6 +588,7 @@ namespace lfs::python {
             assert(cols.shape().rank() == 2 && cols.shape()[1] == 3);
             assert(cols.shape()[0] == pc->size());
             pc->colors = cols.to(pc->means.device());
+            bump_point_cloud_revision(*pc, false);
             if (scene_) {
                 scene_->setPointCloudModified(true);
                 scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
@@ -579,6 +606,7 @@ namespace lfs::python {
             assert(pts.shape().rank() == 2 && pts.shape()[1] == 3);
             assert(pts.shape()[0] == pc->size());
             pc->means = pts.to(pc->colors.device());
+            bump_point_cloud_revision(*pc, false);
             if (node && pc->size() > 0) {
                 auto centroid = pc->means.mean(0).cpu();
                 auto acc = centroid.accessor<float, 1>();
@@ -650,6 +678,20 @@ namespace lfs::python {
             throw std::runtime_error("Scene reference is no longer valid");
         }
         return scene_->renderGeneration();
+    }
+
+    uint64_t PyScene::camera_list_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraListGeneration();
+    }
+
+    uint64_t PyScene::camera_training_generation() const {
+        if (!is_valid()) {
+            throw std::runtime_error("Scene reference is no longer valid");
+        }
+        return scene_->cameraTrainingGeneration();
     }
 
     int32_t PyScene::add_group(const std::string& name, int32_t parent) {
@@ -806,6 +848,7 @@ namespace lfs::python {
             throw nb::value_error("colors must have dtype uint8 or float32");
 
         auto pc = std::make_shared<core::PointCloud>(pts.to(core::Device::GPU), cols.to(core::Device::GPU));
+        pc->render_cache_revision = 1;
         const int32_t node_id = scene_->addPointCloud(name, std::move(pc), parent);
         if (node_id == core::NULL_NODE) {
             return core::NULL_NODE;
@@ -838,28 +881,30 @@ namespace lfs::python {
                                   const std::string& name,
                                   std::shared_ptr<core::MeshData> mesh,
                                   const int32_t parent) {
-            std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-            if (auto* const scene_manager = get_scene_manager()) {
-                history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
-            }
+            return scene_access(scene, "python.scene.add_mesh", [&] {
+                std::optional<vis::op::SceneGraphStateSnapshot> history_before;
+                if (auto* const scene_manager = get_scene_manager()) {
+                    history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
+                }
 
-            const int32_t node_id = scene->addMesh(name, std::move(mesh), parent);
-            if (node_id == core::NULL_NODE) {
-                return core::NULL_NODE;
-            }
+                const int32_t node_id = scene->addMesh(name, std::move(mesh), parent);
+                if (node_id == core::NULL_NODE) {
+                    return core::NULL_NODE;
+                }
 
-            if (auto* const scene_manager = get_scene_manager()) {
-                ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-                const auto* const added = scene->getNodeById(node_id);
-                const std::string added_name = added ? added->name : name;
-                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                    *scene_manager,
-                    "Add Mesh",
-                    std::move(*history_before),
-                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
-            }
+                if (auto* const scene_manager = get_scene_manager()) {
+                    ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
+                    const auto* const added = scene->getNodeById(node_id);
+                    const std::string added_name = added ? added->name : name;
+                    vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                        *scene_manager,
+                        "Add Mesh",
+                        std::move(*history_before),
+                        vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+                }
 
-            return node_id;
+                return node_id;
+            });
         }
 
     } // namespace
@@ -1117,13 +1162,17 @@ namespace lfs::python {
     }
 
     void PyScene::remove_node(const std::string& name, bool keep_children) {
-        point_cloud_access(scene_, [&] {
+        // Removal can retire buffers referenced by a frame being recorded.
+        // Keep lookup, history and resource release together on the viewer.
+        scene_access(scene_, "python.scene.remove_node", [&] {
             if (auto* const scene_manager = get_scene_manager()) {
                 if (auto result = scene_manager->removePLYWithResult(name, keep_children); !result) {
                     throw std::runtime_error(result.error());
                 }
                 return;
             }
+            if (const auto error = scene_->cameraRemovalError(scene_->getNodeIdByName(name)))
+                throw std::runtime_error(std::string(*error));
             scene_->removeNode(name, keep_children);
         });
     }
@@ -1230,10 +1279,10 @@ namespace lfs::python {
     }
 
     namespace {
+        // FastGS renders pinholes, their OpenCV lenses, fisheyes and thin-prism fisheyes as they are; every other
+        // camera needs Undistort or GUT.
         bool camera_needs_distortion_handling(const core::Camera& cam) {
-            return cam.radial_distortion().numel() != 0 ||
-                   cam.tangential_distortion().numel() != 0 ||
-                   cam.camera_model_type() != core::CameraModelType::PINHOLE;
+            return !core::fastgs_projects_natively(cam);
         }
     } // namespace
 
@@ -1260,7 +1309,7 @@ namespace lfs::python {
             }
             if (camera_needs_distortion_handling(*cam)) {
                 has_any = true;
-                if (!cam->has_distortion() && cam->camera_model_type() != core::CameraModelType::EQUIRECTANGULAR) {
+                if (!core::undistortion_supports(*cam)) {
                     return false;
                 }
             }
@@ -1268,22 +1317,115 @@ namespace lfs::python {
         return has_any;
     }
 
+    bool PyScene::can_use_gut_active_cameras() const {
+        if (!scene_)
+            return false;
+        const auto cameras = scene_->getActiveCameras();
+        return !cameras.empty() && std::ranges::all_of(cameras, [](const auto& cam) {
+            if (!cam || cam->camera_model_type() == core::CameraModelType::ORTHO)
+                return false;
+            if (cam->is_undistort_prepared())
+                return core::fastgs_projects_natively(*cam);
+            if (!core::undistortion_supports(*cam))
+                return false;
+            // gsplat uploads thin-prism tensors at exactly four coefficients each.
+            if (cam->camera_model_type() == core::CameraModelType::THIN_PRISM_FISHEYE) {
+                const auto valid = [](const core::Tensor& t) { return t.numel() == 0 || t.numel() == 4; };
+                return valid(cam->radial_distortion()) && valid(cam->tangential_distortion());
+            }
+            return true;
+        });
+    }
+
+    bool PyScene::has_active_native_non_pinhole_cameras() const {
+        if (!scene_) {
+            return false;
+        }
+        for (const auto& cam : scene_->getActiveCameras()) {
+            if (!cam) {
+                continue;
+            }
+            const auto lens = core::resolve_native_lens(*cam);
+            if (lens && lens->kind != core::ProjectionKind::Pinhole) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    namespace {
+        lfs::Error standalone_camera_mask_error(const core::Scene::CameraTrainingMaskError error) {
+            switch (error) {
+            case core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_duplicate_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            case core::Scene::CameraTrainingMaskError::InvalidCamera:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::NotFound,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_invalid_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            case core::Scene::CameraTrainingMaskError::ExternalPreview:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::FailedPrecondition,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_external_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            }
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Python,
+                .user_message = LOC("scene.camera_training_invalid_camera"),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+    } // namespace
+
     void PyScene::set_camera_training_enabled(const std::string& name, bool enabled) {
-        if (auto* const scene_manager = get_scene_manager()) {
-            const auto* node = scene_->getNode(name);
-            if (!node || node->training_enabled == enabled) {
+        scene_access(scene_, "python.scene.set_camera_training_enabled", [&] {
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                const auto camera_id = scene_->getNodeIdByName(name);
+                auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                if (!result)
+                    throw lfs::Exception(std::move(result).error());
                 return;
             }
-            const auto before = vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name});
             scene_->setCameraTrainingEnabled(name, enabled);
-            push_scene_graph_metadata_history(
-                *scene_manager,
-                "Set Camera Training",
-                before,
-                vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name}));
+        });
+    }
+
+    void PyScene::set_camera_training_flags(
+        const std::vector<std::pair<std::string, bool>>& flags) {
+        if (flags.empty())
             return;
-        }
-        scene_->setCameraTrainingEnabled(name, enabled);
+        scene_access(scene_, "python.scene.set_camera_training_flags", [&] {
+            std::vector<core::Scene::CameraTrainingFlag> resolved;
+            resolved.reserve(flags.size());
+            for (const auto& [name, enabled] : flags) {
+                resolved.push_back({
+                    .camera_id = scene_->getNodeIdByName(name),
+                    .enabled = enabled,
+                });
+            }
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                auto result = scene_manager->setCameraTrainingFlagsWithHistory(resolved);
+                if (!result)
+                    throw lfs::Exception(std::move(result).error());
+                return;
+            }
+            core::Scene::Transaction transaction(*scene_);
+            auto result = scene_->setCameraTrainingFlags(resolved);
+            if (!result)
+                throw lfs::Exception(standalone_camera_mask_error(result.error()));
+        });
     }
 
     nb::tuple PyScene::get_world_transform(int32_t node_id) const {
@@ -1326,9 +1468,15 @@ namespace lfs::python {
                     return std::nullopt;
             }
         }
-        if (auto owner = scene_->sharePreparedCombinedModel(); owner && owner.get() == model)
-            return PySplatData(std::const_pointer_cast<core::SplatData>(std::move(owner)));
-        return PySplatData(model);
+        if (auto owner = scene_->sharePreparedCombinedModel(); owner && owner.get() == model) {
+            // Consolidated scenes own their live node geometry in the shared cache, so
+            // mutations must propagate back to scene state. Unconsolidated multi-node
+            // caches are ephemeral merged views independent of source node payloads.
+            return PySplatData(
+                std::const_pointer_cast<core::SplatData>(std::move(owner)),
+                scene_->isConsolidated() ? scene_ : nullptr);
+        }
+        return PySplatData(model, scene_);
     }
 
     void PyScene::apply_crop_filter(PyTensor& mask) {
@@ -1427,7 +1575,7 @@ namespace lfs::python {
         auto* model = scene_->getTrainingModel();
         if (!model)
             return std::nullopt;
-        return PySplatData(model);
+        return PySplatData(model, scene_);
     }
 
     void PyScene::set_training_model_node(const std::string& name) {
@@ -1562,6 +1710,13 @@ namespace lfs::python {
 
     std::optional<PyTensor> PyScene::selection_mask() const {
         auto mask = scene_->getSelectionMask();
+        if (!mask || !mask->is_valid())
+            return std::nullopt;
+        return PyTensor(*mask, false);
+    }
+
+    std::optional<PyTensor> PyScene::visible_selection_mask() const {
+        auto mask = scene_->getVisibleSelectionMask();
         if (!mask || !mask->is_valid())
             return std::nullopt;
         return PyTensor(*mask, false);
@@ -1733,6 +1888,16 @@ namespace lfs::python {
         return scene_->mergeGroup(group_name);
     }
 
+    size_t PyScene::refresh_sidecars() {
+        return point_cloud_access(scene_, [&]() -> size_t {
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                return scene_manager->refreshDatasetSidecars();
+            }
+            return 0;
+        });
+    }
+
     std::string PyScene::create_external_preview(const std::string& name, const std::string& model_name) {
         if (!is_valid() || !on_graphics_thread())
             throw std::runtime_error("External previews require the current scene on the UI thread");
@@ -1896,6 +2061,7 @@ namespace lfs::python {
                 result["target_uuid"] = collider ? target->uuid.to_string() : "";
                 result["target_name"] = collider ? target->name : "";
                 result["source_name"] = source ? target->name : "";
+                result["temporal_blocked"] = source && target->model && target->model->temporal_time_range.has_value();
                 result["resolved_voxel_size"] = tasks.collisionResolvedSize();
                 result["generation_settings"] = nb::make_tuple(settings.voxel_size, settings.opacity,
                                                                settings.auto_resolution, settings.cleanup, settings.max_gaussian_area);
@@ -1979,6 +2145,10 @@ namespace lfs::python {
             .def_ro("locked", &PySelectionGroup::locked, "Whether the group is locked from editing");
 
         nb::class_<PyCropBox>(m, "CropBox")
+            .def_prop_ro(
+                "role",
+                [](const PyCropBox& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyCropBox::property_group, "Property group name for introspection")
             .def("get", &PyCropBox::get, nb::arg("name"), "Get property value by name")
             .def("set", &PyCropBox::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
@@ -2002,6 +2172,10 @@ namespace lfs::python {
             .def("__dir__", &PyCropBox::python_dir, "List available attributes");
 
         nb::class_<PyEllipsoid>(m, "Ellipsoid")
+            .def_prop_ro(
+                "role",
+                [](const PyEllipsoid& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyEllipsoid::property_group, "Property group name for introspection")
             .def("get", &PyEllipsoid::get, nb::arg("name"), "Get property value by name")
             .def("set", &PyEllipsoid::set, nb::arg("name"), nb::arg("value"), "Set property value by name")
@@ -2032,6 +2206,10 @@ namespace lfs::python {
                  "Cancel before publication. In-flight source memory remains retained until inputs_released.");
 
         nb::class_<PyCropPolygon>(m, "CropPolygon")
+            .def_prop_ro(
+                "role",
+                [](const PyCropPolygon& self) { return self.data()->role == core::CropRole::Secondary ? "secondary" : "primary"; },
+                "Stable crop role: primary or secondary")
             .def_prop_ro("__property_group__", &PyCropPolygon::property_group, "Property group name for introspection")
             .def_prop_ro("vertices", &PyCropPolygon::vertices, "Outline vertices (x, y) in the node's local XY plane")
             .def("get", &PyCropPolygon::get, nb::arg("name"), "Get property value by name")
@@ -2098,6 +2276,7 @@ namespace lfs::python {
             .def_prop_ro("id", &PySceneNode::id, "Unique node identifier")
             .def_prop_ro("uuid", &PySceneNode::uuid, "Durable node UUID")
             .def_prop_ro("parent_id", &PySceneNode::parent_id, "Parent node identifier (-1 for root)")
+            .def_prop_ro("crop_role", &PySceneNode::crop_role, "Point-cloud crop role: roi or crop, or None")
             .def_prop_ro("children", &PySceneNode::children, "List of child node IDs")
             .def_prop_ro("type", &PySceneNode::type, "Node type (SPLAT, GROUP, CAMERA, etc.)")
             .def_prop_ro("read_only", &PySceneNode::read_only, "Whether an external observer owns this transient node")
@@ -2189,6 +2368,10 @@ namespace lfs::python {
                          "Generation counter when scene was acquired")
             .def_prop_ro("render_generation", &PyScene::render_generation,
                          "Scene content revision, excluding Gaussian selection changes")
+            .def_prop_ro("camera_list_generation", &PyScene::camera_list_generation,
+                         "Camera node list revision")
+            .def_prop_ro("camera_training_generation", &PyScene::camera_training_generation,
+                         "Camera training selection revision")
             // Node CRUD
             .def("add_group", &PyScene::add_group,
                  nb::arg("name"), nb::arg("parent") = core::NULL_NODE,
@@ -2356,6 +2539,7 @@ Returns:
             .def("set_cropbox_data", &PyScene::set_cropbox_data, nb::arg("cropbox_id"), nb::arg("data"), "Set CropBox data for a cropbox node")
             // Selection
             .def_prop_ro("selection_mask", &PyScene::selection_mask, "Current selection mask tensor [N] uint8 (None if no selection)")
+            .def_prop_ro("visible_selection_mask", &PyScene::visible_selection_mask, "Selection mask in combined_model() row order (None if unavailable)")
             .def("set_selection", &PyScene::set_selection, nb::arg("indices"), "Set selection from index tensor")
             .def("set_selection_mask", &PyScene::set_selection_mask, nb::arg("mask"), "Set selection from boolean mask tensor [N]")
             .def("preview_selection_mask", &PyScene::preview_selection_mask, nb::arg("mask"), "Preview a selection mask without pushing an undo step")
@@ -2377,10 +2561,14 @@ Returns:
             .def("reset_selection_state", &PyScene::reset_selection_state, "Reset all selection state to defaults")
             // Camera training control
             .def("set_camera_training_enabled", &PyScene::set_camera_training_enabled, nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name")
+            .def("set_camera_training_flags", &PyScene::set_camera_training_flags, nb::arg("flags"), "Enable or disable multiple cameras for training in a single batch")
             .def_prop_ro("active_camera_count", &PyScene::active_camera_count, "Number of cameras enabled for training")
+            .def("active_training_view_count", &PyScene::active_training_view_count, nb::arg("undistort") = false, "Effective number of training views after optional undistort pinhole expansion")
             .def("get_active_cameras", &PyScene::get_active_cameras, "Get camera nodes enabled for training")
-            .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training has distortion or non-pinhole model")
-            .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing distortion handling can be undistorted")
+            .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training needs Undistort or GUT because FastGS cannot render its lens as it is")
+            .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing Undistort or GUT can be undistorted")
+            .def("can_use_gut_active_cameras", &PyScene::can_use_gut_active_cameras, "Check whether GUT supports every active camera and its calibration")
+            .def("has_active_native_non_pinhole_cameras", &PyScene::has_active_native_non_pinhole_cameras, "Check if FastGS renders any active camera through its fisheye or distorted pinhole lens")
             // Training data
             .def("has_training_data", &PyScene::has_training_data, "Check if training dataset is loaded")
             .def_prop_rw("is_point_cloud_modified", &PyScene::is_point_cloud_modified, &PyScene::set_point_cloud_modified, "Whether the point cloud has been modified since loading")
@@ -2391,6 +2579,7 @@ Returns:
             .def("has_nodes", &PyScene::has_nodes, "Check if the scene contains any nodes")
             // Operations
             .def("apply_deleted", &PyScene::apply_deleted, "Permanently remove soft-deleted Gaussians from all nodes")
+            .def("refresh_sidecars", &PyScene::refresh_sidecars, "Rescan dataset mask folders and return the number bound")
             .def("invalidate_cache", &PyScene::invalidate_cache, "Invalidate the combined model cache")
             .def("notify_changed", &PyScene::notify_changed, "Notify the renderer that scene data has changed")
             .def("duplicate_node", &PyScene::duplicate_node, nb::arg("name"), "Duplicate a node by name, returns the new node name")

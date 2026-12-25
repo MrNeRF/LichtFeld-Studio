@@ -35,6 +35,7 @@ namespace {
     TEST_P(POPSpaCompactionTest, RetainsExactRowsAndResetsAlignedStrategyState) {
         LiveModelMutationGuard mutation("POPSpa compaction test");
         auto model = make_model();
+        model.set_antialiased(true);
         model.set_frozen_ranges({{3, 1}});
         auto params = param::OptimizationParameters::mrnf_defaults();
         params.strategy = GetParam();
@@ -52,6 +53,7 @@ namespace {
         EXPECT_EQ(model.means().to_vector(), (std::vector<float>{1, 0, 2, 3, 0, 2, 5, 0, 2}));
         EXPECT_EQ(model.get_active_sh_degree(), 1);
         EXPECT_EQ(model.get_max_sh_degree(), 1);
+        EXPECT_TRUE(model.is_antialiased());
         ASSERT_EQ(model.frozen_ranges().size(), 1);
         EXPECT_EQ(model.frozen_ranges()[0].start, 1);
         EXPECT_EQ(model.frozen_ranges()[0].count, 1);
@@ -67,6 +69,7 @@ namespace {
     TEST_P(POPSpaCompactionTest, RejectsInvalidRowsWithoutChangingModel) {
         LiveModelMutationGuard mutation("POPSpa rejected compaction test");
         auto model = make_model();
+        model.set_antialiased(true);
         model.set_frozen_ranges({{3, 1}});
         auto params = param::OptimizationParameters::mrnf_defaults();
         params.strategy = GetParam();
@@ -88,6 +91,7 @@ namespace {
             *strategy, params, valid_indices, [&](SplatData& staged_model) -> lfs::Status {
                 prepared = true;
                 EXPECT_EQ(staged_model.size(), 3);
+                EXPECT_TRUE(staged_model.is_antialiased());
                 return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::ResourceExhausted,
                     .domain = lfs::ErrorDomain::Training,

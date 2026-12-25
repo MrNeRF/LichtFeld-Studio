@@ -56,11 +56,15 @@ namespace lfs::vis {
 
     void VulkanGraphicsContext::notifyFramebufferResized(
         const int width, const int height, const GraphicsResizeIntent intent) {
-        context_.notifyFramebufferResized(
-            width, height,
-            intent == GraphicsResizeIntent::Interactive
-                ? VulkanContext::ResizeIntent::Interactive
-                : VulkanContext::ResizeIntent::Exact);
+        const auto native_intent = [intent] {
+            switch (intent) {
+            case GraphicsResizeIntent::Interactive: return VulkanContext::ResizeIntent::Interactive;
+            case GraphicsResizeIntent::ManualInteractive: return VulkanContext::ResizeIntent::ManualInteractive;
+            case GraphicsResizeIntent::Exact: break;
+            }
+            return VulkanContext::ResizeIntent::Exact;
+        }();
+        context_.notifyFramebufferResized(width, height, native_intent);
     }
 
     bool VulkanGraphicsContext::hasPendingResize() const { return context_.hasPendingSwapchainResize(); }

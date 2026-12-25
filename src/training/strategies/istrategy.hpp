@@ -12,13 +12,20 @@
 #include <istream>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <utility>
 
 namespace lfs::io {
     class PipelinedImageLoader;
 }
 
+namespace lfs::core {
+    struct TemporalMotion;
+}
+
 namespace lfs::training {
+
+    struct FastGSFusedMrnfHooks;
 
     class CameraDataset;
 
@@ -63,6 +70,12 @@ namespace lfs::training {
         // Serialization for checkpoints
         virtual void serialize(std::ostream& os) const = 0;
         virtual void deserialize(std::istream& is) = 0;
+        // State added after a strategy's section layout shipped. Checkpoints keep it in a block after the
+        // parameter JSON, which older builds never read, so they still load the section. It is read after
+        // deserialize(); a reader that throws must leave the state as deserialize() set it.
+        [[nodiscard]] virtual bool has_trailing_state() const { return false; }
+        virtual void serialize_trailing_state(std::ostream& /*os*/) const {}
+        virtual void deserialize_trailing_state(std::istream& /*is*/) {}
 
         // Strategy type identifier for checkpoint compatibility
         virtual const char* strategy_type() const = 0;
@@ -88,12 +101,71 @@ namespace lfs::training {
         // view before adding it to its refine window.
         virtual lfs::core::Tensor edge_score_scratch(int /*iter*/) { return {}; }
         virtual void on_edge_score_accumulated(int /*iter*/) {}
+        // Optional FastGS sparse variant: only the UInt32 rows in visible_rows can be non-zero.
+        virtual void on_edge_score_accumulated_sparse(int iter, const lfs::core::Tensor& /*visible_rows*/) {
+            on_edge_score_accumulated(iter);
+        }
+
+        // Optional FastGS single-tile fast path: folds per-step densification error and blend peak
+        // directly over the UInt32 visible_rows while the forward context is live. Returns true when handled.
+        virtual bool fold_step_stats_sparse(int /*backward_iter*/, const lfs::core::Tensor& /*visible_rows*/) {
+            return false;
+        }
+
+        // Optional FastGS fused variant of fold_step_stats_sparse (+ the next post_backward's mean
+        // noise when allow_noise): fills `out` for the sparse backward without changing strategy
+        // state. Returns true when the fold was prepared.
+        virtual bool prepare_fastgs_fused_mrnf_hooks(
+            int /*backward_iter*/, bool /*allow_noise*/, FastGSFusedMrnfHooks& /*out*/) {
+            return false;
+        }
+        // Records that the sparse backward consumed the prepared fold (and noise).
+        virtual void commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& /*prepared*/) {}
 
         // Optional FastGS [N] row the backward raises to each splat's largest blend weight (alpha x T)
         // over the pixels of the view. Empty when not in use.
         virtual lfs::core::Tensor blend_peak_scratch(int /*iter*/) { return {}; }
         // FastGS: the scale, rank and flatten regularizers skip splats that did not contribute to the view.
         virtual bool regularize_rendered_only() const { return false; }
+        // Optional per-splat raw LiDAR sub-voxel support mask [N] bool: when provided in LiDAR surfel
+        // mode, restricts keep-covered protection strictly to raw-LiDAR-supported splats.
+        virtual void set_raw_support_mask(lfs::core::Tensor /*mask*/) {}
+        // Optional per-splat planar-surfel mask [N] bool: when provided in LiDAR surfel mode,
+        // restricts coverage-conserving 2D surfel splitting to planar SOLID surfaces while
+        // porous structures (bars, foliage) and Zone-B distant geometry use MRNF native 3D splits.
+        virtual void set_flat_class_mask(lfs::core::Tensor /*mask*/) {}
+        // Optional per-splat persistent planar-surfel mask [N] bool across Phase 1 & 2:
+        // grants verified solid planar LiDAR wall surfels decay relief in MRNF decay.
+        virtual void set_planar_surfel_mask(lfs::core::Tensor /*mask*/) {}
+        // Appends external Zone-B visual seed points (e.g. from sparse/0/points3D_visual.ply) using
+        // the strategy's own allocator & optimizer-row invariants. Returns count added.
+        virtual size_t append_external_zone_b_seeds(const std::vector<float>& /*means*/,
+                                                    const std::vector<float>& /*colors*/,
+                                                    const std::vector<float>& /*log_scales*/) { return 0; }
+        // Recycles lowest-opacity non-frozen slots with interior sealed-foreground void seeds
+        // (works even at max_cap with zero extra allocation). Returns count injected.
+        virtual size_t replace_lowest_opacity_with_seeds(const std::vector<float>& /*means*/,
+                                                         const std::vector<float>& /*colors*/,
+                                                         const std::vector<float>& /*log_scales*/,
+                                                         float /*opacity*/ = 0.25f) { return 0; }
+        // Optional predicate invoked before blob-seed injection; returns true to reject a seed (e.g. sky clouds).
+        virtual void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> /*fn*/) {}
+
+        // Fast schedule, default no-op for strategies that do not implement it.
+        // Caps growth capacity to cap_fraction * max_cap and pauses blob seeding while coarse (< 1.0).
+        virtual void set_coarse_resolution_cap(float /*cap_fraction*/) {}
+    };
+
+    class TemporalMotionState;
+    using core::TemporalMotion;
+
+    // Strategies implementing this interface keep motion rows aligned with their model.
+    class ITemporalTrainingStrategy {
+    public:
+        virtual ~ITemporalTrainingStrategy() = default;
+        virtual void initialize_temporal_motion(std::span<const TemporalMotion> motion) = 0;
+        [[nodiscard]] virtual TemporalMotionState* temporal_motion() const = 0;
+        virtual void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) = 0;
     };
 
     class ICheckpointStateAdopter {

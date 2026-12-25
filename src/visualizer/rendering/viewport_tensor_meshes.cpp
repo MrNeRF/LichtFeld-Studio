@@ -323,11 +323,11 @@ namespace lfs::vis {
                 .viewport_height = rect.height,
                 .splat_width = has_splat ? std::uint32_t(splat->size(1)) : 1u,
                 .splat_height = has_splat ? std::uint32_t(splat->size(0)) : 1u,
-                .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
-                .far_plane = lfs::rendering::DEFAULT_FAR_PLANE,
+                // The orthographic range covers geometry behind the eye.
+                .near_plane = desc.depth_blit.orthographic ? desc.depth_blit.near_plane : lfs::rendering::DEFAULT_NEAR_PLANE,
+                .far_plane = desc.depth_blit.orthographic ? desc.depth_blit.far_plane : lfs::rendering::DEFAULT_FAR_PLANE,
                 .has_splat = has_splat ? 1u : 0u,
-                // glm::ortho leaves w == 1.
-                .orthographic = desc.mesh_view_projection[3][3] == 1.0f ? 1u : 0u,
+                .orthographic = desc.depth_blit.orthographic ? 1u : 0u,
             };
             const std::array bindings{Module::Binding{0, has_splat ? splat.get() : &dummy_shadow},
                                       Module::Binding{8, &depth, Module::Access::ReadWrite}};
@@ -422,7 +422,7 @@ namespace lfs::vis {
                                         0.0f, item.wireframe_width};
                     base[kWireColor] = {item.wireframe_color.r, item.wireframe_color.g, item.wireframe_color.b, 1};
                     base[kCameraForward] = {-desc.mesh_camera_backward.x, -desc.mesh_camera_backward.y,
-                                            -desc.mesh_camera_backward.z, 0};
+                                            -desc.mesh_camera_backward.z, desc.mesh_orthographic ? 1.0f : 0.0f};
                     base[kDepthView] = {desc.mesh_depth_view ? 1.0f : 0.0f, desc.mesh_depth_view_min,
                                         desc.mesh_depth_view_max, desc.mesh_depth_grayscale ? 1.0f : 0.0f};
                     for (const auto& submesh : mesh->submeshes) {
@@ -513,6 +513,8 @@ namespace lfs::vis {
             frame.framebuffer_extent = {width, height};
             frame.mesh_view_projection = mesh_desc.view_projection;
             frame.mesh_camera_position = mesh_desc.camera_position;
+            frame.mesh_camera_backward = mesh_desc.camera_backward;
+            frame.mesh_orthographic = mesh_desc.orthographic;
             frame.mesh_items = mesh_desc.items;
             const Module::Scissor rect{0, 0, static_cast<std::uint32_t>(width),
                                        static_cast<std::uint32_t>(height)};

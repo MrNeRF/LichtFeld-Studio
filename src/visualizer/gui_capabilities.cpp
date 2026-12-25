@@ -9,6 +9,7 @@
 #include "core/tensor_sh.hpp"
 
 #include "core/crop_polygon.hpp"
+#include "core/editor_context.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
@@ -16,6 +17,7 @@
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/training_manager.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
@@ -37,6 +39,7 @@ namespace lfs::vis::cap {
     bool isTransformableNodeType(const core::NodeType type) {
         return type == core::NodeType::DATASET ||
                type == core::NodeType::GROUP ||
+               type == core::NodeType::PLY_SEQUENCE ||
                type == core::NodeType::SPLAT ||
                type == core::NodeType::POINTCLOUD ||
                type == core::NodeType::CROPBOX ||
@@ -186,6 +189,7 @@ namespace lfs::vis::cap {
                 data->color = source.color;
                 data->line_width = source.line_width;
                 data->flash_intensity = source.flash_intensity;
+                data->role = source.role;
                 node->type = core::NodeType::CROPBOX;
                 node->ellipsoid.reset();
                 node->cropbox = std::move(data);
@@ -206,6 +210,7 @@ namespace lfs::vis::cap {
                 data->color = source.color;
                 data->line_width = source.line_width;
                 data->flash_intensity = source.flash_intensity;
+                data->role = source.role;
                 node->type = core::NodeType::ELLIPSOID;
                 node->cropbox.reset();
                 node->ellipsoid = std::move(data);
@@ -260,12 +265,51 @@ namespace lfs::vis::cap {
                 vis::op::SceneGraphPatchEntry::captureState(scene_manager, {keep_name}, history_options)));
         }
 
-        // One crop volume per splat: a new box or ellipsoid replaces a drawn polygon
-        // inside the same history entry, and a new polygon replaces either shape.
+        // One crop volume per splat and role: a new box or ellipsoid replaces a drawn polygon
+        // of the same role inside the same history entry, and a new polygon replaces either shape.
         [[nodiscard]] std::vector<std::string> replace_crop_polygon_names(const core::Scene& scene,
-                                                                          const core::NodeId parent_id) {
-            const auto* const polygon = scene.getNodeById(scene.getCropPolygonForSplat(parent_id));
+                                                                          const core::NodeId parent_id,
+                                                                          const core::CropRole role) {
+            const auto* const polygon =
+                scene.getNodeById(scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON));
             return polygon ? std::vector<std::string>{polygon->name} : std::vector<std::string>{};
+        }
+
+        // The dataset point cloud's volumes are named by role (its ROI and its Crop), others by shape.
+        [[nodiscard]] bool names_crop_volumes_by_role(const core::Scene& scene, const core::SceneNode& parent,
+                                                      const core::CropRole role) {
+            return isPreTrainingPointCloud(scene, parent) || role == core::CropRole::Secondary;
+        }
+
+        [[nodiscard]] std::string crop_volume_name(const core::Scene& scene, const core::SceneNode& parent,
+                                                   const core::CropRole role, const std::string_view shape_suffix) {
+            if (names_crop_volumes_by_role(scene, parent, role))
+                return parent.name + (role == core::CropRole::Primary ? "_ROI" : "_Crop");
+            return parent.name + std::string(shape_suffix);
+        }
+
+        // A volume named by role, and the ROI bound to the training model, stays one node across shape changes,
+        // so its UUID, its selection and the project's reference to it survive.
+        [[nodiscard]] bool keeps_node_across_shapes(const core::Scene& scene, const core::SceneNode& volume) {
+            const auto* const owner = scene.getNodeById(volume.parent_id);
+            const auto role = volume.cropRole();
+            return owner && role && (names_crop_volumes_by_role(scene, *owner, *role) || isTrainingRoi(scene, volume));
+        }
+
+        // The box around a polygon prism; writers keep the outline centred on the volume's origin.
+        [[nodiscard]] glm::vec3 crop_polygon_half_extents(const core::CropPolygonData& polygon) {
+            return glm::max(glm::vec3(core::crop_polygon::outlineHalfExtents(polygon.vertices), polygon.half_depth),
+                            glm::vec3(kCropVolumeMinExtent));
+        }
+
+        template <typename Data>
+        void copy_crop_volume_style(const core::CropPolygonData& source, Data& target) {
+            target.inverse = source.inverse;
+            target.enabled = source.enabled;
+            target.color = source.color;
+            target.line_width = source.line_width;
+            target.flash_intensity = source.flash_intensity;
+            target.role = source.role;
         }
 
         [[nodiscard]] lfs::Error crop_polygon_error(const lfs::ErrorCode code, std::string message) {
@@ -281,6 +325,87 @@ namespace lfs::vis::cap {
                 .fields = {},
                 .native = std::nullopt,
             });
+        }
+
+        // A point cloud holds its ROI and its Crop side by side. Replacing one role's volume records the
+        // owner's children, so undo puts the volume back in its old place and the sibling's history stays valid.
+        [[nodiscard]] vis::op::SceneGraphStateSnapshot capture_crop_volume_owner(const SceneManager& scene_manager,
+                                                                                 const core::NodeId owner_id,
+                                                                                 const std::vector<std::string>& volume_names) {
+            const auto& scene = scene_manager.getScene();
+            std::vector<core::Uuid> volume_uuids;
+            for (const auto& name : volume_names)
+                if (const auto* const node = scene.getNode(name))
+                    volume_uuids.push_back(node->uuid);
+            return vis::op::SceneGraphPatchEntry::captureStateByIds(
+                scene_manager, {owner_id},
+                vis::op::SceneGraphCaptureOptions{
+                    .mode = vis::op::SceneGraphCaptureMode::FULL,
+                    .include_selected_nodes = false,
+                    .include_scene_context = false,
+                    .preserve_node_ids = false,
+                    .scoped_topology = true,
+                    .payload_uuids = std::move(volume_uuids),
+                });
+        }
+
+        // Gives the volume node another shape in one undo step; exactly one of the shape data is set.
+        core::NodeId reshape_crop_volume(SceneManager& scene_manager,
+                                         RenderingManager* rendering_manager,
+                                         const core::NodeId volume_id,
+                                         std::unique_ptr<core::CropBoxData> cropbox,
+                                         std::unique_ptr<core::EllipsoidData> ellipsoid,
+                                         std::unique_ptr<core::CropPolygonData> polygon,
+                                         const glm::mat4& local_transform,
+                                         const std::string& label) {
+            auto& scene = scene_manager.getScene();
+            auto* const node = scene.getNodeById(volume_id);
+            if (!node)
+                return core::NULL_NODE;
+            const std::string name = node->name;
+            const core::NodeId owner_id = node->parent_id;
+            auto history_before = capture_crop_volume_owner(scene_manager, owner_id, {name});
+            node->type = cropbox     ? core::NodeType::CROPBOX
+                         : ellipsoid ? core::NodeType::ELLIPSOID
+                                     : core::NodeType::CROP_POLYGON;
+            node->cropbox = std::move(cropbox);
+            node->ellipsoid = std::move(ellipsoid);
+            node->crop_polygon = std::move(polygon);
+            scene.setNodeTransform(name, local_transform);
+            scene.notifyMutation(core::Scene::MutationType::NODE_ADDED);
+            if (rendering_manager)
+                rendering_manager->markDirty(DirtyFlag::SPLATS | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
+            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                scene_manager, label, std::move(history_before),
+                capture_crop_volume_owner(scene_manager, owner_id, {name})));
+            return volume_id;
+        }
+
+        // A role-named polygon becomes a box or an ellipsoid of its footprint, keeping its node.
+        core::NodeId reshape_crop_polygon(SceneManager& scene_manager,
+                                          RenderingManager* rendering_manager,
+                                          const core::SceneNode& polygon_node,
+                                          const CropVolumeShape target_shape) {
+            const auto& polygon = *polygon_node.crop_polygon;
+            const glm::vec3 half_extents = crop_polygon_half_extents(polygon);
+            std::unique_ptr<core::CropBoxData> cropbox;
+            std::unique_ptr<core::EllipsoidData> ellipsoid;
+            if (target_shape == CropVolumeShape::Box) {
+                cropbox = std::make_unique<core::CropBoxData>();
+                cropbox->min = -half_extents;
+                cropbox->max = half_extents;
+                copy_crop_volume_style(polygon, *cropbox);
+            } else {
+                ellipsoid = std::make_unique<core::EllipsoidData>();
+                ellipsoid->radii = half_extents;
+                copy_crop_volume_style(polygon, *ellipsoid);
+            }
+            const core::NodeId id = reshape_crop_volume(
+                scene_manager, rendering_manager, polygon_node.id, std::move(cropbox), std::move(ellipsoid), nullptr,
+                polygon_node.local_transform.get(), crop_volume_conversion_label(target_shape));
+            if (const auto* const node = scene_manager.getScene().getNodeById(id))
+                sync_crop_volume_render_settings(rendering_manager, *node, target_shape);
+            return id;
         }
 
         void remove_crop_volumes(core::Scene& scene,
@@ -766,7 +891,8 @@ namespace lfs::vis::cap {
 
             for (const core::NodeId child_id : parent->children) {
                 const auto* const child = scene.getNodeById(child_id);
-                if (child && child->type == type)
+                // A point cloud's secondary Crop is addressed by its own name, never through the owner.
+                if (child && child->type == type && child->cropRole().value_or(core::CropRole::Primary) == core::CropRole::Primary)
                     return child_id;
             }
 
@@ -798,6 +924,8 @@ namespace lfs::vis::cap {
                     ? core::SplatData::ShNLayout::Canonical
                     : core::SplatData::ShNLayout::Swizzled);
             transformed.set_active_sh_degree(model.get_active_sh_degree());
+            transformed.temporal_rows = model.temporal_rows;
+            transformed.temporal_time_range = model.temporal_time_range;
 
             core::transform(transformed, transform);
 
@@ -838,6 +966,7 @@ namespace lfs::vis::cap {
                     return result;
             }
 
+            model.temporal_rows = std::move(transformed.temporal_rows);
             model.set_scene_scale(transformed.get_scene_scale());
         } catch (const std::exception& exc) {
             // LFS-CENSUS-OK(empty-catch): bake exceptions are converted to a typed error.
@@ -1213,15 +1342,100 @@ namespace lfs::vis::cap {
         if (targets.empty())
             return std::unexpected("No transform targets provided");
 
+        if (const auto* const trainer = scene_manager.getTrainerManager();
+            trainer && (trainer->isTrainingActive() || trainer->isCompletionPending())) {
+            return std::unexpected(
+                "Cannot bake node transforms while training is active or stopping. Stop training and wait for completion first.");
+        }
+
         auto& scene = scene_manager.getScene();
         std::vector<std::string> bake_names;
+        std::vector<std::string> sequence_names;
+        std::vector<std::string> dataset_transform_names;
         bake_names.reserve(targets.size());
 
         for (const auto& name : targets) {
             const auto* const node = scene.getNode(name);
             if (!node)
                 return std::unexpected("Node not found: " + name);
-            if (!isTransformableNodeType(node->type) || scene_manager.getScene().isNodeEffectivelyLocked(node->id) || !has_bakeable_payload(*node))
+            if (!isTransformableNodeType(node->type) || scene_manager.getScene().isNodeEffectivelyLocked(node->id))
+                continue;
+
+            if (node->type == core::NodeType::DATASET) {
+                // A dataset has no payload of its own: its transform is pushed into the
+                // bakeable children, which are then baked like any other selected node.
+                const glm::mat4 dataset_transform = node->local_transform.get();
+                if (is_identity_transform(dataset_transform))
+                    continue;
+
+                struct DescendantState {
+                    bool has_camera = false;
+                    bool has_locked = false;
+                    bool has_sequence = false;
+                };
+                const auto inspect_descendants = [&](const auto& self,
+                                                     const core::SceneNode& parent) -> DescendantState {
+                    DescendantState result;
+                    for (const core::NodeId child_id : parent.children) {
+                        const auto* const child = scene.getNodeById(child_id);
+                        if (!child)
+                            continue;
+                        const auto nested = self(self, *child);
+                        result.has_camera |= nested.has_camera || child->type == core::NodeType::CAMERA ||
+                                             child->type == core::NodeType::CAMERA_GROUP;
+                        result.has_locked |= nested.has_locked || scene.isNodeEffectivelyLocked(child->id);
+                        result.has_sequence |= nested.has_sequence || child->type == core::NodeType::PLY_SEQUENCE;
+                    }
+                    return result;
+                };
+                const auto [has_camera, has_locked, has_sequence] = inspect_descendants(inspect_descendants, *node);
+                if (has_camera) {
+                    return std::unexpected(
+                        "Cannot bake a dataset transform while it contains cameras: camera extrinsics are not transformed by this operation");
+                }
+                if (has_locked)
+                    return std::unexpected("Cannot bake a dataset transform while it contains locked children");
+
+                std::vector<std::string> child_names;
+                for (const core::NodeId child_id : node->children) {
+                    const auto* const child = scene.getNodeById(child_id);
+                    if (!child || !has_bakeable_payload(*child) || scene.isNodeEffectivelyLocked(child->id))
+                        continue;
+
+                    if (child->model && child->model->get_max_sh_degree() > 3 &&
+                        has_significant_rotation(dataset_transform * child->local_transform.get())) {
+                        return std::unexpected("Cannot bake rotated SH degree > 3 splat node: " + child->name);
+                    }
+                    child_names.push_back(child->name);
+                }
+                if (child_names.empty() && !has_sequence)
+                    continue;
+
+                // A dataset with streaming descendants needs transform-only history
+                // for the container, plus payload history for the splats actually baked.
+                auto& container_names = has_sequence ? dataset_transform_names : bake_names;
+                if (std::ranges::find(container_names, name) == container_names.end())
+                    container_names.push_back(name);
+                for (const auto& child_name : child_names) {
+                    if (std::ranges::find(bake_names, child_name) == bake_names.end())
+                        bake_names.push_back(child_name);
+                }
+                continue;
+            }
+
+            if (node->type == core::NodeType::PLY_SEQUENCE) {
+                if (is_identity_transform(node->local_transform.get()) || node->children.empty())
+                    continue;
+                for (const auto child_id : node->children) {
+                    if (scene.isNodeEffectivelyLocked(child_id))
+                        return std::unexpected("Cannot bake a PLY sequence transform while it contains locked frames");
+                }
+                if (std::ranges::find(sequence_names, name) == sequence_names.end())
+                    sequence_names.push_back(name);
+                continue;
+            }
+
+            if (!has_bakeable_payload(*node))
                 continue;
 
             const glm::mat4 local_transform = node->local_transform.get();
@@ -1236,26 +1450,113 @@ namespace lfs::vis::cap {
                 bake_names.push_back(name);
         }
 
-        if (bake_names.empty())
+        // Parent transforms must be applied before selected descendants so a
+        // selection order such as [Model, Dataset] still bakes both transforms.
+        const auto depth = [&](const std::string& name) {
+            size_t value = 0;
+            const auto* node = scene.getNode(name);
+            while (node && node->parent_id != core::NULL_NODE) {
+                ++value;
+                node = scene.getNodeById(node->parent_id);
+            }
+            return value;
+        };
+        std::ranges::stable_sort(bake_names, {}, depth);
+        std::ranges::stable_sort(dataset_transform_names, {}, depth);
+
+        // Container transforms are pushed down before their children are baked.
+        // Validate temporal payloads first so a mixed selection cannot be applied partially.
+        for (const auto& name : bake_names) {
+            const auto* node = scene.getNode(name);
+            if (!node->model || !node->model->has_temporal_motion())
+                continue;
+            glm::mat4 transform = node->local_transform.get();
+            for (auto parent_id = node->parent_id; parent_id != core::NULL_NODE;) {
+                const auto* parent = scene.getNodeById(parent_id);
+                if (!parent ||
+                    (std::ranges::find(bake_names, parent->name) == bake_names.end() &&
+                     std::ranges::find(dataset_transform_names, parent->name) == dataset_transform_names.end()))
+                    break;
+                transform = parent->local_transform.get() * transform;
+                parent_id = parent->parent_id;
+            }
+            if (!core::supports_temporal_splat_transform(transform))
+                return std::unexpected("Cannot bake non-uniform or reflected scale into temporal motion: " + name);
+        }
+
+        if (bake_names.empty() && sequence_names.empty() && dataset_transform_names.empty())
             return std::unexpected("No bakeable node transforms selected");
 
+        const auto transfer_container_transforms = [&](const std::vector<std::string>& names) {
+            auto transform_names = names;
+            for (const auto& name : names) {
+                for (const auto id : scene.getNode(name)->children) {
+                    if (const auto* child = scene.getNodeById(id))
+                        transform_names.push_back(child->name);
+                }
+            }
+            auto entry = std::make_unique<op::SceneSnapshot>(scene_manager, std::string(undo_label));
+            entry->captureTransforms(transform_names);
+            for (const auto& name : names) {
+                const auto* node = scene.getNode(name);
+                preserve_child_world_transforms(scene_manager, *node, node->local_transform.get());
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+            }
+            entry->captureAfter();
+            op::pushSceneSnapshotIfChanged(std::move(entry));
+        };
+
+        std::optional<op::TransactionGuard> transaction;
+        if (!bake_names.empty() || (!dataset_transform_names.empty() && !sequence_names.empty()))
+            transaction.emplace(std::string(undo_label));
+
+        if (!dataset_transform_names.empty())
+            transfer_container_transforms(dataset_transform_names);
+
+        const bool bakes_sequence_frame = std::ranges::any_of(bake_names, [&](const std::string& name) {
+            for (const auto* parent = scene.getNodeById(scene.getNode(name)->parent_id);
+                 parent; parent = scene.getNodeById(parent->parent_id)) {
+                if (parent->type == core::NodeType::PLY_SEQUENCE)
+                    return true;
+            }
+            return false;
+        });
         const op::SceneGraphCaptureOptions history_options{
             .mode = op::SceneGraphCaptureMode::FULL,
             .include_selected_nodes = true,
             .include_scene_context = false,
+            .scoped_topology = !sequence_names.empty() || !dataset_transform_names.empty() || bakes_sequence_frame,
+            .preserve_stream_frame_visibility = bakes_sequence_frame,
         };
-        auto before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+        op::SceneGraphStateSnapshot before;
+        if (!bake_names.empty())
+            before = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
 
+        const auto record_bake_history = [&] {
+            scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                scene_manager, std::string(undo_label), std::move(before), std::move(after)));
+        };
+
+        size_t baked_count = dataset_transform_names.size();
         for (const auto& name : bake_names) {
             auto* const node = scene.getMutableNode(name);
             if (!node)
                 continue;
 
             const glm::mat4 local_transform = node->local_transform.get();
+            if (node->type == core::NodeType::DATASET) {
+                // Children are baked in later iterations, after their local transforms include this one.
+                preserve_child_world_transforms(scene_manager, *node, local_transform);
+                scene_manager.setNodeTransform(name, glm::mat4(1.0f));
+                continue;
+            }
             if (node->model) {
                 if (auto result = bakeSplatTransformPreservingStorage(*node->model, local_transform); !result) {
-                    // Earlier nodes, or part of this one, may already hold baked values.
-                    scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+                    // Undo baked payloads before undoing any container transforms.
+                    record_bake_history();
+                    transaction->rollback();
                     return std::unexpected(std::string(result.error().user_message()));
                 }
             } else if (node->point_cloud) {
@@ -1265,22 +1566,25 @@ namespace lfs::vis::cap {
             } else {
                 continue;
             }
+            ++baked_count;
             scene.markPayloadDiverged(node->id);
 
             preserve_child_world_transforms(scene_manager, *node, local_transform);
             scene_manager.setNodeTransform(name, glm::mat4(1.0f));
         }
 
-        scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+        if (!bake_names.empty())
+            record_bake_history();
 
-        auto after = op::SceneGraphPatchEntry::captureState(scene_manager, bake_names, history_options);
-        op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
-            scene_manager,
-            std::string(undo_label),
-            std::move(before),
-            std::move(after)));
+        if (!sequence_names.empty()) {
+            // Undo only the transforms. Frame residency and visibility belong to the player.
+            transfer_container_transforms(sequence_names);
+            baked_count += sequence_names.size();
+        }
 
-        return bake_names.size();
+        if (transaction)
+            transaction->commit();
+        return baked_count;
     }
 
     std::expected<void, std::string> writeGaussianField(SceneManager& scene_manager,
@@ -1503,7 +1807,8 @@ namespace lfs::vis::cap {
 
     std::expected<core::NodeId, std::string> ensureCropBox(SceneManager& scene_manager,
                                                            RenderingManager* rendering_manager,
-                                                           const core::NodeId parent_id) {
+                                                           const core::NodeId parent_id,
+                                                           const core::CropRole role) {
         auto& scene = scene_manager.getScene();
         const auto* const parent = scene.getNodeById(parent_id);
         if (!parent)
@@ -1512,11 +1817,14 @@ namespace lfs::vis::cap {
         if (parent->type != core::NodeType::SPLAT && parent->type != core::NodeType::POINTCLOUD)
             return std::unexpected("Crop boxes can only be attached to splat or pointcloud nodes");
 
-        if (const core::NodeId existing = scene.getCropBoxForSplat(parent_id); existing != core::NULL_NODE) {
+        if (const core::NodeId existing = scene.getCropForRole(parent_id, role, core::NodeType::CROPBOX);
+            existing != core::NULL_NODE) {
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing, scene.getEllipsoidForSplat(parent_id), CropVolumeShape::Box);
+                scene_manager, rendering_manager, existing,
+                scene.getCropForRole(parent_id, role, core::NodeType::ELLIPSOID), CropVolumeShape::Box);
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing, scene.getCropPolygonForSplat(parent_id), CropVolumeShape::Box);
+                scene_manager, rendering_manager, existing,
+                scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON), CropVolumeShape::Box);
             if (rendering_manager) {
                 auto settings = rendering_manager->getSettings();
                 if (const auto* node = scene.getNodeById(existing)) {
@@ -1530,24 +1838,23 @@ namespace lfs::vis::cap {
             return existing;
         }
 
-        if (const core::NodeId existing_ellipsoid = scene.getEllipsoidForSplat(parent_id);
+        if (const core::NodeId existing_ellipsoid = scene.getCropForRole(parent_id, role, core::NodeType::ELLIPSOID);
             existing_ellipsoid != core::NULL_NODE) {
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing_ellipsoid, scene.getCropPolygonForSplat(parent_id),
-                CropVolumeShape::Ellipsoid);
+                scene_manager, rendering_manager, existing_ellipsoid,
+                scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON), CropVolumeShape::Ellipsoid);
             return convert_crop_volume_in_place(scene_manager, rendering_manager, existing_ellipsoid, CropVolumeShape::Box);
         }
 
-        const vis::op::SceneGraphCaptureOptions history_options{
-            .mode = vis::op::SceneGraphCaptureMode::FULL,
-            .include_selected_nodes = false,
-            .include_scene_context = false,
-        };
-        const auto replaced_polygon = replace_crop_polygon_names(scene, parent_id);
-        auto history_before = vis::op::SceneGraphPatchEntry::captureState(scene_manager, replaced_polygon, history_options);
+        if (const auto* const polygon = scene.getNodeById(scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON));
+            polygon && polygon->crop_polygon && keeps_node_across_shapes(scene, *polygon))
+            return reshape_crop_polygon(scene_manager, rendering_manager, *polygon, CropVolumeShape::Box);
+
+        const auto replaced_polygon = replace_crop_polygon_names(scene, parent_id, role);
+        auto history_before = capture_crop_volume_owner(scene_manager, parent_id, replaced_polygon);
         remove_crop_volumes(scene, rendering_manager, replaced_polygon);
-        const std::string cropbox_name = parent->name + "_cropbox";
-        const core::NodeId cropbox_id = scene.addCropBox(cropbox_name, parent_id);
+        const std::string cropbox_name = crop_volume_name(scene, *parent, role, "_cropbox");
+        const core::NodeId cropbox_id = scene.addCropBox(cropbox_name, parent_id, role);
         if (cropbox_id == core::NULL_NODE)
             return std::unexpected("Failed to create crop box for node: " + parent->name);
         const auto* const cropbox_node = scene.getNodeById(cropbox_id);
@@ -1586,7 +1893,7 @@ namespace lfs::vis::cap {
             scene_manager,
             "Add Crop Box",
             std::move(history_before),
-            vis::op::SceneGraphPatchEntry::captureState(scene_manager, {created_cropbox_name}, history_options)));
+            capture_crop_volume_owner(scene_manager, parent_id, {created_cropbox_name})));
 
         return cropbox_id;
     }
@@ -1711,7 +2018,8 @@ namespace lfs::vis::cap {
         bool use_before = cropbox_node->cropbox->enabled;
 
         const glm::vec3 center = (min_bounds + max_bounds) * 0.5f;
-        const glm::vec3 half_size = (max_bounds - min_bounds) * 0.5f;
+        // A planar cloud has no thickness; a box without one holds none of its points.
+        const glm::vec3 half_size = glm::max((max_bounds - min_bounds) * 0.5f, glm::vec3(kCropVolumeMinExtent));
 
         auto updated_data = before_data;
         updated_data.min = -half_size;
@@ -1852,7 +2160,8 @@ namespace lfs::vis::cap {
 
     std::expected<core::NodeId, std::string> ensureEllipsoid(SceneManager& scene_manager,
                                                              RenderingManager* rendering_manager,
-                                                             const core::NodeId parent_id) {
+                                                             const core::NodeId parent_id,
+                                                             const core::CropRole role) {
         constexpr float CIRCUMSCRIBE_FACTOR = 1.732050808f; // sqrt(3)
 
         auto& scene = scene_manager.getScene();
@@ -1863,11 +2172,14 @@ namespace lfs::vis::cap {
         if (parent->type != core::NodeType::SPLAT && parent->type != core::NodeType::POINTCLOUD)
             return std::unexpected("Ellipsoids can only be attached to splat or pointcloud nodes");
 
-        if (const core::NodeId existing = scene.getEllipsoidForSplat(parent_id); existing != core::NULL_NODE) {
+        if (const core::NodeId existing = scene.getCropForRole(parent_id, role, core::NodeType::ELLIPSOID);
+            existing != core::NULL_NODE) {
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing, scene.getCropBoxForSplat(parent_id), CropVolumeShape::Ellipsoid);
+                scene_manager, rendering_manager, existing,
+                scene.getCropForRole(parent_id, role, core::NodeType::CROPBOX), CropVolumeShape::Ellipsoid);
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing, scene.getCropPolygonForSplat(parent_id), CropVolumeShape::Ellipsoid);
+                scene_manager, rendering_manager, existing,
+                scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON), CropVolumeShape::Ellipsoid);
             if (rendering_manager) {
                 auto settings = rendering_manager->getSettings();
                 if (const auto* node = scene.getNodeById(existing)) {
@@ -1881,24 +2193,27 @@ namespace lfs::vis::cap {
             return existing;
         }
 
-        if (const core::NodeId existing_cropbox = scene.getCropBoxForSplat(parent_id);
+        // An ellipsoid ROI from an older project stays; a new one would be ignored by training.
+        if (rejectsRoiEllipsoid(scene, parent, role))
+            return std::unexpected("The training ROI is a box or a polygon; use the Crop for an ellipsoid");
+
+        if (const core::NodeId existing_cropbox = scene.getCropForRole(parent_id, role, core::NodeType::CROPBOX);
             existing_cropbox != core::NULL_NODE) {
             remove_opposite_crop_volume_if_present(
-                scene_manager, rendering_manager, existing_cropbox, scene.getCropPolygonForSplat(parent_id),
-                CropVolumeShape::Box);
+                scene_manager, rendering_manager, existing_cropbox,
+                scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON), CropVolumeShape::Box);
             return convert_crop_volume_in_place(scene_manager, rendering_manager, existing_cropbox, CropVolumeShape::Ellipsoid);
         }
 
-        const vis::op::SceneGraphCaptureOptions history_options{
-            .mode = vis::op::SceneGraphCaptureMode::FULL,
-            .include_selected_nodes = false,
-            .include_scene_context = false,
-        };
-        const auto replaced_polygon = replace_crop_polygon_names(scene, parent_id);
-        auto history_before = vis::op::SceneGraphPatchEntry::captureState(scene_manager, replaced_polygon, history_options);
+        if (const auto* const polygon = scene.getNodeById(scene.getCropForRole(parent_id, role, core::NodeType::CROP_POLYGON));
+            polygon && polygon->crop_polygon && keeps_node_across_shapes(scene, *polygon))
+            return reshape_crop_polygon(scene_manager, rendering_manager, *polygon, CropVolumeShape::Ellipsoid);
+
+        const auto replaced_polygon = replace_crop_polygon_names(scene, parent_id, role);
+        auto history_before = capture_crop_volume_owner(scene_manager, parent_id, replaced_polygon);
         remove_crop_volumes(scene, rendering_manager, replaced_polygon);
-        const std::string ellipsoid_name = parent->name + "_ellipsoid";
-        const core::NodeId ellipsoid_id = scene.addEllipsoid(ellipsoid_name, parent_id);
+        const std::string ellipsoid_name = crop_volume_name(scene, *parent, role, "_ellipsoid");
+        const core::NodeId ellipsoid_id = scene.addEllipsoid(ellipsoid_name, parent_id, role);
         if (ellipsoid_id == core::NULL_NODE)
             return std::unexpected("Failed to create ellipsoid for node: " + parent->name);
         const auto* const ellipsoid_node = scene.getNodeById(ellipsoid_id);
@@ -1945,7 +2260,7 @@ namespace lfs::vis::cap {
             scene_manager,
             "Add Ellipsoid",
             std::move(history_before),
-            vis::op::SceneGraphPatchEntry::captureState(scene_manager, {created_ellipsoid_name}, history_options)));
+            capture_crop_volume_owner(scene_manager, parent_id, {created_ellipsoid_name})));
         return ellipsoid_id;
     }
 
@@ -2235,26 +2550,32 @@ namespace lfs::vis::cap {
             return crop_polygon_error(lfs::ErrorCode::InvalidArgument,
                                       "The crop polygon outline or depth is degenerate");
 
-        std::vector<std::string> replaced;
-        for (const core::NodeId volume_id : {scene.getCropBoxForSplat(parent_id),
-                                             scene.getEllipsoidForSplat(parent_id),
-                                             scene.getCropPolygonForSplat(parent_id)}) {
+        // Only the volume of the same role is replaced; a point cloud's ROI and Crop are independent.
+        std::vector<const core::SceneNode*> same_role;
+        for (const core::NodeId volume_id : {scene.getCropForRole(parent_id, data.role, core::NodeType::CROPBOX),
+                                             scene.getCropForRole(parent_id, data.role, core::NodeType::ELLIPSOID),
+                                             scene.getCropForRole(parent_id, data.role, core::NodeType::CROP_POLYGON)}) {
             if (const auto* const volume = scene.getNodeById(volume_id))
-                replaced.push_back(volume->name);
+                same_role.push_back(volume);
         }
+        if (same_role.size() == 1 && keeps_node_across_shapes(scene, *same_role.front())) {
+            data.enabled = true;
+            return reshape_crop_volume(scene_manager, rendering_manager, same_role.front()->id, nullptr, nullptr,
+                                       std::make_unique<core::CropPolygonData>(std::move(data)), local_transform,
+                                       "Add Crop Polygon");
+        }
+        std::vector<std::string> replaced;
+        for (const auto* const volume : same_role)
+            replaced.push_back(volume->name);
 
-        const vis::op::SceneGraphCaptureOptions history_options{
-            .mode = vis::op::SceneGraphCaptureMode::FULL,
-            .include_selected_nodes = false,
-            .include_scene_context = false,
-        };
-        auto history_before = vis::op::SceneGraphPatchEntry::captureState(scene_manager, replaced, history_options);
+        auto history_before = capture_crop_volume_owner(scene_manager, parent_id, replaced);
         remove_crop_volumes(scene, rendering_manager, replaced);
 
         const std::string parent_name = parent->name;
+        const std::string polygon_name_base = crop_volume_name(scene, *parent, data.role, "_crop_polygon");
         data.enabled = true;
         const core::NodeId polygon_id =
-            scene.addCropPolygon(parent_name + "_crop_polygon", parent_id, std::move(data), local_transform);
+            scene.addCropPolygon(polygon_name_base, parent_id, std::move(data), local_transform);
         const auto* const polygon_node = scene.getNodeById(polygon_id);
         if (!polygon_node)
             return crop_polygon_error(lfs::ErrorCode::Internal, "Failed to create crop polygon for node: " + parent_name);
@@ -2278,7 +2599,7 @@ namespace lfs::vis::cap {
             scene_manager,
             "Add Crop Polygon",
             std::move(history_before),
-            vis::op::SceneGraphPatchEntry::captureState(scene_manager, {polygon_name}, history_options)));
+            capture_crop_volume_owner(scene_manager, parent_id, {polygon_name})));
         return polygon_id;
     }
 

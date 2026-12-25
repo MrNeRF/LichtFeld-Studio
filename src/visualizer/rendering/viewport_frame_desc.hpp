@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include "camera_optics.hpp"
 #include "render_target_id.hpp"
+#include "rendering/screen_overlay_renderer.hpp"
 #include "scene_temporal_resolve.hpp"
 #include "scene_upscaler_registry.hpp"
 #include "temporal_frame_tracker.hpp"
@@ -22,6 +24,8 @@ namespace lfs::vis {
         bool depth_is_ndc = false, flip_y = false;
         float near_plane = 0.1f, far_plane = 1000.0f;
         glm::vec2 uv_scale{1}, uv_clamp_max{1};
+        // View depth is signed and linear in normalized depth.
+        bool orthographic = false;
     };
     struct ViewportTemporalRequest {
         RenderTargetId target{};
@@ -67,10 +71,6 @@ namespace lfs::vis {
         // Bucketed image extent for padded output slots (defaults to size).
         glm::ivec2 scene_image_alloc_size{0, 0};
         bool scene_image_flip_y = false;
-        // Interactive resize deliberately keeps the last complete interop image
-        // until the render extent settles. Do not replace that binding with an
-        // incompletely prepared image during the deferral window.
-        bool preserve_scene_image_binding = false;
         SceneUpscalerBackend scene_upscaler = SceneUpscalerBackend::Native;
         bool scene_upscaler_mode_unsupported = false;
         std::optional<ViewportTemporalRequest> temporal;
@@ -94,6 +94,7 @@ namespace lfs::vis {
         float vignette_radius = 0.75f;
         float vignette_softness = 0.5f;
 
+        std::optional<lfs::rendering::SurfaceHoverOverlay> surface_hover;
         std::vector<ViewportOverlayVertex> overlay_triangles;
         std::vector<ViewportShapeOverlayVertex> shape_overlay_triangles;
         std::vector<ViewportShapeOverlayVertex> ui_shape_overlay_triangles;
@@ -101,6 +102,7 @@ namespace lfs::vis {
         std::uint32_t post_ui_overlay_vertex_count = 0;
         std::vector<ViewportPivotOverlay> pivot_overlays;
         std::vector<ViewportTexturedOverlay> textured_overlays;
+        std::vector<ViewportTexturedOverlayVertex> textured_mesh_vertices;
         // Textured overlays drawn in the UI phase (after ui_shape_overlay): screen-space
         // text and icons that must layer above overlay fills and gizmo shapes.
         std::vector<ViewportTexturedOverlay> ui_textured_overlays;
@@ -115,12 +117,16 @@ namespace lfs::vis {
         glm::mat4 mesh_view_projection{1.0f};
         glm::vec3 mesh_camera_position{0.0f};
         glm::vec3 mesh_camera_backward{0.0f, 0.0f, 1.0f};
+        bool mesh_orthographic = false;
         bool mesh_depth_view = false;
         float mesh_depth_view_min = 0.0f;
         float mesh_depth_view_max = 1.0f;
         bool mesh_depth_grayscale = false;
         std::vector<ViewportMeshDrawItem> mesh_items;
-        // A mesh capture is pending: keep the scene composite before overlays.
+        bool camera_effects_enabled = false;
+        CameraDepthOfField camera_dof;
+        // A capture is pending: keep the scene composite with meshes and camera
+        // effects before overlays.
         bool capture_scene = false;
         std::vector<ViewportMeshPanel> mesh_panels;
 

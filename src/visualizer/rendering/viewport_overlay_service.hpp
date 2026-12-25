@@ -163,8 +163,9 @@ namespace lfs::vis {
 
         void setCropbox(bool active, const glm::vec3& min, const glm::vec3& max,
                         const glm::mat4& world_transform, bool affects_render = true,
-                        int parent_node_index = -1) {
+                        int parent_node_index = -1, core::NodeId node_id = core::NULL_NODE) {
             cropbox_active_ = active;
+            cropbox_node_id_ = node_id;
             cropbox_affects_render_ = affects_render;
             cropbox_parent_node_index_ = parent_node_index;
             if (active) {
@@ -175,8 +176,10 @@ namespace lfs::vis {
         }
 
         void setEllipsoid(bool active, const glm::vec3& radii, const glm::mat4& world_transform,
-                          bool affects_render = true, int parent_node_index = -1) {
+                          bool affects_render = true, int parent_node_index = -1,
+                          core::NodeId node_id = core::NULL_NODE) {
             ellipsoid_active_ = active;
+            ellipsoid_node_id_ = node_id;
             ellipsoid_affects_render_ = affects_render;
             ellipsoid_parent_node_index_ = parent_node_index;
             if (active) {
@@ -190,6 +193,7 @@ namespace lfs::vis {
             if (!active) {
                 cropbox_affects_render_ = true;
                 cropbox_parent_node_index_ = -1;
+                cropbox_node_id_ = core::NULL_NODE;
             }
         }
         void setEllipsoidActive(bool active) {
@@ -197,6 +201,7 @@ namespace lfs::vis {
             if (!active) {
                 ellipsoid_affects_render_ = true;
                 ellipsoid_parent_node_index_ = -1;
+                ellipsoid_node_id_ = core::NULL_NODE;
             }
         }
         [[nodiscard]] GizmoState makeFrameGizmoState() const {
@@ -207,11 +212,13 @@ namespace lfs::vis {
                 .cropbox_transform = cropbox_transform_,
                 .cropbox_affects_render = cropbox_affects_render_,
                 .cropbox_parent_node_index = cropbox_parent_node_index_,
+                .cropbox_node_id = cropbox_node_id_,
                 .ellipsoid_active = ellipsoid_active_,
                 .ellipsoid_radii = ellipsoid_radii_,
                 .ellipsoid_transform = ellipsoid_transform_,
                 .ellipsoid_affects_render = ellipsoid_affects_render_,
                 .ellipsoid_parent_node_index = ellipsoid_parent_node_index_,
+                .ellipsoid_node_id = ellipsoid_node_id_,
             };
         }
 
@@ -255,8 +262,10 @@ namespace lfs::vis {
         bool ellipsoid_active_ = false;
         bool cropbox_affects_render_ = true;
         int cropbox_parent_node_index_ = -1;
+        core::NodeId cropbox_node_id_ = core::NULL_NODE;
         bool ellipsoid_affects_render_ = true;
         int ellipsoid_parent_node_index_ = -1;
+        core::NodeId ellipsoid_node_id_ = core::NULL_NODE;
         glm::vec3 cropbox_min_{0.0f};
         glm::vec3 cropbox_max_{0.0f};
         glm::mat4 cropbox_transform_{1.0f};

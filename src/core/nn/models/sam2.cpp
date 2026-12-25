@@ -9,6 +9,8 @@
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
+#include "core/tensor_execution.hpp"
+#include "model_ops.hpp"
 #include "nn_nvtx.hpp"
 
 #include <algorithm>
@@ -39,97 +41,6 @@ namespace lfs::core::nn::models {
 
         TensorShape shape_of(std::initializer_list<std::size_t> dims) {
             return TensorShape(std::vector<std::size_t>(dims));
-        }
-
-        void configure_nn_mempool() {
-            if (default_gpu_backend() != GpuBackend::CUDA)
-                return;
-#if LFS_HAS_CUDA && CUDART_VERSION >= 11020
-            int device = 0;
-            LFS_CUDA_CHECK(cudaGetDevice(&device));
-            cudaMemPool_t pool = nullptr;
-            LFS_CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device));
-            std::uint64_t zero = 0;
-            LFS_CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &zero));
-#endif
-        }
-
-        struct ArenaCloser {
-            ActivationArena& arena;
-            bool& trimmed;
-            ~ArenaCloser() {
-                arena.end();
-                if (!trimmed && arena.capacity() > 0) {
-                    configure_nn_mempool();
-                    trimmed = true;
-                }
-            }
-        };
-
-        void recapture(Tensor& slot, const Tensor& src) {
-            if (!slot.is_valid() || slot.dtype() != src.dtype() || slot.device() != src.device() ||
-                slot.numel() != src.numel()) {
-                slot = src.clone();
-                return;
-            }
-            if (gpu_backend_of(src) != GpuBackend::CUDA) {
-                slot.copy_from(src);
-                return;
-            }
-            slot.set_stream(src.stream());
-#if LFS_HAS_CUDA
-            if (src.bytes() > 0) {
-                LFS_CUDA_CHECK(cudaMemcpyAsync(slot.data_ptr(), src.data_ptr(), src.bytes(),
-                                               cudaMemcpyDeviceToDevice, src.stream()));
-            }
-#else
-            throw std::runtime_error("CUDA tensor recapture is unavailable in this build");
-#endif
-        }
-
-        Tensor concat_contiguous(const Tensor& a, const Tensor& b, int dim) {
-            LFS_ASSERT_MSG(a.is_valid() && b.is_valid(), "concat requires valid tensors");
-            LFS_ASSERT_MSG(a.dtype() == b.dtype() && a.device() == b.device(),
-                           "concat dtype/device mismatch");
-            LFS_ASSERT_MSG(a.ndim() == b.ndim() && a.ndim() >= 1, "concat rank mismatch");
-            if (dim < 0) {
-                dim += static_cast<int>(a.ndim());
-            }
-            LFS_ASSERT_MSG(dim >= 0 && dim < static_cast<int>(a.ndim()), "concat dim out of range");
-            std::size_t leading = 1;
-            std::vector<std::size_t> out_dims;
-            out_dims.reserve(a.ndim());
-            for (std::size_t i = 0; i < a.ndim(); ++i) {
-                if (static_cast<int>(i) == dim) {
-                    out_dims.push_back(a.shape()[i] + b.shape()[i]);
-                    continue;
-                }
-                LFS_ASSERT_MSG(a.shape()[i] == b.shape()[i], "concat tensors differ on a non-cat dim");
-                out_dims.push_back(a.shape()[i]);
-                if (static_cast<int>(i) < dim) {
-                    leading *= a.shape()[i];
-                }
-            }
-            LFS_ASSERT_MSG(leading == 1,
-                           "concat_contiguous requires unit leading dims (batch=1)");
-            if (gpu_backend_of(a) != GpuBackend::CUDA) {
-                return Tensor::cat({a, b}, dim);
-            }
-            auto a_c = a.contiguous();
-            auto b_c = b.contiguous();
-            auto out = Tensor::empty(TensorShape(out_dims), a_c.device(), a_c.dtype());
-            out.set_stream(a_c.stream());
-            const cudaStream_t stream = out.stream();
-#if LFS_HAS_CUDA
-            LFS_CUDA_CHECK(cudaMemcpyAsync(out.data_ptr(), a_c.data_ptr(), a_c.bytes(),
-                                           cudaMemcpyDeviceToDevice, stream));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(out.data_ptr()) + a_c.bytes(),
-                                           b_c.data_ptr(), b_c.bytes(), cudaMemcpyDeviceToDevice,
-                                           stream));
-#else
-            throw std::runtime_error("CUDA tensor concatenation is unavailable in this build");
-#endif
-            return out;
         }
 
         lfs::Error sam_error(const lfs::ErrorCode code, std::string detail) {
@@ -173,7 +84,7 @@ namespace lfs::core::nn::models {
             logits.dtype() != DataType::Float32 || logits.ndim() != 3 || !logits.size(0) ||
             logits.size(1) != kEmbed * 4 || logits.size(2) != kEmbed * 4)
             return sam_error(lfs::ErrorCode::InvalidArgument, "SAM2 mask postprocessing requires an encoded image and float32 decoder logits");
-        const core::CUDAStreamGuard stream_guard(image_embed_hold_.stream());
+        const core::CUDAStreamGuard stream_guard(image_stream_);
         return resize2d(logits.unsqueeze(1), orig_h_, orig_w_, ResizeMode::Bilinear,
                         CoordTransform::HalfPixel)
             .squeeze(1)
@@ -219,7 +130,7 @@ namespace lfs::core::nn::models {
         model.compute_ = dtype;
         model.encoder_compute_ = dtype;
         model.weights_ = std::move(*loaded);
-        configure_nn_mempool();
+        model_ops::release_unused_pool_memory();
         const std::array<const char*, 8> required = {
             "image_encoder.trunk.patch_embed.proj.weight",
             "image_encoder.trunk.pos_embed",
@@ -256,13 +167,17 @@ namespace lfs::core::nn::models {
 
     void Sam2::set_encoder_dtype(const DataType dtype) {
         LFS_ASSERT_MSG(dtype == DataType::Float16 || dtype == DataType::Float32, "SAM2 encoder dtype must be float16 or float32");
+        if (encoder_compute_ == dtype)
+            return;
         encoder_compute_ = dtype;
         encoder_weights_.clear();
         pos_embed_ = Tensor();
         if (dtype == compute_)
             return;
         for (const auto& [name, tensor] : weights_)
-            if (name.starts_with("image_encoder."))
+            if (name.starts_with("image_encoder.") ||
+                name.starts_with("sam_mask_decoder.conv_s0.") ||
+                name.starts_with("sam_mask_decoder.conv_s1."))
                 encoder_weights_.emplace(name, tensor.to(dtype));
     }
 
@@ -334,6 +249,12 @@ namespace lfs::core::nn::models {
         return max_pool2d_bhwc(x);
     }
 
+    Tensor Sam2::lin_conv1x1(const Tensor& bhwc, std::string_view weight, std::string_view bias) {
+        const auto& ww = w(weight);
+        auto w2d = ww.reshape(shape_of({ww.shape()[0], ww.shape()[1]}));
+        return linear(bhwc, w2d, &w(bias));
+    }
+
     Tensor Sam2::hiera_pos_embed(int token_h, int token_w, cudaStream_t stream) {
         NvtxRange nvtx("sam2/pos_embed");
         if (pos_embed_.is_valid() && pos_embed_h_ == token_h && pos_embed_w_ == token_w) {
@@ -372,6 +293,7 @@ namespace lfs::core::nn::models {
         char tag[32];
         std::snprintf(tag, sizeof(tag), "sam2/block%d", index);
         NvtxRange block_nvtx(tag);
+        const std::size_t block_mark = ActivationArena::current() ? ActivationArena::current()->mark() : 0;
         auto shortcut = x;
         auto xn = layer_norm(x, w(blk(index, "norm1.weight")), w(blk(index, "norm1.bias")),
                              kHieraEps);
@@ -424,6 +346,13 @@ namespace lfs::core::nn::models {
                      Activation::None, &shortcut);
         }
         auto y = xa;
+        if (auto* arena = ActivationArena::current()) {
+            ActivationArena::bind(nullptr);
+            model_ops::recapture(token_hold_, y);
+            ActivationArena::bind(arena);
+            arena->rewind(block_mark);
+            y = token_hold_;
+        }
         auto n2 = layer_norm(y, w(blk(index, "norm2.weight")), w(blk(index, "norm2.bias")),
                              kHieraEps);
         auto h = lin(n2, blk(index, "mlp.layers.0.weight"), blk(index, "mlp.layers.0.bias"),
@@ -433,7 +362,7 @@ namespace lfs::core::nn::models {
     }
 
     Tensor Sam2::two_way_attn(const Tensor& q_in, const Tensor& k_in, const Tensor& v_in,
-                              std::string_view prefix) {
+                              std::string_view prefix, const Tensor* residual) {
         auto q = lin(q_in, std::format("{}.q_proj.weight", prefix),
                      std::format("{}.q_proj.bias", prefix));
         auto k = lin(k_in, std::format("{}.k_proj.weight", prefix),
@@ -459,7 +388,7 @@ namespace lfs::core::nn::models {
                       .contiguous();
         auto ctx = merge_heads(attention(qh, kh, vh));
         return lin(ctx, std::format("{}.out_proj.weight", prefix),
-                   std::format("{}.out_proj.bias", prefix));
+                   std::format("{}.out_proj.bias", prefix), Activation::None, residual);
     }
 
     std::pair<Tensor, Tensor> Sam2::two_way_block(const Tensor& queries, const Tensor& keys,
@@ -467,12 +396,10 @@ namespace lfs::core::nn::models {
                                                   int layer) {
         Tensor qy = queries;
         if (layer == 0) {
-            auto attn = two_way_attn(qy, qy, qy, dec_layer(layer, "self_attn"));
-            qy = attn;
+            qy = two_way_attn(qy, qy, qy, dec_layer(layer, "self_attn"));
         } else {
             auto q = qy.add(query_pe);
-            auto attn = two_way_attn(q, q, qy, dec_layer(layer, "self_attn"));
-            qy = qy.add(attn);
+            qy = two_way_attn(q, q, qy, dec_layer(layer, "self_attn"), &qy);
         }
         qy = layer_norm(qy, w(dec_layer(layer, "norm1.weight")), w(dec_layer(layer, "norm1.bias")),
                         kDecLnEps);
@@ -480,14 +407,12 @@ namespace lfs::core::nn::models {
         {
             auto q = qy.add(query_pe);
             auto k = keys.add(key_pe);
-            auto attn = two_way_attn(q, k, keys, dec_layer(layer, "cross_attn_token_to_image"));
-            qy = qy.add(attn);
+            qy = two_way_attn(q, k, keys, dec_layer(layer, "cross_attn_token_to_image"), &qy);
             qy = layer_norm(qy, w(dec_layer(layer, "norm2.weight")), w(dec_layer(layer, "norm2.bias")),
                             kDecLnEps);
         }
         {
-            auto mlp_out = mlp(qy, dec_layer(layer, "mlp"), 2, Activation::Relu, false);
-            qy = qy.add(mlp_out);
+            qy = mlp(qy, dec_layer(layer, "mlp"), 2, Activation::Relu, false, &qy);
             qy = layer_norm(qy, w(dec_layer(layer, "norm3.weight")), w(dec_layer(layer, "norm3.bias")),
                             kDecLnEps);
         }
@@ -495,15 +420,14 @@ namespace lfs::core::nn::models {
         {
             auto q = qy.add(query_pe);
             auto k = ky.add(key_pe);
-            auto attn = two_way_attn(k, q, qy, dec_layer(layer, "cross_attn_image_to_token"));
-            ky = ky.add(attn);
+            ky = two_way_attn(k, q, qy, dec_layer(layer, "cross_attn_image_to_token"), &ky);
             ky = layer_norm(ky, w(dec_layer(layer, "norm4.weight")), w(dec_layer(layer, "norm4.bias")),
                             kDecLnEps);
         }
         return {std::move(qy), std::move(ky)};
     }
 
-    std::pair<Tensor, Tensor> Sam2::two_way_transformer(const Tensor& image, const Tensor& image_pe,
+    std::pair<Tensor, Tensor> Sam2::two_way_transformer(const Tensor& image, const Tensor& image_pe_seq,
                                                         const Tensor& tokens) {
         NvtxRange nvtx("sam2/transformer");
         const int b = static_cast<int>(image.shape()[0]);
@@ -514,11 +438,7 @@ namespace lfs::core::nn::models {
                                             static_cast<std::size_t>(h) * static_cast<std::size_t>(ww)}))
                         .permute({0, 2, 1})
                         .contiguous();
-        auto key_pe = image_pe
-                          .reshape(shape_of({static_cast<std::size_t>(b), static_cast<std::size_t>(c),
-                                             static_cast<std::size_t>(h) * static_cast<std::size_t>(ww)}))
-                          .permute({0, 2, 1})
-                          .contiguous();
+        const auto& key_pe = image_pe_seq;
         auto queries = tokens;
         for (int layer = 0; layer < kDecDepth; ++layer) {
             auto out = two_way_block(queries, keys, tokens, key_pe, layer);
@@ -527,23 +447,27 @@ namespace lfs::core::nn::models {
         }
         auto q = queries.add(tokens);
         auto k = keys.add(key_pe);
-        auto attn = two_way_attn(q, k, keys, "sam_mask_decoder.transformer.final_attn_token_to_image");
-        queries = queries.add(attn);
+        queries = two_way_attn(q, k, keys, "sam_mask_decoder.transformer.final_attn_token_to_image", &queries);
         queries = layer_norm(queries, w("sam_mask_decoder.transformer.norm_final_attn.weight"),
                              w("sam_mask_decoder.transformer.norm_final_attn.bias"), kDecLnEps);
         return {std::move(queries), std::move(keys)};
     }
 
     Tensor Sam2::mlp(const Tensor& x, std::string_view prefix, int n_layers, Activation hidden_act,
-                     bool sigmoid_out) {
+                     bool sigmoid_out, const Tensor* residual) {
         Tensor y = x;
         for (int i = 0; i < n_layers; ++i) {
             const bool last = i + 1 == n_layers;
             y = lin(y, std::format("{}.layers.{}.weight", prefix, i),
-                    std::format("{}.layers.{}.bias", prefix, i), last ? Activation::None : hidden_act);
+                    std::format("{}.layers.{}.bias", prefix, i),
+                    last ? Activation::None : hidden_act,
+                    (last && !sigmoid_out) ? residual : nullptr);
         }
         if (sigmoid_out) {
             y = sigmoid(y);
+            if (residual) {
+                y = y.add(*residual);
+            }
         }
         return y;
     }
@@ -574,23 +498,23 @@ namespace lfs::core::nn::models {
                            .to(device_, getCurrentCUDAStream());
         coord_t = as_compute(std::move(coord_t), compute_);
         auto pe = fourier_pe(coord_t, w("sam_prompt_encoder.pe_layer.positional_encoding_gaussian_matrix"));
-        Tensor packed;
+        std::vector<Tensor> rows;
+        rows.reserve(static_cast<std::size_t>(n));
         for (int i = 0; i < n; ++i) {
-            auto row = pe.slice(1, static_cast<std::size_t>(i), static_cast<std::size_t>(i + 1))
-                           .contiguous();
             const int label = all[static_cast<std::size_t>(i)].label;
             if (label == -1) {
-                row = w("sam_prompt_encoder.not_a_point_embed.weight")
-                          .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
+                rows.push_back(w("sam_prompt_encoder.not_a_point_embed.weight")
+                                   .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)})));
             } else {
                 LFS_ASSERT_MSG(label >= 0 && label <= 3, "point label must be -1 or 0..3");
+                auto row = pe.slice(1, static_cast<std::size_t>(i), static_cast<std::size_t>(i + 1))
+                               .contiguous();
                 auto emb = w(std::format("sam_prompt_encoder.point_embeddings.{}.weight", label))
                                .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
-                row = row.add(emb);
+                rows.push_back(row.add(emb));
             }
-            packed = packed.is_valid() ? concat_contiguous(packed, row, 1) : std::move(row);
         }
-        return packed;
+        return Tensor::cat(rows, 1);
     }
 
     lfs::Result<void> Sam2::set_image(const Tensor& image) {
@@ -615,7 +539,7 @@ namespace lfs::core::nn::models {
             LFS_ASSERT_MSG(mask_logits->ndim() == 4 && mask_logits->size(0) == 1 && mask_logits->size(1) == 1 &&
                                mask_logits->size(2) == 256 && mask_logits->size(3) == 256,
                            "SAM2 mask prompts are 1 x 1 x 256 x 256 logits");
-            const auto prompt = mask_logits->to(compute_);
+            const auto prompt = mask_logits->dtype() == compute_ ? *mask_logits : mask_logits->to(compute_);
             return run_decoder(points, box, multimask, nullptr, false, &prompt, output);
         }
         return run_decoder(points, box, multimask, nullptr, false, nullptr, output);
@@ -657,6 +581,7 @@ namespace lfs::core::nn::models {
             return lfs::Result<void>::failure(sam_error(lfs::ErrorCode::InvalidArgument, "Image and model weights must use the same GPU backend"));
         GpuBackendScope backend_scope(*gpu_backend_of(image));
         const cudaStream_t fwd_stream = image.stream();
+        image_stream_ = fwd_stream;
         lfs::core::CUDAStreamGuard stream_guard(fwd_stream);
         if (!weights_on_stream_) {
             for (auto& [name, tensor] : weights_) {
@@ -675,8 +600,8 @@ namespace lfs::core::nn::models {
         }
         ActivationArenaGuard arena_guard(arena_);
         arena_.begin(fwd_stream);
-        ArenaCloser arena_closer{arena_, mempool_trimmed_};
-        StageProfile profile(fwd_stream, default_gpu_backend() == GpuBackend::CUDA);
+        const model_ops::ArenaCloser arena_closer{arena_, mempool_trimmed_};
+        StageProfile profile(fwd_stream, TensorExecutionTarget::current().backend() == GpuBackend::CUDA);
 
         Tensor img;
         {
@@ -688,8 +613,7 @@ namespace lfs::core::nn::models {
             }
             img = video ? resize2d_pil(img, kImage, kImage)
                         : resize2d_bilinear_antialiased(img, kImage, kImage);
-            img = img.sub(mean_).div(std_);
-            img = as_compute(std::move(img), encoder_compute_);
+            img = model_ops::normalize_rgb(img, mean_, std_, encoder_compute_);
         }
         struct EncodingScope {
             bool& flag;
@@ -720,8 +644,13 @@ namespace lfs::core::nn::models {
             const int th = static_cast<int>(x.shape()[1]);
             const int tw = static_cast<int>(x.shape()[2]);
             auto pe = hiera_pos_embed(th, tw, img.stream());
-            x = x.add(pe);
+            x = x.add(pe).contiguous();
         }
+        ActivationArena::bind(nullptr);
+        model_ops::recapture(token_hold_, x);
+        ActivationArena::bind(&arena_);
+        arena_.rewind(0);
+        x = token_hold_;
 
         std::array<Tensor, 4> stages{};
         int stage_i = 0;
@@ -735,63 +664,69 @@ namespace lfs::core::nn::models {
                 capture_tap(taps->blocks[static_cast<std::size_t>(i)], x);
             }
             if (i == kStageEnds[static_cast<std::size_t>(stage_i)]) {
-                auto nchw = x.permute({0, 3, 1, 2}).contiguous();
+                // Keep stages in BHWC so FPN 1x1 convs and conv_s0/s1 hit aligned NT GEMM
+                // and skip transposing 256x256x112 and 128x128x224 feature maps to NCHW.
                 if (taps) {
-                    capture_tap(taps->trunk_stage[static_cast<std::size_t>(stage_i)], nchw);
+                    capture_tap(taps->trunk_stage[static_cast<std::size_t>(stage_i)], x.permute({0, 3, 1, 2}).contiguous());
                 }
                 ActivationArena::bind(nullptr);
-                recapture(stage_hold_[static_cast<std::size_t>(stage_i)], nchw);
+                model_ops::recapture(stage_hold_[static_cast<std::size_t>(stage_i)], x);
                 ActivationArena::bind(&arena_);
                 stages[static_cast<std::size_t>(stage_i)] = stage_hold_[static_cast<std::size_t>(stage_i)];
                 ++stage_i;
             }
             ActivationArena::bind(nullptr);
-            recapture(token_hold_, x);
+            model_ops::recapture(token_hold_, x);
             ActivationArena::bind(&arena_);
             arena_.rewind(block_mark);
             x = token_hold_;
         }
 
-        std::array<Tensor, 4> fpn{};
-        {
-            NvtxRange nvtx("sam2/fpn");
-            profile.mark("fpn");
-            Tensor prev;
-            const int n = 3;
-            for (int i = n; i >= 0; --i) {
-                auto lateral = conv1x1(stages[static_cast<std::size_t>(i)],
-                                       std::format("image_encoder.neck.convs.{}.conv.weight", n - i),
-                                       std::format("image_encoder.neck.convs.{}.conv.bias", n - i));
-                if ((i == 2 || i == 3) && prev.is_valid()) {
-                    const int oh = static_cast<int>(prev.shape()[2]) * 2;
-                    const int ow = static_cast<int>(prev.shape()[3]) * 2;
-                    auto up = resize2d(prev, oh, ow, ResizeMode::Nearest, CoordTransform::Asymmetric);
-                    prev = lateral.add(up);
-                } else {
-                    prev = std::move(lateral);
-                }
-                fpn[static_cast<std::size_t>(i)] = prev;
-            }
-            for (auto& level : fpn)
-                level = as_compute(std::move(level), compute_);
-        }
-        if (taps) {
-            capture_tap(taps->fpn[0], fpn[0]);
-            capture_tap(taps->fpn[1], fpn[1]);
-            capture_tap(taps->fpn[2], fpn[2]);
-        }
-
+        Tensor fpn2;
         Tensor hr0;
         Tensor hr1;
         Tensor embed;
         {
-            NvtxRange nvtx("sam2/neck_proj");
-            profile.mark("neck_proj");
-            hr0 = conv1x1(fpn[0], "sam_mask_decoder.conv_s0.weight", "sam_mask_decoder.conv_s0.bias");
-            hr1 = conv1x1(fpn[1], "sam_mask_decoder.conv_s1.weight", "sam_mask_decoder.conv_s1.bias");
-            auto nme = w("no_mem_embed").reshape(shape_of({1, static_cast<std::size_t>(kDim), 1, 1}));
-            nme = nme.expand(fpn[2].shape()).contiguous();
-            embed = fpn[2].add(nme);
+            NvtxRange nvtx("sam2/fpn_neck");
+            profile.mark("fpn_neck");
+            // Top-down fusion only connects stage 3 (32x32) -> stage 2 (64x64).
+            auto lat3 = lin_conv1x1(stages[3], "image_encoder.neck.convs.0.conv.weight",
+                                    "image_encoder.neck.convs.0.conv.bias")
+                            .permute({0, 3, 1, 2})
+                            .contiguous();
+            auto lat2 = lin_conv1x1(stages[2], "image_encoder.neck.convs.1.conv.weight",
+                                    "image_encoder.neck.convs.1.conv.bias")
+                            .permute({0, 3, 1, 2})
+                            .contiguous();
+            const int oh = static_cast<int>(lat3.shape()[2]) * 2;
+            const int ow = static_cast<int>(lat3.shape()[3]) * 2;
+            fpn2 = lat2.add(resize2d(lat3, oh, ow, ResizeMode::Nearest, CoordTransform::Asymmetric));
+
+            auto lat1 = lin_conv1x1(stages[1], "image_encoder.neck.convs.2.conv.weight",
+                                    "image_encoder.neck.convs.2.conv.bias");
+            hr1 = lin_conv1x1(lat1, "sam_mask_decoder.conv_s1.weight", "sam_mask_decoder.conv_s1.bias")
+                      .permute({0, 3, 1, 2})
+                      .contiguous();
+
+            auto lat0 = lin_conv1x1(stages[0], "image_encoder.neck.convs.3.conv.weight",
+                                    "image_encoder.neck.convs.3.conv.bias");
+            hr0 = lin_conv1x1(lat0, "sam_mask_decoder.conv_s0.weight", "sam_mask_decoder.conv_s0.bias")
+                      .permute({0, 3, 1, 2})
+                      .contiguous();
+
+            if (taps) {
+                capture_tap(taps->fpn[0], lat0.permute({0, 3, 1, 2}).contiguous());
+                capture_tap(taps->fpn[1], lat1.permute({0, 3, 1, 2}).contiguous());
+                capture_tap(taps->fpn[2], fpn2);
+            }
+
+            fpn2 = as_compute(std::move(fpn2), compute_);
+            hr1 = as_compute(std::move(hr1), compute_);
+            hr0 = as_compute(std::move(hr0), compute_);
+            if (!video) {
+                auto nme = w("no_mem_embed").reshape(shape_of({1, static_cast<std::size_t>(kDim), 1, 1}));
+                embed = fpn2.add(nme);
+            }
         }
         if (taps) {
             capture_tap(taps->high_res_feats0, hr0);
@@ -803,7 +738,12 @@ namespace lfs::core::nn::models {
             ActivationArena::bind(nullptr);
             dense_pe_ = fourier_pe_grid(
                 kEmbed, kEmbed, w("sam_prompt_encoder.pe_layer.positional_encoding_gaussian_matrix"),
-                compute_, device_, img.stream());
+                compute_, device_, fwd_stream);
+            dense_pe_seq_ = dense_pe_
+                                .reshape(shape_of({1, static_cast<std::size_t>(kDim),
+                                                   static_cast<std::size_t>(kEmbed) * static_cast<std::size_t>(kEmbed)}))
+                                .permute({0, 2, 1})
+                                .contiguous();
             ActivationArena::bind(&arena_);
         }
         if (taps) {
@@ -812,11 +752,13 @@ namespace lfs::core::nn::models {
 
         {
             ActivationArena::bind(nullptr);
-            if (video)
-                recapture(raw_image_embed_, fpn[2]);
-            recapture(image_embed_hold_, embed);
-            recapture(high_res0_hold_, hr0);
-            recapture(high_res1_hold_, hr1);
+            if (video) {
+                model_ops::recapture(raw_image_embed_, fpn2);
+            } else {
+                model_ops::recapture(image_embed_hold_, embed);
+            }
+            model_ops::recapture(high_res0_hold_, hr0);
+            model_ops::recapture(high_res1_hold_, hr1);
             ActivationArena::bind(&arena_);
         }
 
@@ -841,26 +783,45 @@ namespace lfs::core::nn::models {
         }
 
         NvtxRange forward_nvtx("sam2/predict");
-        GpuBackendScope backend_scope(*gpu_backend_of(image_embed_hold_));
-        const cudaStream_t fwd_stream = image_embed_hold_.stream();
+        const GpuBackendScope backend_scope(*gpu_backend_of(weights_.begin()->second));
+        const cudaStream_t fwd_stream = image_embed_hold_.is_valid() ? image_embed_hold_.stream() : image_stream_;
         lfs::core::CUDAStreamGuard stream_guard(fwd_stream);
         ActivationArenaGuard arena_guard(arena_);
         arena_.begin(fwd_stream);
-        ArenaCloser arena_closer{arena_, mempool_trimmed_};
-        StageProfile profile(fwd_stream, default_gpu_backend() == GpuBackend::CUDA);
+        const model_ops::ArenaCloser arena_closer{arena_, mempool_trimmed_};
+        StageProfile profile(fwd_stream, TensorExecutionTarget::current().backend() == GpuBackend::CUDA);
+
+        if (!base_tokens_.is_valid() || base_tokens_.dtype() != compute_) {
+            ActivationArena::bind(nullptr);
+            auto obj = w("sam_mask_decoder.obj_score_token.weight")
+                           .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
+            auto iou_tok = w("sam_mask_decoder.iou_token.weight")
+                               .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
+            auto mask_toks = w("sam_mask_decoder.mask_tokens.weight")
+                                 .reshape(shape_of({1, 4, static_cast<std::size_t>(kDim)}));
+            base_tokens_ = Tensor::cat({obj, iou_tok, mask_toks}, 1);
+            auto nap = w("sam_prompt_encoder.not_a_point_embed.weight")
+                           .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
+            video_sparse_ = Tensor::cat({nap, nap}, 1);
+            auto no_mask = w("sam_prompt_encoder.no_mask_embed.weight")
+                               .reshape(shape_of({1, static_cast<std::size_t>(kDim), 1, 1}));
+            no_mask_dense_ = no_mask
+                                 .expand(shape_of({1, static_cast<std::size_t>(kDim),
+                                                   static_cast<std::size_t>(kEmbed),
+                                                   static_cast<std::size_t>(kEmbed)}))
+                                 .contiguous();
+            ActivationArena::bind(&arena_);
+        }
+        base_tokens_.set_stream(fwd_stream);
+        video_sparse_.set_stream(fwd_stream);
+        no_mask_dense_.set_stream(fwd_stream);
+        dense_pe_seq_.set_stream(fwd_stream);
 
         Tensor sparse;
         Tensor dense;
         {
             profile.mark("prompt");
-            sparse = video ? encode_points({{0, 0, -1}}, std::nullopt) : encode_points(points, box);
-            auto no_mask = w("sam_prompt_encoder.no_mask_embed.weight")
-                               .reshape(shape_of({1, static_cast<std::size_t>(kDim), 1, 1}));
-            dense = no_mask
-                        .expand(shape_of({1, static_cast<std::size_t>(kDim),
-                                          static_cast<std::size_t>(kEmbed),
-                                          static_cast<std::size_t>(kEmbed)}))
-                        .contiguous();
+            sparse = video ? video_sparse_ : encode_points(points, box);
             if (mask_input) {
                 Conv2dParams downsample;
                 downsample.stride_h = downsample.stride_w = 2;
@@ -874,6 +835,8 @@ namespace lfs::core::nn::models {
                                            w("sam_prompt_encoder.mask_downscaling.4.bias"), kLn2dEps));
                 dense = conv1x1(dense, "sam_prompt_encoder.mask_downscaling.6.weight",
                                 "sam_prompt_encoder.mask_downscaling.6.bias");
+            } else {
+                dense = no_mask_dense_;
             }
         }
         if (taps) {
@@ -885,14 +848,7 @@ namespace lfs::core::nn::models {
         {
             NvtxRange nvtx("sam2/tokens");
             profile.mark("tokens");
-            auto obj = w("sam_mask_decoder.obj_score_token.weight")
-                           .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
-            auto iou = w("sam_mask_decoder.iou_token.weight")
-                           .reshape(shape_of({1, 1, static_cast<std::size_t>(kDim)}));
-            auto mask = w("sam_mask_decoder.mask_tokens.weight")
-                            .reshape(shape_of({1, 4, static_cast<std::size_t>(kDim)}));
-            tokens = concat_contiguous(concat_contiguous(obj, iou, 1), mask, 1);
-            tokens = concat_contiguous(tokens, sparse, 1);
+            tokens = model_ops::concat_contiguous(base_tokens_, sparse, 1);
         }
 
         Tensor hs;
@@ -900,7 +856,7 @@ namespace lfs::core::nn::models {
         {
             profile.mark("transformer");
             auto src = image_embed_hold_.add(dense);
-            auto tr = two_way_transformer(src, dense_pe_, tokens);
+            auto tr = two_way_transformer(src, dense_pe_seq_, tokens);
             hs = std::move(tr.first);
             src_tokens = std::move(tr.second);
         }
@@ -944,7 +900,8 @@ namespace lfs::core::nn::models {
                                .contiguous();
             auto mask_toks = hs.slice(1, static_cast<std::size_t>(s + 1),
                                       static_cast<std::size_t>(s + 1 + 4));
-            Tensor hyper_in;
+            std::vector<Tensor> hyper_rows;
+            hyper_rows.reserve(4);
             for (int i = 0; i < 4; ++i) {
                 auto tok = mask_toks.slice(1, static_cast<std::size_t>(i),
                                            static_cast<std::size_t>(i + 1))
@@ -952,9 +909,9 @@ namespace lfs::core::nn::models {
                                .contiguous();
                 auto h = mlp(tok, std::format("sam_mask_decoder.output_hypernetworks_mlps.{}", i), 3,
                              Activation::Relu, false);
-                h = h.reshape(shape_of({1, 1, h.shape()[h.ndim() - 1]}));
-                hyper_in = hyper_in.is_valid() ? concat_contiguous(hyper_in, h, 1) : std::move(h);
+                hyper_rows.push_back(h.reshape(shape_of({1, 1, h.shape()[h.ndim() - 1]})));
             }
+            auto hyper_in = Tensor::cat(hyper_rows, 1);
             const int uh = static_cast<int>(upscaled.shape()[2]);
             const int uw = static_cast<int>(upscaled.shape()[3]);
             const int uc = static_cast<int>(upscaled.shape()[1]);
@@ -971,65 +928,115 @@ namespace lfs::core::nn::models {
                              false);
         }
 
-        int start = multimask ? 1 : 0;
-        if (!multimask) {
+        // Fast zero-sync GPU selection for single-mask image/semantic predictions (!multimask && !video).
+        if (!multimask && !video) {
             constexpr float kStabilityDelta = 0.05f;
             constexpr float kMinimumStability = 0.98f;
-            const auto single = low_res.slice(1, 0, 1).to(DataType::Float32);
-            const float intersection = single.gt(kStabilityDelta).to(DataType::Float32).sum().item<float>();
-            const float mask_union = single.gt(-kStabilityDelta).to(DataType::Float32).sum().item<float>();
-            if (mask_union > 0 && intersection / mask_union < kMinimumStability) {
-                const auto scores = iou.to(DataType::Float32).to(Device::CPU).contiguous().to_vector();
-                start = static_cast<int>(std::max_element(scores.begin() + 1, scores.end()) - scores.begin());
+            Tensor masks_up;
+            Tensor low_out;
+            Tensor iou_out;
+            Tensor obj_out;
+            {
+                NvtxRange nvtx("sam2/postprocess");
+                profile.mark("postprocess");
+                ActivationArena::bind(nullptr);
+                auto single = model_ops::select_single_mask(low_res, iou, kStabilityDelta, kMinimumStability,
+                                                            dev_select_idx_);
+                low_out = std::move(single.logits);
+                iou_out = std::move(single.iou);
+                if (output == Sam2MaskOutput::OriginalResolution) {
+                    auto up = postprocess_masks(low_out);
+                    if (!up)
+                        return std::move(up.error());
+                    masks_up = std::move(*up);
+                }
+                if (output != Sam2MaskOutput::RawLowResolution) {
+                    low_out = low_out.clamp(-32.0f, 32.0f);
+                }
+                obj_out = obj_logits.dtype() == DataType::Float32 ? obj_logits.clone()
+                                                                  : obj_logits.to(DataType::Float32);
+                ActivationArena::bind(&arena_);
+            }
+            if (taps) {
+                capture_tap(taps->low_res_logits, low_out);
+                capture_tap(taps->iou_predictions, iou_out);
+                capture_tap(taps->object_score_logits, obj_logits);
+            }
+            profile.mark("end");
+            profile.dump();
+            Sam2Prediction pred;
+            pred.masks = std::move(masks_up);
+            pred.iou = std::move(iou_out);
+            pred.low_res_logits = std::move(low_out);
+            pred.object_score_logits = std::move(obj_out);
+            return pred;
+        }
+
+        int start = multimask ? 1 : 0;
+        std::optional<float> cached_iou_val;
+        std::optional<float> cached_obj_val;
+        Tensor pointer;
+
+        if (video) {
+            ActivationArena::bind(nullptr);
+            const auto scalars = model_ops::read_video_scalars(low_res, iou, obj_logits, multimask, host_scalars_, dev_areas_);
+            ActivationArena::bind(&arena_);
+            if (multimask)
+                start = choose_video_candidate(scalars.areas.data(), scalars.iou.data(), 4);
+            cached_iou_val = scalars.iou[static_cast<std::size_t>(start)];
+            cached_obj_val = scalars.object_score;
+        }
+
+        const int count = multimask && !video ? 3 : 1;
+        Tensor sel;
+        if (video && *cached_obj_val <= 0.0f) {
+            pointer = w("no_obj_ptr");
+            sel = Tensor::full(shape_of({1, 1, static_cast<std::size_t>(kEmbed * 4),
+                                         static_cast<std::size_t>(kEmbed * 4)}),
+                               -1024.0f, device_, compute_);
+        } else {
+            sel = low_res.slice(1, static_cast<std::size_t>(start),
+                                static_cast<std::size_t>(start + count))
+                      .contiguous();
+            if (video) {
+                const int pointer_token = multimask ? start : 0;
+                pointer = mlp(hs.slice(1, size_t(2 + pointer_token), size_t(3 + pointer_token)).squeeze(1).contiguous(),
+                              "obj_ptr_proj", 3, Activation::Relu, false);
             }
         }
-        if (video && multimask) {
-            const auto scores = iou.to(DataType::Float32).to(Device::CPU).contiguous().to_vector();
-            start = choose_video_candidate(low_res, scores);
-        }
-        const int count = multimask && !video ? 3 : 1;
-        auto sel = low_res.slice(1, static_cast<std::size_t>(start),
-                                 static_cast<std::size_t>(start + count))
-                       .contiguous();
         auto iou_sel = iou.slice(iou.ndim() == 1 ? 0 : 1, static_cast<std::size_t>(start),
                                  static_cast<std::size_t>(start + count))
                            .contiguous();
 
-        Tensor pointer;
-        if (video) {
-            const int pointer_token = multimask ? start : 0;
-            pointer = mlp(hs.slice(1, size_t(2 + pointer_token), size_t(3 + pointer_token)).squeeze(1).contiguous(),
-                          "obj_ptr_proj", 3, Activation::Relu, false);
-            if (obj_logits.to(DataType::Float32).item<float>() <= 0) {
-                pointer = w("no_obj_ptr");
-                sel = Tensor::full(sel.shape(), -1024.0f, device_, compute_);
-            }
-        }
         Tensor masks_up;
         Tensor low_out;
         Tensor iou_out;
+        Tensor obj_out;
+        Tensor ptr_out;
         {
             NvtxRange nvtx("sam2/postprocess");
             profile.mark("postprocess");
             ActivationArena::bind(nullptr);
-            low_out = sel.reshape(shape_of({static_cast<std::size_t>(count),
-                                            static_cast<std::size_t>(kEmbed * 4),
-                                            static_cast<std::size_t>(kEmbed * 4)}))
-                          .to(DataType::Float32);
+            auto sel_3d = sel.reshape(shape_of({static_cast<std::size_t>(count),
+                                                static_cast<std::size_t>(kEmbed * 4),
+                                                static_cast<std::size_t>(kEmbed * 4)}));
+            low_out = sel_3d.dtype() == DataType::Float32 ? sel_3d.clone() : sel_3d.to(DataType::Float32);
             if (output == Sam2MaskOutput::OriginalResolution) {
                 auto up = postprocess_masks(low_out);
                 if (!up)
                     return std::move(up.error());
                 masks_up = std::move(*up);
             }
-            if (output == Sam2MaskOutput::RawLowResolution)
-                low_out = low_out.clone(); // Escape decoder arena storage without clamping.
-            else if (!video)
+            if (!video && output != Sam2MaskOutput::RawLowResolution)
                 low_out = low_out.clamp(-32.0f, 32.0f);
-            iou_out = iou_sel.to(DataType::Float32).contiguous();
+            iou_out = iou_sel.dtype() == DataType::Float32 ? iou_sel.clone() : iou_sel.to(DataType::Float32);
             if (iou_out.ndim() > 1) {
                 iou_out = iou_out.reshape(shape_of({static_cast<std::size_t>(count)}));
             }
+            if (video)
+                ptr_out = pointer.clone();
+            obj_out = obj_logits.dtype() == DataType::Float32 ? obj_logits.clone()
+                                                              : obj_logits.to(DataType::Float32);
             ActivationArena::bind(&arena_);
         }
         if (taps) {
@@ -1037,19 +1044,17 @@ namespace lfs::core::nn::models {
             capture_tap(taps->iou_predictions, iou_out);
             capture_tap(taps->object_score_logits, obj_logits);
         }
-
-        Sam2Prediction pred;
-        pred.masks = masks_up;
-        pred.iou = iou_out;
-        pred.low_res_logits = low_out;
-        ActivationArena::bind(nullptr);
-        if (video)
-            pred.object_pointer = pointer.clone();
-        pred.object_score_logits = obj_logits.clone();
-        ActivationArena::bind(&arena_);
-
         profile.mark("end");
         profile.dump();
+
+        Sam2Prediction pred;
+        pred.masks = std::move(masks_up);
+        pred.iou = std::move(iou_out);
+        pred.low_res_logits = std::move(low_out);
+        pred.object_pointer = std::move(ptr_out);
+        pred.object_score_logits = std::move(obj_out);
+        pred.iou_value = cached_iou_val;
+        pred.object_score_value = cached_obj_val;
         return pred;
     }
 

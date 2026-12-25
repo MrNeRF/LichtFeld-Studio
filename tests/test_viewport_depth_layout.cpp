@@ -4,13 +4,17 @@
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
 #include "gui/gui_focus_state.hpp"
+#include "gui/gui_manager.hpp"
 #include "gui/panel_input_utils.hpp"
 #include "gui/rml_viewport_overlay.hpp"
 #include "gui/rmlui/rml_theme.hpp"
 #include "gui/viewport_gizmo_geometry.hpp"
 #include "input/frame_input_buffer.hpp"
+#include "licht_test_support.hpp"
+#include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include <RmlUi/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/ElementText.h>
@@ -90,6 +94,9 @@ namespace {
         static void SetUpTestSuite() {
             Rml::SetSystemInterface(&system_);
             ASSERT_TRUE(Rml::Initialise());
+            ASSERT_TRUE(Rml::LoadFontFace((std::filesystem::path(PROJECT_ROOT_PATH) /
+                                           "src/visualizer/gui/assets/fonts/Inter-Regular.ttf")
+                                              .string()));
         }
         static void TearDownTestSuite() {
             Rml::Shutdown();
@@ -124,12 +131,16 @@ namespace {
             Rml::RemoveContext("viewport_depth_layout");
             // renderer_ dies with the fixture, so RmlUi must drop its render manager first.
             Rml::ReleaseRenderManagers();
+            // Presses claim the mouse for the overlay; the app takes that back with every frame.
+            lfs::vis::gui::guiFocusState().reset();
         }
 
         void layout(bool split, float scale = 1.0f, float divider = 0.5f, int width = 920, int height = 840) {
             scale_ = scale;
             width_ = width;
+            height_ = height;
             divider_ = divider;
+            split_ = split;
             context_->SetDensityIndependentPixelRatio(scale);
             context_->SetDimensions({int(width * scale), int(height * scale)});
             const float primary_width = width * scale * (split ? divider : 1.0f);
@@ -137,18 +148,49 @@ namespace {
             overlay_.setSplitViewLayout(split);
             overlay_.setToolbarBounds(0, primary_width, 5 * scale);
             context_->Update();
+            if (split && lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_)) {
+                context_->Update();
+            }
+        }
+        // The labels of the depth window fields, which the overlay's data model fills in.
+        static void setWindowLabels(Rml::Element* const block, const char* const size) {
+            for (const auto& [axis, text] : {std::pair{"size", size}, std::pair{"x", "X"}, std::pair{"y", "Y"}})
+                block->QuerySelector(std::format(".depth-axis-{} > .viewport-transform-axis-label", axis))->SetInnerRML(text);
+        }
+        // The shipped markup and styles, laid out by the overlay under test.
+        Rml::ElementDocument* attachRealDocument() {
+            const auto path = std::filesystem::path(PROJECT_ROOT_PATH) /
+                              "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+            std::ifstream input(path);
+            std::string markup((std::istreambuf_iterator<char>(input)), {});
+            const auto head = markup.find("<head>");
+            if (head == std::string::npos)
+                return nullptr;
+            markup.replace(head, 6, "<head><link type=\"text/rcss\" href=\"components.rcss\"/>");
+            real_context_ = Rml::CreateContext("viewport_depth_layout_real", {1280, 720}, &renderer_);
+            auto* const doc = real_context_->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+            if (doc) {
+                doc->Show();
+                lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, doc);
+            }
+            return doc;
         }
         Rml::Element* panel() { return document_->GetElementById("depth-panel"); }
         float top() { return panel()->GetAbsoluteOffset(Rml::BoxArea::Border).y; }
         void expectClearOfGizmo() {
             const auto pos = panel()->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto size = panel()->GetBox().GetSize(Rml::BoxArea::Border);
+            const float clearance = overlay_.splitTopBarClearance();
             const float right = width_ * scale_ * divider_ - 10 * scale_;
             const float left = right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * scale_;
+            const float gizmo_top = clearance + 10 * scale_;
+            const float gizmo_bottom = gizmo_top + lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * scale_;
             EXPECT_TRUE(pos.x + size.x <= left || pos.x >= right ||
-                        pos.y >= (10 + lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE) * scale_ || pos.y + size.y <= 10 * scale_);
-            // The top (+Y) circle must fall through to the viewport, not the depth field.
-            EXPECT_NE(context_->GetElementAtPoint({right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * 0.5f * scale_, 25 * scale_}), panel());
+                        pos.y >= gizmo_bottom || pos.y + size.y <= gizmo_top);
+            // The top (+Y) circle of the shifted axis gizmo must fall through to the viewport.
+            EXPECT_NE(context_->GetElementAtPoint({right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * 0.5f * scale_,
+                                                   clearance + 25 * scale_}),
+                      panel());
         }
         // RmlUi retains render-interface resources until Shutdown, even after
         // the individual context has been removed.
@@ -156,11 +198,23 @@ namespace {
         inline static DepthLayoutSystem system_;
         lfs::vis::gui::RmlViewportOverlay overlay_;
         Rml::Context* context_ = nullptr;
+        Rml::Context* real_context_ = nullptr;
         Rml::ElementDocument* document_ = nullptr;
         float scale_ = 1.0f;
         float divider_ = 0.5f;
         int width_ = 920;
+        int height_ = 840;
+        bool split_ = false;
     };
+
+    // The thumb is an internal child of the range input, which element queries skip.
+    Rml::Element* sliderThumb(Rml::Element* const slider) {
+        for (int i = 0; i < slider->GetNumChildren(true); ++i) {
+            if (slider->GetChild(i)->GetTagName() == "sliderbar")
+                return slider->GetChild(i);
+        }
+        return nullptr;
+    }
 
     struct OverlayKeyListener : Rml::EventListener {
         int presses = 0;
@@ -169,6 +223,26 @@ namespace {
             event.StopPropagation();
         }
     };
+
+    TEST_F(ViewportDepthLayoutTest, LegacyPluginDockThemeTokensStillResolve) {
+        using lfs::vis::gui::rml_theme::generateThemeMediaFromTemplate;
+        const auto legacy = generateThemeMediaFromTemplate(
+            ".tab { @{right_panel.tab_hover_decor}; border-color: @{right_panel.separator}; }"
+            ".edge:hover { background-color: @{right_panel.resize_hover}; }"
+            ".edge:active { background-color: @{right_panel.resize_active}; }");
+        const auto canonical = generateThemeMediaFromTemplate(
+            ".tab { @{dock.tab_hover_decor}; border-color: @{dock.tab_separator}; }"
+            ".edge:hover { background-color: @{dock.resize_hover}; }"
+            ".edge:active { background-color: @{dock.resize_active}; }");
+        EXPECT_EQ(legacy, canonical);
+        EXPECT_EQ(legacy.find("@{"), std::string::npos);
+
+        const auto active = generateThemeMediaFromTemplate(
+            ".tab:active { background-color: @{right_panel.tab_active_bg}; }");
+        EXPECT_NE(active.find(lfs::vis::gui::rml_theme::colorToRmlAlpha(
+                      lfs::vis::theme().palette.surface_bright, 0.4f)),
+                  std::string::npos);
+    }
 
     TEST_F(ViewportDepthLayoutTest, NonTextControlReceivesEscapeAwayFromPointer) {
         layout(false);
@@ -229,24 +303,34 @@ namespace {
 
     TEST_F(ViewportDepthLayoutTest, SelectionAndTransformBarsAlsoLeaveAxisMarkersReachable) {
         auto* bar = document_->GetElementById("depth-view-block");
-        bar->SetId("shared-bar-test");
-        for (const auto* classes : {"viewport-selection-overlay", "viewport-transform-overlay"}) {
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 2>{
+                 {{"selection-block", "viewport-selection-overlay"},
+                  {"transform-block", "viewport-transform-overlay"}}}) {
+            bar->SetId(id);
             bar->SetClassNames(classes);
             for (const float scale : {1.0f, 1.5f, 2.0f}) {
                 SCOPED_TRACE(classes);
                 SCOPED_TRACE(scale);
                 layout(true, scale);
+                EXPECT_FLOAT_EQ(top(), 5 * scale);
+                EXPECT_GT(overlay_.splitTopBarClearance(), 0.0f);
                 expectClearOfGizmo();
                 layout(false, scale);
                 EXPECT_FLOAT_EQ(top(), 5 * scale);
+                EXPECT_FLOAT_EQ(overlay_.splitTopBarClearance(), 0.0f);
             }
         }
     }
 
     TEST_F(ViewportDepthLayoutTest, SharedBarsAvoidCenteredToolRailsAtHighUiScale) {
         auto* bar = document_->GetElementById("depth-view-block");
-        for (const auto* classes : {"viewport-depth-overlay", "viewport-selection-overlay", "viewport-transform-overlay"}) {
-            bar->SetId(std::string(classes) == "viewport-depth-overlay" ? "depth-view-block" : "shared-bar-test");
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 3>{
+                 {{"depth-view-block", "viewport-depth-overlay"},
+                  {"selection-block", "viewport-selection-overlay"},
+                  {"transform-block", "viewport-transform-overlay"}}}) {
+            bar->SetId(id);
             bar->SetClassNames(classes);
             layout(true, 1.5f, 0.5f, 800, 668);
             auto* rail = document_->GetElementById("view-utility-toolbar");
@@ -254,6 +338,7 @@ namespace {
             const auto rail_size = rail->GetBox().GetSize(Rml::BoxArea::Border);
             const auto bar_pos = panel()->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto bar_size = panel()->GetBox().GetSize(Rml::BoxArea::Border);
+            EXPECT_FLOAT_EQ(bar_pos.y, 5 * 1.5f);
             EXPECT_TRUE(bar_pos.x + bar_size.x <= rail_pos.x || bar_pos.x >= rail_pos.x + rail_size.x ||
                         bar_pos.y + bar_size.y <= rail_pos.y || bar_pos.y >= rail_pos.y + rail_size.y);
             EXPECT_LE(bar_pos.y + bar_size.y, 668 * 1.5f);
@@ -316,6 +401,28 @@ namespace {
         }
     }
 
+    TEST_F(ViewportDepthLayoutTest, SharedSplitTopBarsKeepSymmetricInset) {
+        auto* bar = document_->GetElementById("depth-view-block");
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 3>{
+                 {{"transform-block", "viewport-transform-overlay"},
+                  {"selection-block", "viewport-selection-overlay"},
+                  {"depth-view-block", "viewport-depth-overlay"}}}) {
+            bar->SetId(id);
+            bar->SetClassNames(classes);
+            for (const float scale : {1.0f, 1.5f, 2.0f}) {
+                layout(true, scale, 1.0f, 1240);
+                const auto position = bar->GetAbsoluteOffset(Rml::BoxArea::Border);
+                const auto size = bar->GetBox().GetSize(Rml::BoxArea::Border);
+                EXPECT_FLOAT_EQ(top(), 5 * scale);
+                EXPECT_NEAR(position.x, 12 * scale, 0.1f);
+                EXPECT_NEAR(1240 * scale - position.x - size.x, 12 * scale, 0.1f);
+                layout(false, scale, 1.0f, 1240);
+                EXPECT_NEAR(1240 * scale - bar->GetAbsoluteOffset(Rml::BoxArea::Border).x - bar->GetBox().GetSize(Rml::BoxArea::Border).x, 121 * scale, 0.1f);
+            }
+        }
+    }
+
     TEST_F(ViewportDepthLayoutTest, DesktopPinFitsNarrowTitleAndStaysHiddenForInternalPanels) {
         const auto path = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/rmlui/resources/floating_window.rml";
         std::ifstream input(path);
@@ -324,7 +431,7 @@ namespace {
         markup.replace(0, markup.find('>') + 1, "<rml>");
         markup.replace(markup.find("</template>"), 11, "</rml>");
         markup.replace(markup.find("{{panel_label}}"), 15, "A very long translated title for a narrow desktop window");
-        auto* real_context_ = Rml::CreateContext("viewport_depth_layout_real", {320, 200}, &renderer_);
+        real_context_ = Rml::CreateContext("viewport_depth_layout_real", {320, 200}, &renderer_);
         ASSERT_NE(real_context_, nullptr);
         auto* doc = real_context_->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
         ASSERT_NE(doc, nullptr);
@@ -380,6 +487,58 @@ namespace {
         if (!original_theme.empty()) {
             EXPECT_TRUE(lfs::vis::setThemeByName(original_theme));
         }
+    }
+
+    TEST_F(ViewportDepthLayoutTest, TemporalSourceScrubsWhileDraggingTheViewportSlider) {
+        lfs::vis::ViewerOptions options;
+        options.show_startup_overlay = false;
+        options.safe_mode = true;
+        lfs::vis::VisualizerImpl viewer(options);
+        auto& scene = viewer.getSceneManager()->getScene();
+        auto& sequencer = viewer.getGuiManager()->sequencerUI();
+        auto model = lfs::test::licht::make_splat(1);
+        model->temporal_rows = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(1);
+        model->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+        const auto id = scene.addSplat("temporal source", std::move(model));
+        ASSERT_NE(id, lfs::core::NULL_NODE);
+        const auto uuid = scene.getNodeById(id)->uuid;
+
+        const auto path = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+        real_context_ = Rml::CreateContext("viewport_depth_layout_real", {920, 840}, &renderer_);
+        ASSERT_NE(real_context_, nullptr);
+        std::ifstream input(path);
+        ASSERT_TRUE(input);
+        const std::string markup((std::istreambuf_iterator<char>(input)), {});
+        auto* const doc = real_context_->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+        ASSERT_NE(doc, nullptr);
+        lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, doc);
+        doc->Show();
+        overlay_.setSourceTransport(sequencer, sequencer.plySourceTransport(uuid));
+        real_context_->Update();
+
+        auto* const slider = doc->GetElementById("ply-source-frame");
+        ASSERT_TRUE(slider && slider->IsVisible(true));
+        Rml::Element* thumb = nullptr;
+        for (int child = 0; child < slider->GetNumChildren(true); ++child) {
+            auto* element = slider->GetChild(child);
+            if (element->GetTagName() == "sliderbar") {
+                thumb = element;
+                break;
+            }
+        }
+        ASSERT_NE(thumb, nullptr);
+        const auto left = thumb->GetAbsoluteOffset(Rml::BoxArea::Border) + thumb->GetBox().GetSize(Rml::BoxArea::Border) * 0.5f;
+        const auto travel = slider->GetBox().GetSize(Rml::BoxArea::Border).x * 0.7f;
+        ASSERT_GT(travel, 10.0f);
+        real_context_->ProcessMouseMove(int(left.x), int(left.y), 0);
+        real_context_->ProcessMouseButtonDown(0, 0);
+        real_context_->ProcessMouseMove(int(left.x + 5), int(left.y), 0);
+        real_context_->ProcessMouseMove(int(left.x + travel), int(left.y), 0);
+        const auto during_drag = sequencer.plySourceTransport(uuid);
+        ASSERT_TRUE(during_drag);
+        EXPECT_GT(during_drag->requested_frame, 0u);
+        real_context_->ProcessMouseButtonUp(0, 0);
+        EXPECT_EQ(sequencer.plySourceTransport(uuid), during_drag);
     }
 
     TEST_F(ViewportDepthLayoutTest, SideDockHandlesRemainReachableWhenNarrowAndScaled) {
@@ -660,6 +819,66 @@ namespace {
         EXPECT_EQ(bound_hint->GetDisplay(), Rml::Style::Display::None);
     }
 
+    TEST_F(ViewportDepthLayoutTest, WrappedEmptyStateSubtitleDoesNotOverlapImportHint) {
+        const auto path = std::filesystem::path(PROJECT_ROOT_PATH) /
+                          "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
+        std::ifstream input(path);
+        std::string markup((std::istreambuf_iterator<char>(input)), {});
+        const std::string opener = "<body id=\"overlay-body\">";
+        const auto body = markup.find(opener);
+        ASSERT_NE(body, std::string::npos);
+        markup.replace(body, opener.size(), "<body id=\"overlay-body\" data-model=\"test_empty_wrap\">");
+
+        for (const Rml::Vector2i vp_size : {Rml::Vector2i{1280, 720}, Rml::Vector2i{640, 480}}) {
+            const std::string ctx_name =
+                "viewport_empty_wrap_" + std::to_string(vp_size.x) + "x" + std::to_string(vp_size.y);
+            auto* const ctx = Rml::CreateContext(ctx_name, vp_size, &renderer_);
+            ASSERT_NE(ctx, nullptr);
+
+            bool show_empty_state = true;
+            std::string title = "Drop files here to get started";
+            std::string subtitle =
+                "PLY, SOG, SSOG, SPZ, GLB, RAD, USD, COLMAP dataset, video (.mp4, .insv, .osv), .mcap, or Project file";
+            std::string import_hint = "Or use File > Import";
+            auto constructor = ctx->CreateDataModel("test_empty_wrap");
+            ASSERT_TRUE(static_cast<bool>(constructor));
+            ASSERT_TRUE(constructor.Bind("show_empty_state", &show_empty_state));
+            ASSERT_TRUE(constructor.Bind("empty_state_title", &title));
+            ASSERT_TRUE(constructor.Bind("empty_state_subtitle", &subtitle));
+            ASSERT_TRUE(constructor.Bind("empty_state_import_hint", &import_hint));
+
+            auto* const doc = ctx->LoadDocumentFromMemory(markup, rmlSourceUrl(path));
+            ASSERT_NE(doc, nullptr);
+            doc->Show();
+            ctx->Update();
+
+            auto* const hint = doc->GetElementById("empty-state-hint");
+            ASSERT_NE(hint, nullptr);
+            Rml::ElementList titles, subtitles, imports;
+            hint->GetElementsByClassName(titles, "empty-state-title");
+            hint->GetElementsByClassName(subtitles, "empty-state-subtitle");
+            hint->GetElementsByClassName(imports, "empty-state-import");
+            ASSERT_EQ(titles.size(), 1u);
+            ASSERT_EQ(subtitles.size(), 1u);
+            ASSERT_EQ(imports.size(), 1u);
+
+            const float title_bottom = titles[0]->GetAbsoluteTop() + titles[0]->GetOffsetHeight();
+            const float subtitle_top = subtitles[0]->GetAbsoluteTop();
+            const float subtitle_height = subtitles[0]->GetOffsetHeight();
+            const float subtitle_bottom = subtitle_top + subtitle_height;
+            const float import_top = imports[0]->GetAbsoluteTop();
+
+            EXPECT_GT(subtitle_height, titles[0]->GetOffsetHeight() * 1.35f)
+                << "Subtitle must wrap and measure its full multi-line height at "
+                << vp_size.x << "x" << vp_size.y;
+            EXPECT_GE(subtitle_top, title_bottom + 6.0f);
+            EXPECT_GE(import_top, subtitle_bottom + 8.0f)
+                << "Wrapped subtitle overlapped import hint at " << vp_size.x << "x" << vp_size.y
+                << " (subtitle_bottom=" << subtitle_bottom << ", import_top=" << import_top << ")";
+            Rml::RemoveContext(ctx_name);
+        }
+    }
+
     std::string viewportGtMetricsMarkup() {
         const auto path = std::filesystem::path(PROJECT_ROOT_PATH) /
                           "src/visualizer/gui/rmlui/resources/viewport_overlay.rml";
@@ -767,5 +986,186 @@ namespace {
         EXPECT_FALSE(failed_reason->IsClassSet("hidden"));
         EXPECT_NE(std::string(failed_reason->GetInnerRML()).find("gt_metrics_calculation_failed"), std::string::npos);
         EXPECT_EQ(std::string(psnr->GetInnerRML()), "--");
+    }
+
+    // Physical window widths at each display scale, so the bar gets as little as 360dp.
+    TEST_F(ViewportDepthLayoutTest, SelectionToolbarStaysHorizontalAndInsideItsSpan) {
+        using Access = lfs::vis::gui::ViewportDepthLayoutTestAccess;
+        auto* const doc = attachRealDocument();
+        ASSERT_NE(doc, nullptr);
+        auto* const block = doc->GetElementById("selection-block");
+        block->SetClass("hidden", false);
+        auto* const panel = block->QuerySelector(".viewport-selection-panel");
+        auto* const tools = block->QuerySelector(".viewport-selection-tool-group");
+        auto* const actions = block->QuerySelector(".viewport-selection-actions");
+        auto* const fields = block->QuerySelector(".viewport-selection-depth-fields");
+        auto* const near_label = block->QuerySelector(".viewport-selection-depth-near > .viewport-transform-axis-label");
+        auto* const far_label = block->QuerySelector(".viewport-selection-depth-far > .viewport-transform-axis-label");
+        Rml::String buttons;
+        for (int i = 0; i < 9; ++i)
+            buttons += "<button class='icon-btn viewport-transform-option viewport-selection-tool'></button>";
+        tools->SetInnerRML(buttons);
+        doc->GetElementById("view-utility-toolbar")->SetProperty("width", "56dp");
+
+        const auto left = [](Rml::Element* e) { return e->GetAbsoluteOffset(Rml::BoxArea::Border).x; };
+        const auto right = [&](Rml::Element* e) { return left(e) + e->GetBox().GetSize(Rml::BoxArea::Border).x; };
+        const auto center_y = [](Rml::Element* e) {
+            return e->GetAbsoluteOffset(Rml::BoxArea::Border).y + 0.5f * e->GetBox().GetSize(Rml::BoxArea::Border).y;
+        };
+
+        for (const auto& [near_text, far_text, size_text] :
+             {std::array{"Near", "Far", "Size"}, std::array{"Proche", "Éloigné", "Taille"}}) {
+            near_label->SetInnerRML(near_text);
+            far_label->SetInnerRML(far_text);
+            setWindowLabels(block, size_text);
+            for (const float scale : {1.0f, 1.5f, 2.0f}) {
+                for (const int width : {720, 920, 1280}) {
+                    for (const bool split : {false, true}) {
+                        SCOPED_TRACE(std::format("{} scale={} width={} split={}", near_text, scale, width, split));
+                        fields->SetProperty("display", "flex");
+                        real_context_->SetDensityIndependentPixelRatio(scale);
+                        real_context_->SetDimensions({width, 720});
+                        overlay_.setSplitViewLayout(split);
+                        overlay_.setToolbarBounds(0, width, 5 * scale);
+                        real_context_->Update();
+                        if (Access::updateOverlayPanels(overlay_))
+                            real_context_->Update();
+                        EXPECT_FALSE(Access::updateOverlayPanels(overlay_)) << "unchanged geometry moved again";
+
+                        const auto slider = [&](const char* const field) {
+                            return doc->GetElementById(std::format("selection-depth-{}-slider", field));
+                        };
+                        for (auto* const part : {panel, tools, actions, fields}) {
+                            EXPECT_GE(left(part), left(block) - 1.0f);
+                            EXPECT_LE(right(part), right(block) + 1.0f);
+                        }
+                        for (auto* const group : {tools, actions}) {
+                            for (int i = 1; i < group->GetNumChildren(); ++i) {
+                                EXPECT_NEAR(center_y(group->GetChild(i)), center_y(group->GetChild(0)), 1.0f);
+                                EXPECT_GE(left(group->GetChild(i)), right(group->GetChild(i - 1)) - 1.0f);
+                            }
+                            EXPECT_LE(right(group->GetLastChild()), right(group) + 1.0f);
+                        }
+                        for (const char* const plane : {"near", "far", "scale", "offset-x", "offset-y"}) {
+                            SCOPED_TRACE(plane);
+                            auto* const track = slider(plane);
+                            auto* const field = doc->GetElementById(std::format("selection-depth-{}", plane));
+                            auto* const label = track->GetPreviousSibling();
+                            float text_width = 0.0f;
+                            for (const auto& line : static_cast<Rml::ElementText*>(label->GetFirstChild())->GetLines())
+                                text_width = std::max(text_width, float(Rml::ElementUtilities::GetStringWidth(label, line.text)));
+                            EXPECT_GE(label->GetBox().GetSize().x, text_width - 1.0f);
+                            EXPECT_GE(left(track), right(label));
+                            EXPECT_GE(left(field), right(track));
+                            EXPECT_GE(left(label), left(block) - 1.0f);
+                            EXPECT_LE(right(field), right(block) + 1.0f);
+                            EXPECT_NEAR(center_y(sliderThumb(track)), center_y(field), 1.5f * scale);
+                        }
+                        // One row of buttons, one of Near and Far and one of Size, X and Y wherever they
+                        // fit. All five depth fields share a row once the window is wide enough.
+                        if (width / scale >= 853.0f) {
+                            EXPECT_NEAR(center_y(actions), center_y(tools), 1.0f);
+                            EXPECT_NEAR(center_y(slider("near")), center_y(slider("far")), 1.0f);
+                            EXPECT_NEAR(center_y(slider("scale")), center_y(slider("offset-x")), 1.0f);
+                            EXPECT_NEAR(center_y(slider("scale")), center_y(slider("offset-y")), 1.0f);
+                        }
+                        if (width / scale >= 1280.0f) {
+                            EXPECT_FALSE(block->IsClassSet("narrow"));
+                            EXPECT_NEAR(center_y(slider("near")), center_y(slider("scale")), 1.0f);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Leaving the split view gives the bar less room, which has to count in the same frame.
+    TEST_F(ViewportDepthLayoutTest, SelectionBarSettlesInOnePassWhenItsRoomChanges) {
+        using Access = lfs::vis::gui::ViewportDepthLayoutTestAccess;
+        auto* const doc = attachRealDocument();
+        ASSERT_NE(doc, nullptr);
+        auto* const block = doc->GetElementById("selection-block");
+        block->SetClass("hidden", false);
+        block->QuerySelector(".viewport-selection-depth-fields")->SetProperty("display", "flex");
+        block->QuerySelector(".viewport-selection-depth-near > .viewport-transform-axis-label")->SetInnerRML("Near");
+        block->QuerySelector(".viewport-selection-depth-far > .viewport-transform-axis-label")->SetInnerRML("Far");
+        setWindowLabels(block, "Size");
+        doc->GetElementById("view-utility-toolbar")->SetProperty("width", "56dp");
+        // Wide enough for all depth fields side by side only in a split view, whose bar spans the window.
+        real_context_->SetDimensions({1000, 720});
+        for (const bool split : {true, false, true}) {
+            SCOPED_TRACE(split);
+            overlay_.setSplitViewLayout(split);
+            overlay_.setToolbarBounds(0, 1000, 5);
+            real_context_->Update();
+            EXPECT_TRUE(Access::updateOverlayPanels(overlay_));
+            real_context_->Update();
+            EXPECT_EQ(block->IsClassSet("narrow"), !split);
+            EXPECT_FALSE(Access::updateOverlayPanels(overlay_));
+        }
+    }
+
+    TEST_F(ViewportDepthLayoutTest, SelectionBarStacksBelowTheCompareBar) {
+        auto* const doc = attachRealDocument();
+        ASSERT_NE(doc, nullptr);
+        auto* const block = doc->GetElementById("selection-block");
+        auto* const compare = doc->GetElementById("gt-compare-mode-block");
+        ASSERT_NE(block, nullptr);
+        ASSERT_NE(compare, nullptr);
+        block->SetClass("hidden", false);
+        const auto update = [&] {
+            real_context_->Update();
+            if (lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_))
+                real_context_->Update();
+            EXPECT_FALSE(lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_));
+            return block->GetAbsoluteOffset(Rml::BoxArea::Border).y;
+        };
+
+        for (const float scale : {1.0f, 1.5f, 2.0f}) {
+            SCOPED_TRACE(scale);
+            real_context_->SetDensityIndependentPixelRatio(scale);
+            real_context_->SetDimensions({int(1280 * scale), int(720 * scale)});
+            overlay_.setToolbarBounds(0, 1280 * scale, 5 * scale);
+            EXPECT_FLOAT_EQ(update(), 5 * scale);
+
+            compare->SetClass("hidden", false);
+            const float stacked = update();
+            EXPECT_GE(stacked, compare->GetAbsoluteOffset(Rml::BoxArea::Border).y +
+                                   compare->GetBox().GetSize(Rml::BoxArea::Border).y);
+            EXPECT_LT(stacked, 120 * scale);
+
+            compare->SetClass("hidden", true);
+            EXPECT_FLOAT_EQ(update(), 5 * scale);
+        }
+    }
+
+    TEST_F(ViewportDepthLayoutTest, SliderReleaseOutsideOverlayStillDispatchesMouseUp) {
+        layout(false);
+        auto* const body = document_->GetElementById("viewport-content")->GetParentNode();
+        ASSERT_NE(body, nullptr);
+        OverlayKeyListener up_listener;
+        body->AddEventListener("mouseup", &up_listener, true);
+
+        const auto p = panel()->GetAbsoluteOffset(Rml::BoxArea::Border);
+        const auto s = panel()->GetBox().GetSize(Rml::BoxArea::Border);
+
+        lfs::vis::gui::PanelInputState press{};
+        press.mouse_x = p.x + s.x * 0.5f;
+        press.mouse_y = p.y + s.y * 0.5f;
+        press.mouse_down[0] = true;
+        press.mouse_clicked[0] = true;
+        press.mouse_button_events.push_back({.button = 0, .down = true, .x = press.mouse_x, .y = press.mouse_y});
+        overlay_.processInput(press);
+
+        // Move into empty viewport space and release the primary button.
+        lfs::vis::gui::PanelInputState release{};
+        release.mouse_x = 800.0f;
+        release.mouse_y = 600.0f;
+        release.mouse_released[0] = true;
+        release.mouse_button_events.push_back({.button = 0, .down = false, .x = release.mouse_x, .y = release.mouse_y});
+        overlay_.processInput(release);
+
+        EXPECT_EQ(up_listener.presses, 1);
+        body->RemoveEventListener("mouseup", &up_listener, true);
     }
 } // namespace

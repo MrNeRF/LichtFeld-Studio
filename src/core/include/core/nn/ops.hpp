@@ -111,7 +111,7 @@ namespace lfs::core::nn {
     // scale <= 0 selects 1/sqrt(d). mask is additive and broadcastable to [B, H, Nq, Nk].
     [[nodiscard]] LFS_CORE_API Tensor attention(const Tensor& query, const Tensor& key,
                                                 const Tensor& value, const Tensor* mask = nullptr,
-                                                float scale = 0.0f);
+                                                float scale = 0.0f, bool autocast_schedule = false);
 
     // Bilinear, zero-padded sampling with align_corners=false. Value is [B,S,H,D],
     // locations [B,Q,H,L,P,2] in normalized xy coordinates, weights [B,Q,H,L,P].
@@ -194,6 +194,12 @@ namespace lfs::core::nn {
     [[nodiscard]] LFS_CORE_API Tensor round_bfloat16(const Tensor& input);
 
     [[nodiscard]] LFS_CORE_API Tensor dilate_binary_disk(const Tensor& input, int radius);
+    // Signed disk offset for binary Float32 NCHW tensors.
+    [[nodiscard]] LFS_CORE_API Tensor offset_binary_disk(const Tensor& input, int offset);
+
+    // Maps (keep_subject ? object : !object) && circle to UInt8 {0, 255} in one kernel.
+    [[nodiscard]] LFS_CORE_API Tensor bool_mask_to_u8(const Tensor& object, const Tensor& circle,
+                                                      bool keep_subject);
 
     // Sets background (score <= 0) components of at most eight 8-connected pixels to `fill`, per NCHW plane.
     [[nodiscard]] LFS_CORE_API Tensor fill_small_background(const Tensor& scores, float fill);
@@ -258,12 +264,31 @@ namespace lfs::core::nn {
     // Max-pool 2x2 stride-2 on BHWC [B, H, W, C] -> [B, H/2, W/2, C].
     [[nodiscard]] LFS_CORE_API Tensor max_pool2d_bhwc(const Tensor& input);
 
-    // MoGe-2 unit-circle UV encoding as NCHW [1, 2, H, W].
+    // Unit-circle UV coordinate grid as NCHW [1, 2, H, W].
     [[nodiscard]] LFS_CORE_API Tensor uv_grid(int height, int width, float aspect, DataType dtype,
                                               Device device, cudaStream_t stream);
 
     // y = x + hidden * gamma with gamma broadcast on the last dimension.
     [[nodiscard]] LFS_CORE_API Tensor residual_scale(const Tensor& x, const Tensor& hidden,
                                                      const Tensor& gamma);
+
+    // Edge-aware camera-space OpenCV unit normals [1, H, W, 3] (pointing toward the camera)
+    // from depth [1, H, W] (float32 CUDA) and optional validity mask [1, H, W] (float32 CUDA).
+    [[nodiscard]] LFS_CORE_API Tensor depth_to_normal(const Tensor& depth,
+                                                      const Tensor* mask,
+                                                      float fx, float fy, float cx, float cy,
+                                                      float edge_rel_thresh = 0.06f);
+
+    // Suppress mask values along 4-neighbor depth discontinuities (linear ramp 1 -> 0 over [rel_lo, rel_hi]).
+    // depth and mask are [1, H, W] float32 CUDA tensors.
+    [[nodiscard]] LFS_CORE_API Tensor suppress_depth_edges(const Tensor& depth,
+                                                           const Tensor& mask,
+                                                           float rel_lo = 0.06f,
+                                                           float rel_hi = 0.12f);
+
+    // 3x3 convex upsampling of [1, 2, lh, lw] tangent coords with [1, 9*up*up, lh, lw] logits,
+    // mapped to unit sphere rays [1, lh*up, lw*up, 3] (and optional tangent [1, lh*up, lw*up, 2]).
+    [[nodiscard]] LFS_CORE_API std::pair<Tensor, Tensor>
+    convex_upsample_expmap(const Tensor& tangent_low, const Tensor& weight_logits, int up_factor);
 
 } // namespace lfs::core::nn

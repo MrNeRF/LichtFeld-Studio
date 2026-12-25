@@ -27,7 +27,8 @@ namespace lfs::core {
         std::initializer_list<const Tensor*> inputs,
         std::optional<cudaStream_t> execution_stream = std::nullopt);
 
-    LFS_CORE_API void bridgeStreams(cudaStream_t from, cudaStream_t to);
+    // False when neither an event edge nor a host wait could order the streams.
+    [[nodiscard]] LFS_CORE_API bool bridgeStreams(cudaStream_t from, cudaStream_t to);
     // A retired stream handle must not be passed to the driver.
     LFS_CORE_API bool is_stream_retired(cudaStream_t stream) noexcept;
     // Release allocator stream records before destroying an external CUDA stream.

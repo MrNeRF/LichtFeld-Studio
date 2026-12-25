@@ -8,6 +8,7 @@
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
 #include "popspa_program.hpp"
+#include "program_portable.hpp"
 
 #include <array>
 #include <format>
@@ -38,26 +39,18 @@ namespace lfs::training {
             return t.is_valid() && t.numel() > 0 ? &t : nullptr;
         }
 
+        const portable::Program program(popspa_program_entries);
+
         void run(const char* function, const Tensor& anchor, Parameters p, const Slots& s) {
             if (p.count == 0)
                 return;
-            const auto backend = core::gpu_backend_of(anchor).value_or(core::default_gpu_backend());
-            const core::GpuBackendScope scope(backend);
-            auto loaded = GpuKernelModule::load(popspa_program_entries(), backend);
-            if (!loaded)
-                throw lfs::Exception(std::move(loaded).error());
             using Binding = GpuKernelModule::Binding;
             using Access = GpuKernelModule::Access;
             const std::array bindings{Binding{0, s.scores, Access::ReadWrite}, Binding{8, s.a}, Binding{16, s.b},
                                       Binding{24, s.c}, Binding{32, s.active}, Binding{40, s.frozen},
                                       Binding{48, s.keep}, Binding{56, s.out0, Access::ReadWrite},
                                       Binding{64, s.out1, Access::ReadWrite}, Binding{72, s.out2, Access::ReadWrite}};
-            auto result = (*loaded)->dispatch({.function = function,
-                                               .arguments = {std::as_bytes(std::span(&p, 1)), bindings},
-                                               .groups = {(p.count + 255) / 256, 1, 1},
-                                               .group = {256, 1, 1}});
-            if (!result)
-                throw lfs::Exception(std::move(result).error());
+            program.run(function, anchor, std::as_bytes(std::span(&p, 1)), bindings, {(p.count + 255) / 256, 1, 1});
         }
 
         uint32_t rows32(size_t n) {

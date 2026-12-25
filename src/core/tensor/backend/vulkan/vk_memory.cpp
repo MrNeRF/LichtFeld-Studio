@@ -27,6 +27,7 @@ namespace lfs::core::internal {
         constexpr VkDeviceSize kMib = 1024ull * 1024ull;
         constexpr VkDeviceSize kMaxExportSize = 64ull * kMib;
         constexpr VkDeviceSize kInitialStagingSize = 64ull * kMib;
+        constexpr VkDeviceSize kInitialParameterSize = 1ull * kMib;
         constexpr size_t kTransferChunk = 8 * 1024 * 1024;
         static_assert(kInitialStagingSize >= 2 * kTransferChunk);
         constexpr VkDeviceSize kSlabLimit = 1ull * kMib;
@@ -117,6 +118,7 @@ namespace lfs::core::internal {
             bool operator==(const Access&) const = default;
         };
 
+#ifdef __APPLE__
         struct PrivatePool {
             VmaAllocator allocator;
             VmaPool pool = VK_NULL_HANDLE;
@@ -126,6 +128,7 @@ namespace lfs::core::internal {
             }
         };
         std::unique_ptr<PrivatePool> private_pool;
+#endif
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation allocation = VK_NULL_HANDLE;
         VkDeviceSize requested_size = 0;
@@ -153,9 +156,21 @@ namespace lfs::core::internal {
     };
 
     VulkanMemory::VulkanMemory(VulkanContext& context)
-        : context_(context) {
+        : context_(context), uploads_(kInitialStagingSize), parameters_(kInitialParameterSize) {
+#ifndef __APPLE__
+        // Training steps request the same small direct buffer again and again. On Apple a buffer is freed only when the
+        // queue is idle, and collect_retired_locked parks it until then.
+        VkDeviceSize device_bytes = 0;
+        const auto& properties = context_.memory_properties();
+        for (const auto& heap : std::span(properties.memoryHeaps, properties.memoryHeapCount)) {
+            if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+                device_bytes = std::max(device_bytes, heap.size);
+        }
+        spare_limit_ = std::min(device_bytes / 192, 32 * kMib);
+#endif
         try {
             create_pool();
+            create_parameter_set();
             // Availability probes also construct a context. Allocate the ring
             // on the first upload, when acquire_staging holds its mutex.
         } catch (...) {
@@ -239,6 +254,11 @@ namespace lfs::core::internal {
             pool_result = vmaCreatePool(context_.allocator(), &pool_info, &device_pool_);
         }
         vk_check(&context_, pool_result, "vmaCreatePool");
+        if (exports_memory_) {
+            // For dedicated allocations only, which a pool allows without a block size of its own.
+            pool_info.blockSize = 0;
+            vk_check(&context_, vmaCreatePool(context_.allocator(), &pool_info, &export_pool_), "vmaCreatePool(export)");
+        }
 #ifdef __APPLE__
         if (context_.caps().metal_objects) {
             VmaAllocationCreateInfo host_info{};
@@ -263,23 +283,33 @@ namespace lfs::core::internal {
         }
     }
 
-    void VulkanMemory::ensure_staging(const size_t bytes) {
-        if (staging_size_ >= bytes) {
+    void VulkanMemory::destroy_staging(StagingRing& ring) {
+        if (ring.buffer != VK_NULL_HANDLE)
+            vmaDestroyBuffer(context_.allocator(), ring.buffer, ring.allocation);
+        ring.buffer = VK_NULL_HANDLE;
+        ring.allocation = VK_NULL_HANDLE;
+        ring.mapped = nullptr;
+        ring.address = 0;
+        ring.size = ring.head = ring.tail = 0;
+        ring.uses.clear();
+    }
+
+    void VulkanMemory::ensure_staging(StagingRing& ring, const size_t bytes) {
+        if (ring.size >= bytes) {
             return;
         }
-        if (staging_buffer_ != VK_NULL_HANDLE) {
+        if (ring.buffer != VK_NULL_HANDLE) {
             context_.recorders().wait_all();
-            vmaDestroyBuffer(context_.allocator(), staging_buffer_, staging_allocation_);
-            staging_buffer_ = VK_NULL_HANDLE;
-            staging_allocation_ = VK_NULL_HANDLE;
-            staging_mapped_ = nullptr;
+            destroy_staging(ring);
         }
-        staging_size_ = std::max<VkDeviceSize>(kInitialStagingSize,
-                                               std::bit_ceil(bytes));
+        const VkDeviceSize size = std::max<VkDeviceSize>(ring.initial_size, std::bit_ceil(bytes));
         VkBufferCreateInfo buffer_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        buffer_info.size = staging_size_;
+        // The uniform block of the last slice may reach past it.
+        buffer_info.size = size + (&ring == &parameters_ ? kUniformRange : 0);
         buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
         buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         // Upload workers write sequentially through the device mapping while
         // training runs. The queued copy then reads local device memory. A
@@ -298,7 +328,7 @@ namespace lfs::core::internal {
         VmaAllocationInfo info{};
         if (result == VK_SUCCESS) {
             result = vmaCreateBuffer(context_.allocator(), &buffer_info, &allocation_info,
-                                     &staging_buffer_, &staging_allocation_, &info);
+                                     &ring.buffer, &ring.allocation, &info);
         }
         if (result == VK_ERROR_FEATURE_NOT_PRESENT || result == VK_ERROR_MEMORY_MAP_FAILED ||
             result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
@@ -310,36 +340,105 @@ namespace lfs::core::internal {
             allocation_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
             result = vmaCreateBuffer(context_.allocator(), &buffer_info, &allocation_info,
-                                     &staging_buffer_, &staging_allocation_, &info);
+                                     &ring.buffer, &ring.allocation, &info);
         }
         vk_check(&context_, result, "vmaCreateBuffer(staging)");
-        staging_mapped_ = static_cast<std::byte*>(info.pMappedData);
-        LFS_ASSERT_MSG(staging_mapped_ != nullptr,
+        ring.mapped = static_cast<std::byte*>(info.pMappedData);
+        LFS_ASSERT_MSG(ring.mapped != nullptr,
                        "Vulkan staging allocation was not mapped");
-        staging_head_ = 0;
-        staging_retire_value_ = 0;
+        VkBufferDeviceAddressInfo address_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        address_info.buffer = ring.buffer;
+        ring.address = vkGetBufferDeviceAddress(context_.device(), &address_info);
+        ring.size = size;
+        if (&ring == &parameters_) {
+            const VkDescriptorBufferInfo block{ring.buffer, 0, kUniformRange};
+            VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write.dstSet = parameter_set_;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            write.pBufferInfo = &block;
+            vkUpdateDescriptorSets(context_.device(), 1, &write, 0, nullptr);
+        }
+    }
+
+    void VulkanMemory::create_parameter_set() {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context_.physical_device(), &properties);
+        parameter_alignment_ = std::max<VkDeviceSize>(16, properties.limits.minUniformBufferOffsetAlignment);
+        const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1,
+                                                   VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        layout.bindingCount = 1;
+        layout.pBindings = &binding;
+        vk_check(&context_, vkCreateDescriptorSetLayout(context_.device(), &layout, nullptr, &parameter_layout_),
+                 "vkCreateDescriptorSetLayout(parameters)");
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 1;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &size;
+        vk_check(&context_, vkCreateDescriptorPool(context_.device(), &pool, nullptr, &parameter_pool_),
+                 "vkCreateDescriptorPool(parameters)");
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = parameter_pool_;
+        allocate.descriptorSetCount = 1;
+        allocate.pSetLayouts = &parameter_layout_;
+        vk_check(&context_, vkAllocateDescriptorSets(context_.device(), &allocate, &parameter_set_),
+                 "vkAllocateDescriptorSets(parameters)");
     }
 
     VulkanMemory::StagingSlice VulkanMemory::acquire_staging(
-        const size_t bytes, const size_t alignment) {
-        ensure_staging(bytes + alignment);
-        VkDeviceSize offset = align_up(staging_head_, std::max<size_t>(alignment, 4));
-        if (offset + bytes > staging_size_) {
-            context_.recorders().flush_all();
-            if (staging_retire_value_ != 0) {
-                context_.wait(staging_retire_value_);
+        StagingRing& ring, const size_t bytes, const size_t alignment) {
+        ensure_staging(ring, bytes + alignment);
+        VkDeviceSize start = align_up(ring.head, std::max<size_t>(alignment, 4));
+        // A slice does not wrap around: skip the rest of the buffer instead.
+        if (start / ring.size != (start + bytes - 1) / ring.size)
+            start = align_up(start, ring.size);
+        while (start + bytes - ring.tail > ring.size) {
+            if (ring.uses.empty()) {
+                ring.tail = start;
+                break;
             }
-            staging_head_ = 0;
-            staging_retire_value_ = 0;
-            offset = 0;
+            const auto [end, value] = ring.uses.front();
+            if (context_.completed_timeline() < value) {
+                context_.recorders().flush_through(value);
+                context_.wait(value);
+            }
+            ring.tail = end;
+            ring.uses.pop_front();
         }
-        staging_head_ = offset + bytes;
+        ring.head = start + bytes;
+        const VkDeviceSize offset = start % ring.size;
         return StagingSlice{
-            .buffer = staging_buffer_,
+            .buffer = ring.buffer,
             .offset = offset,
             .size = bytes,
-            .mapped = staging_mapped_ + offset,
+            .mapped = ring.mapped + offset,
         };
+    }
+
+    void VulkanMemory::retire_staging(StagingRing& ring, const uint64_t value) {
+        if (!ring.uses.empty() && ring.uses.back().value == value)
+            ring.uses.back().end = ring.head;
+        else
+            ring.uses.push_back({ring.head, value});
+    }
+
+    uint64_t VulkanMemory::record_with_parameters(
+        const std::span<const std::byte> parameters, const std::span<const StorageRef> reads,
+        const std::span<const StorageRef> writes,
+        const std::function<void(VkCommandBuffer, const ParameterBlock&)>& command,
+        const VkPipelineStageFlags2 stage, std::shared_ptr<void> lifetime) {
+        std::lock_guard lock(parameters_.mutex);
+        const StagingSlice slice = acquire_staging(parameters_, parameters.size(), parameter_alignment_);
+        std::memcpy(slice.mapped, parameters.data(), parameters.size());
+        // Submission makes earlier host writes visible to the device, so the read needs no barrier.
+        const ParameterBlock block{parameters_.address + slice.offset, parameter_set_, static_cast<uint32_t>(slice.offset)};
+        const uint64_t value = context_.recorders().record(
+            reads, writes, [&](const VkCommandBuffer buffer) { command(buffer, block); },
+            stage, VK_WHOLE_SIZE, std::move(lifetime));
+        retire_staging(parameters_, value);
+        return value;
     }
 
     StorageRef VulkanMemory::allocate(const size_t bytes, const size_t alignment,
@@ -431,6 +530,28 @@ namespace lfs::core::internal {
         // one pins its whole pool block while it waits for a same-size request.
         const bool cacheable = host_visible || (!direct_class && !direct);
         const bool holdable = direct && !direct_class;
+        const auto fits = [&](const VkDeviceSize size) {
+            // Within an eighth of the request and of the same export class, so reuse wastes little and keeps interop.
+            return size >= bucket_size && size <= bucket_size + (direct ? bucket_size / 8 : 0) &&
+                   (size <= kMaxExportSize) == (bucket_size <= kMaxExportSize);
+        };
+        // The smallest freed buffer whose commands have not completed yet. It keeps last_use, so record() submits its
+        // earlier users first, and its next use waits for every command before it on the queue.
+        const auto take_in_flight = [&] {
+            auto best = retired_.end();
+            for (auto candidate = retired_.begin(); candidate != retired_.end(); ++candidate) {
+                const auto& freed = **candidate;
+                if (freed.holdable == holdable && freed.cacheable == cacheable && !freed.host_visible && !freed.shared_outside_queue &&
+                    fits(freed.allocated_size) && (best == retired_.end() || freed.allocated_size < (*best)->allocated_size))
+                    best = candidate;
+            }
+            if (best == retired_.end())
+                return std::unique_ptr<AllocationRecord>{};
+            auto taken = std::move(*best);
+            retired_.erase(best);
+            taken->accesses = {{0, AllocationRecord::Access{.writer = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}}};
+            return taken;
+        };
         std::unique_ptr<AllocationRecord> record;
         if (cacheable) {
             std::lock_guard lock(allocations_mutex_);
@@ -440,20 +561,19 @@ namespace lfs::core::internal {
             if (free_iterator != free_lists.end() && !free_iterator->second.empty()) {
                 record = std::move(free_iterator->second.back());
                 free_iterator->second.pop_back();
+            } else if (!host_visible) {
+                record = take_in_flight();
             }
         } else if (holdable) {
             std::lock_guard lock(allocations_mutex_);
             collect_retired_locked(context_.completed_timeline());
-            // Take the smallest held buffer within an eighth of the request, of
-            // the same export class, so reuse wastes little and keeps interop.
-            // A held buffer may still be in flight: it keeps last_use and its
-            // access state, so record() submits its earlier users first and
-            // prepare_accesses orders the new writes after them on the queue.
+            // Held buffers may be in flight as well.
             const auto held = held_.lower_bound(bucket_size);
-            if (held != held_.end() && held->first <= bucket_size + bucket_size / 8 &&
-                (held->first <= kMaxExportSize) == (bucket_size <= kMaxExportSize)) {
+            if (held != held_.end() && fits(held->first)) {
                 record = std::move(held->second);
                 held_.erase(held);
+            } else {
+                record = take_in_flight();
             }
         }
         if (!record) {
@@ -500,55 +620,47 @@ namespace lfs::core::internal {
                 if (!direct)
                     allocation_info.pool = device_pool_;
             }
+            if (direct) {
+                // Exportable memory that is not dedicated is compressible on NVIDIA. Reading or writing it all over a
+                // few hundred MiB takes 5 to 12 times as long.
+                allocation_info.pool = pooled_export ? export_pool_ : VK_NULL_HANDLE;
+                allocation_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+            }
 #ifdef __APPLE__
             // Private blocks must declare native export too; this includes large
             // scene attributes and host-visible scalar/readback allocations.
-            const bool metal_export = context_.caps().metal_objects;
-            if (direct) {
-                if (!pooled_export && !metal_export) {
-#else
-            if (direct) {
-                if (!pooled_export) {
-#endif
-                    allocation_info.pool = VK_NULL_HANDLE;
-                    allocation_info.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-                } else {
-                    // Exportable buffers need ordinary memory rather than Vulkan's
-                    // dedicated-allocation chain. Give this large buffer one block
-                    // sized to its requirements, released with the allocation.
-                    const auto check_setup = [&](const VkResult result, const char* operation) {
-                        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-                            result == VK_ERROR_OUT_OF_HOST_MEMORY ||
-                            result == VK_ERROR_OUT_OF_POOL_MEMORY ||
-                            result == VK_ERROR_FRAGMENTED_POOL)
-                            throw_storage_allocation_error(bytes, alignment, context, result);
-                        vk_check(&context_, result, operation);
-                    };
-                    VkBuffer probe = VK_NULL_HANDLE;
-                    check_setup(vkCreateBuffer(context_.device(), &buffer_info, nullptr, &probe),
-                                "vkCreateBuffer(export requirements)");
-                    VkMemoryRequirements requirements{};
-                    vkGetBufferMemoryRequirements(context_.device(), probe, &requirements);
-                    vkDestroyBuffer(context_.device(), probe, nullptr);
-                    VmaPoolCreateInfo pool_info{};
-                    check_setup(vmaFindMemoryTypeIndexForBufferInfo(
-                                    context_.allocator(), &buffer_info, &allocation_info,
-                                    &pool_info.memoryTypeIndex),
-                                "vmaFindMemoryTypeIndexForBufferInfo(export block)");
-                    pool_info.blockSize = align_up(requirements.size, std::max<VkDeviceSize>(requirements.alignment, 65536));
-                    pool_info.maxBlockCount = 1;
-#ifdef __APPLE__
-                    pool_info.pMemoryAllocateNext = metal_export ? &metal_export_info_ : static_cast<void*>(&export_alloc_info_);
-#else
-                    pool_info.pMemoryAllocateNext = &export_alloc_info_;
-#endif
-                    record->private_pool = std::make_unique<AllocationRecord::PrivatePool>();
-                    record->private_pool->allocator = context_.allocator();
-                    check_setup(vmaCreatePool(context_.allocator(), &pool_info, &record->private_pool->pool),
-                                "vmaCreatePool(export block)");
-                    allocation_info.pool = record->private_pool->pool;
-                }
+            if (direct && context_.caps().metal_objects) {
+                // One block sized to the buffer's requirements, released with the allocation.
+                const auto check_setup = [&](const VkResult result, const char* operation) {
+                    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                        result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+                        result == VK_ERROR_OUT_OF_POOL_MEMORY ||
+                        result == VK_ERROR_FRAGMENTED_POOL)
+                        throw_storage_allocation_error(bytes, alignment, context, result);
+                    vk_check(&context_, result, operation);
+                };
+                allocation_info.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+                VkBuffer probe = VK_NULL_HANDLE;
+                check_setup(vkCreateBuffer(context_.device(), &buffer_info, nullptr, &probe),
+                            "vkCreateBuffer(export requirements)");
+                VkMemoryRequirements requirements{};
+                vkGetBufferMemoryRequirements(context_.device(), probe, &requirements);
+                vkDestroyBuffer(context_.device(), probe, nullptr);
+                VmaPoolCreateInfo pool_info{};
+                check_setup(vmaFindMemoryTypeIndexForBufferInfo(
+                                context_.allocator(), &buffer_info, &allocation_info,
+                                &pool_info.memoryTypeIndex),
+                            "vmaFindMemoryTypeIndexForBufferInfo(export block)");
+                pool_info.blockSize = align_up(requirements.size, std::max<VkDeviceSize>(requirements.alignment, 65536));
+                pool_info.maxBlockCount = 1;
+                pool_info.pMemoryAllocateNext = &metal_export_info_;
+                record->private_pool = std::make_unique<AllocationRecord::PrivatePool>();
+                record->private_pool->allocator = context_.allocator();
+                check_setup(vmaCreatePool(context_.allocator(), &pool_info, &record->private_pool->pool),
+                            "vmaCreatePool(export block)");
+                allocation_info.pool = record->private_pool->pool;
             }
+#endif
             VkResult result = vmaCreateBuffer(
                 context_.allocator(), &buffer_info, &allocation_info,
                 &record->buffer, &record->allocation, &mapping_info);
@@ -589,7 +701,7 @@ namespace lfs::core::internal {
                            "vkGetBufferDeviceAddress returned zero for tensor storage");
         }
         record->requested_size = bytes;
-        if (!record->holdable)
+        if (record->last_use <= context_.completed_timeline())
             record->last_use = 0;
         record->descriptor_owner.backend = GpuBackend::Vulkan;
         record->descriptor_owner.pending_recorder.store(0, std::memory_order_relaxed);
@@ -783,11 +895,11 @@ namespace lfs::core::internal {
         if (request.bytes == 0) {
             return;
         }
-        std::lock_guard staging_lock(staging_mutex_);
+        std::lock_guard staging_lock(uploads_.mutex);
         const auto* source = static_cast<const std::byte*>(request.src.data) +
                              request.src.byte_offset;
         for (size_t offset = 0; offset < request.bytes; offset += kTransferChunk) {
-            const StagingSlice slice = acquire_staging(std::min(kTransferChunk, request.bytes - offset), 16);
+            const StagingSlice slice = acquire_staging(uploads_, std::min(kTransferChunk, request.bytes - offset), 16);
             std::memcpy(slice.mapped, source + offset, slice.size);
             auto destination = request.dst;
             destination.byte_offset += offset;
@@ -803,7 +915,7 @@ namespace lfs::core::internal {
                                     &region);
                 },
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, slice.size);
-            staging_retire_value_ = std::max(staging_retire_value_, value);
+            retire_staging(uploads_, value);
             if (request.bytes > kTransferChunk)
                 context_.recorders().flush_current();
         }
@@ -815,7 +927,8 @@ namespace lfs::core::internal {
         }
         const std::array reads{request.src};
         const std::array writes{request.dst};
-        const uint64_t value = context_.recorders().record(
+        // Device memory is only read after the recorder has ordered it behind this copy, so `synchronous` needs no wait.
+        context_.recorders().record(
             reads, writes, [&](const VkCommandBuffer command) {
                 const VkDeviceSize source = offset_for(request.src);
                 const VkDeviceSize destination = offset_for(request.dst);
@@ -839,11 +952,6 @@ namespace lfs::core::internal {
                 }
             },
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, request.bytes);
-        if (request.synchronous) {
-            context_.recorders().flush_storage(request.dst);
-            context_.wait(value);
-            context_.check_fault_buffer();
-        }
     }
 
     void VulkanMemory::memset(const FillRequest& request) {
@@ -860,11 +968,11 @@ namespace lfs::core::internal {
         const size_t aligned_bytes = (request.bytes - head_bytes) & ~size_t{3};
         const size_t tail_bytes = request.bytes - head_bytes - aligned_bytes;
         const size_t edge_bytes = head_bytes + tail_bytes;
-        std::unique_lock staging_lock(staging_mutex_, std::defer_lock);
+        std::unique_lock staging_lock(uploads_.mutex, std::defer_lock);
         StagingSlice edge{};
         if (edge_bytes != 0) {
             staging_lock.lock();
-            edge = acquire_staging(edge_bytes, 4);
+            edge = acquire_staging(uploads_, edge_bytes, 4);
             std::memset(edge.mapped, request.value, edge_bytes);
         }
         const std::array writes{request.dst};
@@ -898,12 +1006,7 @@ namespace lfs::core::internal {
             },
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, request.bytes);
         if (edge_bytes != 0) {
-            staging_retire_value_ = std::max(staging_retire_value_, value);
-        }
-        if (request.synchronous) {
-            context_.recorders().flush_storage(request.dst);
-            context_.wait(value);
-            context_.check_fault_buffer();
+            retire_staging(uploads_, value);
         }
     }
 
@@ -932,6 +1035,25 @@ namespace lfs::core::internal {
         }
     }
 
+    // Keeps a completed direct buffer in held_ while they all stay within the spare limit; the least recently used
+    // ones make room.
+    bool VulkanMemory::keep_spare_locked(std::unique_ptr<AllocationRecord>& record,
+                                         std::vector<std::unique_ptr<AllocationRecord>>& released) {
+        if (record->allocated_size > spare_limit_)
+            return false;
+        VkDeviceSize spare = record->allocated_size;
+        for (const auto& [size, kept] : held_)
+            spare += size;
+        while (spare > spare_limit_) {
+            const auto oldest = std::ranges::min_element(held_, {}, [](const auto& entry) { return entry.second->last_use; });
+            spare -= oldest->first;
+            released.push_back(std::move(oldest->second));
+            held_.erase(oldest);
+        }
+        held_.emplace(record->allocated_size, std::move(record));
+        return true;
+    }
+
     void VulkanMemory::collect_retired_locked(const uint64_t completed) {
         std::vector<std::unique_ptr<AllocationRecord>> released;
         std::erase_if(retired_, [&](auto& record) {
@@ -942,6 +1064,9 @@ namespace lfs::core::internal {
             }
             if (!done) {
                 return false;
+            }
+            if (record->holdable && !record->shared_outside_queue && keep_spare_locked(record, released)) {
+                return true;
             }
             if (!record->cacheable) {
                 released.push_back(std::move(record));
@@ -1135,7 +1260,7 @@ namespace lfs::core::internal {
             }
         }
         return allocations_.size() + retired_.size() + held_.size() + free_count +
-               (staging_buffer_ != VK_NULL_HANDLE ? 1 : 0);
+               (uploads_.buffer != VK_NULL_HANDLE ? 1 : 0) + (parameters_.buffer != VK_NULL_HANDLE ? 1 : 0);
     }
 
     bool VulkanMemory::owns_address(const void* const pointer) const noexcept {
@@ -1165,7 +1290,7 @@ namespace lfs::core::internal {
     }
 
     void VulkanMemory::shutdown() {
-        std::scoped_lock lock(allocations_mutex_, staging_mutex_);
+        std::scoped_lock lock(allocations_mutex_, uploads_.mutex, parameters_.mutex);
         if (shutting_down_) {
             return;
         }
@@ -1185,18 +1310,25 @@ namespace lfs::core::internal {
         }
         retired_.clear();
         destroy_free_locked();
-        if (staging_buffer_ != VK_NULL_HANDLE) {
-            vmaDestroyBuffer(context_.allocator(), staging_buffer_, staging_allocation_);
-            staging_buffer_ = VK_NULL_HANDLE;
-            staging_allocation_ = VK_NULL_HANDLE;
-            staging_mapped_ = nullptr;
-        }
+        destroy_staging(uploads_);
+        destroy_staging(parameters_);
+        if (parameter_pool_ != VK_NULL_HANDLE)
+            vkDestroyDescriptorPool(context_.device(), parameter_pool_, nullptr);
+        if (parameter_layout_ != VK_NULL_HANDLE)
+            vkDestroyDescriptorSetLayout(context_.device(), parameter_layout_, nullptr);
+        parameter_pool_ = VK_NULL_HANDLE;
+        parameter_layout_ = VK_NULL_HANDLE;
+        parameter_set_ = VK_NULL_HANDLE;
 #ifdef __APPLE__
         if (host_pool_ != VK_NULL_HANDLE) {
             vmaDestroyPool(context_.allocator(), host_pool_);
             host_pool_ = VK_NULL_HANDLE;
         }
 #endif
+        if (export_pool_ != VK_NULL_HANDLE) {
+            vmaDestroyPool(context_.allocator(), export_pool_);
+            export_pool_ = VK_NULL_HANDLE;
+        }
         if (device_pool_ != VK_NULL_HANDLE) {
             vmaDestroyPool(context_.allocator(), device_pool_);
             device_pool_ = VK_NULL_HANDLE;

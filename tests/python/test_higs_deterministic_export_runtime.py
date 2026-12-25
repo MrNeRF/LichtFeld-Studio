@@ -11,9 +11,59 @@ import pytest
 from runtime_test_app import isolated_app
 from test_api_camera_project_runtime import _editor
 from test_render_capture_camera import _capture
+from test_render_capture_environment import _splat_fixture
 from test_render_on_demand_idle import _tool
 
 pytestmark = [pytest.mark.gpu, pytest.mark.integration]
+
+
+@pytest.mark.parametrize("route", ["capture", "png"])
+@pytest.mark.parametrize("side", [5, 65], ids=["single-partition", "multiple-partitions"])
+def test_render_exports_preserve_splat_coverage(tmp_path, route, side):
+    from PIL import Image, ImageStat
+
+    model = tmp_path / "translucent-grid.ply"
+    _splat_fixture(model, side=side)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, """
+import lichtfeld as lf
+lf.toggle_ui()
+lf.set_camera((0., 0., 2.), (0., 0., 0.))
+settings = lf.get_render_settings()
+settings.raster_backend = "3dgs"
+settings.focal_length_mm = 35
+settings.show_grid = False
+settings.show_coord_axes = False
+settings.show_pivot = False
+""")
+        # The centered grid covers the central square at this camera pose.
+        # Check each cell against an absolute floor, even on the first frame.
+        for frame in range(48):
+            if route == "png":
+                output = tmp_path / "viewport.png"
+                # Change the render extent to exercise reuse across exports.
+                size = (512, 768) if frame % 2 == 0 else (384, 576)
+                _editor(endpoint, f"""lf.export_viewport_image(
+    {str(output)!r}, width={size[0]}, height={size[1]}, include_provenance=False)
+""")
+                with Image.open(output) as exported:
+                    image = exported.convert("RGB")
+                assert image.size == size
+            else:
+                result, image = _capture(endpoint, {})
+                assert image is not None, result
+            width, height = image.size
+            cell = min(width, height) * 3 // 25
+            left = (width - 5 * cell) // 2
+            top = (height - 5 * cell) // 2
+            for row in range(5):
+                for column in range(5):
+                    x, y = left + column * cell, top + row * cell
+                    red = ImageStat.Stat(image.crop((x, y, x + cell, y + cell))).mean[0]
+                    assert red > 40, (route, side * side, frame, image.size, row, column, red)
 
 
 def _depth_ties(path):
@@ -68,7 +118,8 @@ def pixel_bytes(image):
 for panel in ['left', 'right']:
     lf.set_camera((0., 0., 4.), (0., 0., 0.), (0., 1., 0.), panel=panel)
 """)
-        reference = None
+        export_reference = None
+        capture_reference = None
         for mode in ["alpha_blend", "stochastic", "steady_splats"]:
             _tool(endpoint, "render_settings_set", {"transparency_mode": mode})
             # Float output and the synchronous capture callback must both rebuild
@@ -89,12 +140,17 @@ assert pixel_bytes(first_capture.image) == pixel_bytes(second_capture.image)
                 _editor(endpoint, f"lf.export_viewport_image({json.dumps(str(path))}, include_provenance=False)")
             with Image.open(paths[0]) as first, Image.open(paths[1]) as second:
                 assert first.size == second.size
-                assert first.tobytes() == second.tobytes()
+                pixels = (first.size, first.tobytes())
+                assert pixels == (second.size, second.tobytes())
+                if export_reference is None:
+                    export_reference = pixels
+                assert pixels == export_reference
+
             for _ in range(2):
                 result, image = _capture(endpoint, {})
                 assert image is not None, result
                 assert max(high for low, high in image.getextrema()) > 0
-                pixels = (image.size, image.tobytes())
-                if reference is None:
-                    reference = pixels
-                assert pixels == reference
+                captured = (image.size, image.tobytes())
+                if capture_reference is None:
+                    capture_reference = captured
+                assert captured == capture_reference

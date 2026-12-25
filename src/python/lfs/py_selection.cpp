@@ -180,16 +180,24 @@ namespace lfs::python {
                                                       settings); // legacy converters are X-only by contract
         }
 
+        // Screen window of the filter: scales are fractions of the viewport, offsets run from -1 to 1.
+        struct DepthWindow {
+            float scale_x = MAX_WINDOW_SCALE;
+            float scale_y = MAX_WINDOW_SCALE;
+            float offset_x = 0.0f;
+            float offset_y = 0.0f;
+        };
+
         void configure_depth_filter(vis::RenderSettings& settings, const bool enabled,
                                     const float depth_near, const float depth_far,
                                     const float frustum_half_width) {
-            const float clamped_near = std::max(depth_near, 0.0f);
-            const float clamped_far = std::max(depth_far, clamped_near);
+            const auto range = vis::clampDepthFilterRange(depth_near, depth_far,
+                                                          settings.orthographic && !settings.equirectangular);
             const float clamped_width = std::max(frustum_half_width, 0.05f);
 
             settings.depth_filter_enabled = enabled;
-            settings.depth_filter_min = glm::vec3(-clamped_width, -DEPTH_FILTER_HALF_HEIGHT, -clamped_far);
-            settings.depth_filter_max = glm::vec3(clamped_width, DEPTH_FILTER_HALF_HEIGHT, -clamped_near);
+            settings.depth_filter_min = glm::vec3(-clamped_width, -DEPTH_FILTER_HALF_HEIGHT, -range.depth_far);
+            settings.depth_filter_max = glm::vec3(clamped_width, DEPTH_FILTER_HALF_HEIGHT, -range.depth_near);
 
             if (!enabled) {
                 return;
@@ -211,13 +219,32 @@ namespace lfs::python {
             }
         }
 
-        void write_legacy_window_scale(vis::RenderSettings& settings,
-                                       const float frustum_half_width,
-                                       const float depth_far) {
-            const float clamped_scale =
-                convert_legacy_half_width_to_scale(frustum_half_width, depth_far, settings);
-            settings.depth_filter_scale_x = clamped_scale;
-            settings.depth_filter_scale_y = clamped_scale;
+        // The Selection tool owns near and far; the window belongs to the settings of the active
+        // view. Nullopt keeps the window.
+        void apply_depth_filter(const bool enabled, const float depth_near, const float depth_far,
+                                const std::optional<DepthWindow>& window) {
+            auto* const rm = get_rm();
+            if (rm && window) {
+                auto settings = rm->getSettings();
+                settings.depth_filter_scale_x = window->scale_x;
+                settings.depth_filter_scale_y = window->scale_y;
+                settings.depth_filter_offset_x = window->offset_x;
+                settings.depth_filter_offset_y = window->offset_y;
+                rm->updateSettings(settings);
+            }
+            if (auto* const tool = get_selection_tool()) {
+                tool->setDepthFilterRange(enabled, depth_near, depth_far);
+                // An inactive tool keeps the range to itself. Selection commands read the view.
+                if (!tool->isEnabled()) {
+                    tool->syncDepthFilterToRenderSettings();
+                }
+            } else if (rm) {
+                auto settings = rm->getSettings();
+                configure_depth_filter(settings, enabled, depth_near, depth_far,
+                                       informational_half_width_from_settings(settings, std::max(depth_far, 0.0f)));
+                rm->updateSettings(settings);
+            }
+            lfs::python::markProjectSessionChapterCommitted("VIEW");
         }
 
         void apply_legacy_depth_filter(const bool enabled,
@@ -225,111 +252,60 @@ namespace lfs::python {
                                        const float depth_far,
                                        const float frustum_half_width) {
             g_last_legacy_half_width = std::max(frustum_half_width, 0.05f);
-            auto* const tool = get_selection_tool();
-            auto* const rm = get_rm();
-            // Skip the scale pre-write when the tool exists but is disabled: the
-            // tool ignores setDepthFilterRange in that state, and a lone scale
-            // write would half-apply the request. Legacy calls defer all values
-            // atomically, matching the pre-window behavior.
-            if (rm && (!tool || tool->isEnabled())) {
-                auto settings = rm->getSettings();
-                write_legacy_window_scale(settings, frustum_half_width, depth_far);
-                rm->updateSettings(settings);
-            }
-            if (tool) {
-                tool->setDepthFilterRange(enabled, depth_near, depth_far, g_last_legacy_half_width);
-                return;
-            }
-            if (!rm) {
-                return;
-            }
-            auto settings = rm->getSettings();
-            configure_depth_filter(settings, enabled, depth_near, depth_far, frustum_half_width);
-            write_legacy_window_scale(settings, frustum_half_width, depth_far);
-            rm->updateSettings(settings);
-        }
-
-        void apply_depth_filter_window(const bool enabled,
-                                       const float depth_near,
-                                       const float depth_far,
-                                       const float scale,
-                                       const float offset_x,
-                                       const float offset_y,
-                                       const std::optional<float> scale_y) {
-            auto* const tool = get_selection_tool();
-            if (tool && !tool->isEnabled()) {
-                // A disable request cannot half-apply; skip everything so the call
-                // stays atomic (the toolbar data-model init passes enabled=false
-                // before any tool is active).
-                if (!enabled) {
-                    return;
+            std::optional<DepthWindow> window;
+            if (const auto* const rm = get_rm()) {
+                window.emplace(); // the whole viewport
+                if (frustum_half_width > 0.0f) {
+                    const auto settings = rm->getSettings();
+                    const float scale = convert_legacy_half_width_to_scale(frustum_half_width, depth_far, settings);
+                    window = DepthWindow{.scale_x = scale,
+                                         .scale_y = scale,
+                                         .offset_x = settings.depth_filter_offset_x,
+                                         .offset_y = settings.depth_filter_offset_y};
                 }
-                // The tool ignores setDepthFilterRange while disabled; writing the window
-                // fields into settings anyway would half-apply the request.
-                // Known residual: this gate cannot see the tool's one-shot
-                // preserve_restored_render_state_ window during project restore. An
-                // enable/modify call there self-heals within one frame (the per-frame
-                // update() stamp is not preserve-gated); only disabling the filter in
-                // that window can leave the restored render-side flag stale until the
-                // tool is next enabled (or another apply path stamps settings).
-                throw std::runtime_error("Selection tool is not active/enabled; activate it before setting the depth filter window");
             }
-            const float clamped_scale_x = std::clamp(scale, MIN_WINDOW_SCALE, MAX_WINDOW_SCALE);
-            const float clamped_scale_y =
-                std::clamp(scale_y.value_or(scale), MIN_WINDOW_SCALE, MAX_WINDOW_SCALE);
-            const float clamped_offset_x = std::clamp(offset_x, -1.0f, 1.0f);
-            const float clamped_offset_y = std::clamp(offset_y, -1.0f, 1.0f);
-            auto* const rm = get_rm();
-            if (rm) {
-                auto settings = rm->getSettings();
-                settings.depth_filter_scale_x = clamped_scale_x;
-                settings.depth_filter_scale_y = clamped_scale_y;
-                settings.depth_filter_offset_x = clamped_offset_x;
-                settings.depth_filter_offset_y = clamped_offset_y;
-                rm->updateSettings(settings);
-            }
-            const float informational_half_width = rm
-                                                       ? informational_half_width_from_settings(
-                                                             rm->getSettings(), std::max(depth_far, 0.0f))
-                                                       : g_last_legacy_half_width;
-            if (tool) {
-                tool->setDepthFilterRange(enabled, depth_near, depth_far,
-                                          std::max(informational_half_width, 0.05f));
-                return;
-            }
-            if (!rm) {
-                return;
-            }
-            auto settings = rm->getSettings();
-            configure_depth_filter(settings, enabled, depth_near, depth_far,
-                                   std::max(informational_half_width, 0.05f));
-            settings.depth_filter_scale_x = clamped_scale_x;
-            settings.depth_filter_scale_y = clamped_scale_y;
-            settings.depth_filter_offset_x = clamped_offset_x;
-            settings.depth_filter_offset_y = clamped_offset_y;
-            rm->updateSettings(settings);
+            apply_depth_filter(enabled, depth_near, depth_far, window);
         }
 
-        [[nodiscard]] std::tuple<float, float> fallback_depth_near_far(const vis::RenderSettings& settings) {
-            // The constructor default is not in the near/far encoding - session
-            // restore makes the same distinction before decoding a box. Decoding
-            // it anyway reads it as near 0 / far 0, so a script that read the
-            // range and wrote it back would build a zero-width band. Report the
-            // legacy range instead, which is what the no-manager branches of
-            // these getters already return.
-            //
-            // Test the sentinel, not merely the disabled flag:
-            // configure_depth_filter writes a real near/far box before it returns
-            // for a disabled request, so a caller can legitimately hold a band
-            // with the filter switched off, and that band must still read back.
-            if (!settings.depth_filter_enabled &&
-                settings.depth_filter_min.z == 0.0f &&
-                settings.depth_filter_max.z == 100.0f) {
-                return {DEFAULT_LEGACY_DEPTH_NEAR, DEFAULT_LEGACY_DEPTH_FAR};
+        struct DepthFilterState {
+            bool enabled = false;
+            float depth_near = DEFAULT_LEGACY_DEPTH_NEAR;
+            float depth_far = DEFAULT_LEGACY_DEPTH_FAR;
+            float half_width = g_last_legacy_half_width;
+            DepthWindow window{.scale_x = DEFAULT_WINDOW_SCALE, .scale_y = DEFAULT_WINDOW_SCALE};
+        };
+
+        [[nodiscard]] DepthFilterState read_depth_filter() {
+            DepthFilterState state;
+            const auto* const tool = get_selection_tool();
+            if (tool) {
+                state.enabled = tool->isDepthFilterEnabled();
+                state.depth_near = tool->getDepthNear();
+                state.depth_far = tool->getDepthFar();
             }
-            const float depth_near = std::max(-settings.depth_filter_max.z, 0.0f);
-            const float depth_far = std::max(-settings.depth_filter_min.z, depth_near);
-            return {depth_near, depth_far};
+            const auto* const rm = get_rm();
+            if (!rm) {
+                return state;
+            }
+            const auto settings = rm->getSettings();
+            // Deactivating the tool switches the filter of the view off, but not the tool's own flag.
+            if (!tool || !tool->isEnabled()) {
+                state.enabled = settings.depth_filter_enabled;
+            }
+            if (!tool) {
+                // The box of a view without a range is not in the near/far encoding.
+                if (const auto range = vis::tools::depthFilterRangeOfBox(settings.depth_filter_min,
+                                                                         settings.depth_filter_max)) {
+                    state.depth_near = range->depth_near;
+                    state.depth_far = range->depth_far;
+                }
+            }
+            state.half_width = informational_half_width_from_settings(settings, state.depth_far);
+            state.window = {.scale_x = settings.depth_filter_scale_x,
+                            .scale_y = settings.depth_filter_scale_y,
+                            .offset_x = settings.depth_filter_offset_x,
+                            .offset_y = settings.depth_filter_offset_y};
+            return state;
         }
     } // namespace
 
@@ -533,10 +509,10 @@ namespace lfs::python {
         sel.def(
             "set_depth_filter", [](bool enabled, float depth_far, float frustum_half_width, float depth_near) {
                 apply_legacy_depth_filter(enabled, depth_near, depth_far, frustum_half_width);
-                lfs::python::markProjectSessionChapterCommitted("VIEW");
             },
             nb::arg("enabled"), nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 50.0f, nb::arg("depth_near") = 0.0f, "Deprecated. Set selection depth filter in camera space.\n"
                                                                                                                                     "frustum_half_width is converted to a screen-space window scale:\n"
+                                                                                                                                    "- 0 or less: the whole viewport\n"
                                                                                                                                     "- pinhole: scale = clamp(half_width / (tan(hfov/2) * far), 0.05, 1.0) when far > 1e-3 "
                                                                                                                                     "and a viewport is available; otherwise scale = 0.35\n"
                                                                                                                                     "- ortho: scale = clamp(half_width / (0.5 * ortho_width), 0.05, 1.0)\n"
@@ -546,10 +522,11 @@ namespace lfs::python {
         sel.def(
             "set_depth_filter_range", [](bool enabled, float depth_near, float depth_far, float frustum_half_width) {
                 apply_legacy_depth_filter(enabled, depth_near, depth_far, frustum_half_width);
-                lfs::python::markProjectSessionChapterCommitted("VIEW");
             },
             nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 50.0f, "Deprecated. Set selection depth filter range in camera space as (near, far, width).\n"
+                                                                                                                                    "An orthographic view accepts a negative near.\n"
                                                                                                                                     "frustum_half_width is converted to a screen-space window scale:\n"
+                                                                                                                                    "- 0 or less: the whole viewport\n"
                                                                                                                                     "- pinhole: scale = clamp(half_width / (tan(hfov/2) * far), 0.05, 1.0) when far > 1e-3 "
                                                                                                                                     "and a viewport is available; otherwise scale = 0.35\n"
                                                                                                                                     "- ortho: scale = clamp(half_width / (0.5 * ortho_width), 0.05, 1.0)\n"
@@ -558,46 +535,29 @@ namespace lfs::python {
 
         sel.def(
             "set_depth_filter_window", [](bool enabled, float depth_near, float depth_far, float scale, float offset_x, float offset_y, std::optional<float> scale_y) {
-                // None resolves without state access and retains the legacy projection path.
-
-                apply_depth_filter_window(enabled, depth_near, depth_far, scale, offset_x, offset_y, scale_y);
-                lfs::python::markProjectSessionChapterCommitted("VIEW");
+                apply_depth_filter(enabled, depth_near, depth_far,
+                                   DepthWindow{.scale_x = std::clamp(scale, MIN_WINDOW_SCALE, MAX_WINDOW_SCALE),
+                                               .scale_y = std::clamp(scale_y.value_or(scale), MIN_WINDOW_SCALE, MAX_WINDOW_SCALE),
+                                               .offset_x = std::clamp(offset_x, -1.0f, 1.0f),
+                                               .offset_y = std::clamp(offset_y, -1.0f, 1.0f)});
             },
             nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 100.0f, nb::arg("scale") = 0.35f, nb::arg("offset_x") = 0.0f, nb::arg("offset_y") = 0.0f, nb::arg("scale_y") = nb::none(), "Set the screen-space selection depth window.\n"
-                                                                                                                                                                                                                "scale is the X-axis on-screen fraction of the viewport (0.05-1.0, "
-                                                                                                                                                                                                                "default 0.35).\n"
-                                                                                                                                                                                                                "scale_y is the Y-axis fraction; None uses scale for isotropic "
-                                                                                                                                                                                                                "compatibility.\n"
-                                                                                                                                                                                                                "offset_x/offset_y are fractions of available travel (-1 to 1, default "
-                                                                                                                                                                                                                "0).\n"
-                                                                                                                                                                                                                "When the Selection tool exists but is not active/enabled, "
-                                                                                                                                                                                                                "enable/modify\n"
-                                                                                                                                                                                                                "requests (enabled=True) raise RuntimeError because they cannot be "
-                                                                                                                                                                                                                "applied\n"
-                                                                                                                                                                                                                "atomically; disable requests (enabled=False) are silent atomic no-ops,\n"
-                                                                                                                                                                                                                "matching the legacy calls' contract.\n"
+                                                                                                                                                                                                                "scale is the X-axis on-screen fraction of the viewport (clamped to [0.05, 1.0], default 0.35).\n"
+                                                                                                                                                                                                                "scale_y is the Y-axis fraction; None uses scale for compatibility.\n"
+                                                                                                                                                                                                                "offset_x/offset_y are fractions of available travel (clamped to [-1, 1], default 0).\n"
                                                                                                                                                                                                                 "The window belongs to the active 3D view.");
 
         sel.def(
+            "set_depth_filter_panel_range", [](bool enabled, float depth_near, float depth_far) {
+                apply_depth_filter(enabled, depth_near, depth_far, std::nullopt);
+            },
+            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = vis::kDefaultDepthFilterFar, "Set the selection depth range and keep the window's size and offset.\n"
+                                                                                                                  "An orthographic view accepts a negative near.");
+
+        sel.def(
             "get_depth_filter", []() -> std::tuple<bool, float, float> {
-                if (const auto* const tool = get_selection_tool()) {
-                    const auto* const rm = get_rm();
-                    const float informational_half_width = rm
-                                                               ? informational_half_width_from_settings(
-                                                                     rm->getSettings(), tool->getDepthFar())
-                                                               : g_last_legacy_half_width;
-                    return {tool->isDepthFilterEnabled(),
-                            tool->getDepthFar(),
-                            informational_half_width};
-                }
-                auto* rm = get_rm();
-                if (!rm)
-                    return {false, 100.0f, g_last_legacy_half_width};
-                const auto& settings = rm->getSettings();
-                const auto [depth_near, depth_far] = fallback_depth_near_far(settings);
-                (void)depth_near;
-                return {settings.depth_filter_enabled, depth_far,
-                        informational_half_width_from_settings(settings, depth_far)};
+                const auto state = read_depth_filter();
+                return {state.enabled, state.depth_far, state.half_width};
             },
             "Get depth filter state: (enabled, depth_far, frustum_half_width).\n"
             "frustum_half_width is a derived informational read-back of the far-plane-equivalent "
@@ -605,26 +565,8 @@ namespace lfs::python {
 
         sel.def(
             "get_depth_filter_range", []() -> std::tuple<bool, float, float, float> {
-                if (const auto* const tool = get_selection_tool()) {
-                    const auto* const rm = get_rm();
-                    const float informational_half_width = rm
-                                                               ? informational_half_width_from_settings(
-                                                                     rm->getSettings(), tool->getDepthFar())
-                                                               : g_last_legacy_half_width;
-                    return {tool->isDepthFilterEnabled(),
-                            tool->getDepthNear(),
-                            tool->getDepthFar(),
-                            informational_half_width};
-                }
-                auto* rm = get_rm();
-                if (!rm)
-                    return {false, 0.0f, 100.0f, g_last_legacy_half_width};
-                const auto& settings = rm->getSettings();
-                const auto [depth_near, depth_far] = fallback_depth_near_far(settings);
-                return {settings.depth_filter_enabled,
-                        depth_near,
-                        depth_far,
-                        informational_half_width_from_settings(settings, depth_far)};
+                const auto state = read_depth_filter();
+                return {state.enabled, state.depth_near, state.depth_far, state.half_width};
             },
             "Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width).\n"
             "frustum_half_width is a derived informational read-back of the far-plane-equivalent "
@@ -632,42 +574,49 @@ namespace lfs::python {
 
         sel.def(
             "get_depth_filter_window", []() -> std::tuple<bool, float, float, float, float, float, float> {
-                if (const auto* const tool = get_selection_tool()) {
-                    const auto* const rm = get_rm();
-                    float scale_x = DEFAULT_WINDOW_SCALE;
-                    float scale_y = DEFAULT_WINDOW_SCALE;
-                    float offset_x = 0.0f;
-                    float offset_y = 0.0f;
-                    if (rm) {
-                        const auto& settings = rm->getSettings();
-                        scale_x = settings.depth_filter_scale_x;
-                        scale_y = settings.depth_filter_scale_y;
-                        offset_x = settings.depth_filter_offset_x;
-                        offset_y = settings.depth_filter_offset_y;
-                    }
-                    return {tool->isDepthFilterEnabled(),
-                            tool->getDepthNear(),
-                            tool->getDepthFar(),
-                            scale_x,
-                            scale_y,
-                            offset_x,
-                            offset_y};
-                }
-                auto* rm = get_rm();
-                if (!rm)
-                    return {false, 0.0f, 100.0f, DEFAULT_WINDOW_SCALE, DEFAULT_WINDOW_SCALE, 0.0f, 0.0f};
-                const auto& settings = rm->getSettings();
-                const auto [depth_near, depth_far] = fallback_depth_near_far(settings);
-                return {settings.depth_filter_enabled,
-                        depth_near,
-                        depth_far,
-                        settings.depth_filter_scale_x,
-                        settings.depth_filter_scale_y,
-                        settings.depth_filter_offset_x,
-                        settings.depth_filter_offset_y};
+                const auto state = read_depth_filter();
+                return {state.enabled, state.depth_near, state.depth_far,
+                        state.window.scale_x, state.window.scale_y, state.window.offset_x, state.window.offset_y};
             },
             "Get the active view's selection depth window: (enabled, near, far, "
             "scale_x, scale_y, offset_x, offset_y).");
+
+        sel.def(
+            "set_depth_filter_enabled", [](bool enabled) {
+                const auto state = read_depth_filter();
+                if (auto* const tool = get_selection_tool()) {
+                    // The tool picks a range that fits the scene when none was set yet.
+                    tool->setDepthFilterEnabled(enabled);
+                    tool->syncDepthFilterToRenderSettings();
+                    if (state.enabled != enabled) {
+                        lfs::python::markProjectSessionChapterCommitted("VIEW");
+                    }
+                    return;
+                }
+                apply_depth_filter(enabled, state.depth_near, state.depth_far, std::nullopt);
+            },
+            nb::arg("enabled"), "Enable or disable the selection depth filter. The first enable picks a range that fits the scene.");
+
+        sel.def(
+            "get_depth_filter_reference_distance", []() -> float {
+                const auto* const tool = get_selection_tool();
+                return tool ? tool->getDepthFilterReferenceDistance() : vis::tools::SelectionTool::kDefaultHomeDistance;
+            },
+            "Return the active view's stable scene-scale reference distance for depth filter sliders.");
+
+        sel.def(
+            "is_depth_filter_orthographic", []() -> bool {
+                if (const auto* const tool = get_selection_tool()) {
+                    return tool->isDepthFilterOrthographic();
+                }
+                const auto* const rm = get_rm();
+                if (!rm) {
+                    return false;
+                }
+                const auto settings = rm->getSettings();
+                return settings.orthographic && !settings.equirectangular;
+            },
+            "Return whether the selection depth filter's view uses orthographic projection.");
 
         // ─────────────────────────────────────────────────────────────────────
         // CROP FILTER
@@ -747,52 +696,54 @@ namespace lfs::python {
         sel.def(
             "pick_at_screen", [](float screen_x, float screen_y) -> std::optional<PyPickResult> {
                 auto* rm = get_rm();
-                if (!rm)
+                auto* const gm = get_gui_manager();
+                auto* const viewer = gm ? gm->getViewer() : nullptr;
+                if (!rm || !viewer)
                     return std::nullopt;
 
-                float vx, vy, vw, vh;
-                get_viewport_bounds(vx, vy, vw, vh);
-                const float local_x = screen_x - vx;
-                const float local_y = screen_y - vy;
-
-                const float depth = rm->getDepthAtPixel(rm->activeViewId(),
-                                                        static_cast<int>(local_x), static_cast<int>(local_y));
-                if (depth <= 0.0f)
+                // The split panel under the point has its own camera and, in an
+                // orthographic view, its own zoom.
+                const auto viewport_pos = gm->getViewportPos();
+                const auto viewport_size = gm->getViewportSize();
+                const auto panel = rm->resolveViewerPanel(
+                    rm->activeViewId(), viewer->getViewport(),
+                    {viewport_pos.x, viewport_pos.y},
+                    {viewport_size.x, viewport_size.y},
+                    glm::vec2(screen_x, screen_y));
+                if (!panel || !panel->valid())
+                    return std::nullopt;
+                if (!panel->sampling_frame)
                     return std::nullopt;
 
-                auto view_info = vis::get_current_view_info();
-                if (!view_info)
+                // Depth is published per panel at the render size.
+                const float render_x = (screen_x - panel->x) * static_cast<float>(panel->render_width) / panel->width;
+                const float render_y = (screen_y - panel->y) * static_cast<float>(panel->render_height) / panel->height;
+                // The sample carries its own validity: an orthographic hit at or behind
+                // the eye plane has a zero or negative depth and is still a surface.
+                const auto depth = rm->sampleDepthAt(
+                    rm->activeViewId(),
+                    {static_cast<int>(render_x), static_cast<int>(render_y)},
+                    {panel->render_width, panel->render_height},
+                    panel->panel);
+                if (!depth.hit())
                     return std::nullopt;
 
-                Viewport vp(static_cast<size_t>(vw), static_cast<size_t>(vh));
-                for (int i = 0; i < 3; ++i)
-                    for (int j = 0; j < 3; ++j)
-                        vp.camera.R[i][j] = view_info->rotation[j * 3 + i];
-                vp.camera.t = glm::vec3(
-                    view_info->translation[0],
-                    view_info->translation[1],
-                    view_info->translation[2]);
-
-                const glm::vec3 world_pos = vp.unprojectPixel(
-                    local_x,
-                    local_y,
-                    depth,
-                    rm->getFocalLengthMm(),
-                    view_info->orthographic,
-                    view_info->ortho_scale);
-
-                constexpr float INVALID = -1e10f;
-                if (world_pos.x <= INVALID)
+                const glm::vec3 world_pos = panel->sampling_frame->unprojectRasterPixel(
+                    {static_cast<float>(static_cast<int>(render_x)),
+                     static_cast<float>(static_cast<int>(render_y))},
+                    depth.view_depth);
+                if (!Viewport::isValidWorldPosition(world_pos))
                     return std::nullopt;
 
                 const int gaussian_id = rm->getHoveredGaussianId();
 
                 return PyPickResult{
                     gaussian_id,
-                    depth,
+                    depth.view_depth,
                     {world_pos.x, world_pos.y, world_pos.z}};
             },
             nb::arg("screen_x"), nb::arg("screen_y"), "Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. "
+                                                      "Depth is measured along the view axis; in an orthographic view it can be zero or negative. "
                                                       "The index field reflects the gaussian under the current cursor, not the queried coordinates.");
 
         // ─────────────────────────────────────────────────────────────────────

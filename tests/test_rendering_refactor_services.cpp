@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/editor_context.hpp"
+#include "core/environment_math.hpp"
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/event_bridge.hpp"
@@ -22,6 +23,7 @@
 #include "input/key_codes.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/loader.hpp"
+#include "io/session_chapters.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
 #include "operator/ops/depth_window_ops.hpp"
@@ -29,6 +31,7 @@
 #include "project/session_state.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/graphics_external_tensor.hpp"
+#include "rendering/passes/vulkan_environment_pass.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering.hpp"
@@ -53,12 +56,16 @@
 #include "visualizer/rendering/viewport_artifact_service.hpp"
 #include "visualizer/rendering/viewport_frame_lifecycle_service.hpp"
 #include "visualizer/rendering/viewport_interop_service.hpp"
+#include "visualizer/rendering/viewport_overlay_service.hpp"
 #include "visualizer/rendering/viewport_request_builder.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
+#include "window/vulkan_barrier2.hpp"
 #include "window/vulkan_context.hpp"
 #include "window/window_manager.hpp"
+
+#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -70,6 +77,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <limits>
@@ -141,7 +149,7 @@ namespace lfs::vis {
         settings.environment_mode = EnvironmentBackgroundMode::Equirectangular;
         settings.environment_map_path = "sky.hdr";
         for (const auto mode : {SplitViewMode::Disabled,
-                                SplitViewMode::PLYComparison}) {
+                                SplitViewMode::NodeComparison}) {
             settings.split_view_mode = mode;
             EXPECT_TRUE(environmentBackgroundUsesTransparentViewerCompositing(settings));
         }
@@ -150,7 +158,7 @@ namespace lfs::vis {
     TEST(EnvironmentCompositingTest, SolidEmptyAndGroundTruthKeepOpaqueRendering) {
         RenderSettings settings;
         for (const auto mode : {SplitViewMode::Disabled,
-                                SplitViewMode::PLYComparison, SplitViewMode::GTComparison}) {
+                                SplitViewMode::NodeComparison, SplitViewMode::GTComparison}) {
             settings.split_view_mode = mode;
             settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
             settings.environment_map_path = "sky.hdr";
@@ -216,6 +224,448 @@ namespace lfs::vis {
             }
         }
         std::filesystem::remove(path);
+    }
+
+    TEST(EnvironmentCompositingTest, SkyboxModeRequiresLearnedSnapshotAndCompositesDisplaySrgb) {
+        RenderSettings settings;
+        settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+        EXPECT_FALSE(environmentBackgroundEnabled(settings, false));
+        EXPECT_TRUE(environmentBackgroundEnabled(settings, true));
+        for (const auto mode : {SplitViewMode::Disabled, SplitViewMode::IndependentDual, SplitViewMode::NodeComparison}) {
+            settings.split_view_mode = mode;
+            EXPECT_TRUE(environmentBackgroundUsesTransparentViewerCompositing(settings, true));
+        }
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        EXPECT_FALSE(environmentBackgroundUsesTransparentViewerCompositing(settings, true));
+
+        // Directional SH1 skybox: zenith=(0.75,0.80,0.85), nadir=(0,0,0.05).
+        auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        snapshot->degree = 1;
+        snapshot->revision = 42;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        snapshot->coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        snapshot->coeffs[1] = (0.40f - 0.5f) * inv_c0;
+        snapshot->coeffs[2] = (0.45f - 0.5f) * inv_c0;
+        snapshot->coeffs[3] = snapshot->coeffs[4] = snapshot->coeffs[5] = 0.40f * inv_c1;
+
+        const glm::mat3 eff = computeSkyboxEffectiveRotation(
+            lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES, 0.0f, glm::mat3(1.0f));
+        const glm::vec3 up = eff * glm::vec3(0.0f, 1.0f, 0.0f);
+        const glm::vec3 dn = eff * glm::vec3(0.0f, -1.0f, 0.0f);
+        const auto zenith = lfs::core::eval_skybox_sh_rgb(*snapshot, up.x, up.y, up.z);
+        const auto nadir = lfs::core::eval_skybox_sh_rgb(*snapshot, dn.x, dn.y, dn.z);
+        EXPECT_NEAR(zenith[0], 0.75f, 1e-4f);
+        EXPECT_NEAR(zenith[2], 0.85f, 1e-4f);
+        EXPECT_NEAR(nadir[0], 0.0f, 1e-4f);
+        EXPECT_NEAR(nadir[2], 0.05f, 1e-4f);
+
+        // Ortho parallel rays + off-center top-origin cy=20 optical axis.
+        const glm::mat3 eye(1.0f);
+        const auto ortho = lfs::core::envmath::environmentWorldDirection(
+            0.0f, 0.0f, 100.0f, 100.0f, false, 50.0f, 50.0f, 50.0f, 20.0f, &eye[0][0], true);
+        EXPECT_NEAR(ortho.z, -1.0f, 1e-6f);
+        const auto at_cy = lfs::core::envmath::environmentWorldDirection(
+            49.5f, 19.5f, 100.0f, 100.0f, false, 50.0f, 50.0f, 50.0f, 20.0f, &eye[0][0], false);
+        EXPECT_NEAR(at_cy.z, -1.0f, 1e-6f);
+
+        // Split-view CPU composite evaluates SH skybox directly in display sRGB.
+        constexpr int W = 16, H = 16;
+        std::vector<float> pixels(4 * W * H, 0.2f);
+        std::fill(pixels.begin() + 3 * W * H, pixels.end(), 0.25f);
+        auto img = std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(pixels, {4, H, W}, lfs::core::Device::CPU));
+        const glm::mat3 look_up(glm::vec3(1, 0, 0), glm::vec3(0, 0, 1), glm::vec3(0, -1, 0));
+        SplitViewCpuDesc sp;
+        sp.content_rect = {0, 0, W, H};
+        sp.left.image = sp.right.image = img;
+        sp.left.end_position = sp.right.start_position = 0.5f;
+        for (auto* panel : {&sp.left, &sp.right}) {
+            panel->environment.enabled = true;
+            panel->environment.skybox_sh = snapshot;
+            panel->environment.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+            panel->environment.camera_to_world = look_up;
+            panel->environment.viewport_size = {W, H};
+            panel->environment.intrinsics = {1000.0f, 1000.0f, W * 0.5f, H * 0.5f};
+        }
+        const auto capture = RenderingManager::composeSplitViewCpu(sp, {W, H});
+        ASSERT_TRUE(capture);
+        const float* p = capture->ptr<float>();
+        const size_t c_idx = (static_cast<size_t>(H / 2) * W + 2) * 3;
+        EXPECT_NEAR(p[c_idx + 0], 0.2f * 0.25f + 0.75f * 0.75f, 1e-2f);
+        EXPECT_NEAR(p[c_idx + 2], 0.2f * 0.25f + 0.85f * 0.75f, 1e-2f);
+
+        screen::ScreenService mgr_views;
+        RenderingManager mgr(mgr_views);
+        EXPECT_FALSE(mgr.hasLearnedSkybox());
+        mgr.setLearnedSkybox(snapshot);
+        EXPECT_EQ(mgr.learnedSkyboxSnapshot()->revision, 42u);
+        mgr.clearLearnedSkybox();
+        EXPECT_FALSE(mgr.hasLearnedSkybox());
+    }
+
+    TEST(EnvironmentCompositingTest, ProjectViewAutoEnablesSkyboxAndRespectsExplicitMode) {
+        auto snapshot = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        snapshot->degree = 3;
+        snapshot->revision = 202;
+        snapshot->coeffs[0] = 0.6f;
+
+        const auto view_dom = lfs::io::project::default_session_chapter_dom(lfs::io::project::SessionJsonChapterKind::View);
+        const auto settings_json = view_dom.get_json("render_settings");
+        ASSERT_TRUE(settings_json.has_value());
+        const auto parsed = project::renderSettingsFromProjectJson(*settings_json);
+        ASSERT_TRUE(parsed);
+        EXPECT_FALSE(project::isProjectEnvironmentModeExplicit(*settings_json, parsed->environment_mode));
+
+        // Both restore orders auto-enable Skybox for non-explicit SolidColor VIEW.
+        for (const bool view_first : {true, false}) {
+            screen::ScreenService mgr_views;
+            RenderingManager mgr(mgr_views);
+            if (view_first) {
+                mgr.restoreSettingsFromProject(*parsed, false);
+                mgr.setLearnedSkybox(snapshot, true);
+            } else {
+                mgr.setLearnedSkybox(snapshot, true);
+                mgr.restoreSettingsFromProject(*parsed, false);
+            }
+            EXPECT_EQ(mgr.getSettings().environment_mode, EnvironmentBackgroundMode::Skysphere);
+            EXPECT_FALSE(mgr.isEnvironmentModeExplicit());
+
+            // User switch back to SolidColor marks mode explicit and survives round-trip in both orders.
+            auto user_solid = mgr.getSettings();
+            user_solid.environment_mode = EnvironmentBackgroundMode::SolidColor;
+            ASSERT_TRUE(mgr.updateSettingsFromUser(user_solid));
+            EXPECT_TRUE(mgr.isEnvironmentModeExplicit());
+
+            auto saved_json = project::renderSettingsToProjectJson(mgr.getSettings());
+            saved_json["environment_mode_explicit"] = mgr.isEnvironmentModeExplicit();
+            auto saved_dom = view_dom;
+            ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+                saved_dom, lfs::io::JsonChapterDom::Json{{"render_settings", saved_json}}));
+            EXPECT_TRUE(lfs::io::project::validate_session_chapter_dom(
+                lfs::io::project::SessionJsonChapterKind::View, saved_dom));
+
+            const auto reloaded_json = saved_dom.get_json("render_settings");
+            const auto reloaded = project::renderSettingsFromProjectJson(*reloaded_json);
+            ASSERT_TRUE(reloaded && project::isProjectEnvironmentModeExplicit(*reloaded_json, reloaded->environment_mode));
+
+            screen::ScreenService reopen_views;
+            RenderingManager reopen(reopen_views);
+            if (view_first) {
+                reopen.restoreSettingsFromProject(*reloaded, true);
+                reopen.setLearnedSkybox(snapshot, true);
+            } else {
+                reopen.setLearnedSkybox(snapshot, true);
+                reopen.restoreSettingsFromProject(*reloaded, true);
+            }
+            EXPECT_EQ(reopen.getSettings().environment_mode, EnvironmentBackgroundMode::SolidColor);
+            EXPECT_TRUE(reopen.isEnvironmentModeExplicit());
+        }
+
+        // Non-SolidColor modes (e.g. Equirectangular) without explicit flag are always explicit.
+        auto hdri_dom = view_dom;
+        ASSERT_TRUE(hdri_dom.set("render_settings.environment_mode", 1));
+        EXPECT_TRUE(project::isProjectEnvironmentModeExplicit(
+            *hdri_dom.get_json("render_settings"), EnvironmentBackgroundMode::Equirectangular));
+
+        // Skysphere mode keeps legacy environment_mode within [0, 1] for v0.5.4 compatibility
+        // while preserving Skysphere round-trip, legacy 2 reads, and older-reader Equirectangular edits.
+        RenderSettings sky_settings;
+        sky_settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+        const auto sky_json = project::renderSettingsToProjectJson(sky_settings);
+        ASSERT_TRUE(sky_json.contains("environment_mode"));
+        EXPECT_EQ(sky_json.at("environment_mode").get<int>(), 0);
+        EXPECT_EQ(sky_json.at("environment_mode_skysphere").get<bool>(), true);
+        const auto sky_restored = project::renderSettingsFromProjectJson(sky_json);
+        ASSERT_TRUE(sky_restored);
+        EXPECT_EQ(sky_restored->environment_mode, EnvironmentBackgroundMode::Skysphere);
+
+        // Legacy nightly project that wrote environment_mode == 2 without the boolean flag still loads.
+        auto legacy_two_json = sky_json;
+        legacy_two_json["environment_mode"] = 2;
+        legacy_two_json.erase("environment_mode_skysphere");
+        const auto legacy_two_restored = project::renderSettingsFromProjectJson(legacy_two_json);
+        ASSERT_TRUE(legacy_two_restored);
+        EXPECT_EQ(legacy_two_restored->environment_mode, EnvironmentBackgroundMode::Skysphere);
+
+        // If an older build switches environment_mode to Equirectangular (1) while retaining
+        // environment_mode_skysphere == true, Equirectangular wins.
+        auto older_edited_json = sky_json;
+        older_edited_json["environment_mode"] = 1;
+        const auto older_edited_restored = project::renderSettingsFromProjectJson(older_edited_json);
+        ASSERT_TRUE(older_edited_restored);
+        EXPECT_EQ(older_edited_restored->environment_mode, EnvironmentBackgroundMode::Equirectangular);
+
+        // Switching from Skysphere back to SolidColor clears environment_mode_skysphere on merge.
+        auto merged_dom = view_dom;
+        ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+            merged_dom, lfs::io::JsonChapterDom::Json{{"render_settings", sky_json}}));
+        RenderSettings solid_settings;
+        solid_settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+            merged_dom,
+            lfs::io::JsonChapterDom::Json{{"render_settings", project::renderSettingsToProjectJson(solid_settings)}}));
+        const auto cleared_json = merged_dom.get_json("render_settings");
+        ASSERT_TRUE(cleared_json.has_value());
+        EXPECT_EQ(cleared_json->at("environment_mode_skysphere").get<bool>(), false);
+        const auto cleared_restored = project::renderSettingsFromProjectJson(*cleared_json);
+        ASSERT_TRUE(cleared_restored);
+        EXPECT_EQ(cleared_restored->environment_mode, EnvironmentBackgroundMode::SolidColor);
+    }
+
+    TEST(EnvironmentCompositingTest, SkyboxBasisFollowsOwningTrainingNodeAndVideoCompositeSupportsSkybox) {
+        SceneManager scene_manager;
+        auto& scene = scene_manager.getScene();
+        auto make_splat = [] {
+            auto s = std::make_unique<lfs::core::SplatData>();
+            s->means() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+            s->sh0() = lfs::core::Tensor::zeros({1, 1, 3}, lfs::core::Device::CUDA);
+            s->scaling_raw() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+            s->rotation_raw() = lfs::core::Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, lfs::core::Device::CUDA);
+            s->opacity_raw() = lfs::core::Tensor::zeros({1, 1}, lfs::core::Device::CUDA);
+            return s;
+        };
+        const auto other_id = scene.addSplat("extra_ply", make_splat());
+        const auto train_id = scene.addSplat("training_model", make_splat());
+        scene.setTrainingModelNode(scene.getNodeById(train_id)->uuid);
+
+        const glm::mat4 rot_y = glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(0, 1, 0));
+        const glm::mat4 rot_x = glm::rotate(glm::mat4(1.0f), glm::half_pi<float>(), glm::vec3(1, 0, 0));
+        scene.setNodeTransform("extra_ply", rot_y);
+        scene.setNodeTransform("training_model", rot_x);
+        scene_manager.changeContentType(SceneManager::ContentType::SplatFiles);
+
+        const glm::mat3 expected = glm::transpose(lfs::rendering::orthonormalizedRotation(
+            lfs::rendering::dataWorldTransformToVisualizerWorld(rot_x)));
+        for (const bool hide_other : {false, true}) {
+            if (hide_other)
+                scene.setNodeVisibility(other_id, false);
+            const auto state = scene_manager.buildRenderState({.metadata_only = true});
+            for (int c = 0; c < 3; ++c)
+                for (int r = 0; r < 3; ++r)
+                    EXPECT_NEAR(state.skybox_world_to_data[c][r], expected[c][r], 1e-5f);
+        }
+
+        // Video composite evaluates SH skybox directly without loading map_path.
+        auto engine = lfs::rendering::RenderingEngine::create();
+        ASSERT_NE(engine, nullptr);
+        auto sky = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        sky->degree = 1;
+        sky->revision = 7;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        sky->coeffs[0] = (0.20f - 0.5f) * inv_c0;
+        sky->coeffs[1] = (0.40f - 0.5f) * inv_c0;
+        sky->coeffs[2] = (0.80f - 0.5f) * inv_c0;
+        lfs::rendering::VideoCompositeFrameRequest req;
+        req.viewport.size = req.frame_view.size = {8, 8};
+        req.frame_view.orthographic = true;
+        req.environment.enabled = true;
+        req.environment.map_path = "/nonexistent/stale_hdri_must_not_be_loaded.hdr";
+        req.environment.skybox_sh = sky;
+        req.environment.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+        const auto composited = engine->renderVideoCompositeFrame(std::nullopt, req);
+        ASSERT_TRUE(composited) << composited.error();
+        const auto host = composited->cpu().contiguous();
+        const float* ptr = host.ptr<float>();
+        EXPECT_NEAR(ptr[0], 0.20f, 1e-3f);
+        EXPECT_NEAR(ptr[64], 0.40f, 1e-3f);
+        EXPECT_NEAR(ptr[128], 0.80f, 1e-3f);
+    }
+
+    TEST(EnvironmentCompositingTest, VulkanEnvironmentPassAnalyticSkyboxIgnoresQuadFlipY) {
+        if (!SDL_InitSubSystem(SDL_INIT_VIDEO))
+            GTEST_SKIP() << SDL_GetError();
+        struct VideoGuard {
+            ~VideoGuard() { SDL_QuitSubSystem(SDL_INIT_VIDEO); }
+        } video_guard;
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> window(
+            SDL_CreateWindow("Env pass test", 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN), SDL_DestroyWindow);
+        if (!window)
+            GTEST_SKIP() << SDL_GetError();
+        VulkanContext context;
+        if (!context.init(window.get(), 64, 64))
+            GTEST_SKIP() << context.lastError();
+
+        constexpr std::uint32_t kW = 64, kH = 64;
+        const VkDevice dev = context.device();
+        const VmaAllocator alloc = context.allocator();
+
+        auto make_quad = [&](const bool flip_y) {
+            const float tv = flip_y ? 1.0f : 0.0f, bv = flip_y ? 0.0f : 1.0f;
+            const float verts[24] = {-1, -1, 0, tv, 1, -1, 1, tv, 1, 1, 1, bv, -1, -1, 0, tv, 1, 1, 1, bv, -1, 1, 0, bv};
+            VkBuffer buf = VK_NULL_HANDLE;
+            VmaAllocation ba = VK_NULL_HANDLE;
+            const VkBufferCreateInfo bi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                        .size = sizeof(verts),
+                                        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+            const VmaAllocationCreateInfo ai{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT,
+                                             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+            EXPECT_EQ(vmaCreateBuffer(alloc, &bi, &ai, &buf, &ba, nullptr), VK_SUCCESS);
+            void* p = nullptr;
+            EXPECT_EQ(vmaMapMemory(alloc, ba, &p), VK_SUCCESS);
+            std::memcpy(p, verts, sizeof(verts));
+            EXPECT_EQ(vmaFlushAllocation(alloc, ba, 0, sizeof(verts)), VK_SUCCESS);
+            vmaUnmapMemory(alloc, ba);
+            return std::pair{buf, ba};
+        };
+        auto [q_norm, q_norm_a] = make_quad(false);
+        auto [q_flip, q_flip_a] = make_quad(true);
+
+        VkImage img = VK_NULL_HANDLE;
+        VmaAllocation img_a = VK_NULL_HANDLE;
+        const VkImageCreateInfo ici{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                                    .imageType = VK_IMAGE_TYPE_2D,
+                                    .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                    .extent = {kW, kH, 1},
+                                    .mipLevels = 1,
+                                    .arrayLayers = 1,
+                                    .samples = VK_SAMPLE_COUNT_1_BIT,
+                                    .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                    .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+        const VmaAllocationCreateInfo img_ai{.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        ASSERT_EQ(vmaCreateImage(alloc, &ici, &img_ai, &img, &img_a, nullptr), VK_SUCCESS);
+
+        VkImageView view = VK_NULL_HANDLE;
+        const VkImageViewCreateInfo ivci{.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                         .image = img,
+                                         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                         .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        ASSERT_EQ(vkCreateImageView(dev, &ivci, nullptr, &view), VK_SUCCESS);
+
+        VkBuffer rb = VK_NULL_HANDLE;
+        VmaAllocation rb_a = VK_NULL_HANDLE;
+        const VkBufferCreateInfo rbi{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                                     .size = kW * kH * 4,
+                                     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        const VmaAllocationCreateInfo rbai{.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,
+                                           .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        ASSERT_EQ(vmaCreateBuffer(alloc, &rbi, &rbai, &rb, &rb_a, nullptr), VK_SUCCESS);
+
+        VkCommandPool pool = VK_NULL_HANDLE;
+        const VkCommandPoolCreateInfo cpci{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                           .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                                           .queueFamilyIndex = context.graphicsQueueFamily()};
+        ASSERT_EQ(vkCreateCommandPool(dev, &cpci, nullptr, &pool), VK_SUCCESS);
+
+        VulkanEnvironmentPass pass_n, pass_f;
+        ASSERT_TRUE(pass_n.init(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, q_norm));
+        ASSERT_TRUE(pass_f.init(context, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED, q_flip));
+
+        const VkRect2D rect{{6, 4}, {52, 56}};
+        const auto render_with = [&](VulkanEnvironmentPass& pass, const VulkanEnvironmentParams& params) {
+            pass.prepare(params, 0);
+            EXPECT_TRUE(pass.hasTexture(0));
+            VkCommandBuffer cb = VK_NULL_HANDLE;
+            const VkCommandBufferAllocateInfo ai{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                                 .commandPool = pool,
+                                                 .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                 .commandBufferCount = 1};
+            EXPECT_EQ(vkAllocateCommandBuffers(dev, &ai, &cb), VK_SUCCESS);
+            const VkCommandBufferBeginInfo bi{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+            EXPECT_EQ(vkBeginCommandBuffer(cb, &bi), VK_SUCCESS);
+            cmdImageBarrier2(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                             VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            const VkRenderingAttachmentInfo att{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                                .imageView = view,
+                                                .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                                .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+            const VkRenderingInfo ri{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                     .renderArea = {{0, 0}, {kW, kH}},
+                                     .layerCount = 1,
+                                     .colorAttachmentCount = 1,
+                                     .pColorAttachments = &att};
+            vkCmdBeginRendering(cb, &ri);
+            pass.record(cb, rect, params, 0);
+            vkCmdEndRendering(cb);
+            cmdImageBarrier2(cb, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                             VK_ACCESS_2_TRANSFER_READ_BIT);
+            const VkBufferImageCopy region{.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                           .imageExtent = {kW, kH, 1}};
+            vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &region);
+            EXPECT_EQ(vkEndCommandBuffer(cb), VK_SUCCESS);
+            const VkSubmitInfo si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+            EXPECT_EQ(vkQueueSubmit(context.graphicsQueue(), 1, &si, VK_NULL_HANDLE), VK_SUCCESS);
+            EXPECT_EQ(vkQueueWaitIdle(context.graphicsQueue()), VK_SUCCESS);
+            vkFreeCommandBuffers(dev, pool, 1, &cb);
+            void* p = nullptr;
+            EXPECT_EQ(vmaMapMemory(alloc, rb_a, &p), VK_SUCCESS);
+            EXPECT_EQ(vmaInvalidateAllocation(alloc, rb_a, 0, kW * kH * 4), VK_SUCCESS);
+            std::vector<std::uint8_t> out(kW * kH * 4);
+            std::memcpy(out.data(), p, out.size());
+            vmaUnmapMemory(alloc, rb_a);
+            return out;
+        };
+
+        auto make_snap = [](const std::uint64_t rev, const float s) {
+            auto snap = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+            snap->degree = 3;
+            snap->revision = rev;
+            snap->coeffs[0] = 0.05f * s;
+            snap->coeffs[1] = 0.10f;
+            snap->coeffs[2] = 0.25f;
+            snap->coeffs[3] = -0.35f * s;
+            snap->coeffs[4] = 0.15f;
+            snap->coeffs[5] = 0.45f;
+            snap->coeffs[9] = 0.22f;
+            snap->coeffs[16] = -0.18f;
+            snap->coeffs[32] = 0.16f;
+            snap->coeffs[36] = 0.14f;
+            snap->coeffs[46] = -0.12f;
+            return snap;
+        };
+
+        VulkanEnvironmentParams params;
+        params.enabled = true;
+        params.skybox_sh = make_snap(1, 1.0f);
+        params.skybox_world_to_data = lfs::rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+        params.camera_to_world = glm::mat3(glm::rotate(glm::mat4(1.0f), 0.28f, glm::normalize(glm::vec3(0.4f, 0.7f, -0.3f))));
+        params.rotation_radians = 0.35f;
+        params.viewport_size = {static_cast<float>(rect.extent.width), static_cast<float>(rect.extent.height)};
+        params.intrinsics = {40.0f, 40.0f, 24.0f, 20.0f};
+
+        const auto px_n = render_with(pass_n, params);
+        EXPECT_EQ(render_with(pass_f, params), px_n);
+
+        const glm::mat3 eff = computeSkyboxEffectiveRotation(
+            params.skybox_world_to_data, params.rotation_radians, params.camera_to_world);
+        auto check_px = [&](const std::vector<std::uint8_t>& px, const int x, const int y) {
+            const auto d = lfs::core::envmath::environmentWorldDirection(
+                static_cast<float>(x), static_cast<float>(y), params.viewport_size.x, params.viewport_size.y, false,
+                params.intrinsics.x, params.intrinsics.y, params.intrinsics.z, params.intrinsics.w, &eff[0][0], false);
+            const auto exp = lfs::core::eval_skybox_sh_rgb(*params.skybox_sh, d.x, d.y, d.z);
+            const size_t idx = (static_cast<size_t>(rect.offset.y + y) * kW + static_cast<size_t>(rect.offset.x + x)) * 4u;
+            for (int c = 0; c < 3; ++c)
+                EXPECT_NEAR(static_cast<float>(px[idx + c]) / 255.0f, std::clamp(exp[c], 0.0f, 1.0f), 2.0f / 255.0f);
+            EXPECT_EQ(px[idx + 3], 255u);
+        };
+        for (int y = 0; y < static_cast<int>(rect.extent.height); y += 4)
+            for (int x = 0; x < static_cast<int>(rect.extent.width); x += 4)
+                check_px(px_n, x, y);
+
+        params.skybox_sh = make_snap(2, -1.0f);
+        const auto px_u = render_with(pass_n, params);
+        EXPECT_NE(px_u, px_n);
+        check_px(px_u, 26, 10);
+
+        params.enabled = false;
+        pass_n.prepare(params, 0);
+        EXPECT_FALSE(pass_n.hasTexture(0));
+
+        pass_n.shutdown();
+        pass_f.shutdown();
+        vkDestroyCommandPool(dev, pool, nullptr);
+        vmaDestroyBuffer(alloc, rb, rb_a);
+        vkDestroyImageView(dev, view, nullptr);
+        vmaDestroyImage(alloc, img, img_a);
+        vmaDestroyBuffer(alloc, q_norm, q_norm_a);
+        vmaDestroyBuffer(alloc, q_flip, q_flip_a);
+        context.shutdown();
     }
 
     TEST(StaleFrameGuardTest, DeferralsBelowBoundKeepCachedThenEscalateOnce) {
@@ -855,16 +1305,154 @@ namespace lfs::vis {
     TEST(SplitViewServiceTest, SceneClearedDisablesSplitViewAndResetsOffset) {
         SplitViewService service;
         RenderSettings settings;
-        settings.split_view_mode = SplitViewMode::PLYComparison;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
         settings.split_view_offset = 3;
+        settings.split_view_left_node_id = 11;
+        settings.split_view_right_node_id = 22;
 
         const auto result = service.handleSceneCleared(settings);
 
         EXPECT_TRUE(result.mode_changed);
         EXPECT_EQ(settings.split_view_mode, SplitViewMode::Disabled);
         EXPECT_EQ(settings.split_view_offset, 0);
+        EXPECT_FALSE(settings.split_view_left_node_id.has_value());
+        EXPECT_FALSE(settings.split_view_right_node_id.has_value());
     }
 
+    TEST(RenderingRefactorServices, ViewerPanelResolverRoutesDividerAndArtifactSlots) {
+        screen::ScreenService views;
+        RenderingManager manager{views};
+        const auto view = views.activeView();
+        Viewport primary(800, 400);
+        const glm::vec2 origin{10.0f, 20.0f};
+        const glm::vec2 size{800.0f, 400.0f};
+
+        auto settings = manager.getSettings();
+        settings.split_position = 0.25f;
+        settings.split_view_offset = 7;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
+        settings.split_view_left_node_id = 11;
+        settings.split_view_right_node_id = 22;
+        manager.updateSettings(settings);
+
+        const auto left = std::as_const(manager).resolveViewerPanel(
+            view, primary, origin, size, origin + glm::vec2(199.0f, 100.0f));
+        const auto right = std::as_const(manager).resolveViewerPanel(
+            view, primary, origin, size, origin + glm::vec2(200.0f, 100.0f));
+        ASSERT_TRUE(left);
+        ASSERT_TRUE(right);
+        EXPECT_EQ(left->panel, SplitViewPanelId::Left);
+        EXPECT_EQ(left->depth_slot, RenderingManager::ViewerArtifactSlot::SplitLeft);
+        EXPECT_EQ(left->content_node_id, 11);
+        EXPECT_EQ(right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+        EXPECT_EQ(right->content_node_id, 22);
+        EXPECT_EQ(left->viewport, &primary);
+        EXPECT_EQ(right->viewport, &primary);
+        EXPECT_EQ(left->width, size.x);
+        EXPECT_EQ(right->width, size.x);
+
+        auto mutable_right = manager.resolveViewerPanel(
+            view, primary, origin, size, origin + glm::vec2(200.0f, 100.0f));
+        ASSERT_TRUE(mutable_right);
+        EXPECT_EQ(mutable_right->panel, right->panel);
+        EXPECT_EQ(mutable_right->depth_slot, right->depth_slot);
+        EXPECT_EQ(mutable_right->content_node_id, right->content_node_id);
+        EXPECT_EQ(mutable_right->viewport, &primary);
+    }
+
+    TEST(RenderingRefactorServices, ViewerPanelResolverKeepsIndependentAndWipeOwnershipDistinct) {
+        screen::ScreenService views;
+        RenderingManager manager{views};
+        const auto view = views.activeView();
+        Viewport primary(800, 400);
+        const glm::vec2 origin{10.0f, 20.0f};
+        const glm::vec2 size{800.0f, 400.0f};
+        const glm::vec2 right_of_divider{210.0f, 120.0f};
+        auto settings = manager.getSettings();
+        settings.split_view_mode = SplitViewMode::IndependentDual;
+        settings.split_position = 0.25f;
+        settings.split_view_offset = 9;
+        manager.updateSettings(settings);
+
+        const auto independent_right =
+            std::as_const(manager).resolveViewerPanel(view, primary, origin, size, right_of_divider);
+        ASSERT_TRUE(independent_right);
+        EXPECT_EQ(independent_right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(independent_right->camera_panel, SplitViewPanelId::Right);
+        EXPECT_EQ(independent_right->viewport, &manager.projectSecondaryViewport(view));
+        EXPECT_EQ(independent_right->x, 210.0f);
+        EXPECT_EQ(independent_right->width, 600.0f);
+        EXPECT_EQ(independent_right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+
+        RenderingManager::IndependentSplitOverrides overrides;
+        overrides.wipe = true;
+        manager.setIndependentPanelOverrides(std::move(overrides), view);
+        const auto wipe_right =
+            std::as_const(manager).resolveViewerPanel(view, primary, origin, size, right_of_divider);
+        ASSERT_TRUE(wipe_right);
+        EXPECT_EQ(wipe_right->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(wipe_right->camera_panel, SplitViewPanelId::Left);
+        EXPECT_EQ(wipe_right->viewport, &primary);
+        EXPECT_EQ(wipe_right->x, 10.0f);
+        EXPECT_EQ(wipe_right->width, 800.0f);
+        EXPECT_EQ(wipe_right->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+    }
+
+    TEST(RenderingRefactorServices, ViewerPanelResolverMarksGtReferenceHalfUnavailable) {
+        screen::ScreenService views;
+        RenderingManager manager{views};
+        const auto view = views.activeView();
+        Viewport primary(800, 400);
+        auto settings = manager.getSettings();
+        settings.split_view_mode = SplitViewMode::GTComparison;
+        settings.split_position = 0.4f;
+        settings.split_view_offset = 13;
+        manager.updateSettings(settings);
+        auto& state = manager.viewState(view);
+        state.gt_guide_camera = GTPresentedView{
+            .camera = GTRenderCamera{
+                .rotation = glm::mat3(0.0f, 1.0f, 0.0f,
+                                      -1.0f, 0.0f, 0.0f,
+                                      0.0f, 0.0f, 1.0f),
+                .translation = {2.0f, 3.0f, 4.0f},
+                .intrinsics = lfs::rendering::CameraIntrinsics{
+                    .focal_x = 700.0f,
+                    .focal_y = 710.0f,
+                    .center_x = 301.0f,
+                    .center_y = 199.0f,
+                },
+                .equirectangular = false,
+            },
+            .size = {640, 480},
+        };
+        state.vulkan_gt_comparison_content_size_ = {640, 480};
+
+        // 640x480 inside 800x400 letterboxes to about x=133, width=533, so the 40% divider lies near 346.
+        const auto outside = std::as_const(manager).resolveViewerPanel(
+            view, primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(130.0f, 200.0f));
+        const auto reference = std::as_const(manager).resolveViewerPanel(
+            view, primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(343.0f, 200.0f));
+        const auto rendered = std::as_const(manager).resolveViewerPanel(
+            view, primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(349.0f, 200.0f));
+        EXPECT_FALSE(outside.has_value());
+        ASSERT_TRUE(reference);
+        ASSERT_TRUE(rendered);
+        EXPECT_NEAR(reference->x, 133.0f, 1.0f);
+        EXPECT_NEAR(reference->width, 533.0f, 1.0f);
+        EXPECT_EQ(reference->panel, SplitViewPanelId::Left);
+        EXPECT_EQ(reference->depth_slot, RenderingManager::ViewerArtifactSlot::None);
+        EXPECT_EQ(rendered->panel, SplitViewPanelId::Right);
+        EXPECT_EQ(rendered->depth_slot, RenderingManager::ViewerArtifactSlot::SplitRight);
+        ASSERT_TRUE(rendered->sampling_frame.has_value());
+        EXPECT_EQ(rendered->sampling_frame->size, glm::ivec2(640, 480));
+        EXPECT_EQ(rendered->sampling_frame->translation, glm::vec3(2.0f, 3.0f, 4.0f));
+        ASSERT_TRUE(rendered->sampling_frame->intrinsics_override.has_value());
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->focal_x, 700.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->focal_y, 710.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->center_x, 301.0f);
+        EXPECT_FLOAT_EQ(rendered->sampling_frame->intrinsics_override->center_y, 199.0f);
+    }
     TEST(SplitViewServiceTest, GtRenderCameraUsesVisualizerCameraAxesAndNormalizedSceneRotation) {
         using lfs::core::Camera;
         using lfs::core::CameraModelType;
@@ -2235,6 +2823,138 @@ namespace lfs::vis {
         EXPECT_NEAR(data[2 * 10 + 3], 13.0f / 15.0f, 1.0e-6f);
     }
 
+    namespace {
+        std::shared_ptr<lfs::core::Camera> makeDistortedCamera(const int uid) {
+            using lfs::core::Device;
+            using lfs::core::Tensor;
+            return std::make_shared<lfs::core::Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                500.0f, 510.0f, 320.0f, 240.0f,
+                Tensor::from_vector({0.1f, 0.02f}, {2}, Device::CPU),
+                Tensor::from_vector({0.003f, 0.004f}, {2}, Device::CPU),
+                lfs::core::CameraModelType::PINHOLE,
+                "distorted_" + std::to_string(uid) + ".png",
+                std::filesystem::path{}, std::filesystem::path{}, 640, 480, uid);
+        }
+    } // namespace
+
+    TEST(SplitViewServiceTest, GtComparisonUsesPrecomputedUndistortedPinhole) {
+        const auto camera = makeDistortedCamera(7);
+        lfs::core::UndistortParams params{};
+        params.src_fx = 500.0f;
+        params.src_fy = 510.0f;
+        params.src_cx = 320.0f;
+        params.src_cy = 240.0f;
+        params.src_width = 640;
+        params.src_height = 480;
+        params.dst_fx = 450.0f;
+        params.dst_fy = 460.0f;
+        params.dst_cx = 300.0f;
+        params.dst_cy = 200.0f;
+        params.dst_width = 600;
+        params.dst_height = 400;
+        params.model_type = lfs::core::CameraModelType::PINHOLE;
+        camera->adopt_undistortion(params);
+        ASSERT_TRUE(camera->is_undistort_precomputed());
+        ASSERT_FALSE(camera->is_undistort_prepared());
+
+        EXPECT_EQ(detail::gtComparisonPreviewSize(*camera, {1200, 1200}), glm::ivec2(600, 400));
+        EXPECT_EQ(detail::gtComparisonPreviewSize(*camera, {300, 300}), glm::ivec2(300, 200));
+
+        const auto render_camera = detail::buildGTRenderCamera(*camera, {300, 200}, glm::mat4(1.0f));
+        ASSERT_TRUE(render_camera.has_value());
+        ASSERT_TRUE(render_camera->intrinsics.has_value());
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->focal_x, 225.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->focal_y, 230.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->center_x, 150.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->center_y, 100.0f);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, CameraUndistortionSurvivesUndoAndRedo) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::Dataset);
+        auto& scene = manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", lfs::core::NULL_NODE, 3);
+
+        const auto precomputed = makeDistortedCamera(0);
+        precomputed->precompute_undistortion();
+        const auto prepared = makeDistortedCamera(1);
+        prepared->prepare_undistortion();
+        ASSERT_TRUE(prepared->is_undistort_prepared());
+        const auto untouched = makeDistortedCamera(2);
+        ASSERT_FALSE(untouched->is_undistort_precomputed());
+
+        // Also verify undo restore on a radial-only camera with no tangential distortion tensor.
+        const auto radial_only = std::make_shared<lfs::core::Camera>(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
+            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            500.0f, 510.0f, 320.0f, 240.0f,
+            lfs::core::Tensor::from_vector({0.1f, 0.02f}, {2}, lfs::core::Device::CPU),
+            lfs::core::Tensor{},
+            lfs::core::CameraModelType::PINHOLE,
+            "radial_only.png",
+            std::filesystem::path{}, std::filesystem::path{}, 640, 480, 3);
+        ASSERT_FALSE(radial_only->is_undistort_precomputed());
+        {
+            const auto id = scene.addCamera(radial_only->image_name(), group, radial_only);
+            ASSERT_NE(id, lfs::core::NULL_NODE);
+            const auto uuid = scene.getNodeById(id)->uuid;
+            ASSERT_TRUE(manager.removeNodeWithResult(id));
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            const auto* node = scene.getNodeByUuid(uuid);
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->camera, nullptr);
+            EXPECT_TRUE(node->camera->is_undistort_precomputed());
+            EXPECT_FALSE(node->camera->is_undistort_prepared());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+        }
+
+        const auto& solved = precomputed->undistort_params();
+        for (const auto& original : {precomputed, prepared, untouched}) {
+            SCOPED_TRACE(original->uid());
+            const auto id = scene.addCamera(original->image_name(), group, original);
+            ASSERT_NE(id, lfs::core::NULL_NODE);
+            const auto uuid = scene.getNodeById(id)->uuid;
+            const auto removed = manager.removeNodeWithResult(id);
+            ASSERT_TRUE(removed) << removed.error();
+
+            for (int pass = 0; pass < 2; ++pass) {
+                ASSERT_EQ(scene.getNodeByUuid(uuid), nullptr);
+                ASSERT_TRUE(op::undoHistory().undo().success);
+                const auto* node = scene.getNodeByUuid(uuid);
+                ASSERT_NE(node, nullptr);
+                ASSERT_NE(node->camera, nullptr);
+                const auto& restored = *node->camera;
+                EXPECT_NE(node->camera, original);
+                EXPECT_TRUE(restored.is_undistort_precomputed());
+                EXPECT_EQ(restored.is_undistort_prepared(), original->is_undistort_prepared());
+                EXPECT_EQ(restored.camera_width(), original->camera_width());
+                EXPECT_EQ(restored.camera_height(), original->camera_height());
+                EXPECT_EQ(restored.image_width(), original->image_width());
+                EXPECT_EQ(restored.image_height(), original->image_height());
+                EXPECT_FLOAT_EQ(restored.focal_x(), original->focal_x());
+                EXPECT_FLOAT_EQ(restored.focal_y(), original->focal_y());
+                EXPECT_FLOAT_EQ(restored.center_x(), original->center_x());
+                EXPECT_FLOAT_EQ(restored.center_y(), original->center_y());
+                EXPECT_FLOAT_EQ(restored.FoVx(), original->FoVx());
+                EXPECT_FLOAT_EQ(restored.FoVy(), original->FoVy());
+
+                const auto& params = restored.undistort_params();
+                EXPECT_EQ(params.src_width, solved.src_width);
+                EXPECT_EQ(params.src_height, solved.src_height);
+                EXPECT_FLOAT_EQ(params.src_fx, solved.src_fx);
+                EXPECT_FLOAT_EQ(params.src_fy, solved.src_fy);
+                EXPECT_EQ(params.dst_width, solved.dst_width);
+                EXPECT_EQ(params.dst_height, solved.dst_height);
+                EXPECT_FLOAT_EQ(params.dst_fx, solved.dst_fx);
+                EXPECT_FLOAT_EQ(params.dst_fy, solved.dst_fy);
+                EXPECT_FLOAT_EQ(params.dst_cx, solved.dst_cx);
+                EXPECT_FLOAT_EQ(params.dst_cy, solved.dst_cy);
+                ASSERT_TRUE(op::undoHistory().redo().success);
+            }
+        }
+    }
+
     TEST(CameraImageLoadTest, PreviewLoadsCanAvoidMutatingCameraImageDimensions) {
         using lfs::core::Camera;
         using lfs::core::CameraModelType;
@@ -2414,6 +3134,13 @@ namespace lfs::vis {
         EXPECT_EQ(pose.translation, glm::vec3(1.0f, 2.0f, 3.0f));
     }
 
+    // The projection switch reads the height and the pivot depth of the live viewport.
+    Viewport viewportWithPivotDepth(const float height, const float depth) {
+        Viewport viewport(1600, static_cast<size_t>(height));
+        viewport.camera.setPivotViewDepth(depth);
+        return viewport;
+    }
+
     TEST_F(RenderingManagerEventsTest, OrthographicEnterSetsScaleFromCurrentFocal) {
         lfs::vis::screen::ScreenService manager_views;
         RenderingManager manager{manager_views};
@@ -2424,7 +3151,8 @@ namespace lfs::vis {
         constexpr float viewport_height = 900.0f;
         constexpr float distance_to_pivot = 7.5f;
 
-        manager.setOrthographic(true, viewport_height, distance_to_pivot);
+        auto viewport = viewportWithPivotDepth(viewport_height, distance_to_pivot);
+        manager.setOrthographic(true, viewport);
         const auto ortho_settings = manager.getSettings();
         ASSERT_TRUE(ortho_settings.orthographic);
 
@@ -2449,7 +3177,8 @@ namespace lfs::vis {
                 event.emit();
 
                 const auto generation = app_store().render_settings_generation.get();
-                manager.setOrthographic(true, height, 7.5f);
+                auto viewport = viewportWithPivotDepth(height, 7.5f);
+                manager.setOrthographic(true, viewport);
                 const auto selected = manager.getSettings();
                 EXPECT_GT(app_store().render_settings_generation.get(), generation);
                 EXPECT_TRUE(selected.orthographic);
@@ -2464,7 +3193,8 @@ namespace lfs::vis {
     TEST_F(RenderingManagerEventsTest, PanoramaEventLeavesOrthographic) {
         screen::ScreenService manager_views;
         RenderingManager manager{manager_views};
-        manager.setOrthographic(true, 900.0f, 7.5f);
+        auto viewport = viewportWithPivotDepth(900.0f, 7.5f);
+        manager.setOrthographic(true, viewport);
         const float scale = manager.getSettings().ortho_scale;
         const auto generation = app_store().render_settings_generation.get();
         auto event = lfs::core::events::ui::RenderSettingsChanged{};
@@ -2479,7 +3209,8 @@ namespace lfs::vis {
     TEST_F(RenderingManagerEventsTest, UserProjectionChangesSelectRequestedProjection) {
         screen::ScreenService manager_views;
         RenderingManager manager{manager_views};
-        manager.setOrthographic(true, 900.0f, 7.5f);
+        auto viewport = viewportWithPivotDepth(900.0f, 7.5f);
+        manager.setOrthographic(true, viewport);
         auto settings = manager.getSettings();
         settings.equirectangular = true;
         ASSERT_TRUE(manager.updateSettingsFromUser(settings));
@@ -2503,7 +3234,8 @@ namespace lfs::vis {
         event.equirectangular = true;
         event.emit();
         const auto before = manager.getSettings();
-        manager.setOrthographic(false, 900.0f, 7.5f);
+        auto viewport = viewportWithPivotDepth(900.0f, 7.5f);
+        manager.setOrthographic(false, viewport);
         const auto after = manager.getSettings();
         EXPECT_TRUE(after.equirectangular);
         EXPECT_FALSE(after.orthographic);
@@ -2517,7 +3249,8 @@ namespace lfs::vis {
             for (const bool already_orthographic : {false, true}) {
                 screen::ScreenService manager_views;
                 RenderingManager manager{manager_views};
-                manager.setOrthographic(already_orthographic, 900.0f, 7.5f);
+                auto viewport = viewportWithPivotDepth(900.0f, 7.5f);
+                manager.setOrthographic(already_orthographic, viewport);
                 auto saved = manager.getSettings();
                 saved.orthographic = true;
                 saved.equirectangular = true;
@@ -2604,22 +3337,20 @@ namespace lfs::vis {
         settings.focal_length_mm = 35.0f;
         manager.updateSettings(settings);
 
-        constexpr float viewport_height = 900.0f;
-        constexpr float distance_to_pivot = 7.5f;
-
-        manager.setOrthographic(true, viewport_height, distance_to_pivot);
-        manager.setOrthographic(false, viewport_height, distance_to_pivot);
+        auto viewport = viewportWithPivotDepth(900.0f, 7.5f);
+        manager.setOrthographic(true, viewport);
+        manager.setOrthographic(false, viewport);
         const auto after_round_trip = manager.getSettings();
         ASSERT_FALSE(after_round_trip.orthographic);
         EXPECT_FLOAT_EQ(after_round_trip.focal_length_mm, 35.0f);
 
-        manager.setOrthographic(true, viewport_height, distance_to_pivot);
+        manager.setOrthographic(true, viewport);
         settings = manager.getSettings();
         ASSERT_TRUE(settings.orthographic);
         settings.ortho_scale *= std::pow(1.1f, 20.0f);
         manager.updateSettings(settings);
 
-        manager.setOrthographic(false, viewport_height, distance_to_pivot);
+        manager.setOrthographic(false, viewport);
         const auto after_zoom = manager.getSettings();
         ASSERT_FALSE(after_zoom.orthographic);
         EXPECT_FLOAT_EQ(after_zoom.focal_length_mm, 35.0f);
@@ -2805,18 +3536,31 @@ namespace lfs::vis {
         EXPECT_TRUE(state.model_transforms.empty());
         EXPECT_EQ(state.point_cloud_transform,
                   lfs::rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f)));
+        ASSERT_EQ(state.point_cloud_model_transforms.size(), 2u);
+        ASSERT_NE(state.point_cloud_transform_indices, nullptr);
 
         auto means_cpu = state.point_cloud->means.cpu();
         auto acc = means_cpu.accessor<float, 2>();
-        EXPECT_FLOAT_EQ(acc(0, 0), 1.0f);
-        EXPECT_FLOAT_EQ(acc(0, 1), 2.0f);
-        EXPECT_FLOAT_EQ(acc(0, 2), 3.0f);
-        EXPECT_FLOAT_EQ(acc(1, 0), 2.0f);
-        EXPECT_FLOAT_EQ(acc(1, 1), 2.0f);
-        EXPECT_FLOAT_EQ(acc(1, 2), 3.0f);
-        EXPECT_FLOAT_EQ(acc(2, 0), -4.0f);
-        EXPECT_FLOAT_EQ(acc(2, 1), 6.0f);
-        EXPECT_FLOAT_EQ(acc(2, 2), 6.0f);
+        auto indices_cpu = state.point_cloud_transform_indices->cpu().contiguous();
+        const int* idx_ptr = indices_cpu.ptr<int>();
+        auto world_point = [&](size_t row) {
+            const glm::mat4& xform = state.point_cloud_model_transforms.at(static_cast<size_t>(idx_ptr[row]));
+            const glm::vec4 vis_p = xform * glm::vec4(acc(row, 0), acc(row, 1), acc(row, 2), 1.0f);
+            // Convert visualizer world back to data world (dataWorldTransformToVisualizerWorld is self-inverse).
+            return glm::vec3(lfs::rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f)) * vis_p);
+        };
+        const glm::vec3 p0 = world_point(0);
+        const glm::vec3 p1 = world_point(1);
+        const glm::vec3 p2 = world_point(2);
+        EXPECT_FLOAT_EQ(p0.x, 1.0f);
+        EXPECT_FLOAT_EQ(p0.y, 2.0f);
+        EXPECT_FLOAT_EQ(p0.z, 3.0f);
+        EXPECT_FLOAT_EQ(p1.x, 2.0f);
+        EXPECT_FLOAT_EQ(p1.y, 2.0f);
+        EXPECT_FLOAT_EQ(p1.z, 3.0f);
+        EXPECT_FLOAT_EQ(p2.x, -4.0f);
+        EXPECT_FLOAT_EQ(p2.y, 6.0f);
+        EXPECT_FLOAT_EQ(p2.z, 6.0f);
     }
 
     TEST_F(SceneManagerRenderStateTest, MultipleVisiblePointCloudMergeRefreshesWhenSourceDataChanges) {
@@ -2923,7 +3667,7 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(acc(1, 2), 9.0f);
     }
 
-    TEST_F(SceneManagerRenderStateTest, PlyComparisonRendersFromOwnedNodeModelsWithoutCombinedPrep) {
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonRendersFromOwnedNodeModelsWithoutCombinedPrep) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
 
@@ -2941,7 +3685,7 @@ namespace lfs::vis {
         EXPECT_FALSE(scene.combinedModelBuildPending());
 
         RenderSettings settings;
-        settings.split_view_mode = SplitViewMode::PLYComparison;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
         settings.split_position = 0.35f;
         settings.show_rings = true;
         settings.depth_filter_enabled = true;
@@ -2986,7 +3730,7 @@ namespace lfs::vis {
                 {static_cast<int>(i) * 320, 0}, ctx.render_size);
             ASSERT_EQ(request.scene.node_active_sh_degrees, (std::vector<int>{1, 2}));
             ASSERT_EQ(request.scene.model_transforms->size(), 2u);
-            applyPlyComparisonNodeScope(
+            applyNodeComparisonNodeScope(
                 request.scene, request.filters, request.overlay, ctx, node, static_cast<int>(i));
             const std::vector<glm::mat4> transforms{scene_coords::nodeVisualizerWorldTransform(scene, node.id)};
             request.scene.model_transforms = &transforms;
@@ -3039,7 +3783,7 @@ namespace lfs::vis {
         EXPECT_FALSE(observe().changed);
     }
 
-    TEST_F(SceneManagerRenderStateTest, SwitchToEditModePlyComparisonScopesCropAndSelectionToOwnedNodes) {
+    TEST_F(SceneManagerRenderStateTest, SwitchToEditModeNodeComparisonScopesCropAndSelectionToOwnedNodes) {
         using lfs::core::DataType;
         using lfs::core::Device;
         using lfs::core::Tensor;
@@ -3074,7 +3818,7 @@ namespace lfs::vis {
             Tensor::zeros({size_t{3}}, Device::CPU, DataType::Bool);
 
         RenderSettings settings;
-        settings.split_view_mode = SplitViewMode::PLYComparison;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
         settings.split_position = 0.4f;
         settings.show_rings = true;
         settings.depth_filter_enabled = true;
@@ -3112,8 +3856,8 @@ namespace lfs::vis {
         auto right = buildViewportRenderRequest(ctx, ctx.render_size, &viewport);
         left.scene = {};
         right.scene = {};
-        applyPlyComparisonNodeScope(left.scene, left.filters, left.overlay, ctx, *trained, 0);
-        applyPlyComparisonNodeScope(right.scene, right.filters, right.overlay, ctx, *bike, 1);
+        applyNodeComparisonNodeScope(left.scene, left.filters, left.overlay, ctx, *trained, 0);
+        applyNodeComparisonNodeScope(right.scene, right.filters, right.overlay, ctx, *bike, 1);
 
         ASSERT_TRUE(left.filters.crop_region.has_value());
         EXPECT_EQ(left.filters.crop_region->parent_node_index, 0);
@@ -3294,7 +4038,7 @@ namespace lfs::vis {
         EXPECT_TRUE(aggregate.expired());
     }
 
-    TEST_F(SceneManagerRenderStateTest, PlyComparisonMetadataCacheIsDistinctFromFullCombinedState) {
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonMetadataCacheIsDistinctFromFullCombinedState) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
         auto& scene = manager.getScene();
@@ -3336,15 +4080,15 @@ namespace lfs::vis {
         }
     }
 
-    TEST_F(SceneManagerRenderStateTest, PlyComparisonPivotSamplesClickedOwnedNode) {
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonPivotSamplesClickedOwnedNode) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
         auto& scene = manager.getScene();
         const auto left_id = scene.addSplat("left", makeTestSplat(0.0f));
         const auto right_id = scene.addSplat("right", makeTestSplat(1.0f));
 
-        const auto left = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
-        const auto right = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Right);
+        const auto left = resolveNodeComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        const auto right = resolveNodeComparisonDepthSample(scene, 0, SplitViewPanelId::Right);
         ASSERT_NE(left.node, nullptr);
         ASSERT_NE(right.node, nullptr);
         EXPECT_EQ(left.node->id, left_id);
@@ -3421,7 +4165,7 @@ namespace lfs::vis {
         EXPECT_EQ(scene.getDatasetPointCloudNode(), nullptr);
     }
 
-    TEST_F(SceneManagerRenderStateTest, PlyComparisonUsesSceneTreeOrder) {
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonUsesSceneTreeOrder) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
         auto& scene = manager.getScene();
@@ -3434,33 +4178,33 @@ namespace lfs::vis {
         scene.setNodeVisibility(scene.addMesh("hidden", mesh), false);
         const auto splat_id = scene.addSplat("splat", makeTestSplat(0.0f));
 
-        const auto nodes = plyComparisonNodes(scene);
+        const auto nodes = nodeComparisonNodes(scene);
         ASSERT_EQ(nodes.size(), 2u);
         EXPECT_EQ(nodes[0].node->id, mesh_id);
         EXPECT_FALSE(nodes[0].splat_slot.has_value());
         EXPECT_EQ(nodes[1].node->id, splat_id);
         EXPECT_TRUE(nodes[1].splat_slot.has_value());
 
-        const auto left = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        const auto left = resolveNodeComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
         ASSERT_NE(left.node, nullptr);
         EXPECT_EQ(left.node->id, mesh_id);
         EXPECT_EQ(left.model, nullptr);
         EXPECT_EQ(left.visible_index, -1);
 
         ASSERT_TRUE(scene.moveNode(splat_id, core::NULL_NODE, 0));
-        const auto reordered = plyComparisonNodes(scene);
+        const auto reordered = nodeComparisonNodes(scene);
         ASSERT_EQ(reordered.size(), 2u);
         EXPECT_EQ(reordered[0].node->id, splat_id);
         EXPECT_EQ(reordered[1].node->id, mesh_id);
         ASSERT_TRUE(reordered[0].splat_slot.has_value());
         EXPECT_EQ(reordered[0].splat_slot, nodes[1].splat_slot);
         EXPECT_FALSE(reordered[1].splat_slot.has_value());
-        const auto moved = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        const auto moved = resolveNodeComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
         EXPECT_EQ(moved.node->id, splat_id);
         EXPECT_EQ(moved.visible_index, static_cast<int>(*reordered[0].splat_slot));
     }
 
-    TEST_F(SceneManagerRenderStateTest, PlyComparisonConsolidatedUsesPreparedCombinedWithoutRebuild) {
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonConsolidatedUsesPreparedCombinedWithoutRebuild) {
         SceneManager manager;
         manager.changeContentType(SceneManager::ContentType::SplatFiles);
         auto& scene = manager.getScene();
@@ -3482,21 +4226,141 @@ namespace lfs::vis {
         EXPECT_EQ(scene.peekCombinedModel(), prepared);
         EXPECT_FALSE(scene.combinedModelBuildPending());
 
-        const auto left = resolvePlyComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
+        const auto left = resolveNodeComparisonDepthSample(scene, 0, SplitViewPanelId::Left);
         EXPECT_FALSE(left.uses_owned_node_model);
         EXPECT_EQ(left.model, prepared);
         EXPECT_EQ(left.node->id, left_id);
     }
 
-    TEST(SplitViewServiceTest, PlyComparisonPairOffsetWalksUniquePairs) {
-        EXPECT_FALSE(plyComparisonPairForOffset(0, 0).has_value());
-        EXPECT_FALSE(plyComparisonPairForOffset(1, 0).has_value());
-        ASSERT_TRUE(plyComparisonPairForOffset(2, 0).has_value());
-        EXPECT_EQ(*plyComparisonPairForOffset(2, 0), (std::pair<size_t, size_t>{0, 1}));
-        EXPECT_EQ(*plyComparisonPairForOffset(3, 0), (std::pair<size_t, size_t>{0, 1}));
-        EXPECT_EQ(*plyComparisonPairForOffset(3, 1), (std::pair<size_t, size_t>{0, 2}));
-        EXPECT_EQ(*plyComparisonPairForOffset(3, 2), (std::pair<size_t, size_t>{1, 2}));
-        EXPECT_EQ(*plyComparisonPairForOffset(3, 3), (std::pair<size_t, size_t>{0, 1}));
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonDispatchesTwoPointCloudsIndependently) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        const auto left_id = scene.addPointCloud("cloud_left", makeTestPointCloud());
+        const auto right_id = scene.addPointCloud("cloud_right", makeTestPointCloud());
+        scene.setNodeTransform(
+            left_id, glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 0.0f)));
+        scene.setNodeTransform(
+            right_id, glm::translate(glm::mat4(1.0f), glm::vec3(-2.0f, 3.0f, 0.0f)));
+
+        const auto nodes = nodeComparisonNodes(scene);
+        ASSERT_EQ(nodes.size(), 2u);
+        EXPECT_EQ(nodes[0].node->id, left_id);
+        EXPECT_EQ(nodes[1].node->id, right_id);
+
+        const auto pair = resolveNodeComparisonPair(scene, 0);
+        ASSERT_TRUE(pair.has_value());
+        EXPECT_EQ(pair->left.node->id, left_id);
+        EXPECT_EQ(pair->right.node->id, right_id);
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
+        const FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .model = nullptr,
+            .scene_state = manager.buildRenderState({.metadata_only = true}),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        for (const auto* const side : {&pair->left, &pair->right}) {
+            SCOPED_TRACE(side->node->name);
+            EXPECT_FALSE(side->splat_slot.has_value());
+            EXPECT_EQ(side->mesh, nullptr);
+            ASSERT_NE(side->node->point_cloud, nullptr);
+            const std::vector<glm::mat4> transforms{
+                scene_coords::nodeVisualizerWorldTransform(scene, side->node->id)};
+            const auto request = buildPointCloudNodeRenderRequest(ctx, scene, *side->node, ctx.render_size, transforms);
+            ASSERT_NE(request.scene.model_transforms, nullptr);
+            EXPECT_EQ(*request.scene.model_transforms, transforms);
+        }
+        EXPECT_NE(pair->left.node->point_cloud, pair->right.node->point_cloud);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonDispatchesMixedSplatAndPointCloud) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        const auto splat_id = scene.addSplat("splat_node", makeTestSplat(0.0f));
+        const auto cloud_id = scene.addPointCloud("cloud_node", makeTestPointCloud());
+
+        const auto automatic = resolveNodeComparisonPair(scene, 0);
+        ASSERT_TRUE(automatic.has_value());
+        EXPECT_EQ(automatic->left.node->id, splat_id);
+        EXPECT_TRUE(automatic->left.splat_slot.has_value());
+        EXPECT_EQ(automatic->right.node->id, cloud_id);
+        EXPECT_FALSE(automatic->right.splat_slot.has_value());
+        EXPECT_NE(automatic->right.node->point_cloud, nullptr);
+
+        // Pin reversed order: PointCloud on Left, Splat on Right.
+        const auto pinned = resolveNodeComparisonPair(scene, 0, cloud_id, splat_id);
+        ASSERT_TRUE(pinned.has_value());
+        EXPECT_EQ(pinned->left.node->id, cloud_id);
+        EXPECT_FALSE(pinned->left.splat_slot.has_value());
+        EXPECT_EQ(pinned->right.node->id, splat_id);
+        EXPECT_TRUE(pinned->right.splat_slot.has_value());
+
+        const auto left_sample = resolveNodeComparisonDepthSample(
+            scene, 0, SplitViewPanelId::Left, cloud_id, splat_id);
+        const auto right_sample = resolveNodeComparisonDepthSample(
+            scene, 0, SplitViewPanelId::Right, cloud_id, splat_id);
+        ASSERT_NE(left_sample.node, nullptr);
+        ASSERT_NE(right_sample.node, nullptr);
+        EXPECT_EQ(left_sample.node->id, cloud_id);
+        EXPECT_EQ(left_sample.model, nullptr);
+        EXPECT_EQ(right_sample.node->id, splat_id);
+        EXPECT_EQ(right_sample.model, scene.getNodeById(splat_id)->model.get());
+    }
+
+    TEST(SplitViewServiceTest, NodeComparisonPairOffsetWalksUniquePairs) {
+        EXPECT_FALSE(nodeComparisonPairForOffset(0, 0).has_value());
+        EXPECT_FALSE(nodeComparisonPairForOffset(1, 0).has_value());
+        ASSERT_TRUE(nodeComparisonPairForOffset(2, 0).has_value());
+        EXPECT_EQ(*nodeComparisonPairForOffset(2, 0), (std::pair<size_t, size_t>{0, 1}));
+        EXPECT_EQ(*nodeComparisonPairForOffset(3, 0), (std::pair<size_t, size_t>{0, 1}));
+        EXPECT_EQ(*nodeComparisonPairForOffset(3, 1), (std::pair<size_t, size_t>{0, 2}));
+        EXPECT_EQ(*nodeComparisonPairForOffset(3, 2), (std::pair<size_t, size_t>{1, 2}));
+        EXPECT_EQ(*nodeComparisonPairForOffset(3, 3), (std::pair<size_t, size_t>{0, 1}));
+    }
+
+    TEST_F(SceneManagerRenderStateTest, TrainingRoiDoesNotCreateViewportCropFilters) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto model = scene.addSplat("Training model", makeTestSplat(0.0f));
+        const auto other = scene.addSplat("Other model", makeTestSplat(2.0f));
+        ASSERT_NE(model, core::NULL_NODE);
+        ASSERT_NE(other, core::NULL_NODE);
+        scene.setTrainingModelNode(model);
+        const auto roi_box = scene.addCropBox("Training ROI box", model);
+        const auto other_box = scene.addCropBox("Other crop", other);
+        ASSERT_NE(roi_box, core::NULL_NODE);
+        ASSERT_NE(other_box, core::NULL_NODE);
+        scene.getCropBoxData(roi_box)->enabled = true;
+        scene.getCropBoxData(other_box)->enabled = true;
+        core::CropPolygonData polygon;
+        polygon.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        polygon.half_depth = 1.f;
+        polygon.enabled = true;
+        const auto roi_polygon = scene.addCropPolygon("Training ROI polygon", model, polygon);
+        ASSERT_NE(roi_polygon, core::NULL_NODE);
+        Viewport viewport(640, 480);
+        const auto state = manager.buildRenderState();
+        FrameContext ctx{.viewport = viewport, .scene_manager = &manager, .scene_state = state, .settings = RenderSettings{}, .render_size = {640, 480}, .training_active = true};
+        const auto request = buildViewportRenderRequest(ctx, {640, 480});
+        ASSERT_EQ(request.filters.crop_regions.size(), 1u);
+        EXPECT_EQ(request.filters.crop_regions.front().parent_node_index, scene.getVisibleNodeIndex(other));
+        EXPECT_TRUE(request.filters.crop_polygon_regions.empty());
+        EXPECT_TRUE(scene.getCropBoxData(roi_box)->enabled);
+        EXPECT_TRUE(scene.getCropPolygonData(roi_polygon)->enabled);
+        ctx.training_active = false;
+        const auto completed = buildViewportRenderRequest(ctx, {640, 480});
+        EXPECT_EQ(completed.filters.crop_regions.size(), 1u);
+        EXPECT_TRUE(completed.filters.crop_polygon_regions.empty());
+        scene.setTrainingModelNode(core::NULL_NODE);
+        const auto editing = buildViewportRenderRequest(ctx, {640, 480});
+        EXPECT_EQ(editing.filters.crop_regions.size(), 2u);
+        EXPECT_EQ(editing.filters.crop_polygon_regions.size(), 1u);
     }
 
     TEST_F(SceneManagerRenderStateTest, HiddenEnabledCropBoxStillFiltersRender) {
@@ -4765,6 +5629,412 @@ namespace lfs::vis {
                         .filters.crop_polygon_regions.empty());
     }
 
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewKeepsTheEditedVolumesInverse) {
+        for (const bool point_cloud : {false, true}) {
+            for (const bool ellipsoid : {false, true}) {
+                SCOPED_TRACE(std::string(point_cloud ? "point cloud " : "splat ") + (ellipsoid ? "ellipsoid" : "box"));
+                SceneManager manager;
+                auto& scene = manager.getScene();
+                const auto parent = point_cloud ? scene.addPointCloud("Model", makeTestPointCloud())
+                                                : scene.addSplat("Model", makeTwoPointTestSplat(0.0f, 2.0f));
+                const auto volume = ellipsoid ? cap::ensureEllipsoid(manager, nullptr, parent)
+                                              : cap::ensureCropBox(manager, nullptr, parent);
+                ASSERT_TRUE(volume) << volume.error();
+                manager.selectNode(*volume);
+
+                const auto set_inverse = [&](const bool inverse) {
+                    if (ellipsoid) {
+                        cap::EllipsoidUpdate update;
+                        update.has_inverse = true;
+                        update.inverse = inverse;
+                        ASSERT_TRUE(cap::updateEllipsoid(manager, nullptr, *volume, update));
+                    } else {
+                        cap::CropBoxUpdate update;
+                        update.has_inverse = true;
+                        update.inverse = inverse;
+                        ASSERT_TRUE(cap::updateCropBox(manager, nullptr, *volume, update));
+                    }
+                };
+
+                Viewport viewport(640, 480);
+                RenderSettings settings;
+                for (const bool inverse : {true, false}) {
+                    SCOPED_TRACE(inverse ? "inverted" : "not inverted");
+                    set_inverse(inverse);
+                    FrameContext ctx{
+                        .viewport = viewport,
+                        .scene_manager = &manager,
+                        .scene_state = manager.buildRenderState(),
+                        .settings = settings,
+                        .render_size = {640, 480},
+                    };
+                    // The crop tool's live preview of the selected volume, as GizmoManager publishes it.
+                    int parent_index = -1;
+                    if (ellipsoid) {
+                        ASSERT_EQ(ctx.scene_state.ellipsoids.size(), 1u);
+                        const auto& renderable = ctx.scene_state.ellipsoids.front();
+                        parent_index = renderable.parent_node_index;
+                        ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                        ctx.gizmo.ellipsoid_radii = renderable.data->radii;
+                        ctx.gizmo.ellipsoid_transform = renderable.world_transform;
+                        ctx.gizmo.ellipsoid_parent_node_index = parent_index;
+                    } else {
+                        ASSERT_EQ(ctx.scene_state.cropboxes.size(), 1u);
+                        const auto& renderable = ctx.scene_state.cropboxes.front();
+                        parent_index = renderable.parent_node_index;
+                        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                        ctx.gizmo.cropbox_min = renderable.data->min;
+                        ctx.gizmo.cropbox_max = renderable.data->max;
+                        ctx.gizmo.cropbox_transform = renderable.world_transform;
+                        ctx.gizmo.cropbox_parent_node_index = parent_index;
+                    }
+                    const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+
+                    if (point_cloud) {
+                        EXPECT_EQ(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse,
+                                  inverse);
+                        const auto* const node = scene.getNodeById(parent);
+                        EXPECT_EQ(buildPointCloudNodeRenderRequest(ctx, scene, *node, {640, 480}, transforms)
+                                      .filters.crop_inverse,
+                                  inverse);
+                        continue;
+                    }
+                    ASSERT_GE(parent_index, 0);
+                    const auto request = buildViewportRenderRequest(ctx, {640, 480});
+                    if (ellipsoid) {
+                        ASSERT_EQ(request.filters.ellipsoid_regions.size(), 1u);
+                        EXPECT_EQ(request.filters.ellipsoid_regions.front().inverse, inverse);
+                    } else {
+                        ASSERT_EQ(request.filters.crop_regions.size(), 1u);
+                        EXPECT_EQ(request.filters.crop_regions.front().inverse, inverse);
+                    }
+                }
+            }
+        }
+    }
+
+    // A multi-node drag selects one owner's box while the gizmo previews another's, and point clouds
+    // share the owner index -1: the preview must never take another owner's inverse.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewNeverTakesAnotherOwnersInverse) {
+        for (const bool point_cloud : {false, true}) {
+            SCOPED_TRACE(point_cloud ? "point cloud" : "splat");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto add_owner = [&](const std::string& name) {
+                return point_cloud ? scene.addPointCloud(name, makeTestPointCloud())
+                                   : scene.addSplat(name, makeTwoPointTestSplat(0.0f, 2.0f));
+            };
+            const auto first = add_owner("First");
+            const auto second = add_owner("Second");
+            const auto first_box = cap::ensureCropBox(manager, nullptr, first);
+            ASSERT_TRUE(first_box) << first_box.error();
+            const auto second_box = cap::ensureCropBox(manager, nullptr, second);
+            ASSERT_TRUE(second_box) << second_box.error();
+            scene.getNodeById(*first_box)->cropbox->inverse = true;
+            if (point_cloud)
+                manager.clearSelection();
+            else
+                manager.selectNode(*first_box);
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            const int second_index = scene.getVisibleNodeIndex(second);
+            ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+            ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+            ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+            ctx.gizmo.cropbox_parent_node_index = second_index;
+
+            if (point_cloud) {
+                const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+                EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+                continue;
+            }
+            const auto request = buildViewportRenderRequest(ctx, {640, 480});
+            ASSERT_EQ(request.filters.crop_regions.size(), 2u);
+            for (const auto& region : request.filters.crop_regions)
+                EXPECT_EQ(region.inverse, region.parent_node_index != second_index);
+        }
+    }
+
+    // A hidden node shares the owner index -1 with every point cloud. With nothing selected it must
+    // not count as the edited owner's volume.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewIgnoresHiddenOwnersForInverse) {
+        for (const bool ellipsoid : {false, true}) {
+            SCOPED_TRACE(ellipsoid ? "ellipsoid" : "box");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto visible = scene.addPointCloud("Visible", makeTestPointCloud());
+            const auto hidden = scene.addPointCloud("Hidden", makeTestPointCloud());
+            const auto add_volume = [&](const core::NodeId owner) {
+                return ellipsoid ? cap::ensureEllipsoid(manager, nullptr, owner)
+                                 : cap::ensureCropBox(manager, nullptr, owner);
+            };
+            const auto edited = add_volume(visible);
+            ASSERT_TRUE(edited) << edited.error();
+            const auto other = add_volume(hidden);
+            ASSERT_TRUE(other) << other.error();
+            if (ellipsoid)
+                scene.getNodeById(*edited)->ellipsoid->inverse = true;
+            else
+                scene.getNodeById(*edited)->cropbox->inverse = true;
+            scene.setNodeVisibility(hidden, false);
+            manager.clearSelection();
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            // The hidden node's volume is still part of the render state.
+            ASSERT_EQ(ellipsoid ? ctx.scene_state.ellipsoids.size() : ctx.scene_state.cropboxes.size(), 2u);
+            if (ellipsoid) {
+                ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                ctx.gizmo.ellipsoid_parent_node_index = -1;
+            } else {
+                ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                ctx.gizmo.cropbox_parent_node_index = -1;
+            }
+            const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+            EXPECT_TRUE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+        }
+    }
+
+    // While the dataset ROI is edited, a hidden node's box must not let the ROI bounds hide points.
+    TEST_F(SceneManagerRenderStateTest, HiddenOwnersDoNotLetAnEditedRoiFilterPoints) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Dataset Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+        ASSERT_NE(cloud, core::NULL_NODE);
+        const auto roi = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Primary);
+        ASSERT_TRUE(roi) << roi.error();
+        const auto hidden = scene.addPointCloud("Hidden", makeTestPointCloud());
+        const auto hidden_box = cap::ensureCropBox(manager, nullptr, hidden);
+        ASSERT_TRUE(hidden_box) << hidden_box.error();
+        scene.setNodeVisibility(hidden, false);
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ASSERT_EQ(ctx.scene_state.cropboxes.size(), 2u);
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = -1;
+        const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+        EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_box);
+    }
+
+    // The crop tool names the volume it previews, so the selection does not have to.
+    TEST_F(SceneManagerRenderStateTest, EditedTrainingRoiIsNotPreviewedWithoutItsSelection) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto model = scene.addSplat("Training model", makeTestSplat(0.0f));
+        scene.setTrainingModelNode(model);
+        const auto roi = scene.addCropBox("Training ROI", model);
+        ASSERT_NE(roi, core::NULL_NODE);
+        scene.getCropBoxData(roi)->enabled = true;
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = scene.getVisibleNodeIndex(model);
+        ctx.gizmo.cropbox_node_id = roi;
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}).filters.crop_regions.empty());
+    }
+
+    TEST_F(SceneManagerRenderStateTest, EditedDatasetRoiNeverHidesPointsBesideADisabledCrop) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Dataset Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+        ASSERT_NE(cloud, core::NULL_NODE);
+        const auto roi = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Primary);
+        ASSERT_TRUE(roi) << roi.error();
+        const auto crop = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Secondary);
+        ASSERT_TRUE(crop) << crop.error();
+        scene.getNodeById(*crop)->cropbox->enabled = false;
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_min = glm::vec3(-1.0f);
+        ctx.gizmo.cropbox_max = glm::vec3(1.0f);
+        ctx.gizmo.cropbox_parent_node_index = -1;
+        ctx.gizmo.cropbox_node_id = *roi;
+        const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+        EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_box);
+        EXPECT_FALSE(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(cloud), {640, 480}, transforms)
+                         .filters.crop_box);
+    }
+
+    // Two visible point clouds share the owner index -1; the edited volume's own inverse applies.
+    TEST_F(SceneManagerRenderStateTest, LiveCropToolPreviewTakesTheEditedVolumeAmongPointClouds) {
+        for (const bool ellipsoid : {false, true}) {
+            SCOPED_TRACE(ellipsoid ? "ellipsoid" : "box");
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto first = scene.addPointCloud("First", makeTestPointCloud());
+            const auto second = scene.addPointCloud("Second", makeTestPointCloud());
+            const auto add_volume = [&](const core::NodeId owner) {
+                return ellipsoid ? cap::ensureEllipsoid(manager, nullptr, owner)
+                                 : cap::ensureCropBox(manager, nullptr, owner);
+            };
+            const auto edited = add_volume(first);
+            ASSERT_TRUE(edited) << edited.error();
+            const auto other = add_volume(second);
+            ASSERT_TRUE(other) << other.error();
+            if (ellipsoid)
+                scene.getNodeById(*edited)->ellipsoid->inverse = true;
+            else
+                scene.getNodeById(*edited)->cropbox->inverse = true;
+            // The selection names the other cloud's volume; the preview is still the edited one's.
+            manager.selectNode(*other);
+
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = manager.buildRenderState(),
+                .settings = settings,
+                .render_size = {640, 480},
+            };
+            if (ellipsoid) {
+                ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                ctx.gizmo.ellipsoid_parent_node_index = -1;
+                ctx.gizmo.ellipsoid_node_id = *edited;
+            } else {
+                ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                ctx.gizmo.cropbox_parent_node_index = -1;
+                ctx.gizmo.cropbox_node_id = *edited;
+            }
+            const std::vector<glm::mat4> transforms = ctx.scene_state.model_transforms;
+            EXPECT_TRUE(buildPointCloudRenderRequest(ctx, {640, 480}, transforms).filters.crop_inverse);
+            EXPECT_TRUE(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(first), {640, 480}, transforms)
+                            .filters.crop_inverse);
+        }
+    }
+
+    TEST_F(SceneManagerRenderStateTest, LiveCropPolygonPreviewTakesTheEditedPolygonsInverse) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        core::CropPolygonData data;
+        data.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        data.half_depth = 1.f;
+        data.enabled = true;
+        data.inverse = true;
+        const auto first = scene.addPointCloud("First", makeTestPointCloud());
+        const auto edited = scene.addCropPolygon("First polygon", first, data);
+        ASSERT_NE(edited, core::NULL_NODE);
+        data.inverse = false;
+        const auto second = scene.addPointCloud("Second", makeTestPointCloud());
+        const auto other = scene.addCropPolygon("Second polygon", second, data);
+        ASSERT_NE(other, core::NULL_NODE);
+        manager.selectNode(other);
+
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = settings,
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_affects_render = true;
+        ctx.gizmo.crop_polygon_vertices = data.vertices;
+        ctx.gizmo.crop_polygon_parent_node_index = -1;
+        ctx.gizmo.crop_polygon_node_id = edited;
+        const auto request = buildPointCloudRenderRequest(ctx, {640, 480}, ctx.scene_state.model_transforms);
+        ASSERT_TRUE(request.filters.crop_polygon);
+        EXPECT_TRUE(request.filters.crop_inverse);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, EditedTrainingRoiPolygonIsNotPreviewedWithoutItsSelection) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto model = scene.addSplat("Training model", makeTestSplat(0.0f));
+        scene.setTrainingModelNode(model);
+        core::CropPolygonData data;
+        data.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        data.half_depth = 1.f;
+        data.enabled = true;
+        const auto roi = scene.addCropPolygon("Training ROI polygon", model, data);
+        ASSERT_NE(roi, core::NULL_NODE);
+        manager.clearSelection();
+
+        Viewport viewport(640, 480);
+        FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .scene_state = manager.buildRenderState(),
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+        };
+        ctx.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_affects_render = true;
+        ctx.gizmo.crop_polygon_vertices = data.vertices;
+        ctx.gizmo.crop_polygon_parent_node_index = scene.getVisibleNodeIndex(model);
+        ctx.gizmo.crop_polygon_node_id = roi;
+        EXPECT_TRUE(buildViewportRenderRequest(ctx, {640, 480}).filters.crop_polygon_regions.empty());
+    }
+
+    // A cleared preview must not keep naming a volume when it is re-armed.
+    TEST_F(RenderingManagerEventsTest, ClearingAVolumePreviewForgetsItsNode) {
+        screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        manager.setCropboxGizmoState(true, glm::vec3(-1.0f), glm::vec3(1.0f), glm::mat4(1.0f), true, 0, 7);
+        manager.setEllipsoidGizmoState(true, glm::vec3(1.0f), glm::mat4(1.0f), true, 0, 8);
+        manager.setCropPolygonGizmoState(true, {}, 1.0f, glm::mat4(1.0f), true, 0, 9);
+        auto state = manager.getGizmoState();
+        EXPECT_EQ(state.cropbox_node_id, 7);
+        EXPECT_EQ(state.ellipsoid_node_id, 8);
+        EXPECT_EQ(state.crop_polygon_node_id, 9);
+
+        for (const bool active : {false, true}) {
+            manager.setCropboxGizmoActive(active);
+            manager.setEllipsoidGizmoActive(active);
+            manager.setCropPolygonGizmoActive(active);
+        }
+        state = manager.getGizmoState();
+        EXPECT_EQ(state.cropbox_node_id, core::NULL_NODE);
+        EXPECT_EQ(state.ellipsoid_node_id, core::NULL_NODE);
+        EXPECT_EQ(state.crop_polygon_node_id, core::NULL_NODE);
+    }
+
     // The polygon slots follow the 207-slot table the Metal viewport's tensor projector reads, which keeps its layout.
     TEST(VksplatOverlayParamsTest, CropPolygonSlotsPackDenselyAfterTheSharedTable) {
         namespace ov = detail;
@@ -4862,6 +6132,188 @@ namespace lfs::vis {
         EXPECT_EQ(manager.getSelectedNodeName(), cropbox_name);
     }
 
+    TEST_F(SceneManagerRenderStateTest, SplatCropShapesFilterPointCloudRequestsInAllSelectionStates) {
+        for (const auto shape : {core::NodeType::CROPBOX, core::NodeType::ELLIPSOID, core::NodeType::CROP_POLYGON}) {
+            SCOPED_TRACE(static_cast<int>(shape));
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            const auto owner = scene.addSplat("Splat", makeTestSplat(0.0f));
+            ASSERT_NE(owner, core::NULL_NODE);
+            core::NodeId crop = core::NULL_NODE;
+            if (shape == core::NodeType::CROPBOX) {
+                crop = scene.addCropBox("Box", owner);
+                scene.getCropBoxData(crop)->enabled = true;
+            } else if (shape == core::NodeType::ELLIPSOID) {
+                crop = scene.addEllipsoid("Ellipsoid", owner);
+                scene.getEllipsoidData(crop)->enabled = true;
+            } else {
+                auto data = makeCropPolygonData();
+                data.enabled = true;
+                crop = scene.addCropPolygon("Polygon", owner, data);
+            }
+            ASSERT_NE(crop, core::NULL_NODE);
+            ASSERT_EQ(scene.getNodeById(crop)->cropRole(), core::CropRole::Primary);
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            settings.point_cloud_mode = true;
+            const auto check = [&](const lfs::rendering::PointCloudRenderRequest& req) {
+                EXPECT_EQ(req.filters.crop_box.has_value(), shape == core::NodeType::CROPBOX);
+                EXPECT_EQ(req.filters.crop_ellipsoid.has_value(), shape == core::NodeType::ELLIPSOID);
+                EXPECT_EQ(req.filters.crop_polygon.has_value(), shape == core::NodeType::CROP_POLYGON);
+            };
+            for (const bool selected : {true, false}) {
+                SCOPED_TRACE(selected);
+                if (selected)
+                    manager.selectNode(crop);
+                else
+                    manager.clearSelection();
+                const auto state = manager.buildRenderState();
+                FrameContext ctx{.viewport = viewport, .scene_manager = &manager, .scene_state = state, .settings = settings, .render_size = {640, 480}};
+                check(buildPointCloudRenderRequest(ctx, {640, 480}, state.model_transforms));
+                check(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(owner),
+                                                       {640, 480}, state.model_transforms));
+                if (selected) {
+                    if (shape == core::NodeType::CROPBOX) {
+                        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+                        ctx.gizmo.cropbox_parent_node_index = state.cropboxes.front().parent_node_index;
+                        ctx.gizmo.cropbox_min = {-3, -3, -3};
+                        ctx.gizmo.cropbox_max = {3, 3, 3};
+                    } else if (shape == core::NodeType::ELLIPSOID) {
+                        ctx.gizmo.ellipsoid_active = ctx.gizmo.ellipsoid_affects_render = true;
+                        ctx.gizmo.ellipsoid_parent_node_index = state.ellipsoids.front().parent_node_index;
+                        ctx.gizmo.ellipsoid_radii = {3, 4, 5};
+                    } else {
+                        ctx.gizmo.crop_polygon_active = ctx.gizmo.crop_polygon_affects_render = true;
+                        ctx.gizmo.crop_polygon_parent_node_index = state.crop_polygons.front().parent_node_index;
+                        ctx.gizmo.crop_polygon_vertices = {{-2, -2}, {2, -2}, {0, 2}};
+                        ctx.gizmo.crop_polygon_half_depth = 2;
+                    }
+                    const auto live = buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(owner),
+                                                                       {640, 480}, state.model_transforms);
+                    check(live);
+                    if (shape == core::NodeType::CROPBOX && live.filters.crop_box)
+                        EXPECT_EQ(live.filters.crop_box->min, glm::vec3(-3));
+                    if (shape == core::NodeType::ELLIPSOID && live.filters.crop_ellipsoid)
+                        EXPECT_EQ(live.filters.crop_ellipsoid->radii, (glm::vec3{3, 4, 5}));
+                    if (shape == core::NodeType::CROP_POLYGON && live.filters.crop_polygon)
+                        EXPECT_FLOAT_EQ(live.filters.crop_polygon->half_depth, 2);
+                }
+            }
+        }
+    }
+
+    TEST_F(SceneManagerRenderStateTest, BoundTrainingRoiDoesNotFilterPointCloudDisplay) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto owner = scene.addSplat("Training", makeTestSplat(0.0f));
+        scene.setTrainingModelNode(owner);
+        const auto roi = scene.addCropBox("ROI", owner);
+        ASSERT_NE(roi, core::NULL_NODE);
+        scene.getCropBoxData(roi)->enabled = true;
+        manager.selectNode(roi);
+        const auto state = manager.buildRenderState();
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        settings.point_cloud_mode = true;
+        FrameContext ctx{.viewport = viewport, .scene_manager = &manager, .scene_state = state, .settings = settings, .render_size = {640, 480}};
+        ctx.gizmo.cropbox_active = ctx.gizmo.cropbox_affects_render = true;
+        ctx.gizmo.cropbox_parent_node_index = state.cropboxes.front().parent_node_index;
+        EXPECT_FALSE(buildPointCloudRenderRequest(ctx, {640, 480}, state.model_transforms).filters.crop_box);
+        EXPECT_FALSE(buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(owner),
+                                                      {640, 480}, state.model_transforms)
+                         .filters.crop_box);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, PointCloudRoiNeverFiltersAndCropKeepsFilteringWhileRoiIsEdited) {
+        for (const bool secondary_first : {false, true}) {
+            SCOPED_TRACE(secondary_first);
+            SceneManager manager;
+            auto& scene = manager.getScene();
+            // The ROI belongs to the dataset point cloud that training starts from.
+            const auto cloud = scene.addPointCloud("Role Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+            ASSERT_NE(cloud, core::NULL_NODE);
+            const auto make = [&](const core::CropRole role) {
+                return cap::ensureCropBox(manager, nullptr, cloud, role);
+            };
+            const auto first = make(secondary_first ? core::CropRole::Secondary : core::CropRole::Primary);
+            const auto second = make(secondary_first ? core::CropRole::Primary : core::CropRole::Secondary);
+            ASSERT_TRUE(first);
+            ASSERT_TRUE(second);
+            const auto roi = secondary_first ? *second : *first;
+            const auto crop = secondary_first ? *first : *second;
+            scene.getNodeById(roi)->cropbox->min = {-2.0f, -2.0f, -2.0f};
+            scene.getNodeById(roi)->cropbox->max = {2.0f, 2.0f, 2.0f};
+            scene.getNodeById(crop)->cropbox->min = {-0.25f, -0.5f, -0.75f};
+            scene.getNodeById(crop)->cropbox->max = {0.25f, 0.5f, 0.75f};
+            Viewport viewport(640, 480);
+            RenderSettings settings;
+            manager.selectNode(roi);
+            const auto scene_state = manager.buildRenderState();
+            const FrameContext ctx{
+                .viewport = viewport,
+                .scene_manager = &manager,
+                .scene_state = scene_state,
+                .settings = settings,
+                .render_size = {640, 480},
+                .gizmo = {.cropbox_active = true,
+                          .cropbox_min = {-3.0f, -3.0f, -3.0f},
+                          .cropbox_max = {3.0f, 3.0f, 3.0f},
+                          .cropbox_affects_render = true},
+            };
+            const auto req = buildPointCloudRenderRequest(ctx, {640, 480}, scene_state.model_transforms);
+            ASSERT_TRUE(req.filters.crop_box);
+            EXPECT_EQ(req.filters.crop_box->min, (glm::vec3{-0.25f, -0.5f, -0.75f}));
+            EXPECT_EQ(req.filters.crop_box->max, (glm::vec3{0.25f, 0.5f, 0.75f}));
+            const auto node_req = buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(cloud),
+                                                                   {640, 480}, scene_state.model_transforms);
+            ASSERT_TRUE(node_req.filters.crop_box);
+            EXPECT_EQ(node_req.filters.crop_box->min, (glm::vec3{-0.25f, -0.5f, -0.75f}));
+            scene.getNodeById(crop)->cropbox->enabled = false;
+            scene.notifyMutation(core::Scene::MutationType::TRANSFORM_CHANGED);
+            const auto roi_only_state = manager.buildRenderState();
+            FrameContext roi_only = ctx;
+            roi_only.scene_state = roi_only_state;
+            const auto unfiltered = buildPointCloudRenderRequest(roi_only, {640, 480}, roi_only_state.model_transforms);
+            EXPECT_FALSE(unfiltered.filters.crop_box);
+            EXPECT_FALSE(unfiltered.filters.crop_ellipsoid);
+            EXPECT_FALSE(unfiltered.filters.crop_polygon);
+        }
+    }
+    TEST_F(SceneManagerRenderStateTest, PointCloudCropShapeRemainsActiveWhenRoiIsSelected) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto cloud = scene.addPointCloud("Shape Cloud", makeTestPointCloud(), scene.addDataset("Dataset"));
+        ASSERT_NE(cloud, core::NULL_NODE);
+        const auto roi = cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Primary);
+        ASSERT_TRUE(roi);
+        ASSERT_TRUE(cap::ensureCropBox(manager, nullptr, cloud, core::CropRole::Secondary));
+        Viewport viewport(640, 480);
+        RenderSettings settings;
+        for (const auto shape : {core::NodeType::CROPBOX, core::NodeType::ELLIPSOID, core::NodeType::CROP_POLYGON}) {
+            SCOPED_TRACE(static_cast<int>(shape));
+            if (shape == core::NodeType::ELLIPSOID) {
+                ASSERT_TRUE(cap::ensureEllipsoid(manager, nullptr, cloud, core::CropRole::Secondary));
+            } else if (shape == core::NodeType::CROP_POLYGON) {
+                auto data = makeCropPolygonData();
+                data.role = core::CropRole::Secondary;
+                ASSERT_TRUE(cap::createCropPolygon(manager, nullptr, cloud, data, glm::mat4(1.0f)));
+            }
+            ASSERT_NE(scene.getCropForRole(cloud, core::CropRole::Secondary, shape), core::NULL_NODE);
+            ASSERT_EQ(scene.getCropForRole(cloud, core::CropRole::Primary, core::NodeType::CROPBOX), *roi);
+            manager.selectNode(*roi);
+            auto state = manager.buildRenderState();
+            FrameContext ctx{.viewport = viewport, .scene_manager = &manager, .scene_state = state, .settings = settings, .render_size = {640, 480}};
+            const auto req = buildPointCloudRenderRequest(ctx, {640, 480}, state.model_transforms);
+            EXPECT_EQ(req.filters.crop_box.has_value(), shape == core::NodeType::CROPBOX);
+            EXPECT_EQ(req.filters.crop_ellipsoid.has_value(), shape == core::NodeType::ELLIPSOID);
+            EXPECT_EQ(req.filters.crop_polygon.has_value(), shape == core::NodeType::CROP_POLYGON);
+            const auto node_req = buildPointCloudNodeRenderRequest(ctx, scene, *scene.getNodeById(cloud),
+                                                                   {640, 480}, state.model_transforms);
+            EXPECT_EQ(node_req.filters.crop_box.has_value(), shape == core::NodeType::CROPBOX);
+            EXPECT_EQ(node_req.filters.crop_ellipsoid.has_value(), shape == core::NodeType::ELLIPSOID);
+            EXPECT_EQ(node_req.filters.crop_polygon.has_value(), shape == core::NodeType::CROP_POLYGON);
+        }
+    }
     TEST_F(SceneManagerRenderStateTest, PointCloudRequestKeepsSingleEnabledCropBoxAfterDeselection) {
         SceneManager manager;
         auto& scene = manager.getScene();
@@ -5366,10 +6818,10 @@ namespace lfs::vis {
         // The selected default is independent of the storage being sampled.
         core::GpuBackendScope other(backend == core::GpuBackend::CUDA ? core::GpuBackend::Vulkan
                                                                       : core::GpuBackend::CUDA);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(0, 0, {4, 4}), 2.0f);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(3, 0, {4, 4}), 3.0f);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(0, 3, {4, 4}), 4.0f);
-        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepthAt(3, 3, {4, 4}), 5.0f);
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({0, 0}, {4, 4}).view_depth, 2.0f);
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({3, 0}, {4, 4}).view_depth, 3.0f);
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({0, 3}, {4, 4}).view_depth, 4.0f);
+        EXPECT_FLOAT_EQ(artifacts.sampleLinearDepth({3, 3}, {4, 4}).view_depth, 5.0f);
         EXPECT_EQ(core::gpu_backend_of(*metadata.depth_panels[0].depth), original_backend);
     }
 
@@ -5398,11 +6850,21 @@ namespace lfs::vis {
                      .depth = std::make_shared<lfs::core::Tensor>(std::move(left_depth)),
                      .start_position = 0.0f,
                      .end_position = 0.5f,
+                     .pixel_geometry = {
+                         .storage_size = {512, 1},
+                         .full_raster_size = {512, 1},
+                         .storage_origin = {0, 0},
+                     },
                  },
                  lfs::rendering::FramePanelMetadata{
                      .depth = std::make_shared<lfs::core::Tensor>(std::move(right_depth)),
                      .start_position = 0.5f,
                      .end_position = 1.0f,
+                     .pixel_geometry = {
+                         .storage_size = {512, 1},
+                         .full_raster_size = {512, 1},
+                         .storage_origin = {0, 0},
+                     },
                  }},
             .depth_panel_count = 2,
             .valid = true,
@@ -5410,9 +6872,10 @@ namespace lfs::vis {
         };
         artifacts.updateFromImageOutput({}, metadata, {1024, 1}, false);
 
-        EXPECT_FLOAT_EQ(
-            artifacts.sampleLinearDepthAt(256, 0, {1024, 1}, SplitViewPanelId::Right),
-            42.0f);
+        const auto depth = artifacts.sampleLinearDepth(
+            {256, 0}, {512, 1}, SplitViewPanelId::Right);
+        ASSERT_TRUE(depth.hit());
+        EXPECT_FLOAT_EQ(depth.view_depth, 42.0f);
     }
 
     TEST(ViewportFrameLifecycleServiceTest, MissingViewportOutputForcesFreshRedraw) {
@@ -5422,10 +6885,10 @@ namespace lfs::vis {
             service.requiredDirtyMask(false, true, SplitViewMode::Disabled),
             DirtyFlag::ALL);
         EXPECT_EQ(
-            service.requiredDirtyMask(false, false, SplitViewMode::PLYComparison),
+            service.requiredDirtyMask(false, false, SplitViewMode::NodeComparison),
             DirtyFlag::ALL | DirtyFlag::SPLIT_VIEW);
         EXPECT_EQ(
-            service.requiredDirtyMask(true, true, SplitViewMode::PLYComparison),
+            service.requiredDirtyMask(true, true, SplitViewMode::NodeComparison),
             0u);
     }
 
@@ -5719,7 +7182,7 @@ namespace lfs::vis {
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
     }
 
-    TEST_F(RenderingManagerEventsTest, PlyComparisonRequiresTwoVisibleModelsAndExplainsWhy) {
+    TEST_F(RenderingManagerEventsTest, NodeComparisonRequiresTwoVisibleModelsAndExplainsWhy) {
         struct Consumer : lfs::NativeErrorConsumer {
             int notices = 0;
             void on_error(const lfs::ErrorNotification& notification,
@@ -5756,7 +7219,7 @@ namespace lfs::vis {
         reject();
     }
 
-    TEST_F(RenderingManagerEventsTest, PlyComparisonStillTogglesAndCanAlwaysExit) {
+    TEST_F(RenderingManagerEventsTest, NodeComparisonStillTogglesAndCanAlwaysExit) {
         SceneManager scene_manager;
         services().set(&scene_manager);
         lfs::vis::screen::ScreenService manager_views;
@@ -5769,7 +7232,7 @@ namespace lfs::vis {
         settings.split_view_offset = 7;
         manager.updateSettings(settings);
         lfs::core::events::cmd::ToggleSplitView{}.emit();
-        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
         EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
         EXPECT_EQ(manager.getSettings().split_view_offset, 0u);
         lfs::core::events::cmd::ToggleSplitView{}.emit();
@@ -5806,7 +7269,7 @@ namespace lfs::vis {
         scene.setNodeVisibility(second, true);
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
         lfs::core::events::cmd::ToggleSplitView{}.emit();
-        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
     }
 
     TEST_F(RenderingManagerEventsTest, ComparisonUsesEffectiveVisibilityAfterGroupChanges) {
@@ -5825,7 +7288,7 @@ namespace lfs::vis {
 
         ASSERT_TRUE(scene.reparent(second, lfs::core::NULL_NODE));
         lfs::core::events::cmd::ToggleSplitView{}.emit();
-        ASSERT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        ASSERT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
         ASSERT_TRUE(scene.reparent(second, group));
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
     }
@@ -5846,16 +7309,199 @@ namespace lfs::vis {
         manager.updateSettings(settings);
         for (const bool visible : {false, true}) {
             scene.setNodeVisibility(third, visible);
-            EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+            EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
             EXPECT_EQ(manager.getSettings().split_view_offset, 1u);
             EXPECT_FLOAT_EQ(manager.getSettings().split_position, 0.35f);
         }
         scene.removeNode("third");
         lfs::core::events::state::PLYRemoved{}.emit();
-        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::NodeComparison);
         scene.removeNode("second");
         lfs::core::events::state::PLYRemoved{}.emit();
         EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+    }
+
+    TEST_F(RenderingManagerEventsTest, ExplicitNodeComparisonSlotsAndRemovalFallback) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        const auto splat_id = scene.addSplat("splat_a", makeTestSplat(0.0f));
+        const auto cloud_a = scene.addPointCloud("cloud_a", makeTestPointCloud());
+        const auto cloud_b = scene.addPointCloud("cloud_b", makeTestPointCloud());
+
+        // Single-side pin enters NodeComparison and preserves the opposite resolved node.
+        ASSERT_TRUE(manager.setSplitViewNode(SplitViewPanelId::Right, cloud_b, true));
+        EXPECT_TRUE(manager.isNodeComparisonActive());
+        auto [pinned_left, pinned_right] = manager.getSplitViewNodes();
+        EXPECT_EQ(pinned_left, std::optional<core::NodeId>{splat_id});
+        EXPECT_EQ(pinned_right, std::optional<core::NodeId>{cloud_b});
+        auto pair = resolveNodeComparisonPair(scene, manager.getSettings().split_view_offset, pinned_left, pinned_right);
+        ASSERT_TRUE(pair.has_value());
+        EXPECT_EQ(pair->left.node->id, splat_id);
+        EXPECT_EQ(pair->right.node->id, cloud_b);
+
+        // Partial pin (only right pinned) automatically pairs left from visible comparable nodes.
+        ASSERT_TRUE(manager.setSplitViewNodes(std::nullopt, cloud_b, true));
+        std::tie(pinned_left, pinned_right) = manager.getSplitViewNodes();
+        EXPECT_FALSE(pinned_left.has_value());
+        EXPECT_EQ(pinned_right, std::optional<core::NodeId>{cloud_b});
+        pair = resolveNodeComparisonPair(scene, manager.getSettings().split_view_offset, pinned_left, pinned_right);
+        ASSERT_TRUE(pair.has_value());
+        EXPECT_EQ(pair->left.node->id, splat_id);
+        EXPECT_EQ(pair->right.node->id, cloud_b);
+
+        // Pin both slots explicitly (mixed PointCloud vs Splat).
+        ASSERT_TRUE(manager.setSplitViewNodes(cloud_a, splat_id, true));
+        std::tie(pinned_left, pinned_right) = manager.getSplitViewNodes();
+        EXPECT_EQ(pinned_left, std::optional<core::NodeId>{cloud_a});
+        EXPECT_EQ(pinned_right, std::optional<core::NodeId>{splat_id});
+        pair = resolveNodeComparisonPair(scene, manager.getSettings().split_view_offset, pinned_left, pinned_right);
+        ASSERT_TRUE(pair.has_value());
+        EXPECT_EQ(pair->left.node->id, cloud_a);
+        EXPECT_EQ(pair->right.node->id, splat_id);
+
+        // Removing the pinned left point cloud clears the stale pin and falls back to the remaining pair.
+        scene.removeNodeById(cloud_a);
+        EXPECT_TRUE(manager.isNodeComparisonActive());
+        std::tie(pinned_left, pinned_right) = manager.getSplitViewNodes();
+        EXPECT_FALSE(pinned_left.has_value());
+        EXPECT_EQ(pinned_right, std::optional<core::NodeId>{splat_id});
+        pair = resolveNodeComparisonPair(scene, manager.getSettings().split_view_offset, pinned_left, pinned_right);
+        ASSERT_TRUE(pair.has_value());
+        EXPECT_EQ(pair->left.node->id, cloud_b);
+        EXPECT_EQ(pair->right.node->id, splat_id);
+
+        // Removing a second node leaves fewer than 2 comparable nodes, disabling NodeComparison.
+        scene.removeNodeById(cloud_b);
+        EXPECT_EQ(manager.getSettings().split_view_mode, SplitViewMode::Disabled);
+        std::tie(pinned_left, pinned_right) = manager.getSplitViewNodes();
+        EXPECT_FALSE(pinned_left.has_value());
+        EXPECT_FALSE(pinned_right.has_value());
+    }
+
+    TEST_F(RenderingManagerEventsTest, SetSplitViewModePreconditionsAndPinRevalidation) {
+        SceneManager scene_manager;
+        services().set(&scene_manager);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto& scene = scene_manager.getScene();
+        const auto hidden_a = scene.addSplat("hidden_a", makeTestSplat(0.0f));
+        const auto hidden_b = scene.addSplat("hidden_b", makeTestSplat(2.0f));
+        scene.setNodeVisibility(hidden_a, false);
+        scene.setNodeVisibility(hidden_b, false);
+
+        // GT comparison requires dataset images.
+        EXPECT_FALSE(manager.setSplitViewMode(SplitViewMode::GTComparison));
+        EXPECT_EQ(manager.getSplitViewMode(), SplitViewMode::Disabled);
+
+        // Clearing explicit pins while fewer than 2 visible comparable nodes exist exits NodeComparison.
+        ASSERT_TRUE(manager.setSplitViewNodes(hidden_a, hidden_b, true));
+        EXPECT_TRUE(manager.isNodeComparisonActive());
+        ASSERT_TRUE(manager.setSplitViewNodes(std::nullopt, std::nullopt, true));
+        EXPECT_EQ(manager.getSplitViewMode(), SplitViewMode::Disabled);
+
+        // Cycling offset clears pins and exits NodeComparison when no visible pair remains.
+        ASSERT_TRUE(manager.setSplitViewNodes(hidden_a, hidden_b, true));
+        EXPECT_TRUE(manager.isNodeComparisonActive());
+        manager.advanceSplitOffset();
+        EXPECT_EQ(manager.getSplitViewMode(), SplitViewMode::Disabled);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, NodeComparisonHiddenConsolidatedSplatAndHiddenMeshEligibility) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::SplatFiles);
+        auto& scene = manager.getScene();
+        const auto left_id = scene.addSplat("left", makeTestSplat(0.0f));
+        const auto right_id = scene.addSplat("right", makeTestSplat(1.0f));
+        ASSERT_EQ(scene.consolidateNodeModels(), 2u);
+
+        scene.setNodeVisibility(left_id, false);
+        const auto* left_node = scene.getNodeById(left_id);
+        ASSERT_NE(left_node, nullptr);
+        EXPECT_TRUE(isNodeComparable(scene, *left_node));
+
+        const auto pair = resolveNodeComparisonPair(scene, 0, left_id, right_id);
+        ASSERT_TRUE(pair.has_value());
+        ASSERT_TRUE(pair->left.splat_slot.has_value());
+        ASSERT_TRUE(pair->right.splat_slot.has_value());
+        EXPECT_EQ(pair->left.node->id, left_id);
+        EXPECT_EQ(pair->right.node->id, right_id);
+
+        // The hidden node keeps its own slot in the shared consolidated model.
+        EXPECT_NE(*pair->left.splat_slot, *pair->right.splat_slot);
+
+        auto mesh = std::make_shared<core::MeshData>();
+        const auto mesh_id = scene.addMesh("mesh", std::move(mesh));
+        ASSERT_NE(mesh_id, core::NULL_NODE);
+        const auto* mesh_node = scene.getNodeById(mesh_id);
+        ASSERT_NE(mesh_node, nullptr);
+        EXPECT_TRUE(isNodeComparable(scene, *mesh_node));
+        scene.setNodeVisibility(mesh_id, false);
+        EXPECT_FALSE(isNodeComparable(scene, *mesh_node));
+    }
+
+    TEST_F(SceneManagerRenderStateTest, HiddenPinnedSplatScopeIsolatesOwnCropVolumesOnly) {
+        SceneManager manager;
+        auto& scene = manager.getScene();
+        const auto visible_a = scene.addSplat("visible_a", makeTestSplat(0.0f));
+        const auto hidden_b = scene.addSplat("hidden_b", makeTestSplat(2.0f));
+        const auto hidden_c = scene.addSplat("hidden_c", makeTestSplat(4.0f));
+
+        const auto box_a = scene.addCropBox("box_a", visible_a);
+        const auto box_b = scene.addCropBox("box_b", hidden_b);
+        const auto box_c = scene.addCropBox("box_c", hidden_c);
+        scene.getCropBoxData(box_a)->min = {-1.0f, -1.0f, -1.0f};
+        scene.getCropBoxData(box_a)->enabled = true;
+        scene.getCropBoxData(box_b)->min = {-2.0f, -2.0f, -2.0f};
+        scene.getCropBoxData(box_b)->enabled = true;
+        scene.getCropBoxData(box_c)->min = {-3.0f, -3.0f, -3.0f};
+        scene.getCropBoxData(box_c)->enabled = true;
+
+        core::CropPolygonData poly;
+        poly.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+        poly.half_depth = 1.0f;
+        poly.enabled = true;
+        ASSERT_NE(scene.addCropPolygon("poly_a", visible_a, poly), core::NULL_NODE);
+        poly.half_depth = 2.0f;
+        ASSERT_NE(scene.addCropPolygon("poly_b", hidden_b, poly), core::NULL_NODE);
+        poly.half_depth = 3.0f;
+        ASSERT_NE(scene.addCropPolygon("poly_c", hidden_c, poly), core::NULL_NODE);
+
+        scene.setNodeVisibility(hidden_b, false);
+        scene.setNodeVisibility(hidden_c, false);
+
+        Viewport viewport(640, 480);
+        auto state = manager.buildRenderState();
+        const FrameContext ctx{
+            .viewport = viewport,
+            .scene_manager = &manager,
+            .model = manager.getModelForRendering(),
+            .scene_state = state,
+            .settings = RenderSettings{},
+            .render_size = {640, 480},
+        };
+        const auto* hidden_b_node = scene.getNodeById(hidden_b);
+        ASSERT_NE(hidden_b_node, nullptr);
+
+        auto request = buildViewportRenderRequest(ctx, {640, 480});
+        applyNodeComparisonNodeScope(
+            request.scene, request.filters, request.overlay, ctx, *hidden_b_node, -1);
+        ASSERT_EQ(request.filters.crop_regions.size(), 1u);
+        EXPECT_EQ(request.filters.crop_regions.front().bounds.min, glm::vec3(-2.0f));
+        EXPECT_EQ(request.filters.crop_regions.front().parent_node_index, 0);
+        ASSERT_EQ(request.filters.crop_polygon_regions.size(), 1u);
+        EXPECT_FLOAT_EQ(request.filters.crop_polygon_regions.front().bounds.half_depth, 2.0f);
+        EXPECT_EQ(request.filters.crop_polygon_regions.front().parent_node_index, 0);
+
+        scopeSceneRenderStateToVisibleSplatNode(state, scene, *hidden_b_node, -1, glm::mat4(1.0f));
+        ASSERT_EQ(state.cropboxes.size(), 1u);
+        EXPECT_EQ(state.cropboxes.front().parent_splat_id, hidden_b);
+        EXPECT_EQ(state.cropboxes.front().parent_node_index, 0);
+        ASSERT_EQ(state.crop_polygons.size(), 1u);
+        EXPECT_EQ(state.crop_polygons.front().parent_splat_id, hidden_b);
+        EXPECT_EQ(state.crop_polygons.front().parent_node_index, 0);
     }
 
     TEST_F(RenderingManagerEventsTest, VisibilityPreservesOtherViewModes) {
@@ -5894,7 +7540,7 @@ namespace lfs::vis {
         }
     }
 
-    TEST_F(RenderingManagerEventsTest, RejectedPlyComparisonPreservesIndependentView) {
+    TEST_F(RenderingManagerEventsTest, RejectedNodeComparisonPreservesIndependentView) {
         SceneManager scene_manager;
         services().set(&scene_manager);
         scene_manager.getScene().addSplat("model", makeTestSplat(0.0f));
@@ -5909,7 +7555,28 @@ namespace lfs::vis {
         EXPECT_TRUE(manager_views.viewSettings(second.value).has_value());
     }
 
-    TEST_F(RenderingManagerEventsTest, RejectedPlyComparisonPreservesGroundTruthView) {
+    TEST_F(RenderingManagerEventsTest, GroundTruthModeChangesPublishRenderSettings) {
+        SceneManager scene_manager;
+        addDatasetCameraWithImage(scene_manager);
+        services().set(&scene_manager);
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager manager{manager_views};
+        auto settings = manager.getSettings();
+        settings.show_camera_frustums = false;
+        manager.updateSettings(settings);
+
+        const auto before_enter = app_store().render_settings_generation.get();
+        lfs::core::events::cmd::ToggleGTComparison{}.emit();
+        ASSERT_TRUE(manager.isGTComparisonActive());
+        EXPECT_GT(app_store().render_settings_generation.get(), before_enter);
+
+        const auto before_exit = app_store().render_settings_generation.get();
+        lfs::core::events::state::SceneCleared{}.emit();
+        EXPECT_FALSE(manager.isGTComparisonActive());
+        EXPECT_GT(app_store().render_settings_generation.get(), before_exit);
+    }
+
+    TEST_F(RenderingManagerEventsTest, RejectedNodeComparisonPreservesGroundTruthView) {
         SceneManager scene_manager;
         addDatasetCameraWithImage(scene_manager);
         services().set(&scene_manager);
@@ -6341,10 +8008,10 @@ namespace lfs::vis {
         scene.addMesh("split_mesh", mesh);
         const auto spare = scene.addMesh("spare_mesh", mesh);
         scene.setNodeVisibility(spare, false);
-        ASSERT_EQ(plyComparisonNodes(scene).size(), 2u);
+        ASSERT_EQ(nodeComparisonNodes(scene).size(), 2u);
 
         auto settings = rendering_manager_->getSettings();
-        settings.split_view_mode = SplitViewMode::PLYComparison;
+        settings.split_view_mode = SplitViewMode::NodeComparison;
         rendering_manager_->updateSettings(settings);
         ASSERT_TRUE(startDepthDrag());
         const op::ModalEvent move{
@@ -6362,7 +8029,7 @@ namespace lfs::vis {
 
         EXPECT_TRUE(rendering_manager_->depthWindowDragPreview());
         EXPECT_TRUE(op::operators().hasModalOperator());
-        EXPECT_EQ(rendering_manager_->getSettings().split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_EQ(rendering_manager_->getSettings().split_view_mode, SplitViewMode::NodeComparison);
         op::operators().cancelModalOperator();
     }
 

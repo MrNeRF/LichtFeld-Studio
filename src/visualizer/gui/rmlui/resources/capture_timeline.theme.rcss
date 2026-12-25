@@ -1,0 +1,100 @@
+/* Capture Timeline: palette-dependent roles using LichtFeld theme tokens. */
+.cs-well { background-color: @{background}; border-radius: @{radius.surface}dp; border-width: 1dp; border-color: @{border}; }
+.cs-well-label, .cs-well-foot { color: @{text}; }
+.cs-well-empty { color: @{text_dim}; }
+.cs-legend { color: @{text_dim}; }
+.cs-time, .cs-tv, .cs-state { color: @{text}; }
+.cs-kept { color: @{primary}; }
+.cs-tk, .cs-tdim, .cs-axis, .cs-status { color: @{text_dim}; }
+.cs-tsep { background-color: @{alpha(border,0.7)}; }
+.cs-state-dot { border-radius: @{radius.round}dp; background-color: @{text_dim}; }
+.cs-state-dot.is-live { background-color: @{primary}; }
+.cs-suggest-chip { color: @{warning}; border-color: @{warning}; border-radius: @{radius.round}dp; background-color: @{alpha(warning,0.20)}; }
+.cs-suggest-chip:hover { background-color: @{alpha(warning,0.34)}; }
+.cs-tick { background-color: @{alpha(text_dim,0.7)}; }
+.cs-inset { background-color: @{alpha(surface,0.96)}; border-width: 1dp; border-color: @{warning}; border-radius: @{radius.control}dp; }
+.cs-inset-label { color: @{warning}; }
+.cs-stack { background-color: @{background}; border-color: @{border}; border-radius: @{radius.control}dp; }
+.cs-lane { border-bottom-color: @{border}; }
+.cs-axis { color: @{alpha(text,0.72)}; }
+.cs-playhead { background-color: @{primary}; }
+.cs-playhead-cap { background-color: @{primary}; border-radius: @{radius.control}dp; }
+.cs-spinner > progress, .cs-spinner > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
+.cs-panorama-toggle.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
+.cs-panorama { background-color: @{background}; }
+
+.capture-brush-cursor { border-color: @{primary}; }
+.capture-brush-cursor.is-erasing { border-color: @{error}; }
+
+.capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
+.capture-mask-status { color: @{text_dim}; }
+.capture-mask-spinner > progress, .capture-mask-spinner > progress fill { image-color: @{primary}; background-color: transparent; border-width: 0; decorator: none; }
+
+/* Variant B Match Mode theme tokens */
+.cs-match-clock { color: @{text}; }
+.cs-phase-sub { color: @{alpha(text,0.74)}; }
+
+.cs-dock--match .cs-well.is-degraded { border-color: @{warning}; }
+.cs-dock--match .cs-well.is-ref { border-color: @{warning}; }
+.cs-match-top { background-color: rgba(10, 13, 18, 178); }
+.cs-match-bot { background-color: rgba(10, 13, 18, 182); }
+.cs-match-badge { color: @{text}; background-color: transparent; border-color: @{success}; border-radius: 2dp; }
+.cs-match-badge.is-ref { color: #0b0e14; background-color: @{warning}; border-color: @{warning}; }
+.cs-match-hint { color: @{alpha(text,0.82)}; border-radius: 3dp; }
+.cs-match-hint:hover, .cs-match-hint.is-active { color: @{warning}; background-color: rgba(24, 28, 36, 210); }
+.cs-keycap { color: @{text}; border-color: @{border}; border-radius: 3dp; background-color: rgba(255, 255, 255, 18); }
+.cs-match-hint.is-active .cs-keycap { color: #0b0e14; border-color: @{warning}; background-color: @{warning}; }
+.cs-match-inl { color: @{success}; }
+.cs-match-count.is-degraded .cs-match-inl { color: @{warning}; }
+.cs-match-tot { color: @{alpha(text,0.72)}; }
+.cs-match-meter-track { background-color: rgba(34, 40, 52, 200); }
+.cs-match-meter-fill { background-color: @{success}; }
+.cs-match-meter-fill.is-degraded { background-color: @{warning}; }
+
+/* Non-clickable pipeline progress stepper */
+.cs-step-pill { color: @{alpha(text_dim,0.68)}; border-color: transparent; border-radius: 10dp; background-color: transparent; }
+.cs-step-dot { border-color: @{border}; border-radius: 3dp; background-color: transparent; }
+.cs-step-num { color: @{alpha(text_dim,0.65)}; }
+.cs-step-pill.is-done { color: @{alpha(text,0.85)}; }
+.cs-step-pill.is-done .cs-step-dot { border-color: @{success}; background-color: @{success}; }
+.cs-step-pill.is-done .cs-step-num { color: @{success}; }
+.cs-step-pill.is-active { color: @{text}; font-weight: 600; border-color: @{primary}; background-color: @{alpha(primary,0.18)}; }
+.cs-step-pill.is-active .cs-step-dot { border-color: @{primary}; background-color: @{primary}; }
+.cs-step-pill.is-active .cs-step-num { color: @{primary}; }
+.cs-step-arrow { color: @{alpha(text_dim,0.42)}; }
+
+/* Telemetry stack & block gutters */
+.cs-gut { background-color: @{surface}; }
+.cs-gutter-rule, .cs-axis-rule { background-color: @{border}; }
+.cs-gut-title { color: @{alpha(text,0.78)}; }
+.cs-gut-val { color: @{text}; }
+.cs-gut-val.is-primary { color: @{primary}; }
+.cs-gut-val.is-ok, .cs-gut-sub.is-ok { color: @{success}; }
+.cs-gut-val.is-warn, .cs-gut-sub.is-warn { color: @{warning}; }
+.cs-gut-val.is-bad, .cs-gut-sub.is-bad { color: @{error}; }
+.cs-gut-sub { color: @{text_dim}; }
+
+.cs-lane-empty { color: @{alpha(text,0.45)}; }
+.cs-scale-label, .cs-scale-zero { color: @{alpha(text,0.62)}; }
+.cs-thresh-pill { color: @{warning}; background-color: #101217; border-color: @{warning}; border-radius: 3dp; }
+.cs-hover-line { background-color: @{alpha(text,0.38)}; }
+.cs-hover-chip { color: @{text}; background-color: rgba(18, 22, 30, 242); border-color: @{border}; border-radius: @{radius.control}dp; }
+.cs-hover-chip.is-alert { border-color: @{error}; }
+.cs-axis-chip { color: #0b0e14; background-color: @{primary}; border-radius: 3dp; }
+
+.cs-mask-gap-nav { border-color: @{error}; border-radius: @{radius.control}dp; background-color: @{alpha(error,0.14)}; }
+.cs-mask-gap-nav:hover { border-color: @{error}; background-color: @{alpha(error,0.22)}; }
+.cs-mask-gap-btn { background-color: transparent; border-radius: @{radius.control}dp; }
+.cs-mask-gap-btn:hover { background-color: @{alpha(error,0.24)}; }
+.cs-mask-gap-icon { image-color: @{error}; }
+.cs-mask-gap-count { color: @{error}; }
+.cs-mask-ok { color: @{success}; }
+.cs-mask-lens-tag { color: @{text_dim}; }
+
+.cs-interval-action--add.is-active, .cs-interval-action--add.is-active:hover { border-color: @{primary}; background-color: @{blend(surface,primary,button.tint_active)}; }
+.cs-interval-action--cut.is-active, .cs-interval-action--cut.is-active:hover { border-color: @{warning}; background-color: @{alpha(warning,0.28)}; }
+
+.cs-interval-selection { border-color: @{primary}; background-color: @{alpha(text,0.09)}; }
+.cs-interval-selection.is-cut { background-color: @{alpha(warning,0.30)}; border-color: @{warning}; }
+.cs-lane-range.is-adding .cs-gut { background-color: @{blend(surface,primary,button.tint_active)}; }
+.cs-lane-range.is-excluding .cs-gut { background-color: @{alpha(warning,0.28)}; }

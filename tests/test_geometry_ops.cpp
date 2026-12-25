@@ -10,6 +10,7 @@
 #include "training/kernels/normal_loss.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <tuple>
@@ -33,8 +34,9 @@ namespace {
                     n[i] = 0.125f;
                     n[N + i] = 0.25f;
                     n[2 * N + i] = -0.875f;
-                    // Disjoint stencils make the accumulated gradients byte reproducible.
-                    w[i] = x % 3 == 1 && y % 3 == 1 ? 1.f : 0.f;
+                    // A pixel counts with its four neighbours only. Disjoint crosses, each with one such pixel, make the
+                    // accumulated gradients byte reproducible.
+                    w[i] = std::abs(int(x % 5) - 2) + std::abs(int(y % 5) - 2) <= 1 ? 1.f : 0.f;
                 }
             }
             depth = Tensor::from_vector(d, {H, W}, Device::GPU);

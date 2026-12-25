@@ -8,10 +8,7 @@ struct Params {
     float gain, sigma_sq;
     float filter_g[21], filter_d1[21], filter_d2[21];
 };
-struct Push {
-    uint64_t parameters;
-};
-[[vk::push_constant]] Push push;
+[[vk::binding(0, 0)]] ConstantBuffer<Params, Std430DataLayout> parameters;
 float st_read(uint64_t a, int i) { return ((Ptr<float, Access.Read>)a)[i]; }
 uint st_byte(uint64_t a, int i) { return uint(((Ptr<uint8_t, Access.Read>)a)[i]); }
 void st_write(uint64_t a, int i, float v) { ((Ptr<float, Access.ReadWrite>)a)[i] = v; }
@@ -57,7 +54,7 @@ float st_residual(Params p, int i) {
 }
 [numthreads(256, 1, 1)] void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     uint group = gid.x;
-    Params p = ((Ptr<Params, Access.Read>)push.parameters)[0];
+    Params p = parameters;
     uint i = group * 256u + lane;
     int n = p.width * p.height;
     if (operation == 0) {
@@ -172,6 +169,7 @@ float st_residual(Params p, int i) {
         // Warp XOR followed by the eight warp totals, matching the CUDA reduction order.
         for (uint offset = 16; offset > 0; offset >>= 1) {
             float3 other = reduction[lane ^ offset];
+            const float other_count = count_reduction[lane ^ offset];
             GroupMemoryBarrierWithGroupSync();
             value.x += other.x;
             if (operation == 2 || operation == 3) {
@@ -180,7 +178,8 @@ float st_residual(Params p, int i) {
             } else
                 value.y += other.y;
             reduction[lane] = value;
-            count_reduction[lane] += count_reduction[lane ^ offset];
+            valid_count += other_count;
+            count_reduction[lane] = valid_count;
             GroupMemoryBarrierWithGroupSync();
         }
         value = lane < 8 ? reduction[lane * 32] : float3(0.0f, 0.0f, 0.0f);
@@ -193,6 +192,7 @@ float st_residual(Params p, int i) {
         GroupMemoryBarrierWithGroupSync();
         for (uint offset = 4; offset > 0; offset >>= 1) {
             float3 other = reduction[lane ^ offset];
+            const float other_count = count_reduction[lane ^ offset];
             GroupMemoryBarrierWithGroupSync();
             value.x += other.x;
             if (operation == 2 || operation == 3) {
@@ -201,7 +201,8 @@ float st_residual(Params p, int i) {
             } else
                 value.y += other.y;
             reduction[lane] = value;
-            count_reduction[lane] += count_reduction[lane ^ offset];
+            valid_count += other_count;
+            count_reduction[lane] = valid_count;
             GroupMemoryBarrierWithGroupSync();
         }
         value = reduction[0];

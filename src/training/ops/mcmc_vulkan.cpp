@@ -10,6 +10,7 @@
 #include "core/tensor/internal/tensor_impl.hpp"
 #include "core/tensor_completion.hpp"
 #include "core/vulkan_helpers.hpp"
+#include "mrnf_steps_portable.hpp"
 #include "training_shader_table.hpp"
 
 #include <algorithm>
@@ -246,7 +247,9 @@ namespace lfs::training {
                                      .sample = sample,
                                      .fold_error = fold_error,
                                      .sample_rows = portable_mcmc_sample_rows,
-                                     .relocate_copies = relocate_copies_via<vulkan_mcmc_ops>};
+                                     .relocate_copies = relocate_copies_via<vulkan_mcmc_ops>,
+                                     .max_error_and_zero_densification_sparse =
+                                         portable::max_error_and_zero_densification_sparse};
     } // namespace
 
     const McmcOps& vulkan_mcmc_ops() { return kVulkanMcmcOps; }

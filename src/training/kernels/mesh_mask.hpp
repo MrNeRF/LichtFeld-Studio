@@ -5,6 +5,7 @@
 
 #include "core/tensor.hpp"
 #include "lfs/training/ops/masks.hpp"
+#include "native_projection.cuh"
 
 #include <array>
 #include <cuda_runtime.h>
@@ -37,6 +38,16 @@ namespace lfs::training::kernels {
         int radius,
         int close,
         const lfs::core::UndistortParams* distortion = nullptr,
+        cudaStream_t stream = nullptr);
+
+    // The same for a camera FastGS renders through a native lens: points project as native::project projects them,
+    // past 90 degrees through a fisheye, and count only inside its lens domain.
+    [[nodiscard]] lfs::core::Tensor splat_point_coverage(
+        const lfs::core::Tensor& means,
+        const MeshMaskCamera& camera,
+        int radius,
+        int close,
+        const fast_lfs::rasterization::NativeLens& lens,
         cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

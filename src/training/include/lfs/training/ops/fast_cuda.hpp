@@ -1,10 +1,12 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "lfs/training/fastgs_phase_memory.hpp"
 #include "lfs/training/ops/fast_services.hpp"
 #include <cuda_runtime.h>
 namespace lfs::training {
     const lfs::gpu_ops::FastRasterOps& cuda_fast_ops();
+    [[nodiscard]] FastGSPhaseMemory cuda_fast_phase_memory(const lfs::gpu_ops::FastSaved& saved);
     // Scalar snapshot of the CUDA frame held by a saved state. Empty after release.
     struct CudaFastFrameView {
         int n_instances = 0;
@@ -22,7 +24,9 @@ namespace lfs::training {
         const unsigned char* contributor_masks = nullptr;
         const unsigned* contributor_positions = nullptr;
         // Visible rows the backward walk reached; null when touched gating is off.
-        const unsigned* primitive_touched = nullptr;
+        const std::uint8_t* primitive_touched = nullptr;
+        // Depth plane of each visible splat; null when the frame carries no surface depth.
+        const float3* depth_planes = nullptr;
         // Per-tile instance ranges and per-pixel last contributors of the forward blend.
         const uint2* tile_ranges = nullptr;
         const unsigned* last_contributors = nullptr;

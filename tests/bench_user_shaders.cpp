@@ -7,6 +7,8 @@
 #include "rendering/rasterizer/vulkan/src/perf_timer.h"
 #include "user_shader_measure.hpp"
 #include "user_shader_test_support.hpp"
+#include "visualizer/rendering/scene_overlay_params.hpp"
+#include "visualizer/rendering/vksplat_viewport_renderer.hpp"
 
 using namespace lfs::test::measure;
 static std::unique_ptr<Options> options;
@@ -216,12 +218,15 @@ namespace lfs::test::service_rendering {
             state.custom_effect = shaders::makeCustomEffectState(*snapshot, shaders::captureEffectScene(scene(), nodes), 0.5f);
             lfs::rendering::ViewportRenderRequest request;
             request.custom_effect = state.custom_effect;
-            auto packed = lfs::vis::vksplat_overlay::buildParams(request, false, false, true, nodes, false);
-            auto tail = lfs::vis::vksplat_overlay::buildCustomEffectTail(request, VulkanGSRendererUniforms{});
+            auto packed = lfs::vis::detail::buildOverlayParamsCpuFloats(request, false, false, true, nodes, false);
+            if (!packed)
+                throw std::runtime_error("overlay parameter packing failed");
+            lfs::vis::detail::appendVksplatRevealParams(*packed, request);
+            auto tail = lfs::vis::detail::buildCustomEffectTail(request, VulkanGSRendererUniforms{});
             if (!tail)
                 throw std::runtime_error("custom parameter packing failed");
-            packed.insert(packed.end(), tail->begin(), tail->end());
-            return packed.size();
+            packed->insert(packed->end(), tail->begin(), tail->end());
+            return packed->size();
         }
         void cpu() {
             manager_->setShaderService(nullptr);

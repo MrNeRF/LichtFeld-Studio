@@ -6,10 +6,12 @@
 #include "selection_tensor_utils.hpp"
 
 #include "core/tensor_backend.hpp"
+#include "core/tensor_filters.hpp"
 #include "core/tensor_spatial.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -153,6 +155,31 @@ namespace lfs::rendering {
                          {.kind = lfs::core::PointRegion2DKind::Disks, .radius = radius}, &centers);
     }
 
+    namespace {
+        // Row-major transforms that also move every point along the view axis onto a plane in
+        // front of the eye. A parallel projection does not depend on that depth, and the core
+        // projection rejects points at and behind the eye.
+        Tensor flattenAlongView(const Tensor& matrices, const std::array<float, 9>& view_rotation_rows,
+                                const std::array<float, 3>& translation) {
+            const std::array<float, 3> forward{-view_rotation_rows[6], -view_rotation_rows[7], -view_rotation_rows[8]};
+            const float eye = forward[0] * translation[0] + forward[1] * translation[1] + forward[2] * translation[2];
+            const float distance =
+                1.0f + 1.0e-3f * std::max({std::abs(translation[0]), std::abs(translation[1]), std::abs(translation[2])});
+            const auto transforms =
+                matrices.is_valid()
+                    ? matrices.reshape({-1, 4, 4})
+                    : Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {1, 4, 4},
+                                          Device::GPU);
+            const auto row = [&](const size_t r) { return transforms.slice(1, r, r + 1); };
+            const auto plane = Tensor::from_vector(std::vector<float>{0, 0, 0, eye + distance}, {1, 1, 4}, Device::GPU);
+            const Tensor excess = row(0) * forward[0] + row(1) * forward[1] + row(2) * forward[2] - plane;
+            return Tensor::cat({row(0) - excess * forward[0], row(1) - excess * forward[1],
+                                row(2) - excess * forward[2], row(3)},
+                               1)
+                .contiguous();
+        }
+    } // namespace
+
     Tensor project_screen_positions_tensor(
         const Tensor& means,
         const int width,
@@ -167,7 +194,9 @@ namespace lfs::rendering {
         const float ortho_scale,
         const Tensor* const model_transforms,
         const Tensor* const transform_indices,
-        const std::vector<bool>& node_visibility_mask) {
+        const std::vector<bool>& node_visibility_mask,
+        const float near_clip,
+        const float far_clip) {
         if (!means.is_valid() || means.size(0) == 0) {
             return {};
         }
@@ -192,30 +221,60 @@ namespace lfs::rendering {
                     "model_transforms tensor must contain a multiple of 16 float values (N x 4 x 4).");
             }
         }
-        if (transform_indices && transform_indices->is_valid() && transform_indices->numel() >= n) {
+        if (transform_indices && transform_indices->is_valid() && transform_indices->numel() == n) {
             indices = groupInput(*transform_indices, backend, DataType::Int32);
-            if (indices.numel() > n) {
-                indices = indices.slice(0, 0, static_cast<int>(n));
-            }
-            if (!node_visibility_mask.empty()) {
-                visibility = Tensor::from_vector(node_visibility_mask, {node_visibility_mask.size()}, Device::GPU);
-            }
+            // The visibility table also rejects indices past its end, so it stops at the last transform.
+            auto visible = node_visibility_mask;
+            if (matrices.is_valid())
+                visible.resize(visible.empty() ? matrices.numel() / 16
+                                               : std::min(visible.size(), matrices.numel() / 16),
+                               true);
+            if (!visible.empty())
+                visibility = Tensor::from_vector(visible, {visible.size()}, Device::GPU);
         }
         using lfs::core::PointProjectionModel;
+        const bool orthographic = camera_model == PointProjectionModel::Orthographic;
+        const bool panorama = camera_model == PointProjectionModel::Equirectangular;
+        const auto view_transforms = orthographic ? flattenAlongView(matrices, view_rotation_rows, translation) : matrices;
         const lfs::core::PointProjection projection{
             .rotation = view_rotation_rows,
             .translation = translation,
             .focal_x = pixel_focal_x,
             .focal_y = pixel_focal_y,
-            .center_x = center_x,
-            .center_y = center_y,
+            .center_x = center_x - 0.5f,
+            .center_y = center_y - 0.5f,
             .ortho_scale = ortho_scale,
             .width = width,
             .height = height,
             .model = camera_model,
             .invalid_value = kInvalidScreenFill,
         };
-        return lfs::core::project_points(means, projection, &matrices, &indices, &visibility);
+        auto positions = lfs::core::project_points(means, projection, &view_transforms, &indices, &visibility);
+        // Screen positions count from the centre of the first pixel. A panorama has no projection centre to shift.
+        if (panorama)
+            positions.sub_(0.5f);
+
+        constexpr float kUnbounded = std::numeric_limits<float>::infinity();
+        if (!panorama && (near_clip > -kUnbounded || far_clip < kUnbounded)) {
+            // A box in a frame whose z is the signed view depth and whose x and y are always 0.
+            std::vector<float> to_depth(16, 0.0f);
+            for (size_t axis = 0; axis < 3; ++axis) {
+                to_depth[4 * axis + 2] = -view_rotation_rows[6 + axis];
+                to_depth[14] += view_rotation_rows[6 + axis] * translation[axis];
+            }
+            const auto depth_frame = Tensor::from_vector(to_depth, {4, 4}, Device::GPU);
+            const auto minimum = Tensor::from_vector(std::vector<float>{-1.0f, -1.0f, near_clip}, {3}, Device::GPU);
+            const auto maximum = Tensor::from_vector(std::vector<float>{1.0f, 1.0f, far_clip}, {3}, Device::GPU);
+            auto inside = Tensor::ones({n}, Device::GPU, DataType::Bool);
+            lfs::core::filter_points(inside, &means,
+                                     {.transforms = matrices.is_valid() ? &matrices : nullptr,
+                                      .indices = indices.is_valid() ? &indices : nullptr,
+                                      .box_transform = &depth_frame,
+                                      .box_min = &minimum,
+                                      .box_max = &maximum});
+            positions.masked_fill_(inside.logical_not().reshape({static_cast<int>(n), 1}), kInvalidScreenFill);
+        }
+        return positions;
     }
 
 } // namespace lfs::rendering

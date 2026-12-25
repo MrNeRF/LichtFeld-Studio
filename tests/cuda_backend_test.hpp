@@ -87,3 +87,12 @@ namespace lfs::test {
         if (IsSkipped())             \
             return;                  \
     } while (0)
+
+// First statement of a CUDA case in a suite that otherwise runs on the CPU: skips without a
+// CUDA device and keeps CUDA the default backend to the end of the case.
+#define LFS_CUDA_CASE_OR_SKIP()                                             \
+    if (!lfs::core::gpu_backend_available(lfs::core::GpuBackend::CUDA))     \
+        GTEST_SKIP() << "CUDA device unavailable";                          \
+    const lfs::test::DefaultGpuBackendForTesting lfs_cuda_default_backend { \
+        lfs::core::GpuBackend::CUDA                                         \
+    }

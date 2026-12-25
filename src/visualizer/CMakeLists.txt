@@ -105,6 +105,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_scene_image_uploader.cpp>
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/shared_viewport_gpu_assets.cpp>
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_viewport_pass.cpp>
+        $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_camera_effects_pass.cpp>
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_mesh_pass.cpp>
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_scene_motion_pass.cpp>
         $<$<BOOL:${LFS_GRAPHICS_VULKAN_BUILD}>:rendering/passes/vulkan_scene_plugin_depth_pass.cpp>
@@ -215,7 +216,13 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         scene/point_cloud_merge.cpp
         scene/selection_state.cpp
         scene/splat_tile_streamer.cpp
+        # Live SLAM runs on CUDA; other builds report it as unavailable.
+        $<$<BOOL:${LFS_HAS_CUDA}>:scene/slam_live_visuals_cuda.cu>
+        scene/slam_scene_publisher.cpp
+        $<$<NOT:$<BOOL:${LFS_HAS_CUDA}>>:scene/slam_live_visuals_unsupported.cpp>
+        scene/slam_viewport_overlay.cpp
         scene/viewer_splat_quantize.cpp
+        scene/ply_sequence_player.cpp
 
         # Input handling
         input/input_controller.cpp
@@ -228,6 +235,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         # Training integration
         core/training_state.cpp
         project/training_session_state.cpp
+        training/auto_schedule_policy.cpp
         $<$<BOOL:${LFS_BUILD_TRAINER}>:training/training_manager.cpp>
         $<$<NOT:$<BOOL:${LFS_BUILD_TRAINER}>>:project/training_session_presenter.cpp>
 
@@ -258,6 +266,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         operator/ops/point_pick_operator.cpp
         operator/ops/align_ops.cpp
         operator/ops/depth_window_ops.cpp
+        operator/ops/model_alignment_ops.cpp
         operator/ops/scale_distance_ops.cpp
         operator/ops/crop_polygon_ops.cpp
         operator/ops/edit_ops.cpp
@@ -298,6 +307,7 @@ add_library(lfs_visualizer ${LFS_VIS_LIB_TYPE}
         gui/rmlui/rml_panel_host.cpp
         gui/rmlui/rml_theme.cpp
         gui/rmlui/rml_tooltip.cpp
+        gui/rmlui/elements/panorama_preview_element.cpp
         gui/rmlui/elements/chromaticity_element.cpp
         gui/rmlui/elements/color_picker_element.cpp
         gui/rmlui/elements/colour_offset_element.cpp
@@ -346,6 +356,8 @@ target_link_libraries(lfs_visualizer
         lfs_video
         lfs_geometry
         lfs_io
+        lfs_slam_core
+        $<$<BOOL:${LFS_HAS_CUDA}>:lfs_slam_gpu>
         lfs_rendering_tensor
         $<$<BOOL:${LFS_BUILD_TRAINER}>:lfs_training>
         lfs_python_runtime
@@ -363,14 +375,9 @@ target_link_libraries(lfs_visualizer
         Freetype::Freetype
         nfd::nfd
         vterm
-        fmt::fmt-header-only
+        fmt::fmt
         $<$<BOOL:${LFS_OPENXR_BUILD}>:OpenXR::openxr_loader>
 )
-
-set_property(SOURCE
-    gui/gui_manager.cpp
-    rendering/passes/vulkan_environment_pass.cpp
-    APPEND PROPERTY COMPILE_DEFINITIONS FMT_HEADER_ONLY=1)
 
 # Linux folder pickers bypass NFD and call GTK directly so they can return
 # the currently-open folder rather than the highlighted child. Set up by
@@ -418,6 +425,12 @@ if(LFS_GRAPHICS_VULKAN_BUILD)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/screen_quad.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/screen_quad.vert.spv.h" kScreenQuadVertSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/scene.frag.spv.h" kSceneFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene_spatial.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/scene_spatial.frag.spv.h" kSceneSpatialFragSpv)
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_dof.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/camera_dof.frag.spv.h" kCameraDofFragSpv
+    "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_optics.glsl")
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_dof.comp" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/camera_dof.comp.spv.h" kCameraDofCompSpv
+    "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_optics.glsl")
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_dof_resolve.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/camera_dof_resolve.frag.spv.h" kCameraDofResolveFragSpv
+    "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/camera_optics.glsl")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/grid.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/grid.vert.spv.h" kGridVertSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/grid.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/grid.frag.spv.h" kGridFragSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/overlay.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/overlay.vert.spv.h" kOverlayVertSpv)
@@ -450,6 +463,8 @@ compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene_temporal_
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/scene_depth_history.comp" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/scene_depth_history.comp.spv.h" kSceneDepthHistoryCompSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud.vert.spv.h" kPointCloudVertSpv "${LFS_EQUIRECT_PROJECTION_SHADER}")
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud.frag.spv.h" kPointCloudFragSpv)
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud_fast.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud_fast.frag.spv.h" kPointCloudFastFragSpv)
+compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/point_cloud_cull.comp" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/point_cloud_cull.comp.spv.h" kPointCloudCullCompSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vr_hand.vert" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/vr_hand.vert.spv.h" kVrHandVertSpv)
 compile_shader(lfs_visualizer "${LFS_VIEWPORT_SHADER_SOURCE_DIR}/vr_hand.frag" "${LFS_VIEWPORT_SHADER_BINARY_DIR}/vr_hand.frag.spv.h" kVrHandFragSpv)
 endif()

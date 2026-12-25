@@ -31,6 +31,15 @@ namespace lfs::training::kernels {
         return 3.0f * pixels + 1e-8f;
     }
 
+    lfs::core::Tensor structure_base_denominator_gpu(const lfs::core::Tensor& base_weight) {
+        using namespace lfs::core;
+        LFS_ASSERT(base_weight.is_valid() && base_weight.ndim() == 2 && base_weight.device() == Device::GPU);
+        const bool bytes = base_weight.dtype() == DataType::UInt8 || base_weight.dtype() == DataType::Bool;
+        LFS_ASSERT(bytes || base_weight.dtype() == DataType::Float32);
+        const Tensor weight = bytes ? base_weight.ne(0.f).to(DataType::Float32) : base_weight;
+        return (weight.sum().view({1}) * 3.0f + 1e-8f).contiguous();
+    }
+
     size_t RidgeWorkspace::band_rows(const size_t height, const size_t width) const {
         LFS_ASSERT(height > 0 && width > 0);
         const size_t budget_rows = band_bytes / (3 * width * sizeof(float));
@@ -44,6 +53,10 @@ namespace lfs::training::kernels {
         const lfs::core::TensorShape shape{3, band_rows + 2 * 10, width};
         if (!horizontal.is_valid() || horizontal.shape() != shape)
             horizontal = lfs::core::Tensor::empty(shape, lfs::core::Device::GPU);
+        ensure_reduction(masked);
+    }
+
+    void RidgeWorkspace::ensure_reduction(const bool masked) {
         if (!reduction.is_valid() || reduction.numel() < (masked ? 4096 : 3072))
             reduction = lfs::core::Tensor::empty({masked ? 4096u : 3072u}, lfs::core::Device::GPU);
     }

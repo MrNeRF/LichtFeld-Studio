@@ -373,9 +373,13 @@ TEST_F(AdamOpsBytes, EncodeZeroMatchesLauncher) {
         expected.bounds.copy_from(pattern(expected.bounds.shape(), 0.5f, 64));
         Group actual = expected.clone();
         const auto packed_before = bytes(actual.packed);
-        fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-            expected.packed.ptr<uint8_t>(), expected.bounds.ptr<float>(), indices.ptr<int64_t>(),
-            static_cast<int>(indices.numel()), 4, bits, static_cast<int>(n),
+        const fast_lfs::optimizer::JointZeroBatchEntry entry{
+            .packed = expected.packed.ptr<uint8_t>(),
+            .bounds = expected.bounds.ptr<float>(),
+            .cells_per_row = 4,
+            .bits = bits};
+        fast_lfs::optimizer::joint_encode_zero_at_indices(
+            &entry, 1, indices.ptr<int64_t>(), static_cast<int>(indices.numel()), static_cast<int>(n),
             lfs::core::getCurrentCUDAStream());
         lfs::training::cuda_adam_ops().encode_zero(
             actual.packed, actual.bounds, indices,
@@ -401,9 +405,14 @@ TEST_F(AdamOpsBytes, EncodeZeroMatchesLauncher) {
         }
         ShGroup actual = expected.clone();
         const auto packed_before = bytes(actual.packed);
-        fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-            expected.packed.ptr<uint8_t>(), expected.bounds.ptr<float>(), indices.ptr<int64_t>(),
-            static_cast<int>(indices.numel()), slots, bits, static_cast<int>(n),
+        const fast_lfs::optimizer::JointZeroBatchEntry entry{
+            .packed = expected.packed.ptr<uint8_t>(),
+            .bounds = expected.bounds.ptr<float>(),
+            .cells_per_row = slots * 4,
+            .bits = bits,
+            .swizzled_sh = true};
+        fast_lfs::optimizer::joint_encode_zero_at_indices(
+            &entry, 1, indices.ptr<int64_t>(), static_cast<int>(indices.numel()), static_cast<int>(n),
             lfs::core::getCurrentCUDAStream());
         lfs::training::cuda_adam_ops().encode_zero(
             actual.packed, actual.bounds, indices,

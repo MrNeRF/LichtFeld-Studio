@@ -181,6 +181,8 @@
 
 .comparison-name {
     border-radius: 4dp;
+    background-color: @{alpha(surface,0.63)};
+    color: @{alpha(overlay.text,0.82)};
 }
 
 .gamepad-indicator-dot {
@@ -202,10 +204,6 @@
 
 .crop-roi-popover-title {
     color: @{text};
-}
-
-.viewport-split-divider {
-    background-color: @{menu.background};
 }
 
 .empty-state-icon {
@@ -295,6 +293,10 @@
 .viewport-transform-axis-label {
     color: @{viewport.toolbar_text};
 }
+
+/* Match the near and far faces of the depth box in the viewport. */
+.viewport-selection-depth-near > .viewport-transform-axis-label { color: @{info}; }
+.viewport-selection-depth-far > .viewport-transform-axis-label { color: @{warning}; }
 
 .viewport-transform-axis--split {
     border-color: @{border};
@@ -442,6 +444,10 @@
 .icon-btn.disabled:active {
     background-color: transparent;
     border-color: transparent;
+}
+
+.icon-btn.disabled .align-button-label {
+    color: @{viewport.icon_disabled};
 }
 
 .icon-btn.disabled img {
@@ -745,6 +751,20 @@
 .viewport-transfer-progress { background-color: @{statusbar.progress_bg}; }
 .viewport-transfer-fill { background-color: @{primary}; }
 
+.viewport-status-panel {
+    background-color: @{viewport.panel_bg};
+    border-color: @{border};
+    border-radius: @{num(size.window_rounding)}dp;
+}
+
+.viewport-status-title {
+    color: @{text};
+}
+
+.viewport-status-stage {
+    color: @{text_dim};
+}
+
 .perf-hud-strip {
     background-color: @{viewport.panel_bg};
     border-color: @{border};
@@ -797,7 +817,7 @@
     background-color: @{statusbar.progress_bg};
 }
 
-.toolbar-hcenter .align-toolbar {
+.toolbar-hcenter .align-toolbar.ground-align-toolbar {
     decorator: none;
     background-color: @{alpha(toolbar.background,1.0)};
     color: @{text};
@@ -829,3 +849,29 @@
 .side-dock-toggle:hover,
 .side-dock-toggle:focus-visible { background-color: @{alpha(overlay.icon,0.12)}; }
 .side-dock-toggle:active { background-color: @{alpha(overlay.icon,0.20)}; }
+
+#ply-source-transport {
+    border-radius: 9dp;
+    @{viewport.toolbar_glass_decor};
+    border-color: @{border};
+    color: @{text};
+    box-shadow: @{viewport.toolbar_shadow};
+}
+#ply-source-transport button { border-radius: 5dp; }
+#ply-source-transport button:hover { background-color: @{toolbar.background}; }
+#ply-source-reverse.active,
+#ply-source-repeat.active { background-color: @{primary}; }
+#ply-source-repeat.ping-pong { background-color: @{secondary}; }
+#ply-source-frame slidertrack { background-color: @{border}; border-radius: 2dp; }
+#ply-source-frame sliderprogress { background-color: @{primary}; }
+#ply-source-frame sliderbar { background-color: @{text}; border-radius: 5dp; }
+
+#ply-source-transport .ply-transport-field {
+    border-radius: 5dp;
+    background-color: @{toolbar.background};
+    border-color: @{border};
+}
+#ply-source-transport .ply-transport-field input:focus {
+    background-color: @{border};
+    color: @{text};
+}

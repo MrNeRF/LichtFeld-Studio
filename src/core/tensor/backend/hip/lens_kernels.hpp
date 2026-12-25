@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/device/lens_sampling.hpp"
 #include "core/device/portability.cuh"
 #include "core/distortion_model.hpp"
 #include "runtime_api.h"
@@ -19,9 +20,8 @@ namespace hip_lens {
             const int runtime_channels,
             const int output_y_offset,
             const int output_y_end,
-            const int quadrature,
             const UndistortParams params) {
-        undistort_image_kernel_impl<true, Channels>(src, dst, runtime_channels, output_y_offset, quadrature, params, output_y_end);
+        undistort_image_kernel_impl<true, Channels>(src, dst, runtime_channels, output_y_offset, params, output_y_end);
     }
 
     __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
@@ -44,9 +44,8 @@ namespace hip_lens {
             const AreaFilterMode mode,
             const int output_y_offset,
             const int output_y_end,
-            const int quadrature,
             const UndistortParams params) {
-        undistort_area_kernel_impl<true>(src, dst, channels, mode, output_y_offset, quadrature, params, output_y_end);
+        undistort_area_kernel_impl<true>(src, dst, channels, mode, output_y_offset, params, output_y_end);
     }
 
     __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)

@@ -17,6 +17,8 @@ add_library(lfs_training_vulkan OBJECT
     ../ops/ppisp_vulkan.cpp
     ../ops/controller_vulkan.cpp
     ../ops/adam_vulkan.cpp
+    ../ops/lazy_adam_vulkan.cpp
+    ../ops/splat_shape_vulkan.cpp
     ../ops/sh_vulkan.cpp
     ../ops/pair_sort_vulkan.cpp
     ../ops/training_image_vulkan.cpp
@@ -51,7 +53,7 @@ add_custom_command(
             -I "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders"
             -o "${_pair_sort_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_pair_sort_raw}" "${_pair_sort_spv}" "${_pair_sort_manifest}"
-    DEPENDS "${_pair_sort_source}" lfs_tensor_spirv_finalize
+    DEPENDS "${_pair_sort_source}" "${_gpu_address_header}" lfs_tensor_spirv_finalize
     COMMENT "slangc training/pair_sort.spv"
     VERBATIM)
 set(_geometry_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/geometry.slang")
@@ -94,7 +96,8 @@ add_custom_command(
             -o "${_sh_ops_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_sh_ops_raw}" "${_sh_ops_spv}" "${_sh_ops_manifest}"
     DEPENDS "${_sh_ops_source}" "${_gpu_address_header}" "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_codec.slangh"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh" lfs_tensor_spirv_finalize
+            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q16_code.slangh" lfs_tensor_spirv_finalize
     COMMENT "slangc training/sh_ops.spv"
     VERBATIM)
 set(_extra_loss_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/extra_loss.slang")
@@ -126,6 +129,10 @@ set(_joint_morton_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/joint_morton.slang
 set(_joint_morton_raw "${LFS_TRAINING_SPV_DIR}/joint_morton.raw.spv")
 set(_joint_morton_spv "${LFS_TRAINING_SPV_DIR}/joint_morton.spv")
 set(_joint_morton_manifest "${LFS_TRAINING_SPV_DIR}/joint_morton.json")
+set(_morton_q16_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/morton_q16.slang")
+set(_morton_q16_raw "${LFS_TRAINING_SPV_DIR}/morton_q16.raw.spv")
+set(_morton_q16_spv "${LFS_TRAINING_SPV_DIR}/morton_q16.spv")
+set(_morton_q16_manifest "${LFS_TRAINING_SPV_DIR}/morton_q16.json")
 set(_mcmc_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mcmc.slang")
 set(_mcmc_raw "${LFS_TRAINING_SPV_DIR}/mcmc.raw.spv")
 set(_mcmc_spv "${LFS_TRAINING_SPV_DIR}/mcmc.spv")
@@ -158,6 +165,18 @@ add_custom_command(
     DEPENDS "${_joint_morton_source}" "${_gpu_address_header}" "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/byte_read.slangh"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/byte_word.slangh" lfs_tensor_spirv_finalize
     COMMENT "slangc training/joint_morton.spv"
+    VERBATIM)
+add_custom_command(
+    OUTPUT "${_morton_q16_spv}" "${_morton_q16_manifest}"
+    BYPRODUCTS "${_morton_q16_raw}"
+    COMMAND ${LFS_TENSOR_SLANGC} "${_morton_q16_source}"
+            -entry main -stage compute -O -fp-mode precise
+            -line-directive-mode none -target spirv -profile glsl_460
+            -emit-spirv-directly -o "${_morton_q16_raw}"
+    COMMAND lfs_tensor_spirv_finalize "${_morton_q16_raw}" "${_morton_q16_spv}" "${_morton_q16_manifest}"
+    DEPENDS "${_morton_q16_source}" "${_gpu_address_header}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q16_code.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh" lfs_tensor_spirv_finalize
+    COMMENT "slangc training/morton_q16.spv"
     VERBATIM)
 add_custom_command(
     OUTPUT "${_mcmc_spv}" "${_mcmc_manifest}"
@@ -229,7 +248,8 @@ add_custom_command(
             -emit-spirv-directly
             -o "${_adam_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_adam_raw}" "${_adam_spv}" "${_adam_manifest}"
-    DEPENDS "${_adam_source}" "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh" "${_gpu_address_header}"
+    DEPENDS "${_adam_source}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_codec.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh" "${_gpu_address_header}"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" lfs_tensor_spirv_finalize
     COMMENT "slangc training/adam.spv"
     VERBATIM)
@@ -333,7 +353,7 @@ add_custom_command(
             -o "${_pair_sort_match_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_pair_sort_match_raw}"
             "${_pair_sort_match_spv}" "${_pair_sort_match_manifest}"
-    DEPENDS "${_pair_sort_source}" lfs_tensor_spirv_finalize
+    DEPENDS "${_pair_sort_source}" "${_gpu_address_header}" lfs_tensor_spirv_finalize
     COMMENT "slangc training/pair_sort_match.spv"
     VERBATIM)
 add_custom_command(
@@ -348,7 +368,7 @@ add_custom_command(
             -o "${_pair_sort_ballot_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_pair_sort_ballot_raw}"
             "${_pair_sort_ballot_spv}" "${_pair_sort_ballot_manifest}"
-    DEPENDS "${_pair_sort_source}" lfs_tensor_spirv_finalize
+    DEPENDS "${_pair_sort_source}" "${_gpu_address_header}" lfs_tensor_spirv_finalize
     COMMENT "slangc training/pair_sort_ballot.spv"
     VERBATIM)
 set(_photometric_spv "${LFS_TRAINING_SPV_DIR}/photometric.spv")
@@ -364,17 +384,19 @@ add_custom_command(
     VERBATIM)
 
 # Separate filter compilations bound optimizer memory; keep their tap loops rolled.
-foreach(_variant IN ITEMS photometric_fused photometric_fused_gradient)
+foreach(_variant IN ITEMS photometric_fused photometric_fused_gradient photometric_single)
     if(_variant STREQUAL "photometric_fused")
-        set(_moments 1)
+        set(_photo_pass 1)
+    elseif(_variant STREQUAL "photometric_single")
+        set(_photo_pass 2)
     else()
-        set(_moments 0)
+        set(_photo_pass 0)
     endif()
     add_custom_command(
         OUTPUT "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
         COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/photometric_fused.slang"
                 -entry main -stage compute -O -fp-mode precise -line-directive-mode none
-                -target spirv -profile glsl_460 -emit-spirv-directly -D PHOTO_MOMENTS=${_moments}
+                -target spirv -profile glsl_460 -emit-spirv-directly -D PHOTO_PASS=${_photo_pass}
                 -o "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
         COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
                 "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
@@ -391,57 +413,123 @@ add_custom_command(
     COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/fast_forward.raw.spv"
             "${_fast_forward_spv}" "${LFS_TRAINING_SPV_DIR}/fast_forward.json"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_forward.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${_gpu_address_header}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/read_only.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh" "${_gpu_address_header}"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" lfs_tensor_spirv_finalize
     VERBATIM)
-set(_fast_forward_quadrant_spv "${LFS_TRAINING_SPV_DIR}/fast_forward_quadrant.spv")
+set(_fast_blend_spv "${LFS_TRAINING_SPV_DIR}/fast_blend.spv")
 add_custom_command(
-    OUTPUT "${_fast_forward_quadrant_spv}" "${LFS_TRAINING_SPV_DIR}/fast_forward_quadrant.json"
-    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_forward.slang"
+    OUTPUT "${_fast_blend_spv}" "${LFS_TRAINING_SPV_DIR}/fast_blend.json"
+    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_blend.slang"
             -entry main -stage compute -O -fp-mode precise -line-directive-mode none
-            -target spirv -profile glsl_460 -emit-spirv-directly -D FAST_FORWARD_THREADS=128
-            -o "${LFS_TRAINING_SPV_DIR}/fast_forward_quadrant.raw.spv"
-    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/fast_forward_quadrant.raw.spv"
-            "${_fast_forward_quadrant_spv}" "${LFS_TRAINING_SPV_DIR}/fast_forward_quadrant.json"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_forward.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${_gpu_address_header}"
+            -target spirv -profile glsl_460 -emit-spirv-directly
+            -o "${LFS_TRAINING_SPV_DIR}/fast_blend.raw.spv"
+    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/fast_blend.raw.spv"
+            "${_fast_blend_spv}" "${LFS_TRAINING_SPV_DIR}/fast_blend.json"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_blend.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/read_only.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh" "${_gpu_address_header}"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" lfs_tensor_spirv_finalize
     VERBATIM)
-foreach(_variant IN ITEMS fast_backward fast_backward_atomic)
-    if(_variant STREQUAL "fast_backward_atomic")
-        set(_native 1)
-    else()
+foreach(_variant IN ITEMS fast_backward fast_backward_atomic fast_walk fast_walk_atomic)
+    string(REPLACE "_atomic" "" _source "${_variant}")
+    if(_variant STREQUAL _source)
         set(_native 0)
+    else()
+        set(_native 1)
     endif()
     add_custom_command(
         OUTPUT "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
-        COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_backward.slang"
+        COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_source}.slang"
                 -entry main -stage compute -O -fp-mode precise -line-directive-mode none
                 -target spirv -profile glsl_460 -emit-spirv-directly -D FAST_NATIVE_ATOMIC=${_native}
                 -o "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
         COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
                 "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_backward.slang"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${_gpu_address_header}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_source}.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/lane_exchange.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/read_only.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh" "${_gpu_address_header}"
             "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_backward_common.slangh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_projection_backward.slangh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/effective_rank.slangh" lfs_tensor_spirv_finalize
         VERBATIM)
 endforeach()
-set(_gsplat_forward_spv "${LFS_TRAINING_SPV_DIR}/gsplat_forward.spv")
+set(_lazy_adam_headers "${_gpu_address_header}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_codec.slangh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_group.slangh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/lazy_adam.slangh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/lazy_sh.slangh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh"
+    "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh"
+    "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh")
+foreach(_variant IN ITEMS fast_fused fast_fused_atomic fast_rows fast_rows_atomic)
+    string(REPLACE "_atomic" "" _source "${_variant}")
+    if(_variant STREQUAL _source)
+        set(_native 0)
+    else()
+        set(_native 1)
+    endif()
+    add_custom_command(
+        OUTPUT "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
+        COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_source}.slang"
+                -entry main -stage compute -O -fp-mode precise -line-directive-mode none
+                -target spirv -profile glsl_460 -emit-spirv-directly -D FAST_NATIVE_ATOMIC=${_native}
+                -o "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
+        COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
+                "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_source}.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_step.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_common.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/read_only.slangh" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sh_basis.slangh" "${_gpu_address_header}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_backward_common.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/fast_projection_backward.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/effective_rank.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mrnf_noise.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ray_depth_row.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shape_limits.slangh"
+                ${_lazy_adam_headers} lfs_tensor_spirv_finalize
+        VERBATIM)
+endforeach()
+set(_adam_lazy_spv "${LFS_TRAINING_SPV_DIR}/adam_lazy.spv")
 add_custom_command(
-    OUTPUT "${_gsplat_forward_spv}" "${LFS_TRAINING_SPV_DIR}/gsplat_forward.json"
-    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_forward.slang"
+    OUTPUT "${_adam_lazy_spv}" "${LFS_TRAINING_SPV_DIR}/adam_lazy.json"
+    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_lazy.slang"
             -entry main -stage compute -O -fp-mode precise -line-directive-mode none
             -target spirv -profile glsl_460 -emit-spirv-directly
-            -o "${LFS_TRAINING_SPV_DIR}/gsplat_forward.raw.spv"
-    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/gsplat_forward.raw.spv"
-            "${_gsplat_forward_spv}" "${LFS_TRAINING_SPV_DIR}/gsplat_forward.json"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_forward.slang"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_common.slangh" "${_gpu_address_header}"
-            "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
-            lfs_tensor_spirv_finalize
+            -o "${LFS_TRAINING_SPV_DIR}/adam_lazy.raw.spv"
+    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/adam_lazy.raw.spv"
+            "${_adam_lazy_spv}" "${LFS_TRAINING_SPV_DIR}/adam_lazy.json"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_lazy.slang" ${_lazy_adam_headers} lfs_tensor_spirv_finalize
     VERBATIM)
+set(_splat_shape_spv "${LFS_TRAINING_SPV_DIR}/splat_shape.spv")
+add_custom_command(
+    OUTPUT "${_splat_shape_spv}" "${LFS_TRAINING_SPV_DIR}/splat_shape.json"
+    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/splat_shape.slang"
+            -entry main -stage compute -O -fp-mode precise -line-directive-mode none
+            -target spirv -profile glsl_460 -emit-spirv-directly
+            -o "${LFS_TRAINING_SPV_DIR}/splat_shape.raw.spv"
+    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/splat_shape.raw.spv"
+            "${_splat_shape_spv}" "${LFS_TRAINING_SPV_DIR}/splat_shape.json"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/splat_shape.slang"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/shape_limits.slangh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/adam_codec.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/gpu_address.slangh"
+            "${CMAKE_SOURCE_DIR}/src/core/include/core/rounded_math.slangh" lfs_tensor_spirv_finalize
+    VERBATIM)
+foreach(_module IN ITEMS gsplat_forward gsplat_raster)
+    add_custom_command(
+        OUTPUT "${LFS_TRAINING_SPV_DIR}/${_module}.spv" "${LFS_TRAINING_SPV_DIR}/${_module}.json"
+        COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_module}.slang"
+                -entry main -stage compute -O -fp-mode precise -line-directive-mode none
+                -target spirv -profile glsl_460 -emit-spirv-directly
+                -o "${LFS_TRAINING_SPV_DIR}/${_module}.raw.spv"
+        COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_module}.raw.spv"
+                "${LFS_TRAINING_SPV_DIR}/${_module}.spv" "${LFS_TRAINING_SPV_DIR}/${_module}.json"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_module}.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_common.slangh"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_project.slangh" "${_gpu_address_header}"
+                "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+                lfs_tensor_spirv_finalize
+        VERBATIM)
+endforeach()
 foreach(_variant IN ITEMS gsplat_backward gsplat_backward_atomic)
     if(_variant STREQUAL "gsplat_backward_atomic")
         set(_native 1)
@@ -457,21 +545,24 @@ foreach(_variant IN ITEMS gsplat_backward gsplat_backward_atomic)
         COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
                 "${LFS_TRAINING_SPV_DIR}/${_variant}.spv" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_backward.slang"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/lane_exchange.slangh"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gsplat_common.slangh" "${_gpu_address_header}"
                 "${CMAKE_SOURCE_DIR}/src/core/tensor/backend/vulkan/shaders/sh_decode.slangh" lfs_tensor_spirv_finalize
         VERBATIM)
 endforeach()
-set(_structure_spv "${LFS_TRAINING_SPV_DIR}/structure.spv")
-add_custom_command(
-    OUTPUT "${_structure_spv}" "${LFS_TRAINING_SPV_DIR}/structure.json"
-    COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/structure.slang"
-            -entry main -stage compute -O -fp-mode precise -line-directive-mode none
-            -target spirv -profile glsl_460 -emit-spirv-directly
-            -o "${LFS_TRAINING_SPV_DIR}/structure.raw.spv"
-    COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/structure.raw.spv"
-            "${_structure_spv}" "${LFS_TRAINING_SPV_DIR}/structure.json"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/structure.slang" lfs_tensor_spirv_finalize
-    VERBATIM)
+foreach(_variant IN ITEMS structure structure_ridge)
+    set(_${_variant}_spv "${LFS_TRAINING_SPV_DIR}/${_variant}.spv")
+    add_custom_command(
+        OUTPUT "${_${_variant}_spv}" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
+        COMMAND ${LFS_TENSOR_SLANGC} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_variant}.slang"
+                -entry main -stage compute -O -fp-mode precise -line-directive-mode none
+                -target spirv -profile glsl_460 -emit-spirv-directly
+                -o "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
+        COMMAND lfs_tensor_spirv_finalize "${LFS_TRAINING_SPV_DIR}/${_variant}.raw.spv"
+                "${_${_variant}_spv}" "${LFS_TRAINING_SPV_DIR}/${_variant}.json"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${_variant}.slang" lfs_tensor_spirv_finalize
+        VERBATIM)
+endforeach()
 set(_flip_spv "${LFS_TRAINING_SPV_DIR}/flip.spv")
 add_custom_command(
     OUTPUT "${_flip_spv}" "${LFS_TRAINING_SPV_DIR}/flip.json"
@@ -560,31 +651,40 @@ add_custom_command(
             -I "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
             -o "${_mrnf_raw}"
     COMMAND lfs_tensor_spirv_finalize "${_mrnf_raw}" "${_mrnf_spv}" "${_mrnf_manifest}"
-    DEPENDS "${_mrnf_source}" "${_gpu_address_header}" lfs_tensor_spirv_finalize
+    DEPENDS "${_mrnf_source}" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/mrnf_noise.slangh" "${_gpu_address_header}" lfs_tensor_spirv_finalize
     COMMENT "slangc training/mrnf.spv"
     VERBATIM)
 add_custom_command(
     OUTPUT "${_training_shader_table}"
     COMMAND lfs_tensor_spirv_finalize embed-named "${_training_shader_table}"
             lfs::training::vulkan embedded_training_shaders
-            structure "${_structure_spv}"
+            structure "${_structure_spv}" structure_ridge "${_structure_ridge_spv}"
             flip "${_flip_spv}"
             blob "${_blob_spv}"
-            gsplat_forward "${_gsplat_forward_spv}"
+            gsplat_forward "${LFS_TRAINING_SPV_DIR}/gsplat_forward.spv"
+            gsplat_raster "${LFS_TRAINING_SPV_DIR}/gsplat_raster.spv"
             gsplat_backward "${LFS_TRAINING_SPV_DIR}/gsplat_backward.spv"
             gsplat_backward_atomic "${LFS_TRAINING_SPV_DIR}/gsplat_backward_atomic.spv"
             pair_sort "${_pair_sort_spv}" pair_sort_match "${_pair_sort_match_spv}" pair_sort_ballot "${_pair_sort_ballot_spv}"
             fast_backward "${LFS_TRAINING_SPV_DIR}/fast_backward.spv"
             fast_backward_atomic "${LFS_TRAINING_SPV_DIR}/fast_backward_atomic.spv"
-            fast_forward "${_fast_forward_spv}" fast_forward_quadrant "${_fast_forward_quadrant_spv}" photometric "${_photometric_spv}"
+            fast_walk "${LFS_TRAINING_SPV_DIR}/fast_walk.spv"
+            fast_walk_atomic "${LFS_TRAINING_SPV_DIR}/fast_walk_atomic.spv"
+            fast_rows "${LFS_TRAINING_SPV_DIR}/fast_rows.spv"
+            fast_rows_atomic "${LFS_TRAINING_SPV_DIR}/fast_rows_atomic.spv"
+            fast_fused "${LFS_TRAINING_SPV_DIR}/fast_fused.spv"
+            fast_fused_atomic "${LFS_TRAINING_SPV_DIR}/fast_fused_atomic.spv"
+            fast_forward "${_fast_forward_spv}" fast_blend "${_fast_blend_spv}" photometric "${_photometric_spv}"
             photometric_fused "${LFS_TRAINING_SPV_DIR}/photometric_fused.spv"
             photometric_fused_gradient "${LFS_TRAINING_SPV_DIR}/photometric_fused_gradient.spv"
-            sh_ops "${_sh_ops_spv}" extra_loss "${_extra_loss_spv}" adam "${_adam_spv}"
+            photometric_single "${LFS_TRAINING_SPV_DIR}/photometric_single.spv"
+            sh_ops "${_sh_ops_spv}" extra_loss "${_extra_loss_spv}" adam "${_adam_spv}" adam_lazy "${_adam_lazy_spv}"
+            splat_shape "${_splat_shape_spv}"
             training_image "${_training_image_spv}"
             refine "${_refine_spv}"
             pose "${_pose_spv}"
             mrnf "${_mrnf_spv}"
-            morton "${_morton_spv}" joint_morton "${_joint_morton_spv}"
+            morton "${_morton_spv}" joint_morton "${_joint_morton_spv}" morton_q16 "${_morton_q16_spv}"
             mcmc "${_mcmc_spv}"
             lpips "${_lpips_spv}" lpips_coop "${_lpips_coop_spv}" lpips_halo "${_lpips_halo_spv}"
             masks "${_masks_spv}"
@@ -594,14 +694,14 @@ add_custom_command(
             controller "${_controller_spv}"
             ppisp "${_ppisp_spv}"
             geometry "${_geometry_spv}" geometry_fp32 "${_geometry_fp32_spv}"
-    DEPENDS "${_blob_spv}" "${_structure_spv}" "${_flip_spv}" "${LFS_TRAINING_SPV_DIR}/fast_backward.spv" "${LFS_TRAINING_SPV_DIR}/fast_backward_atomic.spv" "${_gsplat_forward_spv}" "${LFS_TRAINING_SPV_DIR}/gsplat_backward.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_backward_atomic.spv"
-            "${LFS_TRAINING_SPV_DIR}/photometric_fused.spv" "${LFS_TRAINING_SPV_DIR}/photometric_fused_gradient.spv"
-            "${_fast_forward_spv}" "${_fast_forward_quadrant_spv}" "${_photometric_spv}" "${_pair_sort_spv}" "${_pair_sort_match_spv}" "${_pair_sort_ballot_spv}" lfs_tensor_spirv_finalize
-            "${_sh_ops_spv}" "${_extra_loss_spv}" "${_adam_spv}" "${_training_image_spv}" "${_refine_spv}" "${_pose_spv}" "${_mrnf_spv}" "${_morton_spv}" "${_joint_morton_spv}" "${_mcmc_spv}" "${_lpips_spv}" "${_lpips_coop_spv}" "${_lpips_halo_spv}" "${_masks_spv}" "${_mesh_mask_spv}" ${_bilateral_spv} "${_controller_spv}" "${_ppisp_spv}" "${_geometry_spv}" "${_geometry_fp32_spv}"
+    DEPENDS "${_blob_spv}" "${_structure_spv}" "${_structure_ridge_spv}" "${_flip_spv}" "${LFS_TRAINING_SPV_DIR}/fast_backward.spv" "${LFS_TRAINING_SPV_DIR}/fast_backward_atomic.spv" "${LFS_TRAINING_SPV_DIR}/fast_walk.spv" "${LFS_TRAINING_SPV_DIR}/fast_walk_atomic.spv" "${LFS_TRAINING_SPV_DIR}/fast_rows.spv" "${LFS_TRAINING_SPV_DIR}/fast_rows_atomic.spv" "${LFS_TRAINING_SPV_DIR}/fast_fused.spv" "${LFS_TRAINING_SPV_DIR}/fast_fused_atomic.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_forward.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_raster.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_backward.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_backward_atomic.spv"
+            "${LFS_TRAINING_SPV_DIR}/photometric_fused.spv" "${LFS_TRAINING_SPV_DIR}/photometric_fused_gradient.spv" "${LFS_TRAINING_SPV_DIR}/photometric_single.spv"
+            "${_fast_forward_spv}" "${_fast_blend_spv}" "${_photometric_spv}" "${_pair_sort_spv}" "${_pair_sort_match_spv}" "${_pair_sort_ballot_spv}" lfs_tensor_spirv_finalize
+            "${_sh_ops_spv}" "${_extra_loss_spv}" "${_adam_spv}" "${_adam_lazy_spv}" "${_splat_shape_spv}" "${_training_image_spv}" "${_refine_spv}" "${_pose_spv}" "${_mrnf_spv}" "${_morton_spv}" "${_joint_morton_spv}" "${_morton_q16_spv}" "${_mcmc_spv}" "${_lpips_spv}" "${_lpips_coop_spv}" "${_lpips_halo_spv}" "${_masks_spv}" "${_mesh_mask_spv}" ${_bilateral_spv} "${_controller_spv}" "${_ppisp_spv}" "${_geometry_spv}" "${_geometry_fp32_spv}"
             "${CMAKE_CURRENT_SOURCE_DIR}/training_shader_table.hpp"
     COMMENT "embed training shaders"
     VERBATIM)
-add_custom_target(lfs_training_vulkan_shaders DEPENDS "${_pair_sort_spv}" "${_pair_sort_match_spv}" "${_pair_sort_ballot_spv}" "${_geometry_spv}" "${_geometry_fp32_spv}" "${_sh_ops_spv}" "${_extra_loss_spv}" "${_adam_spv}" "${_morton_spv}" "${_joint_morton_spv}" "${_mcmc_spv}" "${_lpips_spv}" "${_lpips_coop_spv}" "${_lpips_halo_spv}" "${_masks_spv}" "${_mesh_mask_spv}" ${_bilateral_spv} "${_controller_spv}" "${_ppisp_spv}" "${_photometric_spv}" "${_fast_forward_spv}" "${_gsplat_forward_spv}" "${_training_image_spv}" "${_refine_spv}" "${_pose_spv}" "${_mrnf_spv}" "${_training_shader_table}")
+add_custom_target(lfs_training_vulkan_shaders DEPENDS "${_pair_sort_spv}" "${_pair_sort_match_spv}" "${_pair_sort_ballot_spv}" "${_geometry_spv}" "${_geometry_fp32_spv}" "${_sh_ops_spv}" "${_extra_loss_spv}" "${_adam_spv}" "${_adam_lazy_spv}" "${_morton_spv}" "${_joint_morton_spv}" "${_morton_q16_spv}" "${_mcmc_spv}" "${_lpips_spv}" "${_lpips_coop_spv}" "${_lpips_halo_spv}" "${_masks_spv}" "${_mesh_mask_spv}" ${_bilateral_spv} "${_controller_spv}" "${_ppisp_spv}" "${_photometric_spv}" "${_fast_forward_spv}" "${LFS_TRAINING_SPV_DIR}/gsplat_forward.spv" "${LFS_TRAINING_SPV_DIR}/gsplat_raster.spv" "${_training_image_spv}" "${_refine_spv}" "${_pose_spv}" "${_mrnf_spv}" "${_training_shader_table}")
 add_dependencies(lfs_training_vulkan lfs_training_vulkan_shaders)
 target_sources(lfs_training_vulkan PRIVATE "${_training_shader_table}")
 target_include_directories(lfs_training_vulkan

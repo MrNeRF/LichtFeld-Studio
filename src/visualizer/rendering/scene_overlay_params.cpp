@@ -164,7 +164,11 @@ namespace lfs::vis {
 
                 writeVec4(dst,
                           VisibilityFlags,
-                          glm::vec4(node_visibility_cull ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f));
+                          glm::vec4(node_visibility_cull ? 1.0f : 0.0f,
+                                    lfs::rendering::effectiveNearPlane(request.frame_view.orthographic,
+                                                                       request.frame_view.near_plane),
+                                    lfs::rendering::effectiveFarPlane(request.frame_view.far_plane),
+                                    1.0f));
                 writeVec4(dst,
                           EmphasisFlags,
                           glm::vec4(request.overlay.emphasis.dim_non_emphasized ? 1.0f : 0.0f,

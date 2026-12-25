@@ -19,5 +19,7 @@ namespace lfs::training::vulkan {
                   StorageRef indirect = {}, VkDeviceSize indirect_offset = 0) {
         dispatch(module, &parameters, sizeof(T), reads, writes, groups, specialization, indirect, indirect_offset);
     }
+    // Compiles a kernel variant on another thread, for a dispatch that will follow.
+    void prepare(std::string_view module, uint32_t specialization);
     uint32_t groups(size_t work);
 } // namespace lfs::training::vulkan

@@ -10,6 +10,7 @@
 #include "core/splat_data.hpp"
 #include "formats/ply.hpp"
 #include "io/error.hpp"
+#include "io/temporal_splat_payload.hpp"
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -98,27 +99,32 @@ namespace lfs::io {
             const size_t N = static_cast<size_t>(pc.size());
             assert(N > 0);
 
-            Tensor means = pc.means.to(Device::GPU);
+            Tensor means = pc.means.device() == Device::GPU ? pc.means : pc.means.to(Device::GPU);
             assert(means.shape()[0] == N && means.shape()[1] == 3);
 
-            Tensor sh0 = (pc.colors.is_valid() && pc.colors.numel() > 0)
-                             ? (((pc.colors.dtype() == DataType::UInt8
-                                      ? pc.colors.to(DataType::Float32) / 255.0f
-                                      : pc.colors) -
-                                 0.5f) /
-                                ply_constants::SH_C0)
-                                   .reshape({static_cast<int>(N), 1, 3})
-                                   .to(Device::GPU)
-                             : Tensor::zeros({N, 1, 3}, Device::GPU);
+            Tensor sh0;
+            if (pc.colors.is_valid() && pc.colors.numel() > 0) {
+                Tensor col_gpu =
+                    pc.colors.device() == Device::GPU ? pc.colors : pc.colors.to(Device::GPU);
+                if (col_gpu.dtype() == DataType::UInt8) {
+                    col_gpu = col_gpu.to(DataType::Float32);
+                    col_gpu.div_(255.0f);
+                } else if (col_gpu.dtype() != DataType::Float32) {
+                    col_gpu = col_gpu.to(DataType::Float32);
+                } else if (pc.colors.device() == Device::GPU) {
+                    col_gpu = col_gpu.clone();
+                }
+                col_gpu.sub_(0.5f).div_(ply_constants::SH_C0);
+                sh0 = col_gpu.reshape({static_cast<int>(N), 1, 3});
+            } else {
+                sh0 = Tensor::zeros({N, 1, 3}, Device::GPU);
+            }
 
             Tensor shN = Tensor::zeros({N, 0, 3}, Device::GPU);
             Tensor scaling = Tensor::full({N, 3}, ply_constants::DEFAULT_LOG_SCALE, Device::GPU);
 
-            auto rot_cpu = Tensor::zeros({N, 4}, Device::CPU);
-            float* const rot_ptr = rot_cpu.ptr<float>();
-            for (size_t i = 0; i < N; ++i)
-                rot_ptr[i * 4] = 1.0f;
-            Tensor rotation = rot_cpu.to(Device::GPU);
+            Tensor rotation = Tensor::zeros({N, 4}, Device::GPU);
+            rotation.slice(1, 0, 1).fill_(1.0f);
 
             Tensor opacity = Tensor::zeros({N, 1}, Device::GPU);
 
@@ -133,8 +139,9 @@ namespace lfs::io {
                 ply_constants::SCENE_SCALE_FACTOR);
         };
 
+        project::TemporalSplatPlayback playback;
         lfs::Result<LoadOutcome<SplatData>> splat_result = is_gaussian
-                                                               ? load_ply(path, options)
+                                                               ? load_ply(path, options, &playback)
                                                                : lfs::from_legacy_expected<SplatData>(
                                                                      point_cloud_to_splat(),
                                                                      lfs::LegacyErrorContext{
@@ -167,6 +174,10 @@ namespace lfs::io {
             end_time - start_time);
 
         LoadOutcome<SplatData> outcome = std::move(splat_result).value();
+        if (!playback.rows.empty()) {
+            outcome.value.temporal_time_range = core::TemporalSplatTimeRange{playback.first_seconds, playback.last_seconds};
+            outcome.value.temporal_rows = std::make_shared<const std::vector<core::TemporalSplatRow>>(std::move(playback.rows));
+        }
 
         std::vector<std::string> warnings;
         warnings.reserve(outcome.warnings.size());

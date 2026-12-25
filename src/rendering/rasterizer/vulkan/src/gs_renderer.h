@@ -93,7 +93,9 @@ PACK_STRUCT(struct VulkanGSRendererUniforms {
     uint32_t shN_layout_slots;
     uint32_t lod_enabled;
     uint32_t lod_count;
-    uint32_t mip_filter; // bit 0 AA, bit 1 exact depth, bit 2 band origin, bit 3 Mac reference transparent alpha
+    // Bits: 0 AA, 1 exact depth, 2 band origin, 3 exact depth sample mask,
+    // 4 Mac reference transparent alpha, 5 fringe depth fallback.
+    uint32_t mip_filter;
     uint32_t render_origin_x;
     uint32_t render_origin_y;
     uint32_t camera_width;
@@ -187,7 +189,7 @@ PACK_STRUCT(struct VulkanGSSelectionMaskUniforms {
     uint32_t image_width;
     uint32_t camera_model;
     uint32_t deleted_mask_enabled;
-    uint32_t pad1;
+    uint32_t view_volume_enabled;
     float fx;
     float fy;
     float cx;
@@ -201,9 +203,11 @@ PACK_STRUCT(struct VulkanGSSelectionMaskUniforms {
     float ring_width;
     uint32_t mip_filter;
     uint32_t ring_pick_phase;
-    uint32_t pad2;
+    // Byte offset into binding 2, or UINT32_MAX when no eligibility mask is bound.
+    uint32_t eligibility_offset_bytes;
 });
 static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 176);
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) <= sizeof(VulkanGSRendererUniforms));
 
 PACK_STRUCT(struct VulkanGSSelectionPolygonRasterizeUniforms {
     uint32_t vertex_count;

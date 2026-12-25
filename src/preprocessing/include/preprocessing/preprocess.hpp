@@ -20,7 +20,8 @@ namespace lfs::preprocessing {
 
     enum class CachedModel : unsigned char {
         Sam2,
-        Moge2,
+        Da3Metric,
+        AnyCalib,
         Lpips,
         LlmDet
     };
@@ -57,13 +58,28 @@ namespace lfs::preprocessing {
         const ModelPreparationCallback& progress = {}, ModelPreparationMode mode = ModelPreparationMode::Acquire);
     [[nodiscard]] lfs::Result<bool> remove_cached_model(CachedModel model);
 
+    [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_da3_weights(
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
+
+    [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_anycalib_weights(
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
+
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_lpips_weights(bool allow_download);
 
+    // The SAM 2 archive with the memory encoder that video masking tracks with.
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_sam2_video_weights(
-        bool allow_download, const std::function<bool()>& cancel_requested = {});
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
 
     [[nodiscard]] lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(
-        bool allow_download, const std::function<bool()>& cancel_requested = {});
+        bool allow_download,
+        const std::function<bool()>& cancel_requested = {},
+        const ModelPreparationCallback& progress = {});
 
     using PreprocessProgressCallback = std::function<void(
         std::size_t done, std::size_t total, std::string_view filename)>;

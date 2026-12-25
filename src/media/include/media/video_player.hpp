@@ -5,6 +5,8 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "io/video/video_color.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -30,6 +32,8 @@ namespace lfs::io {
         bool isPlaying() const;
 
         void seek(double seconds);
+        void seekPreview(double seconds, bool approximate);
+        [[nodiscard]] bool hasPendingPreviewUpdate() const;
         bool rerenderCurrentFrame();
         void stepForward();
         void stepBackward();
@@ -57,7 +61,11 @@ namespace lfs::io {
         bool isHdr() const;
         bool isHdrConversionSupported();
         std::string hdrInfo() const;
+        // The HDR format and built-in Log profile the open video declares.
+        [[nodiscard]] video::VideoSourceColor sourceColor() const;
         void setHdrToSdr(bool enabled);
+        // Replaces setHdrToSdr() for callers that also need Log conversions and .cube LUTs.
+        void setColorOptions(const video::VideoColorOptions& options);
         void setPreviewRotation(int degrees);
         std::string takeError();
 

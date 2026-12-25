@@ -7,6 +7,7 @@
 #include "core/native_fs.hpp"
 
 #include "checkpoint.hpp"
+#include "core/assert.hpp"
 #include "core/gpu_elapsed.hpp"
 #include "core/host_metrics.hpp"
 #include "core/logger.hpp"
@@ -23,6 +24,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
+#include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
 
 #include <algorithm>
@@ -237,10 +239,11 @@ namespace lfs::training {
         [[nodiscard]] lfs::Error snapshot_error(
             const lfs::ErrorCode code,
             std::string detail,
-            const lfs::core::SourceSite source) {
+            const lfs::core::SourceSite source, lfs::Retryability retryability = lfs::Retryability::NotRetryable) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = code,
                 .domain = lfs::ErrorDomain::Training,
+                .retryability = retryability,
                 .user_message =
                     "The training snapshot could not be captured.",
                 .detail = std::move(detail),
@@ -707,6 +710,9 @@ namespace lfs::training {
 
             static const void* resolve_source_pointer(
                 const lfs::core::Tensor& source) {
+                // CPU payloads are copied synchronously from the capture-time tensor.
+                if (source.device() == lfs::core::Device::CPU)
+                    return nullptr;
                 return lfs::core::resolve_exportable_device_ptr(
                     source);
             }
@@ -1540,14 +1546,16 @@ namespace lfs::training {
                 : capture_(std::move(capture)),
                   snapshot_uuid_(snapshot_uuid) {}
 
+            [[nodiscard]] bool exceeded_capacity() const { return exceeded_capacity_; }
+
         protected:
             std::streamsize xsputn(
                 const char* source,
                 const std::streamsize count) override {
-                if (count < 0 ||
-                    static_cast<std::uint64_t>(count) >
-                        capture_->staging->size() -
-                            cursor_) {
+                if (count < 0)
+                    return 0;
+                if (static_cast<std::uint64_t>(count) > capture_->staging->size() - cursor_) {
+                    exceeded_capacity_ = true;
                     return 0;
                 }
                 if (count > 0) {
@@ -1638,6 +1646,7 @@ namespace lfs::training {
                 PendingTrainingSnapshot::Impl>
                 capture_;
             lfs::core::Uuid snapshot_uuid_;
+            bool exceeded_capacity_ = false;
             std::uint64_t cursor_ = 0;
         };
 
@@ -1673,6 +1682,8 @@ namespace lfs::training {
                   capture_(std::move(capture)),
                   snapshot_uuid_(snapshot_uuid) {}
 
+            [[nodiscard]] bool layout_changed() const { return layout_changed_; }
+
             ~CaptureTensorSink() override {
                 if (active_slot_) {
                     service_.cancel_ring_slot(
@@ -1687,6 +1698,7 @@ namespace lfs::training {
                 const lfs::core::TensorSerializationDescriptor&
                     descriptor) override {
                 if (index_ >= layout_.size()) {
+                    layout_changed_ = true;
                     throw std::runtime_error(
                         "Snapshot layout gained a tensor");
                 }
@@ -1740,7 +1752,8 @@ namespace lfs::training {
                         expected.descriptor) ||
                     offset != expected.payload_offset ||
                     bytes != expected.payload_bytes) {
-                    throw SnapshotReplanRequired(
+                    layout_changed_ = true;
+                    throw std::runtime_error(
                         "Snapshot layout changed after preparation; request must be coalesced and replanned");
                 }
 
@@ -1909,6 +1922,7 @@ namespace lfs::training {
                 PendingTrainingSnapshot::Impl>
                 capture_;
             lfs::core::Uuid snapshot_uuid_;
+            bool layout_changed_ = false;
             std::size_t index_ = 0;
             const lfs::core::TensorFence* last_event_ = nullptr;
             std::optional<std::size_t> active_slot_;
@@ -2007,7 +2021,7 @@ namespace lfs::training {
                     request.bilateral_grid, request.ppisp,
                     request.ppisp_controller_pool,
                     request.popspa_controller, request.popspa_optimizer,
-                    request.calibration_correction);
+                    request.calibration_correction, request.skybox, request.capture_range);
                 if (!serialized) {
                     return lfs::Status::failure(
                         std::move(serialized)
@@ -2091,7 +2105,7 @@ namespace lfs::training {
                 request.bilateral_grid, request.ppisp,
                 request.ppisp_controller_pool,
                 request.popspa_controller, request.popspa_optimizer,
-                request.calibration_correction);
+                request.calibration_correction, request.skybox, request.capture_range);
             if (!serialized) {
                 return std::move(serialized)
                     .error()
@@ -2277,6 +2291,7 @@ namespace lfs::training {
     TrainingSnapshotService::capture(
         PreparedTrainingSnapshot prepared,
         const TrainingSnapshotCaptureRequest& request) {
+        LFS_DEBUG_ASSERT_MSG(!request.strategy.get_optimizer().has_unsettled_rows(), "a snapshot requires a settled model");
         if (!prepared.impl_) {
             return snapshot_error(
                 lfs::ErrorCode::FailedPrecondition,
@@ -2403,18 +2418,14 @@ namespace lfs::training {
                             .ppisp_controller_pool,
                         request.popspa_controller,
                         request.popspa_optimizer,
-                        request.calibration_correction);
+                        request.calibration_correction,
+                        request.skybox, request.capture_range);
                 if (!serialized) {
                     const auto& error =
                         serialized.error();
-                    // serialize_checkpoint() maps layout-change
-                    // exceptions to a Result; restore the type.
-                    if (error.code() ==
-                            lfs::ErrorCode::
-                                FailedPrecondition ||
-                        error.detail().find(
-                            "layout changed") !=
-                            std::string_view::npos) {
+                    // A growing trailing block can run past the prepared byte count
+                    // before its next tensor reaches the sink.
+                    if (sink.layout_changed() || memory_buffer.exceeded_capacity()) {
                         throw SnapshotReplanRequired(
                             std::string(error.detail()));
                     }
@@ -2496,7 +2507,9 @@ namespace lfs::training {
                 pending->metrics.cold_path_ms <=
                 pending->metrics.rig_gate_ms;
             pending->pause_end = pause_end;
-            lfs::core::Tensor::trim_memory_pool();
+            constexpr std::size_t SNAPSHOT_TRIM_UNUSED_THRESHOLD = 64ULL << 20;
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
+                SNAPSHOT_TRIM_UNUSED_THRESHOLD);
 
             impl_->mark_issuing_complete(pending);
             prepared.impl_.reset();
@@ -2531,7 +2544,7 @@ namespace lfs::training {
                           FailedPrecondition
                     : lfs::ErrorCode::Internal,
                 pending->error,
-                LFS_SOURCE_SITE_CURRENT());
+                LFS_SOURCE_SITE_CURRENT(), requires_replan ? lfs::Retryability::Retryable : lfs::Retryability::NotRetryable);
         }
     }
 

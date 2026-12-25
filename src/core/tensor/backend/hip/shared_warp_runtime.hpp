@@ -30,6 +30,7 @@ int lfs_hip_shared_warp(LfsHipContext* context, LfsHipView input, uint32_t dtype
 
         const float footprint = std::max(lens->src_fx / lens->dst_fx, lens->src_fy / lens->dst_fy);
         require(std::isfinite(footprint) && footprint <= 64, "HIP camera sampling footprint exceeds bounded work");
+        // The kernels choose their own sample count per pixel; this estimate only sizes the dispatches.
         const int quadrature = std::max(8, int(std::ceil(footprint)));
         const uint64_t row_work = uint64_t(lens->dst_width) * quadrature * quadrature;
         require(identity || row_work <= 2 * 1024 * 1024, "HIP camera row exceeds bounded sampling work");
@@ -59,13 +60,13 @@ int lfs_hip_shared_warp(LfsHipContext* context, LfsHipView input, uint32_t dtype
             if (mode) {
                 const auto filter = static_cast<hip_lens::AreaFilterMode>(mode - 1);
                 hipLaunchKernelGGL(hip_lens::undistort_area_kernel, grid, block, 0, context->stream,
-                                   reinterpret_cast<const float*>(source), destination, int(channels), filter, y, end, quadrature, *lens);
+                                   reinterpret_cast<const float*>(source), destination, int(channels), filter, y, end, *lens);
             } else if (dtype == LFS_HIP_U8)
                 hipLaunchKernelGGL((hip_lens::undistort_image_kernel<uint8_t>), grid, block, 0, context->stream,
-                                   reinterpret_cast<const uint8_t*>(source), destination, int(channels), y, end, quadrature, *lens);
+                                   reinterpret_cast<const uint8_t*>(source), destination, int(channels), y, end, *lens);
             else
                 hipLaunchKernelGGL((hip_lens::undistort_image_kernel<float>), grid, block, 0, context->stream,
-                                   reinterpret_cast<const float*>(source), destination, int(channels), y, end, quadrature, *lens);
+                                   reinterpret_cast<const float*>(source), destination, int(channels), y, end, *lens);
             check(hipGetLastError());
         }
     });

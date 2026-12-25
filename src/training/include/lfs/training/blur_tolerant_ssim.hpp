@@ -19,4 +19,13 @@ namespace lfs::training::kernels {
                           BLUR_TOLERANT_SSIM_MIN_SIGMA, BLUR_TOLERANT_SSIM_MAX_SIGMA);
     }
 
+    // Use the same effective angular resolution on every chart of a photograph.
+    [[nodiscard]] inline float parent_blur_sigma(const float pixels_per_radian) {
+        const float side = 2.f * 1.110612515f * pixels_per_radian;
+        const float t = std::clamp((side - 900.f) / 600.f, 0.f, 1.f);
+        return t * t * (3.f - 2.f * t) *
+               std::min(BLUR_TOLERANT_SSIM_MAX_SIGMA,
+                        BLUR_TOLERANT_SSIM_MAX_SIGMA * side / BLUR_TOLERANT_SSIM_REFERENCE_SHORT_SIDE);
+    }
+
 } // namespace lfs::training::kernels

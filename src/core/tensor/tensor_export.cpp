@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -285,7 +286,8 @@ namespace lfs::core {
         };
     } // namespace
 
-    std::tuple<Tensor, Tensor> emeans_sh(const Tensor& source, int points, int coefficients, int clusters) {
+    std::tuple<Tensor, Tensor> emeans_sh(const Tensor& input, int points, int coefficients, int clusters) {
+        Tensor source = input;
         require(source.is_valid() && source.device() == Device::GPU && source.dtype() == DataType::Float32 &&
                     points > 0 && clusters > 0 && (coefficients == 3 || coefficients == 8 || coefficients == 15) &&
                     source.numel() >= swizzled_float_count(points, coefficients),
@@ -297,6 +299,20 @@ namespace lfs::core {
         // uses the same device implementation as streaming SH export on every backend.
         auto host_rows = Tensor::empty({n, dims}, Device::CPU);
         sh_codec(source.cpu(), host_rows, {.destination_format = ShFormat::Canonical, .source_rows = n, .destination_rows = n, .count = n, .source_rest = rest, .destination_rest = rest});
+        // A row whose distances to all centres overflow or are not numbers would get a label past the palette.
+        std::atomic_bool replaced = false;
+        tbb::parallel_for(size_t{0}, n, [&](size_t row) {
+            constexpr float limit = 1e13f;
+            for (float& v : std::span(host_rows.ptr<float>() + row * dims, dims))
+                if (!(std::abs(v) <= limit)) {
+                    v = std::isnan(v) ? 0.f : std::copysign(limit, v);
+                    replaced = true;
+                }
+        });
+        if (replaced) {
+            source = Tensor::empty({swizzled_float_count(n, coefficients)}, Device::GPU);
+            sh_codec(host_rows.gpu(), source, {.source_format = ShFormat::Canonical, .source_rows = n, .destination_rows = n, .count = n, .source_rest = rest, .destination_rest = rest});
+        }
         if (k == n)
             return {host_rows.gpu(), Tensor::arange(0, points, 1, Device::GPU, DataType::Int32)};
 

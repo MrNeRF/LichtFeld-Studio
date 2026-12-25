@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/crop_polygon.hpp"
 #include "core/event_bridge/event_bridge.hpp"
+#include "core/point_cloud.hpp"
 #include "core/services.hpp"
 #include "core/tensor_backend.hpp"
 #include "gui/gui_focus_state.hpp"
@@ -16,6 +18,7 @@
 #include "scene/scene_manager.hpp"
 #include "screen/screen_service.hpp"
 #include "test_view_targets.hpp"
+#include "visualizer/gui_capabilities.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include <cmath>
 #include <cstdlib>
@@ -106,10 +109,33 @@ namespace lfs::vis {
         controller.handleScroll(0.0, 1.0);
         EXPECT_NEAR(renderedScale(viewport, rendering), 110.0f, 1e-4f);
         EXPECT_NEAR(rendering.getSettings().ortho_scale, 110.0f, 1e-4f);
+        // A step out undoes a step in: the zoom is exponential.
         controller.handleScroll(0.0, -1.0);
-        EXPECT_NEAR(renderedScale(viewport, rendering), 99.0f, 1e-4f);
+        EXPECT_NEAR(renderedScale(viewport, rendering), 100.0f, 1e-4f);
+        EXPECT_NEAR(rendering.getSettings().ortho_scale, 100.0f, 1e-4f);
         EXPECT_EQ(viewport.camera.t, eye);
         EXPECT_EQ(viewport.camera.pivot, pivot);
+    }
+
+    TEST_F(OrthographicZoomTest, WheelZoomIsReversibleAtEveryZoomSpeed) {
+        for (const float zoom_speed : {1.0f, 11.0f, 50.0f, 100.0f}) {
+            SCOPED_TRACE(zoom_speed);
+            Viewport viewport(200, 200);
+            viewport.camera.setZoomSpeed(zoom_speed);
+            TestViewTargets targets(viewport);
+            InputController controller(nullptr, targets);
+            screen::ScreenService screens;
+            RenderingManager rendering(screens);
+            configure(rendering);
+            for (const double steps : {1.0, 3.0, -2.0}) {
+                controller.handleScroll(0.0, steps);
+                const float zoomed = renderedScale(viewport, rendering);
+                EXPECT_EQ(zoomed > 70.0f, steps > 0.0);
+                controller.handleScroll(0.0, -steps);
+                EXPECT_NEAR(renderedScale(viewport, rendering), 70.0f, 1e-3f) << steps;
+            }
+            services().clear();
+        }
     }
 
     TEST_F(OrthographicZoomTest, WheelUsesInitialViewScale) {
@@ -137,7 +163,7 @@ namespace lfs::vis {
         // Zoom-out reaches below one pixel per world unit, so kilometre-scale scenes fit.
         rendering.editViewSettings(screens.activeView(), [](ViewSettings& settings) { settings.ortho_scale = 1.0f; });
         controller.handleScroll(0.0, -1.0);
-        EXPECT_NEAR(renderedScale(viewport, rendering), 0.9f, 1e-6f);
+        EXPECT_NEAR(renderedScale(viewport, rendering), 1.0f / viewport.camera.kOrthoZoomStep, 1e-6f);
         rendering.editViewSettings(screens.activeView(), [](ViewSettings& settings) { settings.ortho_scale = lfs::rendering::MIN_ORTHO_SCALE; });
         controller.handleScroll(0.0, -1.0);
         EXPECT_FLOAT_EQ(renderedScale(viewport, rendering), lfs::rendering::MIN_ORTHO_SCALE);
@@ -173,6 +199,38 @@ namespace lfs::vis {
                                      (2.0f * glm::length(viewport.camera.home_pivot - viewport.camera.home_t) *
                                       std::tan(glm::radians(vfov) * 0.5f));
         EXPECT_NEAR(rendering.settingsForView(view).ortho_scale, expected_scale, 1e-4f);
+        EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
+        EXPECT_EQ(viewport.camera.pivot, viewport.camera.home_pivot);
+    }
+
+    // A home saved in orthographic projection carries its framing: wheel zoom leaves the
+    // pose untouched, so the pose alone cannot restore it.
+    TEST_F(OrthographicZoomTest, HomeKeyRestoresTheFramingSavedWithTheHome) {
+        Viewport viewport(200, 200);
+        TestViewTargets controller_views{viewport};
+        InputController controller(nullptr, controller_views);
+        input::InputRouter router;
+        router.setInputController(&controller);
+        router.focusViewportKeyboard();
+        controller.setInputRouter(&router);
+        controller.initialize();
+        screen::ScreenService rendering_views;
+        RenderingManager rendering(rendering_views);
+        configure(rendering);
+        viewport.camera.t = glm::vec3(0.0f, 0.0f, 10.0f);
+        viewport.camera.pivot = glm::vec3(0.0f);
+        viewport.camera.R = glm::mat3(1.0f);
+        // 4 world units tall in a 200 px viewport: 50 px per world unit.
+        viewport.camera.saveHomePosition(4.0f);
+
+        controller.handleScroll(0.0, 5.0);
+        ASSERT_GT(renderedScale(viewport, rendering), 70.0f);
+        EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
+
+        controller.handleKey(input::KEY_H, input::ACTION_PRESS, input::KEYMOD_NONE);
+
+        EXPECT_FLOAT_EQ(renderedScale(viewport, rendering), 50.0f);
+        EXPECT_FLOAT_EQ(rendering.getSettings().ortho_scale, 50.0f);
         EXPECT_EQ(viewport.camera.t, viewport.camera.home_t);
         EXPECT_EQ(viewport.camera.pivot, viewport.camera.home_pivot);
     }
@@ -327,6 +385,73 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(rendering.getSettings().ortho_scale, 70.0f);
     }
 
+    TEST_F(OrthographicZoomTest, PointCloudCropRolesKeepDistinctVisibleGuideColors) {
+        for (const bool reverse : {false, true}) {
+            SCOPED_TRACE(reverse);
+            VisualizerImpl viewer(projectOptions());
+            auto& viewport = viewer.getViewport();
+            viewport.windowSize = {400, 200};
+            viewport.setViewMatrix(glm::mat3(1.0f), {0.0f, 0.0f, 10.0f});
+            viewport.ortho_scale_override = 60.0f;
+            auto* rendering = viewer.getRenderingManager();
+            configure(*rendering);
+            auto settings = rendering->getSettings();
+            settings.show_crop_box = true;
+            settings.show_coord_axes = false;
+            rendering->updateSettings(settings);
+            auto* manager = viewer.getSceneManager();
+            auto& scene = manager->getScene();
+            // The dataset point cloud that training starts from owns the ROI and the Crop.
+            const auto cloud = scene.addPointCloud(
+                "Cloud",
+                std::make_shared<core::PointCloud>(
+                    core::Tensor::from_vector({-1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f}, {3, 3}, core::Device::CPU),
+                    core::Tensor::ones({3, 3}, core::Device::CPU)),
+                scene.addDataset("Dataset"));
+            ASSERT_NE(cloud, core::NULL_NODE);
+            const auto make = [&](const core::CropRole role, const core::NodeType shape) -> core::NodeId {
+                if (shape == core::NodeType::CROPBOX)
+                    return cap::ensureCropBox(*manager, rendering, cloud, role).value_or(core::NULL_NODE);
+                if (shape == core::NodeType::ELLIPSOID)
+                    return cap::ensureEllipsoid(*manager, rendering, cloud, role).value_or(core::NULL_NODE);
+                core::CropPolygonData data;
+                data.vertices = {{-1.f, -1.f}, {1.f, -1.f}, {0.f, 1.f}};
+                data.half_depth = 1.f;
+                data.role = role;
+                const auto polygon = cap::createCropPolygon(*manager, rendering, cloud, data, glm::mat4(1.0f));
+                return polygon ? *polygon : core::NULL_NODE;
+            };
+            const auto first_role = reverse ? core::CropRole::Secondary : core::CropRole::Primary;
+            const auto second_role = reverse ? core::CropRole::Primary : core::CropRole::Secondary;
+            ASSERT_NE(make(first_role, core::NodeType::CROPBOX), core::NULL_NODE);
+            ASSERT_NE(make(second_role, core::NodeType::CROPBOX), core::NULL_NODE);
+            // The ROI is a box or a polygon; the Crop also takes an ellipsoid.
+            for (const auto roi_shape : {core::NodeType::CROPBOX, core::NodeType::CROP_POLYGON}) {
+                for (const auto crop_shape : {core::NodeType::CROPBOX, core::NodeType::ELLIPSOID, core::NodeType::CROP_POLYGON}) {
+                    SCOPED_TRACE(std::to_string(static_cast<int>(roi_shape)) + "/" + std::to_string(static_cast<int>(crop_shape)));
+                    const auto roi = make(core::CropRole::Primary, roi_shape);
+                    const auto crop = make(core::CropRole::Secondary, crop_shape);
+                    ASSERT_NE(roi, core::NULL_NODE);
+                    ASSERT_NE(crop, core::NULL_NODE);
+                    ASSERT_NE(roi, crop);
+                    for (const auto selected : {roi, crop}) {
+                        manager->selectNode(selected);
+                        const auto result = overlays(viewer);
+                        bool purple = false;
+                        bool yellow = false;
+                        for (const auto& vertex : result.shape_overlay_triangles) {
+                            const auto& c = vertex.color;
+                            purple |= c.r > 0.4f && c.b > 0.6f && c.g < 0.7f;
+                            yellow |= c.r > 0.8f && c.g > 0.8f && c.b < 0.2f;
+                        }
+                        EXPECT_TRUE(purple) << "ROI outline missing";
+                        EXPECT_TRUE(yellow) << "Crop outline missing";
+                    }
+                }
+            }
+        }
+    }
+
     TEST_F(OrthographicZoomTest, FrustumCacheAndGridRespectViewportScale) {
         // Camera construction uploads its derived pose even when R/T are CPU tensors.
         // Keep the four wheel/scale contracts above runnable without a GPU.
@@ -368,10 +493,16 @@ namespace lfs::vis {
         EXPECT_NEAR(second.grid_overlays.front().projection[0][0], 1.0f, 1e-5f);
 
         // Python/project settings can be much smaller than wheel zoom's minimum.
-        rendering->editViewSettings(viewer.activeView().id, [](ViewSettings& settings) { settings.ortho_scale = 1.0e-6f; });
+        rendering->editViewSettings(viewer.activeView().id, [](ViewSettings& settings) { settings.ortho_scale = 1.0e-4f; });
         (void)overlays(viewer);
-        rendering->editViewSettings(viewer.activeView().id, [](ViewSettings& settings) { settings.ortho_scale = 2.0e-6f; });
+        rendering->editViewSettings(viewer.activeView().id, [](ViewSettings& settings) { settings.ortho_scale = 2.0e-4f; });
         const auto small = overlays(viewer);
-        EXPECT_EQ(small.frustum_overlay_data->frustum_batches.front().focal_x, 2.0e-6f);
+        EXPECT_EQ(small.frustum_overlay_data->frustum_batches.front().focal_x, 2.0e-4f);
+
+        // An unusable override resolves to the default like every projection consumer.
+        viewport.ortho_scale_override = 1.0e-6f;
+        const auto unusable = overlays(viewer);
+        EXPECT_EQ(unusable.frustum_overlay_data->frustum_batches.front().focal_x,
+                  lfs::rendering::DEFAULT_ORTHO_SCALE);
     }
 } // namespace lfs::vis

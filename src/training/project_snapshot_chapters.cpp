@@ -131,7 +131,7 @@ namespace lfs::training {
 
         TrainingSnapshotCpuStateMetrics metrics;
         auto bindings = inherited_bindings;
-        bindings.emplace(
+        bindings.insert_or_assign(
             training_uuid,
             lfs::io::project::PayloadBinding{
                 .fourcc = "CKPT",
@@ -139,10 +139,17 @@ namespace lfs::training {
                 .source_kind = "checkpoint",
             });
 
+        std::vector<lfs::core::Uuid> omitted_nodes;
+        for (const auto* node : scene.getNodes()) {
+            if (node && node->transient) {
+                omitted_nodes.push_back(node->uuid);
+            }
+        }
+
         const auto scng_begin = Clock::now();
         auto scene_graph =
             lfs::io::project::capture_scene_graph_state(
-                scene, bindings);
+                scene, bindings, omitted_nodes);
         metrics.scng_ms =
             Milliseconds(Clock::now() - scng_begin)
                 .count();
@@ -157,7 +164,7 @@ namespace lfs::training {
         const auto selm_begin = Clock::now();
         auto selection =
             lfs::io::project::capture_selection_state(
-                scene, selected_node_uuids);
+                scene, selected_node_uuids, omitted_nodes);
         metrics.selm_ms =
             Milliseconds(Clock::now() - selm_begin)
                 .count();

@@ -23,6 +23,7 @@ namespace lfs::vis {
 
     enum class GraphicsResizeIntent : std::uint8_t {
         Interactive,
+        ManualInteractive,
         Exact,
     };
 
@@ -67,6 +68,9 @@ namespace lfs::vis {
 
         virtual void notifyFramebufferResized(int width, int height,
                                               GraphicsResizeIntent intent) = 0;
+        // A manual border drag may reserve padding before the first size change.
+        virtual void prepareManualResize() {}
+        [[nodiscard]] virtual bool manualResizePreparationPending() const { return false; }
         [[nodiscard]] virtual bool hasPendingResize() const = 0;
         [[nodiscard]] virtual bool pendingResizeReady() const = 0;
         [[nodiscard]] virtual double secondsUntilPendingResizeReady() const = 0;

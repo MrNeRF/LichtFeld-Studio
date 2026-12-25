@@ -47,6 +47,12 @@ namespace lfs::training {
     compute_training_state_reserved_bytes(const core::SplatData& splat,
                                           const AdamOptimizer* optimizer = nullptr);
 
+    /// Memory of rows past the live ones in tensors that own their whole capacity. Growing into them takes no new
+    /// memory. Tensors that commit rows on demand count nothing.
+    [[nodiscard]] std::size_t
+    compute_training_state_spare_bytes(const core::SplatData& splat,
+                                       const AdamOptimizer* optimizer = nullptr);
+
     /// Convenience: compute + publish into the process-wide VramProfiler.
     void publish_training_state_ledger(const core::SplatData& splat,
                                        const AdamOptimizer* optimizer = nullptr);

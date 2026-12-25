@@ -49,6 +49,14 @@ namespace lfs::core {
             }
         }
 
+        // One slot of a primitive, zero past the slots its layout has.
+        __device__ __forceinline__ float4 read_slot(
+            const float4* __restrict__ src, std::uint32_t primitive, std::uint32_t slot,
+            std::uint32_t slots_per_primitive) {
+            return slot < slots_per_primitive ? src[shAtF4(primitive, slot, slots_per_primitive)]
+                                              : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+
         constexpr int BLOCK = 256;
 
         // One thread per primitive in the padded block range. Writes all active float4 slots,
@@ -93,13 +101,8 @@ namespace lfs::core {
             // 64-bit row start: p * 45 passes 2^32 at 95.4M primitives (SH degree 3).
             float* canonical_row = dst + static_cast<std::size_t>(p) * active_floats;
 
-            for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                const std::uint32_t start_off = k * 4u;
-                if (start_off >= active_floats)
-                    break;
-                const float4 v = src[shAtF4(p, k, slots_per_primitive)];
-                write_unpack4(canonical_row, start_off, active_floats, v);
-            }
+            for (std::uint32_t k = 0; k * 4u < active_floats; ++k)
+                write_unpack4(canonical_row, k * 4u, active_floats, read_slot(src, p, k, slots_per_primitive));
         }
 
         __global__ void undo_reorder_sh_range_kernel(
@@ -126,10 +129,7 @@ namespace lfs::core {
                 active_floats_per_primitive);
             const auto slot = row_offset / 4u;
             const auto component = row_offset % 4u;
-            const float4 packed =
-                src[shAtF4(
-                    primitive, slot,
-                    slots_per_primitive)];
+            const float4 packed = read_slot(src, primitive, slot, slots_per_primitive);
             const float values[4] = {
                 packed.x, packed.y, packed.z, packed.w};
             dst[output_index] = values[component];
@@ -182,11 +182,8 @@ namespace lfs::core {
                 return;
             const std::uint32_t src_p = src_offset + i;
             const std::uint32_t dst_p = dst_offset + i;
-            const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            for (std::uint32_t k = 0; k < dst_slots_per_primitive; ++k) {
-                dst[shAtF4(dst_p, k, dst_slots_per_primitive)] =
-                    k < src_slots_per_primitive ? src[shAtF4(src_p, k, src_slots_per_primitive)] : zero;
-            }
+            for (std::uint32_t k = 0; k < dst_slots_per_primitive; ++k)
+                dst[shAtF4(dst_p, k, dst_slots_per_primitive)] = read_slot(src, src_p, k, src_slots_per_primitive);
         }
 
         template <typename IndexT>
@@ -205,13 +202,8 @@ namespace lfs::core {
             const std::uint32_t active_floats = active_coeffs_rest * 3u;
             // 64-bit row start: i * 45 passes 2^32 at 95.4M rows in one call (SH degree 3).
             float* dst_row = dst_linear + static_cast<std::size_t>(i) * active_floats;
-            for (std::uint32_t k = 0; k < slots_per_primitive; ++k) {
-                const std::uint32_t start_off = k * 4u;
-                if (start_off >= active_floats)
-                    break;
-                const float4 v = src[shAtF4(src_p, k, slots_per_primitive)];
-                write_unpack4(dst_row, start_off, active_floats, v);
-            }
+            for (std::uint32_t k = 0; k * 4u < active_floats; ++k)
+                write_unpack4(dst_row, k * 4u, active_floats, read_slot(src, src_p, k, slots_per_primitive));
         }
 
         __global__ void gather_from_linear_kernel(

@@ -3,7 +3,9 @@
 """Selection controls controller for the viewport selection overlay."""
 
 import math
+import struct
 import time
+from typing import NamedTuple
 
 import lichtfeld as lf
 
@@ -34,27 +36,27 @@ def _gt_comparison_active():
 
 _SELECTION_TOOL_ID = "builtin.select"
 _GT_COMPARISON = "gt_comparison"
-# Deferred records distinguish live edits from completed blurs.
-_DEFERRED_LIVE = "live"
-_DEFERRED_BLURRED = "blurred"
-# _commit_paired_depth_range outcomes:
-# DONE: pair resolved; both records consumed.
-# DEFERRED: a live member's revalidation was inconsistent; write nothing and
-# keep both records for the next stable poll.
-# RETARGETED: revalidation changed context, invalidating the grouped target;
-# write/consume nothing and let the flush regroup.
-_COMMIT_DONE = "done"
-_COMMIT_DEFERRED = "deferred"
-_COMMIT_RETARGETED = "retargeted"
 _DEPTH_MIN = 0.0
 _DEPTH_MAX = 1000.0
 _DEPTH_GAP = 0.01
-_DEPTH_SLIDER_HALF_WINDOW = 20.0
-_DEPTH_SLIDER_MIN_SPAN = 1.0
+_DEPTH_SLIDER_MIN_STEP = 0.001
+_DEPTH_SLIDER_TICKS = 1000
+_DEPTH_SLIDER_ARROW_TICKS = 10
+_DEPTH_SLIDER_ECHO_UPDATES = 2
+_DEPTH_SLIDER_KNEE_RATIO = 0.15
+_DEPTH_SLIDER_MAX_RATIO = 15.0
+_DEPTH_SLIDER_MIN_KNEE = 0.001
+_DEPTH_SLIDER_MAX_KNEE = 150.0
+_DEPTH_SLIDER_MIN_SPAN = 0.25
+_DEFAULT_DEPTH_REF_DISTANCE = 8.544091
 _DEPTH_USER_EDIT_MARK_TTL = 0.75
+# The installed RmlUi horizontal slider (WidgetSlider.cpp) handles only Left and Right.
+_SLIDER_KEY_DIRECTIONS = {
+    90: -1,  # KI_LEFT
+    92: 1,   # KI_RIGHT
+}
 _DEFAULT_DEPTH_NEAR = 0.0
 _DEFAULT_DEPTH_FAR = 6.0
-_DEFAULT_FRUSTUM_HALF_WIDTH = 1.35
 _DEFAULT_WINDOW_SCALE = 0.35
 _DEFAULT_WINDOW_OFFSET = 0.0
 _DEFAULT_VIZ_MODE = 1
@@ -77,6 +79,8 @@ _VIZ_MODE_LABELS = {
     1: ("main_panel.depth_filter_viz_mode_dim", "Dim outside"),
     2: ("main_panel.depth_filter_viz_mode_hide", "Hide outside"),
 }
+
+
 def _ui_label(key: str, fallback: str) -> str:
     tr = getattr(lf.ui, "tr", None)
     if not callable(tr):
@@ -101,26 +105,130 @@ def _parse_float(value, fallback):
 def _clamp(value, lower, upper):
     return min(max(value, lower), upper)
 
-def _slider_bounds(center, lower, upper):
-    lower = min(lower, upper)
-    center = _clamp(center, lower, upper)
-    available = upper - lower
-    if available <= 0:
-        return lower, upper
+def _depth_near_floor():
+    # Perspective depth starts at the eye. An orthographic view also shows what lies
+    # behind the camera position, so its near distance may be negative. Prefer the
+    # effective depth-filter owner projection (e.g. a perspective GT comparison camera
+    # while global orthographic mode is enabled).
+    selection = getattr(lf, "selection", None)
+    owner_ortho = getattr(selection, "is_depth_filter_orthographic", None) if selection is not None else None
+    if callable(owner_ortho):
+        try:
+            return -_DEPTH_MAX if bool(owner_ortho()) else _DEPTH_MIN
+        except Exception:
+            pass
+    is_orthographic = getattr(lf, "is_orthographic", None)
+    try:
+        orthographic = callable(is_orthographic) and bool(is_orthographic())
+    except Exception:
+        orthographic = False
+    return -_DEPTH_MAX if orthographic else _DEPTH_MIN
 
-    min_span = min(_DEPTH_SLIDER_MIN_SPAN, available)
-    low = max(lower, center - _DEPTH_SLIDER_HALF_WINDOW)
-    high = min(upper, center + _DEPTH_SLIDER_HALF_WINDOW)
-    if high - low < min_span:
-        deficit = min_span - (high - low)
-        low = max(lower, low - deficit * 0.5)
-        high = min(upper, high + deficit * 0.5)
-    if high - low < min_span:
-        if low <= lower:
-            high = min(upper, lower + min_span)
-        else:
-            low = max(lower, upper - min_span)
-    return low, high
+
+def _depth_reference_distance():
+    selection = getattr(lf, "selection", None)
+    getter = getattr(selection, "get_depth_filter_reference_distance", None) if selection is not None else None
+    if callable(getter):
+        try:
+            value = _parse_float(getter(), _DEFAULT_DEPTH_REF_DISTANCE)
+            if value > 1e-4:
+                return _clamp(value, 0.02, 500.0)
+        except Exception:
+            pass
+    return _DEFAULT_DEPTH_REF_DISTANCE
+
+
+class _SliderCurve(NamedTuple):
+    low_tick: int
+    high_tick: int
+    step_tick: int
+    knee: float
+    scale_max: float
+    signed: bool
+
+
+def _quantize_f32(value):
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def _nice_scale_ceiling(value):
+    """Round an out-of-range track ceiling up to two clean significant digits."""
+    target = _clamp(float(value), _DEPTH_SLIDER_MIN_SPAN, _DEPTH_MAX)
+    exponent = math.floor(math.log10(target))
+    step = 10.0 ** (exponent - 1.0)
+    rounded = math.ceil(target / step - 1e-9) * step
+    return min(_quantize_f32(round(rounded, 6)), _DEPTH_MAX)
+
+
+def _build_slider_curve(ref_distance, *, signed, required_max=0.0, existing_max=None):
+    """Fixed-track smooth nonlinear curve anchored to the scene's reference distance."""
+    safe_ref = _clamp(_parse_float(ref_distance, _DEFAULT_DEPTH_REF_DISTANCE), 0.02, 500.0)
+    knee = _clamp(safe_ref * _DEPTH_SLIDER_KNEE_RATIO, _DEPTH_SLIDER_MIN_KNEE, _DEPTH_SLIDER_MAX_KNEE)
+    base_max = _quantize_f32(_clamp(safe_ref * _DEPTH_SLIDER_MAX_RATIO, _DEPTH_SLIDER_MIN_SPAN, _DEPTH_MAX))
+    scale_max = max(base_max, existing_max) if existing_max is not None else base_max
+    overflow_tol = max(1e-4, scale_max * 1e-4)
+    if required_max > scale_max + overflow_tol:
+        scale_max = max(scale_max, _nice_scale_ceiling(required_max * 1.15))
+    scale_max = min(_quantize_f32(scale_max), _DEPTH_MAX)
+    low_tick = -_DEPTH_SLIDER_TICKS if signed else 0
+    return _SliderCurve(low_tick, _DEPTH_SLIDER_TICKS, 1, knee, scale_max, signed)
+
+
+def _tick_to_depth(tick, curve):
+    t = _clamp(float(tick), float(curve.low_tick), float(curve.high_tick))
+    if t == 0.0:
+        return 0.0
+    if t >= float(curve.high_tick):
+        return curve.scale_max
+    if curve.signed and t <= float(curve.low_tick):
+        return -curve.scale_max
+    u = t / float(_DEPTH_SLIDER_TICKS)
+    if curve.signed:
+        return curve.knee * math.sinh(u * math.asinh(curve.scale_max / curve.knee))
+    return curve.knee * math.expm1(u * math.log1p(curve.scale_max / curve.knee))
+
+
+def _depth_to_tick(depth, curve):
+    value = float(depth)
+    if curve.signed:
+        if value >= curve.scale_max:
+            return curve.high_tick
+        if value <= -curve.scale_max:
+            return curve.low_tick
+        u = math.asinh(value / curve.knee) / math.asinh(curve.scale_max / curve.knee)
+        return int(round(_clamp(u, -1.0, 1.0) * _DEPTH_SLIDER_TICKS))
+    if value <= 0.0:
+        return 0
+    if value >= curve.scale_max:
+        return curve.high_tick
+    u = math.log1p(value / curve.knee) / math.log1p(curve.scale_max / curve.knee)
+    return int(round(_clamp(u, 0.0, 1.0) * _DEPTH_SLIDER_TICKS))
+
+
+def _round_drag_depth(depth, tick, curve):
+    if tick == 0:
+        return 0.0
+    if tick >= curve.high_tick:
+        return curve.scale_max
+    if curve.signed and tick <= curve.low_tick:
+        return -curve.scale_max
+    abs_d = abs(depth)
+    if abs_d < 1.0:
+        rounded = round(depth, 3)
+    elif abs_d < 10.0:
+        rounded = round(depth, 2)
+    elif abs_d < 100.0:
+        rounded = round(depth, 1)
+    else:
+        rounded = round(depth, 0)
+    low_bound = -curve.scale_max if curve.signed else 0.0
+    return _clamp(rounded, low_bound, curve.scale_max)
+
+
+def _format_depth(depth):
+    text = f"{depth:.3f}"
+    return text if abs(depth) < 10.0 and not text.endswith("0") else f"{depth:.2f}"
+
 
 def _execute_stage(stage):
     result = stage.execute()
@@ -144,10 +252,12 @@ class SelectionControlsController:
         "selection_depth_near_value",
         "selection_depth_near_slider_min",
         "selection_depth_near_slider_max",
+        "selection_depth_near_slider_step",
         "selection_depth_far_str",
         "selection_depth_far_value",
         "selection_depth_far_slider_min",
         "selection_depth_far_slider_max",
+        "selection_depth_far_slider_step",
         "selection_depth_scale_str",
         "selection_depth_scale_value",
         "selection_depth_scale_slider_min",
@@ -186,15 +296,16 @@ class SelectionControlsController:
         self._depth_enabled = False
         self._depth_near = _DEFAULT_DEPTH_NEAR
         self._depth_far = _DEFAULT_DEPTH_FAR
-        self._frustum_half_width = _DEFAULT_FRUSTUM_HALF_WIDTH
+        self._depth_near_floor = _DEPTH_MIN
+        self._depth_ref_distance = _DEFAULT_DEPTH_REF_DISTANCE
+        # Informational read-back, needed only where the window calls are missing.
+        self._depth_box_half_width = 0.0
         self._window_scale = _DEFAULT_WINDOW_SCALE
         self._window_scale_y = _DEFAULT_WINDOW_SCALE
         self._ref_scale_x = {}
         self._ref_scale_y = dict(self._ref_scale_x)
         self._active_view = int(lf.ui.get_active_view_id())
         self._split_mode = "none"
-        # An exhausted refresh leaves cached state untouched and forbids writes.
-        self._context_read_exhausted = False
         self._offset_x = _DEFAULT_WINDOW_OFFSET
         self._offset_y = _DEFAULT_WINDOW_OFFSET
         self._viz_mode = _DEFAULT_VIZ_MODE
@@ -209,17 +320,20 @@ class SelectionControlsController:
             "selection_depth_offset_x_str": None,
             "selection_depth_offset_y_str": None,
         }
-        self._editing_depth_text = set()
-        # Track each live edit's current target through focus retargeting. Blur
-        # commits before clearing edit state, so validate the origin and revert stale
-        # text before that commit can write to a different view.
-        self._depth_text_edit_view = {}
-        # Deferred records preserve two different edit lifetimes:
-        # * live: read the current buffer at flush; typing/Escape and retargeting apply.
-        # * blurred: freeze payload and target at blur; clear live edit state so later
-        #   focus/mode changes cannot redirect the completed edit.
-        # Beginning a new edit on the same key supersedes its older blurred record.
-        self._deferred_depth_commits = {}
+        # Text the user typed and that is not written yet. It belongs to the active view;
+        # another view becoming active drops it.
+        self._typed_depth_text = set()
+        # Fields that have written a value since they got the focus, so Escape has to write back.
+        self._committed_depth_text = set()
+        self._slider_drag = None
+        self._slider_keyboard_edit = {}
+        self._drag_echo_ticks = {}
+        self._sliders_follow_text = False
+        self._slider_ref_distance = None
+        self._slider_scale_max = None
+        self._slider_curve = self._current_slider_curve()
+        self._previous_slider_curve = self._slider_curve
+        self._slider_settle = 0
         self._escape_revert = w.EscapeRevertController()
 
     def bind_model(self, model):
@@ -254,11 +368,12 @@ class SelectionControlsController:
         )
         model.bind(
             "selection_depth_near_value",
-            lambda: f"{self._depth_near:.3f}",
-            self._set_depth_near_from_slider,
+            lambda: str(_depth_to_tick(self._depth_near, self._slider_curve)),
+            lambda value: self._set_depth_from_slider("near", value),
         )
-        model.bind_func("selection_depth_near_slider_min", lambda: f"{self._near_slider_bounds()[0]:.3f}")
-        model.bind_func("selection_depth_near_slider_max", lambda: f"{self._near_slider_bounds()[1]:.3f}")
+        model.bind_func("selection_depth_near_slider_min", lambda: str(self._slider_curve.low_tick))
+        model.bind_func("selection_depth_near_slider_max", lambda: str(self._slider_curve.high_tick))
+        model.bind_func("selection_depth_near_slider_step", lambda: str(self._slider_curve.step_tick))
         model.bind(
             "selection_depth_far_str",
             lambda: self._depth_text_value("selection_depth_far_str"),
@@ -266,11 +381,12 @@ class SelectionControlsController:
         )
         model.bind(
             "selection_depth_far_value",
-            lambda: f"{self._depth_far:.3f}",
-            self._set_depth_far_from_slider,
+            lambda: str(_depth_to_tick(self._depth_far, self._slider_curve)),
+            lambda value: self._set_depth_from_slider("far", value),
         )
-        model.bind_func("selection_depth_far_slider_min", lambda: f"{self._far_slider_bounds()[0]:.3f}")
-        model.bind_func("selection_depth_far_slider_max", lambda: f"{self._far_slider_bounds()[1]:.3f}")
+        model.bind_func("selection_depth_far_slider_min", lambda: str(self._slider_curve.low_tick))
+        model.bind_func("selection_depth_far_slider_max", lambda: str(self._slider_curve.high_tick))
+        model.bind_func("selection_depth_far_slider_step", lambda: str(self._slider_curve.step_tick))
         model.bind(
             "selection_depth_scale_str",
             lambda: self._depth_text_value("selection_depth_scale_str"),
@@ -333,6 +449,15 @@ class SelectionControlsController:
         for element_id, key in (
             ("selection-depth-near-slider", "near"),
             ("selection-depth-far-slider", "far"),
+        ):
+            slider = doc.get_element_by_id(element_id)
+            if slider is not None:
+                slider.add_event_listener("mousedown", lambda event, k=key: self._on_slider_mousedown(k, event))
+                slider.add_event_listener("dragend", lambda _event: self.end_slider_drag())
+                slider.add_event_listener("mouseout", self._on_slider_mouseout)
+                slider.add_event_listener("focus", lambda _event, k=key: self._on_slider_focus(k))
+                slider.add_event_listener("keydown", lambda event, k=key: self._on_slider_keydown(k, event))
+        for element_id, key in (
             ("selection-depth-scale-slider", "scale"),
             ("selection-depth-offset-x-slider", "offset_x"),
             ("selection-depth-offset-y-slider", "offset_y"),
@@ -345,6 +470,9 @@ class SelectionControlsController:
                 slider.add_event_listener(
                     "focus", lambda _event, k=key: self._mark_depth_user_edit(k)
                 )
+        body = doc.get_element_by_id("overlay-body")
+        if body is not None:
+            body.add_event_listener("mouseup", self._on_mouseup)
 
     def update(self, doc):
         dirty = False
@@ -361,17 +489,16 @@ class SelectionControlsController:
             dirty_reasons.append("visibility")
 
         if not visible:
+            self._reset_slider_edit()
             self._last_state_key = None
             self._last_state_items = None
             return ",".join(dirty_reasons) if dirty else None
 
         previous_depth = self._depth_window_state()
+        was_depth_enabled = self._depth_enabled
         # Refresh reconciles references and retargets edits before rebase/state diff,
         # including callers outside update().
         self._refresh_state()
-        # Flush before state diff so landed writes arm echo holdoff and dirty fields
-        # in this frame, just like immediate commits.
-        self._flush_deferred_depth_commits()
         # RmlUi range inputs echo stale values when attributes update in the same frame.
         # The window size and the two offsets are driven by the same kind of range
         # input as near/far, so a change to any of the five has to arm the holdoff;
@@ -380,6 +507,16 @@ class SelectionControlsController:
             self._depth_echo_holdoff = 2
         else:
             self._depth_echo_holdoff = max(0, self._depth_echo_holdoff - 1)
+        self._refresh_slider_curve(
+            force_fit=self._last_state_key is None or (self._depth_enabled and not was_depth_enabled)
+        )
+        if self._slider_settle:
+            self._slider_settle -= 1
+            if not self._slider_settle:
+                # A thumb clamped to its old range while the attributes changed catches up here.
+                self._dirty_sliders()
+                dirty = True
+                dirty_reasons.append("slider_settle")
         self._sync_depth_text_bufs()
         state_items = self._state_items()
         if self._last_state_items is not None:
@@ -407,9 +544,9 @@ class SelectionControlsController:
         self._last_state_items = None
         self._depth_echo_holdoff = 0
         self._depth_user_edit_pending.clear()
-        self._editing_depth_text.clear()
-        self._depth_text_edit_view.clear()
-        self._deferred_depth_commits.clear()
+        self._typed_depth_text.clear()
+        self._committed_depth_text.clear()
+        self._reset_slider_edit()
         self._escape_revert.clear()
 
     def _get_active_tool(self):
@@ -443,7 +580,8 @@ class SelectionControlsController:
         self._split_mode = _split_view_mode()
         if old_view != self._active_view or (previous == _GT_COMPARISON) != (self._split_mode == _GT_COMPARISON):
             self._refresh_depth_state()
-            self._cancel_foreign_depth_text_edits(force=True)
+            self._reset_slider_edit()
+            self._retarget_depth_text_edits()
 
     def _refresh_state(self):
         self._active_mode = self._get_active_mode()
@@ -461,9 +599,9 @@ class SelectionControlsController:
             enabled = self._depth_enabled
             near = self._depth_near
             far = self._depth_far
-            width = self._frustum_half_width
+            width = self._depth_box_half_width
 
-        window_getter = getattr(lf.selection, "get_depth_filter_window", None)
+        window_getter = getattr(getattr(lf, "selection", None), "get_depth_filter_window", None)
         if callable(window_getter):
             try:
                 w_enabled, w_near, w_far, scale_x, scale_y, offset_x, offset_y = window_getter()
@@ -502,14 +640,21 @@ class SelectionControlsController:
             except Exception:
                 pass
 
+        was_enabled = self._depth_enabled
         self._depth_enabled = bool(enabled)
-        self._depth_near = _clamp(_parse_float(near, _DEFAULT_DEPTH_NEAR), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
+        if was_enabled and not self._depth_enabled:
+            self._reset_slider_edit()
+        self._depth_near_floor = _depth_near_floor()
+        self._depth_ref_distance = _depth_reference_distance()
+        self._depth_near = _clamp(
+            _parse_float(near, _DEFAULT_DEPTH_NEAR), self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP
+        )
         self._depth_far = _clamp(
             _parse_float(far, _DEFAULT_DEPTH_FAR),
             self._depth_near + _DEPTH_GAP,
             _DEPTH_MAX,
         )
-        self._frustum_half_width = max(_parse_float(width, _DEFAULT_FRUSTUM_HALF_WIDTH), 0.05)
+        self._depth_box_half_width = max(_parse_float(width, 0.0), 0.0)
         self._refresh_viz_mode()
 
     def _depth_window_state(self):
@@ -546,13 +691,11 @@ class SelectionControlsController:
             return None
         return self._draw_commit_view()
 
-
     def _rebase_view_reference(self, view):
         commit = self._draw_commit_value()
         key = self._active_view if view is None else view
         self._ref_scale_x[key] = float(commit.get("scale_x", self._window_scale))
         self._ref_scale_y[key] = float(commit.get("scale_y", self._window_scale_y))
-
 
     def _draw_commit_value(self):
         value = RuntimeState.depth_window_draw_commit.value
@@ -567,26 +710,19 @@ class SelectionControlsController:
 
     # ---- text-edit guard ----------------------------------------------
 
-    def _cancel_foreign_depth_text_edits(self, force=False):
-        """Retarget live text edits after focus changes without a pointer click.
+    def _retarget_depth_text_edits(self):
+        """Show the depth of the view that is active now in every depth text field.
 
-        Pointer presses commit blur before changing focus. Clickless changes leave
-        the input focused: replace its buffer with current canonical text, dirty it,
-        recapture Escape and keep it registered as live. This protects later typing
-        from polling and allows repeated retargets; later commits use canonical text
-        or whatever the user types next.
-        force also retargets edits when the projection changes. RmlUi applies the value update even while the input is focused.
+        A pointer press commits a field before another view becomes active. A change
+        without a click leaves the field focused: its text belongs to the previous view
+        and must not be written to this one. RmlUi applies the new text even while the
+        field is focused, and Escape has to restore it instead of the old text.
         """
-        for key in list(self._editing_depth_text):
-            if not force and self._depth_text_edit_view.get(key) == self._active_view:
-                continue
-            self._depth_text_edit_view[key] = self._active_view
-            self._depth_text_bufs[key] = self._canonical_depth_text_value(key)
-            # Recapture Escape against the newly displayed view's canonical text.
-            self._escape_revert.recapture(key)
-            if self._handle:
-                self._handle.dirty(key)
-        # Keep live edits protected from ordinary text synchronization; do not force it.
+        self._typed_depth_text.clear()
+        self._committed_depth_text.clear()
+        for key in self._depth_text_bufs:
+            if self._escape_revert.is_editing(key):
+                self._escape_revert.recapture(key)
         self._sync_depth_text_bufs()
 
     def _state_items(self):
@@ -601,8 +737,9 @@ class SelectionControlsController:
             ("depth_enabled", self._depth_enabled),
             # The depth sliders hide while GT comparison is active.
             ("gt_comparison_active", _gt_comparison_active()),
-            ("depth_near", round(self._depth_near, 3)),
-            ("depth_far", round(self._depth_far, 3)),
+            ("depth_near", (_depth_to_tick(self._depth_near, self._slider_curve), _format_depth(self._depth_near))),
+            ("depth_far", (_depth_to_tick(self._depth_far, self._slider_curve), _format_depth(self._depth_far))),
+            ("slider_curve", self._slider_curve),
             ("window_scale", round(self._window_scale, 4)),
             ("window_scale_y", round(self._window_scale_y, 4)),
             ("depth_window_draw_generation", RuntimeState.depth_window_draw_generation.value),
@@ -627,11 +764,102 @@ class SelectionControlsController:
         previous = dict(self._last_state_items)
         return [name for name, value in state_items if previous.get(name) != value]
 
-    def _near_slider_bounds(self):
-        return _slider_bounds(self._depth_near, _DEPTH_MIN, self._depth_far - _DEPTH_GAP)
+    def _current_slider_curve(self, *, force_fit=False):
+        """Both sliders share one fixed smooth symlog curve anchored to scene scale."""
+        signed = self._depth_near_floor < 0.0
+        ref = self._depth_ref_distance
+        ref_changed = (
+            self._slider_ref_distance is None
+            or abs(ref - self._slider_ref_distance) > max(1e-3, 0.05 * self._slider_ref_distance)
+        )
+        required_max = max(abs(self._depth_near), abs(self._depth_far)) if self._depth_enabled else 0.0
+        existing_max = None if (force_fit or ref_changed) else self._slider_scale_max
+        curve = _build_slider_curve(
+            ref,
+            signed=signed,
+            required_max=required_max,
+            existing_max=existing_max,
+        )
+        self._slider_ref_distance = ref
+        self._slider_scale_max = curve.scale_max
+        return curve
 
-    def _far_slider_bounds(self):
-        return _slider_bounds(self._depth_far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
+    def _refresh_slider_curve(self, *, force_fit=False):
+        """Hold the curve completely still during drags; re-anchor only on scene/projection/overflow."""
+        if self._slider_drag is not None and not force_fit:
+            return
+        curve = self._current_slider_curve(force_fit=force_fit)
+        if curve != self._slider_curve:
+            attrs_changed = (
+                (curve.low_tick, curve.high_tick, curve.step_tick)
+                != (self._slider_curve.low_tick, self._slider_curve.high_tick, self._slider_curve.step_tick)
+            )
+            self._previous_slider_curve = self._slider_curve
+            self._slider_curve = curve
+            if attrs_changed:
+                self._slider_settle = _DEPTH_SLIDER_ECHO_UPDATES
+
+    def _on_slider_focus(self, key):
+        self._sliders_follow_text = False
+        self._mark_depth_user_edit(key)
+
+    def _on_slider_keydown(self, key, event):
+        key_id = int(event.get_parameter("key_identifier", "0"))
+        direction = _SLIDER_KEY_DIRECTIONS.get(key_id)
+        if direction is None:
+            return
+        self._sliders_follow_text = False
+        self._slider_keyboard_edit[key] = (time.monotonic(), direction)
+        self._mark_depth_user_edit(key)
+
+    def _on_slider_mousedown(self, key, event):
+        if int(event.get_parameter("button", "0")) == 0:
+            self._sliders_follow_text = False
+            self._slider_drag = key
+
+    def _on_mouseup(self, event):
+        if int(event.get_parameter("button", "0")) == 0:
+            self.end_slider_drag()
+
+    def _on_slider_mouseout(self, event):
+        # A cancelled press sends no mouseup, and a dragend only once the thumb has moved.
+        if event.get_bool_parameter("cancelled", False):
+            self.end_slider_drag()
+
+    def end_slider_drag(self):
+        dragged_key = self._slider_drag
+        self._slider_drag = None
+        self._drag_echo_ticks.clear()
+        if dragged_key is not None:
+            self._refresh_slider_curve()
+
+    def _reset_slider_edit(self):
+        """End every slider edit and fit the track again the next time it is shown."""
+        self.end_slider_drag()
+        self._slider_keyboard_edit.clear()
+        self._slider_ref_distance = None
+        self._slider_scale_max = None
+
+    def _is_slider_echo(self, key, incoming_tick, keyboard_edit=False):
+        """Ignore RmlUi change echoes that mirror the already-published integer tick."""
+        if self._slider_drag == key or keyboard_edit:
+            return False
+        if self._sliders_follow_text:
+            return True
+        current = self._depth_near if key == "near" else self._depth_far
+        tick = int(round(incoming_tick))
+        if tick == _depth_to_tick(current, self._slider_curve):
+            return True
+        if self._slider_settle:
+            prev = self._previous_slider_curve
+            if tick == _depth_to_tick(current, prev) or tick in (
+                self._slider_curve.low_tick,
+                self._slider_curve.high_tick,
+                prev.low_tick,
+                prev.high_tick,
+            ):
+                return True
+        return False
 
     def _scene_available(self):
         getter = getattr(lf, "has_scene", None)
@@ -678,31 +906,21 @@ class SelectionControlsController:
         except Exception:
             return False
 
-    # The five _set_depth_* methods below are the text-commit path: they apply a
-    # deliberate user edit and do not consult the echo holdoff. The range inputs
-    # bind the _from_slider wrappers instead, which carry that check, so each
-    # origin keeps its own entry point and neither call site has to be told
-    # which it is.
-    # Splitting the origins is not on its own enough: applying a commit dirties
-    # every slider-bound value, and RmlUi answers that by replaying the
-    # pre-commit slider position. _commit_depth_text_key therefore arms the
-    # holdoff before it dispatches, so the wrappers reject that echo.
-    # `not self._visible` and `_last_state_key is None` still gate both paths.
+    # The _set_depth_* methods below apply a deliberate edit and do not consult the echo
+    # holdoff. The range inputs bind the _from_slider methods, which carry that check.
+    # Applying a commit dirties every slider-bound value, and RmlUi answers that by
+    # replaying the pre-commit slider position. _commit_depth_text_key therefore arms the
+    # holdoff before it dispatches, so the slider methods reject that echo.
+    # They return whether the depth filter took the new value.
 
-    def _set_depth_near(self, value):
-        if not self._visible or self._last_state_key is None:
-            return
-        self._refresh_depth_state()
-        near = _clamp(_parse_float(value, self._depth_near), _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
-        far = max(self._depth_far, near + _DEPTH_GAP)
-        self._apply_depth_range(self._depth_enabled, near, far)
+    # A typed bound is honored as is; the opposite plane moves along when the two would cross.
+    def _set_depth_near(self, near):
+        near = _clamp(near, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
+        return self._apply_depth_range(self._depth_enabled, near, max(self._depth_far, near + _DEPTH_GAP))
 
-    def _set_depth_far(self, value):
-        if not self._visible or self._last_state_key is None:
-            return
-        self._refresh_depth_state()
-        far = _clamp(_parse_float(value, self._depth_far), self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
-        self._apply_depth_range(self._depth_enabled, self._depth_near, far)
+    def _set_depth_far(self, far):
+        far = _clamp(far, self._depth_near_floor + _DEPTH_GAP, _DEPTH_MAX)
+        return self._apply_depth_range(self._depth_enabled, min(self._depth_near, far - _DEPTH_GAP), far)
 
     def _scale_percent(self):
         ref = max(self._ref_scale(self._ref_scale_x), 1.0e-6)
@@ -748,14 +966,14 @@ class SelectionControlsController:
 
     def _set_depth_scale_percent(self, value):
         if not self._visible or self._last_state_key is None:
-            return
+            return False
         self._refresh_depth_state()
         if isinstance(value, str):
             value = value.strip().rstrip("%")
         percent = _clamp(_parse_float(value, self._scale_percent()), _SCALE_PERCENT_MIN, _SCALE_PERCENT_MAX)
         f_min, f_max = self._scale_factor_bounds()
         factor = _clamp(percent / 100.0, f_min, f_max)
-        self._apply_depth_window(
+        return self._apply_depth_window(
             self._depth_enabled,
             self._depth_near,
             self._depth_far,
@@ -767,17 +985,17 @@ class SelectionControlsController:
 
     def _set_depth_offset_x_percent(self, value):
         if not self._visible or self._last_state_key is None:
-            return
+            return False
         self._refresh_depth_state()
         percent = _clamp(_parse_float(value, self._offset_percent(self._offset_x)), _OFFSET_PERCENT_MIN, _OFFSET_PERCENT_MAX)
-        self._apply_depth_window(self._depth_enabled, self._depth_near, self._depth_far, self._window_scale, percent / 100.0, self._offset_y, self._window_scale_y)
+        return self._apply_depth_window(self._depth_enabled, self._depth_near, self._depth_far, self._window_scale, percent / 100.0, self._offset_y, self._window_scale_y)
 
     def _set_depth_offset_y_percent(self, value):
         if not self._visible or self._last_state_key is None:
-            return
+            return False
         self._refresh_depth_state()
         percent = _clamp(_parse_float(value, self._offset_percent(self._offset_y)), _OFFSET_PERCENT_MIN, _OFFSET_PERCENT_MAX)
-        self._apply_depth_window(self._depth_enabled, self._depth_near, self._depth_far, self._window_scale, self._offset_x, percent / 100.0, self._window_scale_y)
+        return self._apply_depth_window(self._depth_enabled, self._depth_near, self._depth_far, self._window_scale, self._offset_x, percent / 100.0, self._window_scale_y)
 
     # Range-input entry points. RmlUi replays a slider's pre-update position into
     # its setter when the bound attributes change in the same frame, so these
@@ -785,15 +1003,69 @@ class SelectionControlsController:
     # that slider (_mark_depth_user_edit). They are bound in bind_model; the
     # text-commit path calls the cores above directly.
 
-    def _set_depth_near_from_slider(self, value):
-        if not self._depth_setter_allowed("near"):
+    def _set_depth_from_slider(self, key, value):
+        if not self._depth_setter_allowed(key):
             return
-        self._set_depth_near(value)
-
-    def _set_depth_far_from_slider(self, value):
-        if not self._depth_setter_allowed("far"):
+        kb = self._slider_keyboard_edit.pop(key, None)
+        kb_dir = kb[1] if (kb is not None and time.monotonic() - kb[0] <= _DEPTH_USER_EDIT_MARK_TTL) else None
+        self._refresh_depth_state()
+        incoming_tick = _parse_float(value, None)
+        if incoming_tick is None or self._is_slider_echo(key, incoming_tick, keyboard_edit=kb_dir is not None):
             return
-        self._set_depth_far(value)
+        current = self._depth_near if key == "near" else self._depth_far
+        curve = self._slider_curve
+        echo_ticks = self._drag_echo_ticks.pop(key, None)
+        if echo_ticks is not None and kb_dir is None and int(round(incoming_tick)) in echo_ticks:
+            return
+        if kb_dir:
+            current_tick = _depth_to_tick(current, curve)
+            endpoint_tick = curve.high_tick if kb_dir > 0 else curve.low_tick
+            endpoint_depth = _tick_to_depth(endpoint_tick, curve)
+            target_tick = int(_clamp(current_tick + kb_dir * _DEPTH_SLIDER_ARROW_TICKS, curve.low_tick, curve.high_tick))
+            depth = _round_drag_depth(_tick_to_depth(target_tick, curve), target_tick, curve)
+            if (depth - current) * kb_dir < _DEPTH_SLIDER_MIN_STEP:
+                if (endpoint_depth - current) * kb_dir <= 0.0:
+                    depth = current
+                elif abs(endpoint_depth - current) < _DEPTH_SLIDER_MIN_STEP:
+                    depth = endpoint_depth
+                else:
+                    step_tick = target_tick
+                    depth = endpoint_depth
+                    while step_tick != endpoint_tick:
+                        step_tick += kb_dir
+                        candidate = _round_drag_depth(_tick_to_depth(step_tick, curve), step_tick, curve)
+                        if (candidate - current) * kb_dir >= _DEPTH_SLIDER_MIN_STEP:
+                            depth = candidate
+                            break
+        else:
+            target_tick = int(_clamp(round(incoming_tick), curve.low_tick, curve.high_tick))
+            depth = _round_drag_depth(_tick_to_depth(target_tick, curve), target_tick, curve)
+        if key == "near":
+            limit = self._depth_far - _DEPTH_GAP
+            clamped = min(depth, limit)
+            did_clamp = depth > limit
+            pre_tick = _depth_to_tick(clamped, curve) if did_clamp else None
+            self._set_depth_near(clamped)
+            if kb_dir is None:
+                self._refresh_depth_state()
+                post_tick = _depth_to_tick(self._depth_near, self._slider_curve)
+                if did_clamp:
+                    self._drag_echo_ticks["near"] = {pre_tick, post_tick}
+                elif post_tick != target_tick:
+                    self._drag_echo_ticks["near"] = {post_tick}
+        else:
+            limit = self._depth_near + _DEPTH_GAP
+            clamped = max(depth, limit)
+            did_clamp = depth < limit
+            pre_tick = _depth_to_tick(clamped, curve) if did_clamp else None
+            self._set_depth_far(clamped)
+            if kb_dir is None:
+                self._refresh_depth_state()
+                post_tick = _depth_to_tick(self._depth_far, self._slider_curve)
+                if did_clamp:
+                    self._drag_echo_ticks["far"] = {pre_tick, post_tick}
+                elif post_tick != target_tick:
+                    self._drag_echo_ticks["far"] = {post_tick}
 
     def _set_depth_scale_percent_from_slider(self, value):
         if not self._depth_setter_allowed("scale"):
@@ -816,6 +1088,8 @@ class SelectionControlsController:
     def _depth_setter_allowed(self, key):
         if not self._visible or self._last_state_key is None:
             return False
+        if self._slider_drag == key:
+            return True
         marked_at = self._depth_user_edit_pending.pop(key, None)
         user_edit = (
             marked_at is not None
@@ -824,37 +1098,56 @@ class SelectionControlsController:
         return self._depth_echo_holdoff == 0 or user_edit
 
     def _apply_depth_range(self, enabled, near, far):
-        self._apply_depth_window(enabled, near, far, self._window_scale, self._offset_x, self._offset_y, self._window_scale_y)
+        # Near and far keep the window: this setter leaves its size and offset alone.
+        panel_setter = getattr(lf.selection, "set_depth_filter_panel_range", None)
+        if not callable(panel_setter):
+            return self._apply_depth_window(
+                enabled, near, far, self._window_scale, self._offset_x, self._offset_y, self._window_scale_y
+            )
+        self._store_depth_range(enabled, near, far)
+        return self._write_depth_filter(panel_setter, self._depth_enabled, self._depth_near, self._depth_far)
 
     def _apply_depth_window(self, enabled, near, far, scale, offset_x, offset_y, scale_y):
-        self._depth_enabled = bool(enabled)
-        self._depth_near = _clamp(near, _DEPTH_MIN, _DEPTH_MAX - _DEPTH_GAP)
-        self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
+        self._store_depth_range(enabled, near, far)
         self._window_scale = _clamp(scale, 0.05, 1.0)
         self._window_scale_y = _clamp(scale_y, 0.05, 1.0)
         self._offset_x = _clamp(offset_x, -1.0, 1.0)
         self._offset_y = _clamp(offset_y, -1.0, 1.0)
 
         window_setter = getattr(lf.selection, "set_depth_filter_window", None)
+        if callable(window_setter):
+            return self._write_depth_filter(
+                window_setter,
+                self._depth_enabled,
+                self._depth_near,
+                self._depth_far,
+                self._window_scale,
+                self._offset_x,
+                self._offset_y,
+                self._window_scale_y,
+            )
+        return self._write_depth_filter(
+            lf.selection.set_depth_filter_range,
+            self._depth_enabled,
+            self._depth_near,
+            self._depth_far,
+            self._depth_box_half_width,
+        )
+
+    def _store_depth_range(self, enabled, near, far):
+        was_enabled = self._depth_enabled
+        self._depth_enabled = bool(enabled)
+        if was_enabled and not self._depth_enabled:
+            self._reset_slider_edit()
+        self._depth_near = _clamp(near, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
+        self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
+
+    def _write_depth_filter(self, setter, *values):
+        written = True
         try:
-            if callable(window_setter):
-                window_setter(
-                    self._depth_enabled,
-                    self._depth_near,
-                    self._depth_far,
-                    self._window_scale,
-                    self._offset_x,
-                    self._offset_y,
-                    self._window_scale_y,
-                )
-            else:
-                lf.selection.set_depth_filter_range(
-                    self._depth_enabled,
-                    self._depth_near,
-                    self._depth_far,
-                    self._frustum_half_width,
-                )
+            setter(*values)
         except Exception as exc:
+            written = False
             self._report_error(
                 str(exc).strip()
                 or _ui_label("selection.update_depth_failed", "Could not update selection depth filter.")
@@ -862,6 +1155,7 @@ class SelectionControlsController:
 
         self._sync_depth_text_bufs()
         self._dirty_all()
+        return written
 
     def _set_viz_mode(self, mode):
         self._viz_mode = int(_clamp(int(mode), 0, 2))
@@ -901,282 +1195,66 @@ class SelectionControlsController:
         return self._canonical_depth_text_value(key)
 
     def _set_depth_text_value(self, key, value):
-        self._depth_text_bufs[key] = str(value)
+        text = str(value)
+        if text == self._depth_text_value(key):
+            # RmlUi sends back every text this panel sets, and Enter repeats an untouched
+            # one. Only a depth that has changed since makes the same text an edit.
+            previous = self._depth_window_state()
+            self._refresh_depth_state()
+            if self._depth_window_state() != previous:
+                self._depth_echo_holdoff = 2
+            if text == self._canonical_depth_text_value(key):
+                return
+        self._depth_text_bufs[key] = text
+        self._typed_depth_text.add(key)
 
     def _begin_depth_text_edit(self, key):
-        # A new edit supersedes this key's completed blur. Keeping its frozen record
-        # could overwrite the new buffer and retire the new edit during flush.
-        record = self._deferred_depth_commits.get(key)
-        if record is not None and record.get("kind") == _DEFERRED_BLURRED:
-            self._deferred_depth_commits.pop(key, None)
-        self._editing_depth_text.add(key)
-        self._depth_text_edit_view[key] = self._active_view
+        self._committed_depth_text.discard(key)
 
     def _end_depth_text_edit(self, key):
-        # The widget always calls commit before on_blur. Freeze any deferred value
-        # and target here, including Escape-restored text, then end the live edit.
-        # Keeping it live would let a later focus/mode change redirect a completed blur.
-        record = self._deferred_depth_commits.get(key)
-        if record is not None:
-            record["kind"] = _DEFERRED_BLURRED
-            record["payload"] = self._depth_text_bufs.get(key)
-            record["view"] = self._depth_text_edit_view.get(key)
-        self._editing_depth_text.discard(key)
-        self._depth_text_edit_view.pop(key, None)
-
-    def _flush_deferred_depth_commits(self):
-        """Flush deferred commits after update() has refreshed the context.
-
-        Live records revalidate and read the current buffer; blurred records keep
-        their frozen payload and view. Pending keys remain protected from text sync.
-
-        Group by write target. Near/Far clamp against each other, so resolve their
-        latest intended pair before one combined write. Even insertion order fails
-        if re-arming Near moves it behind Far: intended .20/.50 against native Near
-        .90 would clamp Far to .91. A lone endpoint uses its target's current
-        counterpart. Size and offsets have no such cross-field coupling.
-        Recheck records against the current registry because writes or new edits can
-        remove or replace them; snapshots keep removals from disrupting iteration.
-
-        Paired and single live paths can request regrouping after revalidation.
-        Regroup once; a second move leaves pending records for the next poll.
-        Done continues. Deferred or an unknown outcome stops the whole flush without
-        writing/consuming any remaining sibling or group. Earlier writes remain
-        committed; flushing is not transactional across groups.
-        """
-        if self._context_read_exhausted or not self._deferred_depth_commits:
-            return
-        restarted = False
-        while True:
-            retargeted = False
-            for target, records in self._group_deferred_depth_records():
-                near_record = records.pop("selection_depth_near_str", None)
-                far_record = records.pop("selection_depth_far_str", None)
-                outcome = _COMMIT_DONE
-                if near_record is not None and far_record is not None:
-                    outcome = self._commit_paired_depth_range(target, near_record, far_record)
-                elif near_record is not None:
-                    outcome = self._commit_deferred_depth_record(
-                        "selection_depth_near_str", near_record
-                    )
-                elif far_record is not None:
-                    outcome = self._commit_deferred_depth_record(
-                        "selection_depth_far_str", far_record
-                    )
-                if outcome == _COMMIT_DONE:
-                    for key, record in list(records.items()):
-                        outcome = self._commit_deferred_depth_record(key, record)
-                        if outcome != _COMMIT_DONE:
-                            break
-                # Handle every outcome; unknown results must stop further writes.
-                if outcome == _COMMIT_DONE:
-                    continue
-                elif outcome == _COMMIT_RETARGETED:
-                    retargeted = True
-                    break
-                elif outcome == _COMMIT_DEFERRED:
-                    # An exhausted read stops all remaining groups without consuming their records.
-                    return
-                else:
-                    # Unknown outcomes stop the flush just like deferred ones.
-                    return
-            if not retargeted or restarted:
-                return
-            restarted = True
-
-    def _group_deferred_depth_records(self):
-        """Return (target, {key: record}) groups in first-seen target order.
-
-        Regrouping uses the current registry, resuming after earlier writes consumed
-        records.
-        """
-        targets = []
-        grouped = {}
-        for key in list(self._deferred_depth_commits):
-            record = self._deferred_depth_commits.get(key)
-            if record is None:
-                continue
-            target = self._deferred_write_target(record)
-            if target not in grouped:
-                grouped[target] = {}
-                targets.append(target)
-            grouped[target][key] = record
-        return [(target, grouped[target]) for target in targets]
-
-    def _deferred_write_target(self, record):
-        return record.get("view", self._active_view) if record.get("kind") == _DEFERRED_BLURRED else self._active_view
-
-    def _deferred_write_destination(self, record):
-        """Resolve a setter target to a window identity for revalidation.
-
-        None selects the ordinary setter, whose destination can change with focus.
-        Resolve it to the current reference key before comparing across a refresh.
-        """
-        target = self._deferred_write_target(record)
-        if target is not None:
-            return target
-        return self._ref_key()
-
-    def _commit_deferred_depth_record(self, key, record):
-        """Flush one record using the same outcomes as paired writes.
-
-        A live edit revalidates its destination and registry identity before writing.
-        A change returns retargeted without consuming it; the caller regroups once.
-        A blurred record needs no refresh and completes against its frozen target.
-        """
-        if record.get("kind") == _DEFERRED_BLURRED:
-            self._commit_blurred_depth_record(key, record)
-            return _COMMIT_DONE
-        if key in self._editing_depth_text:
-            destination = self._deferred_write_destination(record)
-            self._refresh_view_context()
-            if self._context_read_exhausted:
-                # Preserve the pending record and stop the flush on exhaustion.
-                if key not in self._deferred_depth_commits:
-                    self._deferred_depth_commits[key] = {"kind": _DEFERRED_LIVE}
-                return _COMMIT_DEFERRED
-            if self._deferred_depth_commits.get(key) is not record:
-                return _COMMIT_RETARGETED
-            if self._deferred_write_destination(record) != destination:
-                return _COMMIT_RETARGETED
-            # Do not refresh again after this check: another refresh could retarget
-            # the edit beyond the destination just validated.
-            self._commit_depth_text_key(key, revalidated=True)
-            return _COMMIT_DONE
-        self._commit_depth_text_key(key)
-        return _COMMIT_DONE
-
-    def _commit_paired_depth_range(self, view, near_record, far_record):
-        """Resolve one target's intended Near/Far pair before a combined write.
-
-        Normal refusals, such as invalid text or a hidden view, consume both records.
-        An exhausted live refresh preserves the pair. After revalidation, a changed
-        record identity or target returns retargeted without writing or consuming it.
-        """
-        pairing = (
-            ("selection_depth_near_str", near_record),
-            ("selection_depth_far_str", far_record),
-        )
-        resolved = {}
-        revalidated = False
-        for key, record in pairing:
-            if record.get("kind") == _DEFERRED_BLURRED:
-                payload = record.get("payload")
-            else:
-                if key in self._editing_depth_text:
-                    self._refresh_view_context()
-                    revalidated = True
-                    if self._context_read_exhausted:
-                        return _COMMIT_DEFERRED
-                payload = self._depth_text_bufs.get(key)
-            resolved[key] = self._parse_depth_text_value(key, payload)
-        if revalidated:
-            for key, record in pairing:
-                if self._deferred_depth_commits.get(key) is not record:
-                    return _COMMIT_RETARGETED
-                if self._deferred_write_target(record) != view:
-                    return _COMMIT_RETARGETED
-        self._deferred_depth_commits.pop("selection_depth_near_str", None)
-        self._deferred_depth_commits.pop("selection_depth_far_str", None)
-        values = {key: value for key, value in resolved.items() if value is not None}
-        if not values or not self._visible or self._last_state_key is None:
-            self._sync_depth_text_bufs(force=True)
-            return _COMMIT_DONE
-        # Arm before dirtying sliders so their old positions cannot echo into setters.
-        self._depth_echo_holdoff = 2
-        if view == self._active_view:
-            self._refresh_depth_state()
-            near = _clamp(
-                values.get("selection_depth_near_str", self._depth_near),
-                _DEPTH_MIN,
-                _DEPTH_MAX - _DEPTH_GAP,
-            )
-            far = _clamp(
-                values.get("selection_depth_far_str", self._depth_far),
-                near + _DEPTH_GAP,
-                _DEPTH_MAX,
-            )
-            self._apply_depth_range(self._depth_enabled, near, far)
-        self._sync_depth_text_bufs(force=True)
-        return _COMMIT_DONE
-
-    def _commit_blurred_depth_record(self, key, record):
-        """Apply a completed blur's frozen payload to its frozen target.
-
-        Consume the record even for invalid text or a hidden view, as ordinary
-        commit refusals do not require another retry.
-        """
-        if record.get("view", self._active_view) != self._active_view:
-            self._deferred_depth_commits.pop(key, None)
-            return _COMMIT_DONE
-
-        self._deferred_depth_commits.pop(key, None)
-        parsed = self._parse_depth_text_value(key, record.get("payload"))
-        if parsed is None or not self._visible or self._last_state_key is None:
-            self._sync_depth_text_bufs(force=True)
-            return
-        # Arm before dirtying sliders so their old positions cannot echo into setters.
-        self._depth_echo_holdoff = 2
-        self._dispatch_depth_setter(key, parsed)
-        self._sync_depth_text_bufs(force=True)
+        # The widget commits before it reports the blur. Text left over here could not be written.
+        self._committed_depth_text.discard(key)
+        self._typed_depth_text.discard(key)
+        self._sync_depth_text_bufs()
 
     def _capture_depth_text_snapshot(self, key):
         return self._canonical_depth_text_value(key)
 
     def _restore_depth_text_snapshot(self, key, snapshot):
-        # Escape restores the pre-edit text and the host blurs immediately after
-        # (cancelFocusedElement in rml_input_utils.hpp), so that blur is what
-        # carries the revert to native state. Sidebar/dock and viewport hosts both
-        # dispatch this Escape-then-blur sequence; the depth fields use the overlay.
-        self._depth_text_bufs[key] = str(snapshot or "")
+        # The host blurs the field right after Escape (cancelFocusedElement in
+        # rml_input_utils.hpp). That blur writes the old value back, but only if this edit
+        # has already written one: an untouched depth must not get its rounded text back.
+        if key in self._committed_depth_text:
+            self._depth_text_bufs[key] = str(snapshot or "")
+            self._typed_depth_text.add(key)
+        else:
+            self._depth_text_bufs[key] = self._canonical_depth_text_value(key)
+            self._typed_depth_text.discard(key)
         if self._handle:
             self._handle.dirty(key)
 
-    def _commit_depth_text_key(self, key, revalidated=False):
-        # Validate live edit origins before reading their buffers. Focus, mode or
-        # view may have changed before the poll; the shared refresh retargets to
-        # canonical text first. A commit uses that value or subsequent typing.
-        # The overlay's model hook runs before Context::Update(), and RmlUi applies
-        # data-value even to focused inputs. Keys with no live origin keep the buffer
-        # this commit is about to read.
-        #
-        # On exhaustion, record a deferred live commit without changing draft or edit
-        # state. Another commit or the first comparable poll retries automatically;
-        # quiet native state alone cannot guarantee that read. Blur freezes the value
-        # and target so the completed edit still has a record to replay.
-        # revalidated is set only after the flush wrapper checks context: refreshing
-        # again here could invalidate its destination check.
-        if not revalidated and key in self._editing_depth_text:
-            self._refresh_view_context()
-            if self._context_read_exhausted:
-                if key not in self._deferred_depth_commits:
-                    self._deferred_depth_commits[key] = {"kind": _DEFERRED_LIVE}
-                return
-        self._deferred_depth_commits.pop(key, None)
-        value = self._depth_text_bufs.get(key)
-        if value is not None and value.strip():
-            parsed = self._parse_depth_text_value(key, value)
-            if parsed is None:
-                self._sync_depth_text_bufs(force=True)
-                return
-            # The cores below refuse while the view is hidden or before the
-            # first update lands. Refuse here too, ahead of the arming: arming
-            # for a write that is then refused would leave the holdoff set, and a
-            # hidden update returns before the decrement, so it would still be
-            # armed when the view comes back.
-            if not self._visible or self._last_state_key is None:
-                self._sync_depth_text_bufs(force=True)
-                return
-            # Applying dirties every slider-bound value, and RmlUi answers that by
-            # replaying each slider's pre-commit position into its setter. Arm the
-            # holdoff first so the _from_slider wrappers reject that echo whether
-            # it arrives during this call or on the next model update. The cores
-            # below are the text path and do not consult the holdoff, so this
-            # cannot block the commit it is protecting.
-            self._depth_echo_holdoff = 2
-            self._dispatch_depth_setter(key, parsed)
-
-        self._sync_depth_text_bufs(force=True)
+    def _commit_depth_text_key(self, key):
+        # The active view may have changed since the last update. This drops text that
+        # was typed for another view before anything is written.
+        self._refresh_view_context()
+        # Leaving an untouched field must not write its rounded text back over the depth.
+        if key in self._typed_depth_text:
+            parsed = self._parse_depth_text_value(key, self._depth_text_bufs.get(key))
+            if parsed is None or not self._visible or self._last_state_key is None:
+                self._typed_depth_text.discard(key)
+            else:
+                # Applying dirties every slider-bound value, and RmlUi answers that by
+                # replaying each slider's pre-commit position into its setter. Arm the
+                # holdoff first so that echo is rejected whether it arrives during this
+                # call or on the next model update.
+                self._depth_echo_holdoff = 2
+                self._sliders_follow_text = True
+                # A failed write keeps the text, and the blur after Enter tries again.
+                if self._dispatch_depth_setter(key, parsed):
+                    self._typed_depth_text.discard(key)
+                    self._committed_depth_text.add(key)
+                self._refresh_slider_curve()
+        self._sync_depth_text_bufs()
 
     def _parse_depth_text_value(self, key, value):
         """The number a field's text carries, or None if it carries none."""
@@ -1193,25 +1271,20 @@ class SelectionControlsController:
         return _parse_float(parsed_src, None)
 
     def _dispatch_depth_setter(self, key, parsed):
+        self._refresh_depth_state()
         if key == "selection_depth_near_str":
-            self._set_depth_near(parsed)
-        elif key == "selection_depth_far_str":
-            self._set_depth_far(parsed)
-        elif key == "selection_depth_scale_str":
-            self._set_depth_scale_percent(parsed)
-        elif key == "selection_depth_offset_x_str":
-            self._set_depth_offset_x_percent(parsed)
-        elif key == "selection_depth_offset_y_str":
-            self._set_depth_offset_y_percent(parsed)
+            return self._set_depth_near(parsed)
+        if key == "selection_depth_far_str":
+            return self._set_depth_far(parsed)
+        if key == "selection_depth_scale_str":
+            return self._set_depth_scale_percent(parsed)
+        if key == "selection_depth_offset_x_str":
+            return self._set_depth_offset_x_percent(parsed)
+        return self._set_depth_offset_y_percent(parsed)
 
-    def _sync_depth_text_bufs(self, force=False):
+    def _sync_depth_text_bufs(self):
         for key in self._depth_text_bufs:
-            # Preserve pending buffers even under force=True: live flush reads them,
-            # and blurred fields wait for their frozen write. A committed key's record
-            # is already removed, so only its still-pending siblings are skipped.
-            if key in self._deferred_depth_commits:
-                continue
-            if not force and key in self._editing_depth_text:
+            if key in self._typed_depth_text:
                 continue
             canonical = self._canonical_depth_text_value(key)
             if self._depth_text_bufs.get(key) == canonical:
@@ -1222,9 +1295,9 @@ class SelectionControlsController:
 
     def _canonical_depth_text_value(self, key):
         if key == "selection_depth_near_str":
-            return f"{self._depth_near:.2f}"
+            return _format_depth(self._depth_near)
         if key == "selection_depth_far_str":
-            return f"{self._depth_far:.2f}"
+            return _format_depth(self._depth_far)
         if key == "selection_depth_scale_str":
             return f"{self._scale_percent():.0f}%"
         if key == "selection_depth_offset_x_str":
@@ -1242,7 +1315,20 @@ class SelectionControlsController:
         if action == "toggle_depth":
             self._depth_echo_holdoff = 0
             self._refresh_depth_state()
-            self._apply_depth_range(not self._depth_enabled, self._depth_near, self._depth_far)
+            enable_setter = getattr(lf.selection, "set_depth_filter_enabled", None)
+            if callable(enable_setter):
+                try:
+                    enable_setter(not self._depth_enabled)
+                except Exception as exc:
+                    self._report_error(
+                        str(exc).strip()
+                        or _ui_label("selection.update_depth_failed", "Could not update selection depth filter.")
+                    )
+                self._refresh_depth_state()
+                self._refresh_slider_curve(force_fit=True)
+                self._sync_depth_text_bufs()
+            else:
+                self._apply_depth_range(not self._depth_enabled, self._depth_near, self._depth_far)
         elif action == "cycle_viz":
             self._cycle_viz_mode()
         elif action == "delete":
@@ -1298,6 +1384,13 @@ class SelectionControlsController:
         for field in self._DIRTY_FIELDS:
             self._handle.dirty(field)
 
+    def _dirty_sliders(self):
+        if not self._handle:
+            return
+        for key in ("near", "far"):
+            for suffix in ("slider_min", "slider_max", "slider_step", "value"):
+                self._handle.dirty(f"selection_depth_{key}_{suffix}")
+
     def _dirty_changed_fields(self, changed_fields):
         if not self._handle:
             return
@@ -1307,12 +1400,8 @@ class SelectionControlsController:
                 "selection_has_scene",
                 "selection_depth_near_str",
                 "selection_depth_near_value",
-                "selection_depth_near_slider_min",
-                "selection_depth_near_slider_max",
                 "selection_depth_far_str",
                 "selection_depth_far_value",
-                "selection_depth_far_slider_min",
-                "selection_depth_far_slider_max",
             ),
             "has_selection": (
                 "selection_has_selection",
@@ -1325,20 +1414,8 @@ class SelectionControlsController:
                 "selection_depth_toggle_label",
             ),
             "gt_comparison_active": ("selection_depth_mode_active",),
-            "depth_near": (
-                "selection_depth_near_str",
-                "selection_depth_near_value",
-                "selection_depth_near_slider_min",
-                "selection_depth_near_slider_max",
-                "selection_depth_far_slider_min",
-            ),
-            "depth_far": (
-                "selection_depth_far_str",
-                "selection_depth_far_value",
-                "selection_depth_far_slider_min",
-                "selection_depth_far_slider_max",
-                "selection_depth_near_slider_max",
-            ),
+            "depth_near": ("selection_depth_near_str", "selection_depth_near_value"),
+            "depth_far": ("selection_depth_far_str", "selection_depth_far_value"),
             "window_scale": (
                 "selection_depth_scale_str",
                 "selection_depth_scale_value",
@@ -1364,8 +1441,6 @@ class SelectionControlsController:
                 "selection_depth_scale_slider_min",
                 "selection_depth_scale_slider_max",
             ),
-            "split_mode": (
-            ),
             "offset_x": (
                 "selection_depth_offset_x_str",
                 "selection_depth_offset_x_value",
@@ -1387,6 +1462,8 @@ class SelectionControlsController:
             return
 
         dirty_fields = []
+        if "slider_curve" in changed_fields:
+            self._dirty_sliders()
         for changed in changed_fields:
             if changed in {"active_tool", "language_generation"}:
                 self._dirty_all()

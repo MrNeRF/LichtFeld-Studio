@@ -3,6 +3,7 @@
 
 #include "lfs/training/ops/photometric_cuda.hpp"
 
+#include "core/tensor_cuda_interop.hpp"
 #include "lfs/kernels/ssim.cuh"
 #include "training/kernels/l1_loss.cuh"
 #include "training/kernels/loss_tensor_contract.hpp"
@@ -23,6 +24,7 @@ namespace lfs::training {
             lfs::core::Tensor l1_reduction;
             size_t l1_blocks = 0;
             kernels::SSIMMapWorkspace error_maps;
+            kernels::MaskedL1SSIMValueWorkspace value;
             // The last decoupled evaluate's raw-render gradient, added by add_raw_gradient.
             std::optional<kernels::DecoupledRawGradient> raw_gradient;
             // Keeps the last allocating metric's inputs alive until the next call.
@@ -103,6 +105,29 @@ namespace lfs::training {
             return std::make_unique<CudaPhotoState>();
         }
 
+        [[nodiscard]] kernels::DensifyMap native(const gpu_ops::PhotoMaps maps) {
+            switch (maps) {
+            case gpu_ops::PhotoMaps::None: return kernels::DensifyMap::None;
+            case gpu_ops::PhotoMaps::Ssim: return kernels::DensifyMap::Ssim;
+            case gpu_ops::PhotoMaps::ContrastStructure: return kernels::DensifyMap::ContrastStructure;
+            case gpu_ops::PhotoMaps::Both: break;
+            }
+            return kernels::DensifyMap::Both;
+        }
+
+        [[nodiscard]] const float* device_denominator(const gpu_ops::PhotoParams& params) {
+            if (!params.gpu_denominator.is_valid())
+                return nullptr;
+            params.gpu_denominator.sync_to_stream(core::getCurrentCUDAStream());
+            return params.gpu_denominator.ptr<float>();
+        }
+
+        // A denominator on the GPU leaves no host value to report.
+        void publish_denominator(gpu_ops::PhotoSaved& saved, const float value, const bool on_host) {
+            saved.mask_denominator = on_host ? value : 0.f;
+            saved.empty_mask = on_host && value <= kernels::SSIM_EPSILON;
+        }
+
         void photo_evaluate(
             lfs::gpu_ops::PhotoSaved& saved,
             const lfs::gpu_ops::Tensor& corrected,
@@ -118,14 +143,23 @@ namespace lfs::training {
             state.raw_gradient.reset();
             saved.empty_mask = false;
             grad_raw = {};
+            const auto densify_map = native(params.maps);
+            state.arena.set_want_cs_map(densify_map == kernels::DensifyMap::ContrastStructure ||
+                                        densify_map == kernels::DensifyMap::Both);
+            const float* const denominator = device_denominator(params);
+            auto error_map = params.error_map;
+            auto* const error_out = error_map.is_valid() ? &error_map : nullptr;
 
-            if (params.blur_sigma > 0) {
+            // Window validity is a feature of the blur-tolerant pass, which without blur is the plain loss.
+            if (params.blur_sigma > 0 || params.window_validity.is_valid()) {
                 const bool decoupled = params.path == gpu_ops::PhotoPath::Decoupled || params.path == gpu_ops::PhotoPath::MaskedDecoupled;
                 const bool masked = params.path == gpu_ops::PhotoPath::MaskedFused || params.path == gpu_ops::PhotoPath::MaskedDecoupled;
                 auto result = kernels::blur_tolerant_loss(corrected, decoupled ? raw : core::Tensor{}, target, masked ? mask : core::Tensor{},
-                                                          params.ssim_weight, params.blur_sigma, state.arena, params.denominator);
-                saved.mask_denominator = result.mask_sum_value;
-                saved.empty_mask = masked && saved.mask_denominator <= kernels::SSIM_EPSILON;
+                                                          params.ssim_weight, params.blur_sigma, state.arena, params.denominator,
+                                                          params.window_validity, 0, densify_map, denominator, error_out,
+                                                          params.error_map_square, params.error_map_contrast);
+                if (masked)
+                    publish_denominator(saved, result.mask_sum_value, denominator == nullptr);
                 loss = result.loss;
                 grad_corrected = result.grad_corrected;
                 squeeze_batch(grad_corrected, corrected);
@@ -141,17 +175,31 @@ namespace lfs::training {
                     const size_t count = rendered_4d.numel();
                     const size_t num_blocks = std::min((count + 255) / 256, size_t{1024});
                     state.ensure_l1(rendered_4d.shape(), num_blocks);
+                    const auto stream = core::getCurrentCUDAStream();
+                    for (auto* buffer : {&state.grad_buffer, &state.loss_scalar, &state.l1_reduction}) {
+                        if (buffer->is_valid()) {
+                            buffer->sync_to_stream(stream);
+                            if (buffer->stream() != stream)
+                                buffer->set_stream(stream);
+                        }
+                    }
                     lfs::core::pin_operands({&rendered_4d, &gt_4d});
                     dispatch_target_ptr(gt_4d, [&](auto* gt_ptr) {
                         kernels::launch_fused_l1_loss(
-                            rendered_4d.ptr<float>(),
+                            kernels::FloatImageView(rendered_4d),
                             gt_ptr,
                             state.grad_buffer.ptr<float>(),
                             state.loss_scalar.ptr<float>(),
                             state.l1_reduction.ptr<float>(),
                             count,
-                            nullptr);
+                            stream);
                     });
+                    if (error_out) {
+                        kernels::ssim_error_map_forward(corrected, target, state.error_maps, error_map,
+                                                        params.error_map_contrast);
+                        if (params.error_map_square)
+                            error_map.mul_(error_map);
+                    }
                     grad_corrected = state.grad_buffer;
                     loss = state.loss_scalar;
                     squeeze_batch(grad_corrected, corrected);
@@ -168,13 +216,18 @@ namespace lfs::training {
                     grad_corrected = kernels::ssim_backward(ssim_ctx, workspace, -1.0f);
                     squeeze_batch(grad_corrected, corrected);
                     publish_maps(saved, workspace.ssim_map, workspace.cs_map);
+                    if (error_out)
+                        kernels::launch_ssim_to_error_map(
+                            params.error_map_contrast ? workspace.cs_map : workspace.ssim_map, error_map,
+                            params.error_map_square);
                     break;
                 }
                 case lfs::gpu_ops::PhotoPath::Fused: {
                     // fused_l1_ssim_* prepares the images and sizes the workspace.
                     auto& workspace = state.arena.fused();
                     auto [loss_tensor, fused_ctx] = kernels::fused_l1_ssim_forward(
-                        corrected, target, params.ssim_weight, workspace, params.valid_padding);
+                        corrected, target, params.ssim_weight, workspace, params.valid_padding, error_out,
+                        params.error_map_square, params.error_map_contrast);
                     grad_corrected = kernels::fused_l1_ssim_backward(fused_ctx, workspace);
                     loss = loss_tensor;
                     squeeze_batch(grad_corrected, corrected);
@@ -184,7 +237,8 @@ namespace lfs::training {
                 case lfs::gpu_ops::PhotoPath::Decoupled: {
                     auto& workspace = state.arena.decoupled();
                     auto [loss_tensor, ctx] = kernels::decoupled_fused_l1_ssim_forward(
-                        corrected, raw, target, params.ssim_weight, workspace, params.valid_padding);
+                        corrected, raw, target, params.ssim_weight, workspace, params.valid_padding, error_out,
+                        params.error_map_square, params.error_map_contrast);
                     auto grads = kernels::decoupled_fused_l1_ssim_backward(ctx, workspace);
                     loss = loss_tensor;
                     grad_corrected = grads.grad_corrected;
@@ -198,9 +252,9 @@ namespace lfs::training {
                 case lfs::gpu_ops::PhotoPath::MaskedFused: {
                     auto& workspace = state.arena.masked_fused();
                     auto [loss_tensor, ctx] = kernels::masked_fused_l1_ssim_forward(
-                        corrected, target, mask, params.ssim_weight, workspace, params.denominator);
-                    saved.mask_denominator = ctx.mask_sum_value;
-                    saved.empty_mask = ctx.mask_sum_value <= kernels::SSIM_EPSILON;
+                        corrected, target, mask, params.ssim_weight, workspace, params.denominator, denominator,
+                        error_out, params.error_map_square, params.error_map_contrast);
+                    publish_denominator(saved, ctx.mask_sum_value, denominator == nullptr);
                     grad_corrected = kernels::masked_fused_l1_ssim_backward(ctx, workspace);
                     loss = loss_tensor;
                     if (grad_corrected.ndim() == 4 && corrected.ndim() == 3) {
@@ -212,9 +266,9 @@ namespace lfs::training {
                 case lfs::gpu_ops::PhotoPath::MaskedDecoupled: {
                     auto& workspace = state.arena.masked_decoupled();
                     auto [loss_tensor, ctx] = kernels::masked_decoupled_fused_l1_ssim_forward(
-                        corrected, raw, target, mask, params.ssim_weight, workspace, params.denominator);
-                    saved.mask_denominator = ctx.mask_sum_value;
-                    saved.empty_mask = ctx.mask_sum_value <= kernels::SSIM_EPSILON;
+                        corrected, raw, target, mask, params.ssim_weight, workspace, params.denominator, denominator,
+                        error_out, params.error_map_square, params.error_map_contrast);
+                    publish_denominator(saved, ctx.mask_sum_value, denominator == nullptr);
                     auto grads = kernels::masked_decoupled_fused_l1_ssim_backward(ctx, workspace);
                     loss = loss_tensor;
                     grad_corrected = grads.grad_corrected;
@@ -226,16 +280,29 @@ namespace lfs::training {
                     break;
                 }
                 }
-            if (params.calibration_fit && state.raw_gradient) {
+            // A gradient that is there already goes to the caller, who can add it in the appearance backward.
+            if (state.raw_gradient && (params.calibration_fit || state.raw_gradient->precomputed.is_valid())) {
                 if (state.raw_gradient->precomputed.is_valid())
                     grad_raw = state.raw_gradient->precomputed;
                 else {
-                    grad_raw = core::Tensor::zeros(grad_corrected.shape(), corrected.device());
-                    kernels::accumulate_decoupled_raw_gradient(*state.raw_gradient, grad_raw);
+                    grad_raw = core::Tensor::from_blob(
+                        state.arena.take_step_scratch(grad_corrected.numel() * sizeof(float), "loss.raw_gradient"),
+                        grad_corrected.shape(), core::Device::GPU, core::DataType::Float32,
+                        core::getCurrentCUDAStream());
+                    kernels::compute_decoupled_raw_gradient(*state.raw_gradient, grad_raw);
                 }
                 squeeze_batch(grad_raw, corrected);
                 state.raw_gradient.reset();
             }
+        }
+
+        void photo_masked_value(gpu_ops::PhotoSaved& saved, const core::Tensor& corrected, const core::Tensor& raw,
+                                const core::Tensor& target, const core::Tensor& mask,
+                                const gpu_ops::PhotoParams& params, core::Tensor& loss) {
+            auto& state = state_of(saved);
+            kernels::masked_fused_l1_ssim_value(corrected, raw, target, mask, params.ssim_weight, state.value,
+                                                params.denominator, device_denominator(params));
+            loss = state.value.loss;
         }
 
         lfs::gpu_ops::Tensor photo_metric(
@@ -330,6 +397,7 @@ namespace lfs::training {
             if (saved.backend) {
                 state_of(saved).raw_gradient.reset();
                 state_of(saved).arena.reset();
+                state_of(saved).value = {};
             }
         }
 
@@ -350,6 +418,10 @@ namespace lfs::training {
                 else
                     state_of(saved).arena.release_step_scratch();
             },
+            .fused_error_map = true,
+            .gpu_denominator = true,
+            .window_validity = true,
+            .masked_value = photo_masked_value,
         };
 
     } // namespace

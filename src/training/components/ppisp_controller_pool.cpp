@@ -5,6 +5,7 @@
 #include "config_serialization.hpp"
 #include "core/gpu_backend_fwd.hpp"
 #include "core/logger.hpp"
+#include "core/tensor_execution.hpp"
 #include "core/tensor_serialization.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include <cassert>
@@ -256,6 +257,15 @@ namespace lfs::training {
 
         last_predict_camera_ = camera_idx;
 
+        // The pool may have been created on the loader stream. Tensor operations
+        // launch on the input tensor's stream, so the dense layers must follow
+        // the pooled feature copy on the stream used by this prediction.
+        const auto predict_queue = lfs::core::TensorExecutionTarget::current();
+        for (auto* buffer : {&buf_pool2_, &fc_input_buffer_, &buf_fc1_, &buf_fc2_, &buf_fc3_, &buf_output_}) {
+            if (buffer->execution_target() != predict_queue)
+                buffer->set_stream(predict_queue);
+        }
+
         // Allocate correctly-sized intermediate tensors (cheap GPU allocations)
         const size_t pool_h = H / POOL_STRIDE;
         const size_t pool_w = W / POOL_STRIDE;
@@ -306,8 +316,9 @@ namespace lfs::training {
         bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
     }
 
-    void PPISPControllerPool::adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                                          lfs::core::Tensor& exp_avg_sq, const lfs::core::Tensor& grad) {
+    void PPISPControllerPool::optimizer_step(const int camera_idx) {
+        assert(camera_idx >= 0 && camera_idx < num_cameras_);
+
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
 
@@ -316,20 +327,23 @@ namespace lfs::training {
         const float beta2 = static_cast<float>(config_.beta2);
         const float eps = static_cast<float>(config_.eps);
 
-        training_ops(lfs::core::gpu_backend_of(param).value()).ppisp->adam({param, exp_avg, exp_avg_sq, grad}, {lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps});
-    }
+        const auto& ops = *training_ops(lfs::core::gpu_backend_of(fc_input_buffer_).value()).ppisp;
+        const lfs::gpu_ops::PPISPAdamUpdateParams update{lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps};
+        const auto make_group = [](lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
+                                   lfs::core::Tensor& exp_avg_sq, const lfs::core::Tensor& grad) {
+            return lfs::gpu_ops::PPISPAdamGroup{param, exp_avg, exp_avg_sq, grad};
+        };
 
-    void PPISPControllerPool::optimizer_step(const int camera_idx) {
-        assert(camera_idx >= 0 && camera_idx < num_cameras_);
-
-        adam_update(fc1_w_[camera_idx], fc1_w_m_, fc1_w_v_, fc1_w_grad_);
-        adam_update(fc1_b_[camera_idx], fc1_b_m_, fc1_b_v_, fc1_b_grad_);
-        adam_update(fc2_w_[camera_idx], fc2_w_m_, fc2_w_v_, fc2_w_grad_);
-        adam_update(fc2_b_[camera_idx], fc2_b_m_, fc2_b_v_, fc2_b_grad_);
-        adam_update(fc3_w_[camera_idx], fc3_w_m_, fc3_w_v_, fc3_w_grad_);
-        adam_update(fc3_b_[camera_idx], fc3_b_m_, fc3_b_v_, fc3_b_grad_);
-        adam_update(fc4_w_[camera_idx], fc4_w_m_, fc4_w_v_, fc4_w_grad_);
-        adam_update(fc4_b_[camera_idx], fc4_b_m_, fc4_b_v_, fc4_b_grad_);
+        ops.adam_batch({{make_group(fc1_w_[camera_idx], fc1_w_m_, fc1_w_v_, fc1_w_grad_),
+                         make_group(fc1_b_[camera_idx], fc1_b_m_, fc1_b_v_, fc1_b_grad_),
+                         make_group(fc2_w_[camera_idx], fc2_w_m_, fc2_w_v_, fc2_w_grad_),
+                         make_group(fc2_b_[camera_idx], fc2_b_m_, fc2_b_v_, fc2_b_grad_)}},
+                       update);
+        ops.adam_batch({{make_group(fc3_w_[camera_idx], fc3_w_m_, fc3_w_v_, fc3_w_grad_),
+                         make_group(fc3_b_[camera_idx], fc3_b_m_, fc3_b_v_, fc3_b_grad_),
+                         make_group(fc4_w_[camera_idx], fc4_w_m_, fc4_w_v_, fc4_w_grad_),
+                         make_group(fc4_b_[camera_idx], fc4_b_m_, fc4_b_v_, fc4_b_grad_)}},
+                       update);
     }
 
     void PPISPControllerPool::zero_grad() {

@@ -10,6 +10,7 @@
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "internal/resource_paths.hpp"
 #include "split_view_tensor_program.hpp"
@@ -203,7 +204,8 @@ namespace lfs::vis {
         };
         static_assert(sizeof(GridParameters) == 128);
 
-        constexpr std::uint32_t kFrustumVertexCount = 48;
+        // Every edge of a pinhole camera; batches with other lenses carry their own count.
+        constexpr std::uint32_t kFrustumVertexCount = 13 * 6;
         constexpr float kFrustumLineThickness = 1.5f;
 
         std::array<float, 4> array3(const glm::vec3& value, const float w = 0.0f) {
@@ -256,6 +258,9 @@ namespace lfs::vis {
         // The environment map is loaded once per path, like SharedViewportGpuAssets.
         std::filesystem::path environment_path;
         Tensor environment_map;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+        Tensor skybox_coefficients;
+        Tensor skybox_map;
         // Frustum instances change rarely; the GUI keeps one shared block alive.
         const void* frustum_source = nullptr;
         std::uint64_t frustum_generation = 0;
@@ -469,7 +474,8 @@ namespace lfs::vis {
             const bool available = world && depth.depth && depth.depth->is_valid() &&
                                    depth.depth->device() == Device::GPU && depth.depth->ndim() == 2;
             draw.depth = available ? *depth.depth : Tensor{};
-            draw.parameters.depth_params = {available ? 1.0f : 0.0f, depth.flip_y ? 1.0f : 0.0f, 0, 0};
+            draw.parameters.depth_params = {available ? 1.0f : 0.0f, depth.flip_y ? 1.0f : 0.0f, 0,
+                                            depth.orthographic ? 1.0f : 0.0f};
             draw.parameters.uv_region = {depth.uv_scale.x, depth.uv_scale.y, depth.uv_clamp_max.x, depth.uv_clamp_max.y};
             if (available) {
                 draw.parameters.sizes[2] = static_cast<std::uint32_t>(depth.depth->size(1));
@@ -514,7 +520,7 @@ namespace lfs::vis {
                                     {vertex.p0.x, vertex.p0.y, vertex.p1.x, vertex.p1.y},
                                     array(vertex.color),
                                     array(vertex.params),
-                                    {vertex.view_depth, 0, 0, 0}}});
+                                    {vertex.view_depth, vertex.depth_test, 0, 0}}});
             auto& draw = addOverlay("shapeVertex", "shapeFragment", rect, desc, world);
             draw.vertices = uploadRecords(records);
             draw.vertex_count = static_cast<std::uint32_t>(vertices.size());
@@ -522,6 +528,7 @@ namespace lfs::vis {
         }
 
         void addTextured(const std::span<const ViewportTexturedOverlay> textured,
+                         const std::span<const ViewportTexturedOverlayVertex> mesh_vertices,
                          const FramebufferRect rect, const ViewportFrameDesc& desc, const bool world) {
             for (const auto& overlay : textured) {
                 if (!overlay.image)
@@ -529,20 +536,26 @@ namespace lfs::vis {
                 const ImageLayout layout = imageLayout(*overlay.image);
                 if (!layout.valid || layout.channels != 4)
                     continue;
+                std::span<const ViewportTexturedOverlayVertex> vertices(overlay.vertices);
+                if (overlay.mesh_vertex_count > 0) {
+                    if (std::size_t{overlay.mesh_vertex_offset} + overlay.mesh_vertex_count > mesh_vertices.size())
+                        continue;
+                    vertices = mesh_vertices.subspan(overlay.mesh_vertex_offset, overlay.mesh_vertex_count);
+                }
                 std::shared_ptr<const Tensor> image = overlay.image;
                 if (image->device() != Device::GPU)
                     image = std::make_shared<Tensor>(uploads.upload(
                         std::as_bytes(std::span(static_cast<const std::byte*>(image->data_ptr()), image->bytes())),
                         image->shape(), image->dtype()));
                 std::vector<std::array<std::array<float, 4>, 2>> records;
-                records.reserve(overlay.vertices.size());
-                for (const auto& vertex : overlay.vertices)
+                records.reserve(vertices.size());
+                for (const auto& vertex : vertices)
                     records.push_back({{{vertex.position.x, vertex.position.y, vertex.uv.x, vertex.uv.y},
-                                        {vertex.view_depth, 0, 0, 0}}});
+                                        {vertex.view_depth, vertex.depth_test, 0, 0}}});
                 auto& draw = addOverlay("texturedVertex", "texturedFragment", rect, desc, world);
                 draw.vertices = uploadRecords(records);
                 draw.texture = std::move(image);
-                draw.vertex_count = static_cast<std::uint32_t>(overlay.vertices.size());
+                draw.vertex_count = static_cast<std::uint32_t>(vertices.size());
                 draw.parameters.tint = array(overlay.tint_opacity);
                 draw.parameters.effects = array(overlay.effects);
                 draw.parameters.sizes[0] = layout.width;
@@ -558,14 +571,14 @@ namespace lfs::vis {
                                                             : desc.frustum_batches;
             if (instances.empty() || batches.empty())
                 return;
-            static_assert(sizeof(ViewportFrustumInstance) == 5 * 4 * sizeof(float));
+            static_assert(sizeof(ViewportFrustumInstance) == 6 * 4 * sizeof(float));
             const void* source = desc.frustum_overlay_data ? static_cast<const void*>(desc.frustum_overlay_data.get())
                                                            : static_cast<const void*>(instances.data());
             const auto generation = desc.frustum_overlay_data ? desc.frustum_overlay_data->generation : 0;
             if (!frustum_instances.is_valid() || source != frustum_source || generation != frustum_generation ||
                 instances.size() != frustum_count || !desc.frustum_overlay_data) {
                 frustum_instances = uploads.upload(std::as_bytes(std::span(instances)),
-                                                   {instances.size() * 5, 4}, DataType::Float32);
+                                                   {instances.size() * 6, 4}, DataType::Float32);
                 frustum_source = source;
                 frustum_generation = generation;
                 frustum_count = instances.size();
@@ -578,7 +591,7 @@ namespace lfs::vis {
                     continue;
                 auto& draw = addOverlay("frustumVertex", "shapeFragment", rect, desc, true);
                 draw.instances = frustum_instances;
-                draw.vertex_count = kFrustumVertexCount;
+                draw.vertex_count = batch.edge_count > 0 ? batch.edge_count * 6u : kFrustumVertexCount;
                 draw.instance_count = batch.instance_count;
                 std::memcpy(draw.parameters.view.data(), &batch.view[0][0], sizeof(draw.parameters.view));
                 draw.parameters.depth_params[2] = kFrustumLineThickness;
@@ -622,35 +635,94 @@ namespace lfs::vis {
                 rgba[i * 4 + 3] = 1.0f;
             }
             lfs::core::free_image_float(pixels);
-            // Half precision, like the Vulkan environment texture.
+            environment_map = uploadEnvironment(rgba, width, height);
+            return &environment_map;
+        }
+
+        // Half precision, like the Vulkan environment texture.
+        Tensor uploadEnvironment(std::vector<float>& rgba, const int width, const int height) {
             const auto half = Tensor::from_blob(rgba.data(), {std::size_t(height), std::size_t(width), 4},
                                                 Device::CPU, DataType::Float32)
                                   .to(DataType::Float16)
                                   .contiguous();
-            environment_map = uploads.upload(
+            return uploads.upload(
                 std::as_bytes(std::span(static_cast<const std::byte*>(half.data_ptr()), half.bytes())),
                 half.shape(), DataType::Float16);
-            return &environment_map;
+        }
+
+        // A skybox with a residual map is drawn as an equirectangular image, a plain one
+        // straight from its coefficients.
+        void updateSkybox(const std::shared_ptr<const lfs::core::SkyboxSHSnapshot>& snapshot) {
+            if (snapshot == skybox)
+                return;
+            skybox = snapshot;
+            std::array<std::array<float, 4>, lfs::core::kSkyboxShMaxCoeffs> records{};
+            const int count = lfs::core::skybox_sh_num_coeffs(
+                std::clamp(skybox->degree, 0, lfs::core::kSkyboxShMaxDegree));
+            for (int k = 0; k < count; ++k)
+                for (int channel = 0; channel < 3; ++channel)
+                    records[k][channel] = skybox->coeffs[3 * k + channel];
+            skybox_coefficients = uploads.upload(std::as_bytes(std::span(records)), {records.size(), 4},
+                                                 DataType::Float32);
+            skybox_map = {};
+            if (!skybox->has_residual())
+                return;
+            const int width = std::clamp(skybox->res_width, 512, 2048);
+            const int height = std::clamp(skybox->res_height * 2, 256, 1024);
+            constexpr float kPi = 3.14159265358979323846f;
+            std::vector<float> rgba(static_cast<std::size_t>(width) * height * 4);
+            for (int y = 0; y < height; ++y) {
+                const float lat = (0.5f - (static_cast<float>(y) + 0.5f) / static_cast<float>(height)) * kPi;
+                for (int x = 0; x < width; ++x) {
+                    const float lon = ((static_cast<float>(x) + 0.5f) / static_cast<float>(width) - 0.5f) * 2.0f * kPi;
+                    const auto rgb = lfs::core::eval_skybox_sh_rgb(*skybox, std::sin(lon) * std::cos(lat),
+                                                                   std::sin(lat), -std::cos(lon) * std::cos(lat));
+                    float* const pixel = &rgba[(static_cast<std::size_t>(y) * width + x) * 4];
+                    std::copy_n(rgb.begin(), 3, pixel);
+                    pixel[3] = 1.0f;
+                }
+            }
+            skybox_map = uploadEnvironment(rgba, width, height);
         }
 
         bool drawEnvironment(Tensor& destination, const ViewportFrameDesc& desc, const FramebufferRect rect) {
             const auto& environment = desc.environment;
-            if (!environment.enabled || (!environment.map_path || environment.map_path->empty()))
+            const bool learned = environment.skybox_sh != nullptr;
+            if (!environment.enabled || (!learned && (!environment.map_path || environment.map_path->empty())))
                 return false;
-            const Tensor* map = environmentMap(*environment.map_path);
-            if (!map)
-                return false;
+            const Tensor* map = nullptr;
+            if (learned) {
+                updateSkybox(environment.skybox_sh);
+                map = skybox_map.is_valid() ? &skybox_map : nullptr;
+            } else {
+                map = environmentMap(*environment.map_path);
+                if (!map)
+                    return false;
+            }
             auto& draw = addOverlay("environmentVertex", "environmentFragment", rect, desc, false);
-            draw.texture = std::make_shared<Tensor>(*map);
             draw.vertex_count = 6;
-            const glm::mat4 rotation(environment.camera_to_world);
+            const glm::mat4 rotation(learned ? computeSkyboxEffectiveRotation(environment.skybox_world_to_data,
+                                                                              environment.rotation_radians,
+                                                                              environment.camera_to_world)
+                                             : environment.camera_to_world);
             std::memcpy(draw.parameters.view.data(), &rotation[0][0], sizeof(draw.parameters.view));
-            draw.parameters.projection = array(environment.intrinsics);
+            draw.parameters.projection = environment.orthographic
+                                             ? std::array{environment.ortho_shear.x, environment.ortho_shear.y, 0.0f, 0.0f}
+                                             : array(environment.intrinsics);
             draw.parameters.panel = {environment.viewport_size.x, environment.viewport_size.y,
-                                     environment.exposure, environment.rotation_radians};
-            draw.parameters.effects = {environment.equirectangular_view ? 1.0f : 0.0f, 0, 0, 0};
-            draw.parameters.sizes[0] = static_cast<std::uint32_t>(map->size(1));
-            draw.parameters.sizes[1] = static_cast<std::uint32_t>(map->size(0));
+                                     environment.exposure, learned ? 0.0f : environment.rotation_radians};
+            draw.parameters.effects = {environment.equirectangular_view ? 1.0f : 0.0f,
+                                       environment.orthographic ? 1.0f : 0.0f, learned ? 1.0f : 0.0f, 0};
+            if (learned) {
+                draw.instances = skybox_coefficients;
+                draw.parameters.flags[0] = static_cast<std::uint32_t>(
+                    std::clamp(environment.skybox_sh->degree, 0, lfs::core::kSkyboxShMaxDegree));
+            }
+            if (map) {
+                draw.texture = std::make_shared<Tensor>(*map);
+                draw.parameters.sizes[0] = static_cast<std::uint32_t>(map->size(1));
+                draw.parameters.sizes[1] = static_cast<std::uint32_t>(map->size(0));
+            }
             flushOverlays(destination);
             return true;
         }
@@ -784,7 +856,10 @@ namespace lfs::vis {
             const auto& world_textures = desc.frustum_overlay_data
                                              ? desc.frustum_overlay_data->textured_overlays
                                              : desc.textured_overlays;
-            addTextured(world_textures, rect, desc, true);
+            const auto& world_texture_vertices = desc.frustum_overlay_data
+                                                     ? desc.frustum_overlay_data->textured_mesh_vertices
+                                                     : desc.textured_mesh_vertices;
+            addTextured(world_textures, world_texture_vertices, rect, desc, true);
             addTriangles({overlay_data, base_count}, rect, desc);
             addShapes(desc.shape_overlay_triangles, rect, desc, true);
             addFrusta(desc);
@@ -793,7 +868,7 @@ namespace lfs::vis {
             drawGrids(*destination, desc);
             vignette(*destination, desc);
             addShapes(desc.ui_shape_overlay_triangles, rect, desc, false);
-            addTextured(desc.ui_textured_overlays, rect, desc, false);
+            addTextured(desc.ui_textured_overlays, {}, rect, desc, false);
             if (post_count > 0)
                 addTriangles({overlay_data + base_count, post_count}, rect, desc);
             flushOverlays(*destination);
@@ -849,12 +924,16 @@ namespace lfs::vis {
         desc.scene_image_size = view.vulkan_viewport_image_size_;
         desc.scene_image_alloc_size = view.vulkan_viewport_image_alloc_size_;
         desc.scene_image_flip_y = view.vulkan_viewport_image_flip_y_;
-        desc.depth_blit = {.depth = view.viewport_depth_image_};
+        desc.depth_blit = {.depth = view.viewport_depth_image_,
+                           .near_plane = view.viewport_depth_projection_.near_plane,
+                           .far_plane = view.viewport_depth_projection_.far_plane,
+                           .orthographic = view.viewport_depth_projection_.orthographic};
         desc.environment = view.viewport_environment_;
         desc.split_view = view.split_view_;
         desc.mesh_view_projection = view.viewport_meshes_.view_projection;
         desc.mesh_camera_position = view.viewport_meshes_.camera_position;
         desc.mesh_camera_backward = view.viewport_meshes_.camera_backward;
+        desc.mesh_orthographic = view.viewport_meshes_.orthographic;
         desc.mesh_depth_view = view.viewport_meshes_.depth_view;
         desc.mesh_depth_view_min = view.viewport_meshes_.depth_view_min;
         desc.mesh_depth_view_max = view.viewport_meshes_.depth_view_max;
@@ -874,11 +953,39 @@ namespace lfs::vis {
 
     void prepareViewportReference(GraphicsContext&, ViewRenderState&, bool, bool) {}
     void clearViewportReference(ViewRenderState&) {}
+    void retireViewportReference(ViewRenderState&) {}
+    void trimViewportReference(ViewRenderState&, GraphicsContext&) {}
+    void publishViewportReference(ViewRenderState&, const ViewportFrameResult&, bool) {}
     void shutdownViewportReference(ViewRenderState&, GraphicsContext*) {}
     std::size_t viewportReferenceFramesInFlight(GraphicsContext&) { return 3; }
     std::size_t viewportReferenceMemoryBytes(GraphicsContext&, std::size_t, std::size_t) {
         return 0;
     }
+
+    // Camera effects are drawn by the Vulkan viewport only.
+    struct OffscreenViewportRenderer::Impl {};
+    namespace {
+        lfs::Error offscreenUnsupported() {
+            return lfs::make_error({
+                .code = lfs::ErrorCode::Unsupported,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = "Offscreen viewport rendering failed",
+                .detail = "This viewport cannot compose camera effects",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+    } // namespace
+    OffscreenViewportRenderer::OffscreenViewportRenderer(GraphicsContext&) {}
+    OffscreenViewportRenderer::~OffscreenViewportRenderer() = default;
+    bool OffscreenViewportRenderer::supported(bool) const { return false; }
+    lfs::Status OffscreenViewportRenderer::checkSize(glm::ivec2, std::uint64_t, bool) const {
+        return lfs::Status::failure(offscreenUnsupported());
+    }
+    lfs::Result<ViewRenderState*> OffscreenViewportRenderer::begin() { return offscreenUnsupported(); }
+    lfs::Result<WindowCapture> OffscreenViewportRenderer::compose(const ViewportFrameResult&, const ViewportFrameDesc&, bool) {
+        return offscreenUnsupported();
+    }
+    void OffscreenViewportRenderer::release() {}
 
     std::unique_ptr<ViewportReferenceRenderer> createViewportReferenceRenderer(
         GraphicsContext&, std::shared_ptr<ViewportReferenceResources>& resources) {

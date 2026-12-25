@@ -3,12 +3,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "input/input_controller.hpp"
+#include "core/camera_views.hpp"
 #include "core/collision.hpp"
+#include "core/editor_context.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
+#include "core/slam_capture_path.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/training_manager.hpp"
@@ -36,8 +40,11 @@
 #include "operator/operator_id.hpp"
 #include "operator/operator_registry.hpp"
 #include "operator/ops/depth_window_ops.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "python/python_runtime.hpp"
+#include "python/runner.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/frame_contract.hpp"
 #include "rendering/gt_comparison_geometry.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_request_builder.hpp"
@@ -47,6 +54,7 @@
 #include "tools/selection_tool.hpp"
 #include "tools/tool_base.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/panel_registry.hpp"
 #include "visualizer/gui_capabilities.hpp"
@@ -70,6 +78,8 @@ namespace lfs::vis {
 
     namespace {
         constexpr float kWasdShiftSpeedBonus = 20.0f;
+        // Walk speed is a pace, so Shift scales it like the gamepad Fast button.
+        constexpr float kWalkShiftSpeedMultiplier = 1.6f;
         constexpr double kCameraContextMenuDragThreshold = 4.0;
         constexpr double kCameraFrustumClickThreshold = 5.0;
         constexpr int kDepthWindowModifiers = input::KEYMOD_SHIFT | input::KEYMOD_ALT;
@@ -114,7 +124,8 @@ namespace lfs::vis {
         // and other geometry fall back to the full node bounds.
         void expandNodeWorldBounds(const core::Scene& scene, const core::SceneNode& node,
                                    glm::vec3& world_min, glm::vec3& world_max,
-                                   bool use_percentile = false) {
+                                   bool use_percentile = false,
+                                   const glm::mat4& preview_transform = glm::mat4(1.0f)) {
             glm::vec3 local_min{0.0f}, local_max{0.0f};
             bool have_local = false;
             if (use_percentile) {
@@ -126,7 +137,7 @@ namespace lfs::vis {
             if (!have_local && !scene.getNodeBounds(node.id, local_min, local_max))
                 return;
 
-            const glm::mat4 world_xform = scene_coords::nodeVisualizerWorldTransform(scene, node.id);
+            const glm::mat4 world_xform = preview_transform * scene_coords::nodeVisualizerWorldTransform(scene, node.id);
             for (int i = 0; i < 8; ++i) {
                 const glm::vec3 corner(
                     (i & 1) ? local_max.x : local_min.x,
@@ -212,9 +223,14 @@ namespace lfs::vis {
                 ((modal_id == op::to_string(op::BuiltinOp::SelectionStroke) ||
                   modal_id == op::to_string(op::BuiltinOp::CropPolygonDraw)) &&
                  isSelectionModalAction(action)) ||
-                ((modal_id == op::to_string(op::BuiltinOp::AlignPickPoint) ||
+                (((modal_id == op::to_string(op::BuiltinOp::AlignPickPoint) || modal_id == op::to_string(op::BuiltinOp::ModelAlignment)) ||
                   modal_id == op::to_string(op::BuiltinOp::ScaleDistancePickPoint)) &&
-                 isAlignModalAction(action));
+                 isAlignModalAction(action)) ||
+                (modal_id == op::to_string(op::BuiltinOp::ModelAlignment) &&
+                 (action == input::Action::UNDO || action == input::Action::REDO ||
+                  action == input::Action::ALIGN_PREVIOUS_PAIR || action == input::Action::ALIGN_NEXT_PAIR)) ||
+                (modal_id == op::to_string(op::BuiltinOp::ModelAlignment) &&
+                 op::ModelAlignmentOperator::blocksSceneAction(action));
             if (!accepted) {
                 return false;
             }
@@ -431,6 +447,8 @@ namespace lfs::vis {
                 return false;
             }
 
+            if (op::operators().isModal(op::BuiltinOp::ModelAlignment))
+                return true;
             lfs::core::events::tools::SetToolbarTool{.tool_mode = static_cast<int>(*tool)}.emit();
             (void)applySelectionModeShortcut(action, gui);
             if (auto* const viewer = lfs::python::get_visualizer()) {
@@ -466,47 +484,178 @@ namespace lfs::vis {
             }
         }
 
-        void resetViewportToHome(Viewport& target_viewport, lfs::vis::RenderingManager* rendering,
-                                 const ViewId view) {
+        // Projection of one 3D view.
+        struct ViewProjection {
+            bool orthographic = false;
+            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+        };
+
+        [[nodiscard]] ViewProjection viewProjection(const RenderingManager* const rendering, const ViewId view) {
+            const auto settings = rendering ? rendering->trySettingsForView(view) : std::nullopt;
+            return settings ? ViewProjection{settings->orthographic, settings->focal_length_mm, settings->ortho_scale}
+                            : ViewProjection{};
+        }
+
+        // Stored orthographic scales are on-screen pixels per world unit at the height of the
+        // 3D view, which the panels of a split view share. A region measured in other pixels
+        // needs the scale of its own pixels.
+        [[nodiscard]] int viewReferenceHeight(ViewTargets& views, const Viewport& panel_viewport) {
+            const auto target = views.findView(views.viewId(panel_viewport));
+            return target.valid() ? target.viewport->windowSize.y : panel_viewport.windowSize.y;
+        }
+
+        [[nodiscard]] float panelOrthoScale(const Viewport& panel_viewport, const int reference_height,
+                                            const float settings_scale, const float region_height) {
+            return panel_viewport.rasterOrthoScale(
+                settings_scale, static_cast<int>(region_height), static_cast<float>(reference_height));
+        }
+
+        void updatePanProjection(Viewport& target, const int reference_height, const float height,
+                                 const ViewProjection& projection) {
+            std::optional<float> scale;
+            if (projection.orthographic)
+                scale = panelOrthoScale(target, reference_height, projection.ortho_scale, height);
+            target.camera.setPanProjection(height, projection.focal_length_mm, scale);
+        }
+
+        // Distance at which a perspective camera of this lens shows what the orthographic
+        // panel shows. Speeds tuned as a fraction of the working distance use it, so they
+        // follow the visible world extent instead of the pivot distance.
+        [[nodiscard]] float orthoEquivalentDistance(const float focal_length_mm, const int reference_height,
+                                                    const float ortho_scale) {
+            const float half_tan_fov = std::tan(glm::radians(lfs::rendering::focalLengthToVFov(focal_length_mm)) * 0.5f);
+            const float extent = static_cast<float>(std::max(reference_height, 1)) /
+                                 lfs::rendering::sanitizeOrthoScale(ortho_scale);
+            return half_tan_fov > 0.0f ? extent / (2.0f * half_tan_fov) : extent;
+        }
+
+        // Writes an orthographic zoom where the renderer reads it for this panel: the
+        // panel's own override when it is the right panel or already carries one, and
+        // the settings of the 3D view for its own camera.
+        void applyPanelOrthoScale(RenderingManager& rendering, ViewTargets& views, Viewport& target_viewport,
+                                  const float scale) {
+            if (!lfs::rendering::isValidOrthoScale(scale))
+                return;
+            const ViewId view = views.viewId(target_viewport);
+            const bool primary = views.findView(view).viewport == &target_viewport;
+            if (!primary || target_viewport.ortho_scale_override)
+                target_viewport.ortho_scale_override = scale;
+            if (primary)
+                rendering.editViewSettings(view, [scale](ViewSettings& settings) { settings.ortho_scale = scale; });
+        }
+
+        // On-screen size of the panel a viewport is drawn in, in the pixels its
+        // orthographic scale refers to.
+        [[nodiscard]] glm::ivec2 panelReferenceSize(const RenderingManager& rendering, ViewTargets& views,
+                                                    const Viewport& panel_viewport) {
+            const auto target = views.findView(views.viewId(panel_viewport));
+            if (!target.valid())
+                return glm::max(panel_viewport.windowSize, glm::ivec2(1));
+            const glm::ivec2 reference = glm::max(target.viewport->windowSize, glm::ivec2(1));
+            if (target.size.x <= 0.0f || target.size.y <= 0.0f)
+                return reference;
+            const auto panel = &panel_viewport == target.viewport ? SplitViewPanelId::Left : SplitViewPanelId::Right;
+            const auto info = rendering.resolveViewerPanel(
+                target.id, std::as_const(*target.viewport), target.pos, target.size, std::nullopt, panel);
+            if (!info || !info->valid())
+                return reference;
+            const float to_reference = static_cast<float>(reference.y) / info->height;
+            return {std::max(static_cast<int>(std::lround(info->width * to_reference)), 1), reference.y};
+        }
+
+        // Frames world bounds in a panel. A parallel projection keeps its size when the
+        // camera moves back, so an orthographic panel is fitted by zoom.
+        void frameBoundsInPanel(ViewTargets& views, Viewport& panel_viewport,
+                                const glm::vec3& bounds_min, const glm::vec3& bounds_max) {
+            auto* const rendering = services().renderingOrNull();
+            if (!rendering) {
+                panel_viewport.camera.focusOnBounds(bounds_min, bounds_max);
+                return;
+            }
+            const auto projection = viewProjection(rendering, views.viewId(panel_viewport));
+            if (projection.orthographic) {
+                const auto panel_size = panelReferenceSize(*rendering, views, panel_viewport);
+                if (const auto scale = panel_viewport.camera.focusOnBoundsOrthographic(bounds_min, bounds_max, panel_size)) {
+                    applyPanelOrthoScale(*rendering, views, panel_viewport, *scale);
+                    return;
+                }
+            }
+            panel_viewport.camera.focusOnBounds(bounds_min, bounds_max, projection.focal_length_mm);
+        }
+
+        // Scale at which a perspective camera of this lens shows the plane at view_depth
+        // the way the orthographic panel would.
+        [[nodiscard]] std::optional<float> orthoScaleAtViewDepth(const float focal_length_mm,
+                                                                 const int reference_height,
+                                                                 const float view_depth) {
+            constexpr float kMinDistance = 0.01f;
+            const float half_tan_fov = std::tan(glm::radians(lfs::rendering::focalLengthToVFov(focal_length_mm)) * 0.5f);
+            if (reference_height <= 0 || !(view_depth > kMinDistance) || !(half_tan_fov > 0.0f))
+                return std::nullopt;
+            const float scale = static_cast<float>(reference_height) / (2.0f * view_depth * half_tan_fov);
+            return lfs::rendering::isValidOrthoScale(scale) ? std::optional<float>(scale) : std::nullopt;
+        }
+
+        // World height the view shows, for a home saved in orthographic projection.
+        [[nodiscard]] std::optional<float> orthographicHomeExtent(ViewTargets& views, const Viewport& target_viewport) {
+            const auto projection = viewProjection(services().renderingOrNull(), views.viewId(target_viewport));
+            const int reference_height = viewReferenceHeight(views, target_viewport);
+            if (!projection.orthographic || reference_height <= 0)
+                return std::nullopt;
+            return static_cast<float>(reference_height) / target_viewport.effectiveOrthoScale(projection.ortho_scale);
+        }
+
+        void resetViewportToHome(ViewTargets& views, Viewport& target_viewport) {
+            auto* const rendering = services().renderingOrNull();
             target_viewport.camera.resetToHome();
             if (!rendering)
                 return;
 
-            const auto current = rendering->settingsForView(view);
-            if (!current.orthographic)
+            const auto projection = viewProjection(rendering, views.viewId(target_viewport));
+            if (!projection.orthographic)
                 return;
 
-            constexpr float kMinDistance = 0.01f;
-            constexpr float kDefaultScale = 100.0f;
-            const float distance = glm::length(target_viewport.camera.home_pivot - target_viewport.camera.home_t);
-            float scale = kDefaultScale;
-            if (target_viewport.windowSize.y > 0 && distance > kMinDistance) {
-                const float vfov = lfs::rendering::focalLengthToVFov(current.focal_length_mm);
-                const float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);
-                scale = std::clamp(static_cast<float>(target_viewport.windowSize.y) /
-                                       (2.0f * distance * half_tan_fov),
-                                   lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
+            // A home saved in orthographic projection carries its framing. Wheel zoom leaves
+            // the pose untouched, so an older home can only offer the lens-equivalent scale
+            // at its pivot distance.
+            const int reference_height = viewReferenceHeight(views, target_viewport);
+            float scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+            if (const auto extent = target_viewport.camera.home_ortho_extent_world; extent && reference_height > 0) {
+                scale = static_cast<float>(reference_height) / *extent;
+            } else if (const auto fitted = orthoScaleAtViewDepth(
+                           projection.focal_length_mm, reference_height,
+                           glm::length(target_viewport.camera.home_pivot - target_viewport.camera.home_t))) {
+                scale = std::clamp(*fitted, lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
             }
-
-            rendering->editViewSettings(view, [&](ViewSettings& settings) { settings.ortho_scale = scale; });
+            applyPanelOrthoScale(*rendering, views, target_viewport, scale);
         }
     } // namespace
 
     InputController* InputController::instance_ = nullptr;
 
-    Viewport* InputController::rememberedViewport(ViewId id) const {
-        if (id == kNoView || camera_view_epoch_ != views_.viewEpoch())
+    Viewport* InputController::rememberedViewport(const RememberedCamera& camera) const {
+        if (!camera.valid() || camera_view_epoch_ != views_.viewEpoch())
             return nullptr;
-        return views_.findView(id).viewport;
+        if (camera.secondary) {
+            auto* const rendering = services().renderingOrNull();
+            return rendering && rendering->isIndependentSplitViewActive(camera.view)
+                       ? &rendering->projectSecondaryViewport(camera.view)
+                       : nullptr;
+        }
+        return views_.findView(camera.view).viewport;
     }
 
-    ViewId InputController::rememberViewport(Viewport* camera) {
+    InputController::RememberedCamera InputController::rememberViewport(Viewport* camera) {
         if (camera_view_epoch_ != views_.viewEpoch()) {
-            drag_view_ = orbit_coast_view_ = pan_coast_view_ = wasd_momentum_view_ = kNoView;
-            gamepad_view_ = gamepad_motion_view_ = walk_view_ = kNoView;
+            drag_view_ = orbit_coast_view_ = pan_coast_view_ = wasd_momentum_view_ = {};
+            gamepad_view_ = gamepad_motion_view_ = walk_view_ = {};
             camera_view_epoch_ = views_.viewEpoch();
         }
-        return camera ? views_.viewId(*camera) : kNoView;
+        if (!camera)
+            return {};
+        const ViewId view = views_.viewId(*camera);
+        return {.view = view, .secondary = view != kNoView && views_.findView(view).viewport != camera};
     }
 
     InputController::InputController(SDL_Window* window, ViewTargets& views)
@@ -521,10 +670,9 @@ namespace lfs::vis {
         });
 
         dataset_load_completed_handler_id_ = state::DatasetLoadCompleted::when([this](const auto& e) {
-            if (e.success) {
-                auto* const rendering = services().renderingOrNull();
-                resetViewportToHome(viewport(), rendering, views_.viewId(viewport()));
-                if (rendering)
+            if (e.success && !e.preserve_view) {
+                resetViewportToHome(views_, viewport());
+                if (auto* const rendering = services().renderingOrNull())
                     rendering->markCameraCut(views_.viewId(viewport()));
                 publishCameraMove();
             }
@@ -541,6 +689,7 @@ namespace lfs::vis {
             clearWasdMomentumViewport();
         });
         scene_cleared_handler_id_ = state::SceneCleared::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -548,6 +697,7 @@ namespace lfs::vis {
             depth_range_initialized_ = false;
         });
         scene_loaded_handler_id_ = state::SceneLoaded::when([this](const auto&) {
+            setFocusPickPending(false);
             suspendGamepadNavigation();
             clearViewportDragState();
             clearWasdMomentumViewport();
@@ -822,19 +972,19 @@ namespace lfs::vis {
                 if (!report_failure)
                     return false;
                 const auto message = core::localizedCollisionError(error);
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                              .domain = lfs::ErrorDomain::App,
+                                              .severity = lfs::Severity::Warning,
+                                              .user_message = message,
+                                              .detail = error.what(),
+                                              .detection = LFS_SOURCE_SITE_CURRENT()})
+                                 .with_context("enter_walk", LFS_SOURCE_SITE_CURRENT()),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
                 if (walk_error != message) {
-                    lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-                        .error = lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
-                                                  .domain = lfs::ErrorDomain::App,
-                                                  .severity = lfs::Severity::Warning,
-                                                  .user_message = message,
-                                                  .detail = error.what(),
-                                                  .detection = LFS_SOURCE_SITE_CURRENT()})
-                                     .with_context("enter_walk", LFS_SOURCE_SITE_CURRENT()),
-                        .surface = lfs::ErrorSurface::Toast,
-                        .actions = {},
-                        .operation_id = lfs::OperationId::generate(),
-                    });
                     walk_error = message;
                     publish_viewport_toolbar_generation();
                 }
@@ -843,16 +993,20 @@ namespace lfs::vis {
             }
             walk_state_ = candidate;
             walk_view_ = rememberViewport(&navigation_viewport);
+            const auto delta = walk_state_.eye - camera.t;
             camera.t = walk_state_.eye;
+            camera.pivot += delta;
             camera.clearTransientMotion();
             walk_error.clear();
+            if (glm::dot(delta, delta) > 0.0f)
+                publishCameraMove(&navigation_viewport);
         }
         clearViewportDragState();
         pauseGamepadNavigation();
         const bool leaving_drone = camera_navigation_mode_ == CameraNavigationMode::Drone;
         camera_navigation_mode_ = mode;
         if (mode != CameraNavigationMode::Walk)
-            walk_view_ = kNoView;
+            walk_view_ = {};
         // The pivot is left untouched: orbit modes work with any pivot and FPV
         // re-seeds it on every look drag, so switching modes must not discard a
         // user-set pivot.
@@ -862,7 +1016,7 @@ namespace lfs::vis {
                 wasdMomentumViewport()->camera.finishDrone();
                 publishCameraMove(wasdMomentumViewport());
                 finished_viewport = wasdMomentumViewport();
-                wasd_momentum_view_ = kNoView;
+                wasd_momentum_view_ = {};
             }
             auto& keyboard_viewport = navigation_viewport;
             if (&keyboard_viewport != finished_viewport) {
@@ -890,8 +1044,8 @@ namespace lfs::vis {
         pauseGamepadNavigation();
         clearViewportDragState();
         clearWasdMomentumViewport();
-        orbit_coast_view_ = kNoView;
-        pan_coast_view_ = kNoView;
+        orbit_coast_view_ = {};
+        pan_coast_view_ = {};
         views_.forEachView([&](const ViewTarget view) {
             if (!view.valid())
                 return;
@@ -909,15 +1063,34 @@ namespace lfs::vis {
 
     void InputController::applyNavigationSpeedPreferences(const float zoom_speed,
                                                           const float navigation_speed) {
-        viewport().camera.setZoomSpeed(zoom_speed);
-        viewport().camera.setWasdSpeed(navigation_speed);
+        auto& camera = viewport().camera;
+        const float prev_zoom_speed = camera.getZoomSpeed();
+        const float prev_wasd_speed = camera.getWasdSpeed();
+        camera.setZoomSpeed(zoom_speed);
+        camera.setWasdSpeed(navigation_speed);
         if (viewer_) {
             if (auto* const rendering = viewer_->getRenderingManager()) {
             }
         }
+        const float new_wasd_speed = camera.getWasdSpeed();
+        if (std::abs(new_wasd_speed - prev_wasd_speed) > 1e-6f) {
+            ui::SpeedChanged{
+                .current_speed = new_wasd_speed,
+                .max_speed = camera.getMaxWasdSpeed()}
+                .emit();
+        }
+        const float new_zoom_speed = camera.getZoomSpeed();
+        if (std::abs(new_zoom_speed - prev_zoom_speed) > 1e-6f) {
+            ui::ZoomSpeedChanged{
+                .zoom_speed = new_zoom_speed,
+                .max_zoom_speed = camera.getMaxZoomSpeed()}
+                .emit();
+        }
     }
 
     void InputController::onWindowFocusLost() {
+        setFocusPickPending(false);
+        focus_pick_consumed_press_ = false;
         pauseGamepadNavigation();
         op::operators().cancelModalOperator();
         op::clearDepthWindowHover();
@@ -1001,13 +1174,56 @@ namespace lfs::vis {
         const auto divider = rendering->getSplitDividerScreenX(target.id, target.pos, target.size);
         if (!divider)
             return false;
+        // The grab area ends below the controls at the top of the view, so they stay clickable.
         const auto content = rendering->getContentBounds(target.id, glm::ivec2(target.size));
+        const float top_clearance =
+            services().guiOrNull() ? services().guiOrNull()->splitDividerTopClearance(target.id) : 0.0f;
         return x >= target.pos.x + content.x && x < target.pos.x + content.x + content.width &&
-               y >= target.pos.y + content.y && y < target.pos.y + content.y + content.height &&
+               y >= target.pos.y + std::max(content.y, top_clearance) &&
+               y < target.pos.y + content.y + content.height &&
                std::abs(x - *divider) < 12.0f;
     }
 
+    namespace {
+        bool canPickFocusPoint(const bool vr_viewing) {
+            const auto* const rendering = services().renderingOrNull();
+            const auto* const scene = services().sceneOrNull();
+            return !vr_viewing && !op::operators().hasModalOperator() &&
+                   rendering && scene &&
+                   RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene);
+        }
+    } // namespace
+
+    void InputController::setFocusPickPending(const bool pending) {
+        if (std::exchange(focus_pick_pending_, pending) != pending)
+            publishFocusDisplayChange();
+    }
+
+    void InputController::publishFocusDisplayChange() {
+        auto& generation = app_store().viewport_focus_generation;
+        generation.set(generation.get() + 1);
+    }
+
+    void InputController::updateLockedFocusDisplay() {
+        const auto view = viewport().getViewMatrix();
+        if (std::exchange(last_focus_view_, view) == view)
+            return;
+        if (const auto* rendering = services().renderingOrNull()) {
+            const auto settings = rendering->getSettings();
+            if (settings.focus_point_locked &&
+                RenderingManager::viewportDepthOfFieldActive(settings, services().sceneOrNull()))
+                publishFocusDisplayChange();
+        }
+    }
+
     // Core handlers
+    bool InputController::beginFocusPick() {
+        setFocusPickPending(canPickFocusPoint(vr_viewing_));
+        if (focus_pick_pending_)
+            services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+        return focus_pick_pending_;
+    }
+
     void InputController::handleMouseButton(int button, int action, double x, double y) {
         if (vr_viewing_)
             return;
@@ -1034,6 +1250,59 @@ namespace lfs::vis {
                  button, action, x, y, static_cast<int>(drag_mode_));
         auto* gui = services().guiOrNull();
         const bool is_left_button = button == static_cast<int>(input::AppMouseButton::LEFT);
+        if (is_left_button && action == input::ACTION_RELEASE && std::exchange(focus_pick_consumed_press_, false))
+            return;
+        if (focus_pick_pending_ && is_left_button && action == input::ACTION_PRESS &&
+            input_router_ && input_router_->pointerTarget(x, y) == input::InputTarget::Viewport &&
+            isInViewport(x, y) && canPickFocusPoint(vr_viewing_)) {
+            auto* const rendering = services().renderingOrNull();
+            auto* const scene = services().sceneOrNull();
+            focus_pick_consumed_press_ = true;
+            auto point = scene->hasVisibleSplatModelForRendering()
+                             ? unprojectScreenPoint(x, y, std::numeric_limits<float>::quiet_NaN(), true)
+                             : glm::vec3(Viewport::INVALID_WORLD_POS);
+            if (rendering->hasVulkanMeshItems()) {
+                // Both candidates lie on the pixel's ray; the nearer one along it is visible.
+                auto [origin, direction] = computePickRay(x, y);
+                const auto interaction = resolvePanelInteraction(x, y);
+                const auto panel_id = interaction ? interaction->panel : SplitViewPanelId::Left;
+                const auto panel_scope = rendering->resolvePanelRayPickScope(
+                    scene->getScene(), panel_id, interaction ? interaction->view : kNoView);
+                const auto settings = interaction ? rendering->settingsForView(interaction->view) : rendering->getSettings();
+                const auto& pick_camera = (interaction ? *interaction->viewport : viewport()).camera;
+                if (settings.orthographic) {
+                    glm::vec3 mesh_min(0.0f), mesh_max(0.0f);
+                    if (scene->computeVisibleMeshWorldBounds(mesh_min, mesh_max, true, panel_scope)) {
+                        origin -= direction * lfs::rendering::orthographicEyeSetback(
+                                                  lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                            .translation = pick_camera.t},
+                                                  mesh_min, mesh_max, nullptr);
+                    }
+                }
+                const SceneManager::RayClipBounds clip_bounds{
+                    .camera_position = pick_camera.t,
+                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                  settings.depth_clip_far),
+                };
+                if (const auto mesh = scene->pickMeshPointByRay(origin, direction, true, panel_scope, clip_bounds);
+                    mesh && (!Viewport::isValidWorldPosition(point) ||
+                             glm::dot(direction, *mesh - origin) < glm::dot(direction, point - origin))) {
+                    point = *mesh;
+                }
+            }
+            if (Viewport::isValidWorldPosition(point)) {
+                auto settings = rendering->getSettings();
+                settings.focus_point_locked = true;
+                settings.focus_point = point;
+                rendering->updateSettings(settings, DirtyFlag::OVERLAY);
+                setFocusPickPending(false);
+                if (viewer_)
+                    viewer_->projectMarkSessionChapterCommitted("VIEW");
+            }
+            return;
+        }
         // A left release ends a value drag wherever the hidden pointer is.
         if (action == input::ACTION_RELEASE && is_left_button)
             endValueDrag();
@@ -1198,6 +1467,7 @@ namespace lfs::vis {
 
         if (is_left_button &&
             action == input::ACTION_PRESS &&
+            !over_gui && !over_gui_hover &&
             isInViewport(x, y) &&
             isNearSplitter(x, y)) {
             if (auto* const rendering = services().renderingOrNull()) {
@@ -1214,6 +1484,11 @@ namespace lfs::vis {
         if (!over_gui &&
             is_left_button &&
             action == input::ACTION_PRESS) {
+            // While models are aligned, keys and the gamepad follow the pressed panel.
+            if (op::modelAlignmentSession()) {
+                if (const auto interaction = resolvePanelInteraction(x, y))
+                    focusSplitPanel(interaction->view, interaction->panel);
+            }
 
             // Check for double-click on camera frustum
             auto now = std::chrono::steady_clock::now();
@@ -1293,7 +1568,7 @@ namespace lfs::vis {
         const auto double_click_action = is_general_double_click
                                              ? bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, true)
                                              : input::Action::NONE;
-        const auto drag_action = bindings_.getActionForDrag(tool_mode, mouse_btn, mods, held_keys_);
+        const auto drag_action = dragActionForPointer(mouse_btn, mods);
         const auto single_click_action = bindings_.getActionForMouseButton(tool_mode, mouse_btn, mods, false);
         auto bound_action = double_click_action;
         if (bound_action == input::Action::NONE) {
@@ -1390,9 +1665,9 @@ namespace lfs::vis {
                         drag_button_ = button;
                         gt_image_pan_start_mouse_ = {x, y};
                         gt_image_pan_started_while_loading_ =
-                            !rendering->isGTComparisonActualSizeActive(drag_view_);
+                            !rendering->isGTComparisonActualSizeActive(drag_view_.view);
                         gt_image_pan_start_origin_ =
-                            rendering->getGTComparisonCropOrigin(drag_view_);
+                            rendering->getGTComparisonCropOrigin(drag_view_.view);
                         // WindowManager already routes framebuffer-space mouse positions.
                         break;
                     }
@@ -1424,6 +1699,7 @@ namespace lfs::vis {
                     interaction->viewport->camera.finishGlide();
                     interaction->viewport->camera.initScreenPos(glm::vec2(x, y));
                     drag_view_ = rememberViewport(interaction->viewport);
+                    focusSplitPanel(interaction->view, interaction->panel);
 
                     if (camera_navigation_mode_ == CameraNavigationMode::FPV ||
                         camera_navigation_mode_ == CameraNavigationMode::Walk ||
@@ -1638,7 +1914,7 @@ namespace lfs::vis {
                 drag_button_ = -1;
                 was_dragging = true;
             }
-            drag_view_ = kNoView;
+            drag_view_ = {};
 
             if (was_dragging) {
                 auto* const moved_viewport = released_viewport ? released_viewport : &viewport();
@@ -1693,8 +1969,67 @@ namespace lfs::vis {
 
                         if (drag_dist < CLICK_THRESHOLD_PX && point_pick_enabled) {
                             // Point pick via ray-AABB intersection
-                            const auto [ray_origin, ray_dir] = computePickRay(x, y);
-                            const std::string picked = scene_manager->pickNodeByRay(ray_origin, ray_dir);
+                            auto [ray_origin, ray_dir] = computePickRay(x, y);
+                            std::optional<RayPickScope> panel_scope;
+                            std::optional<SceneManager::RayClipBounds> clip_bounds;
+                            if (const auto* const rendering = services().renderingOrNull()) {
+                                const auto settings = rendering->getSettings();
+                                const auto view = views_.activeView();
+                                const auto& pick_camera =
+                                    (node_rect_panel_ == SplitViewPanelId::Right &&
+                                             rendering->isIndependentSplitViewActive(view.id)
+                                         ? std::as_const(rendering->projectSecondaryViewport(view.id))
+                                         : std::as_const(*view.viewport))
+                                        .camera;
+                                panel_scope = rendering->resolvePanelRayPickScope(
+                                    scene_manager->getScene(), node_rect_panel_);
+                                clip_bounds = SceneManager::RayClipBounds{
+                                    .camera_position = pick_camera.t,
+                                    .camera_forward = lfs::rendering::cameraForward(pick_camera.R),
+                                    .near_clip = lfs::rendering::defaultNearPlane(settings.orthographic),
+                                    .far_clip = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                                  settings.depth_clip_far),
+                                };
+                                if (settings.orthographic) {
+                                    // An orthographic view also draws splats at and behind the eye
+                                    // plane. The ray test only looks forward, so start it behind them.
+                                    glm::vec3 scene_min(0.0f), scene_max(0.0f);
+                                    bool has_bounds = computeWholeSceneBounds(scene_min, scene_max);
+                                    if (panel_scope && !panel_scope->transform_overrides.empty()) {
+                                        const auto& scene = scene_manager->getScene();
+                                        for (const auto& [override_id, _] : panel_scope->transform_overrides) {
+                                            glm::vec3 local_min(0.0f), local_max(0.0f);
+                                            if (!scene.getNodeBounds(override_id, local_min, local_max)) {
+                                                continue;
+                                            }
+                                            const glm::mat4 world = panel_scope->applyTransformOverride(
+                                                override_id, scene_coords::nodeVisualizerWorldTransform(scene, override_id));
+                                            for (int corner = 0; corner < 8; ++corner) {
+                                                const glm::vec3 local{
+                                                    (corner & 1) ? local_max.x : local_min.x,
+                                                    (corner & 2) ? local_max.y : local_min.y,
+                                                    (corner & 4) ? local_max.z : local_min.z};
+                                                const glm::vec3 p = glm::vec3(world * glm::vec4(local, 1.0f));
+                                                if (!has_bounds) {
+                                                    scene_min = scene_max = p;
+                                                    has_bounds = true;
+                                                } else {
+                                                    scene_min = glm::min(scene_min, p);
+                                                    scene_max = glm::max(scene_max, p);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (has_bounds) {
+                                        ray_origin -= ray_dir * lfs::rendering::orthographicEyeSetback(
+                                                                    lfs::rendering::FrameView{.rotation = pick_camera.R,
+                                                                                              .translation = pick_camera.t},
+                                                                    scene_min, scene_max, nullptr);
+                                    }
+                                }
+                            }
+                            const std::string picked = scene_manager->pickNodeByRay(
+                                ray_origin, ray_dir, panel_scope, clip_bounds);
                             if (!picked.empty()) {
                                 const auto* const picked_node = scene_manager->getScene().getNode(picked);
                                 const bool ctrl_held =
@@ -1732,17 +2067,25 @@ namespace lfs::vis {
                                 std::max(node_rect_start_.y, node_rect_end_.y) - vp_offset.y);
 
                             Viewport pick_viewport = viewport();
+                            ViewProjection pick_projection;
                             if (auto* const rendering = services().renderingOrNull()) {
                                 pick_viewport = viewport();
+                                pick_projection = viewProjection(rendering, views_.activeView().id);
                             }
                             pick_viewport.windowSize = glm::ivec2(
                                 std::max(static_cast<int>(panel_width), 1),
                                 std::max(static_cast<int>(viewport_bounds_.height), 1));
 
+                            // The rectangle is tested against the projection the panel is drawn
+                            // with: its lens, or its orthographic zoom.
                             const std::vector<std::string> picked_nodes = scene_manager->pickNodesInScreenRect(
                                 rect_min, rect_max,
                                 pick_viewport.getViewMatrix(),
-                                pick_viewport.getProjectionMatrix(),
+                                pick_viewport.getProjectionMatrix(
+                                    pick_projection.focal_length_mm,
+                                    pick_projection.orthographic,
+                                    panelOrthoScale(pick_viewport, viewport().windowSize.y, pick_projection.ortho_scale,
+                                                    viewport_bounds_.height)),
                                 pick_viewport.windowSize);
 
                             // Modifier-driven selection mode, mirroring the
@@ -1774,7 +2117,7 @@ namespace lfs::vis {
     void InputController::handleMouseMove(double x, double y, const std::optional<glm::dvec2> motion) {
         if (vr_viewing_)
             return;
-        if (drag_view_ != kNoView && !dragViewport())
+        if (drag_view_.valid() && !dragViewport())
             clearViewportDragState();
         hover_pos_ = {x, y};
         if (glm::length(glm::dvec2(x, y) - gamepad_press_pos_) >= 4.0)
@@ -1892,6 +2235,7 @@ namespace lfs::vis {
         const bool over_transform_gizmo = isTransformGizmoOverOrUsing();
         const bool over_splitter =
             drag_mode_ == DragMode::None &&
+            !over_gui && !over_gui_hover &&
             isInViewport(x, y) &&
             isNearSplitter(x, y);
 
@@ -1937,12 +2281,13 @@ namespace lfs::vis {
             !pending_camera_context_menu_.released &&
             isMouseButtonPressed(static_cast<int>(input::AppMouseButton::RIGHT)) &&
             glm::length(current_pos - pending_camera_context_menu_.press_pos) >= kCameraContextMenuDragThreshold) {
+            const auto press_pos = pending_camera_context_menu_.press_pos;
             const auto interaction = pending_camera_context_menu_.interaction;
             clearSelectedCameraContextMenuGesture();
             if (interaction.valid()) {
                 beginPanDrag(interaction,
                              static_cast<int>(input::AppMouseButton::RIGHT),
-                             x, y);
+                             press_pos.x, press_pos.y);
             }
         }
 
@@ -2013,8 +2358,10 @@ namespace lfs::vis {
         }
 
         if (over_splitter) {
-            SDL_SetCursor(resize_cursor_);
-            current_cursor_ = CursorType::Resize;
+            if (current_cursor_ != CursorType::Resize) {
+                SDL_SetCursor(resize_cursor_);
+                current_cursor_ = CursorType::Resize;
+            }
         } else if (current_cursor_ == CursorType::Resize ||
                    current_cursor_ == CursorType::DepthWindow) {
             SDL_SetCursor(SDL_GetDefaultCursor());
@@ -2054,10 +2401,10 @@ namespace lfs::vis {
                     const auto drag = detail::roundedPhysicalDrag(
                         current_pos - gt_image_pan_start_mouse_);
                     if (gt_image_pan_started_while_loading_) {
-                        rendering->setGTComparisonCropOffsetFromCenter(-drag, drag_view_);
+                        rendering->setGTComparisonCropOffsetFromCenter(-drag, drag_view_.view);
                     } else {
                         rendering->setGTComparisonCropOrigin(
-                            gt_image_pan_start_origin_ - drag, drag_view_);
+                            gt_image_pan_start_origin_ - drag, drag_view_.view);
                     }
                 }
                 return;
@@ -2067,6 +2414,14 @@ namespace lfs::vis {
             switch (drag_mode_) {
             case DragMode::Pan: {
                 const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
+                auto* const rendering = services().renderingOrNull();
+                const auto view = views_.findView(views_.viewId(*target_viewport));
+                const auto settings = rendering ? rendering->trySettingsForView(view.id) : std::nullopt;
+                float height = view.valid() ? view.size.y : viewport_bounds_.height;
+                if (settings && settings->split_view_mode == SplitViewMode::GTComparison)
+                    height = rendering->getContentBounds(view.id, glm::ivec2(view.size)).height;
+                updatePanProjection(*target_viewport, viewReferenceHeight(views_, *target_viewport), height,
+                                    viewProjection(rendering, view.id));
                 target_viewport->camera.panDrag(pos, current_time);
                 pan_coast_view_ = rememberViewport(target_viewport);
                 break;
@@ -2137,7 +2492,7 @@ namespace lfs::vis {
             }
         }
         const auto tool_mode = getCurrentToolMode();
-        const input::Action scroll_action = bindings_.getActionForScroll(tool_mode, mods, held_keys_);
+        const input::Action scroll_action = scrollActionForPointer(mods);
 
         // Trackpad navigation reads two-finger swipes as navigation: a swipe
         // orbits (looks around in FPV/Drone) and Shift+swipe pans, or the
@@ -2165,17 +2520,30 @@ namespace lfs::vis {
                 swipe = Swipe::Zoom;
         }
 
-        if (selection_tool_ && selection_tool_->isEnabled()) {
-            if (scroll_action == input::Action::DEPTH_ADJUST_FAR &&
-                selection_tool_->isDepthFilterEnabled()) {
-                selection_tool_->adjustDepthFar(scrollStepScale(yoff, 1.1f, 0.9f));
+        // The depth range and window belong to the viewport: a scroll over a panel, during a
+        // gizmo or splitter drag, or sideways leaves them alone.
+        const bool depth_scroll_blocked = yoff == 0.0 || over_gui || !isInViewport(mouse_x, mouse_y) ||
+                                          drag_mode_ == DragMode::Gizmo || drag_mode_ == DragMode::Splitter;
+        if (scroll_action == input::Action::DEPTH_ADJUST_SIZE && selection_tool_ && selection_tool_->isEnabled() &&
+            selection_tool_->isDepthFilterEnabled()) {
+            if (depth_scroll_blocked)
                 return;
-            }
-            if (scroll_action == input::Action::DEPTH_ADJUST_SIZE &&
-                selection_tool_->isDepthFilterEnabled()) {
-                selection_tool_->adjustWindowScale(scrollStepScale(yoff, 1.05f, 0.95f));
+            selection_tool_->adjustWindowScale(scrollStepScale(yoff, 1.05f, 0.95f));
+            if (auto* const viewer = lfs::python::get_visualizer())
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            return;
+        }
+        if (scroll_action == input::Action::DEPTH_ADJUST_FAR && selection_tool_ && selection_tool_->isEnabled() &&
+            selection_tool_->isDepthFilterEnabled()) {
+            if (depth_scroll_blocked)
                 return;
-            }
+            // Reciprocal steps: scrolling out and back in returns to the same far depth.
+            selection_tool_->adjustDepthFar(std::pow(1.1f, static_cast<float>(yoff)));
+            if (auto* const rendering = services().renderingOrNull())
+                rendering->markDirty(DirtyFlag::SELECTION | DirtyFlag::OVERLAY, lfs::vis::FrameReason::Selection);
+            if (auto* const viewer = lfs::python::get_visualizer())
+                viewer->projectMarkSessionChapterCommitted("VIEW");
+            return;
         }
 
         // Brush radius adjustment for the selection tool. Modal operators
@@ -2200,6 +2568,7 @@ namespace lfs::vis {
         if (!interaction || !interaction->valid()) {
             return;
         }
+        focusSplitPanel(interaction->view, interaction->panel);
         auto& target_viewport = *interaction->viewport;
         target_viewport.camera.finishGlide();
 
@@ -2227,7 +2596,11 @@ namespace lfs::vis {
         if (std::abs(delta) < 0.01f)
             return;
 
-        if (camera_navigation_mode_ == CameraNavigationMode::Walk)
+        const bool zooming = scroll_action == input::Action::CAMERA_ZOOM || swipe == Swipe::Zoom;
+        const bool walking = camera_navigation_mode_ == CameraNavigationMode::Walk;
+        // Walking keeps its feet on the ground, so the wheel cannot dolly there. An
+        // orthographic zoom changes no pose and stays available.
+        if (walking && !(zooming && viewProjection(services().renderingOrNull(), interaction->view).orthographic))
             return;
 
         pauseGamepadNavigation();
@@ -2236,9 +2609,10 @@ namespace lfs::vis {
         } else if (swipe == Swipe::Zoom) {
             zoomViewportBy(target_viewport,
                            input::swipeZoomFactor(delta, trackpad_.zoom_speed),
-                           glm::dvec2(mouse_x, mouse_y));
+                           walking ? std::nullopt : std::optional(glm::dvec2(mouse_x, mouse_y)));
         } else if (scroll_action == input::Action::CAMERA_ZOOM) {
-            zoomViewport(target_viewport, delta, glm::dvec2(mouse_x, mouse_y));
+            zoomViewport(target_viewport, delta,
+                         walking ? std::nullopt : std::optional(glm::dvec2(mouse_x, mouse_y)));
         } else {
             return;
         }
@@ -2287,8 +2661,7 @@ namespace lfs::vis {
         const auto view = views_.viewId(target_viewport);
         if (!zoom_toward_cursor_enabled_ || !zoomTowardCursorApplies(view))
             cursor.reset();
-        constexpr float ORTHO_ZOOM_FACTOR = 0.1f;
-        if (scaleOrthographicView(target_viewport, 1.0f + delta * ORTHO_ZOOM_FACTOR, cursor))
+        if (scaleOrthographicView(target_viewport, target_viewport.camera.zoomOrthographic(delta, 1.0f), cursor))
             return;
         const bool carry_pivot = zoomCarriesPivot(camera_navigation_mode_);
         const auto anchor = cursor ? zoomAnchor(target_viewport, view, *cursor) : std::nullopt;
@@ -2357,17 +2730,18 @@ namespace lfs::vis {
                                static_cast<float>(panel->render_width) / panel->width;
         const float render_y = (static_cast<float>(y) - panel->y) *
                                static_cast<float>(panel->render_height) / panel->height;
-        const float depth = rendering->getDepthAtPixel(target.id, static_cast<int>(render_x),
-                                                       static_cast<int>(render_y), panel->panel);
-        if (!std::isfinite(depth) || depth <= 0.0f)
+        const auto depth = rendering->sampleDepthAt(
+            target.id, {static_cast<int>(render_x), static_cast<int>(render_y)},
+            {panel->render_width, panel->render_height}, panel->panel);
+        if (!depth.hit())
             return std::nullopt;
 
         const auto render_settings = rendering->settingsForView(target.id);
         Viewport projection_viewport = *panel->viewport;
         projection_viewport.windowSize = {panel->render_width, panel->render_height};
         const glm::vec3 world = projection_viewport.unprojectPixel(
-            render_x, render_y, depth, render_settings.focal_length_mm,
-            render_settings.orthographic, render_settings.ortho_scale);
+            render_x, render_y, depth.view_depth, render_settings.focal_length_mm,
+            render_settings.orthographic, panel->renderOrthoScale(render_settings.ortho_scale));
         if (!Viewport::isValidWorldPosition(world))
             return std::nullopt;
         return world;
@@ -2379,17 +2753,14 @@ namespace lfs::vis {
         if (!rendering)
             return false;
         const auto id = views_.viewId(target_viewport);
-        if (!rendering->settingsForView(id).orthographic)
+        const auto projection = viewProjection(rendering, id);
+        if (!projection.orthographic)
             return false;
-        float old_scale = 0.0f;
-        float new_scale = 0.0f;
-        rendering->editViewSettings(id, [&](ViewSettings& settings) {
-            old_scale = settings.ortho_scale;
-            settings.ortho_scale = std::clamp(settings.ortho_scale * factor,
-                                              lfs::rendering::MIN_ORTHO_SCALE,
-                                              lfs::rendering::MAX_ORTHO_SCALE);
-            new_scale = settings.ortho_scale;
-        });
+        // A parallel projection zooms by scale; only the point under the cursor moves the camera.
+        const float old_scale = target_viewport.effectiveOrthoScale(projection.ortho_scale);
+        const float new_scale = std::clamp(old_scale * factor,
+                                           lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
+        applyPanelOrthoScale(*rendering, views_, target_viewport, new_scale);
         if (!cursor || !(old_scale > 0.0f) || !(new_scale > 0.0f) || old_scale == new_scale)
             return true;
 
@@ -2406,7 +2777,13 @@ namespace lfs::vis {
         const glm::vec2 offset = input::orthoCursorOffset(cursor_px - glm::vec2(panel->x, panel->y),
                                                           glm::vec2(panel->width, panel->height),
                                                           {panel->render_width, panel->render_height});
-        const glm::vec3 movement = input::orthoZoomShift(target_viewport.camera.R, offset, old_scale, new_scale);
+        // The offset counts render pixels, so the scales have to as well.
+        const auto raster_scale = [&](const float scale) {
+            return lfs::rendering::orthoScaleForRasterHeight(
+                scale, panel->render_height, static_cast<int>(std::lround(panel->height)));
+        };
+        const glm::vec3 movement = input::orthoZoomShift(
+            target_viewport.camera.R, offset, raster_scale(old_scale), raster_scale(new_scale));
         target_viewport.camera.t += movement;
         target_viewport.camera.pivot += movement;
         return true;
@@ -2453,6 +2830,12 @@ namespace lfs::vis {
         }
         if (physical_key == input::KEY_LEFT_ALT || physical_key == input::KEY_RIGHT_ALT) {
             key_alt_pressed_ = (action != input::ACTION_RELEASE);
+        }
+        if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && focus_pick_pending_) {
+            const bool consume_escape = canPickFocusPoint(vr_viewing_);
+            setFocusPickPending(false);
+            if (consume_escape)
+                return;
         }
         if (action == input::ACTION_PRESS && logical_key == input::KEY_ESCAPE && isValueDragActive()) {
             cancelValueDrag(true);
@@ -2547,6 +2930,9 @@ namespace lfs::vis {
                 bindings_, tool_mode, physical_key, logical_key, mods);
         }
 
+        if (gui && gui->isStartupLoadPending())
+            return;
+
         const bool gui_keyboard_focus = input_router_
                                             ? input_router_->keyboardFocus() == input::InputTarget::Gui
                                             : gui::guiFocusState().want_capture_keyboard;
@@ -2576,6 +2962,17 @@ namespace lfs::vis {
 
         if (gui_consumed && !is_mcp_runtime_action && !owned_release)
             return;
+
+        if ((action == input::ACTION_PRESS || action == input::ACTION_REPEAT) &&
+            !is_mcp_runtime_action &&
+            !wants_text_input &&
+            !lfs::python::has_keyboard_capture_request() &&
+            !lfs::python::is_plugin_preload_blocking_python() &&
+            lfs::python::bridge().dispatch_key_event &&
+            lfs::python::bridge().dispatch_key_event(
+                logical_key, physical_key, mods, action == input::ACTION_REPEAT)) {
+            return;
+        }
 
         // Physical movement wins over a different logical shortcut. The printed
         // character is not dispatched. Press and repeat arm the key; release
@@ -2624,13 +3021,24 @@ namespace lfs::vis {
             SDL_SetCursor(SDL_GetDefaultCursor());
             current_cursor_ = CursorType::Default;
         }
+        const bool pair_cycle = bound_action == input::Action::ALIGN_PREVIOUS_PAIR ||
+                                bound_action == input::Action::ALIGN_NEXT_PAIR;
+        const auto* alignment = pair_cycle ? op::modelAlignmentSession() : nullptr;
+        if (pair_cycle) {
+            if (action == input::ACTION_PRESS && !over_gui_hover && !gui_keyboard_focus &&
+                alignment && !alignment->preview && dispatchActionToModal(bound_action, mods, mx, my)) {
+                return;
+            }
+            bound_action = bindings_.getActionForShortcut(input::ToolMode::GLOBAL, physical_key, logical_key, mods,
+                                                          printed_punctuation, shift_needed_for_printed_key,
+                                                          &binding_repeats);
+        }
         const auto modal_action =
             isPolygonModalActive()
                 ? bindings_.getActionForShortcut(input::ToolMode::SELECTION, physical_key, logical_key, mods,
                                                  printed_punctuation, shift_needed_for_printed_key, nullptr)
                 : bound_action;
-        if (action == input::ACTION_PRESS &&
-            dispatchActionToModal(modal_action, mods, mx, my)) {
+        if (action == input::ACTION_PRESS && dispatchActionToModal(modal_action, mods, mx, my)) {
             return;
         }
         if (dispatchKeyToModals(logical_key, scancode, action, mods, mx, my, over_gui_hover)) {
@@ -2755,8 +3163,11 @@ namespace lfs::vis {
                 if (auto* const rendering = services().renderingOrNull();
                     rendering && (rendering->isGTComparisonActive() || rendering->hasGTComparisonAvailable())) {
                     cmd::ToggleGTComparison{}.emit();
+                } else if (auto* const rendering_for_nodes = services().renderingOrNull();
+                           rendering_for_nodes && rendering_for_nodes->isNodeComparisonActive()) {
+                    cmd::ToggleSplitView{}.emit();
                 } else if (const auto* const scene_manager = services().sceneOrNull();
-                           scene_manager && plyComparisonNodes(scene_manager->getScene()).size() >= 2) {
+                           scene_manager && nodeComparisonNodes(scene_manager->getScene()).size() >= 2) {
                     cmd::ToggleSplitView{}.emit();
                 }
                 return;
@@ -2870,6 +3281,9 @@ namespace lfs::vis {
                 if (selection_tool_ && selection_tool_->isEnabled()) {
                     selection_tool_->toggleDepthFilter();
                     selection_tool_->syncDepthFilterToCamera(views_.viewId(activeKeyboardViewport()), activeKeyboardViewport());
+                    if (auto* const viewer = lfs::python::get_visualizer()) {
+                        viewer->projectMarkSessionChapterCommitted("VIEW");
+                    }
                 }
                 return;
 
@@ -3060,6 +3474,9 @@ namespace lfs::vis {
             case input::Action::TOGGLE_LEFT_DOCK:
                 ui::ToggleSideDock{.side = lfs::core::SideDock::Left}.emit();
                 return;
+            case input::Action::TOGGLE_BOTTOM_DOCK:
+                ui::ToggleSideDock{.side = lfs::core::SideDock::Bottom}.emit();
+                return;
             case input::Action::TOGGLE_RIGHT_DOCK:
                 ui::ToggleSideDock{.side = lfs::core::SideDock::Right}.emit();
                 return;
@@ -3249,11 +3666,11 @@ namespace lfs::vis {
                     target->camera.finishDrone();
                 target->camera.clearTransientMotion();
                 if (wasd_momentum_view_ == gamepad_motion_view_)
-                    wasd_momentum_view_ = kNoView;
+                    wasd_momentum_view_ = {};
                 publishCameraMove(target);
             }
             gamepad_owned_ = false;
-            gamepad_motion_view_ = kNoView;
+            gamepad_motion_view_ = {};
             onCameraMovementEnd();
         }
         gamepad_frame_demand_ = false;
@@ -3265,7 +3682,7 @@ namespace lfs::vis {
     }
 
     ViewId InputController::gamepadNavigationView() const {
-        return rememberedViewport(gamepad_view_) ? gamepad_view_ : views_.activeView().id;
+        return rememberedViewport(gamepad_view_) ? gamepad_view_.view : views_.activeView().id;
     }
 
     Viewport& InputController::gamepadViewport() const {
@@ -3273,7 +3690,7 @@ namespace lfs::vis {
         // is gone, it drives the active view.
         if (auto* const assigned = rememberedViewport(gamepad_view_))
             return *assigned;
-        return *views_.activeView().viewport;
+        return panelCamera(views_.activeView());
     }
 
     void InputController::pauseGamepadNavigation() {
@@ -3285,7 +3702,7 @@ namespace lfs::vis {
         stopGamepadMotion();
         gamepad_session_.suspend(gamepad_click_epoch_);
         gamepad_click_candidate_ = false;
-        gamepad_view_ = kNoView;
+        gamepad_view_ = {};
     }
 
     bool InputController::updateGamepadNavigation(float delta_time) {
@@ -3363,8 +3780,7 @@ namespace lfs::vis {
         const ViewId target_view = views_.viewId(target);
         const auto projection = rendering ? rendering->trySettingsForView(target_view).value_or(RenderSettings{})
                                           : RenderSettings{};
-        context.supported_projection = !projection.orthographic ||
-                                       camera_navigation_mode_ == CameraNavigationMode::Orbit || camera_navigation_mode_ == CameraNavigationMode::Trackball;
+        const int reference_height = viewReferenceHeight(views_, target);
         const auto intent = gamepad_session_.update(window->gamepads().navigationSample(), gamepad_settings_, context, delta_time);
         const auto status = std::string_view(gamepad_session_.status());
         if (status != "ready" && status != "moving") {
@@ -3388,18 +3804,12 @@ namespace lfs::vis {
             gamepad_frame_demand_ = true;
             return true;
         }
-        if (!context.supported_projection) {
-            // Editing remains available, but old perspective-camera momentum
-            // must not continue after switching to an incompatible projection.
-            stopGamepadMotion();
-            return false;
-        }
         if (intent.exit_walk) {
             setCameraNavigationMode(CameraNavigationMode::Orbit);
             return true;
         }
         if (intent.navigation_step) {
-            const bool changed = input::cycleGamepadNavigation(context.mode, intent.navigation_step, projection.orthographic,
+            const bool changed = input::cycleGamepadNavigation(context.mode, intent.navigation_step,
                                                                [&](input::GamepadNavigationMode candidate) {
                                                                    const auto mode = cameraNavigationModeFromName(std::string(input::gamepad_modes[static_cast<size_t>(candidate)]));
                                                                    return mode && setCameraNavigationModeImpl(*mode, false, &target);
@@ -3442,7 +3852,7 @@ namespace lfs::vis {
                 coast->camera.clearOrbitMomentum();
             if (auto* const coast = panCoastViewport())
                 coast->camera.clearPanMomentum();
-            orbit_coast_view_ = pan_coast_view_ = kNoView;
+            orbit_coast_view_ = pan_coast_view_ = {};
             camera.clearTransientMotion();
             if (camera_navigation_mode_ == CameraNavigationMode::Drone)
                 camera.enterDrone();
@@ -3456,29 +3866,39 @@ namespace lfs::vis {
         case CameraNavigationMode::Orbit:
         case CameraNavigationMode::Trackball: {
             camera.advanceOrbit(dt, intent.look, camera_navigation_mode_ == CameraNavigationMode::Trackball);
-            float pan_factor = 0.5f * intent.speed;
-            if (projection.orthographic && target.windowSize.y > 0) {
-                const float scale = projection.ortho_scale;
-                const float distance = std::max(glm::length(camera.pivot - camera.t), 0.01f);
-                const float perspective_scale = target.windowSize.y /
-                                                (2.0f * distance * std::tan(glm::radians(lfs::rendering::focalLengthToVFov(projection.focal_length_mm)) * 0.5f));
-                pan_factor *= perspective_scale / std::max(scale, 1e-6f);
+            const float pan_factor = 0.5f * intent.speed;
+            if (rendering && projection.orthographic) {
+                const float scale = target.effectiveOrthoScale(projection.ortho_scale);
+                // Pan speed follows the visible world extent, whatever the pivot distance.
+                camera.advanceOrthographicPan(
+                    dt, intent.move * pan_factor *
+                            orthoEquivalentDistance(projection.focal_length_mm, reference_height, scale));
                 const float next_scale = camera.advanceOrthographicDolly(dt, intent.vertical * 0.8f * intent.speed, scale);
-                if (next_scale != scale && rendering) {
-                    rendering->editViewSettings(target_view, [next_scale](ViewSettings& settings) {
-                        settings.ortho_scale = std::clamp(next_scale, lfs::rendering::MIN_ORTHO_SCALE,
-                                                          lfs::rendering::MAX_ORTHO_SCALE);
-                    });
-                }
+                if (next_scale != scale)
+                    applyPanelOrthoScale(*rendering, views_, target, next_scale);
             } else {
+                if (acquiring)
+                    camera.setSceneExtent(sceneExtent());
                 camera.advanceDolly(dt, intent.vertical * 0.8f * intent.speed);
+                camera.advancePan(dt, intent.move * pan_factor);
             }
-            camera.advancePan(dt, intent.move * pan_factor);
             break;
         }
         case CameraNavigationMode::FPV:
             camera.advanceLook(dt, intent.look);
-            camera.advanceWasd(dt, movement, additional_speed);
+            if (rendering && projection.orthographic) {
+                // Travel along the view axis is invisible in a parallel projection, so
+                // forward and backward zoom; sideways and vertical motion translate.
+                const float scale = target.effectiveOrthoScale(projection.ortho_scale);
+                const float next_scale = camera.advanceOrthographicWasd(
+                    dt, movement, scale,
+                    orthoEquivalentDistance(projection.focal_length_mm, reference_height, scale),
+                    additional_speed);
+                if (next_scale != scale)
+                    applyPanelOrthoScale(*rendering, views_, target, next_scale);
+            } else {
+                camera.advanceWasd(dt, movement, additional_speed);
+            }
             break;
         case CameraNavigationMode::Drone:
             camera.advanceDroneLook(dt, intent.look);
@@ -3508,9 +3928,11 @@ namespace lfs::vis {
     }
 
     void InputController::update(float delta_time) {
+        if (focus_pick_pending_ && !canPickFocusPoint(vr_viewing_))
+            setFocusPickPending(false);
         if (vr_viewing_)
             return;
-        if (drag_view_ != kNoView && !dragViewport())
+        if (drag_view_.valid() && !dragViewport())
             clearViewportDragState();
         updateCameraBrowseRepeat();
         decayHeldDragMomentum();
@@ -3563,7 +3985,7 @@ namespace lfs::vis {
             }
             drag_mode_ = DragMode::None;
             drag_button_ = -1;
-            drag_view_ = kNoView;
+            drag_view_ = {};
             press_selected_camera_frustum_ = false;
             pressed_camera_frustum_id_ = -1;
             pressed_camera_frustum_modifiers_ = input::MODIFIER_NONE;
@@ -3578,7 +4000,7 @@ namespace lfs::vis {
         if (drag_mode_ == DragMode::Pan && drag_button_released) {
             drag_mode_ = DragMode::None;
             drag_button_ = -1;
-            drag_view_ = kNoView;
+            drag_view_ = {};
             press_selected_camera_frustum_ = false;
             pressed_camera_frustum_id_ = -1;
             pressed_camera_frustum_modifiers_ = input::MODIFIER_NONE;
@@ -3591,7 +4013,7 @@ namespace lfs::vis {
         if (drag_mode_ == DragMode::Rotate && drag_button_released) {
             drag_mode_ = DragMode::None;
             drag_button_ = -1;
-            drag_view_ = kNoView;
+            drag_view_ = {};
             press_selected_camera_frustum_ = false;
             pressed_camera_frustum_id_ = -1;
             pressed_camera_frustum_modifiers_ = input::MODIFIER_NONE;
@@ -3634,6 +4056,7 @@ namespace lfs::vis {
 
         if (updateGamepadNavigation(delta_time)) {
             checkCameraMovementTimeout();
+            updateLockedFocusDisplay();
             return;
         }
 
@@ -3650,10 +4073,10 @@ namespace lfs::vis {
                         .rotation = orbitCoastViewport()->getRotationMatrix(),
                         .translation = orbitCoastViewport()->getTranslation()}
                         .emit();
-                    orbit_coast_view_ = kNoView;
+                    orbit_coast_view_ = {};
                 }
             } else {
-                orbit_coast_view_ = kNoView;
+                orbit_coast_view_ = {};
             }
         }
 
@@ -3671,10 +4094,10 @@ namespace lfs::vis {
                         .rotation = panCoastViewport()->getRotationMatrix(),
                         .translation = panCoastViewport()->getTranslation()}
                         .emit();
-                    pan_coast_view_ = kNoView;
+                    pan_coast_view_ = {};
                 }
             } else {
-                pan_coast_view_ = kNoView;
+                pan_coast_view_ = {};
             }
         }
 
@@ -3731,7 +4154,8 @@ namespace lfs::vis {
                     keys_active && keys_movement_[0], keys_active && keys_movement_[2],
                     keys_active && keys_movement_[1], keys_active && keys_movement_[3],
                     false, false);
-                const auto velocity = camera.walkVelocity(movement, walk_settings.speed);
+                const float speed_multiplier = movement_speed_bonus > 0.0f ? kWalkShiftSpeedMultiplier : 1.0f;
+                const auto velocity = camera.walkVelocity(movement, walk_settings.speed * speed_multiplier);
                 core::advanceWalk(walk_state_, walk_settings, up, velocity, delta_time, walkQuery());
                 const auto delta = walk_state_.presentation - camera.t;
                 camera.t += delta;
@@ -3770,10 +4194,10 @@ namespace lfs::vis {
                         .rotation = drone_viewport->getRotationMatrix(),
                         .translation = drone_viewport->getTranslation()}
                         .emit();
-                    wasd_momentum_view_ = kNoView;
+                    wasd_momentum_view_ = {};
                 }
             } else if (!keys_active) {
-                wasd_momentum_view_ = kNoView;
+                wasd_momentum_view_ = {};
             }
         } else {
             auto* const movement_viewport = keys_active ? active_movement_viewport : wasdMomentumViewport();
@@ -3785,23 +4209,19 @@ namespace lfs::vis {
                 const bool move_up = keys_active && keys_movement_[4];
                 const bool move_down = keys_active && keys_movement_[5];
                 auto* const rendering = services().renderingOrNull();
-                const auto settings = rendering ? std::optional(rendering->getSettings()) : std::nullopt;
-                if (rendering && settings && settings->orthographic && movement_viewport->windowSize.y > 0) {
-                    const float distance = std::max(
-                        glm::length(movement_viewport->camera.pivot - movement_viewport->camera.t), 0.01f);
-                    const float half_tan_fov = std::tan(glm::radians(
-                                                            lfs::rendering::focalLengthToVFov(settings->focal_length_mm)) *
-                                                        0.5f);
-                    const float perspective_scale =
-                        static_cast<float>(movement_viewport->windowSize.y) / (2.0f * distance * half_tan_fov);
+                const auto projection = viewProjection(rendering, views_.viewId(*movement_viewport));
+                if (rendering && projection.orthographic) {
+                    // Forward and backward zoom by scale at a rate set by the visible world
+                    // extent, not by the pivot distance.
+                    const float current_scale = movement_viewport->effectiveOrthoScale(projection.ortho_scale);
                     const float next_scale = movement_viewport->camera.advanceOrthographicWasd(
                         delta_time, move_forward, move_backward, move_left, move_right, move_up, move_down,
-                        settings->ortho_scale, perspective_scale, distance, movement_speed_bonus);
-                    if (next_scale != settings->ortho_scale) {
-                        auto updated = *settings;
-                        updated.ortho_scale = next_scale;
-                        rendering->updateSettings(updated, DirtyFlag::CAMERA);
-                    }
+                        current_scale,
+                        orthoEquivalentDistance(projection.focal_length_mm,
+                                                viewReferenceHeight(views_, *movement_viewport), current_scale),
+                        movement_speed_bonus);
+                    if (next_scale != current_scale)
+                        applyPanelOrthoScale(*rendering, views_, *movement_viewport, next_scale);
                 } else {
                     movement_viewport->camera.advanceWasd(
                         delta_time,
@@ -3822,18 +4242,34 @@ namespace lfs::vis {
                         .rotation = movement_viewport->getRotationMatrix(),
                         .translation = movement_viewport->getTranslation()}
                         .emit();
-                    wasd_momentum_view_ = kNoView;
+                    wasd_momentum_view_ = {};
                 }
             } else if (!keys_active) {
-                wasd_momentum_view_ = kNoView;
+                wasd_momentum_view_ = {};
             }
         }
 
         // Check if camera movement has timed out and should resume training
         checkCameraMovementTimeout();
+
+        updateLockedFocusDisplay();
     }
 
+    namespace {
+        // Capture's timeline stays enabled after Capture was opened once, so only
+        // the selected main tab tells whether the user is working in Capture now.
+        bool isCaptureWorkflowActive() {
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))
+                return true;
+            const auto* const gui = services().guiOrNull();
+            return gui && gui->screenHost().properties().activeTab() == "lfs.capture_rail";
+        }
+    } // namespace
+
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
+        if (const auto* gui = services().guiOrNull(); gui && gui->isStartupLoadPending())
+            return;
+
         suspendGamepadNavigation();
         using namespace lfs::core::events;
         ui::FileDropReceived{}.emit();
@@ -3849,6 +4285,8 @@ namespace lfs::vis {
 
         if (paths.size() == 1) {
             const std::filesystem::path dropped_path = lfs::core::utf8_to_path(paths.front());
+            std::error_code dir_ec;
+            const bool dropped_is_dir = lfs::core::native_fs::is_directory(dropped_path, dir_ec) && !dir_ec;
             auto extension = lfs::core::path_to_utf8(dropped_path.extension());
             std::ranges::transform(
                 extension, extension.begin(),
@@ -3856,7 +4294,7 @@ namespace lfs::vis {
                     return static_cast<char>(
                         std::tolower(character));
                 });
-            if (extension == ".licht") {
+            if (!dropped_is_dir && extension == ".licht") {
                 auto& panels = gui::PanelRegistry::instance();
                 if (panels.is_panel_enabled("lfs.asset_manager")) {
                     if (const auto panel = panels.get_panel_instance("lfs.asset_manager");
@@ -3876,10 +4314,82 @@ namespace lfs::vis {
                         dropped_path.filename()));
                 return;
             }
-            if (lfs::io::video::is_supported_video_extension(extension)) {
-                cmd::ShowVideoExtractor{.video_path = dropped_path}.emit();
-                LOG_INFO("Opening video extractor via drag-and-drop: {}",
+            if (!dropped_is_dir && (extension == ".mcap" || extension == ".insv" || extension == ".osv")) {
+                cmd::OpenSlamCapture{.path = dropped_path}.emit();
+                LOG_INFO("Opening SLAM capture via drag-and-drop: {}",
                          lfs::core::path_to_utf8(dropped_path.filename()));
+                return;
+            }
+            if (!dropped_is_dir && lfs::io::video::is_supported_video_extension(extension)) {
+                if (isCaptureWorkflowActive()) {
+                    cmd::OpenSlamCapture{.path = dropped_path}.emit();
+                    LOG_INFO("Opening video in Capture via drag-and-drop: {}",
+                             lfs::core::path_to_utf8(dropped_path.filename()));
+                    return;
+                }
+                cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
+                return;
+            }
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                auto aux_bundle = lfs::core::classify_slam_capture_drop({dropped_path});
+                if (aux_bundle.unhandled.empty() && !aux_bundle.has_capture_sources() &&
+                    aux_bundle.has_auxiliary_slam_inputs()) {
+                    cmd::OpenSlamCapture{
+                        .calibration_path = std::move(aux_bundle.calibration_json),
+                        .mask_paths = std::move(aux_bundle.mask_paths)}
+                        .emit();
+                    return;
+                }
+            }
+        } else if (paths.size() >= 2) {
+            std::vector<std::filesystem::path> dropped_paths;
+            dropped_paths.reserve(paths.size());
+            for (const auto& path_str : paths)
+                dropped_paths.push_back(lfs::core::utf8_to_path(path_str));
+
+            auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
+            if (bundle.unhandled.empty() && !bundle.has_capture_sources() &&
+                bundle.has_auxiliary_slam_inputs() &&
+                (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                 gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                cmd::OpenSlamCapture{
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
+                return;
+            }
+            if (bundle.is_clean_slam_drop()) {
+                if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
+                    const auto primary = bundle.videos.front();
+                    cmd::ChooseVideoDropAction{
+                        .path = primary,
+                        .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
+                        .emit();
+                    return;
+                }
+                std::filesystem::path primary;
+                std::vector<std::filesystem::path> capture_paths;
+                if (!bundle.videos.empty()) {
+                    primary = bundle.videos.front();
+                    capture_paths = std::move(bundle.videos);
+                } else if (!bundle.mcap_paths.empty()) {
+                    primary = bundle.mcap_paths.front();
+                    capture_paths = std::move(bundle.mcap_paths);
+                } else if (!bundle.image_sequence_dirs.empty()) {
+                    primary = bundle.image_sequence_dirs.front();
+                    capture_paths = std::move(bundle.image_sequence_dirs);
+                }
+                LOG_INFO("Opening SLAM capture bundle via drag-and-drop ({} source(s), calibration={}, {} mask item(s))",
+                         capture_paths.size(),
+                         bundle.calibration_json.empty() ? "none" : lfs::core::path_to_utf8(bundle.calibration_json.filename()),
+                         bundle.mask_paths.size());
+                cmd::OpenSlamCapture{
+                    .path = primary,
+                    .paths = std::move(capture_paths),
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
                 return;
             }
         }
@@ -3894,7 +4404,8 @@ namespace lfs::vis {
                     return static_cast<char>(std::tolower(character));
                 });
 
-            if ((ext == ".licht" || lfs::io::video::is_supported_video_extension(ext)) &&
+            if ((ext == ".licht" || ext == ".mcap" || ext == ".insv" || ext == ".osv" ||
+                 lfs::io::video::is_supported_video_extension(ext)) &&
                 !lfs::core::native_fs::is_directory(filepath)) {
                 skipped_files.push_back(path_str);
                 skipped_video_or_project = true;
@@ -3904,10 +4415,24 @@ namespace lfs::vis {
             if (ext == ".resume") {
                 cmd::ShowResumeCheckpointPopup{.checkpoint_path = filepath}.emit();
                 continue;
-            } else if (lfs::io::is_ssog_path(filepath) || lfs::io::is_tiles3d_path(filepath)) {
+            } else if (lfs::io::is_ssog_path(filepath) || lfs::io::is_lcc2_path(filepath) ||
+                       lfs::io::is_tiles3d_path(filepath)) {
                 splat_files.push_back(filepath);
-            } else if (ext == ".json") {
+            } else if (ext == ".opf") {
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
+                    dataset_path = filepath;
+                } else {
+                    skipped_files.push_back(path_str);
+                    has_unrecognized_files = true;
+                }
+            } else if (ext == ".json") {
+                if (lfs::core::is_slam_calibration_json(filepath)) {
+                    cmd::OpenSlamCapture{.path = {}, .calibration_path = filepath}.emit();
+                    LOG_INFO("Attaching SLAM calibration JSON via drag-and-drop: {}",
+                             lfs::core::path_to_utf8(filepath.filename()));
+                    continue;
+                } else if (gui::SequencerUIManager::datasetCaptureManifest(filepath) ||
+                           lfs::io::Loader::isDatasetPath(filepath)) {
                     dataset_path = filepath;
                 } else {
                     cmd::LoadConfigFile{.path = filepath}.emit();
@@ -3920,7 +4445,7 @@ namespace lfs::vis {
                 } else {
                     LOG_DEBUG("Ignoring additional dropped environment map: {}", lfs::core::path_to_utf8(filepath));
                 }
-            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" ||
+            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".lcc2" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
                        ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
                 splat_files.push_back(filepath);
             } else if (ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" ||
@@ -3947,7 +4472,8 @@ namespace lfs::vis {
             } else if (lfs::core::native_fs::is_directory(filepath)) {
                 // Check for dataset markers
                 LOG_DEBUG("Checking directory for dataset markers: {}", lfs::core::path_to_utf8(filepath));
-                if (lfs::io::Loader::isDatasetPath(filepath)) {
+                if (lfs::io::Loader::isDatasetPath(filepath) ||
+                    gui::SequencerUIManager::datasetCaptureManifest(filepath)) {
                     if (!dataset_path) {
                         dataset_path = filepath;
                     }
@@ -3962,6 +4488,36 @@ namespace lfs::vis {
                         lfs::core::native_fs::exists(filepath / "means_l.webp")) {
                         splat_files.push_back(filepath);
                         LOG_DEBUG("Detected SOG directory: {}", lfs::core::path_to_utf8(filepath));
+                    } else if (const auto slam_capture = lfs::core::resolve_slam_capture_path(filepath)) {
+                        if (paths.size() > 1) {
+                            skipped_files.push_back(path_str);
+                            skipped_video_or_project = true;
+                            continue;
+                        }
+                        auto bundle = lfs::core::classify_slam_capture_drop({filepath});
+                        if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
+                            const auto primary = bundle.videos.front();
+                            const size_t video_count = bundle.videos.size();
+                            cmd::ChooseVideoDropAction{
+                                .path = primary,
+                                .paths = video_count > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{}}
+                                .emit();
+                            LOG_INFO("Offering video drop action for {} video(s) in folder: {}",
+                                     video_count, lfs::core::path_to_utf8(filepath));
+                            continue;
+                        }
+                        cmd::OpenSlamCapture{
+                            .path = *slam_capture,
+                            .paths = bundle.videos.size() > 1 ? std::move(bundle.videos) : std::vector<std::filesystem::path>{},
+                            .calibration_path = std::move(bundle.calibration_json),
+                            .mask_paths = std::move(bundle.mask_paths)}
+                            .emit();
+                        LOG_INFO("Opening SLAM capture folder via drag-and-drop: {}",
+                                 lfs::core::path_to_utf8(*slam_capture));
+                        continue;
+                    } else if (paths.size() == 1) {
+                        // The loading service owns queued sequence discovery and replacement.
+                        splat_files.push_back(filepath);
                     } else {
                         skipped_files.push_back(path_str);
                         has_unrecognized_files = true;
@@ -4012,13 +4568,34 @@ namespace lfs::vis {
         LOG_TIMER_TRACE("HandleGoToCamView");
         auto& target_viewport = activeKeyboardViewport();
 
-        std::shared_ptr<const lfs::core::Camera> cam_data;
+        std::shared_ptr<const lfs::core::Camera> source_cam;
         if (auto* scene_mgr = services().sceneOrNull()) {
-            cam_data = scene_mgr->getScene().getCameraByUid(event.cam_id);
+            source_cam = scene_mgr->getScene().getCameraByUid(event.cam_id);
         }
-        if (!cam_data) {
+        if (!source_cam) {
             LOG_ERROR("Camera ID {} not found", event.cam_id);
             return;
+        }
+        int effective_view_index = event.view_index == lfs::core::events::cmd::kRawCameraViewIndex
+                                       ? lfs::core::events::cmd::kRawCameraViewIndex
+                                       : lfs::core::events::cmd::kDefaultCameraViewIndex;
+        std::shared_ptr<const lfs::core::Camera> cam_data = source_cam;
+        if (event.view_index >= 0) {
+            if (auto resolved = lfs::core::resolve_camera_view(*source_cam, event.view_index)) {
+                cam_data = std::move(resolved);
+                effective_view_index = event.view_index;
+            }
+        } else if (event.view_index == lfs::core::events::cmd::kDefaultCameraViewIndex) {
+            bool undistort_enabled = false;
+            if (auto* params_mgr = services().paramsOrNull()) {
+                undistort_enabled = params_mgr->getActiveParams().undistort;
+            }
+            if (undistort_enabled && lfs::core::count_camera_views(*source_cam) > 1) {
+                if (auto resolved = lfs::core::resolve_camera_view(*source_cam, 0)) {
+                    cam_data = std::move(resolved);
+                    effective_view_index = 0;
+                }
+            }
         }
         if (input_router_)
             input_router_->focusViewportKeyboard();
@@ -4040,7 +4617,7 @@ namespace lfs::vis {
         glm::mat4 scene_transform(1.0f);
         if (auto* scene_mgr = services().sceneOrNull()) {
             if (const auto transform =
-                    scene_mgr->getScene().getCameraSceneTransformByUid(cam_data->uid())) {
+                    scene_mgr->getScene().getCameraSceneTransformByUid(source_cam->uid())) {
                 scene_transform = lfs::rendering::dataWorldTransformToVisualizerWorld(*transform);
             }
         }
@@ -4060,41 +4637,67 @@ namespace lfs::vis {
 
         target_viewport.camera.updatePivotFromCamera(pivot_distance);
 
-        // Save as home position if this is the first camera view
-        if (!target_viewport.camera.home_saved) {
-            target_viewport.camera.saveHomePosition();
-        }
-
         // Get camera intrinsics using the proper method
         const float focal_y = std::get<1>(cam_data->get_intrinsics());
         const float height = static_cast<float>(cam_data->image_height());
 
-        // Calculate vertical FOV using the actual focal length
-        const float fov_y_rad = 2.0f * std::atan(height / (2.0f * focal_y));
-        const float fov_y_deg = glm::degrees(fov_y_rad);
-
         const bool is_equirectangular =
             cam_data->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
+        // An orthographic camera has no field of view: its focal length is a pixel density.
+        const bool is_orthographic_camera =
+            cam_data->camera_model_type() == lfs::core::CameraModelType::ORTHO;
+
+        // Calculate vertical FOV using the actual focal length
+        float fov_focal_y = focal_y;
+        float fov_height = height;
+        if (!is_equirectangular && !is_orthographic_camera && cam_data->is_undistort_precomputed()) {
+            // GT comparison shows the undistorted photograph, so the viewport takes the same pinhole.
+            const auto& undistort = cam_data->undistort_params();
+            if (std::isfinite(undistort.dst_fy) && undistort.dst_fy > 0.0f && undistort.dst_height > 0) {
+                fov_focal_y = undistort.dst_fy;
+                fov_height = static_cast<float>(undistort.dst_height);
+            }
+        }
+        const float fov_y_rad = 2.0f * std::atan(fov_height / (2.0f * fov_focal_y));
+        const float fov_y_deg = glm::degrees(fov_y_rad);
 
         const auto focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
         auto render_settings_event = ui::RenderSettingsChanged{};
         render_settings_event.focal_length_mm =
-            is_equirectangular ? std::nullopt : std::optional(focal_mm);
+            is_equirectangular || is_orthographic_camera ? std::nullopt : std::optional(focal_mm);
         render_settings_event.equirectangular = is_equirectangular;
         render_settings_event.emit();
 
-        // In orthographic mode, recalculate ortho_scale to match the equivalent perspective view
-        if (auto* rm = services().renderingOrNull()) {
-            auto settings = rm->getSettings();
-            if (settings.orthographic && !is_equirectangular) {
-                const float distance_to_pivot = glm::length(target_viewport.camera.pivot - target_viewport.camera.t);
-                const float half_tan_fov = std::tan(glm::radians(fov_y_deg) * 0.5f);
-                const float viewport_height = static_cast<float>(viewport().windowSize.y);
-                settings.ortho_scale = std::clamp(
-                    viewport_height / (2.0f * distance_to_pivot * half_tan_fov),
-                    lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
-                rm->updateSettings(settings);
+        // The zoom of the panel that shows the camera, on-screen pixels per world unit.
+        if (auto* const rm = services().renderingOrNull(); rm && !is_equirectangular) {
+            const auto view = views_.findView(views_.viewId(target_viewport));
+            const int reference_height = viewReferenceHeight(views_, target_viewport);
+            const auto projection = viewProjection(rm, view.id);
+            if (is_orthographic_camera) {
+                if (!projection.orthographic)
+                    rm->setOrthographic(true, view.valid() ? *view.viewport : target_viewport, view.id);
+                // The camera is calibrated in pixels per world unit of its own image, so
+                // the panel shows the world extent that image covers.
+                if (height > 0.0f && focal_y > 0.0f && reference_height > 0) {
+                    applyPanelOrthoScale(*rm, views_, target_viewport,
+                                         focal_y * static_cast<float>(reference_height) / height);
+                }
+            } else if (projection.orthographic) {
+                // A perspective camera shown in the orthographic viewer keeps the framing
+                // its lens has at the pivot plane.
+                if (const auto scale = orthoScaleAtViewDepth(projection.focal_length_mm, reference_height,
+                                                             target_viewport.camera.pivotViewDepth())) {
+                    applyPanelOrthoScale(*rm, views_, target_viewport,
+                                         std::clamp(*scale, lfs::rendering::MIN_ORTHO_SCALE,
+                                                    lfs::rendering::MAX_ORTHO_SCALE));
+                }
             }
+        }
+
+        // Save as home position after projection and orthographic zoom are applied so the
+        // first orthographic camera captures its world extent too.
+        if (!target_viewport.camera.home_saved) {
+            target_viewport.camera.saveHomePosition(orthographicHomeExtent(views_, target_viewport));
         }
 
         // Force immediate camera update
@@ -4109,6 +4712,7 @@ namespace lfs::vis {
         // Set this as the current camera for GT comparison
         if (rendering_manager) {
             rendering_manager->setCurrentCameraId(event.cam_id);
+            rendering_manager->setCurrentCameraViewIndex(effective_view_index);
         }
 
         if (auto* trainer_mgr = services().trainerOrNull(); trainer_mgr && trainer_mgr->getTrainer()) {
@@ -4152,16 +4756,35 @@ namespace lfs::vis {
         const auto target = views_.findView(view);
         if (!target.valid())
             return false;
+        auto& viewport = panelCamera(target);
         if (selection)
-            return handleFocusSelection(*target.viewport);
+            return handleFocusSelection(viewport);
         glm::vec3 bounds_min;
         glm::vec3 bounds_max;
         if (!computeWholeSceneBounds(bounds_min, bounds_max))
             return false;
-        target.viewport->camera.focusOnBounds(bounds_min, bounds_max);
+        frameBoundsInPanel(views_, viewport, bounds_min, bounds_max);
         if (auto* const rendering = services().renderingOrNull())
             rendering->markCameraCut(view);
-        publishCameraMove(target.viewport);
+        publishCameraMove(&viewport);
+        return true;
+    }
+
+    bool InputController::frameVisibleNode(Viewport& viewport, const core::Scene& scene,
+                                           const core::SceneNode& node, const glm::mat4& preview_transform) {
+        if (!scene.isNodeEffectivelyVisible(node.id))
+            return false;
+        glm::vec3 minimum(std::numeric_limits<float>::max());
+        glm::vec3 maximum(std::numeric_limits<float>::lowest());
+        expandNodeWorldBounds(scene, node, minimum, maximum, true, preview_transform);
+        if (minimum.x > maximum.x)
+            return false;
+        // An alignment session frames its own panels, zoom included.
+        if (auto* const alignment = op::ModelAlignmentOperator::active();
+            alignment && alignment->frameBounds(viewport, minimum, maximum)) {
+            return true;
+        }
+        frameBoundsInPanel(views_, viewport, minimum, maximum);
         return true;
     }
 
@@ -4173,6 +4796,16 @@ namespace lfs::vis {
             return false;
 
         const auto& scene = sm->getScene();
+        if (auto* renderer = services().renderingOrNull(); renderer && op::modelAlignmentSession()) {
+            const auto& alignment = *op::modelAlignmentSession();
+            const bool right = &target_viewport == &renderer->projectSecondaryViewport();
+            const auto* node = scene.getNodeByUuid(alignment.nodes[right ? 1 : 0]);
+            if (!node || !frameVisibleNode(target_viewport, scene, *node,
+                                           right ? alignment.preview.value_or(glm::mat4(1.0f)) : glm::mat4(1.0f)))
+                return false;
+            publishCameraMove(&target_viewport);
+            return true;
+        }
         const auto& selected = sm->getSelectedNodeNames();
 
         glm::vec3 total_min(std::numeric_limits<float>::max());
@@ -4195,7 +4828,7 @@ namespace lfs::vis {
         }
 
         if (has_bounds) {
-            target_viewport.camera.focusOnBounds(total_min, total_max);
+            frameBoundsInPanel(views_, target_viewport, total_min, total_max);
             if (auto* const rendering = services().renderingOrNull())
                 rendering->markCameraCut(views_.viewId(target_viewport));
             publishCameraMove(&target_viewport);
@@ -4227,7 +4860,7 @@ namespace lfs::vis {
         return out_min.x <= out_max.x;
     }
 
-    // Cached whole-scene radius used to scale WASD speed and cap pan distance by
+    // Cached whole-scene radius used to seed the depth range and cap analog pan by
     // splat size. Uses the trimmed (1st/99th percentile) bounds so a few far-flung
     // floaters can't blow up the extent and make navigation far too fast. Lazily
     // computed after load (bounds may not exist the instant SceneLoaded fires) and
@@ -4275,7 +4908,7 @@ namespace lfs::vis {
 
     void InputController::handleResetCameraHome(Viewport& target_viewport) {
         auto* const rendering = services().renderingOrNull();
-        resetViewportToHome(target_viewport, rendering, views_.viewId(target_viewport));
+        resetViewportToHome(views_, target_viewport);
         if (rendering)
             rendering->markCameraCut(views_.viewId(target_viewport));
         publishCameraMove(&target_viewport);
@@ -4289,7 +4922,8 @@ namespace lfs::vis {
 
     void InputController::setHome() {
         auto& target = activeKeyboardViewport();
-        target.camera.saveHomePosition();
+        // Orthographic zoom is not part of the pose, so the home keeps the world extent it shows.
+        target.camera.saveHomePosition(orthographicHomeExtent(views_, target));
         publishCameraMove(&target);
         if (auto* const viewer = lfs::python::get_visualizer())
             viewer->projectMarkSessionChapterCommitted("VIEW");
@@ -4416,6 +5050,7 @@ namespace lfs::vis {
 
         auto* const rendering = services().renderingOrNull();
         PanelInteractionState state;
+        state.view = view.id;
         state.viewport = view.viewport;
         if (!rendering) {
             state.panel = SplitViewPanelId::Left;
@@ -4443,6 +5078,23 @@ namespace lfs::vis {
         return state.valid() ? std::optional<PanelInteractionState>(state) : std::nullopt;
     }
 
+    void InputController::focusSplitPanel(const ViewId view, const SplitViewPanelId panel) {
+        auto* const rendering = services().renderingOrNull();
+        if (!rendering || !rendering->isIndependentSplitViewActive(view) || rendering->isSplitWipeActive(view) ||
+            rendering->getFocusedSplitPanel(view) == panel)
+            return;
+        pauseGamepadNavigation();
+        rendering->setFocusedSplitPanel(panel, view);
+    }
+
+    Viewport& InputController::panelCamera(const ViewTarget& view) const {
+        auto* const rendering = services().renderingOrNull();
+        return rendering && rendering->isIndependentSplitViewActive(view.id) &&
+                       rendering->getFocusedSplitPanel(view.id) == SplitViewPanelId::Right
+                   ? rendering->projectSecondaryViewport(view.id)
+                   : *view.viewport;
+    }
+
     void InputController::clearSelectedCameraContextMenuGesture() {
         pending_camera_context_menu_ = {};
     }
@@ -4452,9 +5104,17 @@ namespace lfs::vis {
         LOG_PERF("InputController::beginPanDrag button={} pos=({},{})", button, x, y);
         const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
         interaction.viewport->camera.finishGlide();
-        interaction.viewport->camera.setSceneExtent(sceneExtent());
-        interaction.viewport->camera.startPan(glm::vec2(x, y), current_time);
+        lfs::rendering::DepthSample surface;
+        if (auto* rendering = services().renderingOrNull();
+            rendering && !viewProjection(rendering, interaction.view).orthographic) {
+            surface = rendering->sampleDepthAt(
+                interaction.view,
+                glm::ivec2(interaction.local_x, interaction.local_y),
+                glm::ivec2(interaction.width, interaction.height), interaction.panel, /*nonblocking=*/true);
+        }
+        interaction.viewport->camera.startPan(glm::vec2(x, y), current_time, surface);
         drag_view_ = rememberViewport(interaction.viewport);
+        focusSplitPanel(interaction.view, interaction.panel);
         drag_mode_ = DragMode::Pan;
         drag_button_ = button;
     }
@@ -4475,7 +5135,7 @@ namespace lfs::vis {
 
         drag_mode_ = DragMode::None;
         drag_button_ = -1;
-        drag_view_ = kNoView;
+        drag_view_ = {};
         gt_image_pan_start_mouse_ = {0.0, 0.0};
         gt_image_pan_start_origin_ = {0, 0};
         gt_image_pan_started_while_loading_ = false;
@@ -4572,7 +5232,7 @@ namespace lfs::vis {
         }
         wasdMomentumViewport()->camera.clearWasdMomentum();
         wasdMomentumViewport()->camera.clearDroneMotion();
-        wasd_momentum_view_ = kNoView;
+        wasd_momentum_view_ = {};
     }
 
     bool InputController::canOpenSelectedCameraContextMenu(const int hovered_camera_uid) const {
@@ -4604,12 +5264,24 @@ namespace lfs::vis {
             return;
         }
 
-        auto& scene = scene_manager->getScene();
+        const auto& scene = scene_manager->getScene();
+        std::vector<core::Scene::CameraTrainingFlag> flags;
+        flags.reserve(selected_names.size());
         for (const auto& selected_name : selected_names) {
             const auto* const node = scene.getNode(selected_name);
-            if (node && node->type == core::NodeType::CAMERA) {
-                scene.setCameraTrainingEnabled(node->name, enabled);
-            }
+            if (node && node->type == core::NodeType::CAMERA)
+                flags.push_back({.camera_id = node->id, .enabled = enabled});
+        }
+        if (flags.empty())
+            return;
+        const auto result = flags.size() == 1
+                                ? scene_manager->setCameraTrainingEnabledWithHistory(
+                                      flags.front().camera_id, enabled)
+                                : scene_manager->setCameraTrainingFlagsWithHistory(flags);
+        if (!result) {
+            if (auto* gui = services().guiOrNull())
+                gui->enqueueToast({.title = LOC("scene.camera_selection"),
+                                   .message = std::string(result.error().user_message())});
         }
     }
 
@@ -4743,10 +5415,15 @@ namespace lfs::vis {
                     return;
                 }
 
-                if (action == "enable_train") {
-                    scene_manager->getScene().setCameraTrainingEnabled(camera_name, true);
-                } else if (action == "disable_train") {
-                    scene_manager->getScene().setCameraTrainingEnabled(camera_name, false);
+                const auto camera_id = scene_manager->getScene().getNodeIdByName(camera_name);
+                if (action == "enable_train" || action == "disable_train") {
+                    const auto result = scene_manager->setCameraTrainingEnabledWithHistory(
+                        camera_id, action == "enable_train");
+                    if (!result) {
+                        if (auto* gui = services().guiOrNull())
+                            gui->enqueueToast({.title = LOC("scene.camera_selection"),
+                                               .message = std::string(result.error().user_message())});
+                    }
                 }
             });
     }
@@ -4765,7 +5442,7 @@ namespace lfs::vis {
 
         target_viewport.camera.clearOrbitMomentum();
         if (&target_viewport == orbitCoastViewport()) {
-            orbit_coast_view_ = kNoView;
+            orbit_coast_view_ = {};
         }
 
         if (auto* const rendering = services().renderingOrNull()) {
@@ -4781,22 +5458,12 @@ namespace lfs::vis {
     // is hovered, they target the active view.
     Viewport& InputController::activeKeyboardViewport() {
         const auto hovered = views_.viewAt(static_cast<float>(hover_pos_.x), static_cast<float>(hover_pos_.y));
-        if (hovered.valid())
-            return *hovered.viewport;
-        if (auto* const rendering = services().renderingOrNull()) {
-            return viewport();
-        }
-        return viewport();
+        return panelCamera(hovered.valid() ? hovered : views_.activeView());
     }
 
     const Viewport& InputController::activeKeyboardViewport() const {
         const auto hovered = views_.viewAt(static_cast<float>(hover_pos_.x), static_cast<float>(hover_pos_.y));
-        if (hovered.valid())
-            return *hovered.viewport;
-        if (auto* const rendering = services().renderingOrNull()) {
-            return viewport();
-        }
-        return viewport();
+        return panelCamera(hovered.valid() ? hovered : views_.activeView());
     }
 
     void InputController::updateCameraSpeed(const bool increase) {
@@ -4827,12 +5494,17 @@ namespace lfs::vis {
         Viewport* target_viewport, const bool preserve_gt_comparison) {
         LOG_PERF("InputController::publishCameraMove drag_mode={}", static_cast<int>(drag_mode_));
         auto* const active_viewport = target_viewport ? target_viewport : &viewport();
-        if (selection_tool_ && selection_tool_->isEnabled()) {
-            selection_tool_->syncDepthFilterToCamera(views_.viewId(*active_viewport), *active_viewport);
+        // The depth window follows the view's own camera, not the second camera of Align Models.
+        if (const auto view = views_.viewId(*active_viewport);
+            selection_tool_ && selection_tool_->isEnabled() && views_.findView(view).viewport == active_viewport) {
+            selection_tool_->syncDepthFilterToCamera(view, *active_viewport);
         }
 
         if (auto* const rendering = services().renderingOrNull()) {
             const auto view = views_.viewId(*active_viewport);
+            if (auto* alignment = op::ModelAlignmentOperator::active();
+                alignment && alignment->session()->view == view)
+                alignment->syncCamera(*active_viewport);
             if (!preserve_gt_comparison &&
                 rendering->settingsForView(view).split_view_mode == SplitViewMode::GTComparison) {
                 rendering->editViewSettings(view, [](ViewSettings& settings) {
@@ -4882,7 +5554,8 @@ namespace lfs::vis {
         }
     }
 
-    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance) const {
+    glm::vec3 InputController::unprojectScreenPoint(double x, double y, float fallback_distance,
+                                                    const bool use_visible_depth) const {
         auto* const rendering = services().renderingOrNull();
         const auto target = views_.viewAt(static_cast<float>(x), static_cast<float>(y));
         const auto interaction = rendering && target.valid()
@@ -4898,52 +5571,88 @@ namespace lfs::vis {
 
         const float local_x = static_cast<float>(x) - interaction->x;
         const float local_y = static_cast<float>(y) - interaction->y;
-        const auto render_settings = rendering->settingsForView(target.id);
-        const float focal_length_mm = render_settings.focal_length_mm;
-        const float ortho_scale = render_settings.ortho_scale;
-        Viewport projection_viewport = *target_viewport;
-        projection_viewport.windowSize = glm::ivec2(
-            std::max(static_cast<int>(interaction->width), 1),
-            std::max(static_cast<int>(interaction->height), 1));
+        if (!interaction->sampling_frame) {
+            const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
+            return target_viewport->camera.t + forward * fallback_distance;
+        }
+        const auto& sampling_frame = *interaction->sampling_frame;
 
         const int sample_x = static_cast<int>(local_x);
         const int sample_y = static_cast<int>(local_y);
-        float depth = -1.0f;
-        if (auto* const scene_manager = services().sceneOrNull()) {
-            depth = rendering->renderExpectedDepthAtPixel(
-                RenderingManager::ExpectedDepthSampleRequest{
-                    .view = target.id,
-                    .scene_manager = scene_manager,
-                    .viewport = &projection_viewport,
-                    .render_size = projection_viewport.windowSize,
-                    .pixel = {sample_x, sample_y},
-                    .focal_length_mm = focal_length_mm,
-                    .orthographic = render_settings.orthographic,
-                    .ortho_scale = ortho_scale,
-                    .panel = interaction->panel,
-                });
+        const glm::ivec2 sample_source_size{
+            std::max(static_cast<int>(interaction->width), 1),
+            std::max(static_cast<int>(interaction->height), 1)};
+        // The sample carries its own validity: an orthographic surface at or behind the
+        // eye plane has a zero or negative depth and is still a hit.
+        lfs::rendering::DepthSample depth;
+        const bool wipe = rendering->isSplitWipeActive(target.id);
+        glm::ivec2 depth_pixel{sample_x, sample_y};
+        glm::ivec2 depth_source_size = sample_source_size;
+        if (interaction->depth_slot == RenderingManager::ViewerArtifactSlot::None) {
+            depth = lfs::rendering::DepthSample::unavailable();
+        } else if (use_visible_depth) {
+            depth = rendering->sampleDepthAt(
+                target.id, {sample_x, sample_y}, sample_source_size, interaction->panel);
+        } else if (wipe) {
+            // Wipe depth uses full viewport coordinates and one output slot per side.
+            const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
+            const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
+                                   local_y * rendered_size.y / interaction->height};
+            depth_pixel = pixel;
+            depth_source_size = rendered_size;
+            depth = rendering->sampleSurfaceDepthAt(target.id, pixel, rendered_size, interaction->panel);
+        } else if (auto* const scene_manager = services().sceneOrNull()) {
+            RenderingManager::ExpectedDepthSampleRequest request(
+                {sample_x, sample_y}, sample_source_size, sampling_frame);
+            request.view = target.id;
+            request.scene_manager = scene_manager;
+            request.equirectangular = interaction->equirectangular;
+            request.panel = interaction->panel;
+            depth = rendering->renderExpectedDepthSampleAt(
+                request);
         }
-        if (depth <= 0.0f) {
-            depth = rendering->getDepthAtPixel(target.id, sample_x, sample_y, interaction->panel);
+        if (!depth.hit() && !wipe && !use_visible_depth) {
+            depth = rendering->sampleDepthAt(
+                target.id, {sample_x, sample_y}, sample_source_size, interaction->panel);
         }
 
-        if (depth > 0.0f) {
-            const glm::vec3 world = projection_viewport.unprojectPixel(
-                local_x, local_y, depth, focal_length_mm, render_settings.orthographic, ortho_scale);
-            if (Viewport::isValidWorldPosition(world)) {
-                return world;
+        if (depth.hit()) {
+            const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+            const auto raster_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                depth_pixel,
+                depth_source_size,
+                {.storage_size = full_raster_size,
+                 .full_raster_size = full_raster_size,
+                 .storage_origin = {0, 0}});
+            if (raster_pixel) {
+                const glm::vec3 world = sampling_frame.unprojectRasterPixel(
+                    glm::vec2(*raster_pixel), depth.view_depth);
+                if (Viewport::isValidWorldPosition(world)) {
+                    return world;
+                }
             }
         }
 
-        const glm::vec3 fallback_world =
-            projection_viewport.unprojectPixel(
-                local_x, local_y, fallback_distance, focal_length_mm, render_settings.orthographic, ortho_scale);
+        if (!std::isfinite(fallback_distance))
+            return glm::vec3(Viewport::INVALID_WORLD_POS);
+
+        const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+        const auto fallback_pixel = lfs::rendering::mapPixelCenterToArtifact(
+            {sample_x, sample_y},
+            sample_source_size,
+            {.storage_size = full_raster_size,
+             .full_raster_size = full_raster_size,
+             .storage_origin = {0, 0}});
+        const glm::vec3 fallback_world = fallback_pixel
+                                             ? sampling_frame.unprojectRasterPixel(
+                                                   glm::vec2(*fallback_pixel), fallback_distance)
+                                             : glm::vec3(Viewport::INVALID_WORLD_POS);
         if (Viewport::isValidWorldPosition(fallback_world)) {
             return fallback_world;
         }
 
-        const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
-        return target_viewport->camera.t + forward * fallback_distance;
+        const glm::vec3 forward = lfs::rendering::cameraForward(sampling_frame.rotation);
+        return sampling_frame.translation + forward * fallback_distance;
     }
 
     std::pair<glm::vec3, glm::vec3> InputController::computePickRay(double x, double y) const {
@@ -4963,23 +5672,36 @@ namespace lfs::vis {
             return {camera_pos, forward};
         }
 
-        const float local_x = static_cast<float>(x) - interaction->x;
-        const float local_y = static_cast<float>(y) - interaction->y;
-        const glm::vec3 world_dir = lfs::rendering::computePickRayDirection(
+        // A perspective ray leaves the eye. An orthographic ray is parallel to the view
+        // axis and starts on the eye plane under the pointer.
+        const auto projection = viewProjection(rendering, target.id);
+        return lfs::rendering::computePickRay(
             R,
+            camera_pos,
             glm::ivec2(
                 std::max(static_cast<int>(interaction->width), 1),
                 std::max(static_cast<int>(interaction->height), 1)),
-            local_x,
-            local_y,
-            rendering->settingsForView(target.id).focal_length_mm);
-        return {camera_pos, world_dir};
+            static_cast<float>(x) - interaction->x,
+            static_cast<float>(y) - interaction->y,
+            projection.focal_length_mm,
+            projection.orthographic,
+            panelOrthoScale(*target_viewport, target.viewport->windowSize.y, projection.ortho_scale, interaction->height));
+    }
+
+    input::Action InputController::dragActionForPointer(const input::MouseButton button, const int modifiers) const {
+        return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_);
+    }
+
+    input::Action InputController::scrollActionForPointer(const int modifiers) const {
+        return bindings_.getActionForScroll(getCurrentToolMode(), modifiers, held_keys_);
     }
 
     input::ToolMode InputController::getCurrentToolMode() const {
         if (vr_viewing_)
             return input::ToolMode::VR;
-        if (UnifiedToolRegistry::instance().getActiveTool() == "builtin.cropbox")
+        if (op::operators().isModal(op::BuiltinOp::ModelAlignment))
+            return input::ToolMode::ALIGN;
+        if (isCropToolId(UnifiedToolRegistry::instance().getActiveTool()))
             return input::ToolMode::CROP_BOX;
         if (selection_tool_ && selection_tool_->isEnabled())
             return input::ToolMode::SELECTION;

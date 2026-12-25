@@ -20,7 +20,7 @@ namespace lfs::training {
         void forward(const PPISPInputs& p, In rgb, Out corrected, const PPISPRegion& r) {
             kernels::launch_ppisp_forward_chw_region(
                 p.exposure.ptr<float>(), p.vignetting.ptr<float>(), p.color.ptr<float>(), p.crf.ptr<float>(),
-                rgb.ptr<float>(), corrected.ptr<float>(), static_cast<int>(rgb.shape()[1]),
+                kernels::FloatImageView(rgb), kernels::MutableFloatImageView(corrected), static_cast<int>(rgb.shape()[1]),
                 static_cast<int>(rgb.shape()[2]), r.x_offset, r.y_offset,
                 r.full_width > 0 ? r.full_width : static_cast<int>(rgb.shape()[2]), r.full_height,
                 r.cameras, r.frames, r.camera_index, r.frame_index, nullptr);
@@ -30,16 +30,17 @@ namespace lfs::training {
                       int cameras, int frames, int camera_index, int frame_index) {
             kernels::launch_ppisp_backward_chw(
                 p.exposure.ptr<float>(), p.vignetting.ptr<float>(), p.color.ptr<float>(), p.crf.ptr<float>(),
-                rgb.ptr<float>(), grad_output.ptr<float>(), g.exposure.ptr<float>(), g.vignetting.ptr<float>(),
+                kernels::FloatImageView(rgb), grad_output.ptr<float>(), g.exposure.ptr<float>(), g.vignetting.ptr<float>(),
                 g.color.ptr<float>(), g.crf.ptr<float>(), grad_rgb.ptr<float>(),
                 static_cast<int>(rgb.shape()[1]), static_cast<int>(rgb.shape()[2]),
                 cameras, frames, camera_index, frame_index, nullptr);
         }
 
         void adam(const PPISPAdamGroup& g, const PPISPAdamUpdateParams& p) {
-            kernels::launch_ppisp_adam_update(g.parameter.ptr<float>(), g.moment1.ptr<float>(),
-                                              g.moment2.ptr<float>(), g.gradient.ptr<float>(), static_cast<int>(g.parameter.numel()),
-                                              p.lr, p.beta1, p.beta2, p.bc1_rcp, p.bc2_sqrt_rcp, p.eps, nullptr);
+            const kernels::PPISPAdamGroup group{g.parameter.ptr<float>(), g.moment1.ptr<float>(), g.moment2.ptr<float>(),
+                                                g.gradient.ptr<float>(), static_cast<int>(g.parameter.numel())};
+            kernels::launch_ppisp_adam_update_batched(group, {}, {}, {}, p.lr, p.beta1, p.beta2, p.bc1_rcp,
+                                                      p.bc2_sqrt_rcp, p.eps, nullptr);
         }
 
         void adam_batch(const std::array<PPISPAdamGroup, 4>& groups, const PPISPAdamUpdateParams& p) {
@@ -59,7 +60,7 @@ namespace lfs::training {
         void vignetting_regularization(In parameters, Out gradient, Out loss,
                                        float center, float channel, float non_positive) {
             kernels::launch_ppisp_vignetting_reg(parameters.ptr<float>(), optional_ptr(gradient), optional_ptr(loss),
-                                                 static_cast<int>(parameters.numel() / 15), center, channel, non_positive, nullptr);
+                                                 static_cast<int>(parameters.numel() / 15), center, channel, non_positive, 0.0f, nullptr);
         }
 
         void project_mean(Out exposure, Out color) {
@@ -82,17 +83,24 @@ namespace lfs::training {
                 LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
                 return;
             }
-            cudaMemcpyAsync(fc_input.ptr<float>(), features.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream);
+            features.sync_to_stream(stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input.ptr<float>(), features.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, stream));
             if (exposure_prior != 1.0f) {
-                cudaMemcpyAsync(fc_input.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
-                                cudaMemcpyHostToDevice, stream);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
+                                               cudaMemcpyHostToDevice, stream));
             }
         }
 
         void backward_layer(In grad_output, In activation, In weight,
                             Out weight_gradient, Out bias_gradient, Out grad_input) {
             const auto stream = core::getCurrentCUDAStream();
+            for (const auto* input : {&grad_output, &activation, &weight})
+                input->sync_to_stream(stream);
+            for (auto* output : {&weight_gradient, &bias_gradient, &grad_input}) {
+                if (output->is_valid() && output->stream() != stream)
+                    output->set_stream(stream);
+            }
             const int m = static_cast<int>(grad_output.numel());
             const int n = static_cast<int>(activation.numel());
             kernels::launch_outer_product_accumulate(grad_output.ptr<float>(), activation.ptr<float>(),

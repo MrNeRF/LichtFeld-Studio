@@ -134,7 +134,12 @@ float3 fresnelSchlick(float cosTheta, float3 f0) {
     return f0 + (1.0 - f0) * pow(saturate(1.0 - cosTheta), 5.0);
 }
 
-float normalizedDepth(float depth, float lo, float hi) {
+float normalizedDepth(float depth, float lo, float hi, bool orthographic) {
+    if (orthographic) {
+        // Orthographic view depth is signed, so it has no logarithm.
+        hi = max(hi, lo + 1.0e-4);
+        return smoothstep(0.0, 1.0, clamp((depth - lo) / (hi - lo), 0.0, 1.0));
+    }
     lo = max(lo, 1.0e-4);
     hi = max(hi, lo + 1.0e-4);
     depth = clamp(depth, lo, hi);
@@ -182,13 +187,14 @@ float shadowFactor(float3 world) {
 [shader("fragment")]
 float4 meshFragment(MeshOutput input, bool front : SV_IsFrontFace) : SV_Target {
     float4 depthView = uniformRecord(U_DEPTH_VIEW);
+    const float4 cameraForward = uniformRecord(U_CAMERA_FORWARD); // w: orthographic
+    const bool orthographic = cameraForward.w > 0.5;
     if (depthView.x > 0.5) {
         float hi = depthView.z;
         const float lo = depthView.y;
         if (hi <= lo + 1.0e-5) hi = lo + 1.0;
-        const float depth = dot(input.world - uniformRecord(U_CAMERA).xyz,
-                                uniformRecord(U_CAMERA_FORWARD).xyz);
-        const float nearT = 1.0 - normalizedDepth(depth, lo, hi);
+        const float depth = dot(input.world - uniformRecord(U_CAMERA).xyz, cameraForward.xyz);
+        const float nearT = 1.0 - normalizedDepth(depth, lo, hi, orthographic);
         const float3 color = depthView.w > 0.5 ? float3(nearT) : depthPalette(nearT);
         return float4(color, 1.0);
     }
@@ -220,7 +226,8 @@ float4 meshFragment(MeshOutput input, bool front : SV_IsFrontFace) : SV_Target {
     }
 
     float4 lightParams = uniformRecord(U_LIGHT);
-    float3 v = normalize(uniformRecord(U_CAMERA).xyz - input.world);
+    // Orthographic rays are parallel: the direction to the viewer is constant.
+    float3 v = orthographic ? -normalize(cameraForward.xyz) : normalize(uniformRecord(U_CAMERA).xyz - input.world);
     float3 l = normalize(uniformRecord(U_LIGHT_DIR).xyz);
     float3 h = normalize(v + l);
     float nDotL = max(dot(n, l), 0.0);

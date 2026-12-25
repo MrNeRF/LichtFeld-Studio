@@ -3,9 +3,8 @@
 
 // GeometryLossOps kernels: ports of depth_loss.cu, normal_loss.cu and
 // normal_consistency_loss.cu. MSL has no double, so the per-block statistics
-// are float sums stored at the start of the CUDA double region, and the depth
-// prior variance is accumulated around a per-image shift instead of as raw
-// moments. The float prefix (finals) keeps the CUDA slots.
+// are float sums stored at the start of the CUDA double region. The float
+// prefix (finals) keeps the CUDA slots.
 
 // Fast math may fold isfinite to true; test the exponent bits instead.
 static bool geom_finite(const float x) {
@@ -31,7 +30,7 @@ struct GeomParams {
     float loss_weight;
     float lambda_grad;
     float quantization_step;
-    float floor_override;
+    uint metric; // the anchor fits metric depth
     int anchor_model;
     float anchor_scale, anchor_shift, anchor_floor;
     float min_count, min_weight;
@@ -44,23 +43,28 @@ constant constexpr int kGeomMaxStats = 3;
 
 // Depth slots (depth_loss_slots).
 constant constexpr int kDepthValid = 0, kDepthModel = 1, kDepthScale = 2, kDepthShift = 3, kDepthFloor = 4,
-                       kDepthInvNorm = 5, kDepthSumAlpha = 6, kDepthCount = 7, kDepthMeanE = 8, kDepthSigmaP = 9;
+                       kDepthInvNorm = 5, kDepthSumAlpha = 6, kDepthCount = 7, kDepthMeanE = 8, kDepthSigmaP = 9,
+                       kDepthMeanP = 10, kDepthMeanD = 11, kDepthSigmaFloor = 12;
 // Normal and consistency slots (normal_loss_slots, normal_consistency_slots).
 constant constexpr int kNormalValid = 0, kNormalSumAlpha = 1, kNormalCount = 2, kNormalMeanCos = 3,
                        kNormalInvNorm = 4;
 
-constant constexpr float kDepthFloorFraction = 0.05f;
 constant constexpr float kDepthMinAlpha = 1.0e-3f;
 constant constexpr float kDepthResidualScale = 2.0f;
 constant constexpr float kDepthMinVariance = 1.0e-20f;
 constant constexpr float kDepthMinFloor = 1.0e-8f;
+constant constexpr float kDepthTargetSigmaFraction = 0.5f;
+constant constexpr float kDepthMinRelSigma = 0.02f;
+constant constexpr float kDepthMetricSigmaAbs = 0.05f;
+constant constexpr float kDepthMetricSigmaRel = 0.01f;
 constant constexpr float kNormalMinAlpha = 1.0e-3f;
 constant constexpr float kNormalMinPriorNorm = 0.5f;
 constant constexpr float kNormalMinRenderNorm = 0.1f;
 constant constexpr float kConsistencyMinAlpha = 0.5f;
 constant constexpr float kConsistencyMaxRelJump = 0.05f;
 constant constexpr float kConsistencyMinDepth = 1.0e-6f;
-constant constexpr float kConsistencyMinCrossSq = 1.0e-24f;
+constant constexpr float kConsistencyMinCrossSq = 1.0e-36f;
+constant constexpr float kConsistencyMinCrossSinSq = 1.0e-6f;
 
 struct GeomThread {
     uint rank, width, group, groups, simd_lane, simd_group, simd_groups;
@@ -109,115 +113,28 @@ static bool depth_active(const float target, const float depth, const float alph
            geom_finite(alpha);
 }
 
-kernel void geom_depth_primary(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[3] = {0.0f, 0.0f, 0.0f};
-    const uint pixels = uint(p.width) * uint(p.height);
-    for (uint i = group * width + rank; i < pixels; i += groups * width) {
-        const float t = p.target[i], d = p.depth[i], a = p.alpha[i];
-        if (!depth_active(t, d, a))
-            continue;
-        const float w = geom_pixel_weight(p, i);
-        if (w == 0.0f)
-            continue;
-        const float aw = a * w;
-        sums[0] += aw;
-        sums[1] += aw * (fmax(d, 0.0f) / a);
-        sums[2] += 1.0f;
-    }
-    geom_store_block(p, sums, 3, GEOM_THREAD, scratch);
-}
-
-kernel void geom_depth_finalize_primary(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[3];
-    geom_sum_blocks(p, sums, 3, GEOM_THREAD, scratch);
-    if (rank != 0)
-        return;
-    const bool valid = sums[0] > 0.0f;
-    const float mean_e = valid ? sums[1] / sums[0] : 0.0f;
-    p.finals[kDepthValid] = valid ? 1.0f : 0.0f;
-    p.finals[kDepthFloor] = fmax(kDepthMinFloor, kDepthFloorFraction * mean_e);
-    p.finals[kDepthSumAlpha] = sums[0];
-    p.finals[kDepthCount] = sums[2];
-    p.finals[kDepthMeanE] = mean_e;
-}
-
-static float depth_floor(constant GeomParams& p) {
-    return p.floor_override > 0.0f ? p.floor_override : p.finals[kDepthFloor];
-}
-
-// Moments of p = 1/(e + floor) around shift = 1/(mean_e + floor), so the
-// variance does not cancel in float.
-kernel void geom_depth_inverse(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[2] = {0.0f, 0.0f};
-    const float floor_f = depth_floor(p);
-    const float shift = 1.0f / (p.finals[kDepthMeanE] + floor_f);
-    const uint pixels = uint(p.width) * uint(p.height);
-    if (p.finals[kDepthValid] > 0.5f) {
-        for (uint i = group * width + rank; i < pixels; i += groups * width) {
-            const float t = p.target[i], d = p.depth[i], a = p.alpha[i];
-            if (!depth_active(t, d, a))
-                continue;
-            const float w = geom_pixel_weight(p, i);
-            if (w == 0.0f)
-                continue;
-            const float e = fmax(d, 0.0f) / a;
-            const float dp = 1.0f / (e + floor_f) - shift;
-            const float aw = a * w;
-            sums[0] += aw * dp;
-            sums[1] += aw * dp * dp;
-        }
-    }
-    geom_store_block(p, sums, 2, GEOM_THREAD, scratch);
-}
-
-kernel void geom_depth_finalize_alignment(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[2];
-    geom_sum_blocks(p, sums, 2, GEOM_THREAD, scratch);
-    if (rank != 0)
-        return;
-    const bool valid = p.finals[kDepthValid] > 0.5f && p.anchor_floor > 0.0f && geom_finite(p.anchor_scale) &&
-                       geom_finite(p.anchor_shift);
-    const float sum_alpha = p.finals[kDepthSumAlpha];
-    float sigma_p = 0.0f;
-    if (valid) {
-        const float mean = sums[0] / sum_alpha;
-        const float var = fmax(sums[1] / sum_alpha - mean * mean, 0.0f);
-        sigma_p = sqrt(fmax(var, kDepthMinVariance));
-        p.finals[kDepthFloor] = p.anchor_floor;
-    }
-    p.finals[kDepthValid] = valid ? 1.0f : 0.0f;
-    p.finals[kDepthModel] = float(p.anchor_model);
-    p.finals[kDepthScale] = p.anchor_scale;
-    p.finals[kDepthShift] = p.anchor_shift;
-    p.finals[kDepthSigmaP] = sigma_p;
-    p.finals[kDepthInvNorm] = valid ? 1.0f / sum_alpha : 0.0f;
-}
-
 struct DepthSample {
     bool ok;
-    float alpha, weighted_alpha, e, p, d, delta;
+    float alpha, weighted_alpha, e, p, d, fit, delta;
 };
 
 static DepthSample depth_sample(constant GeomParams& p, const uint i, const int model, const float a, const float b,
                                 const float floor_f, const float p_max, const float half_step) {
-    DepthSample s = {false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    DepthSample s = {false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const float t = p.target[i], d_raw = p.depth[i], alpha = p.alpha[i];
     if (!depth_active(t, d_raw, alpha))
         return s;
     const float w = geom_pixel_weight(p, i);
     if (w == 0.0f)
         return s;
+    const float fit = a * t + b;
+    if (!(fit > 0.0f) || !geom_finite(fit))
+        return s;
     s.alpha = alpha;
     s.weighted_alpha = alpha * w;
     s.e = fmax(d_raw, 0.0f) / alpha;
     s.p = 1.0f / (s.e + floor_f);
-    const float fit = a * t + b;
-    if (!(fit > 0.0f))
-        return s;
+    s.fit = fit;
     if (model == 0) {
         s.d = fmin(fit, p_max);
         s.delta = half_step;
@@ -227,6 +144,99 @@ static DepthSample depth_sample(constant GeomParams& p, const uint i, const int 
     }
     s.ok = true;
     return s;
+}
+
+// Weighted means of the depth, of the rendered and prior inverse depths, and of the noise floor.
+kernel void geom_depth_primary(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
+    threadgroup float scratch[32];
+    float sums[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const uint pixels = uint(p.width) * uint(p.height);
+    const float half_step = 0.5f * p.quantization_step * fabs(p.anchor_scale);
+    if (p.anchor_floor > 0.0f && geom_finite(p.anchor_scale) && geom_finite(p.anchor_shift)) {
+        const float p_max = 1.0f / p.anchor_floor;
+        for (uint i = group * width + rank; i < pixels; i += groups * width) {
+            const DepthSample s = depth_sample(p, i, p.anchor_model, p.anchor_scale, p.anchor_shift, p.anchor_floor,
+                                               p_max, half_step);
+            if (!s.ok)
+                continue;
+            const float noise = p.metric != 0 ? (kDepthMetricSigmaAbs + kDepthMetricSigmaRel * s.fit) * s.d * s.d : s.delta;
+            sums[0] += s.weighted_alpha;
+            sums[1] += s.weighted_alpha * s.e;
+            sums[2] += 1.0f;
+            sums[3] += s.weighted_alpha * s.p;
+            sums[4] += s.weighted_alpha * s.d;
+            sums[5] += s.weighted_alpha * noise;
+        }
+    }
+    geom_store_block(p, sums, 6, GEOM_THREAD, scratch);
+}
+
+kernel void geom_depth_finalize_primary(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
+    threadgroup float scratch[32];
+    float sums[6];
+    geom_sum_blocks(p, sums, 6, GEOM_THREAD, scratch);
+    if (rank != 0)
+        return;
+    const float sum_alpha = sums[0];
+    const bool valid = sum_alpha > 0.0f && p.anchor_floor > 0.0f && geom_finite(p.anchor_scale) &&
+                       geom_finite(p.anchor_shift);
+    p.finals[kDepthValid] = valid ? 1.0f : 0.0f;
+    p.finals[kDepthModel] = float(p.anchor_model);
+    p.finals[kDepthScale] = p.anchor_scale;
+    p.finals[kDepthShift] = p.anchor_shift;
+    p.finals[kDepthFloor] = valid ? p.anchor_floor : kDepthMinFloor;
+    p.finals[kDepthInvNorm] = valid ? 1.0f / sum_alpha : 0.0f;
+    p.finals[kDepthSumAlpha] = sum_alpha;
+    p.finals[kDepthCount] = sums[2];
+    p.finals[kDepthMeanE] = valid ? sums[1] / sum_alpha : 0.0f;
+    p.finals[kDepthMeanP] = valid ? sums[3] / sum_alpha : 0.0f;
+    p.finals[kDepthMeanD] = valid ? sums[4] / sum_alpha : 0.0f;
+    p.finals[kDepthSigmaFloor] = valid ? sums[5] / sum_alpha : 0.0f;
+}
+
+// Weighted variances of the two inverse depths.
+kernel void geom_depth_inverse(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
+    threadgroup float scratch[32];
+    float sums[3] = {0.0f, 0.0f, 0.0f};
+    const uint pixels = uint(p.width) * uint(p.height);
+    if (p.finals[kDepthValid] > 0.5f) {
+        const int model = int(p.finals[kDepthModel]);
+        const float a = p.finals[kDepthScale], b = p.finals[kDepthShift], floor_f = p.finals[kDepthFloor];
+        const float half_step = 0.5f * p.quantization_step * fabs(a), p_max = 1.0f / floor_f;
+        for (uint i = group * width + rank; i < pixels; i += groups * width) {
+            const DepthSample s = depth_sample(p, i, model, a, b, floor_f, p_max, half_step);
+            if (!s.ok)
+                continue;
+            const float dp = s.p - p.finals[kDepthMeanP], dd = s.d - p.finals[kDepthMeanD];
+            sums[0] += s.weighted_alpha;
+            sums[1] += s.weighted_alpha * dp * dp;
+            sums[2] += s.weighted_alpha * dd * dd;
+        }
+    }
+    geom_store_block(p, sums, 3, GEOM_THREAD, scratch);
+}
+
+kernel void geom_depth_finalize_alignment(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
+    threadgroup float scratch[32];
+    float sums[3];
+    geom_sum_blocks(p, sums, 3, GEOM_THREAD, scratch);
+    if (rank != 0)
+        return;
+    const bool valid = p.finals[kDepthValid] > 0.5f && sums[0] > 0.0f;
+    float sigma_p = 0.0f;
+    if (valid) {
+        // The prior's own spread and the noise floor keep a flat render from collapsing the scale.
+        const float var_p = fmax(sums[1] / sums[0], 0.0f), var_d = fmax(sums[2] / sums[0], 0.0f);
+        float noise = p.finals[kDepthSigmaFloor];
+        if (p.metric == 0)
+            noise = fmax(noise, kDepthMinRelSigma * p.finals[kDepthMeanP]);
+        const float fraction = kDepthTargetSigmaFraction * kDepthTargetSigmaFraction;
+        sigma_p = sqrt(fmax(fmax(var_p, fraction * var_d), fmax(noise * noise, kDepthMinVariance)));
+    }
+    p.finals[kDepthValid] = valid ? 1.0f : 0.0f;
+    p.finals[kDepthSigmaP] = sigma_p;
+    if (!valid)
+        p.finals[kDepthInvNorm] = 0.0f;
 }
 
 static float depth_rho(const float x) {
@@ -476,12 +486,13 @@ static DepthNormal depth_normal(constant GeomParams& p, const int x, const int y
     const uint W = uint(p.width);
     const uint i = uint(y) * W + uint(x);
     float e_c, a_c;
-    if (!geom_expected_depth(p, i, e_c, a_c))
+    if (geom_pixel_weight(p, i) == 0.0f || !geom_expected_depth(p, i, e_c, a_c))
         return s;
     const uint neighbor[4] = {uint(y)*W+(uint(x)+1)%W, uint(y)*W+(uint(x)+W-1)%W, i+W, i-W};
     const float jump = kConsistencyMaxRelJump * e_c;
     for (int k = 0; k < 4; ++k) {
-        if (!geom_expected_depth(p, neighbor[k], s.neighbor_e[k], s.neighbor_alpha[k]))
+        if (geom_pixel_weight(p, neighbor[k]) == 0.0f ||
+            !geom_expected_depth(p, neighbor[k], s.neighbor_e[k], s.neighbor_alpha[k]))
             return s;
         if (fabs(s.neighbor_e[k] - e_c) > jump)
             return s;
@@ -490,10 +501,15 @@ static DepthNormal depth_normal(constant GeomParams& p, const int x, const int y
     const float3 ty = s.neighbor_e[2] * geom_ray(p, x, y + 1) - s.neighbor_e[3] * geom_ray(p, x, y - 1);
     const float3 n_raw = float3(tx.y * ty.z - tx.z * ty.y, tx.z * ty.x - tx.x * ty.z, tx.x * ty.y - tx.y * ty.x);
     const float norm_sq = n_raw.x * n_raw.x + n_raw.y * n_raw.y + n_raw.z * n_raw.z;
-    if (!geom_finite(norm_sq) || norm_sq < kConsistencyMinCrossSq)
+    const float tx_norm_sq = tx.x * tx.x + tx.y * tx.y + tx.z * tx.z;
+    const float ty_norm_sq = ty.x * ty.x + ty.y * ty.y + ty.z * ty.z;
+    if (!geom_finite(norm_sq) || norm_sq < kConsistencyMinCrossSq ||
+        norm_sq < kConsistencyMinCrossSinSq * tx_norm_sq * ty_norm_sq)
         return s;
     // Camera-facing orientation, detached like the rasterizer's own flip.
     const float3 ray = geom_ray(p, x, y);
+    if (!geom_finite(ray.x) || !geom_finite(ray.y) || !geom_finite(ray.z))
+        return s;
     const float facing = n_raw.x * ray.x + n_raw.y * ray.y + n_raw.z * ray.z;
     s.sign = facing > 0.0f ? -1.0f : 1.0f;
     s.nraw_norm = sqrt(norm_sq);

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/events.hpp"
@@ -18,8 +19,10 @@
 #include "io/pipelined_image_loader.hpp"
 #include "lfs/training/ops/fast_services.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "licht_test_support.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/dataset.hpp"
+#include "training/kernels/parent_projection.cuh"
 #include "training/metrics/eval_image_labels.hpp"
 #include "training/metrics/eval_mask.hpp"
 #include "training/metrics/metrics.hpp"
@@ -64,6 +67,7 @@ using lfs::training::mean_normal_angle_deg;
 using lfs::training::median_depth_absrel;
 using lfs::training::MetricsEvaluator;
 using lfs::training::prepare_evaluation_view;
+using lfs::training::rendered_point_depth;
 
 namespace {
 
@@ -366,6 +370,36 @@ TEST(MetricsEvaluatorTest, GpuQuantizationMatchesTensorExpressionBitwise) {
     for (std::size_t i = 0; i < values.size(); ++i)
         ASSERT_EQ(std::bit_cast<std::uint32_t>(quantized[i]), std::bit_cast<std::uint32_t>(expression[i]))
             << "value " << values[i];
+}
+
+TEST(GeomMetricHelpers, ParentFrameNormalAndDirectDepthAbsRel) {
+    const float rotation[] = {0, 0, 1, 0, 1, 0, -1, 0, 0};
+    const auto alpha = cpu_hw({.8f}, 1, 1);
+    const auto angle = mean_normal_angle_deg(cpu_chw({1, 0, 0}, 3, 1, 1), cpu_chw({0, 0, 1}, 3, 1, 1), alpha, rotation);
+    ASSERT_TRUE(angle);
+    EXPECT_FLOAT_EQ(*angle, 0);
+    const auto relative = median_depth_absrel(cpu_hw({8.f}, 1, 1), {{.5f, .5f, 10.f}});
+    ASSERT_TRUE(relative);
+    EXPECT_FLOAT_EQ(*relative, 0.2f);
+}
+
+// GUT renders native fisheye at radial depth (covering rear rays), and accumulated depth divides by bilinear alpha.
+TEST(GeomMetricHelpers, RadialAndAccumulatedDepthAbsRelCases) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(rendered_point_depth(0.0f, 3.0f, -4.0f, true).value_or(0.0f), 5.0f);
+    EXPECT_EQ(rendered_point_depth(0.0f, 3.0f, 4.0f, true).value_or(0.0f), 5.0f);
+    EXPECT_FALSE(rendered_point_depth(0.0f, 3.0f, -4.0f, false));
+    EXPECT_EQ(rendered_point_depth(1.0f, 0.0f, 2.0f, false).value_or(0.0f), 2.0f);
+    EXPECT_FALSE(rendered_point_depth(0.0f, 0.0f, 0.0f, true) || rendered_point_depth(nan, 0.0f, 1.0f, true));
+
+    EXPECT_FLOAT_EQ(median_depth_absrel(cpu_hw({5.0f}, 1, 1), {{0.5f, 0.5f, 10.0f}}, cpu_hw({0.5f}, 1, 1)).value_or(-1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(median_depth_absrel(cpu_hw({5.0f}, 1, 1), {{0.5f, 0.5f, 10.0f}}).value_or(-1.0f), 0.5f);
+    EXPECT_FLOAT_EQ(median_depth_absrel(cpu_hw({2.5f, 7.5f, 2.5f, 7.5f}, 2, 2), {{1.0f, 1.0f, 10.0f}}, cpu_hw({0.25f, 0.75f, 0.25f, 0.75f}, 2, 2)).value_or(-1.0f), 0.0f);
+    EXPECT_NEAR(median_depth_absrel(cpu_hw({0.0f, 10.0f, 0.0f, 10.0f}, 2, 2), {{1.0f, 1.0f, 10.0f}}, cpu_hw({0.0f, 1.0f, 0.0f, 1.0f}, 2, 2)).value_or(-1.0f), 0.0f, 1.0e-6f);
+    EXPECT_FLOAT_EQ(median_depth_absrel(cpu_hw({10.0f, 0.0f, 0.0f, 0.0f}, 2, 2), {{0.5f, 0.5f, 10.0f}}, cpu_hw({1.0f, 0.0f, 0.0f, 0.0f}, 2, 2)).value_or(-1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(median_depth_absrel(cpu_hw({10.0f, nan, 0.0f, 0.0f}, 2, 2), {{0.5f, 0.5f, 10.0f}}, cpu_hw({1.0f, nan, 0.0f, 0.0f}, 2, 2)).value_or(-1.0f), 0.0f);
+    EXPECT_FALSE(median_depth_absrel(cpu_hw({10.0f, 0.0f, 0.0f, 0.0f}, 2, 2), {{0.5f, 0.5f, 10.0f}}).has_value());
+    EXPECT_FALSE(median_depth_absrel(cpu_hw({10.0f, 10.0f, 10.0f, 10.0f}, 2, 2), {{1.0f, 1.0f, 10.0f}}, cpu_hw({0.0f, 0.0f, 0.0f, 0.0f}, 2, 2)).has_value());
 }
 
 TEST(GeomMetricHelpers, MatchingNormalsYieldZeroAngle) {
@@ -784,6 +818,53 @@ TEST(MetricsEvaluator, MaskReportSetsMatchSeparateEvaluations) {
 
 // The warped render is zero outside the undistorted frame; a bias averaged over the whole
 // image would be pulled toward -GT by those pixels instead of reporting the 2/255 offset.
+TEST(MetricsEvaluatorUndistort, AveragesPerPhotographOnceAcrossSplitViews) {
+    const auto* const lens = lfs::training::training_op_extensions(lfs::core::default_gpu_backend()).lens;
+    if (!lens || !lens->stitch_faces)
+        GTEST_SKIP() << "Each view is scored on its own on this device";
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_source_pool";
+    auto params = make_eval_params(tmp / "out");
+    std::filesystem::create_directories(params.dataset.output_path);
+    params.optimization.undistort = true;
+    params.optimization.eval_space = lfs::core::param::EvalSpace::Distorted;
+    std::vector<std::shared_ptr<Camera>> views;
+    for (int i = 0; i < 2; ++i) {
+        const auto path = tmp / (std::to_string(i) + ".png");
+        const int h = 64 * (i + 1), w = 2 * h;
+        write_rgb_png(path, 128, 128, 128, h, w);
+        Camera photo(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 0, 0, 0, 0, Tensor{}, Tensor{},
+                     CameraModelType::EQUIRECTANGULAR, path.filename().string(), path, std::filesystem::path{}, w, h, i);
+        auto faces = lfs::core::make_camera_views(photo, lfs::core::plan_camera_views_default(photo), 10 + i * 6);
+        views.insert(views.end(), faces.begin(), faces.end());
+    }
+    auto dataset = std::make_shared<CameraDataset>(views, DatasetConfig{}, CameraDataset::Split::ALL);
+    lfs::training::EvaluationViewSource source;
+    int calls = 0;
+    source.render = [&](Camera& view, Camera& camera, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        ++calls;
+        lfs::training::EvaluationRenderResult result;
+        const float value = (view.photograph_uid() == 0 ? 138.f : 158.f) / 255.f;
+        result.output.image = Tensor::full({3, size_t(camera.image_height()), size_t(camera.image_width())}, value, Device::CUDA);
+        return result;
+    };
+    MetricsEvaluator evaluator(params);
+    const auto result = evaluator.evaluate_views(1, dataset, source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(result.valid);
+    ASSERT_EQ(result.views.size(), 2u);
+    EXPECT_EQ(calls, 12);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(result.views[i].width, 128 * (i + 1));
+        EXPECT_EQ(result.views[i].height, 64 * (i + 1));
+        EXPECT_FLOAT_EQ(result.views[i].evaluated_pixel_fraction, 1.f);
+    }
+    const float expected_psnr = 0.5f * (-10.f * std::log10(100.f / (255.f * 255.f)) +
+                                        -10.f * std::log10(900.f / (255.f * 255.f)));
+    EXPECT_NEAR(result.psnr, expected_psnr, 1.e-4f);
+    EXPECT_NEAR(result.ssim, 0.5f * (result.views[0].ssim.value() + result.views[1].ssim.value()), 1.e-6f);
+    std::filesystem::remove_all(tmp);
+}
+
 TEST(MetricsEvaluatorUndistort, BiasCountsOnlyEvaluatedPixels) {
     ensure_image_loader();
 
@@ -900,6 +981,7 @@ TEST(MetricsEvaluatorUndistort, UndistortedGroundTruthEqualsTrainingLoaderImage)
     loader_config.decoder_pool_size = 1;
     loader_config.io_threads = 1;
     loader_config.cold_process_threads = 1;
+    loader_config.backend = lfs::core::default_gpu_backend();
     lfs::io::PipelinedImageLoader loader(loader_config);
     lfs::io::LoadParams load_params;
     load_params.resize_factor = params.dataset.resize_factor;
@@ -1514,7 +1596,8 @@ TEST(MetricsEvaluatorUndistort, PointMaskFollowsTheNativeGutLens) {
                   Tensor(), CameraModelType::PINHOLE, "gt.png", image_path, {}, kW, kH, 0);
     const auto native_lens = mask_of(native, true, false);
     EXPECT_EQ(native_lens, source_lens);
-    EXPECT_NE(mask_of(native, false, false), source_lens) << "the lens no longer moves these points";
+    if (lfs::training::training_ops(lfs::core::default_gpu_backend()).fast->native_lens)
+        EXPECT_EQ(mask_of(native, false, false), source_lens) << "FastGS projects these points through the same lens";
     std::filesystem::remove_all(tmp);
 }
 
@@ -1595,6 +1678,61 @@ TEST_P(MetricsEvaluatorGeom, CoverageSelectsTheEvaluatedPixels) {
                                                         Device::GPU);
     EXPECT_FALSE(prepare_evaluation_view(*camera, params, render, nullptr, nullptr, {.mesh = &mesh}).has_value());
     std::filesystem::remove_all(tmp);
+}
+
+namespace {
+    lfs::Result<lfs::training::EvaluationRenderResult> render_zeros(Camera& c, float) {
+        return lfs::training::EvaluationRenderResult{
+            .output = {.image = Tensor::zeros({3, static_cast<size_t>(c.image_height()), static_cast<size_t>(c.image_width())}, Device::GPU)}};
+    }
+} // namespace
+
+TEST(MetricsEvaluator, NativeFisheyeValidityAndMeshMaskGuard) {
+    if (!lfs::training::training_ops(lfs::core::default_gpu_backend()).fast->native_lens)
+        GTEST_SKIP() << "FastGS renders this lens only through a pinhole view on the selected backend";
+    ensure_image_loader();
+    lfs::test::licht::TemporaryDirectory tmp{"eval-native-fisheye"};
+    write_rgb_png(tmp.path / "gt.png", 128, 128, 128, 64, 64);
+    Camera camera(Tensor::eye(3, Device::GPU), Tensor::from_vector({0.0f, 0.0f, 4.0f}, {3}, Device::GPU), 28.0f, 28.0f, 32.0f, 32.0f,
+                  Tensor::from_vector({-0.08f}, {1}, Device::CPU), Tensor(), CameraModelType::FISHEYE, "gt.png", tmp.path / "gt.png", {}, 64, 64, 0);
+    const auto lens = lfs::training::resolve_fastgs_lens(camera);
+    ASSERT_TRUE(lens.has_value());
+    const auto expected = lfs::training::native_lens_validity(camera, *lens).cpu().to_vector_uint8();
+    ASSERT_GT(std::count(expected.begin(), expected.end(), uint8_t{0}), 100);
+    const auto prepared = prepare_evaluation_view(camera, make_eval_params(tmp.path / "out"), render_zeros);
+    ASSERT_TRUE(prepared.has_value()) << prepared.error().detail();
+    EXPECT_TRUE(prepared->validity_mask_applied);
+    EXPECT_EQ(prepared->validity_mask.cpu().to_vector_uint8(), expected);
+    EXPECT_EQ(prepared->metric_mask.cpu().to_vector_uint8(), expected);
+    const auto mesh = lfs::training::make_evaluation_box(lfs::training::axis_aligned_box_corners({-1, -1, -1, 1, 1, 1}, {0, 0, 0}), false);
+    const auto rejected = prepare_evaluation_view(camera, make_eval_params(tmp.path / "out"), render_zeros, nullptr, nullptr, {.mesh = &mesh});
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_NE(rejected.error().detail().find("mesh evaluation masks need pinhole views"), std::string::npos);
+}
+
+TEST(MetricsEvaluatorUndistort, PreparedCameraIsScoredLikeItTrainsWithoutTheUndistortFlag) {
+    ensure_image_loader();
+    lfs::test::licht::TemporaryDirectory tmp{"eval-prepared-noflag"};
+    std::vector<uint8_t> pixels(64u * 48u * 3);
+    for (size_t i = 0; i < pixels.size(); ++i)
+        pixels[i] = static_cast<uint8_t>((7 * i + i / 97) & 255);
+    write_u8_hwc_png(tmp.path / "gt.png", pixels, 48, 64);
+    auto camera = make_distorted_eval_camera(tmp.path / "gt.png", {}, 64, 48);
+    for (const auto space : {lfs::core::param::EvalSpace::Undistorted, lfs::core::param::EvalSpace::Distorted}) {
+        auto flagged = make_eval_params(tmp.path / "out");
+        flagged.optimization.undistort = true, flagged.optimization.eval_space = space;
+        auto unflagged = flagged;
+        unflagged.optimization.undistort = false;
+        const auto a = prepare_evaluation_view(*camera, flagged, render_zeros), b = prepare_evaluation_view(*camera, unflagged, render_zeros);
+        ASSERT_TRUE(a.has_value() && b.has_value());
+        const auto &ea = a->render_geometry, &eb = b->render_geometry;
+        EXPECT_EQ(ea.undistorted, space == lfs::core::param::EvalSpace::Undistorted);
+        EXPECT_EQ(std::tie(eb.undistorted, eb.width, eb.height, eb.fx, eb.fy, eb.cx, eb.cy, b->validity_mask_applied),
+                  std::tie(ea.undistorted, ea.width, ea.height, ea.fx, ea.fy, ea.cx, ea.cy, a->validity_mask_applied));
+        const auto ga = a->inputs.gt_image.cpu().contiguous(), gb = b->inputs.gt_image.cpu().contiguous();
+        ASSERT_EQ(gb.shape(), ga.shape());
+        EXPECT_EQ(std::memcmp(gb.data_ptr(), ga.data_ptr(), gb.bytes()), 0);
+    }
 }
 
 TEST_P(MetricsEvaluatorGeom, RotatedPriorReportsKnownAngle) {
@@ -1727,6 +1865,60 @@ TEST_P(MetricsEvaluatorGeom, NativeFisheyeGutAbsRelUsesRadialDepth) {
     std::filesystem::remove_all(tmp);
 }
 
+TEST_P(MetricsEvaluatorGeom, NativeFisheyeGutPartialAlphaNormalizesAccumulatedRadialDepth) {
+    if (!torch::cuda::is_available())
+        GTEST_SKIP() << "CUDA not available";
+    ensure_image_loader();
+    lfs::test::licht::TemporaryDirectory tmp{"geom-fisheye-alpha-depth"};
+    write_rgb_png(tmp.path / "gt.png", 128, 128, 128, 64, 64);
+    auto cam = std::make_shared<Camera>(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, 4.0f}, {3}, Device::CUDA),
+                                        32.0f, 32.0f, 32.0f, 32.0f, Tensor(), Tensor(), CameraModelType::FISHEYE, "gt.png", tmp.path / "gt.png", std::filesystem::path{}, 64, 64, 0);
+    cam->set_sfm_observations({{.u = 32.0f + 32.0f * std::atan2(4.0f, 5.0f), .v = 32.0f, .x = 4.0f, .y = 0.0f, .z = 1.0f}});
+    lfs::training::EvaluationViewSource source{.render = [](Camera&, Camera& c, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+                                                   const size_t h = static_cast<size_t>(c.image_height()), w = static_cast<size_t>(c.image_width());
+                                                   return lfs::training::EvaluationRenderResult{.output = {.image = Tensor::full({3, h, w}, 0.5f, Device::CUDA), .alpha = Tensor::full({1, h, w}, 0.5f, Device::CUDA), .depth = Tensor::full({1, h, w}, 0.5f * std::sqrt(41.0f), Device::CUDA)}};
+                                               },
+                                               .depth_is_alpha_accumulated = true};
+    auto params = make_eval_params(tmp.path / "out");
+    params.optimization.gut = true;
+    std::filesystem::create_directories(params.dataset.output_path);
+    const auto metrics = MetricsEvaluator(params).evaluate_views(1, std::make_shared<CameraDataset>(std::vector{cam}, DatasetConfig{}, CameraDataset::Split::ALL), source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(metrics.valid && metrics.depth_absrel.has_value());
+    EXPECT_LT(*metrics.depth_absrel, 1.0e-6f);
+}
+
+TEST_P(MetricsEvaluatorGeom, StitchedParentAbsRelNormalizesAccumulatedRadialDepth) {
+    if (!torch::cuda::is_available())
+        GTEST_SKIP() << "CUDA not available";
+    ensure_image_loader();
+    lfs::test::licht::TemporaryDirectory tmp{"geom-parent-depth"};
+    write_rgb_png(tmp.path / "gt.png", 128, 128, 128, 32, 64);
+    Camera photo(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 0, 0, 0, 0, Tensor{}, Tensor{}, CameraModelType::EQUIRECTANGULAR, "gt.png", tmp.path / "gt.png", std::filesystem::path{}, 64, 32, 0);
+    const auto plan = lfs::core::plan_camera_views_default(photo);
+    ASSERT_FALSE(plan.empty());
+    float3 dir{};
+    ASSERT_TRUE(lfs::training::parent::unproject(plan.front().params, 32.5f, 16.5f, lfs::core::fisheye_radial_limit(plan.front().params.distortion), dir));
+    photo.set_sfm_observations({{.u = 32.5f, .v = 16.5f, .x = 5.0f * dir.x, .y = 5.0f * dir.y, .z = 5.0f * dir.z}});
+    lfs::training::EvaluationViewSource source{.render = [](Camera& view, Camera& c, float) -> lfs::Result<lfs::training::EvaluationRenderResult> {
+                                                   const auto& lens = view.undistort_params();
+                                                   const int w = c.image_width(), h = c.image_height();
+                                                   std::vector<float> acc(static_cast<size_t>(w) * h);
+                                                   for (int y = 0; y < h; ++y)
+                                                       for (int x = 0; x < w; ++x) {
+                                                           const auto r = lfs::training::parent::ray(lens, x + 0.5f, y + 0.5f);
+                                                           acc[static_cast<size_t>(y) * w + x] = 2.5f / std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+                                                       }
+                                                   return lfs::training::EvaluationRenderResult{.output = {.image = Tensor::full({3, static_cast<size_t>(h), static_cast<size_t>(w)}, 0.5f, Device::CUDA), .alpha = Tensor::full({static_cast<size_t>(h), static_cast<size_t>(w)}, 0.5f, Device::CUDA), .depth = Tensor::from_vector(acc, {static_cast<size_t>(h), static_cast<size_t>(w)}, Device::CUDA)}};
+                                               },
+                                               .depth_is_alpha_accumulated = true};
+    auto params = make_eval_params(tmp.path / "out");
+    params.optimization.undistort = true, params.optimization.eval_space = lfs::core::param::EvalSpace::Distorted;
+    std::filesystem::create_directories(params.dataset.output_path);
+    const auto metrics = MetricsEvaluator(params).evaluate_views(1, std::make_shared<CameraDataset>(lfs::core::make_camera_views(photo, plan, 10), DatasetConfig{}, CameraDataset::Split::ALL), source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(metrics.valid && metrics.depth_absrel.has_value());
+    EXPECT_LT(*metrics.depth_absrel, 0.01f);
+}
+
 TEST(ViewEvaluationJson, AddsStepsInOrderAndReplacesARepeatedStep) {
     const lfs::training::ViewMetrics measured{
         .index = 0,
@@ -1836,13 +2028,18 @@ TEST_F(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheC
     auto params = make_eval_params(tmp / "out");
     params.optimization.eval_steps = {3};
     std::filesystem::create_directories(params.dataset.output_path);
-    MetricsEvaluator evaluator(params);
+    MetricsEvaluator evaluator(params, /*defer_reporter=*/true);
+    EXPECT_FALSE(std::filesystem::exists(params.dataset.output_path / "metrics.csv"));
     EXPECT_TRUE(evaluator.should_evaluate(3, 5));
     EXPECT_TRUE(evaluator.should_evaluate(5, 5));
     EXPECT_FALSE(evaluator.should_evaluate(4, 5));
 
-    evaluator.write_training_config(params);
+    const auto first = evaluator.evaluate(3, splat, dataset, background);
+    ASSERT_TRUE(first.valid);
     const auto out_dir = params.dataset.output_path;
+    EXPECT_TRUE(std::filesystem::exists(out_dir / "metrics.csv"));
+    EXPECT_FALSE(std::filesystem::exists(out_dir / "training_config.json"));
+    evaluator.write_training_config(params);
     const auto read = [](const std::filesystem::path& path) {
         std::ifstream in(path);
         return nlohmann::json::parse(in);
@@ -1853,9 +2050,7 @@ TEST_F(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheC
     EXPECT_EQ(config.at("optimization").at("eval_space"), "distorted");
     EXPECT_TRUE(config.contains("dataset"));
 
-    const auto first = evaluator.evaluate(3, splat, dataset, background);
     const auto final_step = evaluator.evaluate(5, splat, dataset, background);
-    ASSERT_TRUE(first.valid);
     ASSERT_TRUE(final_step.valid);
 
     EXPECT_TRUE(std::filesystem::exists(out_dir / "metrics.csv"));
@@ -1877,6 +2072,13 @@ TEST_F(MetricsEvaluatorJson, WritesTheTrainingConfigAndPerImageMetricsNextToTheC
     EXPECT_FLOAT_EQ(far_metrics.at("evaluations")[1].at("psnr").get<float>(), *final_step.views[1].psnr);
     EXPECT_GT(close.at("evaluations")[1].at("psnr").get<float>(),
               far_metrics.at("evaluations")[1].at("psnr").get<float>() + 10.0f);
+
+    auto report_only_params = make_eval_params(tmp / "report_only");
+    std::filesystem::create_directories(report_only_params.dataset.output_path);
+    MetricsEvaluator report_only_evaluator(report_only_params, /*defer_reporter=*/true);
+    EXPECT_FALSE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics.csv"));
+    report_only_evaluator.save_report();
+    EXPECT_TRUE(std::filesystem::exists(report_only_params.dataset.output_path / "metrics_report.txt"));
 
     std::filesystem::remove_all(tmp);
 }
@@ -2002,6 +2204,61 @@ TEST(ViewEvaluationJson, StepsBeyondTheLastIterationAreReported) {
     EXPECT_EQ(unreachable_eval_steps({7000, 10000, 200000}, 30000), (std::vector<size_t>{200000}));
     EXPECT_EQ(unreachable_eval_steps({7000, 30000}, 30000), (std::vector<size_t>{}));
     EXPECT_EQ(unreachable_eval_steps({7000, 30000}, 5000), (std::vector<size_t>{7000, 30000}));
+}
+
+TEST(MetricsEvaluator, SavedPngNamesPreserveOriginalsAndDistinguishAliases) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+    const lfs::test::licht::TemporaryDirectory temp("lfs_eval_png_aliases");
+    const auto& tmp = temp.path;
+    std::filesystem::create_directories(tmp / "a");
+    std::filesystem::create_directories(tmp / "b");
+    std::filesystem::create_directories(tmp / "c");
+    constexpr int width = 16, height = 12;
+    const auto first_path = tmp / "a" / "view.png";
+    const auto second_path = tmp / "b" / "view.png";
+    const auto third_path = tmp / "b" / "view_1.png";
+    const auto fourth_path = tmp / "c" / "View.png";
+    write_rgb_png(first_path, 126, 126, 126, height, width);
+    write_rgb_png(second_path, 20, 200, 60, height, width);
+    write_rgb_png(third_path, 200, 20, 60, height, width);
+    write_rgb_png(fourth_path, 60, 20, 200, height, width);
+    auto first = make_eval_camera(first_path, {}, width, height);
+    auto second = make_eval_camera(second_path, {}, width, height);
+    auto third = make_eval_camera(third_path, {}, width, height);
+    auto fourth = make_eval_camera(fourth_path, {}, width, height);
+    auto dataset = std::make_shared<CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{first, second, third, fourth}, DatasetConfig{}, CameraDataset::Split::ALL);
+    auto params = make_eval_params(tmp / "out");
+    params.optimization.calibration_correction = false;
+    params.optimization.enable_save_eval_images = true;
+    std::filesystem::create_directories(params.dataset.output_path);
+    MetricsEvaluator evaluator(params);
+    auto background = Tensor::zeros({3}, Device::CUDA);
+    const auto result = evaluator.evaluate(3, make_front_facing_splat(), dataset, background);
+    ASSERT_TRUE(result.valid);
+    ASSERT_EQ(result.views.size(), 4u);
+    const auto image_dir = params.dataset.output_path / "eval_step_3";
+    const auto expect_source_pixel = [&](const char* filename, std::array<uint8_t, 3> rgb) {
+        SCOPED_TRACE(filename);
+        const auto [pixels, saved_width, saved_height, channels] = lfs::core::load_image(image_dir / filename);
+        const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> owner(pixels, &lfs::core::free_image);
+        ASSERT_NE(pixels, nullptr);
+        const int y = lfs::training::caption_band_height(height);
+        ASSERT_GT(saved_height, y);
+        ASSERT_GT(saved_width, 0);
+        ASSERT_GE(channels, 3);
+        const auto offset = static_cast<size_t>(y) * saved_width * channels;
+        for (size_t channel = 0; channel < rgb.size(); ++channel)
+            EXPECT_EQ(pixels[offset + channel], rgb[channel]);
+    };
+    expect_source_pixel("view.png", {126, 126, 126});
+    expect_source_pixel("view_1.png", {200, 20, 60});
+    expect_source_pixel("view_1_1.png", {20, 200, 60});
+    const bool case_alias = std::filesystem::exists(image_dir / "VIEW.PNG");
+    expect_source_pixel(case_alias ? "View_3.png" : "View.png", {60, 20, 200});
 }
 
 // per_image_metrics.json is read by scripts outside LichtFeld Studio: its keys
@@ -2458,6 +2715,8 @@ TEST(MetricsEvaluator, CalibrationCorrectionAddsAlignedScoresBesideThePlainOnes)
         EXPECT_EQ(with_alignment->psnr_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
         EXPECT_EQ(with_alignment->ssim_aligned.has_value(), set == lfs::core::param::EvalPixelSet::Mask);
     }
+    ASSERT_TRUE(sets[1].sets[lfs::core::param::EvalPixelSet::Mask]);
+    EXPECT_FALSE(sets[1].sets[lfs::core::param::EvalPixelSet::Mask]->psnr_aligned);
     ASSERT_TRUE(sets[1].views[0].psnr_aligned);
     EXPECT_GT(*sets[1].views[0].psnr_aligned, *sets[1].views[0].psnr + 10.f);
     std::filesystem::remove_all(tmp);

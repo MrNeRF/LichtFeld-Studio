@@ -10,6 +10,8 @@
 #include "core/tensor/backend/vulkan/vk_recorder.hpp"
 #include "core/tensor/internal/tensor_impl.hpp"
 #include "lfs/training/ops/pair_sort_vulkan.hpp"
+#include "mrnf_steps_portable.hpp"
+#include "radix_select_portable.hpp"
 #include "training_shader_table.hpp"
 
 #include <algorithm>
@@ -27,7 +29,7 @@ namespace lfs::training {
     namespace {
         using namespace lfs::core::internal;
         using namespace lfs::gpu_ops;
-        constexpr uint32_t kNoise = 0, kDecay = 1, kFoldError = 3, kPrune = 11, kParent = 12, kGumbel = 13, kGatherIndices = 14;
+        constexpr uint32_t kNoise = 0, kDecay = 1, kFoldError = 3, kPrune = 11, kParent = 12, kGumbel = 13, kGatherIndices = 14, kGuide = 15;
         constexpr uint32_t kLowestRows = 21;
         struct Push {
             uint64_t a, b, c, d, e, f, g, h, i, j, k, l, seed;
@@ -108,11 +110,6 @@ namespace lfs::training {
             context->recorders().record(reads, writes, [&](VkCommandBuffer cmd) {vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline->handle);vkCmdPushConstants(cmd,pipeline->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(p),&p);vkCmdDispatch(cmd,group_count,1,1); }, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_WHOLE_SIZE, pipeline);
         }
         uint32_t opt_count(In t) { return t.is_valid() ? n32(t.numel()) : 0; }
-        std::vector<float> read_floats(In t) {
-            auto cpu = t.cpu().contiguous();
-            const auto* p = cpu.ptr<float>();
-            return {p, p + cpu.numel()};
-        }
         bool finite(float x) { return std::isfinite(x); }
         void noise(Out means, In opacity, In visibility, In frozen, const MrnfNoiseParams& args) {
             size_t n = means.shape()[0];
@@ -146,9 +143,19 @@ namespace lfs::training {
             p.count_a = opt_count(frozen);
             p.d = args.rendered_count.is_valid() ? vk::address(ref(args.rendered_count)) : 0;
             p.e = args.reach.is_valid() ? vk::address(ref(args.reach)) : 0;
+            p.f = args.planar_surfels.is_valid() ? vk::address(ref(args.planar_surfels)) : 0;
+            p.count_b = opt_count(args.planar_surfels);
+            // Scales can only follow the renders where their count is known.
+            p.count_c = (args.opaque_preserving ? 1u : 0u) |
+                        (args.scale_decay_rendered_only && args.rendered_count.is_valid() ? 2u : 0u);
             p.x = args.opacity_decay;
             p.y = args.scale_decay;
+            // Equal rates take the plain path, whose rounding the taper would not reproduce.
+            p.z = args.opacity_decay_solid >= 0.0f && args.opacity_decay_solid != args.opacity_decay ? args.opacity_decay_solid : -1.0f;
             p.w = args.train_t;
+            p.u0 = finite(args.max_elongation) && args.max_elongation > 1.0f
+                       ? std::log(1.0f + 0.5f * (args.max_elongation - 1.0f))
+                       : 0.0f;
             std::vector<StorageRef> rw{ref(opacity), ref(scales)}, reads;
             if (frozen.is_valid())
                 reads.push_back(ref(frozen));
@@ -156,30 +163,10 @@ namespace lfs::training {
                 reads.push_back(ref(args.rendered_count));
             if (args.reach.is_valid())
                 reads.push_back(ref(args.reach));
+            if (args.planar_surfels.is_valid())
+                reads.push_back(ref(args.planar_surfels));
             reads.insert(reads.end(), rw.begin(), rw.end());
             launch(p, kDecay, reads, rw, groups(n));
-        }
-        Bounds percentile_bounds(In means, float percentile) {
-            size_t n = means.shape()[0];
-            LFS_ASSERT_MSG(n > 0 && n <= static_cast<size_t>(INT_MAX), "MRNF bounds require 1..INT_MAX rows");
-            LFS_ASSERT_MSG(finite(percentile) && percentile >= 0.0f && percentile <= 1.0f, "MRNF percentile must be finite and within [0,1]");
-            auto values = read_floats(means);
-            Bounds out{};
-            const auto [low, high] = lfs::gpu_ops::percentile_bound_ranks(n, percentile);
-            std::array<float, 3> ext{};
-            for (size_t axis = 0; axis < 3; ++axis) {
-                std::vector<float> v(n);
-                for (size_t row = 0; row < n; ++row)
-                    v[row] = values[row * 3 + axis];
-                std::sort(v.begin(), v.end());
-                out.center[axis] = (v[low] + v[high]) * 0.5f;
-                out.extent[axis] = (v[high] - v[low]) * 0.5f;
-                ext[axis] = out.extent[axis];
-            }
-            std::sort(ext.begin(), ext.end());
-            out.median_size = ext[1] * 2.0f;
-            out.max_extent = ext[2];
-            return out;
         }
         void gumbel(GumbelTopKScratch*, In weights, Out indices, const GumbelParams& args) {
             size_t n = weights.numel(), k = indices.numel();
@@ -275,7 +262,8 @@ namespace lfs::training {
             const std::array writes{ref(mask)};
             launch(p, kPrune, reads, writes, groups(n));
         }
-        void parent_weights(In opacity, In vis, In active, In trainable, In edge, Out weights) {
+        // `guidance` turns `edge` from ready factors into raw scores.
+        void weigh_parents(In opacity, In vis, In active, In trainable, In edge, const EdgeGuidance* guidance, Out weights) {
             size_t n = opacity.numel();
             if (!n)
                 return;
@@ -289,6 +277,11 @@ namespace lfs::training {
             p.count = n32(n);
             p.count_a = opt_count(active);
             p.count_b = opt_count(trainable);
+            if (guidance) {
+                p.count_c = 1;
+                p.x = guidance->median;
+                p.y = guidance->weight;
+            }
             std::vector<StorageRef> reads{ref(opacity), ref(vis)}, writes{ref(weights)};
             if (active.is_valid())
                 reads.push_back(ref(active));
@@ -297,6 +290,26 @@ namespace lfs::training {
             if (edge.is_valid())
                 reads.push_back(ref(edge));
             launch(p, kParent, reads, writes, groups(n));
+        }
+        void parent_weights(In opacity, In vis, In active, In trainable, In edge, Out weights) {
+            weigh_parents(opacity, vis, active, trainable, edge, nullptr, weights);
+        }
+        void parent_weights_guided(In opacity, In vis, In active, In trainable, const EdgeGuidance& edge, Out weights) {
+            weigh_parents(opacity, vis, active, trainable, edge.scores, &edge, weights);
+        }
+        void apply_edge_guidance(Out weights, const EdgeGuidance& edge) {
+            const size_t n = weights.numel();
+            if (!n || !edge.scores.is_valid())
+                return;
+            Push p{};
+            p.e = vk::address(ref(edge.scores));
+            p.f = vk::address(ref(weights));
+            p.count = n32(n);
+            p.x = edge.median;
+            p.y = edge.weight;
+            const std::array reads{ref(edge.scores), ref(weights)};
+            const std::array writes{ref(weights)};
+            launch(p, kGuide, reads, writes, groups(n));
         }
         void lowest_rows(In score, In eligible, Out rows) {
             if (!rows.numel())
@@ -328,7 +341,7 @@ namespace lfs::training {
             ops.lowest_rows = lowest_rows;
             return ops;
         }();
-        const MrnfOps kOps{.noise = noise, .decay = decay, .percentile_bounds = percentile_bounds, .gumbel = gumbel, .fold_error = fold_error, .compact_bool_indices = compact_bool, .prune_bounds = prune, .replace_parent_weights = parent_weights, .kth_largest = portable_mrnf_kth_largest, .rank_exchange_rows = portable_mrnf_rank_exchange_rows, .growth = &growth_ops};
+        const MrnfOps kOps{.noise = noise, .decay = decay, .percentile_bounds = portable::percentile_bounds, .gumbel = gumbel, .fold_error = fold_error, .compact_bool_indices = compact_bool, .prune_bounds = prune, .replace_parent_weights = parent_weights, .kth_largest = portable::kth_largest, .rank_exchange_rows = portable_mrnf_rank_exchange_rows, .growth = &growth_ops, .shaped_decay = true, .included_percentile_bounds = portable::included_percentile_bounds, .replace_parent_weights_guided = parent_weights_guided, .apply_edge_guidance = apply_edge_guidance, .normalize_accumulate_and_zero_edge_scores = portable::accumulate_edge_scores};
     } // namespace
     const MrnfOps& vulkan_mrnf_ops() { return kOps; }
 } // namespace lfs::training

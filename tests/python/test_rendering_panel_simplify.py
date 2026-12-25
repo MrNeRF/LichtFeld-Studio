@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Regression tests for the retained splat simplify controls in the rendering panel."""
 
+import math
 from enum import IntEnum
 from importlib import import_module
 from pathlib import Path
@@ -25,7 +26,7 @@ class _HandleStub:
 
 def _make_splat_node(node_type, name, visible_count):
     splat = SimpleNamespace(visible_count=lambda: visible_count)
-    return SimpleNamespace(type=node_type, name=name, splat_data=lambda: splat)
+    return SimpleNamespace(type=node_type, name=name, id=0, parent_id=-1, splat_data=lambda: splat)
 
 
 def _install_lf_stub(monkeypatch):
@@ -39,7 +40,7 @@ def _install_lf_stub(monkeypatch):
     )
     panel_height_mode = SimpleNamespace(FILL="fill", CONTENT="content")
     panel_option = SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER")
-    node_type = IntEnum("NodeType", {"SPLAT": 20})
+    node_type = IntEnum("NodeType", {"SPLAT": 20, "PLY_SEQUENCE": 21})
 
     state = SimpleNamespace(
         selected_name="",
@@ -55,6 +56,19 @@ def _install_lf_stub(monkeypatch):
     class _SceneStub:
         def get_node(self, name):
             return state.nodes.get(name)
+
+        def get_node_by_id(self, node_id):
+            return state.nodes.get(node_id)
+
+        def is_node_effectively_visible(self, node_id):
+            node = self.get_node_by_id(node_id)
+            return node is None or (
+                node.visible and self.is_node_effectively_visible(node.parent_id))
+
+        def get_visible_nodes(self):
+            return [node for key, node in state.nodes.items()
+                    if isinstance(key, int) and node.type == node_type.SPLAT
+                    and self.is_node_effectively_visible(key)]
 
     lf_stub = ModuleType("lichtfeld")
     lf_stub.scene = SimpleNamespace(NodeType=node_type)
@@ -283,3 +297,53 @@ def test_simplify_cancel_closes_idle_window_without_cancelling_job(rendering_pan
     panel._on_simplify_cancel()
     assert enabled_calls == [("lfs.splat_simplify", False)]
     assert state.cancel_calls == 0
+
+
+def test_simplify_uses_the_displayed_sequence_frame(rendering_panel_module):
+    module, state = rendering_panel_module
+    from lichtfeld import scene
+    state.selected_name = "Sequence"
+    state.nodes["Sequence"] = SimpleNamespace(
+        type=scene.NodeType.PLY_SEQUENCE, visible=True, id=3, parent_id=-1)
+    state.nodes[3] = state.nodes['Sequence']
+    state.nodes[1] = _make_splat_node(scene.NodeType.SPLAT, "hidden", 100)
+    state.nodes[1].visible = False
+    state.nodes[2] = _make_splat_node(scene.NodeType.SPLAT, "displayed", 200)
+    state.nodes[2].visible = True
+    for frame_id in (1, 2):
+        state.nodes[frame_id].id = frame_id
+        state.nodes[frame_id].parent_id = 3
+        state.nodes[state.nodes[frame_id].name] = state.nodes[frame_id]
+    panel = module.SplatSimplifyPanel()
+    panel._refresh_simplify_source(force=True)
+    panel._start_simplify()
+    assert panel._simplify_source_name == "displayed"
+    assert state.simplify_calls[0][0] == "Sequence"
+
+    state.selected_name = "hidden"
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()
+
+    state.selected_name = "Sequence"
+    state.nodes[3].visible = False
+    panel._refresh_simplify_source(force=True)
+    assert not panel._can_run_simplify()
+
+
+def test_rendering_panel_simplify_ratio_keeps_exact_target_count(rendering_panel_module):
+    module, state = rendering_panel_module
+    panel = module.SplatSimplifyPanel()
+    panel._handle = _HandleStub()
+
+    state.selected_name = "Dense"
+    state.nodes["Dense"] = _make_splat_node(module.lf.scene.NodeType.SPLAT, "Dense", 600_000)
+    assert panel._refresh_simplify_source(force=True) is True
+
+    panel._set_scrub_value("simplify_target", 3)
+    panel._start_simplify()
+
+    # Native target_count_for (src/core/splat_simplify.cpp) computes
+    # ceil(double(input_count) * ratio) in IEEE double, the same expression as below.
+    # The native module is not importable in this test, so this mirrors that formula.
+    (_name, kwargs), = state.simplify_calls
+    assert math.ceil(float(600_000) * kwargs["ratio"]) == 3

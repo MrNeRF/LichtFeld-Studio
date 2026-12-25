@@ -3,8 +3,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "output_image_pool.hpp"
+#include "output_slot_ring.hpp"
+
+#include <atomic>
 
 namespace lfs::vis {
+
+    std::uint64_t nextOutputImageGeneration() noexcept {
+        static std::atomic<std::uint64_t> generation{0};
+        return generation.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
 
     OutputImagePool::OutputImagePool()
         : pool_([](const VulkanContext::ExternalImage& image) {

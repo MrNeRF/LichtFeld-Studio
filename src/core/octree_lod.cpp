@@ -405,6 +405,8 @@ namespace lfs::core {
         const SplatData& input,
         const OctreeLodBuildOptions& options,
         SplatSimplifyProgressCallback progress) {
+        if (input.temporal_time_range.has_value())
+            return std::unexpected("LOD construction cannot preserve temporal splat motion");
         try {
             const auto t_start = std::chrono::high_resolution_clock::now();
             const auto elapsed_ms = [&t_start] {
@@ -1074,6 +1076,7 @@ namespace lfs::core {
                 Tensor::from_vector(rotation_vec, {output_count, 4}, Device::CPU),
                 Tensor::from_vector(opacity_vec, {output_count, 1}, Device::CPU),
                 1.0f);
+            result->set_antialiased(input.is_antialiased());
 
             lod_tree->child_count = std::move(out_child_count);
             lod_tree->child_start = std::move(out_child_start);

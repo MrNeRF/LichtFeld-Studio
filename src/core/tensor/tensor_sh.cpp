@@ -145,7 +145,7 @@ namespace lfs::core {
                     return;
                 }
                 if (p.source_format == ShFormat::Float16 &&
-                    !(p.destination_format == ShFormat::Canonical && !indices)) {
+                    !(p.destination_format == ShFormat::Canonical && !indices && p.destination_rest <= p.source_rest)) {
                     Tensor tmp = src.to(DataType::Float32);
                     auto next = p;
                     next.source_format = ShFormat::Float32;

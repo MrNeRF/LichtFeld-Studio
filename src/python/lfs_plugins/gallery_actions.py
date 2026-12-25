@@ -150,7 +150,7 @@ def gallery_actions(entry, facts):
         return actions
     if facts.get("active"):
         if job.get("status") == "running":
-            add("pause", label="transfer.pause")
+            add("pause", label="transfer.stop_waiting" if activity == "processing" else "transfer.pause")
         elif activity == "preparing":
             add("cancel")
         if job:

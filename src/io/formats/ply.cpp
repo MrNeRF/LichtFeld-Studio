@@ -19,6 +19,8 @@
 #include "io/atomic_output_path.hpp"
 #include "io/error.hpp"
 #include "io/ply_export_internal.hpp"
+#include "io/temporal_ply.hpp"
+#include "io/temporal_splat_payload.hpp"
 #include "ply_property_order.hpp"
 #include "tinyply.hpp"
 #include <algorithm>
@@ -267,12 +269,7 @@ namespace lfs::io {
 
         template <typename Visitor>
         [[nodiscard]] bool visit_bounded_ply_header(
-            const std::filesystem::path& filepath,
-            Visitor&& visitor) {
-            std::ifstream file;
-            if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file))
-                return false;
-
+            std::istream& file, Visitor&& visitor) {
             std::vector<char> buffer(ply_constants::MAX_HEADER_BYTES + 1);
             file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
             const size_t bytes_read = static_cast<size_t>(file.gcount());
@@ -302,6 +299,13 @@ namespace lfs::io {
                 visitor(line);
             }
             return false;
+        }
+
+        template <typename Visitor>
+        [[nodiscard]] bool visit_bounded_ply_header(const std::filesystem::path& path, Visitor&& visitor) {
+            std::ifstream file;
+            return lfs::core::open_file_for_read(path, std::ios::binary, file) &&
+                   visit_bounded_ply_header(file, std::forward<Visitor>(visitor));
         }
 
         [[nodiscard]] bool parse_property_index(const std::string_view name,
@@ -421,6 +425,9 @@ namespace lfs::io {
     }
 
     struct FastPropertyLayout {
+        std::optional<core::TemporalSplatTimeRange> temporal_time_range;
+        std::array<size_t, temporal_ply_property_names.size()> temporal_offsets;
+        bool antialiased = false;
         size_t vertex_count = 0;
         size_t vertex_stride = 0;
         size_t vertex_property_count = 0;
@@ -435,6 +442,7 @@ namespace lfs::io {
         int dc_count = 0, rest_count = 0;
 
         FastPropertyLayout() {
+            temporal_offsets.fill(SIZE_MAX);
             std::fill(std::begin(dc_offsets), std::end(dc_offsets), SIZE_MAX);
             std::fill(std::begin(rest_offsets), std::end(rest_offsets), SIZE_MAX);
         }
@@ -585,7 +593,7 @@ namespace lfs::io {
     };
 
     [[nodiscard]] std::expected<std::pair<size_t, FastPropertyLayout>, std::string>
-    parse_header(const char* data, size_t file_size) {
+    parse_header(const char* data, size_t file_size, bool read_playback = false) {
         LOG_TIMER_TRACE("PLY header parsing");
 
         LFS_ASSERT_MSG(data != nullptr,
@@ -619,6 +627,7 @@ namespace lfs::io {
         bool has_vertex_element = false;
         bool parsing_vertex = false;
         std::unordered_set<std::string> vertex_property_names;
+        lfs::io::TemporalPlySignature temporal_signature;
         size_t lines_parsed = 0;
         constexpr size_t MAX_HEADER_LINES = 10000;
 
@@ -648,8 +657,55 @@ namespace lfs::io {
             // Skip empty lines and comments (# and spec PLY "comment" lines)
             if (line_len == 0 || line_start[0] == '#')
                 continue;
-            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0)
+            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0 &&
+                (line_len == 7 || line_start[7] == ' ' || line_start[7] == '\t')) {
+                const auto comment = trim_ascii_whitespace(std::string_view(line_start + 7, line_len - 7));
+                const auto comment_end = comment.find_first_of(" \t");
+                if (comment.substr(0, comment_end) == temporal_ply_range_comment) {
+                    const auto values = trim_ascii_whitespace(comment.substr(temporal_ply_range_comment.size()));
+                    const auto separator = values.find_first_of(" \t");
+                    if (layout.temporal_time_range || separator == std::string_view::npos)
+                        throw_ply_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal PLY capture time range");
+
+                    core::TemporalSplatTimeRange range{};
+                    const auto start = values.substr(0, separator);
+                    const auto finish = trim_ascii_whitespace(values.substr(separator));
+                    const auto first = std::from_chars(start.data(), start.data() + start.size(), range.first_seconds);
+                    const auto last = std::from_chars(finish.data(), finish.data() + finish.size(), range.last_seconds);
+                    if (first.ec != std::errc{} || last.ec != std::errc{} ||
+                        first.ptr != start.data() + start.size() || last.ptr != finish.data() + finish.size() || !range.valid()) {
+                        throw_ply_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal PLY capture time range");
+                    }
+                    layout.temporal_time_range = range;
+                } else {
+                    const auto iequals = [](const std::string_view a, const std::string_view b) noexcept {
+                        if (a.size() != b.size())
+                            return false;
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            const unsigned char ca = static_cast<unsigned char>(a[i]);
+                            const unsigned char cb = static_cast<unsigned char>(b[i]);
+                            const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+                            const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+                            if (la != lb)
+                                return false;
+                        }
+                        return true;
+                    };
+                    const auto colon = comment.find(':');
+                    if (colon != std::string_view::npos) {
+                        const auto key = trim_ascii_whitespace(comment.substr(0, colon));
+                        const auto val = trim_ascii_whitespace(comment.substr(colon + 1));
+                        if (iequals(key, "SplatRenderMode")) {
+                            if (iequals(val, "mip")) {
+                                layout.antialiased = true;
+                            } else if (iequals(val, "default") || iequals(val, "2dgs")) {
+                                layout.antialiased = false;
+                            }
+                        }
+                    }
+                }
                 continue;
+            }
 
             if (lines_parsed % 1000 == 0) {
                 LOG_TRACE("Parsed {} header lines...", lines_parsed);
@@ -768,6 +824,7 @@ namespace lfs::io {
                         std::format("Duplicate PLY vertex property '{}'", prop_name),
                         lfs::SmallFields{}.add("property_name", std::string(prop_name)));
                 }
+                temporal_signature.observe(prop_name);
                 ++layout.vertex_property_count;
 
                 size_t property_size = 0;
@@ -778,6 +835,11 @@ namespace lfs::io {
                         lfs::SmallFields{}.add("property_type", std::string(type)));
                 }
 
+                if (read_playback) {
+                    auto property = std::ranges::find(temporal_ply_property_names, prop_name);
+                    if (property != temporal_ply_property_names.end() && is_float32_ply_type(type))
+                        layout.temporal_offsets[property - temporal_ply_property_names.begin()] = layout.vertex_stride;
+                }
                 const bool gaussian_float_property =
                     prop_name == ply_constants::POS_X ||
                     prop_name == ply_constants::POS_Y ||
@@ -864,6 +926,11 @@ namespace lfs::io {
                 }
                 layout.vertex_stride += property_size;
             } else if (line == "end_header") {
+                if (read_playback && (temporal_signature.is_temporal() || layout.temporal_time_range) &&
+                    (!layout.temporal_time_range || std::ranges::find(layout.temporal_offsets, SIZE_MAX) != layout.temporal_offsets.end()))
+                    throw_ply_error(lfs::ErrorCode::DataLoss, "Temporal PLY requires a time range and all motion properties");
+                if (!read_playback && (temporal_signature.is_temporal() || layout.temporal_time_range))
+                    throw_ply_error(lfs::ErrorCode::Unsupported, "Temporal PLY playback requires a temporal splat reader");
                 if (!has_format || !is_binary || !has_vertex_element) {
                     throw_ply_error(lfs::ErrorCode::Unsupported,
                                     "Only binary PLY with vertex element supported");
@@ -1595,7 +1662,8 @@ namespace lfs::io {
         const LoadOptions& options,
         const std::uint32_t layout_coeffs_rest,
         PlyHostStaging& host,
-        const bool stage_shN) {
+        const bool stage_shN,
+        const std::span<core::TemporalSplatRow> motion) {
         LOG_TIMER_TRACE("PLY fused payload decode");
 
         const size_t stride = layout.vertex_stride;
@@ -1729,6 +1797,12 @@ namespace lfs::io {
                             }
                         }
 
+                        if (!motion.empty()) {
+                            auto& values = motion[row_index];
+                            for (size_t i = 0; i < values.size(); ++i)
+                                values[i] = read_unaligned_float32(row + layout.temporal_offsets[i]);
+                            invalid |= !core::valid_temporal_splat_row(values);
+                        }
                         if (invalid) {
                             ++local_invalid_rows;
                         }
@@ -1878,7 +1952,7 @@ namespace lfs::io {
 
     // Main function - returns SplatData
     [[nodiscard]] lfs::Result<LoadOutcome<SplatData>>
-    load_ply(const std::filesystem::path& filepath, const LoadOptions& options) {
+    load_ply(const std::filesystem::path& filepath, const LoadOptions& options, project::TemporalSplatPlayback* playback) {
         try {
             LOG_TIMER("PLY File Loading");
             const auto start_time = std::chrono::steady_clock::now();
@@ -1901,7 +1975,7 @@ namespace lfs::io {
             const size_t file_size = mapped_file.size;
 
             // Ultra-fast header parsing
-            auto parse_result = parse_header(data, file_size);
+            auto parse_result = parse_header(data, file_size, playback != nullptr);
             auto [data_offset, layout] = parse_result.value();
             const char* vertex_data = data + data_offset;
 
@@ -2031,8 +2105,11 @@ namespace lfs::io {
                         "gaussian_count", static_cast<std::int64_t>(N)));
             }
 
+            std::vector<core::TemporalSplatRow> motion(layout.temporal_time_range ? layout.vertex_count : 0);
             PlyImportValidation validation = extract_and_validate_ply_payload(
-                vertex_data, layout, options, layout_rest, host, !encode_shN_q16);
+                vertex_data, layout, options, layout_rest, host, !encode_shN_q16, motion);
+            if (!motion.empty() && validation.invalid_count)
+                throw_ply_error(lfs::ErrorCode::DataLoss, "Invalid temporal PLY geometry or motion row");
 
             // Clean PLYs take the fused one-pass path above. Invalid rows are rare;
             // preserve their established compaction semantics with the slower indexed
@@ -2253,6 +2330,7 @@ namespace lfs::io {
             if (encode_shN_q16) {
                 splat_data.set_active_sh_degree(sh_degree, std::move(shN_bounds));
             }
+            splat_data.set_antialiased(layout.antialiased);
 
             splat_data.set_tensor_allocator(options.splat_tensor_allocator);
 
@@ -2275,6 +2353,14 @@ namespace lfs::io {
                      file_size / (1024 * 1024), splat_data.size(), sh_degree, duration.count(),
                      validation.invalid_count);
 
+            if (playback) {
+                *playback = {};
+                if (layout.temporal_time_range) {
+                    playback->first_seconds = layout.temporal_time_range->first_seconds;
+                    playback->last_seconds = layout.temporal_time_range->last_seconds;
+                    playback->rows = std::move(motion);
+                }
+            }
             return LoadOutcome<SplatData>{std::move(splat_data), std::move(warnings)};
 
         } catch (const LoadCancelledError& e) {
@@ -2625,6 +2711,7 @@ namespace lfs::io {
             }
 
             const size_t rows = static_cast<size_t>(pc.means.size(0));
+            constexpr std::array rank1_or_2{1, 2};
             constexpr std::array rank2{2};
             constexpr std::array rank2_or_3{2, 3};
             if (auto result = validate_float_export_tensor(
@@ -2647,6 +2734,15 @@ namespace lfs::io {
 
             if (auto result = validate_optional(pc.normals, "PointCloud.normals", rank2, 3); !result)
                 return result;
+            if (auto result = validate_optional(pc.reflectivity, "PointCloud.reflectivity", rank1_or_2, std::nullopt);
+                !result)
+                return result;
+            if (pc.reflectivity.is_valid() && pc.reflectivity.ndim() == 2 && pc.reflectivity.size(1) != 1) {
+                return make_error(ErrorCode::INTERNAL_ERROR,
+                                  std::format("PointCloud.reflectivity must be shaped [N] or [N,1] (shape={})",
+                                              pc.reflectivity.shape().str()),
+                                  output_path);
+            }
             if (auto result = validate_optional(pc.sh0, "PointCloud.sh0", rank2_or_3, std::nullopt); !result)
                 return result;
             if (auto result = validate_optional(
@@ -2680,6 +2776,7 @@ namespace lfs::io {
                 };
                 download(pc.means);
                 download(pc.normals);
+                download(pc.reflectivity);
                 download(pc.sh0);
                 download(pc.shN);
                 download(pc.opacity);
@@ -2691,7 +2788,7 @@ namespace lfs::io {
             repair_export_opacity(pc.opacity);
 
             std::vector<FloatValidationTarget> finite_targets;
-            finite_targets.reserve(7);
+            finite_targets.reserve(8);
             const auto add_finite_target = [&](const Tensor& values, const std::string_view label) {
                 // An empty SH-rest tensor is the normal SH-degree-0 representation. It has
                 // no payload to scan and, importantly, must not be handed to ptr()/numel()
@@ -2701,6 +2798,7 @@ namespace lfs::io {
             };
             add_finite_target(pc.means, "PointCloud.means");
             add_finite_target(pc.normals, "PointCloud.normals");
+            add_finite_target(pc.reflectivity, "PointCloud.reflectivity");
             add_finite_target(pc.sh0, "PointCloud.sh0");
             add_finite_target(pc.shN, "PointCloud.shN");
             add_finite_target(pc.opacity, "PointCloud.opacity");
@@ -3239,7 +3337,9 @@ namespace lfs::io {
                                       bool binary = true,
                                       std::span<const PlyAttributeBlock> extra_attributes = {},
                                       ExportProgressCallback progress_callback = nullptr,
-                                      const std::optional<core::ProvenanceStamp>& provenance = {}) {
+                                      const std::optional<core::ProvenanceStamp>& provenance = {},
+                                      const std::optional<core::TemporalSplatTimeRange>& temporal_time_range = {},
+                                      const bool antialiased = false) {
             // Write using tinyply
             tinyply::PlyFile ply;
             const size_t N = pc.means.size(0);
@@ -3317,6 +3417,12 @@ namespace lfs::io {
                     const auto cols = static_cast<size_t>(t.size(1));
                     append_builtin_block(std::move(t), make_indexed_names("rot_", cols));
                 }
+                if (pc.reflectivity.is_valid() && pc.reflectivity.numel() > 0) {
+                    auto t = as_cpu_contiguous(pc.reflectivity);
+                    if (t.ndim() == 1)
+                        t = t.unsqueeze(1);
+                    append_builtin_block(std::move(t), {"intensity"});
+                }
                 extra_block_offset = float_blocks.size();
                 for (const auto& extra_attribute : extra_attributes) {
                     auto prepared = prepare_extra_attribute_block(extra_attribute, N, output_path);
@@ -3347,6 +3453,15 @@ namespace lfs::io {
             if (auto result = validate_vertex_property_schema(float_blocks, extra_block_offset, colors_u8.is_valid(), output_path);
                 !result) {
                 return std::unexpected(result.error());
+            }
+
+            if (temporal_time_range && !std::ranges::all_of(temporal_ply_property_names, [&](const auto name) {
+                    return std::ranges::any_of(extra_attributes, [&](const auto& block) {
+                        return std::ranges::find(block.names, name) != block.names.end();
+                    });
+                })) {
+                return make_error(ErrorCode::INVALID_DATASET,
+                                  "Temporal PLY capture range requires all motion properties", output_path);
             }
 
             size_t estimated_write_bytes = 4096;
@@ -3439,6 +3554,13 @@ namespace lfs::io {
                     header += "comment lichtfeld_provenance ";
                     header += core::provenance_to_json(*provenance);
                     header += '\n';
+                }
+                if (temporal_time_range) {
+                    header += std::format("comment {} {} {}\n", temporal_ply_range_comment,
+                                          temporal_time_range->first_seconds, temporal_time_range->last_seconds);
+                }
+                if (antialiased) {
+                    header += "comment SplatRenderMode: mip\n";
                 }
                 header += std::format("element vertex {}\n", N);
                 if (has_colors) {
@@ -3780,6 +3902,9 @@ namespace lfs::io {
                 ply.get_comments().push_back(
                     "lichtfeld_provenance " + core::provenance_to_json(*provenance));
             }
+            if (antialiased) {
+                ply.get_comments().push_back("SplatRenderMode: mip");
+            }
 
             {
                 LOG_TIMER_DEBUG("PLY export: file write");
@@ -4013,8 +4138,29 @@ namespace lfs::io {
 
     Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options_in) {
         PlySaveOptions options = options_in;
+        if (const auto& timeline = splat_data.playback_timeline;
+            timeline && timeline->requires_clip_playback())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Temporal PLY cannot represent clip visibility or opacity remapping. Export a TRiGS file or sample a PLY sequence.", options.output_path);
+        if (splat_data.temporal_time_range && !splat_data.has_temporal_motion() && !options.temporal_time_range)
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "Export temporal motion through the trainer while it owns the motion rows", options.output_path);
+        if (splat_data.has_temporal_motion() && !options.temporal_time_range) {
+            const auto deleted = splat_data.has_deleted_mask() ? splat_data.deleted().cpu().contiguous() : core::Tensor{};
+            const auto* const mask = deleted.is_valid() ? deleted.ptr<bool>() : nullptr;
+            const core::TemporalSplatRow discarded{};
+            auto attributes = temporal_ply_attributes(splat_data.size(), [&](size_t i) -> const core::TemporalSplatRow& {
+                // Raw-count attributes are filtered below with the same deletion mask.
+                return mask && mask[i] ? discarded : (*splat_data.temporal_rows)[i];
+            });
+            if (!attributes)
+                return std::unexpected(from_lfs_error(attributes.error()));
+            options.extra_attributes.push_back(std::move(*attributes));
+            options.temporal_time_range = splat_data.temporal_time_range;
+        }
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
+        }
+        if (!options.antialiased) {
+            options.antialiased = splat_data.is_antialiased();
         }
 
         if (!report_export_progress(options.progress_callback, 0.0f, "Preparing PLY"))
@@ -4051,6 +4197,12 @@ namespace lfs::io {
         PlySaveOptions options = options_in;
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
+        }
+
+        if (options.temporal_time_range && (!options.binary || !options.temporal_time_range->valid())) {
+            return make_error(ErrorCode::INVALID_DATASET,
+                              "Temporal PLY export requires a valid capture time range and binary encoding",
+                              options.output_path);
         }
 
         // Validation canonicalizes every attribute to one contiguous CPU tensor. Keep this
@@ -4092,6 +4244,8 @@ namespace lfs::io {
                 floats_per_vertex += 3;
             if (prepared_point_cloud.rotation.is_valid())
                 floats_per_vertex += 4;
+            if (prepared_point_cloud.reflectivity.is_valid() && prepared_point_cloud.reflectivity.numel() > 0)
+                floats_per_vertex += 1;
             for (const auto& extra_attribute : options.extra_attributes) {
                 if (!extra_attribute.values.is_valid() || extra_attribute.values.numel() == 0)
                     continue;
@@ -4145,7 +4299,8 @@ namespace lfs::io {
                     auto write_progress_callback = scale_export_progress(opts.progress_callback, 0.5f, 1.0f);
                     if (const auto result = write_ply_binary(
                             pc, opts.output_path, opts.binary, opts.extra_attributes,
-                            write_progress_callback, opts.provenance);
+                            write_progress_callback, opts.provenance, opts.temporal_time_range,
+                            opts.antialiased.value_or(false));
                         !result) {
                         LOG_ERROR("PLY save failed: {}", result.error().format());
                     }
@@ -4159,7 +4314,8 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("PLY export: write total");
                 if (const auto result = write_ply_binary(
                         prepared_point_cloud, options.output_path, options.binary, options.extra_attributes,
-                        write_progress_callback, options.provenance);
+                        write_progress_callback, options.provenance, options.temporal_time_range,
+                        options.antialiased.value_or(false));
                     !result) {
                     return std::unexpected(result.error());
                 }
@@ -4186,6 +4342,25 @@ namespace lfs::io {
         return complete_header && has_faces;
     }
 
+    std::optional<bool> encoded_ply_is_temporal(std::istream& stream) {
+        TemporalPlySignature signature;
+        bool vertex = false;
+        bool range = false;
+        if (!visit_bounded_ply_header(stream, [&](std::string_view line) {
+                line = trim_ascii_whitespace(line);
+                if (line.starts_with("element ")) {
+                    vertex = line.starts_with("element vertex ");
+                } else if (line.starts_with("comment ")) {
+                    auto comment = trim_ascii_whitespace(line.substr(8));
+                    range |= comment.substr(0, comment.find_first_of(" \t")) == temporal_ply_range_comment;
+                } else if (vertex && line.starts_with("property ")) {
+                    signature.observe(line.substr(line.find_last_of(" \t") + 1));
+                }
+            }))
+            return std::nullopt;
+        return range || signature.is_temporal();
+    }
+
     bool is_gaussian_splat_ply(const std::filesystem::path& filepath) {
         if (!lfs::core::native_fs::exists(filepath))
             return false;
@@ -4206,6 +4381,456 @@ namespace lfs::io {
         return complete_header && has_opacity && has_scale && has_rotation;
     }
 
+    namespace {
+        enum class PointCloudScalarType : uint8_t {
+            None = 0,
+            UInt8,
+            Float32,
+            Float64,
+            Other,
+        };
+
+        [[nodiscard]] PointCloudScalarType classify_pc_scalar_type(const std::string_view type) {
+            if (is_float32_ply_type(type))
+                return PointCloudScalarType::Float32;
+            if (type == "double" || type == "float64")
+                return PointCloudScalarType::Float64;
+            if (type == "uchar" || type == "uint8")
+                return PointCloudScalarType::UInt8;
+            return PointCloudScalarType::Other;
+        }
+
+        // Fast memory-mapped + parallel TBB reader for binary_little_endian PLY point clouds.
+        // Returns std::nullopt when the file uses ASCII, big-endian, list properties, or an
+        // unsupported/exotic header layout so the caller falls back to tinyply.
+        [[nodiscard]] std::optional<lfs::Result<lfs::core::PointCloud>>
+        try_load_binary_ply_point_cloud_fast(const std::filesystem::path& filepath,
+                                             const LoadOptions& options) {
+            constexpr uint8_t DEFAULT_COLOR = 255;
+            const auto failure = [](const lfs::ErrorCode code, std::string message) -> lfs::Result<lfs::core::PointCloud> {
+                return lfs::make_error({
+                    .code = code,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = std::move(message),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            };
+
+            MMappedFile mapped;
+            if (!mapped.map(filepath)) {
+                return std::nullopt;
+            }
+            const char* const base = static_cast<const char*>(mapped.data);
+            const size_t file_size = mapped.size;
+            if (file_size < ply_constants::PLY_MIN_SIZE) {
+                return std::nullopt;
+            }
+
+            size_t pos = 0;
+            if (std::strncmp(base, "ply\r\n", 5) == 0) {
+                pos = 5;
+            } else if (std::strncmp(base, "ply\n", 4) == 0) {
+                pos = 4;
+            } else {
+                return std::nullopt;
+            }
+
+            const size_t header_limit = std::min(file_size, ply_constants::MAX_HEADER_BYTES);
+            bool has_format = false;
+            bool has_vertex = false;
+            bool in_vertex = false;
+            bool found_end_header = false;
+            size_t vertex_count = 0;
+            size_t vertex_stride = 0;
+            size_t data_offset = 0;
+
+            size_t pos_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType pos_type[3] = {};
+            size_t col_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType col_type[3] = {};
+            size_t nrm_off[3] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+            PointCloudScalarType nrm_type[3] = {};
+            size_t int_off = SIZE_MAX;
+            PointCloudScalarType int_type = PointCloudScalarType::None;
+            bool int_is_primary = false;
+
+            std::unordered_set<std::string_view> prop_names;
+            size_t lines = 0;
+            constexpr size_t MAX_HEADER_LINES = 10000;
+
+            while (pos < header_limit && lines < MAX_HEADER_LINES) {
+                const size_t line_start = pos;
+                size_t line_end = pos;
+                bool found_nl = false;
+                while (pos < header_limit) {
+                    if (base[pos] == '\n') {
+                        line_end = pos;
+                        ++pos;
+                        found_nl = true;
+                        break;
+                    }
+                    if (base[pos] == '\r' && pos + 1 < header_limit && base[pos + 1] == '\n') {
+                        line_end = pos;
+                        pos += 2;
+                        found_nl = true;
+                        break;
+                    }
+                    ++pos;
+                }
+                if (!found_nl) {
+                    return std::nullopt;
+                }
+                ++lines;
+                const std::string_view line = trim_ascii_whitespace(
+                    std::string_view(base + line_start, line_end - line_start));
+                if (line.empty() || line[0] == '#' || line.starts_with("comment")) {
+                    continue;
+                }
+                if (line == "end_header") {
+                    found_end_header = true;
+                    data_offset = pos;
+                    break;
+                }
+                if (line.starts_with("format ")) {
+                    if (has_format || line != "format binary_little_endian 1.0") {
+                        return std::nullopt;
+                    }
+                    has_format = true;
+                } else if (line.starts_with("element ")) {
+                    if (!has_format) {
+                        return std::nullopt;
+                    }
+                    const std::string_view decl = trim_ascii_whitespace(line.substr(8));
+                    const size_t sep = decl.find_first_of(" \t");
+                    if (sep == std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    const std::string_view elem_name = decl.substr(0, sep);
+                    size_t elem_count = 0;
+                    if (!parse_size_token(decl.substr(sep), elem_count)) {
+                        return std::nullopt;
+                    }
+                    if (elem_name == "vertex") {
+                        if (has_vertex) {
+                            return std::nullopt;
+                        }
+                        has_vertex = true;
+                        in_vertex = true;
+                        vertex_count = elem_count;
+                        vertex_stride = 0;
+                    } else {
+                        if (!has_vertex && elem_count != 0) {
+                            return std::nullopt;
+                        }
+                        in_vertex = false;
+                    }
+                } else if (line.starts_with("property ") && in_vertex) {
+                    const std::string_view p = trim_ascii_whitespace(line.substr(9));
+                    if (p.starts_with("list ")) {
+                        return std::nullopt;
+                    }
+                    const size_t sep = p.find_first_of(" \t");
+                    if (sep == std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    const std::string_view ptype = p.substr(0, sep);
+                    const std::string_view pname = trim_ascii_whitespace(p.substr(sep));
+                    if (pname.empty() || pname.find_first_of(" \t") != std::string_view::npos) {
+                        return std::nullopt;
+                    }
+                    if (!prop_names.emplace(pname).second) {
+                        return std::nullopt;
+                    }
+                    size_t psize = 0;
+                    if (!ply_scalar_property_size(ptype, psize)) {
+                        return std::nullopt;
+                    }
+                    const auto stype = classify_pc_scalar_type(ptype);
+                    if (pname == "x") {
+                        pos_off[0] = vertex_stride;
+                        pos_type[0] = stype;
+                    } else if (pname == "y") {
+                        pos_off[1] = vertex_stride;
+                        pos_type[1] = stype;
+                    } else if (pname == "z") {
+                        pos_off[2] = vertex_stride;
+                        pos_type[2] = stype;
+                    } else if (pname == "red") {
+                        col_off[0] = vertex_stride;
+                        col_type[0] = stype;
+                    } else if (pname == "green") {
+                        col_off[1] = vertex_stride;
+                        col_type[1] = stype;
+                    } else if (pname == "blue") {
+                        col_off[2] = vertex_stride;
+                        col_type[2] = stype;
+                    } else if (pname == "nx") {
+                        nrm_off[0] = vertex_stride;
+                        nrm_type[0] = stype;
+                    } else if (pname == "ny") {
+                        nrm_off[1] = vertex_stride;
+                        nrm_type[1] = stype;
+                    } else if (pname == "nz") {
+                        nrm_off[2] = vertex_stride;
+                        nrm_type[2] = stype;
+                    } else if (pname == "intensity") {
+                        int_off = vertex_stride;
+                        int_type = stype;
+                        int_is_primary = true;
+                    } else if (pname == "reflectivity" && !int_is_primary) {
+                        int_off = vertex_stride;
+                        int_type = stype;
+                    }
+                    if (vertex_stride > std::numeric_limits<size_t>::max() - psize) {
+                        return std::nullopt;
+                    }
+                    vertex_stride += psize;
+                }
+            }
+
+            if (!found_end_header || !has_format || !has_vertex) {
+                return std::nullopt;
+            }
+            if (pos_off[0] == SIZE_MAX || pos_off[1] == SIZE_MAX || pos_off[2] == SIZE_MAX) {
+                return std::nullopt;
+            }
+            if (pos_type[0] != pos_type[1] || pos_type[0] != pos_type[2]) {
+                return std::nullopt;
+            }
+            if (pos_type[0] != PointCloudScalarType::Float32 &&
+                pos_type[0] != PointCloudScalarType::Float64) {
+                return std::nullopt;
+            }
+
+            const bool has_colors =
+                col_off[0] != SIZE_MAX && col_off[1] != SIZE_MAX && col_off[2] != SIZE_MAX;
+            if (has_colors && (col_type[0] != col_type[1] || col_type[0] != col_type[2])) {
+                return std::nullopt;
+            }
+            const PointCloudScalarType effective_col_type =
+                has_colors ? col_type[0] : PointCloudScalarType::None;
+
+            const bool has_normals =
+                nrm_off[0] != SIZE_MAX && nrm_off[1] != SIZE_MAX && nrm_off[2] != SIZE_MAX;
+            if (has_normals && (nrm_type[0] != nrm_type[1] || nrm_type[0] != nrm_type[2])) {
+                return std::nullopt;
+            }
+            const PointCloudScalarType effective_nrm_type =
+                has_normals ? nrm_type[0] : PointCloudScalarType::None;
+
+            const size_t N = vertex_count;
+            if (N == 0) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY point cloud must contain at least one vertex (vertex_count={})", N));
+            }
+
+            const size_t remaining_bytes = file_size >= data_offset ? (file_size - data_offset) : 0;
+            if (vertex_stride == 0 || N > remaining_bytes / vertex_stride) {
+                const size_t available_rows = vertex_stride > 0 ? remaining_bytes / vertex_stride : 0;
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY binary vertex payload is truncated: file holds {} of {} rows",
+                                                             available_rows, N));
+            }
+
+            throw_if_load_cancel_requested(options, "PLY read cancelled");
+
+            using namespace lfs::core;
+            Tensor positions = Tensor::empty({N, 3}, Device::CPU, DataType::Float32);
+            float* const pos_dst = positions.ptr<float>();
+
+            const bool decode_u8_colors = effective_col_type == PointCloudScalarType::UInt8;
+            const bool decode_f32_colors = effective_col_type == PointCloudScalarType::Float32;
+            Tensor color_tensor = (decode_u8_colors || decode_f32_colors)
+                                      ? Tensor::empty({N, 3}, Device::CPU, DataType::UInt8)
+                                      : Tensor::full({N, 3}, DEFAULT_COLOR, Device::CPU, DataType::UInt8);
+            uint8_t* const col_dst =
+                (decode_u8_colors || decode_f32_colors) ? color_tensor.ptr<uint8_t>() : nullptr;
+
+            const bool decode_f32_normals = effective_nrm_type == PointCloudScalarType::Float32;
+            const bool decode_f64_normals = effective_nrm_type == PointCloudScalarType::Float64;
+            Tensor normal_tensor = (decode_f32_normals || decode_f64_normals)
+                                       ? Tensor::empty({N, 3}, Device::CPU, DataType::Float32)
+                                       : Tensor();
+            float* const nrm_dst = normal_tensor.is_valid() ? normal_tensor.ptr<float>() : nullptr;
+
+            const bool decode_f32_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::Float32;
+            const bool decode_f64_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::Float64;
+            const bool decode_u8_intensity = int_off != SIZE_MAX && int_type == PointCloudScalarType::UInt8;
+            Tensor reflectivity_tensor = (decode_f32_intensity || decode_f64_intensity || decode_u8_intensity)
+                                             ? Tensor::empty({N}, Device::CPU, DataType::Float32)
+                                             : Tensor();
+            float* const int_dst = reflectivity_tensor.is_valid() ? reflectivity_tensor.ptr<float>() : nullptr;
+
+            const char* const payload = base + data_offset;
+            const bool pos_is_f32 = pos_type[0] == PointCloudScalarType::Float32;
+            const bool fast_xyz_rgb_u8 =
+                pos_is_f32 && decode_u8_colors && !nrm_dst && !int_dst &&
+                pos_off[0] == 0 && pos_off[1] == 4 && pos_off[2] == 8 &&
+                col_off[0] == 12 && col_off[1] == 13 && col_off[2] == 14;
+
+            std::atomic<bool> cancelled{false};
+            std::atomic<size_t> bad_pos_idx{SIZE_MAX};
+            std::atomic<size_t> bad_col_idx{SIZE_MAX};
+            std::atomic<size_t> bad_nrm_idx{SIZE_MAX};
+            std::atomic<size_t> bad_int_idx{SIZE_MAX};
+            std::mutex bad_val_mutex;
+            float bad_pos_val = 0.0f;
+            float bad_col_val = 0.0f;
+            float bad_nrm_val = 0.0f;
+            float bad_int_val = 0.0f;
+
+            const auto record_bad = [&](std::atomic<size_t>& slot, float& out_val,
+                                        const size_t flat_idx, const float val) {
+                size_t prev = slot.load(std::memory_order_relaxed);
+                while (flat_idx < prev && !slot.compare_exchange_weak(
+                                              prev, flat_idx, std::memory_order_relaxed)) {}
+                if (flat_idx < prev) {
+                    std::lock_guard lock(bad_val_mutex);
+                    if (slot.load(std::memory_order_relaxed) == flat_idx) {
+                        out_val = val;
+                    }
+                }
+            };
+
+            const auto read_f32 = [](const char* p) -> float {
+                float v;
+                std::memcpy(&v, p, sizeof(float));
+                return v;
+            };
+            const auto read_f64_as_f32 = [](const char* p) -> float {
+                double v;
+                std::memcpy(&v, p, sizeof(double));
+                return static_cast<float>(v);
+            };
+
+            constexpr size_t kGrain = 16384;
+            tbb::parallel_for(
+                tbb::blocked_range<size_t>(0, N, kGrain),
+                [&](const tbb::blocked_range<size_t>& range) {
+                    if (cancelled.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    if (is_load_cancel_requested(options)) {
+                        cancelled.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    const size_t begin = range.begin();
+                    const size_t end = range.end();
+                    if (fast_xyz_rgb_u8) {
+                        const char* src = payload + begin * vertex_stride;
+                        float* p_out = pos_dst + begin * 3;
+                        uint8_t* c_out = col_dst + begin * 3;
+                        for (size_t i = begin; i < end; ++i, src += vertex_stride, p_out += 3, c_out += 3) {
+                            float x, y, z;
+                            std::memcpy(&x, src, 4);
+                            std::memcpy(&y, src + 4, 4);
+                            std::memcpy(&z, src + 8, 4);
+                            p_out[0] = x;
+                            p_out[1] = y;
+                            p_out[2] = z;
+                            if (!std::isfinite(x)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 0, x);
+                            } else if (!std::isfinite(y)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 1, y);
+                            } else if (!std::isfinite(z)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + 2, z);
+                            }
+                            c_out[0] = static_cast<uint8_t>(src[12]);
+                            c_out[1] = static_cast<uint8_t>(src[13]);
+                            c_out[2] = static_cast<uint8_t>(src[14]);
+                        }
+                        return;
+                    }
+
+                    for (size_t i = begin; i < end; ++i) {
+                        const char* const row = payload + i * vertex_stride;
+                        float* const p_out = pos_dst + i * 3;
+                        for (int a = 0; a < 3; ++a) {
+                            const float v = pos_is_f32 ? read_f32(row + pos_off[a])
+                                                       : read_f64_as_f32(row + pos_off[a]);
+                            p_out[a] = v;
+                            if (!std::isfinite(v)) {
+                                record_bad(bad_pos_idx, bad_pos_val, i * 3 + static_cast<size_t>(a), v);
+                            }
+                        }
+                        if (decode_u8_colors) {
+                            uint8_t* const c_out = col_dst + i * 3;
+                            c_out[0] = static_cast<uint8_t>(row[col_off[0]]);
+                            c_out[1] = static_cast<uint8_t>(row[col_off[1]]);
+                            c_out[2] = static_cast<uint8_t>(row[col_off[2]]);
+                        } else if (decode_f32_colors) {
+                            uint8_t* const c_out = col_dst + i * 3;
+                            for (int a = 0; a < 3; ++a) {
+                                const float cf = read_f32(row + col_off[a]);
+                                if (!std::isfinite(cf)) {
+                                    record_bad(bad_col_idx, bad_col_val, i * 3 + static_cast<size_t>(a), cf);
+                                    c_out[a] = 0;
+                                } else {
+                                    c_out[a] = static_cast<uint8_t>(std::clamp(cf * 255.0f, 0.0f, 255.0f));
+                                }
+                            }
+                        }
+                        if (nrm_dst) {
+                            float* const n_out = nrm_dst + i * 3;
+                            for (int a = 0; a < 3; ++a) {
+                                const float nv = decode_f32_normals
+                                                     ? read_f32(row + nrm_off[a])
+                                                     : read_f64_as_f32(row + nrm_off[a]);
+                                n_out[a] = nv;
+                                if (!std::isfinite(nv)) {
+                                    record_bad(bad_nrm_idx, bad_nrm_val, i * 3 + static_cast<size_t>(a), nv);
+                                }
+                            }
+                        }
+                        if (int_dst) {
+                            float iv = 0.0f;
+                            if (decode_f32_intensity) {
+                                iv = read_f32(row + int_off);
+                            } else if (decode_f64_intensity) {
+                                iv = read_f64_as_f32(row + int_off);
+                            } else {
+                                iv = static_cast<float>(static_cast<uint8_t>(row[int_off])) * (1.0f / 255.0f);
+                            }
+                            int_dst[i] = iv;
+                            if (!std::isfinite(iv)) {
+                                record_bad(bad_int_idx, bad_int_val, i, iv);
+                            }
+                        }
+                    }
+                });
+
+            if (cancelled.load(std::memory_order_relaxed) || is_load_cancel_requested(options)) {
+                return failure(lfs::ErrorCode::Cancelled, "PLY read cancelled");
+            }
+            if (const size_t idx = bad_pos_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY point positions must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_pos_val, positions.shape().str()));
+            }
+            if (const size_t idx = bad_col_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY Float32 colors must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_col_val, color_tensor.shape().str()));
+            }
+            if (const size_t idx = bad_nrm_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY normals must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_nrm_val, normal_tensor.shape().str()));
+            }
+            if (const size_t idx = bad_int_idx.load(std::memory_order_relaxed); idx != SIZE_MAX) {
+                return failure(lfs::ErrorCode::DataLoss, std::format(
+                                                             "PLY intensity values must be finite (flat_index={}, value={}, shape={})",
+                                                             idx, bad_int_val, reflectivity_tensor.shape().str()));
+            }
+
+            PointCloud point_cloud(std::move(positions), std::move(color_tensor));
+            point_cloud.normals = std::move(normal_tensor);
+            point_cloud.reflectivity = std::move(reflectivity_tensor);
+            point_cloud.render_cache_revision = 1;
+            return lfs::Result<lfs::core::PointCloud>{std::move(point_cloud)};
+        }
+    } // namespace
+
     std::expected<lfs::core::PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options) {
         constexpr uint8_t DEFAULT_COLOR = 255;
@@ -4221,6 +4846,13 @@ namespace lfs::io {
         try {
             if (!visit_bounded_ply_header(filepath, [](const std::string_view) {}))
                 return std::unexpected("PLY header is missing, malformed, or exceeds the 1 MiB byte budget");
+
+            if (auto fast = try_load_binary_ply_point_cloud_fast(filepath, options)) {
+                auto& result = fast.value();
+                if (!result)
+                    return std::unexpected(std::string(result.error().user_message()));
+                return std::move(result).value();
+            }
 
             std::ifstream file;
             if (!lfs::core::open_file_for_read(filepath, std::ios::binary, file)) {
@@ -4250,6 +4882,28 @@ namespace lfs::io {
                 normals = ply.request_properties_from_element("vertex", {"nx", "ny", "nz"});
                 has_normals = true;
             } catch (...) {}
+
+            std::string intensity_prop_name;
+            for (const auto& elem : ply.get_elements()) {
+                if (elem.name != "vertex")
+                    continue;
+                for (const auto& prop : elem.properties) {
+                    if (prop.isList)
+                        continue;
+                    if (prop.name == "intensity") {
+                        intensity_prop_name = "intensity";
+                        break;
+                    }
+                    if (prop.name == "reflectivity" && intensity_prop_name.empty()) {
+                        intensity_prop_name = "reflectivity";
+                    }
+                }
+                break;
+            }
+            std::shared_ptr<tinyply::PlyData> intensity_data;
+            if (!intensity_prop_name.empty()) {
+                intensity_data = ply.request_properties_from_element("vertex", {intensity_prop_name});
+            }
 
             throw_if_load_cancel_requested(options, "PLY read cancelled");
             ply.read(file);
@@ -4368,9 +5022,41 @@ namespace lfs::io {
                 }
             }
 
+            Tensor reflectivity_tensor;
+            if (intensity_data && intensity_data->count == N) {
+                reflectivity_tensor = Tensor::zeros({N}, Device::CPU, DataType::Float32);
+                float* const refl_ptr = reflectivity_tensor.ptr<float>();
+                if (intensity_data->t == tinyply::Type::FLOAT32 &&
+                    intensity_data->buffer.size_bytes() == N * sizeof(float)) {
+                    std::memcpy(refl_ptr, intensity_data->buffer.get(), N * sizeof(float));
+                } else if (intensity_data->t == tinyply::Type::FLOAT64 &&
+                           intensity_data->buffer.size_bytes() == N * sizeof(double)) {
+                    const auto* src = reinterpret_cast<const double*>(intensity_data->buffer.get());
+                    for (size_t i = 0; i < N; ++i)
+                        refl_ptr[i] = static_cast<float>(src[i]);
+                } else if (intensity_data->t == tinyply::Type::UINT8 &&
+                           intensity_data->buffer.size_bytes() == N) {
+                    const auto* src = reinterpret_cast<const uint8_t*>(intensity_data->buffer.get());
+                    for (size_t i = 0; i < N; ++i)
+                        refl_ptr[i] = static_cast<float>(src[i]) * (1.0f / 255.0f);
+                } else {
+                    reflectivity_tensor = Tensor();
+                }
+                if (reflectivity_tensor.is_valid()) {
+                    if (const auto invalid = find_non_finite_float_value(reflectivity_tensor)) {
+                        return std::unexpected(std::format("PLY intensity values must be finite "
+                                                           "(flat_index={}, value={}, shape={})",
+                                                           invalid->index, invalid->value,
+                                                           reflectivity_tensor.shape().str()));
+                    }
+                }
+            }
+
             throw_if_load_cancel_requested(options, "PLY point cloud load cancelled");
             PointCloud point_cloud(std::move(positions), std::move(color_tensor));
             point_cloud.normals = std::move(normal_tensor);
+            point_cloud.reflectivity = std::move(reflectivity_tensor);
+            point_cloud.render_cache_revision = 1;
             return point_cloud;
         } catch (const LoadCancelledError& e) {
             return std::unexpected(std::string(e.what()));

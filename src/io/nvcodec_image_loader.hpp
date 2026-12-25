@@ -127,7 +127,8 @@ namespace lfs::io {
         std::vector<uint8_t> encode_to_jpeg(
             const lfs::core::Tensor& image,
             int quality = 100,
-            void* cuda_stream = nullptr);
+            void* cuda_stream = nullptr,
+            bool chroma_444 = false);
 
         // Encode CUDA RGB to lossless 16-bit JPEG2000: Float32 [0,1] scaled to uint16, or
         // uint16 samples (in a Float16 container) as they are.

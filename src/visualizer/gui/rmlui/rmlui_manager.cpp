@@ -19,6 +19,7 @@
 #include "gui/rmlui/elements/loss_graph_element.hpp"
 #include "gui/rmlui/elements/node_canvas_element.hpp"
 #include "gui/rmlui/elements/node_curve_element.hpp"
+#include "gui/rmlui/elements/panorama_preview_element.hpp"
 #include "gui/rmlui/elements/python_editor_element.hpp"
 #include "gui/rmlui/elements/scene_graph_element.hpp"
 #include "gui/rmlui/elements/terminal_element.hpp"
@@ -263,6 +264,7 @@ namespace lfs::vis::gui {
         result->renderer = std::make_unique<RenderInterface_VK>();
 #endif
         result->renderer->setPreviewMemoryProvider(preview_memory_provider_);
+        result->renderer->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
         if (!result->renderer->initialize(*result->graphics))
             return {};
         LOG_INFO("External RmlUi host '{}' initialized in {:.2f} ms", name,
@@ -276,6 +278,14 @@ namespace lfs::vis::gui {
             main_renderer->setPreviewMemoryProvider(preview_memory_provider_);
         for (const auto& [context, native] : native_windows_)
             native->renderer->setPreviewMemoryProvider(preview_memory_provider_);
+    }
+
+    void RmlUIManager::setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver) {
+        preview_camera_undistort_resolver_ = std::move(resolver);
+        if (auto* const main_renderer = dynamic_cast<UiRenderer*>(owned_render_interface_.get()))
+            main_renderer->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
+        for (const auto& [context, native] : native_windows_)
+            native->renderer->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
     }
 
     bool RmlUIManager::restoredExternalBounds(const std::string& name, float* bounds) {
@@ -736,6 +746,8 @@ namespace lfs::vis::gui {
         ui_renderer_ = ui_renderer;
         if (ui_renderer_ && preview_memory_provider_)
             ui_renderer_->setPreviewMemoryProvider(preview_memory_provider_);
+        if (ui_renderer_ && preview_camera_undistort_resolver_)
+            ui_renderer_->setPreviewCameraUndistortResolver(preview_camera_undistort_resolver_);
         text_input_handler_ = std::make_unique<RmlTextInputHandler>([this] { return accepts_text_activation_; });
 
         file_interface_ = std::make_unique<RmlFileInterface>();
@@ -772,6 +784,8 @@ namespace lfs::vis::gui {
         static Rml::ElementInstancerGeneric<PythonEditorElement> python_editor_instancer;
         static Rml::ElementInstancerGeneric<SceneGraphElement> scene_graph_instancer;
         static Rml::ElementInstancerGeneric<TerminalElement> terminal_instancer;
+        static Rml::ElementInstancerGeneric<PanoramaPreviewElement> panorama_instancer;
+        Rml::Factory::RegisterElementInstancer("panorama-preview", &panorama_instancer);
         Rml::Factory::RegisterElementInstancer("chromaticity-diagram", &chromaticity_instancer);
         Rml::Factory::RegisterElementInstancer("color-picker", &color_picker_instancer);
         Rml::Factory::RegisterElementInstancer("colour-offset", &colour_offset_instancer);
@@ -1443,6 +1457,7 @@ namespace lfs::vis::gui {
             if (registered.pointer_presses[button] == PointerPressState::Accepted)
                 registered.pointer_presses[button] = PointerPressState::Blocked;
             registered.pointer_documents[button] = nullptr;
+            registered.pointer_drag_targets[button] = nullptr;
             registered.input.mouse_down[button] = false;
             registered.input.mouse_clicked[button] = false;
             registered.input.mouse_released[button] = false;
@@ -1501,9 +1516,12 @@ namespace lfs::vis::gui {
         if (it != input_handlers_.end()) {
             if (event.GetType() == "mousedown") {
                 const int button = event.GetParameter("button", -1);
-                if (button >= 0 && button < 3 && it->second.pointer_presses[button] == PointerPressState::Accepted)
+                if (button >= 0 && button < 3 && it->second.pointer_presses[button] == PointerPressState::Accepted) {
                     if (auto* document = element->GetOwnerDocument())
                         it->second.pointer_documents[button] = document->GetObserverPtr();
+                    if (auto* target = rml_input::pointerDragTarget(element, button))
+                        it->second.pointer_drag_targets[button] = target->GetObserverPtr();
+                }
             } else if (event.GetType() == "dragstart") {
                 it->second.drag_element = element->GetObserverPtr();
                 current_drag_context_id_ = context_ids_.at(context);
@@ -1525,6 +1543,16 @@ namespace lfs::vis::gui {
             if (!accepts_text_activation_)
                 rejected_focus_.push_back(element->GetObserverPtr());
         }
+    }
+
+    Rml::Context* RmlUIManager::pointerDragOwner(SDL_Window* window) const {
+        for (const auto& [context, handler] : input_handlers_) {
+            if (handler.enabled && (handler.persistent || handler.frame == input_frame_) &&
+                contextWindow(context) == window &&
+                std::ranges::any_of(handler.pointer_drag_targets, [](const auto& target) { return bool(target); }))
+                return context;
+        }
+        return nullptr;
     }
 
     bool RmlUIManager::registerInput(Rml::Context* context, const PanelInputState& input,
@@ -1584,7 +1612,17 @@ namespace lfs::vis::gui {
         registered.exclusive = exclusive;
         registered.enabled = true;
         dispatching_input_ = true;
-        handler(passive);
+        const auto* drag_owner = std::ranges::contains(input_mouse_down_, true)
+                                     ? pointerDragOwner(contextWindow(context))
+                                     : nullptr;
+        if (drag_owner && drag_owner != context) {
+            auto masked = passive;
+            masked.mouse_x = masked.mouse_y = -1e9f;
+            std::ranges::fill(masked.mouse_down, false);
+            handler(masked);
+        } else {
+            handler(passive);
+        }
         dispatching_input_ = false;
         context = contextById(context_id);
         if (!context)
@@ -1828,10 +1866,13 @@ namespace lfs::vis::gui {
                 }
             }
         }
+        const bool may_have_pointer_drag = pointer &&
+                                           (event.type == SDL_EVENT_MOUSE_BUTTON_UP || std::ranges::contains(input_mouse_down_, true));
+        auto* const captured_pointer = may_have_pointer_drag ? pointerDragOwner(dispatch_window) : nullptr;
         // Compound controls can reserve a native wheel/key gesture before a
         // focused child or another context consumes it. Use current coordinates
         // for wheel input and the context's last pointer position for keys.
-        if (event.type == SDL_EVENT_MOUSE_WHEEL || event.type == SDL_EVENT_KEY_DOWN) {
+        if ((!captured_pointer && event.type == SDL_EVENT_MOUSE_WHEEL) || event.type == SDL_EVENT_KEY_DOWN) {
             std::vector<uint64_t> interceptors;
             for (const auto& [context, handler] : input_handlers_) {
                 if (contextWindow(context) == dispatch_window && handler.enabled && handler.interceptor &&
@@ -1947,6 +1988,7 @@ namespace lfs::vis::gui {
                     if (single.mouse_released[button]) {
                         current->second.pointer_presses[button] = PointerPressState::None;
                         current->second.pointer_documents[button] = nullptr;
+                        current->second.pointer_drag_targets[button] = nullptr;
                     }
             auto& remaining = current->second.input;
             remaining.input_events.clear();
@@ -1962,16 +2004,36 @@ namespace lfs::vis::gui {
             contexts.clear();
             // Render-time pointer masking must not suppress a later native press.
             // Each context hit-tests the current event, including outside-click blur.
-            for (const auto& [context, handler] : input_handlers_)
-                if (contextWindow(context) == dispatch_window && handler.enabled && (handler.persistent || handler.frame == input_frame_))
+            for (auto& [context, handler] : input_handlers_) {
+                if (contextWindow(context) != dispatch_window)
+                    continue;
+                if (handler.enabled && (handler.persistent || handler.frame == input_frame_)) {
                     contexts.push_back(context_ids_.at(context));
+                } else {
+                    for (int button = 0; button < 3; ++button) {
+                        if (single.mouse_released[button]) {
+                            handler.pointer_presses[button] = PointerPressState::None;
+                            handler.pointer_documents[button] = nullptr;
+                            handler.pointer_drag_targets[button] = nullptr;
+                        }
+                    }
+                }
+            }
             // Underlays see an outside click before the target context focuses.
             std::ranges::sort(contexts, [&](const auto a, const auto b) {
                 return tracked_context_frames_[contextById(a)].order < tracked_context_frames_[contextById(b)].order;
             });
             const auto owner = input_handlers_.find(keyboard_context_);
-            if (owner != input_handlers_.end() && contextWindow(keyboard_context_) == dispatch_window && owner->second.enabled && owner->second.exclusive &&
-                (owner->second.persistent || owner->second.frame == input_frame_)) {
+            if (captured_pointer) {
+                const auto& targets = input_handlers_.at(captured_pointer).pointer_drag_targets;
+                const bool owned_release = std::ranges::any_of(single.mouse_button_events, [&](const auto& button) {
+                    return !button.down && bool(targets[button.button]);
+                });
+                if (event.type == SDL_EVENT_MOUSE_MOTION || owned_release)
+                    invoke(context_ids_.at(captured_pointer));
+                result.consumed = true;
+            } else if (owner != input_handlers_.end() && contextWindow(keyboard_context_) == dispatch_window && owner->second.enabled && owner->second.exclusive &&
+                       (owner->second.persistent || owner->second.frame == input_frame_)) {
                 const auto exclusive_context = context_ids_.at(keyboard_context_);
                 for (const auto id : contexts) {
                     if (id == exclusive_context)
@@ -1992,6 +2054,10 @@ namespace lfs::vis::gui {
             } else {
                 for (const auto id : contexts) {
                     invoke(id);
+                    if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN && pointerDragOwner(dispatch_window)) {
+                        result.consumed = true;
+                        break;
+                    }
                     const auto current = input_handlers_.find(keyboard_context_);
                     if (current != input_handlers_.end() && current->second.enabled && current->second.exclusive &&
                         (current->second.persistent || current->second.frame == input_frame_))
@@ -2037,7 +2103,10 @@ namespace lfs::vis::gui {
                     result.consumed = released_owner.gui && (!context || !released_owner.element);
                     if (context && released_owner.element && released_owner.element.get() != context->GetFocusElement()) {
                         Rml::Dictionary parameters;
-                        parameters["key_identifier"] = sdlScancodeToRml(event.key.scancode);
+                        parameters["key_identifier"] =
+                            rml_input::wantsTextInput(released_owner.element.get())
+                                ? sdlTextShortcutToRml(event.key.scancode, event.key.key, event.key.mod)
+                                : sdlScancodeToRml(event.key.scancode);
                         parameters["ctrl_key"] = bool(event.key.mod & SDL_KMOD_CTRL);
                         parameters["shift_key"] = bool(event.key.mod & SDL_KMOD_SHIFT);
                         parameters["alt_key"] = bool(event.key.mod & SDL_KMOD_ALT);

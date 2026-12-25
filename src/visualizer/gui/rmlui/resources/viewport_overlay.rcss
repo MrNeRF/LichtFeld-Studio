@@ -23,12 +23,6 @@ body {
     overflow: hidden;
 }
 
-.viewport-split-divider {
-    position: absolute;
-    pointer-events: none;
-    z-index: 1;
-}
-
 /* Centered in the viewport; the side padding keeps the wrapped lines clear of
    the docked tool rail. */
 .empty-state-hint {
@@ -52,25 +46,38 @@ body {
     display: none;
 }
 
+.empty-state-body {
+    display: block;
+    width: 100%;
+    max-width: 520dp;
+    text-align: center;
+}
+
 .empty-state-icon {
+    display: block;
     width: 48dp;
     height: 48dp;
-    margin-bottom: 16dp;
+    margin: 0 auto 16dp auto;
 }
 
 .empty-state-title {
+    display: block;
     font-size: 15dp;
+    line-height: 1.35;
 }
 
 .empty-state-subtitle {
-    max-width: 480dp;
+    display: block;
     margin-top: 10dp;
     font-size: 13dp;
+    line-height: 1.45;
 }
 
 .empty-state-import {
-    margin-top: 10dp;
+    display: block;
+    margin-top: 12dp;
     font-size: 12dp;
+    line-height: 1.35;
 }
 
 .project-drop-overlay {
@@ -117,7 +124,7 @@ body {
 .panel-toolbar-root {
     position: absolute;
     top: 0;
-    height: 100%;
+    bottom: 0;
     display: flex;
     align-items: center;
     pointer-events: none;
@@ -349,6 +356,10 @@ body {
     top: 5dp;
 }
 
+.toolbar-layer-primary.model-align-active {
+    z-index: 2;
+}
+
 .crop-roi-popover {
     position: absolute;
     top: 42dp;
@@ -426,12 +437,16 @@ body {
     z-index: 9;
 }
 
-/* Shared bars span both panels; keep them below the axes and centered tool rails. */
+/* Shared bars stay in a dedicated top strip across both split panels;
+   vertical rails and both axis gizmos shift cleanly below its measured height. */
 #viewport-content.split-view #depth-view-block,
+#viewport-content.split-view #gt-compare-mode-block,
 #viewport-content.split-view .viewport-selection-overlay,
-#viewport-content.split-view .viewport-transform-overlay {
-    top: auto;
-    bottom: 5dp;
+#viewport-content.split-view .viewport-transform-overlay,
+#viewport-content.split-view #viewport-export-block {
+    top: 5dp;
+    bottom: auto;
+    left: 12dp;
     right: 12dp;
 }
 
@@ -525,31 +540,15 @@ body {
     flex-grow: 1;
 }
 
+/* Near and Far form one group; Size, X, Y and the visualization button the other. The overlay
+   lays them out side by side where the bar has room and marks it narrow where it has not. */
 #selection-block .viewport-selection-depth-fields {
     flex-wrap: nowrap;
     gap: 10dp;
-    flex-grow: 0;
+    flex-grow: 1;
     flex-shrink: 1;
-    position: relative;
 }
 
-/* Vertically center the 4dp track (and its progress fill) inside the 22dp
-   slider box so it lines up with the label and value box; the thumb keeps
-   its -3dp offset relative to the track line. */
-#selection-block .viewport-selection-slider slidertrack {
-    margin-top: 8dp;
-}
-
-#selection-block .viewport-selection-slider sliderbar {
-    margin-top: 5dp;
-}
-
-#selection-block .viewport-selection-depth-axis {
-    gap: 6dp;
-}
-
-/* Sub-rows: Near/Far and Size/X/Y ride side by side on one line at full
-   width and stack as whole units when the row wraps. */
 #selection-block .depth-axis-group {
     display: flex;
     align-items: center;
@@ -559,22 +558,30 @@ body {
     flex-shrink: 1;
 }
 
-/* Depth toolbar width tiers:
-   >1480dp: Near/Far and Size/X/Y on one line.
-   >960dp through 1480dp: Near/Far above Size/X/Y.
-   <=960dp: icons only; depth fields hidden. No taller stack.
-   Breakpoints derive from the effective cascade; see calculations above each @media. */
+/* One group above the other. A group that is still too long wraps. The horizontal gaps stay the
+   same, since the overlay measures the unstacked row in both states. */
+#selection-block.narrow .viewport-selection-depth-fields {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4dp 10dp;
+}
+
+#selection-block.narrow .depth-axis-group {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4dp 10dp;
+}
+
 #selection-block .viewport-selection-depth-axis {
+    gap: 6dp;
     flex-grow: 1;
     flex-shrink: 1;
     max-width: 330dp;
 }
 
-#selection-block .viewport-selection-depth-fields {
-    flex-grow: 1;
-}
-
+/* Sliders start at their smallest size and grow into the spare width of the bar. */
 #selection-block .viewport-selection-slider {
+    width: 56dp;
     min-width: 56dp;
     max-width: 240dp;
     flex-grow: 1;
@@ -587,6 +594,12 @@ body {
        to its content, so a tight fixed width stands in for it. */
     flex-grow: 0;
     flex-shrink: 0;
+    width: 72dp;
+    min-width: 72dp;
+}
+
+#selection-block .depth-axis-x > .number-input.viewport-selection-depth-input,
+#selection-block .depth-axis-y > .number-input.viewport-selection-depth-input {
     width: 50dp;
     min-width: 50dp;
 }
@@ -595,103 +608,6 @@ body {
     /* Wide enough for the anisotropic "63x45%" Size readout at 1.5x UI scale. */
     width: 104dp;
     min-width: 104dp;
-}
-
-/* Wrap uses context width M (viewport + left dock), in every split mode.
-   RmlUi media queries use context dimensions; top-level #selection-block has
-   left 52dp/right 12dp, so its panel content width is A(M) = .65 * (M - 64).
-
-   One-line minimum, with in-flow buttons (all dimensions in dp):
-     Near/Far/X/Y axis = label 24 + gap 6 + slider 56 + gap 6 + input 50 = 142
-     Size axis        = 24 + 6 + 56 + 6 + input 104                    = 196
-     Near/Far group   = chip 20 + 10 + 142 + 10 + 142                  = 324
-     Size/X/Y group   = 196 + 10 + 142 + 10 + 142                      = 500
-     Full row         = 324 + 10 + 500 + 10 + button 30 + 10 + 30      = 914
-
-   Fit requires M >= 914/.65 + 64 = 1470.154; 1471dp is the first whole dp.
-   Wrap at 1480dp gives A=920.4dp, with 6.4dp spare. Without chip and sync
-   (Primary/Secondary comparison), the 844dp row needs M>=1362.462, so this
-   breakpoint covers it too. */
-@media (max-width: 1480dp) {
-    /* Center Near/Far above Size/X/Y with equal slider lengths.
-       Pin one action button to the right of each line; this RmlUi has no flex
-       `order`, so flow would place both on the last line.
-       Viz stays beside Size/X/Y whenever the depth row is shown. */
-    #selection-block .viewport-selection-depth-fields {
-        flex-wrap: wrap;
-        /* Reserve 36dp on the right for one 30dp button plus 6dp clearance.
-           Mirror it on the left to keep both lines centered. Buttons use the padding
-           box (right: 0), while flex-basis:100% uses the content box. Include both
-           reserves (72dp total) when calculating line width and the hide breakpoint. */
-        padding-right: 36dp;
-        padding-left: 36dp;
-    }
-    #selection-block .depth-axis-group {
-        flex-basis: 100%;
-        justify-content: center;
-    }
-    #selection-block .depth-axis-group .viewport-selection-slider {
-        width: 90dp;
-        min-width: 56dp;
-        max-width: 150dp;
-    }
-    #selection-block .viewport-selection-depth-fields > .viewport-transform-action {
-        position: absolute;
-        right: 0;
-    }
-    /* Keep one button per line on the same right edge. Center each 30dp button
-       on its 24dp line with -3dp outer offsets. The 58dp row (24 + 10 + 24)
-       then has a 4dp button gap; flush top/bottom placement would overlap by 2dp.
-       The 3dp overhang fits inside the 4dp upper gap and 5dp bottom padding,
-       leaving row height and panel-bottom clearance unchanged. */
-    #selection-block .viewport-selection-depth-fields > .viewport-selection-sync-action {
-        top: -3dp;
-    }
-    #selection-block .viewport-selection-depth-fields > .viewport-selection-viz-action {
-        bottom: -3dp;
-    }
-    /* With depth fields visible, the panel (z-index 9, pointer-events auto)
-       can cover the viewport gizmos (z-index 8). The 72dp row reserve protects
-       only its own buttons. A split divider can put primary gizmos at any x,
-       so horizontal clearance cannot protect them.
-
-       Panel bottom = top 5 + border 1 + padding 5 + icon row 32 + gap 4
-                      + fields height + padding 5 + border 1 = 53 + fields.
-       One line: max(axis 24, in-flow button 30) = 30; bottom 83, leaving 25dp
-       below the stock gizmo top 108. Two lines: 24 + gap 10 + 24 = 58; bottom
-       111, so top 120 leaves 9dp. Three lines cannot clear stock top 108.
-       Absolute buttons add no row height; the lower button ends at 108,
-       inside the panel. Move gizmos in this tier and restore top when fields
-       hide. These width rules also move gizmos when depth/GT state hides fields. */
-    .viewport-gizmo-controls {
-        top: 120dp;
-    }
-}
-
-/* Hide is the final tier: widths that cannot fit two lines hide the row.
-   Size/X/Y is the binding line at 500dp. Two 36dp reserves leave
-     L(M) = .65 * (M - 64) - 72.
-   Each reserve is button 30 + clearance 6; the buttons occupy one line
-   each, and matching left padding centers the groups.
-   The exact fit is M = (500 + 72)/.65 + 64 = 944dp. At 960dp, L=510.4dp
-   leaves 10.4dp spare. Sliders are already at their 56dp floor, so
-   332 + 3*56 = 500dp cannot shrink further.
-
-   Near/Far needs 324dp, fitting at M=(324+72)/.65+64=673.231dp. These
-   minima use #selection-block's ID-qualified axis rules: gap 6dp and
-   flex-shrink 1, overriding generic gap 3dp/shrink 0. The chosen 960dp
-   clears both lines. Above 1480dp buttons return to flow; reserves no
-   longer apply. */
-@media (max-width: 960dp) {
-    #selection-block .viewport-selection-depth-fields {
-        display: none;
-    }
-    /* The wrap query also matches here, so restore the controls' top from 120dp
-       to 108dp. With only the icon row, the panel bottom is
-       5 + 1 + 5 + 32 + 5 + 1 = 49dp, leaving 59dp clearance. */
-    .viewport-gizmo-controls {
-        top: 108dp;
-    }
 }
 
 .viewport-selection-depth-axis {
@@ -703,8 +619,10 @@ body {
 }
 
 .viewport-selection-depth-axis > .viewport-transform-axis-label {
-    width: 24dp;
+    width: auto;
     min-width: 24dp;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .viewport-selection-slider {
@@ -716,6 +634,10 @@ body {
     position: relative;
     top: 0;
 }
+
+/* The 4dp track and 10dp thumb, centered on the 22dp row like the label and the field. */
+#selection-block .viewport-selection-slider slidertrack { margin-top: 9dp; }
+#selection-block .viewport-selection-slider sliderbar { margin-top: 6dp; }
 
 .viewport-selection-depth-axis > .number-input.viewport-selection-depth-input {
     /* Wide enough for the anisotropic "63x45%" Size readout at 1.5x UI scale
@@ -833,7 +755,8 @@ body {
 #selection-block .viewport-selection-panel {
     min-width: 0;
     /* Window-relative: the panel tracks the viewport width and the sliders
-       grow into it (capped below), instead of collapsing to the icon row. */
+       grow into it (capped below), instead of collapsing to the icon row. The
+       overlay sets a min-width where the rows need more than that. */
     width: 65%;
     max-width: 1500dp;
     padding: 5dp 6dp;
@@ -863,6 +786,14 @@ body {
 #gt-compare-mode-block .viewport-gt-compare-mode-select {
     width: 120dp;
     min-width: 120dp;
+    height: 22dp;
+    min-height: 22dp;
+    line-height: 20dp;
+}
+
+#gt-compare-mode-block .viewport-gt-compare-view-select {
+    width: 78dp;
+    min-width: 78dp;
     height: 22dp;
     min-height: 22dp;
     line-height: 20dp;
@@ -1065,7 +996,6 @@ body {
     gap: 0;
     padding: 0;
     border-width: 1dp;
-
     flex-shrink: 0;
 }
 
@@ -1154,6 +1084,14 @@ body {
     padding: 3dp;
 }
 
+/* Less room than a full row of tools: the rows stay whole and everything in them gets smaller. */
+#selection-block.compact .viewport-selection-panel { padding: 5dp 2dp; }
+#selection-block.compact .viewport-selection-slider { width: 40dp; min-width: 40dp; }
+#selection-block.compact .viewport-selection-depth-axis > .number-input.viewport-selection-depth-input { width: 56dp; min-width: 56dp; }
+#selection-block.compact .depth-axis-size > .number-input.viewport-selection-depth-input { width: 80dp; min-width: 80dp; }
+#selection-block.compact .icon-btn { width: 15dp; min-width: 15dp; padding: 1dp; }
+#selection-block.compact .icon-btn img { width: 13dp; height: 13dp; }
+
 #transform-block .viewport-transform-option img,
 #transform-block .viewport-transform-action img,
 #selection-block .viewport-transform-option img,
@@ -1167,10 +1105,6 @@ body {
 .icon-btn.disabled:hover,
 .icon-btn.disabled:active {
     background-color: transparent;
-}
-
-.icon-btn.disabled img {
-    image-color: rgba(255, 255, 255, 95);
 }
 
 .viewport-export-fields {
@@ -1591,8 +1525,68 @@ body {
 .viewport-transfer-queue .btn { box-sizing: border-box; height: 24dp; min-height: 24dp; max-height: 24dp; padding: 0 8dp; line-height: 22dp; font-size: 11dp; white-space: nowrap; }
 .viewport-transfer-queue .viewport-transfer-toggle { padding: 0; width: 24dp; text-align: center; }
 .viewport-transfer-queue.hidden, .viewport-transfer-queue .hidden { display: none; }
-@keyframes transfer-progress-pulse { from { opacity: 1; } to { opacity: 0.35; } }
-.viewport-transfer-fill.is-indeterminate { animation: transfer-progress-pulse 0.8s quadratic-in-out infinite alternate; }
+@keyframes transfer-progress-sweep {
+    from { transform: translateX(0%); opacity: 0.75; }
+    50% { opacity: 1.0; }
+    to { transform: translateX(185%); opacity: 0.75; }
+}
+.viewport-transfer-fill.is-indeterminate { animation: transfer-progress-sweep 1.2s quadratic-in-out infinite alternate; }
+
+.viewport-status-overlay {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.viewport-status-overlay--passive {
+    pointer-events: none;
+}
+
+.viewport-status-overlay--passive .viewport-status-panel {
+    pointer-events: auto;
+}
+
+.viewport-status-panel {
+    position: relative;
+    min-width: 320dp;
+    max-width: 420dp;
+    padding: 16dp 18dp;
+    border-width: 1dp;
+    display: flex;
+    flex-direction: column;
+    gap: 8dp;
+}
+
+.viewport-status-title {
+    font-size: 13dp;
+    font-weight: 600;
+}
+
+.viewport-status-stage {
+    line-height: 1.3;
+    min-width: 0;
+    word-break: break-word;
+}
+
+.viewport-status-progress {
+    position: relative;
+    width: 100%;
+}
+
+.viewport-status-progress progress {
+    width: 100%;
+}
+
+.viewport-status-actions {
+    display: flex;
+    justify-content: center;
+    margin-top: 4dp;
+}
 
 .viewport-metrics-overlay {
     position: absolute;
@@ -2445,12 +2439,30 @@ body {
     justify-content: center;
 }
 
+.toolbar-hcenter.model-align-active {
+    justify-content: flex-start;
+    padding: 0 8dp;
+    box-sizing: border-box;
+}
+
+.toolbar-hcenter.model-align-active .align-toolbar {
+    max-width: none;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+}
+
 /* Alignment options need names as well as icons. */
 .toolbar-hcenter .align-toolbar .icon-btn.has-label {
     width: auto;
     padding-left: 7dp;
     padding-right: 7dp;
     gap: 5dp;
+}
+
+.align-action-item {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
 }
 
 .align-button-label {
@@ -2537,8 +2549,6 @@ body {
     box-sizing: border-box;
     padding: 4dp 8dp;
 
-    background-color: rgba(20, 23, 28, 160);
-    color: rgba(255, 255, 255, 210);
     font-size: 12dp;
     white-space: nowrap;
     overflow: hidden;
@@ -2598,3 +2608,59 @@ body {
 .side-dock-toggle:focus-visible .dock-collapse-arrow,
 .side-dock-toggle.collapsed .dock-expand-arrow { display: inline; }
 .side-dock-toggle.collapsed .dock-collapse-arrow { display: none; }
+
+#ply-source-transport {
+    position: absolute;
+    bottom: 12dp;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    width: 456dp;
+    max-width: 96%;
+    height: 34dp;
+    padding: 3dp;
+    box-sizing: border-box;
+    border-width: 1dp;
+    z-index: 4;
+    pointer-events: auto;
+}
+#ply-source-transport.hidden { display: none; }
+#ply-source-transport button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 24dp;
+    height: 24dp;
+    flex-shrink: 0;
+    margin-right: 2dp;
+    cursor: pointer;
+}
+#ply-source-transport button img { width: 16dp; height: 16dp; }
+#ply-source-frame { flex: 1; min-width: 20dp; margin: 0 6dp; height: 16dp; }
+#ply-source-frame slidertrack { height: 4dp; margin-top: 6dp; }
+#ply-source-frame sliderprogress { height: 4dp; }
+#ply-source-frame sliderbar { width: 10dp; height: 10dp; margin-top: 3dp; }
+#ply-source-transport .ply-transport-field {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 24dp;
+    margin: 0 2dp;
+    padding: 0 5dp;
+    border-width: 1dp;
+    white-space: nowrap;
+}
+#ply-source-transport .ply-transport-field input {
+    box-sizing: border-box;
+    height: 20dp;
+    padding: 2dp 3dp;
+    border-width: 0;
+    text-align: right;
+    background-color: transparent;
+}
+#ply-source-transport input#ply-source-frame-number { width: 39dp; }
+#ply-source-transport input#ply-source-fps { width: 37dp; margin-right: 3dp; }
+#ply-source-frame-total { white-space: nowrap; }
+#viewport-content.viewport-cramped #ply-source-first,
+#viewport-content.viewport-cramped #ply-source-last { display: none; }

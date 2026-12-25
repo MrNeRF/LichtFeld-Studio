@@ -5,8 +5,10 @@
 #include "core/checkpoint_format.hpp"
 #include "core/logger.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "core/property_registry.hpp"
+#include "core/schedule_policy.hpp"
 #include "python/lfs/py_params.hpp"
 #include "training/progress.hpp"
 
@@ -35,6 +37,39 @@ using lfs::core::prop::PropertyMeta;
 using lfs::core::prop::PropertyObjectRef;
 using lfs::core::prop::PropertyRegistry;
 using lfs::core::prop::PropType;
+
+TEST(TrainingScheduleTest, ExplicitIterationLimitReportsTheResolvedMrnfCutoffs) {
+    lfs::core::param::TrainingParameters params;
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.headless = true;
+    params.optimization.iterations = 15000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.cli_iterations_set = true;
+    const auto message = params.mrnf_iteration_warning();
+    ASSERT_TRUE(message);
+    for (const char* word : {"--iter 15000", "27500", "28500", "--steps-scaler"})
+        EXPECT_NE(message->find(word), std::string::npos);
+    EXPECT_EQ(params.optimization.stop_refine, 28500u);
+    params.optimization.iterations = 28000;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization.iterations = params.optimization.stop_refine;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 15000;
+    params.optimization.stop_refine = 14000;
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.stop_refine = 28500;
+    params.optimization.headless = false;
+    EXPECT_TRUE(params.mrnf_iteration_warning());
+    params.optimization = OptimizationParameters::mrnf_defaults();
+    params.optimization.steps_scaler = .5f;
+    params.optimization.apply_step_scaling();
+    EXPECT_EQ(params.optimization.iterations, 15000u);
+    EXPECT_EQ(params.optimization.stop_refine, 14250u);
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+    params.optimization.iterations = 4000;
+    params.optimization.strategy = "mcmc";
+    EXPECT_FALSE(params.mrnf_iteration_warning());
+}
 
 namespace {
 
@@ -373,14 +408,16 @@ namespace {
         auto p = OptimizationParameters::mrnf_defaults();
         p.ppisp_controller_activation_step = -1;
         p.steps_scaler = 1'000'000.0f;
-        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(std::numeric_limits<int>::max()), 0);
+        p.iterations = std::numeric_limits<int>::max();
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(p).ppisp_controller_start, 0);
     }
 
     TEST_F(TrainingParametersTest, ControllerTailKeepsFloat32Rounding) {
         auto p = OptimizationParameters::mrnf_defaults();
         p.ppisp_controller_activation_step = -1;
         p.steps_scaler = 1.0005f;
-        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(30'000), 24'997);
+        ASSERT_EQ(p.iterations, 30'000u);
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(p).ppisp_controller_start, 24'997);
     }
 
     TEST_F(TrainingParametersTest, GenericScalingKeepsFloat32ScheduleRounding) {
@@ -684,6 +721,45 @@ namespace {
             old_json["normal_loss_space"] = wire;
             EXPECT_EQ(OptimizationParameters::from_json(old_json).normal_loss_space, space);
         }
+    }
+
+    TEST_F(TrainingParametersTest, BackgroundModeSkyboxKeepsItsWireNameAndDefaultStaysSolidColor) {
+        using lfs::core::param::BackgroundMode;
+        EXPECT_EQ(OptimizationParameters::mrnf_defaults().bg_mode, BackgroundMode::SolidColor);
+        EXPECT_EQ(OptimizationParameters::mrnf_defaults().to_json().at("bg_mode").get<std::string>(), "solid_color");
+
+        auto params = OptimizationParameters::mrnf_defaults();
+        params.bg_mode = BackgroundMode::Skysphere;
+        const auto json = params.to_json();
+        EXPECT_EQ(json.at("bg_mode").get<std::string>(), "skysphere");
+        EXPECT_EQ(OptimizationParameters::from_json(json).bg_mode, BackgroundMode::Skysphere);
+
+        // Legacy checkpoints saved with "bg_mode": "skybox" still load cleanly as Skysphere.
+        auto legacy_json = json;
+        legacy_json["bg_mode"] = "skybox";
+        EXPECT_EQ(OptimizationParameters::from_json(legacy_json).bg_mode, BackgroundMode::Skysphere);
+    }
+
+    TEST_F(TrainingParametersTest, MrnfFloaterRegularizerDefaultsAndNonMrnfZero) {
+        const auto mrnf = OptimizationParameters::mrnf_defaults();
+        EXPECT_FLOAT_EQ(mrnf.vis_opacity_entropy_reg, 0.9f);
+        EXPECT_FLOAT_EQ(mrnf.sky_nullspace_reg, 0.025f);
+        EXPECT_FLOAT_EQ(mrnf.depth_coherence_reg, 0.05f);
+
+        const OptimizationParameters base{};
+        EXPECT_FLOAT_EQ(base.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(base.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(base.depth_coherence_reg, 0.0f);
+
+        const auto mcmc = OptimizationParameters::mcmc_defaults();
+        EXPECT_FLOAT_EQ(mcmc.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(mcmc.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(mcmc.depth_coherence_reg, 0.0f);
+
+        const auto igs = OptimizationParameters::igs_plus_defaults();
+        EXPECT_FLOAT_EQ(igs.vis_opacity_entropy_reg, 0.0f);
+        EXPECT_FLOAT_EQ(igs.sky_nullspace_reg, 0.0f);
+        EXPECT_FLOAT_EQ(igs.depth_coherence_reg, 0.0f);
     }
 
     TEST_F(TrainingParametersTest, UnknownRegisteredEnumsKeepCurrentDefaultsWhenLoading) {
@@ -1430,4 +1506,208 @@ TEST_F(TrainingParametersTest, DatasetConfigFromJsonRejectsMissingRequiredKeys) 
         json.erase(key);
         EXPECT_THROW((void)lfs::core::param::DatasetConfig::from_json(json), nlohmann::json::exception) << key;
     }
+}
+
+TEST_F(TrainingParametersTest, SessionChildSettingsAreNeverWritten) {
+    using namespace std::chrono;
+    auto optimization = OptimizationParameters::mrnf_defaults();
+    optimization.colors_only = true;
+    EXPECT_EQ(optimization.to_json(), OptimizationParameters::mrnf_defaults().to_json());
+    lfs::core::param::DatasetConfig dataset;
+    const auto unset = dataset.to_json();
+    dataset.capture_day = local_days{year{2020} / March / 5};
+    EXPECT_EQ(dataset.to_json(), unset);
+}
+
+TEST_F(TrainingParametersTest, ColorsOnlyFreezesGeometryAndKeepsTheColorSchedule) {
+    auto params = OptimizationParameters::mrnf_defaults();
+    params.enable_sparsity = true;
+    params.iterations = 1500;
+    const auto shs_lr = params.shs_lr;
+    const auto late_lr_anneal = params.late_lr_anneal;
+    params.freeze_all_but_colors();
+
+    EXPECT_FALSE(params.enable_sparsity);
+    EXPECT_EQ(params.resolved_total_iterations(), 1500);
+    for (const float rate : {params.means_lr, params.means_lr_end, params.scaling_lr, params.scaling_lr_end,
+                             params.rotation_lr, params.opacity_lr, params.opacity_decay, params.scale_decay,
+                             params.max_flatness_ratio, params.max_elongation_ratio})
+        EXPECT_EQ(rate, 0.0f);
+    EXPECT_EQ(params.start_refine, 0u);
+    EXPECT_EQ(params.stop_refine, 0u);
+    EXPECT_EQ(params.grow_until_iter, 0u);
+    EXPECT_GT(params.reset_every, params.iterations);
+    EXPECT_EQ(params.ppisp_warmup_steps, 500);
+    EXPECT_EQ(params.exposure_correction_grid_start_iter, 1000);
+    EXPECT_EQ(params.shs_lr, shs_lr);
+    EXPECT_EQ(params.late_lr_anneal, late_lr_anneal);
+    EXPECT_TRUE(params.validate().empty()) << params.validate();
+}
+
+TEST_F(TrainingParametersTest, MaxElongationRatioJsonLegacyFallbackValidationAndProfiles) {
+    // Projects saved before max_elongation_ratio existed omit the key; deserializing must keep it off
+    // so older MRNF checkpoints/projects are not silently altered on resume.
+    auto legacy_json = OptimizationParameters::mrnf_defaults().to_json();
+    ASSERT_TRUE(legacy_json.contains("max_elongation_ratio"));
+    EXPECT_FLOAT_EQ(legacy_json.at("max_elongation_ratio").get<float>(), 25.0f);
+    legacy_json.erase("max_elongation_ratio");
+    const auto restored_legacy = OptimizationParameters::from_json(legacy_json);
+    EXPECT_FLOAT_EQ(restored_legacy.max_elongation_ratio, 0.0f);
+    EXPECT_TRUE(restored_legacy.validate().empty()) << restored_legacy.validate();
+
+    // Explicit values in [0, 100] (including <= 1 disabled values) round-trip and validate cleanly.
+    for (const float ok : {0.0f, 0.5f, 1.0f, 5.0f, 25.0f, 100.0f}) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.max_elongation_ratio = ok;
+        EXPECT_TRUE(p.validate().empty()) << ok << ": " << p.validate();
+        const auto rt = OptimizationParameters::from_json(p.to_json());
+        EXPECT_FLOAT_EQ(rt.max_elongation_ratio, ok);
+    }
+    for (const float bad : {-0.1f, 100.1f, std::numeric_limits<float>::infinity(),
+                            std::numeric_limits<float>::quiet_NaN()}) {
+        auto p = OptimizationParameters::mrnf_defaults();
+        p.max_elongation_ratio = bad;
+        EXPECT_FALSE(p.validate().empty()) << bad;
+    }
+
+    // LiDAR MRNF keeps a tight 5.0 cap while SfM MRNF uses the relaxed 25.0 default; MCMC/IGS+ stay 0.0.
+    for (const auto* profile : {"lidar", "sfm"}) {
+        const bool is_lidar = std::string_view(profile) == "lidar";
+        auto mrnf = OptimizationParameters::mrnf_defaults();
+        mrnf.apply_training_profile(profile);
+        EXPECT_FLOAT_EQ(mrnf.max_elongation_ratio,
+                        is_lidar ? 5.0f : OptimizationParameters::mrnf_defaults().max_elongation_ratio)
+            << profile;
+
+        auto mcmc = OptimizationParameters::mcmc_defaults();
+        mcmc.apply_training_profile(profile);
+        EXPECT_FLOAT_EQ(mcmc.max_elongation_ratio, 0.0f) << profile;
+
+        auto igs = OptimizationParameters::igs_plus_defaults();
+        igs.apply_training_profile(profile);
+        EXPECT_FLOAT_EQ(igs.max_elongation_ratio, 0.0f) << profile;
+    }
+
+    // colors-only geometry freeze must disable both flatness and elongation caps even on LiDAR defaults.
+    auto lidar_frozen = OptimizationParameters::lidar_defaults();
+    ASSERT_GT(lidar_frozen.max_flatness_ratio, 0.0f);
+    ASSERT_GT(lidar_frozen.max_elongation_ratio, 1.0f);
+    lidar_frozen.freeze_all_but_colors();
+    EXPECT_FLOAT_EQ(lidar_frozen.max_flatness_ratio, 0.0f);
+    EXPECT_FLOAT_EQ(lidar_frozen.max_elongation_ratio, 0.0f);
+}
+
+TEST(TrainingScheduleTest, ScheduleNamesAreCanonical) {
+    using lfs::core::param::canonical_training_schedule_name;
+    using lfs::core::param::is_valid_training_schedule_name;
+    for (const auto* const name : {"", "fast", "default", "auto"})
+        EXPECT_EQ(canonical_training_schedule_name(name), "fast") << name;
+    for (const auto* const name : {"linear", "classic"})
+        EXPECT_EQ(canonical_training_schedule_name(name), "linear") << name;
+    for (const auto* const name : {"quick", "Fast", "LINEAR", "fast ", "30000"}) {
+        EXPECT_EQ(canonical_training_schedule_name(name), "") << name;
+        EXPECT_FALSE(is_valid_training_schedule_name(name)) << name;
+        auto params = OptimizationParameters::mrnf_defaults();
+        params.training_schedule = name;
+        const auto error = params.validate();
+        EXPECT_NE(error.find("training_schedule must be 'fast' or 'linear'"), std::string::npos) << error;
+    }
+
+    // Only MRNF has a fast schedule.
+    EXPECT_EQ(OptimizationParameters::mrnf_defaults().training_schedule, "fast");
+    EXPECT_EQ(OptimizationParameters::lidar_defaults().training_schedule, "fast");
+    EXPECT_EQ(OptimizationParameters::mcmc_defaults().training_schedule, "linear");
+    EXPECT_EQ(OptimizationParameters::igs_plus_defaults().training_schedule, "linear");
+}
+
+// Versions up to 0.5.5 store neither the choice nor a marker. Their runs are linear and must stay so.
+TEST_F(TrainingParametersTest, StoredRunsWithoutAScheduleStayLinear) {
+    for (const auto* const strategy : {"mrnf", "mcmc", "igs+"}) {
+        SCOPED_TRACE(strategy);
+        const auto saved = OptimizationParameters::defaults_for_strategy(strategy);
+        auto json = saved.to_json();
+        ASSERT_EQ(json.erase("training_schedule"), 1u);
+        ASSERT_FALSE(json.contains("fast_schedule"));
+        const auto restored = OptimizationParameters::from_json(json);
+        EXPECT_EQ(restored.training_schedule, "linear");
+        EXPECT_FALSE(restored.fast_schedule);
+        for (const auto& field : lfs::core::param::step_counts)
+            EXPECT_EQ(restored.*field.member, saved.*field.member) << field.name;
+        EXPECT_TRUE(restored.validate().empty()) << restored.validate();
+        EXPECT_EQ(restored.to_json().at("training_schedule"), "linear");
+    }
+
+    // Runs with the marker but no choice are automatic ones.
+    auto automatic = OptimizationParameters::mrnf_defaults();
+    automatic.apply_automatic_schedule(600);
+    auto json = automatic.to_json();
+    json.erase("training_schedule");
+    EXPECT_EQ(OptimizationParameters::from_json(json).to_json(), automatic.to_json());
+}
+
+TEST_F(TrainingParametersTest, StoredScheduleNamesAreCanonicalOrRejected) {
+    auto json = OptimizationParameters::mrnf_defaults().to_json();
+    for (const auto& [stored, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"fast", "fast"},
+             {"auto", "fast"},
+             {"linear", "linear"},
+             {"classic", "linear"}}) {
+        json["training_schedule"] = stored;
+        EXPECT_EQ(OptimizationParameters::from_json(json).training_schedule, expected) << stored;
+    }
+
+    // A run saved with an unknown name still opens, on the schedule of its steps.
+    json["training_schedule"] = "quick";
+    EXPECT_EQ(OptimizationParameters::from_json(json).training_schedule, "linear");
+    auto automatic = OptimizationParameters::mrnf_defaults();
+    automatic.apply_automatic_schedule(600);
+    auto automatic_json = automatic.to_json();
+    automatic_json["training_schedule"] = "quick";
+    EXPECT_EQ(OptimizationParameters::from_json(automatic_json).to_json(), automatic.to_json());
+
+    // A parameter file with that name is a mistake to report.
+    const auto path = std::filesystem::temp_directory_path() / "lfs_training_parameters_unknown_schedule.json";
+    std::ofstream(path) << json.dump();
+    const auto rejected = lfs::core::param::read_optim_params_from_json(path);
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_NE(rejected.error().find("training_schedule"), std::string::npos) << rejected.error();
+}
+
+TEST_F(TrainingParametersTest, ApplyTrainingScheduleSetsTheStepsForTheDataset) {
+    for (const float scaler : {1.0f, 2.0f}) {
+        SCOPED_TRACE(scaler);
+        auto fast = OptimizationParameters::mrnf_defaults();
+        fast.apply_automatic_schedule(static_cast<size_t>(300.0f * scaler));
+        auto linear = OptimizationParameters::mrnf_defaults();
+        linear.apply_classic_mrnf_schedule_defaults(scaler);
+        linear.training_schedule = "linear";
+
+        auto params = fast;
+        params.apply_training_schedule("linear");
+        EXPECT_EQ(params.to_json(), linear.to_json());
+        params.apply_training_schedule("quick");
+        EXPECT_EQ(params.to_json(), linear.to_json());
+        params.apply_training_schedule("fast");
+        EXPECT_EQ(params.to_json(), fast.to_json());
+    }
+
+    // A run length the user chose is linear already and stays.
+    auto typed = OptimizationParameters::mrnf_defaults();
+    typed.iterations = 12'000;
+    typed.apply_training_schedule("linear");
+    EXPECT_EQ(typed.iterations, 12'000u);
+
+    // Runs that cannot be automatic keep their steps and remember the choice.
+    auto gut = OptimizationParameters::mrnf_defaults();
+    gut.gut = true;
+    gut.apply_training_schedule("fast");
+    EXPECT_EQ(gut.training_schedule, "fast");
+    EXPECT_FALSE(gut.fast_schedule);
+    EXPECT_EQ(gut.iterations, 30'000u);
+    auto mcmc = OptimizationParameters::mcmc_defaults();
+    mcmc.apply_training_schedule("fast");
+    EXPECT_FALSE(mcmc.fast_schedule);
+    EXPECT_EQ(mcmc.iterations, OptimizationParameters::mcmc_defaults().iterations);
 }

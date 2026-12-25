@@ -7,8 +7,40 @@
 #include "core/tensor_fwd.hpp"
 
 #include <cstddef>
+#include <cstdint>
 
 namespace lfs::core::nn::kernels {
+    void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
+                                 float* y, int rows, int cols, float eps, cudaStream_t stream);
+    void gemm_fp16_splitk2(const void* x, const void* weight, const void* bias, void* y,
+                           int rows, int cols, int inner, cudaStream_t stream);
+    void add_channel_bias_half(void* values, const void* bias, int channels, int pixels,
+                               cudaStream_t stream);
+    void normalize_rgb(const float* input, const float* mean, const float* stddev,
+                       void* output, int pixels, DataType dtype, cudaStream_t stream);
+    struct DeformableLevels {
+        int height[4]{};
+        int width[4]{};
+        long long offset[4]{};
+        int count = 0;
+    };
+    void llmdet_fusion_bi_attention(const void* qv, const void* vv, const void* kt, const void* vt,
+                                    void* ctx_v, void* ctx_t, float* scores_buf, int* max_buf,
+                                    float* partial_t_buf, int spatial, int text_len, int heads,
+                                    int k_splits, DataType dtype, cudaStream_t stream);
+    void llmdet_deformable_attention_fused(const void* value, const void* offsets,
+                                           const void* attn_logits, const float* reference,
+                                           void* output, long long batch, long long spatial,
+                                           long long queries, DeformableLevels levels,
+                                           bool ref_is_4d, DataType dtype, cudaStream_t stream);
+    void swin_shift_window_partition(const void* input, void* output, int h, int w, int hp, int wp,
+                                     int c, int shift, const int* window_order, DataType dtype,
+                                     cudaStream_t stream);
+    void swin_unwindow_shift_add(const void* windows, const void* residual, void* output, int h,
+                                 int w, int hp, int wp, int c, int shift, const int* window_restore,
+                                 DataType dtype, cudaStream_t stream);
+    void swin_downsample_2x2(const void* input, void* output, int h, int w, int c, DataType dtype,
+                             cudaStream_t stream);
     void round_bfloat16(const float* input, float* output, size_t count, cudaStream_t stream);
     void dilate_binary_disk(const float* input, float* horizontal_distance, float* output,
                             int planes, int height, int width, int radius, cudaStream_t stream);
@@ -78,6 +110,25 @@ namespace lfs::core::nn::kernels {
     void layer_norm(const void* x, const void* weight, const void* bias, void* y,
                     int rows, int cols, float eps, DataType dtype, cudaStream_t stream);
 
+    void layer_norm_2d(const void* x, const void* weight, const void* bias, void* y,
+                       int n, int c, int h, int w, float eps, DataType dtype, cudaStream_t stream);
+
+    void sam2_candidate_areas(const void* low_res, float* areas_out, int num_candidates,
+                              int pixels, DataType dtype, cudaStream_t stream);
+
+    void sam2_select_single_mask(const void* low_res, const void* iou, float* out_mask_f32,
+                                 float* out_iou_f32, int* scratch_idx, int pixels,
+                                 float stability_delta, float min_stability, DataType dtype,
+                                 cudaStream_t stream);
+
+    void select_better_mask_f32(const float* low_a, const float* iou_a,
+                                const float* low_b, const float* iou_b,
+                                float* out_low, float* out_iou, int pixels,
+                                cudaStream_t stream);
+
+    void bool_mask_to_u8(const bool* object, const bool* circle, std::uint8_t* out,
+                         std::size_t count, bool keep_subject, cudaStream_t stream);
+
     void rms_norm(const void* x, const void* weight, void* y, int rows, int cols,
                   float eps, DataType dtype, cudaStream_t stream);
 
@@ -88,17 +139,18 @@ namespace lfs::core::nn::kernels {
     void attention(const void* q, const void* k, const void* v, const void* mask, void* o,
                    int batch, int heads, int n_q, int n_k, int d, float scale,
                    long long mask_sb, long long mask_sh, long long mask_sq, long long mask_sk,
-                   bool has_mask, DataType dtype, cudaStream_t stream);
+                   bool has_mask, DataType dtype, cudaStream_t stream,
+                   bool autocast_schedule = false);
 
     void im2col(const void* input, void* col, int n, int c, int h, int w, int k_h, int k_w,
                 int out_h, int out_w, int stride_h, int stride_w, int pad_h, int pad_w,
                 int dil_h, int dil_w, int c_start, int c_count, int pad_mode, DataType dtype,
                 cudaStream_t stream);
 
-    // fp32 convolution with one input and one output channel per group; weight [C, 1, k_h, k_w], NCHW in and out.
-    void depthwise_conv2d(const float* input, const float* weight, const float* bias, float* output, int n, int c,
+    // Convolution with one input and one output channel per group; weight [C, 1, k_h, k_w], NCHW in and out.
+    void depthwise_conv2d(const void* input, const void* weight, const void* bias, void* output, int n, int c,
                           int h, int w, int k_h, int k_w, int out_h, int out_w, int stride_h, int stride_w, int pad_h,
-                          int pad_w, int dil_h, int dil_w, int pad_mode, cudaStream_t stream);
+                          int pad_w, int dil_h, int dil_w, int pad_mode, DataType dtype, cudaStream_t stream);
 
     void col2im(const void* col, void* output, int n, int c, int h, int w, int k_h, int k_w,
                 int in_h, int in_w, int stride_h, int stride_w, int pad_h, int pad_w,
@@ -112,6 +164,9 @@ namespace lfs::core::nn::kernels {
     void resize2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                   int out_h, int out_w, int mode, int coord, DataType dtype,
                   cudaStream_t stream);
+    void resize2d_scaled(const void* input, void* output, int n, int c, int in_h, int in_w,
+                         int out_h, int out_w, int mode, float inverse_scale_h,
+                         float inverse_scale_w, DataType dtype, cudaStream_t stream);
 
     void max_pool2d(const void* input, void* output, int n, int c, int in_h, int in_w,
                     int out_h, int out_w, int k_h, int k_w, int stride_h, int stride_w,
@@ -183,6 +238,24 @@ namespace lfs::core::nn::kernels {
     // y = x + hidden * gamma, gamma has `cols` elements.
     void residual_scale(const void* x, const void* hidden, const void* gamma, void* y, int rows,
                         int cols, DataType dtype, cudaStream_t stream);
+
+    // Edge-aware OpenCV camera-space unit normals [1, H, W, 3] from metric/canonical depth [1, H, W].
+    // Normals point toward the camera (dot(n, ray) < 0); invalid/sky pixels output (0, 0, 0).
+    void depth_to_normal(const float* depth, const float* mask, float* normal,
+                         int height, int width, float fx, float fy, float cx, float cy,
+                         float edge_rel_thresh, cudaStream_t stream);
+
+    // Suppress mask values along 4-neighbor depth discontinuities (linear ramp 1 -> 0 over [rel_lo, rel_hi]).
+    void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
+                              int height, int width, float rel_lo, float rel_hi,
+                              cudaStream_t stream);
+
+    // 3x3 convex upsampling (up_factor x up_factor) of 2D tangent coordinates + Unit3 expmap at (0,0,1).
+    // tangent_low: [1, 2, lh, lw] fp32; weight_logits: [1, 9*up*up, lh, lw] fp32.
+    // rays_out: [1, lh*up, lw*up, 3] fp32; tangent_out (optional): [1, lh*up, lw*up, 2] fp32.
+    void convex_upsample_expmap(const float* tangent_low, const float* weight_logits,
+                                float* rays_out, float* tangent_out,
+                                int lh, int lw, int up_factor, cudaStream_t stream);
 
     // ---- Dense matching (RoMa v1 and v2) ------------------------------------
 

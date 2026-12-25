@@ -314,7 +314,7 @@ namespace lfs::vis {
         const float s = cached_dp_ratio_;
 
         const auto& timeline = controller_.timeline();
-        if (timeline.empty() && !controller_.hasPlySequence() && !timeline.revealClip())
+        if (timeline.empty() && !controller_.hasPlayableContent())
             return;
 
         // Resolve actual rendered Y of #track-area (where diamonds live) from

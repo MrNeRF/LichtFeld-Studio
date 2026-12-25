@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "crop_polygon_ops.hpp"
+#include "core/editor_context.hpp"
 #include "core/logger.hpp"
 #include "core/property_registry.hpp"
 #include "core/services.hpp"
@@ -25,9 +26,9 @@ namespace lfs::vis::op {
     namespace crop_polygon = core::crop_polygon;
 
     namespace {
-        // Two unprojections of the same pixel give the view ray for both projections.
+        // Two unprojections of the same pixel give the view ray for both projections. In
+        // orthographic mode they only fix the pixel's line: its plane hit may lie behind them.
         constexpr float kRayNearDepth = 1e-3f;
-        constexpr const char* kCropToolId = "builtin.cropbox";
 
         struct PanelView {
             ViewId view = kNoView;
@@ -72,7 +73,8 @@ namespace lfs::vis::op {
                 .ortho_scale = 1.0f,
             };
             view.viewport.windowSize = {panel->render_width, panel->render_height};
-            view.ortho_scale = settings.ortho_scale;
+            // The view projects in the panel's render pixels.
+            view.ortho_scale = panel->renderOrthoScale(settings.ortho_scale);
             return view;
         }
 
@@ -88,6 +90,13 @@ namespace lfs::vis::op {
             return crop_polygon::rayThroughPoints(near_point, far_point);
         }
 
+        // The drawing plane may sit behind an orthographic camera's logical eye, where the view
+        // still shows it. A perspective eye only sees the plane in front of it.
+        [[nodiscard]] std::optional<glm::vec3> planeHit(const PanelView& view, const crop_polygon::Plane& plane) {
+            const auto ray = pixelRay(view);
+            return ray ? crop_polygon::intersect(*ray, plane, !view.orthographic) : std::nullopt;
+        }
+
         [[nodiscard]] std::optional<glm::vec2> projectToScreen(const PanelView& view, const glm::vec3& world) {
             const auto projected = rendering::projectWorldPoint(view.viewport.camera.R, view.viewport.camera.t,
                                                                 view.viewport.windowSize, world, view.focal_length_mm,
@@ -100,7 +109,7 @@ namespace lfs::vis::op {
 
         [[nodiscard]] bool polygonCropToolActive() {
             const auto* const gui = services().guiOrNull();
-            return UnifiedToolRegistry::instance().getActiveTool() == kCropToolId && gui &&
+            return isCropToolId(UnifiedToolRegistry::instance().getActiveTool()) && gui &&
                    gui->gizmo().cropToolShape() == "polygon";
         }
 
@@ -124,7 +133,12 @@ namespace lfs::vis::op {
         return node && isCropPolygonTarget(node->type);
     }
 
+    const char* CropPolygonDrawOperator::cropToolId() const {
+        return cropToolIdForRole(role());
+    }
+
     OperatorResult CropPolygonDrawOperator::invoke(OperatorContext& ctx, OperatorProperties& props) {
+        secondary_crop_ = props.get_or<bool>("secondary_crop", false);
         target_node_id_ = static_cast<core::NodeId>(props.get_or<int>("target_node_id", -1));
         plane_.reset();
         points_.clear();
@@ -155,8 +169,8 @@ namespace lfs::vis::op {
         if (start_.selection != std::vector<core::NodeId>{target_node_id_})
             scene_manager.selectNode(target_node_id_);
         if (editor)
-            editor->setActiveOperator(kCropToolId, "translate");
-        UnifiedToolRegistry::instance().setActiveTool(kCropToolId);
+            editor->setActiveOperator(cropToolId(), "translate");
+        UnifiedToolRegistry::instance().setActiveTool(cropToolId());
         if (auto* const gui = services().guiOrNull())
             gui->gizmo().setCropToolShape("polygon");
         return OperatorResult::RUNNING_MODAL;
@@ -286,16 +300,16 @@ namespace lfs::vis::op {
             const auto& camera = view->viewport.camera;
             const glm::vec3 forward = rendering::cameraForward(camera.R);
             std::optional<glm::vec3> first_click;
-            if (!crop_polygon::pivotIsInFront(camera.t, forward, camera.pivot)) {
+            if (!crop_polygon::pivotPlaneIsUsable(camera.t, forward, camera.pivot, view->orthographic)) {
                 if (auto* const rm = services().renderingOrNull())
                     first_click = SelectionService::resolveViewerWorldPoint(*rm, view->view, view->viewport,
                                                                             view->panel, view->info, screen_point);
             }
-            plane_ = crop_polygon::makeDrawingPlane(camera.t, forward, camera.pivot, first_click);
+            plane_ = crop_polygon::makeDrawingPlane(camera.t, forward, camera.pivot, first_click,
+                                                    view->orthographic);
             camera_right_ = rendering::cameraRight(camera.R);
         }
-        const auto ray = plane_ ? pixelRay(*view) : std::nullopt;
-        const auto hit = ray ? crop_polygon::intersect(*ray, *plane_) : std::nullopt;
+        const auto hit = plane_ ? planeHit(*view, *plane_) : std::nullopt;
         if (!hit) {
             if (points_.empty())
                 plane_.reset();
@@ -314,8 +328,7 @@ namespace lfs::vis::op {
             cursor_ = points_.front();
         } else {
             const auto view = resolvePanel(screen_point);
-            const auto ray = view ? pixelRay(*view) : std::nullopt;
-            cursor_ = ray ? crop_polygon::intersect(*ray, *plane_) : std::nullopt;
+            cursor_ = view ? planeHit(*view, *plane_) : std::nullopt;
         }
         publishDraft();
     }
@@ -343,6 +356,7 @@ namespace lfs::vis::op {
         core::CropPolygonData data;
         data.vertices = frame->vertices;
         data.half_depth = frame->half_depth;
+        data.role = role();
         const auto polygon_id = cap::createCropPolygon(scene_manager, services().renderingOrNull(), target_node_id_,
                                                        std::move(data), *local_transform);
         if (!polygon_id) {
@@ -354,8 +368,8 @@ namespace lfs::vis::op {
         // Selecting the volume enters the crop tool; the bounds handles on the caps extrude it.
         scene_manager.selectNode(*polygon_id);
         if (auto* const editor = services().editorOrNull())
-            editor->setActiveOperator(kCropToolId, "scale");
-        UnifiedToolRegistry::instance().setActiveTool(kCropToolId);
+            editor->setActiveOperator(cropToolId(), "scale");
+        UnifiedToolRegistry::instance().setActiveTool(cropToolId());
         if (auto* const gui = services().guiOrNull()) {
             gui->gizmo().setCropToolShape("polygon");
             gui->gizmo().setCropToolOperation("scale");

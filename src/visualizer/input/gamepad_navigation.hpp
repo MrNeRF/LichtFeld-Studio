@@ -53,7 +53,6 @@ namespace lfs::vis::input {
 
     struct GamepadNavigationContext {
         bool allowed = false;
-        bool supported_projection = true;
         uintptr_t target = 0; // identity only; never dereferenced by the resolver
         uint64_t click_epoch = 0;
         GamepadNavigationMode mode = GamepadNavigationMode::Orbit;
@@ -157,9 +156,6 @@ namespace lfs::vis::input {
             }
             if (!mapped_navigation && !context.sequencer_open)
                 return blocked("mapping");
-            if (!context.supported_projection && !context.sequencer_open)
-                return blocked("projection");
-            const bool navigation_supported = mapped_navigation && context.supported_projection;
             if (!context.target)
                 return blocked("suspended");
             if (sample.id != id_ || sample.generation != generation_ ||
@@ -240,7 +236,7 @@ namespace lfs::vis::input {
             };
             const auto navigation_control = [&](int control) { return reserved(control) ? 0.0f : read_control(control); };
             const auto analog = [&](size_t a) {
-                if (!navigation_supported || !allowedGamepadAction(mode_index, a))
+                if (!mapped_navigation || !allowedGamepadAction(mode_index, a))
                     return 0.0f;
                 const auto& b = settings.bindings.resolve(mode_index, a);
                 return std::clamp(navigation_control(b.positive) - navigation_control(b.negative), -1.0f, 1.0f) * (b.inverted ? -1.0f : 1.0f);
@@ -251,7 +247,7 @@ namespace lfs::vis::input {
                 const auto scope = sequencer_action ? gamepad_sequencer_scope : mode_index;
                 const auto& b = settings.bindings.resolve(scope, a);
                 const bool enabled = allowedGamepadAction(scope, a) &&
-                                     (sequencer_action ? context.sequencer_open : navigation_supported && !reserved(b.positive));
+                                     (sequencer_action ? context.sequencer_open : mapped_navigation && !reserved(b.positive));
                 const bool trigger_control = b.positive >= SDL_GAMEPAD_AXIS_LEFT_TRIGGER && b.positive < SDL_GAMEPAD_AXIS_COUNT;
                 const bool held = enabled && (trigger_control ? sample.has_axis[b.positive] && sample.trigger_down[b.positive - SDL_GAMEPAD_AXIS_LEFT_TRIGGER] : read_control(b.positive) > 0.5f);
                 const bool short_press = enabled &&

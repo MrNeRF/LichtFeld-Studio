@@ -10,14 +10,21 @@
 #include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
 #include "core/services.hpp"
+#include "gui/error_surface_types.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/rml_modal_overlay.hpp"
 #include "io/splat_path.hpp"
+#include "io/video/video_extensions.hpp"
 #include "scene/scene_manager.hpp"
 #include "visualizer_impl.hpp"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <format>
+#include <set>
 #include <stdexcept>
+#include <thread>
+#include <utility>
 
 namespace lfs::vis {
     namespace {
@@ -35,14 +42,43 @@ namespace lfs::vis {
 
             return {};
         }
+        std::optional<float> readDropFps(const core::ModalResult& result) {
+            const auto fps = result.form_values.find("fps");
+            if (fps == result.form_values.end())
+                return std::nullopt;
+            const auto parsed = parsePlySequenceFps(fps->second);
+            return parsed && *parsed >= MIN_SEQUENCE_FPS && *parsed <= MAX_SEQUENCE_FPS
+                       ? parsed
+                       : std::nullopt;
+        }
+
+        std::optional<size_t> readDropGroup(const core::ModalResult& result) {
+            const auto group = result.form_values.find("group");
+            if (group == result.form_values.end())
+                return std::nullopt;
+            size_t index = 0;
+            const auto& value = group->second;
+            const auto end = value.data() + value.size();
+            const auto converted = std::from_chars(value.data(), end, index);
+            return converted.ec == std::errc{} && converted.ptr == end ? std::optional{index} : std::nullopt;
+        }
     } // namespace
+
+    struct DataLoadingService::StartupCheckpoint {
+        std::filesystem::path path;
+        JobHandle handle;
+        std::optional<SceneManager::PreparedTrainingCheckpoint> prepared;
+        std::jthread worker;
+    };
 
     DataLoadingService::DataLoadingService(SceneManager* scene_manager)
         : scene_manager_(scene_manager) {
         setupEventHandlers();
     }
 
-    DataLoadingService::~DataLoadingService() = default;
+    DataLoadingService::~DataLoadingService() {
+        discardStartupCheckpoint();
+    }
 
     void DataLoadingService::setupEventHandlers() {
         using namespace lfs::core::events;
@@ -65,7 +101,7 @@ namespace lfs::vis {
         // New drops wait for the backlog and modal, even between imports. A
         // confirmed drop resumes ahead of later arrivals once the loader is idle.
         if (cmd.user_batch && !cmd.is_dataset && !isCheckpointFile(cmd.path) && viewer_ && viewer_->getGuiManager() &&
-            (viewer_->getGuiManager()->asyncTasks().isImporting() ||
+            (sequence_probe_.valid() || viewer_->getGuiManager()->asyncTasks().isImporting() ||
              (!cmd.discard_changes &&
               (!pending_imports_.empty() ||
                (viewer_->getGuiManager()->modalOverlay() &&
@@ -78,12 +114,150 @@ namespace lfs::vis {
     }
 
     void DataLoadingService::startLoadFileCommand(
-        const lfs::core::events::cmd::LoadFile& cmd) {
-        if (viewer_ && viewer_->preflightLoadFileWipe(cmd)) {
+        const lfs::core::events::cmd::LoadFile& command) {
+        // A confirmed ordinary import already resolved the drop choice.
+        if (viewer_ && viewer_->getGuiManager() && command.user_batch && !command.is_dataset &&
+            !command.discard_changes && command.ply_sequence_fps == 0.0f && !isCheckpointFile(command.path)) {
+            auto paths = command.paths.empty() ? std::vector<std::filesystem::path>{command.path} : command.paths;
+            const bool folder = paths.size() == 1 && lfs::core::native_fs::is_directory(paths.front());
+            const bool existing_splat_folder = folder &&
+                                               (lfs::core::native_fs::exists(paths.front() / "lod-meta.json") ||
+                                                (lfs::core::native_fs::exists(paths.front() / "meta.json") &&
+                                                 lfs::core::native_fs::exists(paths.front() / "means_l.webp")) ||
+                                                lfs::io::is_lcc2_path(paths.front()));
+            if (!existing_splat_folder && (folder || gui::SequencerUIManager::couldBeNumberedPlyDrop(paths))) {
+                sequence_probe_ = std::async(std::launch::async, [paths = std::move(paths)] {
+                    return gui::SequencerUIManager::detectDroppedPlySequences(paths);
+                });
+                sequence_probe_command_ = command;
+                sequence_probe_folder_ = folder;
+                return;
+            }
+        }
+        finishLoadFileCommand(command);
+    }
+
+    void DataLoadingService::offerPlyDropChoice(core::events::cmd::LoadFile command, PlyDropProbe probe,
+                                                const bool folder) {
+        auto* const gui = viewer_->getGuiManager();
+        if (probe.groups.empty()) {
+            if (!folder) {
+                finishLoadFileCommand(command);
+
+            } else {
+                core::events::state::FileDropFailed{
+                    .files = {core::path_to_utf8(command.path)},
+                    .error = LOCF("file_drop.supported_formats_detail", io::video::supported_video_extensions_display())}
+                    .emit();
+            }
+            return;
+        }
+
+        const auto first_valid = std::ranges::find_if(probe.groups, [](const auto& group) { return !group.duplicate; });
+        const auto selected = static_cast<size_t>(std::distance(probe.groups.begin(), first_valid));
+        const auto initial_fps = first_valid != probe.groups.end() ? first_valid->fps.value_or(DEFAULT_SEQUENCE_FPS)
+                                                                   : DEFAULT_SEQUENCE_FPS;
+        const std::string sequence_label = LOC("sequencer.import_as_sequence");
+        const std::string single_label = LOC("sequencer.import_single_splat");
+        const std::string separate_label = LOC("sequencer.import_separate_splats");
+        const std::string cancel_label = LOC("common.cancel");
+        const std::string modal_key = "ply-sequence-import";
+        const bool single_file = !folder && command.paths.size() <= 1;
+        const bool has_separate = probe.separate.size() > 1;
+        const auto buttons = [=](bool valid) {
+            return std::vector<core::ModalButtonSpec>{
+                {sequence_label, "primary", !valid},
+                {single_label, "secondary", !single_file},
+                {separate_label, "secondary", !has_separate},
+                {cancel_label, "secondary"}};
+        };
+
+        std::string body = R"(<div class="project-form"><label class="modal-field">)";
+        body += std::format(R"(<span class="modal-field-label">{}</span><select name="group">)",
+                            gui::escapeRmlText(LOC("sequencer.import_group")));
+        for (size_t index = 0; index < probe.groups.size(); ++index) {
+            const auto& candidate = probe.groups[index];
+            auto label = LOCF("sequencer.import_group_frames",
+                              core::path_to_utf8(candidate.frames.front().filename()), candidate.frames.size());
+            if (candidate.duplicate)
+                label.append(" - ").append(LOC("sequencer.import_duplicate_frames"));
+            if (candidate.gap)
+                label.append(" - ").append(LOC("sequencer.import_missing_frames"));
+            body += std::format(R"(<option value="{}"{}>{}</option>)", index,
+                                index == selected ? R"( selected="selected")" : "",
+                                gui::escapeRmlText(label));
+        }
+        body += std::format(
+            R"(</select></label><label class="modal-field"><span class="modal-field-label">{}</span><input type="text" name="fps" value="{}" /></label></div>)",
+            gui::escapeRmlText(LOC("sequencer.ply_fps")), initial_fps);
+
+        const auto generation = sequence_choice_generation_;
+        core::ModalRequest modal;
+        modal.key = modal_key;
+        modal.title = LOC("sequencer.load_ply_sequence");
+        modal.body_rml = std::move(body);
+        modal.buttons = buttons(first_valid != probe.groups.end());
+        modal.submit_button_label = single_file ? single_label : sequence_label;
+        modal.width_dp = 600;
+        std::vector<std::optional<float>> group_fps;
+        for (const auto& group : probe.groups)
+            group_fps.push_back(group.duplicate ? std::nullopt : std::optional{group.fps.value_or(DEFAULT_SEQUENCE_FPS)});
+        modal.on_change = [gui, modal_key, buttons, group_fps = std::move(group_fps)](const core::ModalResult& result) {
+            const auto index = readDropGroup(result);
+            const auto valid_group = index && *index < group_fps.size() && group_fps[*index].has_value();
+            auto fps = readDropFps(result);
+            if (valid_group && result.changed_field == "group") {
+                fps = group_fps[*index];
+                gui->modalOverlay()->setFormValues(modal_key, {{"fps", std::format("{}", *fps)}});
+            }
+            gui->modalOverlay()->updateForm(modal_key, std::nullopt, buttons(valid_group && fps.has_value()));
+        };
+        modal.on_result = [this, generation, command = std::move(command), probe = std::move(probe),
+                           sequence_label, single_label, separate_label, folder, single_file](const core::ModalResult& result) mutable {
+            if (generation != sequence_choice_generation_)
+                return;
+            if (single_file && result.button_label == single_label) {
+                command.paths.clear();
+            } else if (result.button_label == separate_label && probe.separate.size() > 1) {
+                command.paths = std::move(probe.separate);
+                command.path = command.paths.front();
+            } else if (result.button_label == sequence_label) {
+                const auto index = readDropGroup(result);
+                const auto fps = readDropFps(result);
+                if (!fps || !index || *index >= probe.groups.size() || probe.groups[*index].duplicate)
+                    return;
+                if (!folder) {
+                    std::set<std::filesystem::path> grouped;
+                    for (const auto& group : probe.groups)
+                        grouped.insert(group.frames.begin(), group.frames.end());
+                    for (auto& path : probe.separate) {
+                        if (!grouped.contains(path))
+                            command.ply_sequence_leftovers.push_back(std::move(path));
+                    }
+                }
+                command.paths = std::move(probe.groups[*index].frames);
+                command.path = command.paths.front();
+                command.ply_sequence_fps = *fps;
+                command.replace = true;
+            } else {
+                return;
+            }
+            finishLoadFileCommand(command);
+        };
+        gui->enqueueModal(std::move(modal));
+    }
+
+    void DataLoadingService::finishLoadFileCommand(const core::events::cmd::LoadFile& cmd) {
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        if (cmd.ply_sequence_fps > 0.0f && (!viewer_ || !viewer_->getGuiManager())) {
+            core::events::state::SplatFileLoadFailed{.path = cmd.path, .error = LOC("runtime.video_gui_manager_unavailable")}.emit();
             return;
         }
         if (cmd.is_dataset) {
             return; // Handled async by GuiManager
+        }
+        if (viewer_ && viewer_->preflightLoadFileWipe(cmd)) {
+            return;
         }
         if (viewer_ && viewer_->deferLoadFileForTraining(cmd)) {
             return;
@@ -137,6 +311,25 @@ namespace lfs::vis {
             }
         }
 
+        if (cmd.ply_sequence_fps > 0.0f) {
+            const auto directory = displayParentPath(cmd.path);
+            const auto loaded = gui->sequencerUI().loadPlySequenceFrames(directory, cmd.paths, cmd.ply_sequence_fps, true);
+            if (!loaded) {
+                core::events::state::SplatFileLoadFailed{
+                    .path = cmd.path,
+                    .error = std::string(loaded.error().user_message())}
+                    .emit();
+                return;
+            }
+            if (!cmd.ply_sequence_leftovers.empty())
+                finishLoadFileCommand(core::events::cmd::LoadFile{
+                    .path = cmd.ply_sequence_leftovers.front(),
+                    .is_dataset = false,
+                    .paths = cmd.ply_sequence_leftovers,
+                    .user_batch = true});
+            return;
+        }
+
         try {
             const auto paths = cmd.paths.empty()
                                    ? std::vector<std::filesystem::path>{cmd.path}
@@ -159,13 +352,33 @@ namespace lfs::vis {
     }
 
     void DataLoadingService::processPendingImports() {
+        if (pending_imports_.empty() && !sequence_probe_.valid())
+            return;
+        auto* const gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        const bool can_advance = gui && !gui->asyncTasks().isImporting() &&
+                                 (!gui->modalOverlay() || (!gui->modalOverlay()->isOpen() &&
+                                                           !gui->modalOverlay()->hasPendingRequest()));
+        if (sequence_probe_.valid()) {
+            if ((sequence_probe_command_ && !can_advance) ||
+                sequence_probe_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                return;
+
+            auto command = std::exchange(sequence_probe_command_, std::nullopt);
+            try {
+                auto sequences = sequence_probe_.get();
+                if (command)
+                    offerPlyDropChoice(*command, std::move(sequences), sequence_probe_folder_);
+            } catch (const std::exception& error) {
+                LOG_ERROR("PLY sequence import failed: {}", error.what());
+                if (command)
+                    lfs::core::events::state::SplatFileLoadFailed{.path = command->path, .error = error.what()}.emit();
+            }
+            if (command)
+                return;
+        }
         // A confirmation may defer the head request without starting an import.
         // Do not drain later drops through that modal or in the same poll.
-        if (!pending_imports_.empty() && viewer_ && viewer_->getGuiManager() &&
-            !viewer_->getGuiManager()->asyncTasks().isImporting() &&
-            (!viewer_->getGuiManager()->modalOverlay() ||
-             (!viewer_->getGuiManager()->modalOverlay()->isOpen() &&
-              !viewer_->getGuiManager()->modalOverlay()->hasPendingRequest()))) {
+        if (!pending_imports_.empty() && can_advance) {
             auto command = std::move(pending_imports_.front());
             pending_imports_.pop_front();
             startLoadFileCommand(command);
@@ -173,8 +386,11 @@ namespace lfs::vis {
     }
 
     void DataLoadingService::rejectPendingImports(const std::string& reason) {
+        ++sequence_choice_generation_;
         auto rejected = std::move(pending_imports_);
         pending_imports_.clear();
+        if (auto probe = std::exchange(sequence_probe_command_, std::nullopt))
+            rejected.push_front(std::move(*probe));
         for (const auto& command : rejected) {
             const auto report = [&](const std::filesystem::path& path) {
                 lfs::core::events::state::SplatFileLoadFailed{.path = path, .error = reason}.emit();
@@ -357,7 +573,8 @@ namespace lfs::vis {
         }
     }
 
-    std::expected<void, std::string> DataLoadingService::loadDataset(const std::filesystem::path& path) {
+    std::expected<void, std::string> DataLoadingService::loadDataset(const std::filesystem::path& path,
+                                                                     const lfs::core::CameraSplitByIdentity* const split) {
         LOG_TIMER("LoadDataset");
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(path));
@@ -370,7 +587,7 @@ namespace lfs::vis {
 
         // Load through scene manager (it emits DatasetLoadCompleted event on success/failure)
         LOG_DEBUG("Passing dataset to scene manager with parameters");
-        return scene_manager_->loadDataset(path, params_);
+        return scene_manager_->loadDataset(path, params_, split);
     }
 
     bool DataLoadingService::clearScene() {
@@ -393,30 +610,133 @@ namespace lfs::vis {
         const std::filesystem::path& dataset_path,
         const std::filesystem::path& output_path) {
         LOG_TIMER("LoadCheckpointForTraining");
+        if (!scene_manager_->canClearScene())
+            return std::unexpected("Cannot replace the scene until training has stopped.");
         try {
-            // Load checkpoint params first to preserve init_path and other settings
-            auto checkpoint_params_result = lfs::core::load_checkpoint_params(checkpoint_path);
-            lfs::core::param::TrainingParameters params;
-            if (checkpoint_params_result) {
-                params = *checkpoint_params_result;
-            }
-            params.no_download = params_.no_download;
-            // Override dataset/output paths if provided by user
-            if (!dataset_path.empty()) {
-                params.dataset.data_path = dataset_path;
-            }
-            if (!output_path.empty()) {
-                params.dataset.output_path = output_path;
-            }
-            // Update our stored params so getParameters() returns checkpoint params
-            params_ = params;
-            scene_manager_->loadCheckpointForTraining(checkpoint_path, params);
+            lfs::core::param::TrainingParameters overrides;
+            overrides.dataset.data_path = dataset_path;
+            overrides.dataset.output_path = output_path;
+            overrides.no_download = params_.no_download;
+            overrides.overrides = params_.overrides;
+            params_ = scene_manager_->loadCheckpointForTraining(checkpoint_path, overrides);
             return {};
         } catch (const std::exception& e) {
-            const std::string error = std::format("Checkpoint load failed: {}", e.what());
-            LOG_ERROR("{}", error);
-            return std::unexpected(error);
+            return std::unexpected(std::format("Checkpoint load failed: {}", e.what()));
         }
+    }
+
+    void DataLoadingService::startStartupCheckpoint(const std::filesystem::path& path) {
+        if (!viewer_ || startup_checkpoint_)
+            throw std::logic_error("Startup checkpoint restore is unavailable");
+
+        lfs::core::param::TrainingParameters overrides;
+        overrides.dataset.data_path = params_.dataset.data_path;
+        overrides.dataset.output_path = params_.dataset.output_path;
+        overrides.no_download = params_.no_download;
+        overrides.overrides = params_.overrides;
+        auto stage = core::Scene::createRestoreStage(scene_manager_->getScene());
+        auto job = std::make_unique<StartupCheckpoint>();
+        job->path = path;
+        auto& jobs = viewer_->jobs();
+        const auto handle = jobs.init(JobType::StartupCheckpointRestore);
+        if (!handle)
+            throw std::logic_error("Startup checkpoint restore is already active");
+        job->handle = *handle;
+
+        try {
+            job->worker = std::jthread(
+                [job = job.get(), viewer = viewer_, overrides = std::move(overrides),
+                 stage = std::move(stage)](const std::stop_token stop) mutable {
+                    auto& jobs = viewer->jobs();
+                    jobs.work(job->handle);
+                    std::string error;
+                    try {
+                        job->prepared.emplace(SceneManager::prepareTrainingCheckpoint(
+                            std::move(stage), job->path, overrides, stop));
+                    } catch (const std::exception& e) {
+                        error = e.what();
+                        LOG_DEBUG("Startup checkpoint restore stopped: {}", error);
+                    } catch (...) {
+                        error = "Unknown startup checkpoint restore failure";
+                        LOG_ERROR("{}", error);
+                    }
+                    // Store the result before the registry publishes CompletionPending.
+                    jobs.finishWork(job->handle, stop.stop_requested(), std::move(error));
+                    WindowManager::wakeEventLoop();
+                });
+        } catch (const std::exception& e) {
+            jobs.failed(job->handle, e.what());
+            jobs.free(job->handle);
+            LOG_ERROR("Could not start checkpoint restore: {}", e.what());
+            throw;
+        }
+        startup_checkpoint_ = std::move(job);
+    }
+
+    std::optional<lfs::Status> DataLoadingService::pollStartupCheckpoint(const bool session_empty) {
+        if (!startup_checkpoint_)
+            return std::nullopt;
+        auto& jobs = viewer_->jobs();
+        const auto state = jobs.update(startup_checkpoint_->handle);
+        if (!state || state->status != JobStatus::CompletionPending)
+            return std::nullopt;
+
+        auto job = std::move(startup_checkpoint_);
+        job->worker.join();
+        const auto fail = [&](const lfs::ErrorCode code, const std::string& detail) {
+            jobs.failed(job->handle, detail);
+            jobs.free(job->handle);
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = code,
+                .detail = detail,
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        };
+
+        if (state->worker_canceled) {
+            jobs.canceled(job->handle);
+            jobs.free(job->handle);
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::Cancelled,
+                .detail = "Startup checkpoint restore canceled",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        if (!job->prepared)
+            return fail(lfs::ErrorCode::Internal, state->error);
+        if (!session_empty)
+            return fail(lfs::ErrorCode::FailedPrecondition, "Project changed before the startup checkpoint was ready");
+
+        try {
+            auto effective = job->prepared->params;
+            scene_manager_->commitTrainingCheckpoint(job->path, std::move(*job->prepared));
+            params_ = std::move(effective);
+            jobs.completed(job->handle);
+            jobs.free(job->handle);
+            return lfs::Status{};
+        } catch (const std::exception& e) {
+            LOG_ERROR("Could not commit startup checkpoint: {}", e.what());
+            return fail(lfs::ErrorCode::Internal, e.what());
+        }
+    }
+
+    void DataLoadingService::cancelStartupCheckpoint() {
+        if (!startup_checkpoint_)
+            return;
+        viewer_->jobs().requestCancel(startup_checkpoint_->handle);
+        startup_checkpoint_->worker.request_stop();
+    }
+
+    void DataLoadingService::discardStartupCheckpoint() {
+        if (!startup_checkpoint_)
+            return;
+        auto job = std::move(startup_checkpoint_);
+        auto& jobs = viewer_->jobs();
+        jobs.requestCancel(job->handle);
+        job->worker.request_stop();
+        job->worker.join();
+        jobs.canceled(job->handle);
+        jobs.free(job->handle);
     }
 
 } // namespace lfs::vis

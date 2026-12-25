@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/camera_types.h"
 #include "core/device/portability.cuh"
 #include <cmath>
 #include <cstddef>
@@ -31,6 +32,10 @@ namespace lfs::training::kernels {
         int samples = 0;
         DepthAnchorCandidate disparity;
         DepthAnchorCandidate depth;
+        // Trainer-only flag (not serialized in anchor sidecar JSON): when true,
+        // uses a physically calibrated metric inverse-depth sigma floor instead of
+        // the relative SSI dispersion floor.
+        bool metric = false;
     };
 
     enum class DepthPriorType : int {
@@ -51,6 +56,11 @@ namespace lfs::training::kernels {
         constexpr int kMeanExpectedDepth = 8;
         constexpr int kSigmaP = 9;
         constexpr int kSlotCount = 10;
+        // Three more diagnostics stand before the block statistics.
+        constexpr int kMeanP = 10;
+        constexpr int kMeanD = 11;
+        constexpr int kSigmaFloor = 12;
+        constexpr int kScratchSlotCount = 14;
     } // namespace depth_loss_slots
 
     namespace normal_loss_slots {
@@ -75,7 +85,10 @@ namespace lfs::training::kernels {
     constexpr int kGeometryLossThreads = 256;
     constexpr size_t kGeometryLossMaxBlocks = 1024;
     constexpr int kDepthPrimaryStatCount = 3;
+    constexpr int kDepthScratchStatCount = 7;
     constexpr int kNormalStatCount = 3;
+    constexpr int kNormalScratchStatCount = 4;
+    // The scratch counts size the shared partials buffer: CUDA reduces more statistics than the other backends.
 
     constexpr float kDepthLossFloorFraction = 0.05f;
     constexpr float kDepthLossMinAlpha = 1.0e-3f;
@@ -83,6 +96,11 @@ namespace lfs::training::kernels {
     constexpr float kDepthLossTargetVarRidge = 1.5e-5f;
     constexpr float kDepthLossFlatPriorVar = 4.0f * kDepthLossTargetVarRidge;
     constexpr double kDepthLossMinVariance = 1.0e-20;
+    // Minimum sigma bounds preventing flat-render gradient collapse (P1).
+    constexpr float kDepthLossTargetSigmaFraction = 0.5f;
+    constexpr float kDepthLossMinRelSigma = 0.02f;
+    constexpr float kDepthLossMetricSigmaAbs = 0.05f;
+    constexpr float kDepthLossMetricSigmaRel = 0.01f;
     constexpr int kMinAnchorSamples = 256;
 
     constexpr float kNormalLossMinAlpha = 1.0e-3f;
@@ -104,18 +122,18 @@ namespace lfs::training::kernels {
     }
 
     [[nodiscard]] inline size_t depth_loss_partial_count(const size_t num_pixels) {
-        return static_cast<size_t>(depth_loss_slots::kSlotCount) +
-               2 * static_cast<size_t>(kDepthPrimaryStatCount) * geometry_loss_block_count(num_pixels);
+        return static_cast<size_t>(depth_loss_slots::kScratchSlotCount) +
+               2 * static_cast<size_t>(kDepthScratchStatCount) * geometry_loss_block_count(num_pixels);
     }
 
     [[nodiscard]] inline size_t normal_loss_partial_count(const size_t num_pixels) {
         return static_cast<size_t>(normal_loss_slots::kSlotCount) +
-               2 * static_cast<size_t>(kNormalStatCount) * geometry_loss_block_count(num_pixels);
+               2 * static_cast<size_t>(kNormalScratchStatCount) * geometry_loss_block_count(num_pixels);
     }
 
     [[nodiscard]] inline size_t normal_consistency_partial_count(const size_t num_pixels) {
         return static_cast<size_t>(normal_consistency_slots::kSlotCount) +
-               2 * static_cast<size_t>(kNormalStatCount) * geometry_loss_block_count(num_pixels);
+               2 * static_cast<size_t>(kNormalScratchStatCount) * geometry_loss_block_count(num_pixels);
     }
 
 } // namespace lfs::training::kernels
@@ -143,9 +161,31 @@ namespace lfs::training::kernels {
         float tangential[2] = {};
         float thin_prism[4] = {};
         bool pinhole_ray_distance = false;
+        // Needs GeometryLossOps::anchor_options. The lens of an image FastGS renders without undistorting it.
+        core::NativeLens native{};
+    };
+
+    struct DepthAnchorCollectOptions {
+        bool visibility = false; // Keep only the front-most anchor points of a coarse grid.
+        int min_samples = kMinAnchorSamples;
+    };
+
+    struct MetricDepthLossOptions {
+        float deadband_m = 0.02f;
+        float sigma_abs_m = 0.02f;
+        float sigma_rel = 0.015f;
+        float mono_sigma_abs_m = 0.05f;
+        float mono_sigma_rel = 0.05f;
+        float mono_confidence_threshold = 0.99f;
+        float huber_k = 1.345f;
+        float outlier_taper_start = 0.0f; // Optional C1 cosine redescending taper start (in sigma units; <= huber_k disables -> pure Huber)
+        float outlier_taper_end = 0.0f;   // Optional C1 cosine redescending taper end where gradient reaches 0
+        float gradient_term_weight = 0.0f;
+        float grad_jump_rel = 0.05f;
+        bool wrap_horizontal = false;
     };
 
     // Robust affine fits over collected samples. Host work, safe on a worker pool.
     [[nodiscard]] DepthAnchor fit_depth_anchor_from_samples(
-        const std::vector<lfs::gpu_ops::AnchorSample>& pairs);
+        const std::vector<lfs::gpu_ops::AnchorSample>& pairs, size_t min_samples = kMinAnchorSamples);
 } // namespace lfs::training::kernels

@@ -5,12 +5,66 @@
 #pragma once
 
 #include "lfs/training/ops/masks.hpp"
+#include "training/kernels/float_image_view.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace lfs::training::kernels {
+
+#ifdef __CUDACC__
+    /// Per-pixel kernels hand each thread kLanes consecutive samples, so an aligned
+    /// group is one vector access. Partial tail groups and unaligned buffers go scalar.
+    inline constexpr int kLanes = 4;
+
+    [[nodiscard]] inline int lane_blocks(const size_t n, const int threads) {
+        const size_t samples = static_cast<size_t>(threads) * kLanes;
+        return static_cast<int>((n + samples - 1) / samples);
+    }
+
+    /// True when every pointer supports kLanes-wide vector access; null pointers are never read.
+    template <typename... T>
+    [[nodiscard]] bool lanes_aligned(const T*... pointers) {
+        return (... && (reinterpret_cast<uintptr_t>(pointers) % (kLanes * sizeof(T)) == 0));
+    }
+
+    /// Reads `count` samples; the remaining lanes are zero.
+    template <typename T>
+    __device__ __forceinline__ void load_lanes(const T* const source, const int count, const bool aligned,
+                                               T (&lanes)[kLanes]) {
+        static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, float>);
+        if (aligned && count == kLanes) {
+            using Vector = std::conditional_t<std::is_same_v<T, uint8_t>, uchar4, float4>;
+            const Vector value = *reinterpret_cast<const Vector*>(source);
+            lanes[0] = value.x;
+            lanes[1] = value.y;
+            lanes[2] = value.z;
+            lanes[3] = value.w;
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < kLanes; ++k)
+            lanes[k] = k < count ? source[k] : T{};
+    }
+
+    __device__ __forceinline__ void store_lanes(float* const target, const int count, const bool aligned,
+                                                const float (&lanes)[kLanes]) {
+        if (aligned && count == kLanes) {
+            *reinterpret_cast<float4*>(target) = make_float4(lanes[0], lanes[1], lanes[2], lanes[3]);
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < kLanes; ++k)
+            if (k < count)
+                target[k] = lanes[k];
+    }
+
+    __device__ __forceinline__ bool all_lanes_zero(const float (&lanes)[kLanes]) {
+        return lanes[0] == 0.0f && lanes[1] == 0.0f && lanes[2] == 0.0f && lanes[3] == 0.0f;
+    }
+#endif
 
     /// Fuse SegmentAndIgnore / Segment / Ignore photometric remapping + optional ROI
     /// into a single float32 [H,W] weight map (allocation-free; writes into `out`).
@@ -34,6 +88,31 @@ namespace lfs::training::kernels {
         float* out,
         int H,
         int W,
+        lfs::gpu_ops::MaskPhotoMode mode,
+        cudaStream_t stream = nullptr);
+
+    /// Morphologically erode the ignore band of `mask` by `radius` pixels (separable
+    /// 1D min filter, clamping to image borders so edges are not eroded) and gate
+    /// `base_weight` into `out` [H,W] Float32. `temp` must hold H*W floats.
+    void launch_erode_normal_ignore_halo_u8(
+        const uint8_t* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        int H,
+        int W,
+        int radius,
+        lfs::gpu_ops::MaskPhotoMode mode,
+        cudaStream_t stream = nullptr);
+
+    void launch_erode_normal_ignore_halo_f32(
+        const float* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        int H,
+        int W,
+        int radius,
         lfs::gpu_ops::MaskPhotoMode mode,
         cudaStream_t stream = nullptr);
 
@@ -107,6 +186,56 @@ namespace lfs::training::kernels {
         const float* mask,
         const float* roi_weight, // nullable
         float* grad_alpha,
+        float* reduce_temp,
+        float* loss_out,
+        int H,
+        int W,
+        float weight,
+        cudaStream_t stream = nullptr);
+
+    /// Multiply an optional base photometric weight map by smooth shadow-clipping weights:
+    /// w_shadow = smoothstep(4/255, 16/255, max(r,g,b)).
+    /// Highlights are left at full weight (PPISP CRF already clamps to [0, 1]), and saturated
+    /// single-channel colors (e.g. pure red) retain full weight 1.0.
+    void launch_apply_censored_clipping_weight_f32(
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        const float* gt_rgb,
+        float* out,
+        int H,
+        int W,
+        cudaStream_t stream = nullptr);
+
+    void launch_apply_censored_clipping_weight_u8(
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        const uint8_t* gt_rgb,
+        float* out,
+        int H,
+        int W,
+        cudaStream_t stream = nullptr);
+
+    /// Accumulate one-sided shadow-clipping hinge loss & gradient max(0, yhat_c - gt_c)
+    /// directly into `grad_corrected` [3, H, W] and write scalar loss into `loss_out` [1].
+    void launch_add_censored_clipping_hinge_f32(
+        FloatImageView corrected,
+        const float* gt_rgb,
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        float* grad_corrected,
+        float* reduce_temp,
+        float* loss_out,
+        int H,
+        int W,
+        float weight,
+        cudaStream_t stream = nullptr);
+
+    void launch_add_censored_clipping_hinge_u8(
+        FloatImageView corrected,
+        const uint8_t* gt_rgb,
+        const float* base_f32,  // nullable
+        const uint8_t* base_u8, // nullable
+        float* grad_corrected,
         float* reduce_temp,
         float* loss_out,
         int H,

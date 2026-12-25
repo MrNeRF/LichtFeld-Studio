@@ -1,0 +1,474 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "camera_optics.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// One pipeline per pass. setup, far_bin, down, near and far run per level or image; dilate once per axis.
+layout(constant_id = 0) const int PASS = 0;
+const int PASS_SETUP = 0;
+const int PASS_DOWN = 1;    // pass_arg: level to read
+const int PASS_TILES = 2;
+const int PASS_DILATE = 3;  // pass_arg: 0 = x, 1 = y
+const int PASS_NEAR = 4;    // pass_arg: level, coarse to fine
+const int PASS_FAR = 5;     // pass_arg: level (0..layer_levels-1)
+const int PASS_FAR_BIN = 6; // pass_arg: coarse far level (1..layer_levels-1)
+
+// Every layer is premultiplied, so colour, coverage and radius always filter together.
+// near and far: colour and coverage. background: colour and background_weight().
+// radii: near radius, far radius (or far_moment() when uses_rectangle()), largest near radius, minus smallest near radius.
+layout(set = 1, binding = 0) uniform sampler2D near_layer;
+layout(set = 1, binding = 1) uniform sampler2D far_layer; // All levels in the far pass.
+layout(set = 1, binding = 2) uniform sampler2D radii;     // All levels in the far pass.
+layout(set = 1, binding = 3) uniform sampler2D previous;  // down: finer background. near: coarser result.
+layout(set = 1, binding = 4) uniform sampler2D tiles;     // down: temporary FarResult[i+1] holding coarse far radius.
+
+layout(set = 1, binding = 5, rgba16f) uniform writeonly image2D out_near;  // Also the near result.
+layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D out_far;   // Also the far result.
+layout(set = 1, binding = 7, rgba16f) uniform writeonly image2D out_radii; // Also the tiles and temporary coarse far radius.
+layout(set = 1, binding = 8, rgba16f) uniform writeonly image2D out_background;
+
+shared vec4 s_far_bin[64];
+shared vec2 s_far_meta[64];
+
+float far_radius(float weight, float moment) {
+    return pc.radius_limit * sqrt(weight / moment);
+}
+
+const float TENT[4] = float[](1.0, 3.0, 3.0, 1.0); // Matches bilinear upsampling, so light stays centred.
+const vec2 NO_NEAR = vec2(0.0, -65504.0);
+
+int last_far_level() {
+    int level = 0;
+    while (11.0 * float(1 << level) < pc.radius_limit)
+        ++level;
+    return level;
+}
+
+float far_stay(int level, int last_level, float radius) {
+    if (level >= last_level)
+        return 1.0;
+    float texel = float(2 << level);
+    return 1.0 - smoothstep(4.5 * texel, 5.5 * texel, radius);
+}
+
+// Exact share of a far pixel (radius > 0) routed to band `level` in [0, last_level].
+// Partition of unity: sum over level = 0..last_level equals pyramid_share(radius).
+float far_band_share(int level, int last_level, float radius) {
+    float p = pyramid_share(radius);
+    if (p <= 0.0)
+        return 0.0;
+    if (level > 0 && radius <= 4.5 * float(1 << level))
+        return 0.0;
+    if (level < last_level && radius >= 5.5 * float(2 << level))
+        return 0.0;
+    float left = p;
+    for (int j = 0; j < level; ++j)
+        left *= 1.0 - far_stay(j, last_level, radius);
+    return left * far_stay(level, last_level, radius);
+}
+
+// Writes half the output resolution. The extremes come from every source pixel, before any averaging.
+void setup(ivec2 p) {
+    int scale = int(pc.render_scale);
+    bool rect = uses_rectangle();
+    int last_far = last_far_level();
+    float focus_eps = rect ? 0.25 : 0.5;
+    vec4 near = vec4(0.0);
+    vec4 far = vec4(0.0);
+    vec4 background = vec4(0.0);
+    vec4 radius = vec4(0.0, 0.0, NO_NEAR);
+    float closest_far = pc.radius_limit;
+    float total = 0.0;
+    float box_total = 0.0;
+    for (int y = 0; y < 4 * scale; ++y) {
+        for (int x = 0; x < 4 * scale; ++x) {
+            ivec2 pixel = (2 * p - 1) * scale + ivec2(x, y);
+            if (!inside(pixel, pc.extent))
+                continue;
+            float weight = TENT[x / scale] * TENT[y / scale];
+            total += weight;
+            vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+            float signed_r = signed_radius(pixel);
+            float r = abs(signed_r);
+            float share = weight * pyramid_share(r);
+            if (signed_r < 0.0) {
+                near += share * light;
+                radius.x += share * r;
+                if (r > focus_eps)
+                    radius.zw = max(radius.zw, vec2(r, -r));
+            } else if (rect && share > 0.0) {
+                far += share * light;
+                closest_far = min(closest_far, r);
+            }
+            if (!rect && x >= scale && x < 3 * scale && y >= scale && y < 3 * scale) {
+                box_total += 1.0;
+                if (signed_r > 0.0) {
+                    float w_far = far_band_share(0, last_far, r);
+                    if (w_far > 0.0) {
+                        far += w_far * light;
+                        radius.y += w_far * r;
+                    }
+                }
+            }
+            background += weight * background_weight(signed_r) * light;
+        }
+    }
+    if (rect) {
+        radius.y = far.a * far_moment(closest_far);
+        imageStore(out_far, p, far / total);
+        imageStore(out_radii, p, vec4(radius.xy / total, radius.zw));
+    } else {
+        float inv_box = box_total > 0.0 ? 1.0 / box_total : 0.0;
+        imageStore(out_far, p, far * inv_box);
+        imageStore(out_radii, p, vec4(radius.x / total, radius.y * inv_box, radius.zw));
+    }
+    imageStore(out_near, p, near / total);
+    imageStore(out_background, p, background / total);
+}
+
+// Per-pixel CoC-stratified box averaging for coarse far bands (level >= 1).
+// Eliminates cross-band radius/colour mixing across depth silhouettes.
+void far_bin() {
+    if (uses_rectangle())
+        return;
+    int level = pc.pass_arg;
+    int last_far = last_far_level();
+    int texel = 2 << level;
+    int scale = int(pc.render_scale);
+    ivec2 size = level_size(level + 1);
+    if (level == 1) {
+        ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+        if (!inside(p, size))
+            return;
+        vec4 far = vec4(0.0);
+        float far_r = 0.0;
+        float box_total = 0.0;
+        ivec2 base = p * texel * scale;
+        int span = texel * scale;
+        for (int y = 0; y < span; ++y) {
+            for (int x = 0; x < span; ++x) {
+                ivec2 pixel = base + ivec2(x, y);
+                if (!inside(pixel, pc.extent))
+                    continue;
+                box_total += 1.0;
+                float sr = signed_radius(pixel);
+                if (sr <= 0.0)
+                    continue;
+                float w = far_band_share(1, last_far, sr);
+                if (w <= 0.0)
+                    continue;
+                vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+                far += w * light;
+                far_r += w * sr;
+            }
+        }
+        float inv_box = box_total > 0.0 ? 1.0 / box_total : 0.0;
+        imageStore(out_far, p, far * inv_box);
+        imageStore(out_radii, p, vec4(far_r * inv_box, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // Coarse bands (level >= 2): one 8x8 workgroup per output texel with shared-memory reduction.
+    ivec2 p = ivec2(gl_WorkGroupID.xy);
+    if (!inside(p, size))
+        return;
+    int step = (texel / 8) * scale;
+    ivec2 base = p * texel * scale + ivec2(gl_LocalInvocationID.xy) * step;
+    vec4 far = vec4(0.0);
+    float far_r = 0.0;
+    float box_total = 0.0;
+    for (int y = 0; y < step; ++y) {
+        for (int x = 0; x < step; ++x) {
+            ivec2 pixel = base + ivec2(x, y);
+            if (!inside(pixel, pc.extent))
+                continue;
+            box_total += 1.0;
+            float sr = signed_radius(pixel);
+            if (sr <= 0.0)
+                continue;
+            float w = far_band_share(level, last_far, sr);
+            if (w <= 0.0)
+                continue;
+            vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+            far += w * light;
+            far_r += w * sr;
+        }
+    }
+    uint tid = gl_LocalInvocationIndex;
+    s_far_bin[tid] = far;
+    s_far_meta[tid] = vec2(far_r, box_total);
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_far_bin[tid] += s_far_bin[tid + stride];
+            s_far_meta[tid] += s_far_meta[tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float denom = s_far_meta[0].y;
+        float inv_box = denom > 0.0 ? 1.0 / denom : 0.0;
+        imageStore(out_far, p, s_far_bin[0] * inv_box);
+        imageStore(out_radii, p, vec4(s_far_meta[0].x * inv_box, 0.0, 0.0, 0.0));
+    }
+}
+
+float near_texel(int level) {
+    return float(2 << level);
+}
+
+// The CPU counts the levels with the same test, here and in down().
+bool last_near_level(int level) {
+    return 7.5 * near_texel(level) >= pc.radius_limit;
+}
+
+// Share of a near source that this level blurs. The rest moves on to the next level.
+float near_stay(int level, float radius) {
+    float texel = near_texel(level);
+    return last_near_level(level) ? 1.0 : 1.0 - smoothstep(5.5 * texel, 7.0 * texel, radius);
+}
+
+void down(ivec2 p) {
+    // The background needs more levels than the other layers.
+    bool layers = 11.0 * float(1 << pc.pass_arg) < pc.radius_limit;
+    bool rect = uses_rectangle();
+    vec4 near = vec4(0.0);
+    vec4 far = vec4(0.0);
+    vec4 background = vec4(0.0);
+    vec2 radius = vec2(0.0);
+    float total = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        ivec2 q = 2 * p - 1 + ivec2(i & 3, i >> 2);
+        if (!inside(q, level_size(pc.pass_arg + 1)))
+            continue;
+        float weight = TENT[i & 3] * TENT[i >> 2];
+        total += weight;
+        background += weight * texelFetch(previous, q, 0);
+        if (!layers)
+            continue;
+        vec2 r = texelFetch(radii, q, 0).xy;
+        if (rect) {
+            far += weight * texelFetch(far_layer, q, 0);
+            radius.y += weight * r.y;
+        }
+        vec4 source = texelFetch(near_layer, q, 0);
+        if (source.a >= TINY) {
+            float nw = weight * (1.0 - near_stay(pc.pass_arg, r.x / source.a));
+            near += nw * source;
+            radius.x += nw * r.x;
+        }
+    }
+    imageStore(out_background, p, background / total);
+    if (layers) {
+        imageStore(out_near, p, near / total);
+        if (rect) {
+            imageStore(out_far, p, far / total);
+            imageStore(out_radii, p, vec4(radius / total, 0.0, 0.0));
+        } else {
+            // Preserve Far[pass_arg + 1] from far_bin(); copy its radius from temporary FarResult[pass_arg + 1] on slot 4.
+            float far_r = texelFetch(tiles, p, 0).x;
+            imageStore(out_radii, p, vec4(radius.x / total, far_r, 0.0, 0.0));
+        }
+    }
+}
+
+void build_tile(ivec2 p) {
+    vec2 tile = NO_NEAR;
+    for (int i = 0; i < 64; ++i) {
+        ivec2 q = 8 * p + ivec2(i & 7, i >> 3);
+        if (inside(q, level_size(1)))
+            tile = max(tile, texelFetch(radii, q, 0).zw);
+    }
+    float has_slight_far = 0.0;
+    if (!uses_rectangle()) {
+        int scale = int(pc.render_scale);
+        ivec2 base = 16 * p * scale;
+        int span = 16 * scale;
+        for (int y = 0; y < span && has_slight_far == 0.0; ++y) {
+            for (int x = 0; x < span; ++x) {
+                ivec2 pixel = base + ivec2(x, y);
+                if (!inside(pixel, pc.extent))
+                    continue;
+                float sr = signed_radius(pixel);
+                if (sr > 0.0 && sr < 3.5) {
+                    has_slight_far = 1.0;
+                    break;
+                }
+            }
+        }
+    }
+    imageStore(out_radii, p, vec4(tile, has_slight_far, 0.0));
+}
+
+// Covers the blur, the reductions and the cubic B-spline upsampling.
+float tile_reach(float radius) {
+    return max(radius + 5.0, 3.0 * radius);
+}
+
+void dilate(ivec2 p) {
+    ivec2 axis = pc.pass_arg == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    // Add the 1 before int(). NVIDIA drivers run a loop from -(1 + n) to 1 + n only twice.
+    int range = int(tile_reach(pc.radius_limit) / 16.0 + 1.0);
+    vec2 tile = NO_NEAR;
+    float slight_far = 0.0;
+    for (int k = -range; k <= range; ++k) {
+        ivec2 q = p + k * axis;
+        if (!inside(q, level_size(4)))
+            continue;
+        vec3 source = texelFetch(tiles, q, 0).xyz;
+        if (source.x > 0.0 && 16.0 * float(abs(k) - 1) <= tile_reach(source.x))
+            tile = max(tile, source.xy);
+        if (abs(k) <= 1)
+            slight_far = max(slight_far, source.z);
+    }
+    imageStore(out_radii, p, vec4(tile, slight_far, 0.0));
+}
+
+// Every source is gathered on the level that fits its own radius, at one-texel spacing.
+void gather_near(ivec2 p) {
+    int level = pc.pass_arg;
+    float texel = near_texel(level);
+    ivec2 size = level_size(level + 1);
+    vec2 tile = texelFetch(tiles, min(((2 * p + 1) << level) >> 4, level_size(4) - 1), 0).xy;
+    vec4 own = vec4(0.0);
+    if (tile.x >= (level == 0 ? 2.5 : 2.75 * texel) && (last_near_level(level) || -tile.y <= 7.0 * texel)) {
+        DiskKernel kernel = level == 0 ? DISK_NEAR_FINE : DISK_NEAR_COARSE;
+        float radius = 0.0;
+        for (int y = -7; y <= 7; ++y) {
+            for (int x = -7; x <= 7; ++x) {
+                ivec2 q = p + ivec2(x, y);
+                if (!inside(q, size) || (!uses_rectangle() && x * x + y * y >= 64))
+                    continue;
+                vec4 source = texelFetch(near_layer, q, 0);
+                if (source.a < TINY)
+                    continue;
+                float r = texelFetch(radii, q, 0).x / source.a;
+                float weight = near_stay(level, r) * footprint(r / texel, ivec2(x, y), kernel);
+                own += weight * source;
+                radius += weight * source.a * r;
+            }
+        }
+        if (own.a > 0.0)
+            own /= retained_mass(radius / own.a / texel, p, size, 1, 7, kernel);
+    }
+    // Coarser levels are nearer to the camera, so they go in front.
+    vec4 front = last_near_level(level)
+                     ? vec4(0.0)
+                     : read_level_bspline(previous, 0.5 * (vec2(p) + 0.5), 0, level_size(level + 2));
+    imageStore(out_near, p, under(front, own));
+}
+
+// Trilinear read next to the padding, where each level has its own last texel.
+vec4 read_edge(sampler2D image, vec2 position, float lod) {
+    int fine = int(lod);
+    float blend = lod - float(fine);
+    vec4 value = read_level(image, position / float(1 << fine), fine, level_size(1 + fine));
+    if (blend == 0.0)
+        return value;
+    return mix(value, read_level(image, position / float(2 << fine), fine + 1, level_size(2 + fine)), blend);
+}
+
+// Rectangle aperture-cell far gather (60-sample export path).
+vec4 far_taps_rect(ivec2 p, float receiver, float spacing, float lod) {
+    ivec2 size = level_size(1);
+    int fine = int(lod);
+    vec2 last_texel = min((vec2(level_size(1 + fine)) - 0.5) * float(1 << fine),
+                          (vec2(level_size(2 + fine)) - 0.5) * float(2 << fine));
+    vec4 sum = vec4(0.0);
+    for (int y = -5; y <= 5; ++y) {
+        for (int x = -5; x <= 5; ++x) {
+            vec2 q = vec2(p) + 0.5 + spacing * vec2(x, y);
+            if (any(lessThanEqual(q, vec2(0.0))) || any(greaterThanEqual(q, vec2(size))))
+                continue;
+            bool edge = any(greaterThan(q, last_texel));
+            vec2 uv = q / vec2(textureSize(far_layer, 0));
+            vec4 source = edge ? read_edge(far_layer, q, lod) : textureLod(far_layer, uv, lod);
+            float moment = (edge ? read_edge(radii, q, lod) : textureLod(radii, uv, lod)).y;
+            if (source.a < TINY)
+                continue;
+            float radius = far_radius(source.a, moment);
+            float ratio = 0.5 * radius / receiver;
+            float spread = min(ratio, 1.0) * receiver / spacing;
+            sum += smoothstep(0.1, 0.4, ratio) * footprint(spread, ivec2(x, y), DISK_FAR_FINE) * source;
+        }
+    }
+    return sum;
+}
+
+void gather_far(ivec2 p) {
+    int level = pc.pass_arg;
+    if (uses_rectangle()) {
+        if (level > 0)
+            return;
+        vec4 own = texelFetch(far_layer, p, 0);
+        if (own.a < TINY) {
+            imageStore(out_far, p, vec4(0.0));
+            return;
+        }
+        float radius = far_radius(own.a, texelFetch(radii, p, 0).y);
+        float receiver = 0.5 * radius;
+        int last = textureQueryLevels(far_layer) - 1;
+        vec4 sum = vec4(0.0);
+        // The spacing equals the texel of a level. Anything between would ripple, also over many renders.
+        float left = 1.0;
+        for (int l = 0; l <= last && left > 0.0; ++l) {
+            float spacing = float(1 << l);
+            float share = l == last ? left : left * (1.0 - smoothstep(5.0, 5.5, receiver / spacing));
+            if (share > 0.0)
+                sum += share * far_taps_rect(p, receiver, spacing, float(l));
+            left -= share;
+        }
+        imageStore(out_far, p, vec4(sum.a > 1e-4 ? sum.rgb / sum.a : own.rgb / own.a, radius));
+        return;
+    }
+
+    // CoC-stratified per-level far gather: every source is gathered on its own matched level at 1-texel spacing.
+    float texel = float(2 << level);
+    ivec2 size = level_size(level + 1);
+    DiskKernel kernel = level == 0 ? DISK_FAR_FINE : DISK_FAR_COARSE;
+    vec4 sum = vec4(0.0);
+    float r_accum = 0.0;
+    for (int y = -5; y <= 5; ++y) {
+        for (int x = -5; x <= 5; ++x) {
+            if (x * x + y * y >= 36)
+                continue;
+            ivec2 q = p + ivec2(x, y);
+            if (!inside(q, size))
+                continue;
+            vec4 source = texelFetch(far_layer, q, level);
+            if (source.a < 1.0 / 65536.0)
+                continue;
+            float r_tex = (texelFetch(radii, q, level).y / source.a) / texel;
+            float weight = disk(r_tex, length(vec2(x, y)), kernel);
+            sum += weight * source;
+            r_accum += weight * source.a * r_tex;
+        }
+    }
+    if (sum.a > 0.0)
+        sum /= retained_mass(r_accum / sum.a, p, size, 1, 5, kernel);
+    imageStore(out_far, p, sum);
+}
+
+void main() {
+    if (PASS == PASS_FAR_BIN) {
+        far_bin();
+        return;
+    }
+    const int output_level[6] = int[](1, 2, 4, 4, 1, 1);
+    int level = output_level[PASS] + (PASS == PASS_DOWN || PASS == PASS_NEAR || PASS == PASS_FAR ? pc.pass_arg : 0);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (!inside(p, level_size(level)))
+        return;
+    switch (PASS) {
+    case PASS_SETUP: setup(p); break;
+    case PASS_DOWN: down(p); break;
+    case PASS_TILES: build_tile(p); break;
+    case PASS_DILATE: dilate(p); break;
+    case PASS_NEAR: gather_near(p); break;
+    case PASS_FAR: gather_far(p); break;
+    }
+}

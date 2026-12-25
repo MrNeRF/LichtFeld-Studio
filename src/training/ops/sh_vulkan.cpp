@@ -207,11 +207,22 @@ namespace lfs::training {
 
         void block_runs(BackendState&, In sorted, Out unique, Out offsets, Out count) {
             const auto src = ref(sorted), ids = ref(unique), off = ref(offsets), cnt = ref(count);
-            Push push{vk::address(src), vk::address(ids), 0, vk::address(cnt), vk::address(off),
+            LFS_ASSERT_MSG(sorted.numel() <= UINT32_MAX, "Vulkan SH block run count exceeds 32-bit indexing");
+            const size_t chunks = (sorted.numel() + 255) / 256;
+            const Tensor chunk_runs = Tensor::empty({chunks}, core::Device::GPU, core::DataType::UInt32);
+            const auto scratch = ref(chunk_runs);
+            Push push{vk::address(src), vk::address(ids), vk::address(scratch), vk::address(cnt), vk::address(off),
                       0, 0, static_cast<uint32_t>(sorted.numel()), 0, 0, 0};
-            const std::array reads{src};
-            const std::array writes{ids, off, cnt};
-            launch(push, {0, 0, 0, 0, 0, 0, 3}, reads, writes, 1);
+            const std::array reads{src, scratch};
+            const std::array scratch_writes{scratch};
+            const std::array total_writes{scratch, cnt};
+            const std::array run_writes{ids, off};
+            constexpr Specialization spec{0, 0, 0, 0, 0, 0, 3};
+            launch(push, spec, reads, scratch_writes, groups(sorted.numel()));
+            push.padding = 1;
+            launch(push, spec, reads, total_writes, 1);
+            push.padding = 2;
+            launch(push, spec, reads, run_writes, groups(sorted.numel()));
         }
 
         void decode_range(In values, In bounds, Out canonical, const ShRangeParams& params) {
@@ -412,6 +423,7 @@ namespace lfs::training {
             .scatter_canonical = scatter_canonical,
             .fill_bytes = fill_bytes,
             .concatenate_into_arena = concatenate_into_arena,
+            .orders_queues = true,
         };
     } // namespace
 

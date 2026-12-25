@@ -7,6 +7,7 @@
 #include "core/tensor_backend.hpp"
 #include "core/tensor_upload.hpp"
 #include "point_cloud.hpp"
+#include "rendering/render_constants.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,9 +41,9 @@ namespace lfs::rendering {
             std::array<uint32_t, 2> extent{};
             std::array<uint32_t, 2> padding{};
         };
-        static_assert(sizeof(InlineDrawParameters) == 368);
+        static_assert(sizeof(InlineDrawParameters) == 400);
         static_assert(offsetof(InlineDrawParameters, point) == 96);
-        static_assert(offsetof(InlineDrawParameters, extent) == 352);
+        static_assert(offsetof(InlineDrawParameters, extent) == 384);
 
         lfs::Result<void> failure(std::string detail) {
             return lfs::Result<void>::failure(lfs::make_error({
@@ -221,7 +222,7 @@ namespace lfs::rendering {
         depth_draw.color = &s.depth_rgba;
         depth_draw.depth_compare = M::Compare::LessEqual;
         depth_draw.depth_write = false;
-        depth_draw.color_clear = {-1.0f, 0.0f, 0.0f, 0.0f};
+        depth_draw.color_clear = {EMPTY_VIEW_DEPTH, 0.0f, 0.0f, 0.0f};
         depth_draw.clear_depth = false;
         if (auto result = s.module->draw(depth_draw); !result)
             return result;

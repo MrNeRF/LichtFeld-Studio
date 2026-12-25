@@ -29,6 +29,11 @@ namespace lfs::vis {
         [[nodiscard]] virtual std::optional<ViewSettings> viewSettings(ViewId view) const = 0;
         // Returns false when the view does not exist.
         virtual bool editViewSettings(ViewId view, const std::function<void(ViewSettings&)>& edit) = 0;
+        // The same for a value that moves on its own, such as drifting haze: only the
+        // composition uses it, so the owner should not report a settings change.
+        virtual bool animateViewSettings(const ViewId view, const std::function<void(ViewSettings&)>& edit) {
+            return editViewSettings(view, edit);
+        }
     };
 
 } // namespace lfs::vis

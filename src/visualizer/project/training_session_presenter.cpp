@@ -187,7 +187,12 @@ namespace lfs::vis {
         return lfs::Status::failure(rejectStart("Training is not included in this build", lfs::ErrorCode::Unavailable));
     }
     lfs::Status TrainerManager::resumeTraining() { return preflightStartParameters(); }
-    lfs::Status TrainerManager::applyPendingParams() { return preflightStartParameters(); }
+    std::string TrainerManager::applyPendingParams() { return "Training is not included in this build"; }
+    lfs::Result<void> TrainerManager::preflightFreshStart() { return waitForInitialization(); }
+    std::shared_ptr<lfs::training::Trainer> TrainerManager::retainTrainerForProjectWrite() const { return nullptr; }
+    std::optional<bool> TrainerManager::resetFromCurrentDataset(const core::param::TrainingParameters&, PreparedTrainingReset&) {
+        return std::nullopt;
+    }
     lfs::Result<void> TrainerManager::waitForInitialization() {
         return lfs::Result<void>::failure(rejectStart("Training is not included in this build", lfs::ErrorCode::Unavailable));
     }
@@ -202,6 +207,7 @@ namespace lfs::vis {
     bool TrainerManager::isPausedAtCheckpointBaseline() const { return false; }
     bool TrainerManager::hasInitializedTrainer() const { return false; }
     bool TrainerManager::isDatasetEditable() const { return true; }
+    bool TrainerManager::isTemporalTraining() const { return false; }
     bool TrainerManager::canChangeStrategy(std::string_view) const { return true; }
     bool TrainerManager::rejectsIterationLimit(const std::size_t iterations) const {
         return isPaused() &&
@@ -218,5 +224,49 @@ namespace lfs::vis {
         return pending_dataset_params_;
     }
     void TrainerManager::applyRestoredCheckpointPresentation() {}
+    std::string TrainerManager::validateTemporalOptimizationEdit(const core::param::OptimizationParameters&) const { return {}; }
+    bool TrainerManager::isFixedTemporalProperty(std::string_view) const { return false; }
+    bool TrainerManager::isWaitingForFirstTrainingProgress() const { return false; }
+
+    // Without a trainer no run follows the parameters, so the schedule stays as the user set it.
+    TrainerManager::AutoScheduleSuspension::AutoScheduleSuspension(TrainerManager& manager, const bool defer_ready_publication)
+        : manager_(&manager), defer_ready_publication_(defer_ready_publication) {}
+    TrainerManager::AutoScheduleSuspension::AutoScheduleSuspension(AutoScheduleSuspension&& other) noexcept
+        : manager_(std::exchange(other.manager_, nullptr)),
+          defer_ready_publication_(std::exchange(other.defer_ready_publication_, false)) {}
+    TrainerManager::AutoScheduleSuspension& TrainerManager::AutoScheduleSuspension::operator=(AutoScheduleSuspension&& other) noexcept {
+        manager_ = std::exchange(other.manager_, nullptr);
+        defer_ready_publication_ = std::exchange(other.defer_ready_publication_, false);
+        return *this;
+    }
+    TrainerManager::AutoScheduleSuspension::~AutoScheduleSuspension() = default;
+    TrainerManager::AutoScheduleSuspension TrainerManager::suspendAutoScheduleReconciliation(const bool defer_ready_publication) {
+        return AutoScheduleSuspension(*this, defer_ready_publication);
+    }
+    TrainerManager::AutoScheduleResult TrainerManager::reconcileTrainingSchedule(bool) { return {}; }
+    TrainerManager::PreparedAutoSchedule TrainerManager::prepareTrainingScheduleForMask(
+        std::span<const core::Scene::CameraTrainingFlag>, bool) { return {}; }
+    TrainerManager::AutoScheduleResult TrainerManager::commitPreparedTrainingSchedule(PreparedAutoSchedule) { return {}; }
+    void TrainerManager::requestAutoScheduleReconciliation(bool) {}
+    std::string TrainerManager::autoScheduleUnresolvedError() const { return {}; }
+    TrainerManager::AutoScheduleResult TrainerManager::setAutoScheduleLocked(const bool locked, bool) {
+        auto_schedule_policy_.setLocked(locked);
+        return {.outcome = AutoSchedulePolicy::Outcome::Unchanged, .error = {}, .observable_state_changed = true};
+    }
+    bool TrainerManager::restoreAutoScheduleLocked(const bool locked) {
+        if (auto_schedule_policy_.locked() == locked)
+            return false;
+        auto_schedule_policy_.setLocked(locked);
+        return true;
+    }
+    TrainerManager::AutoScheduleResult TrainerManager::clearAutoScheduleManualOverrideAndReconcile() {
+        auto_schedule_policy_.clearStaticManualOverrideAndMarker();
+        return {};
+    }
+    TrainerManager::AutoScheduleResult TrainerManager::applyLegacyAutoScaleSteps(size_t, bool) { return {}; }
+    void TrainerManager::syncAutoScheduleMarkerToCurrentScene() {}
+    void TrainerManager::markAutoScheduleStaticManualOverride() { auto_schedule_policy_.setStaticManualOverride(true); }
+    void TrainerManager::preserveStaticScheduleOnReset() {}
+    void TrainerManager::clearAutoScheduleSession() { auto_schedule_policy_.clearSession(); }
 
 } // namespace lfs::vis

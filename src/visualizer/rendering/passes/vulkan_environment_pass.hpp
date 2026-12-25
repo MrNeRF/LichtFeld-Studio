@@ -6,11 +6,14 @@
 
 #include "core/export.hpp"
 #include "rendering/viewport_draw_types.hpp"
+#include "rendering/viewport_geometry.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <glm/glm.hpp>
 #include <memory>
+#include <vector>
 #include <vulkan/vulkan.h>
 
 namespace lfs::vis {

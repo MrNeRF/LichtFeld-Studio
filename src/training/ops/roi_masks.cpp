@@ -5,6 +5,7 @@
 #include "core/error.hpp"
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
+#include "program_portable.hpp"
 #include "roi_masks_program.hpp"
 #include <array>
 #include <cmath>
@@ -62,9 +63,6 @@ namespace lfs::training {
 
         const auto backend = gpu_backend_of(means).value_or(default_gpu_backend());
         const GpuBackendScope scope(backend);
-        auto loaded = GpuKernelModule::load(roi_masks_program_entries(), backend);
-        if (!loaded)
-            throw Exception(std::move(loaded).error());
         const glm::mat4& m = box.model_to_cropbox;
         const auto model = Tensor::from_vector({m[0][0], m[1][0], m[2][0], m[3][0],
                                                 m[0][1], m[1][1], m[2][1], m[3][1],
@@ -82,11 +80,7 @@ namespace lfs::training {
                                   Binding{40, &rejected, GpuKernelModule::Access::ReadWrite},
                                   Binding{48, has_in_roi ? &in_roi : nullptr, GpuKernelModule::Access::ReadWrite},
                                   Binding{56, has_polygon ? &polygon : nullptr}};
-        auto result = (*loaded)->dispatch({.function = "reject",
-                                           .arguments = {std::as_bytes(std::span(&p, 1)), bindings},
-                                           .groups = {uint32_t((n + 255) / 256), 1, 1},
-                                           .group = {256, 1, 1}});
-        if (!result)
-            throw Exception(std::move(result).error());
+        static constexpr portable::Program program(roi_masks_program_entries);
+        program.run("reject", means, std::as_bytes(std::span(&p, 1)), bindings, {uint32_t((n + 255) / 256), 1, 1});
     }
 } // namespace lfs::training

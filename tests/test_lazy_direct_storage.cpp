@@ -6,8 +6,10 @@
 #include "core/memory_pressure.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_backend.hpp"
 #include "cuda_backend_test.hpp"
 #include "lfs/training/vram_ledger.hpp"
+#include "training/optimizer/adam_optimizer.hpp"
 #include "training/strategies/strategy_utils.hpp"
 
 #include <cuda_runtime.h>
@@ -244,6 +246,23 @@ TEST_F(VramGrowthLimit, NoGrowthWhenOnlyTheReserveIsFree) {
     EXPECT_EQ(lfs::training::densification_vram_room()->capacity, splat.size());
 }
 
+// Room for later rows that already owns its memory is not paid for a second time when the model grows into it.
+TEST_F(VramGrowthLimit, RowsAllocatedAheadTakeNoRoom) {
+    for (const auto backend : {GpuBackend::CUDA, GpuBackend::Vulkan}) {
+        if (!gpu_backend_available(backend))
+            continue;
+        SCOPED_TRACE(gpu_backend_name(backend));
+        const GpuBackendScope scope(backend);
+        auto splat = make_splat(1000000);
+        lfs::training::initialize_gaussians(splat, 0);
+        const size_t before = lfs::training::vram_growth_limit(splat, nullptr);
+        ASSERT_GT(before, size_t{3000000});
+        splat.reserve_capacity(4000000);
+        const size_t after = lfs::training::vram_growth_limit(splat, nullptr);
+        EXPECT_NEAR(static_cast<double>(after), static_cast<double>(before), 1.0e6);
+    }
+}
+
 // The training tab shows the room as Gaussians and as VRAM above the safety
 // margins; VRAM another program takes leaves exactly that much less, with the
 // planned and with a measured refine peak.
@@ -336,12 +355,13 @@ TEST_F(VramGrowthLimit, PlansForTheMeasuredRefineTransient) {
 // A refine that fit only after pressure relief planned too little: growth
 // keeps more free from then on, as after a recovered forward OOM.
 TEST_F(VramGrowthLimit, RefineThatNeededReliefRaisesTheReserve) {
-    auto splat = make_splat(4000000);
+    auto splat = make_splat(100000);
     lfs::training::initialize_gaussians(splat, 0);
+    lfs::training::AdamOptimizer optimizer(splat, {});
     auto& pressure = lfs::core::MemoryPressureCoordinator::instance();
     const auto refine = [&](const bool short_of_vram) {
         {
-            const lfs::training::RefineVramWindow window(splat);
+            const lfs::training::RefineVramWindow window(splat, &optimizer);
             // The same transient in both refines keeps their plans equal, so
             // only the reserve can tell them apart.
             auto transient = Tensor::empty({size_t{512} * kMiB}, Device::CUDA, DataType::UInt8);
@@ -362,7 +382,7 @@ TEST_F(VramGrowthLimit, RefineThatNeededReliefRaisesTheReserve) {
             }
         }
         Tensor::trim_memory_pool();
-        return lfs::training::vram_growth_limit(splat, nullptr);
+        return lfs::training::vram_growth_limit(splat, &optimizer);
     };
     const size_t after_plain_refine = refine(false);
     const size_t after_relieved_refine = refine(true);
@@ -468,4 +488,35 @@ TEST_F(LazyDirectStorage, ReclaimKeepsLiveRowsInPartialFinalPage) {
     EXPECT_GE(tensor.committed_rows(), tensor.numel()) << "Reclaim unmapped live rows";
     tensor.fill_(1.0f);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+TEST(VramGrowth, FixedImageScratchDoesNotScaleWithSH1Rows) {
+    constexpr size_t rows = 480000;
+    constexpr size_t fixed = 3840ULL * 3840 * 76;
+    constexpr size_t variable = rows * 64;
+    using namespace lfs::training;
+    const FastGSPhaseMemory m{.rows = rows, .tile_bytes = fixed, .forward_scratch_bytes = variable};
+    const double cost = marginal_gaussian_bytes(rows, rows * 155, 0, m);
+    EXPECT_NEAR(cost, 254.2, 1e-6);
+    EXPECT_GT(1'000'000'000.0 / cost, 3'900'000);
+    EXPECT_EQ(marginal_gaussian_bytes(0, 1, 0, m), 0.0);
+}
+
+TEST(VramGrowth, PhasePeakCanSwitchAfterGrowth) {
+    using namespace lfs::training;
+    FastGSPhaseMemory m{.rows = 10, .tile_bytes = 100, .persistent_primitive_bytes = 50, .forward_scratch_bytes = 900, .retained_prefix_bytes = 200, .loss_scratch_bytes = 800, .backward_scratch_bytes = 300};
+    EXPECT_EQ(forecast_arena_bytes(m, 10), 1150);
+    EXPECT_EQ(forecast_arena_bytes(m, 20), 2000);
+    EXPECT_NEAR(marginal_gaussian_bytes(10, 0, 0, m, 10), 32 + 1.05 * 85, 1.e-6);
+    m.backward_scratch_bytes = 900;
+    EXPECT_EQ(forecast_arena_bytes(m, 20), 2400);
+
+    // Subsequent low-visibility or mixed-resolution frame must not underestimate growth.
+    FastGSPhaseEnvelope env;
+    env.record({.rows = 10, .tile_bytes = 310, .forward_scratch_bytes = 700});
+    env.record({.rows = 10, .tile_bytes = 129, .forward_scratch_bytes = 870});
+    EXPECT_GE(forecast_arena_bytes(env, 15) - forecast_arena_bytes(env, 10), 435.0 - 1e-6);
+    env.record({.rows = 10, .forward_scratch_bytes = 100});
+    EXPECT_GE(forecast_arena_bytes(env, 15), 1615.0 - 1e-6);
+    EXPECT_NEAR(marginal_gaussian_bytes(10, 0, 0, env, 5), 32 + 1.05 * 87, 1e-6);
 }

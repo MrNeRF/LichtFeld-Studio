@@ -9,6 +9,9 @@
 
 namespace lfs::core {
     CollisionSource captureCollisionSource(const SplatData& data, const glm::mat4& transform, size_t begin, size_t count) {
+        if (data.temporal_time_range.has_value())
+            throw collisionError("scene.temporal_operation_unavailable", "Collision generation needs a static splat",
+                                 ErrorCode::Unsupported);
         // Clones use the allocation/current queue; activations and deferred inputs
         // may use their home queues. Fence all of them, including partial LOD work.
         TensorCompletion fence;

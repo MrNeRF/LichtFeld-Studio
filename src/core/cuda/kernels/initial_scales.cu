@@ -4,11 +4,12 @@
 #include "core/assert.hpp"
 #include "core/cuda/initial_scales.hpp"
 #include "core/cuda/morton.cuh"
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda_allocation.hpp"
 #include "core/cuda_error.hpp"
+#include "core/device/flat_surfel.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include <algorithm>
-#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_select.cuh>
 #include <cuda_runtime.h>
 #include <limits>
@@ -202,6 +203,88 @@ namespace lfs::core::cuda {
             out[2] = log_scale;
         }
 
+        __global__ void mean_knn_kernel(const float4* __restrict__ points, const Box* __restrict__ boxes,
+                                        const uint32_t* __restrict__ order, const uint32_t n,
+                                        const uint32_t leaves, float* __restrict__ out_distances) {
+            const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+            if (t >= n)
+                return;
+            const float4 p = points[t];
+            // Four smallest squared distances, the point itself included, ascending.
+            float best[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
+            const auto consider = [&](const uint32_t row) {
+                const float d = point_distance(p, points[row]);
+                if (!(d < best[3]))
+                    return;
+                if (d < best[2]) {
+                    best[3] = best[2];
+                    if (d < best[1]) {
+                        best[2] = best[1];
+                        if (d < best[0]) {
+                            best[1] = best[0];
+                            best[0] = d;
+                        } else {
+                            best[1] = d;
+                        }
+                    } else {
+                        best[2] = d;
+                    }
+                } else {
+                    best[3] = d;
+                }
+            };
+            const uint32_t seed_begin = t > kSeedRadius ? t - kSeedRadius : 0;
+            const uint32_t seed_end = min(n, t + kSeedRadius + 1);
+            for (uint32_t row = seed_begin; row < seed_end; ++row)
+                consider(row);
+
+            uint32_t stack_nodes[32];
+            float stack_distances[32];
+            int top = 0;
+            stack_nodes[top] = 1;
+            stack_distances[top++] = 0.0f;
+            while (top > 0) {
+                --top;
+                const uint32_t node = stack_nodes[top];
+                if (!(stack_distances[top] < best[3]))
+                    continue;
+                if (node >= leaves) {
+                    const uint32_t begin = (node - leaves) * kLeafSize;
+                    const uint32_t end = min(n, begin + kLeafSize);
+                    for (uint32_t row = begin; row < end; ++row) {
+                        if (row < seed_begin || row >= seed_end)
+                            consider(row);
+                    }
+                    continue;
+                }
+                const uint32_t left = node * 2;
+                const float left_distance = box_distance(p, boxes[left]);
+                const float right_distance = box_distance(p, boxes[left + 1]);
+                const bool left_nearer = left_distance <= right_distance;
+                const float near_distance = left_nearer ? left_distance : right_distance;
+                const float far_distance = left_nearer ? right_distance : left_distance;
+                if (far_distance < best[3]) {
+                    stack_nodes[top] = left_nearer ? left + 1 : left;
+                    stack_distances[top++] = far_distance;
+                }
+                if (near_distance < best[3]) {
+                    stack_nodes[top] = left_nearer ? left : left + 1;
+                    stack_distances[top++] = near_distance;
+                }
+            }
+
+            float sum_dist = 0.0f;
+            int valid_neighbors = 0;
+            const uint32_t limit = min(n, 4u);
+            for (uint32_t j = 0; j < limit && valid_neighbors < 3; ++j) {
+                if (isfinite(best[j]) && best[j] > 1e-8f) {
+                    sum_dist += __fsqrt_rn(best[j]);
+                    ++valid_neighbors;
+                }
+            }
+            out_distances[order[t]] = valid_neighbors > 0 ? (sum_dist / static_cast<float>(valid_neighbors)) : 0.01f;
+        }
+
         struct FiniteAxes {
             bool complete = true;
             float grid_low[3]{};
@@ -233,8 +316,8 @@ namespace lfs::core::cuda {
                     return axes;
                 }
                 run_cub_operation<CubWorkspace>("cub::DeviceRadixSort::SortKeys", stream, [&](void* workspace, size_t& bytes) {
-                    return cub::DeviceRadixSort::SortKeys(workspace, bytes, finite.ptr<float>(), sorted.ptr<float>(),
-                                                          len, 0, 32, stream);
+                    return lfs::core::cuda::DeviceRadixSort::SortKeys(workspace, bytes, finite.ptr<float>(), sorted.ptr<float>(),
+                                                                      len, 0, 32, stream);
                 });
                 const auto size = static_cast<size_t>(len);
                 const auto quantile = [size](const float fraction) {
@@ -274,8 +357,8 @@ namespace lfs::core::cuda {
             morton_kernel<<<blocks_for(count), kThreads, 0, stream>>>(means, key_in, row_in, n, low, multiplier);
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "initial scale Morton keys");
             run_cub_operation<CubWorkspace>("cub::DeviceRadixSort::SortPairs", stream, [&](void* workspace, size_t& bytes) {
-                return cub::DeviceRadixSort::SortPairs(workspace, bytes, key_in, key_out, row_in, row_out,
-                                                       static_cast<int>(n), 0, 63, stream);
+                return lfs::core::cuda::DeviceRadixSort::SortPairs(workspace, bytes, key_in, key_out, row_in, row_out,
+                                                                   static_cast<int>(n), 0, 63, stream);
             });
             return order;
         }
@@ -333,6 +416,550 @@ namespace lfs::core::cuda {
         else
             scaling.zero_();
         nvtxRangePop();
+    }
+
+    void mean_knn_distances(const Tensor& means, Tensor& out_distances) {
+        LFS_ASSERT(means.device() == Device::CUDA && means.dtype() == DataType::Float32);
+        LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.is_contiguous());
+        LFS_ASSERT(out_distances.device() == Device::CUDA && out_distances.dtype() == DataType::Float32);
+        LFS_ASSERT(out_distances.ndim() == 1 && out_distances.size(0) == means.size(0) &&
+                   out_distances.is_contiguous());
+        const size_t count = means.size(0);
+        if (count <= 1) {
+            out_distances.fill_(0.01f);
+            return;
+        }
+        LFS_ASSERT_MSG(count <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                       "mean_knn_distances supports up to INT_MAX points");
+
+        nvtxRangePush("mean_knn_distances");
+        const cudaStream_t stream = out_distances.stream();
+        const CUDAStreamGuard stream_guard(stream);
+        means.sync_to_stream(stream);
+        const auto n = static_cast<uint32_t>(count);
+        const auto axes = finite_axes(means.ptr<float>(), n, stream);
+        if (!axes.complete) {
+            out_distances.fill_(0.01f);
+            nvtxRangePop();
+            return;
+        }
+
+        const auto order = morton_order(means.ptr<float>(), n, axes, stream);
+        const auto* const rows = reinterpret_cast<const uint32_t*>(order.ptr<int32_t>());
+        uint32_t leaves = 1;
+        while (leaves < (n + kLeafSize - 1) / kLeafSize)
+            leaves *= 2;
+        LFS_ASSERT(leaves <= kMaxLeaves);
+
+        auto points_storage = Tensor::empty({count * 4}, Device::CUDA);
+        auto boxes_storage = Tensor::empty({size_t{leaves} * 2 * sizeof(Box) / sizeof(float)}, Device::CUDA);
+        auto* const points = reinterpret_cast<float4*>(points_storage.ptr<float>());
+        auto* const boxes = reinterpret_cast<Box*>(boxes_storage.ptr<float>());
+
+        gather_kernel<<<blocks_for(count), kThreads, 0, stream>>>(means.ptr<float>(), rows, points, n);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "mean_knn gather");
+        leaf_boxes_kernel<<<blocks_for(leaves), kThreads, 0, stream>>>(points, boxes, n, leaves);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "mean_knn leaf boxes");
+        for (uint32_t first = leaves / 2; first > 0; first /= 2) {
+            parent_boxes_kernel<<<blocks_for(first), kThreads, 0, stream>>>(boxes, first);
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "mean_knn parent boxes");
+        }
+        mean_knn_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
+            points, boxes, rows, n, leaves, out_distances.ptr<float>());
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "mean_knn nearest neighbours");
+        nvtxRangePop();
+    }
+
+    namespace {
+
+        __global__ void knn_pca_normals_kernel(
+            const float4* __restrict__ points,
+            const Box* __restrict__ boxes,
+            const uint32_t* __restrict__ order,
+            const uint32_t n,
+            const uint32_t leaves,
+            float* __restrict__ out_normals,
+            float* __restrict__ out_planarity,
+            float* __restrict__ out_linearity,
+            float* __restrict__ out_major_axis) {
+            const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+            if (t >= n)
+                return;
+            constexpr int K = flat_surfel::kNeighbors;
+            const float4 p = points[t];
+            float best_d[K];
+            uint32_t best_row[K];
+            for (int k = 0; k < K; ++k) {
+                best_d[k] = INFINITY;
+                best_row[k] = t;
+            }
+            const auto consider = [&](const uint32_t row) {
+                const float d = point_distance(p, points[row]);
+                if (!(d < best_d[K - 1]))
+                    return;
+                int pos = K - 1;
+                while (pos > 0 && d < best_d[pos - 1]) {
+                    best_d[pos] = best_d[pos - 1];
+                    best_row[pos] = best_row[pos - 1];
+                    --pos;
+                }
+                best_d[pos] = d;
+                best_row[pos] = row;
+            };
+
+            const uint32_t seed_begin = t > kSeedRadius ? t - kSeedRadius : 0;
+            const uint32_t seed_end = min(n, t + kSeedRadius + 1);
+            for (uint32_t row = seed_begin; row < seed_end; ++row)
+                consider(row);
+
+            uint32_t stack_nodes[32];
+            float stack_distances[32];
+            int top = 0;
+            stack_nodes[top] = 1;
+            stack_distances[top++] = 0.0f;
+            while (top > 0) {
+                --top;
+                const uint32_t node = stack_nodes[top];
+                if (!(stack_distances[top] < best_d[K - 1]))
+                    continue;
+                if (node >= leaves) {
+                    const uint32_t begin = (node - leaves) * kLeafSize;
+                    const uint32_t end = min(n, begin + kLeafSize);
+                    for (uint32_t row = begin; row < end; ++row) {
+                        if (row < seed_begin || row >= seed_end)
+                            consider(row);
+                    }
+                    continue;
+                }
+                const uint32_t left = node * 2;
+                const float left_distance = box_distance(p, boxes[left]);
+                const float right_distance = box_distance(p, boxes[left + 1]);
+                const bool left_nearer = left_distance <= right_distance;
+                const float near_distance = left_nearer ? left_distance : right_distance;
+                const float far_distance = left_nearer ? right_distance : left_distance;
+                if (far_distance < best_d[K - 1]) {
+                    stack_nodes[top] = left_nearer ? left + 1 : left;
+                    stack_distances[top++] = far_distance;
+                }
+                if (near_distance < best_d[K - 1]) {
+                    stack_nodes[top] = left_nearer ? left : left + 1;
+                    stack_distances[top++] = near_distance;
+                }
+            }
+
+            const auto shape = flat_surfel::shape_from_neighbors(K, [&](const int k, float* xyz) {
+                if (!isfinite(best_d[k]))
+                    return false;
+                const float4 q = points[best_row[k]];
+                xyz[0] = q.x;
+                xyz[1] = q.y;
+                xyz[2] = q.z;
+                return true;
+            });
+            const size_t dst = static_cast<size_t>(order[t]);
+            float* out = out_normals + dst * 3;
+            out[0] = shape.normal[0];
+            out[1] = shape.normal[1];
+            out[2] = shape.normal[2];
+            if (out_planarity != nullptr) {
+                out_planarity[dst] = shape.planarity;
+            }
+            if (out_linearity != nullptr) {
+                out_linearity[dst] = shape.linearity;
+            }
+            if (out_major_axis != nullptr) {
+                float* mout = out_major_axis + dst * 3;
+                mout[0] = shape.major_axis[0];
+                mout[1] = shape.major_axis[1];
+                mout[2] = shape.major_axis[2];
+            }
+        }
+
+        __global__ void init_flat_surfels_kernel(
+            const float* __restrict__ normals,
+            const float* __restrict__ planarity,
+            const float* __restrict__ linearity,
+            const float* __restrict__ major_axis,
+            float* __restrict__ scaling,
+            float* __restrict__ rotation,
+            const uint32_t n,
+            const float log_tangent_mult,
+            const float log_flat_ratio,
+            const float min_log_scale) {
+            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= n)
+                return;
+
+            const size_t row = size_t{i} * 3;
+            flat_surfel::init_flat_surfel(
+                normals ? normals + row : nullptr, planarity ? planarity + i : nullptr, linearity ? linearity + i : nullptr,
+                major_axis ? major_axis + row : nullptr, scaling + row, rotation + size_t{i} * 4,
+                log_tangent_mult, log_flat_ratio, min_log_scale);
+        }
+
+        __global__ void enforce_flat_scales_kernel(
+            float* __restrict__ scaling,
+            const bool* __restrict__ frozen_mask,
+            const size_t frozen_size,
+            const bool* __restrict__ active_mask,
+            const size_t active_size,
+            const size_t n,
+            const float log_max_ratio,
+            const float min_log_scale) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= n)
+                return;
+            if (frozen_mask != nullptr && i < frozen_size && frozen_mask[i])
+                return;
+            if (active_mask != nullptr && (i >= active_size || !active_mask[i]))
+                return;
+
+            float* s = scaling + i * 3;
+            const float s0 = s[0];
+            const float s1 = s[1];
+            const float s2 = s[2];
+            if (!isfinite(s0) || !isfinite(s1) || !isfinite(s2))
+                return;
+
+            int min_ax = 0;
+            float s_min = s0;
+            float s_a = s1;
+            float s_b = s2;
+            if (s1 < s_min) {
+                min_ax = 1;
+                s_min = s1;
+                s_a = s0;
+                s_b = s2;
+            }
+            if (s2 < s_min) {
+                min_ax = 2;
+                s_min = s2;
+                s_a = s0;
+                s_b = s1;
+            }
+            const float s_mid = fminf(s_a, s_b);
+            const float cap = fmaxf(s_mid + log_max_ratio, min_log_scale);
+            if (s_min > cap) {
+                s[min_ax] = cap;
+            }
+        }
+
+        __global__ void sanitize_live_rotations_kernel(
+            float* __restrict__ rotation,
+            const bool* __restrict__ frozen_mask,
+            const size_t frozen_size,
+            const bool* __restrict__ deleted_mask,
+            const size_t deleted_size,
+            const size_t count) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= count)
+                return;
+            if (frozen_mask != nullptr && i < frozen_size && frozen_mask[i])
+                return;
+            if (deleted_mask != nullptr && i < deleted_size && deleted_mask[i])
+                return;
+
+            float* q = rotation + i * 4;
+            const float q0 = q[0];
+            const float q1 = q[1];
+            const float q2 = q[2];
+            const float q3 = q[3];
+            const float qmax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+            if (!isfinite(q0) || !isfinite(q1) || !isfinite(q2) || !isfinite(q3) || qmax <= 1e-6f) {
+                q[0] = 1.0f;
+                q[1] = 0.0f;
+                q[2] = 0.0f;
+                q[3] = 0.0f;
+                return;
+            }
+            if (qmax > 4.0f || qmax < 0.25f) {
+                const float inv_max = 1.0f / qmax;
+                const float s0 = q0 * inv_max;
+                const float s1 = q1 * inv_max;
+                const float s2 = q2 * inv_max;
+                const float s3 = q3 * inv_max;
+                const float inv_norm = rsqrtf(fmaxf(s0 * s0 + s1 * s1 + s2 * s2 + s3 * s3, 1e-12f));
+                q[0] = s0 * inv_norm;
+                q[1] = s1 * inv_norm;
+                q[2] = s2 * inv_norm;
+                q[3] = s3 * inv_norm;
+            }
+        }
+
+    } // namespace
+
+    void estimate_knn_normals(
+        const Tensor& means,
+        Tensor& out_normals,
+        Tensor* out_planarity,
+        Tensor* out_linearity,
+        Tensor* out_major_axis) {
+        LFS_ASSERT(means.device() == Device::CUDA && means.dtype() == DataType::Float32);
+        LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.is_contiguous());
+        LFS_ASSERT(out_normals.device() == Device::CUDA && out_normals.dtype() == DataType::Float32);
+        LFS_ASSERT(out_normals.ndim() == 2 && out_normals.size(0) == means.size(0) &&
+                   out_normals.size(1) == 3 && out_normals.is_contiguous());
+        float* planarity_ptr = nullptr;
+        if (out_planarity != nullptr) {
+            LFS_ASSERT(out_planarity->device() == Device::CUDA && out_planarity->dtype() == DataType::Float32);
+            LFS_ASSERT(out_planarity->ndim() == 1 && out_planarity->size(0) == means.size(0) &&
+                       out_planarity->is_contiguous());
+            planarity_ptr = out_planarity->ptr<float>();
+        }
+        float* linearity_ptr = nullptr;
+        if (out_linearity != nullptr) {
+            LFS_ASSERT(out_linearity->device() == Device::CUDA && out_linearity->dtype() == DataType::Float32);
+            LFS_ASSERT(out_linearity->ndim() == 1 && out_linearity->size(0) == means.size(0) &&
+                       out_linearity->is_contiguous());
+            linearity_ptr = out_linearity->ptr<float>();
+        }
+        float* major_axis_ptr = nullptr;
+        if (out_major_axis != nullptr) {
+            LFS_ASSERT(out_major_axis->device() == Device::CUDA && out_major_axis->dtype() == DataType::Float32);
+            LFS_ASSERT(out_major_axis->ndim() == 2 && out_major_axis->size(0) == means.size(0) &&
+                       out_major_axis->size(1) == 3 && out_major_axis->is_contiguous());
+            major_axis_ptr = out_major_axis->ptr<float>();
+        }
+        const size_t count = means.size(0);
+        if (count < 3) {
+            out_normals.zero_();
+            if (count > 0)
+                out_normals.slice(1, 1, 2).fill_(1.0f);
+            if (out_planarity != nullptr)
+                out_planarity->zero_();
+            if (out_linearity != nullptr)
+                out_linearity->zero_();
+            if (out_major_axis != nullptr) {
+                out_major_axis->zero_();
+                if (count > 0)
+                    out_major_axis->slice(1, 2, 3).fill_(1.0f);
+            }
+            return;
+        }
+        LFS_ASSERT_MSG(count <= static_cast<size_t>(std::numeric_limits<int>::max()),
+                       "estimate_knn_normals supports up to INT_MAX points");
+
+        nvtxRangePush("estimate_knn_normals");
+        const cudaStream_t stream = out_normals.stream();
+        const CUDAStreamGuard stream_guard(stream);
+        means.sync_to_stream(stream);
+        if (out_planarity != nullptr)
+            out_planarity->set_stream(stream);
+        if (out_linearity != nullptr)
+            out_linearity->set_stream(stream);
+        if (out_major_axis != nullptr)
+            out_major_axis->set_stream(stream);
+        const auto n = static_cast<uint32_t>(count);
+        const auto axes = finite_axes(means.ptr<float>(), n, stream);
+        if (!axes.complete) {
+            out_normals.zero_();
+            out_normals.slice(1, 1, 2).fill_(1.0f);
+            if (out_planarity != nullptr)
+                out_planarity->zero_();
+            if (out_linearity != nullptr)
+                out_linearity->zero_();
+            if (out_major_axis != nullptr) {
+                out_major_axis->zero_();
+                out_major_axis->slice(1, 2, 3).fill_(1.0f);
+            }
+            nvtxRangePop();
+            return;
+        }
+
+        const auto order = morton_order(means.ptr<float>(), n, axes, stream);
+        const auto* const rows = reinterpret_cast<const uint32_t*>(order.ptr<int32_t>());
+        uint32_t leaves = 1;
+        while (leaves < (n + kLeafSize - 1) / kLeafSize)
+            leaves *= 2;
+        LFS_ASSERT(leaves <= kMaxLeaves);
+
+        auto points_storage = Tensor::empty({count * 4}, Device::CUDA);
+        auto boxes_storage = Tensor::empty({size_t{leaves} * 2 * sizeof(Box) / sizeof(float)}, Device::CUDA);
+        auto* const points = reinterpret_cast<float4*>(points_storage.ptr<float>());
+        auto* const boxes = reinterpret_cast<Box*>(boxes_storage.ptr<float>());
+
+        gather_kernel<<<blocks_for(count), kThreads, 0, stream>>>(means.ptr<float>(), rows, points, n);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "knn normals gather");
+        leaf_boxes_kernel<<<blocks_for(leaves), kThreads, 0, stream>>>(points, boxes, n, leaves);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "knn normals leaf boxes");
+        for (uint32_t first = leaves / 2; first > 0; first /= 2) {
+            parent_boxes_kernel<<<blocks_for(first), kThreads, 0, stream>>>(boxes, first);
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "knn normals parent boxes");
+        }
+        knn_pca_normals_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
+            points, boxes, rows, n, leaves, out_normals.ptr<float>(), planarity_ptr, linearity_ptr, major_axis_ptr);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "knn pca normals");
+        nvtxRangePop();
+    }
+
+    void init_flat_surfel_rotations_and_scales(
+        const Tensor& means,
+        const Tensor& normals,
+        Tensor& scaling,
+        Tensor& rotation,
+        const float flat_ratio,
+        const float tangent_scale_mult,
+        const float min_scale,
+        const bool geometry_adaptive) {
+        LFS_ASSERT(scaling.device() == Device::CUDA && scaling.dtype() == DataType::Float32);
+        LFS_ASSERT(scaling.ndim() == 2 && scaling.size(1) == 3 && scaling.is_contiguous());
+        LFS_ASSERT(rotation.device() == Device::CUDA && rotation.dtype() == DataType::Float32);
+        LFS_ASSERT(rotation.ndim() == 2 && rotation.size(0) == scaling.size(0) &&
+                   rotation.size(1) == 4 && rotation.is_contiguous());
+        const size_t count = scaling.size(0);
+        if (count == 0)
+            return;
+
+        nvtxRangePush("init_flat_surfel_rotations_and_scales");
+        const cudaStream_t stream = scaling.stream();
+        const CUDAStreamGuard stream_guard(stream);
+        rotation.sync_to_stream(stream);
+
+        const bool has_valid_means =
+            means.is_valid() && means.ndim() == 2 && means.size(0) == count && means.size(1) == 3;
+        const bool has_supplied_normals =
+            normals.is_valid() && normals.ndim() == 2 && normals.size(0) == count && normals.size(1) == 3;
+        const bool run_adaptive = geometry_adaptive && has_valid_means && count >= 32;
+
+        Tensor resolved_normals;
+        Tensor pca_planarity;
+        Tensor pca_linearity;
+        Tensor pca_major_axis;
+        if (has_supplied_normals) {
+            resolved_normals = (normals.device() == Device::CUDA && normals.dtype() == DataType::Float32)
+                                   ? (normals.is_contiguous() ? normals : normals.contiguous())
+                                   : normals.to(DataType::Float32).cuda().contiguous();
+            resolved_normals.sync_to_stream(stream);
+        }
+        if (run_adaptive || (!has_supplied_normals && has_valid_means && count >= 3)) {
+            Tensor means_cuda = (means.device() == Device::CUDA && means.dtype() == DataType::Float32)
+                                    ? (means.is_contiguous() ? means : means.contiguous())
+                                    : means.to(DataType::Float32).cuda().contiguous();
+            Tensor pca_normals = Tensor::empty({count, 3}, Device::CUDA, DataType::Float32);
+            pca_normals.set_stream(stream);
+            if (run_adaptive) {
+                pca_planarity = Tensor::empty({count}, Device::CUDA, DataType::Float32);
+                pca_linearity = Tensor::empty({count}, Device::CUDA, DataType::Float32);
+                pca_major_axis = Tensor::empty({count, 3}, Device::CUDA, DataType::Float32);
+                pca_planarity.set_stream(stream);
+                pca_linearity.set_stream(stream);
+                pca_major_axis.set_stream(stream);
+                estimate_knn_normals(means_cuda, pca_normals, &pca_planarity, &pca_linearity, &pca_major_axis);
+            } else {
+                estimate_knn_normals(means_cuda, pca_normals);
+            }
+            if (!has_supplied_normals) {
+                resolved_normals = std::move(pca_normals);
+            }
+        }
+
+        const float clamped_ratio = std::clamp(flat_ratio, 1e-4f, 1.0f);
+        const float clamped_mult = std::clamp(tangent_scale_mult, 0.05f, 10.0f);
+        const float clamped_min = std::max(min_scale, 1e-6f);
+        init_flat_surfels_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
+            resolved_normals.is_valid() ? resolved_normals.ptr<float>() : nullptr,
+            pca_planarity.is_valid() ? pca_planarity.ptr<float>() : nullptr,
+            pca_linearity.is_valid() ? pca_linearity.ptr<float>() : nullptr,
+            pca_major_axis.is_valid() ? pca_major_axis.ptr<float>() : nullptr,
+            scaling.ptr<float>(),
+            rotation.ptr<float>(),
+            static_cast<uint32_t>(count),
+            std::log(clamped_mult),
+            std::log(clamped_ratio),
+            std::log(clamped_min));
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "init flat surfels");
+        nvtxRangePop();
+    }
+
+    void enforce_flat_scales(
+        Tensor& scaling,
+        const Tensor& frozen_mask,
+        const float max_flatness_ratio,
+        const float min_log_scale,
+        const Tensor& active_mask) {
+        if (!(max_flatness_ratio > 0.0f && max_flatness_ratio < 1.0f))
+            return;
+        if (!scaling.is_valid() || scaling.ndim() != 2 || scaling.size(1) != 3)
+            return;
+        const size_t count = scaling.size(0);
+        if (count == 0)
+            return;
+        LFS_ASSERT(scaling.device() == Device::CUDA && scaling.dtype() == DataType::Float32 && scaling.is_contiguous());
+
+        const cudaStream_t stream = scaling.stream();
+        const CUDAStreamGuard stream_guard(stream);
+        const bool* frozen_ptr = nullptr;
+        size_t frozen_size = 0;
+        if (frozen_mask.is_valid() && frozen_mask.numel() > 0) {
+            LFS_ASSERT(frozen_mask.device() == Device::CUDA && frozen_mask.dtype() == DataType::Bool &&
+                       frozen_mask.is_contiguous());
+            frozen_mask.sync_to_stream(stream);
+            frozen_ptr = frozen_mask.ptr<bool>();
+            frozen_size = frozen_mask.numel();
+        }
+        const bool* active_ptr = nullptr;
+        size_t active_size = 0;
+        if (active_mask.is_valid() && active_mask.numel() > 0) {
+            LFS_ASSERT(active_mask.device() == Device::CUDA && active_mask.dtype() == DataType::Bool &&
+                       active_mask.is_contiguous());
+            active_mask.sync_to_stream(stream);
+            active_ptr = active_mask.ptr<bool>();
+            active_size = active_mask.numel();
+        }
+
+        enforce_flat_scales_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
+            scaling.ptr<float>(),
+            frozen_ptr,
+            frozen_size,
+            active_ptr,
+            active_size,
+            count,
+            std::log(max_flatness_ratio),
+            min_log_scale);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "enforce flat scales");
+    }
+
+    void sanitize_live_rotations(
+        Tensor& rotation,
+        const Tensor& frozen_mask,
+        const Tensor& deleted_mask) {
+        if (!rotation.is_valid() || rotation.ndim() != 2 || rotation.size(1) != 4)
+            return;
+        const size_t count = rotation.size(0);
+        if (count == 0)
+            return;
+        LFS_ASSERT(rotation.device() == Device::CUDA && rotation.dtype() == DataType::Float32 &&
+                   rotation.is_contiguous());
+
+        const cudaStream_t stream = getCurrentCUDAStream();
+        rotation.sync_to_stream(stream);
+        const bool* frozen_ptr = nullptr;
+        size_t frozen_size = 0;
+        if (frozen_mask.is_valid() && frozen_mask.numel() > 0) {
+            LFS_ASSERT(frozen_mask.device() == Device::CUDA && frozen_mask.dtype() == DataType::Bool &&
+                       frozen_mask.is_contiguous());
+            frozen_mask.sync_to_stream(stream);
+            frozen_ptr = frozen_mask.ptr<bool>();
+            frozen_size = frozen_mask.numel();
+        }
+        const bool* deleted_ptr = nullptr;
+        size_t deleted_size = 0;
+        if (deleted_mask.is_valid() && deleted_mask.numel() > 0) {
+            LFS_ASSERT(deleted_mask.device() == Device::CUDA && deleted_mask.dtype() == DataType::Bool &&
+                       deleted_mask.is_contiguous());
+            deleted_mask.sync_to_stream(stream);
+            deleted_ptr = deleted_mask.ptr<bool>();
+            deleted_size = deleted_mask.numel();
+        }
+
+        sanitize_live_rotations_kernel<<<blocks_for(count), kThreads, 0, stream>>>(
+            rotation.ptr<float>(),
+            frozen_ptr,
+            frozen_size,
+            deleted_ptr,
+            deleted_size,
+            count);
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "sanitize live rotations");
     }
 
 } // namespace lfs::core::cuda

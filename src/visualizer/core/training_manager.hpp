@@ -14,6 +14,7 @@
 #include "core/splat_exportable_storage.hpp"
 #include "io/session_chapters.hpp"
 #include "lfs/training/vram_ledger.hpp"
+#include "training/auto_schedule_policy.hpp"
 #include "training/training_cropbox_mask.hpp"
 #if LFS_BUILD_TRAINER
 #include "training/trainer.hpp"
@@ -58,6 +59,7 @@ namespace lfs::vis {
 
     // Forward declarations
     class VisualizerImpl;
+    struct PreparedTrainingReset;
     class ParameterManager;
     class GraphicsExternalTensorStorage;
     class VisualizerImplResetTest_ForceExitWhileStoppingArmsWatcher_Test;
@@ -66,9 +68,13 @@ namespace lfs::vis {
     class VisualizerImplResetTest_SaveWhileStoppingStillBlocksUntilSnapshotPublished_Test;
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+    class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
+    class VisualizerImplResetTest_EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining_Test;
 
     class LFS_VIS_API TrainerManager {
         friend class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
+        friend class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
+        friend class VisualizerImplResetTest_EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining_Test;
 
     public:
         // Legacy State enum for backwards compatibility
@@ -89,16 +95,22 @@ namespace lfs::vis {
         // Setup and teardown
 #if LFS_BUILD_TRAINER
         void setTrainer(std::unique_ptr<lfs::training::Trainer> trainer);
-        void setTrainerFromCheckpoint(std::unique_ptr<lfs::training::Trainer> trainer, int checkpoint_iteration);
+        void setTrainerFromCheckpoint(std::shared_ptr<lfs::training::Trainer> trainer, int checkpoint_iteration);
 #endif
         [[nodiscard]] bool clearTrainer();
+        [[nodiscard]] std::shared_ptr<lfs::training::Trainer> retainTrainerForProjectWrite() const;
+        // No value when the current trainer has no scene source it can reset in place.
+        [[nodiscard]] std::optional<bool> resetFromCurrentDataset(const core::param::TrainingParameters& params, PreparedTrainingReset& reset);
         bool hasTrainer() const;
+        [[nodiscard]] bool isTemporalTraining() const;
         [[nodiscard]] std::uint64_t trainerGeneration() const {
             return trainer_generation_.load(std::memory_order_acquire);
         }
         [[nodiscard]] bool isDatasetEditable() const;
         [[nodiscard]] bool canChangeStrategy(std::string_view strategy) const;
         [[nodiscard]] bool rejectsIterationLimit(std::size_t iterations) const;
+        [[nodiscard]] std::string validateTemporalOptimizationEdit(const core::param::OptimizationParameters& candidate) const;
+        [[nodiscard]] bool isFixedTemporalProperty(std::string_view property) const;
         [[nodiscard]] bool canChangeProperty(const core::prop::PropertyMeta& meta,
                                              const std::any& current_value,
                                              const std::any& new_value) const;
@@ -128,6 +140,7 @@ namespace lfs::vis {
         preflightStartParameters();
         [[nodiscard]] lfs::Error
         rejectStart(std::string message, lfs::ErrorCode code);
+        [[nodiscard]] lfs::Result<void> preflightFreshStart();
         // Wait for the off-thread initialization phase. Callers must not be the
         // viewer thread; the GUI start path intentionally returns in Starting.
         [[nodiscard]] lfs::Result<void> waitForInitialization();
@@ -149,7 +162,52 @@ namespace lfs::vis {
         [[nodiscard]] const TrainingStateMachine& getStateMachine() const { return state_machine_; }
         [[nodiscard]] bool canPerform(TrainingAction action) const;
         [[nodiscard]] std::string_view getActionBlockedReason(TrainingAction action) const;
-        [[nodiscard]] std::string_view getResourceBlockedReason() const;
+        [[nodiscard]] std::string_view getResourceBlockedReason(TrainingAction action) const;
+
+        using AutoScheduleResult = AutoSchedulePolicy::Result;
+        using PreparedAutoSchedule = AutoSchedulePolicy::Prepared;
+        [[nodiscard]] AutoScheduleResult reconcileTrainingSchedule(bool surface_failure = true);
+        [[nodiscard]] PreparedAutoSchedule prepareTrainingScheduleForMask(
+            std::span<const core::Scene::CameraTrainingFlag> mask, bool mask_will_change);
+        [[nodiscard]] AutoScheduleResult commitPreparedTrainingSchedule(PreparedAutoSchedule prepared);
+        void requestAutoScheduleReconciliation(bool defer = false);
+        [[nodiscard]] bool autoScheduleLocked() const { return auto_schedule_policy_.locked(); }
+        [[nodiscard]] bool autoScheduleStaticManualOverride() const {
+            return auto_schedule_policy_.staticManualOverride();
+        }
+        [[nodiscard]] std::string autoScheduleUnresolvedError() const;
+        [[nodiscard]] std::uint64_t autoScheduleGeneration() const {
+            return auto_schedule_policy_.generation();
+        }
+        [[nodiscard]] AutoScheduleResult setAutoScheduleLocked(bool locked, bool resume_manual = false);
+        [[nodiscard]] bool restoreAutoScheduleLocked(bool locked);
+        [[nodiscard]] AutoScheduleResult clearAutoScheduleManualOverrideAndReconcile();
+        [[nodiscard]] AutoScheduleResult applyLegacyAutoScaleSteps(size_t image_count, bool resume_manual = false);
+        void syncAutoScheduleMarkerToCurrentScene();
+        void markAutoScheduleStaticManualOverride();
+        // A Reset of a stored static project keeps the saved schedule when it differs
+        // from the automatic one. Call after the trainer binds its dataset and before
+        // deferred Ready publication reconciles the schedule.
+        void preserveStaticScheduleOnReset();
+        void clearAutoScheduleSession();
+
+        class AutoScheduleSuspension {
+        public:
+            AutoScheduleSuspension() = default;
+            explicit AutoScheduleSuspension(TrainerManager& manager, bool defer_ready_publication = false);
+            AutoScheduleSuspension(const AutoScheduleSuspension&) = delete;
+            AutoScheduleSuspension& operator=(const AutoScheduleSuspension&) = delete;
+            AutoScheduleSuspension(AutoScheduleSuspension&& other) noexcept;
+            AutoScheduleSuspension& operator=(AutoScheduleSuspension&& other) noexcept;
+            ~AutoScheduleSuspension();
+
+        private:
+            TrainerManager* manager_ = nullptr;
+            bool defer_ready_publication_ = false;
+        };
+
+        [[nodiscard]] AutoScheduleSuspension suspendAutoScheduleReconciliation(
+            bool defer_ready_publication = false);
 
         // State queries (delegate to the state machine). getState() overlays
         // a stored, not-yet-hydrated project session as Paused or Finished.
@@ -178,11 +236,17 @@ namespace lfs::vis {
             return isCompletionPending() && !isTrainingActive();
         }
         [[nodiscard]] bool isPausedAtCheckpointBaseline() const;
+        // A stored checkpoint paused before any step ran here: hydrated at its baseline, or
+        // presented without a trainer. Releasing it needs no stop.
+        [[nodiscard]] bool isPausedBeforeFirstStep() const {
+            return isPausedAtCheckpointBaseline() || (!trainer_ && isPaused());
+        }
         [[nodiscard]] std::optional<int> checkpointBaselineIteration() const {
             return checkpoint_baseline_iteration_;
         }
 
         // Progress information - directly query trainer
+        [[nodiscard]] bool isWaitingForFirstTrainingProgress() const;
         int getCurrentIteration() const;
         float getCurrentLoss() const;
         int getTotalIterations() const;
@@ -221,6 +285,8 @@ namespace lfs::vis {
         void restoreProjectMetrics(
             const lfs::io::project::MetricsChapter& metrics);
         void clearRestoredProjectMetrics();
+        // Loss and evaluation history belong to the run that recorded them.
+        void clearMetricHistory();
         void publishStoredSessionPresentation();
 
         // Access to trainer (for rendering, etc.)
@@ -259,6 +325,11 @@ namespace lfs::vis {
             bool include_ssim,
             const lfs::training::CameraMetricsAppearanceConfig& appearance) const;
         [[nodiscard]] bool hasInitializedTrainer() const;
+        // True for the whole life of a trainer that was initialized with pose refinement.
+        // Later edits of the parameter do not stop the refinement from moving cameras.
+        [[nodiscard]] bool isPoseOptimizationActive() const noexcept {
+            return active_run_pose_opt_.load(std::memory_order_acquire);
+        }
 
         // Pending parameters (editable in Ready state, applied on start)
         lfs::core::param::OptimizationParameters& getEditableOptParams() { return pending_opt_params_; }
@@ -267,16 +338,32 @@ namespace lfs::vis {
         const lfs::core::param::DatasetConfig& getEditableDatasetParams() const;
         [[nodiscard]] lfs::core::param::TrainingParameters getEditableTrainingParams(
             const ParameterManager& parameter_manager) const;
-        void importTrainingParams(
-            const lfs::core::param::TrainingParameters& params,
-            ParameterManager& parameter_manager);
-        [[nodiscard]] lfs::Status applyPendingParams();
+        [[nodiscard]] lfs::core::param::TrainingParameters pendingTrainingParams(const lfs::core::param::TrainingParameters& previous_params) const;
+        // Empty when the parameters were applied, else why they were refused.
+        [[nodiscard]] std::string applyPendingParams();
 
     private:
         // Rejection message when the training model node streams its splats.
         [[nodiscard]] std::optional<std::string> streamedTrainingModelReason() const;
 
+        [[nodiscard]] AutoScheduleResult executeAutoSchedule(
+            ParameterManager& parameters,
+            const AutoSchedulePolicy::PrepareOptions& options);
+        friend class SceneManager;
+        struct PreparedTrainer {
+            explicit PreparedTrainer(std::shared_ptr<lfs::training::Trainer> replacement);
+            std::shared_ptr<lfs::training::Trainer> trainer;
+            core::param::OptimizationParameters optimization;
+            core::param::DatasetConfig dataset;
+            bool default_mask = false;
+            bool default_mask_from_camera_masks = false;
+            PreparedTrainingReset* reset = nullptr;
+            void bindParameters() const;
+        };
+        [[nodiscard]] bool retireTrainer(PreparedTrainer* replacement, bool restore_training_poses = false);
+        void installTrainer(PreparedTrainer prepared);
         void notifyUnusedCameraMasks();
+        void notifySkysphereNotice();
 
         struct TrainingCompletionData {
             int iteration = 0;
@@ -301,6 +388,8 @@ namespace lfs::vis {
         // Training initialization and execution thread functions
         void trainingInitializationThreadFunc(std::stop_token stop_token);
         void trainingThreadFunc(std::stop_token stop_token);
+        // After a completed run, on the training thread, with the viewer keeping the main splat.
+        [[nodiscard]] lfs::Status refitSessionColors(std::stop_token stop_token);
         [[nodiscard]] lfs::Result<void>
         initializeTrainingOnWorker(std::stop_token stop_token);
         void runOnSceneOwnerThread(std::function<void()> run, std::function<void()> cancel);
@@ -315,6 +404,25 @@ namespace lfs::vis {
                                     const std::optional<lfs::Error>& typed_error = std::nullopt);
         void setupEventHandlers();
         void setupStateMachineCallbacks();
+        [[nodiscard]] AutoSchedulePolicy::PrepareOptions autoSchedulePrepareOptions(
+            std::span<const core::Scene::CameraTrainingFlag> mask, bool mask_will_change,
+            bool resume_manual = false, bool force = false) const;
+        void finishAutoScheduleSuspension(bool defer_ready_publication);
+        void finalizeReadyPublication();
+        void publishReadySchedulePresentation();
+        void publishAutoScheduleResult(const AutoScheduleResult& result, bool surface_failure);
+        [[nodiscard]] bool currentManualScheduleValid() const;
+        bool revalidateObsoleteAutoScheduleError();
+
+        struct PendingFreshStartSnapshot {
+            lfs::core::param::TrainingParameters params;
+            std::vector<std::shared_ptr<core::Camera>> eligible_cameras;
+            bool refresh_evaluation_split = false;
+        };
+        [[nodiscard]] lfs::Result<PendingFreshStartSnapshot> validateAndCaptureFreshStart();
+        [[nodiscard]] lfs::Result<void> validateFreshStartSnapshot(
+            const PendingFreshStartSnapshot& snapshot) const;
+        [[nodiscard]] std::optional<int> pendingFreshStartTotalIterations() const;
 
         [[nodiscard]] lfs::Result<lfs::core::SplatTensorAllocator> createTrainingSplatTensorAllocator(
             const lfs::core::param::TrainingParameters& params,
@@ -337,7 +445,9 @@ namespace lfs::vis {
 
         // Member variables
 #if LFS_BUILD_TRAINER
-        std::unique_ptr<lfs::training::Trainer> trainer_;
+        std::shared_ptr<lfs::training::Trainer> trainer_;
+        struct ResetSeed;
+        std::unique_ptr<ResetSeed> reset_seed_;
 #else
         static constexpr lfs::training::Trainer* trainer_ = nullptr;
 #endif
@@ -372,11 +482,18 @@ namespace lfs::vis {
 
         // State machine (single source of truth for state)
         TrainingStateMachine state_machine_;
+        AutoSchedulePolicy auto_schedule_policy_;
+        std::uint32_t ready_publication_defer_depth_ = 0;
+        bool deferred_ready_publication_ = false;
+        bool finalizing_ready_publication_ = false;
+        mutable std::mutex pending_fresh_start_mutex_;
+        std::optional<PendingFreshStartSnapshot> pending_fresh_start_;
         std::string last_error_;
         core::ErrorLatch last_training_error_;
         mutable std::mutex state_mutex_;
         mutable std::mutex trainer_lifetime_mutex_;
         std::atomic<std::uint64_t> trainer_generation_{0};
+        std::atomic<bool> active_run_pose_opt_{false};
 
         // Synchronization
         std::condition_variable completion_cv_;

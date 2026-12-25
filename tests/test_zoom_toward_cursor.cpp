@@ -336,7 +336,7 @@ namespace lfs::vis {
         RenderingManager rendering(screens);
         configureOrthographic(rendering, screens.activeView());
         rendering.editViewSettings(screens.activeView(), [](ViewSettings& settings) {
-            settings.split_view_mode = SplitViewMode::PLYComparison;
+            settings.split_view_mode = SplitViewMode::NodeComparison;
         });
         const auto eye = viewport.camera.t;
 

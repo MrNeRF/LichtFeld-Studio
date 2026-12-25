@@ -119,6 +119,7 @@ int lfs_hip_warp_rgb(LfsHipContext* context, LfsHipView input, uint32_t dtype,
         }
         const float footprint = std::max(lens->src_fx / lens->dst_fx, lens->src_fy / lens->dst_fy);
         require(std::isfinite(footprint) && footprint <= 64, "HIP RGB warp sampling footprint exceeds experimental limit 64");
+        // The kernels choose their own sample count per pixel; this estimate only sizes the dispatches.
         const int quadrature = std::max(8, int(std::ceil(footprint)));
         const uint64_t row_work = uint64_t(lens->dst_width) * quadrature * quadrature;
         require(identity || row_work <= 2 * 1024 * 1024, "HIP RGB warp row exceeds bounded sampling work");
@@ -150,10 +151,10 @@ int lfs_hip_warp_rgb(LfsHipContext* context, LfsHipView input, uint32_t dtype,
             const dim3 block(16, 16), grid((lens->dst_width + 15) / 16, (end - y + 15) / 16);
             if (dtype == LFS_HIP_U8)
                 hipLaunchKernelGGL((hip_lens::undistort_image_kernel<uint8_t, 3>), grid, block, 0, context->stream,
-                                   reinterpret_cast<const uint8_t*>(source), destination, 3, y, end, quadrature, *lens);
+                                   reinterpret_cast<const uint8_t*>(source), destination, 3, y, end, *lens);
             else
                 hipLaunchKernelGGL((hip_lens::undistort_image_kernel<float, 3>), grid, block, 0, context->stream,
-                                   reinterpret_cast<const float*>(source), destination, 3, y, end, quadrature, *lens);
+                                   reinterpret_cast<const float*>(source), destination, 3, y, end, *lens);
             check(hipGetLastError());
         }
     });

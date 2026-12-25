@@ -1,0 +1,56 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_ADAM_CODEC_SLANGH
+#define LFS_ADAM_CODEC_SLANGH
+// Joint (u, log s) codec of the packed Adam moments, shared by the dense, lazy and fused steps.
+#include "../../../core/include/core/rounded_math.slangh"
+float qRound(float x) { float base = floor(abs(x)); return sign(x) * (base + (abs(x) - base >= 0.5f ? 1.0f : 0.0f)); }
+float qMin(float a, float b) { return isnan(a) ? b : isnan(b) ? a : min(a, b); }
+float qMax(float a, float b) { return isnan(a) ? b : isnan(b) ? a : max(a, b); }
+// uint(qRound(x)) and float(code) for codes below 2^23, bit for bit. Rounding and conversions run at an eighth of the
+// speed of an addition on NVIDIA, so 2^23 is added, whose last mantissa bit counts ones, and taken away again.
+uint nearestCode(float x) {
+    const float shifted = roundedAdd(x, 8388608.0f);
+    return (asuint(shifted) & 0x7fffffu) + (roundedSub(x, roundedSub(shifted, 8388608.0f)) >= 0.5f ? 1u : 0u);
+}
+float codeValue(uint code) { return roundedSub(asfloat(0x4b000000u | code), 8388608.0f); }
+uint qCode(float x, float lo, float hi, uint bits) {
+    float qmax = bits == 16 ? 65535.0f : 255.0f;
+    float inv = 1.0f / max(hi - lo, 1e-15f);
+    return uint(clamp(qRound(roundedMul(roundedMul(qmax, roundedSub(x,lo)), inv)), 0.0f, qmax));
+}
+float qDecode(uint code, float lo, float hi, uint bits) {
+    float qmax = bits == 16 ? 65535.0f : 255.0f;
+    return fma(hi - lo, float(code) * (1.0f / qmax), lo);
+}
+float expm1Small(float x) {
+    return x * (1.0f + x * (0.5f + x * (0.1666666716f + x *
+           (0.0416666679f + x * (0.0083333338f + x * 0.0013888889f)))));
+}
+float log1pSmall(float x) {
+    float y = x / (2.0f + x), y2 = y * y;
+    return 2.0f * y * (1.0f + y2 * (0.3333333433f + y2 *
+           (0.2f + y2 * (0.1428571492f + y2 * (0.1111111119f + y2 * 0.0909090936f)))));
+}
+float2 decodeMV(float2 us) {
+    float x = max(us.y, 0.0f);
+    float root = x > 0.118f ? roundedSub(exp2(roundedMul(us.y, 1.4426950408889634f)), 1.0f) : expm1Small(us.y);
+    float r = roundedMul(1e-15f, root);
+    float v = roundedMul(r, r);
+    float m = v == 0.0f ? 0.0f : roundedMul(us.x, roundedAdd(r, 1e-15f));
+    return float2(m, v);
+}
+// FastGS CUDA uses --use_fast_math: a reciprocal multiply for the codec
+// and a fused subtraction for the parameter update.
+float adamDivide(float a, float b) {
+    return roundedMul(a, rcp(b));
+}
+float adamUpdate(float value, float step, float m, float v, float bc2, float eps) {
+    return fma(-roundedMul(step, m), rcp(fma(sqrt(v), bc2, eps)), value);
+}
+float2 encodeUS(float m, float v) {
+    float r = sqrt(max(v, 0.0f));
+    float x = max(r, 0.0f) * (1.0f / 1e-15f);
+    return float2(adamDivide(m, r + 1e-15f), x > 0.125f ? log2(1.0f + x) * 0.6931471805599453f : log1pSmall(x));
+}
+#endif

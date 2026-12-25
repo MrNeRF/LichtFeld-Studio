@@ -19,6 +19,10 @@ namespace lfs::vis {
         bool flip_y = false;
         bool matches_viewport_extent = false;
         bool rendered = false;
+        // The scene cannot be composed off screen with camera effects.
+        bool offscreen_unsupported = false;
+        // Fill the viewport and crop: a mirrored VR eye has the headset's aspect ratio.
+        bool crop_to_fill = false;
         std::shared_ptr<const lfs::core::Tensor> split_right_image{};
         std::uint64_t split_right_image_generation = 0;
         glm::ivec2 split_right_size{0, 0};

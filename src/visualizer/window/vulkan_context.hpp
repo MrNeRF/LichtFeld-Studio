@@ -23,6 +23,7 @@
 #include <expected>
 #include <format>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -67,6 +68,7 @@ namespace lfs::vis {
     public:
         enum class ResizeIntent {
             Interactive,
+            ManualInteractive,
             Exact,
         };
 
@@ -93,6 +95,8 @@ namespace lfs::vis {
         }
         void setSceneRuntimeOwnership(bool owns) { owns_scene_runtimes_ = owns; }
         LFS_VIS_API void shutdown();
+        void prepareManualFramebufferResize();
+        [[nodiscard]] bool manualFramebufferResizePreparationPending() const;
         void notifyFramebufferResized(int width, int height, ResizeIntent intent = ResizeIntent::Exact);
         [[nodiscard]] bool hasPendingSwapchainResize() const {
             if (rendererTerminalState() != RendererTerminalState::Running)
@@ -126,6 +130,8 @@ namespace lfs::vis {
             VkImage swapchain_image = VK_NULL_HANDLE;
             VkImageView swapchain_image_view = VK_NULL_HANDLE;
             VkImageView depth_stencil_image_view = VK_NULL_HANDLE;
+            VkImage depth_stencil_image = VK_NULL_HANDLE;
+            VkImageView sampled_depth_view = VK_NULL_HANDLE;
             VkExtent2D extent{};
         };
 
@@ -334,6 +340,10 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] LFS_VIS_API bool beginFrame(const VkClearValue& clear_value, Frame& frame);
+        [[nodiscard]] LFS_VIS_API bool beginOffscreenFrame(VkExtent2D extent, const VkClearValue& clear_value, Frame& frame);
+        void discardOffscreenFrame();
+        [[nodiscard]] bool validateOffscreenCapture(bool require_depth) const;
+        [[nodiscard]] bool fitsOffscreenCaptureAttachments(VkExtent2D extent, std::uint64_t effect_scratch_bytes) const;
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
@@ -341,6 +351,7 @@ namespace lfs::vis {
                                                               const Frame& frame);
         [[nodiscard]] LFS_VIS_API bool endFrame();
         [[nodiscard]] bool hasActiveFrame() const noexcept { return frame_active_; }
+        [[nodiscard]] bool recordingOffscreenFrame() const noexcept { return offscreen_frame_; }
         void requestSceneCapture() noexcept {
             scene_capture_requested_.store(true, std::memory_order_release);
         }
@@ -350,10 +361,13 @@ namespace lfs::vis {
         [[nodiscard]] bool sceneCaptureRequested() const noexcept {
             return scene_capture_requested_.load(std::memory_order_acquire);
         }
+        [[nodiscard]] VkImageView sceneDepthSampleView(const Frame& frame);
+        void copyComposedSceneColor(const Frame& frame, VkRect2D rect, VkImage destination);
+        void transitionSceneDepthForSampling(const Frame& frame, bool sampling);
         [[nodiscard]] LFS_VIS_API bool recordSceneCapture(VkCommandBuffer command_buffer,
                                                           const Frame& frame);
         [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba(
-            bool scene_before_overlays = false);
+            bool scene_before_overlays = false, bool keep_offscreen_targets = false);
         [[nodiscard]] bool waitForNextFrameSlot();
         [[nodiscard]] bool waitForCurrentFrameSlot();
         [[nodiscard]] LFS_VIS_API bool waitForSubmittedFrames();
@@ -422,6 +436,8 @@ namespace lfs::vis {
         [[nodiscard]] bool sparseBindingEnabled() const { return sparse_binding_enabled_; }
         [[nodiscard]] bool bufferDeviceAddressEnabled() const { return buffer_device_address_enabled_; }
         [[nodiscard]] bool geometryShaderEnabled() const { return geometry_shader_enabled_; }
+        [[nodiscard]] bool multiDrawIndirectEnabled() const { return multi_draw_indirect_enabled_; }
+        [[nodiscard]] bool drawIndirectCountEnabled() const { return draw_indirect_count_enabled_; }
         [[nodiscard]] bool createExternalTimelineSemaphore(
             std::uint64_t initial_value,
             ExternalSemaphore& out,
@@ -485,7 +501,9 @@ namespace lfs::vis {
             VkImage image = VK_NULL_HANDLE;
             VmaAllocation allocation = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
+            VkImageView depth_sample_view = VK_NULL_HANDLE;
         };
+        bool depth_sampling_supported_ = false;
 
         bool createInstance();
         bool createSurface(SDL_Window* window);
@@ -496,9 +514,13 @@ namespace lfs::vis {
                              VkSwapchainKHR old_swapchain = VK_NULL_HANDLE);
         bool createImageViews();
         bool createDepthStencilResources();
+        bool prepareOffscreenTargets(VkExtent2D extent);
+        void destroyOffscreenTargets();
+        void beginFrameRendering(const Frame& frame, const VkClearValue* clear_value);
         bool createCommandPool();
         bool createCommandBuffers();
         bool createSyncObjects();
+        void resetFrameTimelineWaits();
         bool replaceFrameFenceSignaled(std::size_t frame_slot);
         bool createDebugMessenger();
         bool createPipelineCache();
@@ -513,7 +535,7 @@ namespace lfs::vis {
         void destroyDebugMessenger();
         void destroyAllocator();
         void saveAndDestroyPipelineCache();
-        void savePipelineCacheLocked();
+        void savePipelineCacheLocked(bool async);
         void destroySwapchain();
         [[nodiscard]] bool waitForFrameFences();
 
@@ -533,6 +555,14 @@ namespace lfs::vis {
         [[nodiscard]] VkPresentModeKHR choosePresentMode(const std::vector<VkPresentModeKHR>& modes) const;
         [[nodiscard]] std::optional<VkSurfacePresentScalingCapabilitiesEXT>
         queryPresentScalingCapabilities(VkPresentModeKHR present_mode) const;
+        struct SwapchainExtentChoice {
+            VkExtent2D extent;
+            bool present_scaling;
+        };
+        [[nodiscard]] SwapchainExtentChoice chooseResizeSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
+                                                                        VkPresentModeKHR present_mode,
+                                                                        int width, int height,
+                                                                        bool allow_headroom) const;
         [[nodiscard]] VkExtent2D chooseSwapchainExtent(const VkSurfaceCapabilitiesKHR& capabilities,
                                                        int framebuffer_width,
                                                        int framebuffer_height,
@@ -553,6 +583,7 @@ namespace lfs::vis {
         VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
         std::mutex pipeline_cache_mutex_;
         std::size_t saved_pipeline_cache_hash_ = 0;
+        std::future<void> pipeline_cache_save_future_;
         VkQueue graphics_queue_ = VK_NULL_HANDLE;
         VkQueue present_queue_ = VK_NULL_HANDLE;
         uint32_t graphics_queue_family_ = 0;
@@ -634,9 +665,15 @@ namespace lfs::vis {
         bool framebuffer_resize_allow_headroom_ = false;
         bool framebuffer_resize_exact_after_interactive_ = false;
         bool swapchain_extent_fixed_to_surface_ = false;
+        std::chrono::steady_clock::time_point manual_resize_prepare_until_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_change_{};
         std::chrono::steady_clock::time_point framebuffer_resize_last_recreate_{};
         bool frame_active_ = false;
+        bool offscreen_frame_ = false;
+        Frame offscreen_target_{};
+        VmaAllocation offscreen_color_allocation_ = VK_NULL_HANDLE;
+        VmaAllocation offscreen_depth_allocation_ = VK_NULL_HANDLE;
+        std::uint64_t offscreen_last_submit_ = 0;
         bool frame_rendering_active_ = false;
         std::atomic_bool scene_capture_requested_{false};
         struct SceneCaptureStaging {
@@ -646,6 +683,8 @@ namespace lfs::vis {
             std::uint32_t image_index = 0;
         } scene_capture_staging_;
         void destroySceneCaptureStaging();
+        std::array<SceneCaptureStaging, kFramesInFlight> capture_waiting_for_fence_{};
+        void retireCaptureStaging(std::size_t frame_slot);
         bool frame_suboptimal_ = false;
         // Phase 7B: owner quarantine latch (10 s policy) shared by the six UI waits.
         std::atomic<bool> gpu_wait_quarantined_{false};
@@ -669,6 +708,8 @@ namespace lfs::vis {
         bool sparse_binding_enabled_ = false;
         bool buffer_device_address_enabled_ = false;
         bool geometry_shader_enabled_ = false;
+        bool multi_draw_indirect_enabled_ = false;
+        bool draw_indirect_count_enabled_ = false;
         std::mutex graphics_queue_mutex_;
         std::mutex tensor_interop_mutex_;
         std::unique_ptr<lfs::core::TensorVulkanInterop> tensor_interop_;
@@ -677,6 +718,7 @@ namespace lfs::vis {
         std::vector<std::string> device_extensions_;
         bool swapchain_maintenance1_enabled_ = false;
         bool swapchain_present_scaling_enabled_ = false;
+        bool memory_budget_enabled_ = false;
         bool has_push_descriptor_ = false;
         bool has_conditional_rendering_ = false;
         bool has_host_image_copy_ = false;

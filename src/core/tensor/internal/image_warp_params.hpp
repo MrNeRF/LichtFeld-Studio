@@ -22,7 +22,8 @@ namespace lfs::core::internal {
     };
     struct ImageWarpDispatchParams {
         uint64_t input = 0, output = 0, validity = 0, camera = 0;
-        int32_t width, height, channels, mode, inverse, quadrature;
+        int32_t width, height, channels, mode, inverse;
+        int32_t reserved = 0; // keeps the 56-byte ABI
     };
     static_assert(sizeof(ImageWarpCameraParams) == 152);
     static_assert(offsetof(ImageWarpCameraParams, distortion) == 52);
@@ -33,7 +34,7 @@ namespace lfs::core::internal {
     static_assert(sizeof(ImageWarpDispatchParams) == 56);
     static_assert(offsetof(ImageWarpDispatchParams, width) == 32);
     static_assert(offsetof(ImageWarpDispatchParams, mode) == 44);
-    static_assert(offsetof(ImageWarpDispatchParams, quadrature) == 52);
+    static_assert(offsetof(ImageWarpDispatchParams, reserved) == 52);
 
     inline ImageWarpCameraParams imageWarpCameraParams(const UndistortParams& p) {
         const auto branch = undistort_radial_branch(p);

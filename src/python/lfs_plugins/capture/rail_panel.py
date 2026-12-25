@@ -1,0 +1,1511 @@
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Capture right-rail panel (lfs.capture_rail)."""
+
+from __future__ import annotations
+
+import html as html_lib
+import os
+import re
+import time
+from pathlib import PurePath
+from urllib.parse import quote
+
+import lichtfeld as lf
+
+from ..panels import panel_class
+from ..rml_keys import KI_DOWN, KI_UP
+from ..types import Panel
+from . import controller as controller_mod, masks as mk, open_capture
+
+MODEL = "capture_rail"
+_SAFE = "/:._-~"
+_BA_RE = re.compile(r"(?P<a>[\d.]+)\s*->\s*(?P<b>[\d.]+)\s*px\s*med.*?(?P<n>\d+)\s*tracks", re.S)
+
+
+def _tr(key: str, default: str) -> str:
+    try:
+        val = lf.ui.tr(key)
+        if val and val != key:
+            return val
+    except Exception:
+        pass
+    return default
+
+
+def _preview_src(path: str, thumb: int = 128) -> str:
+    if not path:
+        return ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    rev = quote(f"{st.st_size}-{st.st_mtime_ns}", safe="-._~")
+    return f"preview://kind=image&thumb={thumb}&rev={rev}&path={quote(path, safe=_SAFE)}"
+
+
+def _fmt_ba(text: str) -> str:
+    m = _BA_RE.search(text or "")
+    if not m:
+        return text or ""
+    head = text.split(":")[0].strip() if ":" in text else "Visual-LiDAR BA"
+    return f"{head} · {m.group('a')} → {m.group('b')} px median · {int(m.group('n')):,} tracks"
+
+
+@panel_class("capture_rail")
+class CaptureRailPanel(Panel):
+    """Five-stage Capture rail hosted as a right-panel tab."""
+
+    def __init__(self):
+        self._handle = None
+        self._doc = None
+        self._clip_drag = None
+        self._clip_focus_path = None
+        self._clip_color_focus_path = None
+        self._recent_rows = None
+        self._shelf_built = False
+        self._clips_sig = None
+        self._camera_masks_sig = None
+        self._interval_sig = None
+        self._interval_focus = None
+        self._thumb_path = ""
+        self._layout_options_source = None
+        self._layout_options_override = None
+
+    @staticmethod
+    def _choose_calibration():
+        path = lf.ui.open_json_file_dialog()
+        if path:
+            controller_mod.get().set_calibration(path)
+
+    @staticmethod
+    def _input_color():
+        selected = controller_mod.get().input_color
+        fixed = selected in ("auto", "original", "hdr_to_sdr") or selected.startswith("builtin:")
+        return selected if fixed else "cube"
+
+    @classmethod
+    def _set_input_color(cls, value):
+        value = str(value)
+        if value == cls._input_color():
+            return
+        if value == "cube":
+            controller_mod.get().choose_cube_lut()
+        else:
+            controller_mod.get().set_input_color(value)
+
+    @staticmethod
+    def _capture_color_badge(position):
+        """Style and label of a lone video's badge: 0 is the detected format, 1 the selection replacing it."""
+        s = controller_mod.get()
+        if len(s.clips) != 1 or not s.input_color_available():
+            return "", ""
+        return s.clip_color_badges(0)[position] or ("", "")
+
+    @staticmethod
+    def _clip_color_control(s, index, element_id):
+        """Build one clip's color badge and its selector."""
+        tr = lf.ui.tr
+        own = s.clip_input_color(index)
+        detected = s.clip_detected_color(index)
+        automatic = (tr("capture.input_color_auto_detected").format(format=detected) if detected
+                     else tr("capture.input_color_auto"))
+        if s.input_color == "auto":
+            options = [("", automatic)]
+        else:
+            inherited = tr("capture.input_color_inherit").format(name=s.input_color_name(s.input_color))
+            options = [("", inherited), ("auto", automatic)]
+        options += [(value, s.input_color_name(value)) for value in ("original", "hdr_to_sdr")]
+        options += [(f"builtin:{profile['id']}", profile["name"]) for profile in lf.capture.log_profiles()]
+        if own.lower().endswith(".cube"):
+            options.append((own, s.input_color_name(own)))
+        options.append(("cube", tr("capture.input_color_cube")))
+
+        def text(value):
+            return html_lib.escape(value, quote=True)
+
+        found, replaced = s.clip_color_badges(index)
+        style, label = replaced or found
+        hint = s.clip_color_status(index)
+        if replaced and detected:
+            hint += " · " + tr("capture.input_color_detected").format(format=detected)
+        badge = (f'<span class="cs-pill cs-clip-pill {style}{" is-override" if own else ""}"'
+                 f' title="{text(hint)}">{text(label)}</span>')
+        items = "".join(f'<option value="{text(value)}"{" selected" if value == own else ""}>{text(caption)}</option>'
+                        for value, caption in options)
+        name = text(tr("capture.clip_input_color"))
+        disabled = ' disabled="disabled"' if s.loading or s.input_color_locked() else ""
+        return badge, (f'<select class="control cs-clip-color" id="{element_id}" title="{name}"'
+                       f' aria-label="{name}"{disabled}>{items}</select>')
+
+    def _set_clip_input_color(self, event, path):
+        event.stop_propagation()
+        s = controller_mod.get()
+        value = str(event.get_parameter("value", ""))
+        index = next((i for i, clip in enumerate(s.clips) if clip.get("path") == path), None)
+        # Building the list reports the value it was built with.
+        if index is None or value == s.clip_input_color(index):
+            return
+        # Rebuild even when the dialog is cancelled or the LUT is rejected, so the selector shows what applies.
+        self._clips_sig = None
+        self._clip_color_focus_path = path
+        if value == "cube":
+            s.choose_clip_cube_lut(path)
+        else:
+            s.set_clip_input_color(path, value)
+
+    def on_bind_model(self, ctx):
+        model = ctx.create_data_model(MODEL)
+        if model is None:
+            return
+        st = controller_mod.get
+        model.bind_func("people_range_running", lambda: st()._people_range is not None)
+        model.bind_func("mask_range_running", lambda: st()._active_range_job is not None)
+        model.bind_func("operator_mask_running", lambda: st().operator_mask_running())
+        b = model.bind_func
+
+        b("flow_text", self._flow_text)
+        b("has_capture", lambda: bool(st().capture_path))
+        b("has_multi_video", lambda: len(st().clips) > 1)
+        b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
+        b("has_recent", lambda: bool(self._recent_rows))
+        b("recent_open", lambda: self._recent_rows is not None)
+        b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
+        b("loading", lambda: st().loading)
+        b("can_edit_videos", lambda: st().can_edit_videos())
+        b("clear_source_label", lambda: lf.ui.tr("capture.clear_source"))
+        b("choose_calibration_label", lambda: lf.ui.tr("capture.choose_calibration"))
+        b("source_change_blocked", lambda: st().source_change_blocked())
+        b("packed_layout_available", lambda: bool(st().can_change_packed_layout()))
+        b("packed_options_open", lambda: self._packed_options_open(st()))
+        b("packed_options_expanded", lambda: "true" if self._packed_options_open(st()) else "false")
+        b("packed_layout_choice", lambda: st().packed_layout_choice())
+        b("packed_layout", lambda: st().metadata.get("packed_fisheye_layout", ""))
+        b("equirectangular_tracking", lambda: bool(st().metadata.get("equirectangular_tracking")))
+        b("manual_equirectangular", lambda: bool(st().metadata.get("assume_equirectangular")))
+        b("packed_reversed", lambda: st().metadata.get("reverse_packed_lenses", False))
+        b("packed_horizontal_tooltip", lambda: lf.ui.tr("capture.packed_horizontal_tooltip"))
+        b("packed_vertical_tooltip", lambda: lf.ui.tr("capture.packed_vertical_tooltip"))
+        b("packed_swap_tooltip", lambda: lf.ui.tr("capture.packed_swap_tooltip"))
+        b("has_video_clips", lambda: st().source_kind == "video" and bool(st().clips))
+        b("single_video_clip", lambda: st().source_kind == "video" and len(st().clips) == 1)
+        b("ready", lambda: st().status[1] == "done" and not st().loading)
+        for n in range(1, 6):
+            idx = str(n)
+            b("open" + idx, lambda n=n: st().stage == n and not st().capture_stage_locked(n))
+            b("done" + idx, lambda n=n: st().status[n] == "done")
+            b("locked" + idx, lambda n=n: st().capture_stage_locked(n))
+            b("ready" + idx, lambda n=n: st().status[n] == "ready")
+        b("busy1", lambda: st().loading)
+        b("error1", lambda: st().status[1] == "error")
+        b("running4", lambda: st().slam_phase in ("starting", "running", "finishing"))
+        b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("sum1", self._sum1)
+        b("sum2", self._sum2)
+        b("sum3", lambda: st().mask_summary(all_clips=True) if st().capture_path else "")
+        b("sum4", self._sum4)
+        b("sum5", self._sum5)
+
+        # Stage 1: Source
+        b("source_path", lambda: st().capture_path)
+        b("has_device_thumb", lambda: bool((st().metadata or {}).get("preview_image_path")))
+        b("dev_name", self._dev_name)
+        b("dev_product", self._dev_product)
+        b("dev_serial", self._dev_serial)
+        b("has_lidar", lambda: bool((st().report or {}).get("lidar_scans", 0)))
+        b("has_imu", lambda: bool((st().report or {}).get("imu_samples", 0)))
+        b("has_calib", lambda: bool((st().report or {}).get("tracking_calibration_ready")))
+        b("calibration_file", lambda: st().display_calibration_path())
+        b("calibration_name", lambda: os.path.basename(st().display_calibration_path()))
+        b("calibration_mapping", lambda: st().calibration_mapping())
+        b("calibration_error", lambda: st().calibration_error)
+
+        b("has_odo", lambda: st().odometry is not None)
+        b("pill_lidar", lambda: f"10 Hz · {(st().report or {}).get('lidar_scans', 0):,} scans" if st().report else "…")
+        b("pill_imu", lambda: f"200 Hz · {(st().report or {}).get('imu_samples', 0):,}" if st().report else "…")
+        b("pill_cam", self._pill_cam)
+        b("pill_calib", self._pill_calib)
+        b("pill_mount", self._pill_mount)
+        b("pill_rtk", self._pill_rtk)
+        b("fact_dur", lambda: controller_mod.fmt_clock(st().duration) if st().frame_count else "…")
+        b("fact_path", lambda: f"{st().odometry['path_length_m']:.0f} m" if st().odometry else "—")
+        b("fact_size", self._fact_size)
+        b("facts", self._facts)
+        b("source_note", self._source_note)
+
+        # Stage 2: Range
+        b("range_total", lambda: str(st().frame_count))
+        b("range_selected", lambda: str(st().kept_count()))
+        b("range_editor_ready", lambda: st().can_edit_range_intervals())
+        b("range_clip_name", lambda: self._range_clip_name(st()))
+        for end, name in enumerate(("range_from", "range_to")):
+            model.bind(name, lambda end=end: st().range_draft_edge(end),
+                       lambda value, end=end: st().set_range_draft_edge(end, value))
+        b("range_has_draft", lambda: st().can_edit_range_intervals() and bool(st().range_draft()))
+        b("range_can_add", lambda: st().can_edit_range_intervals() and st().can_add_range_draft())
+        b("range_can_reset", lambda: st().can_edit_range_intervals() and st().can_reset_range_intervals())
+        b("range_reset_label", lambda: lf.ui.tr("capture.range_reset_clip_intervals"))
+        b("range_reset_all_label", lambda: lf.ui.tr("capture.range_reset_all_intervals"))
+        b("range_has_cut_bounds", lambda: st().can_edit_range_intervals() and len(st().range_draft()) == 2)
+        b("range_interval_selected", lambda: st().can_edit_range_intervals() and st().selected_range_interval() is not None)
+        b("range_in_label", lambda: lf.ui.tr("video_extractor.set_start"))
+        b("range_out_label", lambda: lf.ui.tr("video_extractor.set_end"))
+        b("range_from_label", lambda: f"{lf.ui.tr('status_bar.slam_frames')} · {lf.ui.tr('capture.range_in')}")
+        b("range_to_label", lambda: f"{lf.ui.tr('status_bar.slam_frames')} · {lf.ui.tr('capture.range_out')}")
+        b("suggestion_accepted", lambda: st().suggestion_accepted)
+        b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
+        b("suggestion_text", self._suggestion_text)
+        b("suggestion_hint", self._suggestion_hint)
+
+        # Stage 3: Unified Mask
+        b("mask_busy", lambda: (
+            st().sam.busy or st()._active_range_job is not None
+            or st()._people_range is not None or st().operator_mask_running()
+        ))
+        b("mask_busy_text", self._mask_busy_text)
+        b("mask_busy_has_progress", self._mask_busy_has_progress)
+        b("mask_busy_progress", self._mask_busy_progress)
+        b("has_second_lens", lambda: st().lens_count > 1)
+        b("cov0", lambda: self._cov(0))
+        b("cov1", lambda: self._cov(1))
+
+        # Stage 4: SLAM
+        b("engine_text", self._engine_text)
+        b("show_slam_fps", lambda: st().source_kind == "video" and st().slam_phase in ("ready", "stopped"))
+        model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
+        b("slam_fps_max", lambda: str(int(round(st().slam_fps_max()))))
+        b("slam_fps_text", lambda: f"{int(round(st().slam_fps))} / {int(round(st().slam_fps_max()))} fps")
+        b("slam_fps_hint", lambda: lf.ui.tr("capture.slam_fps_hint"))
+        b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
+        b("slam_running", lambda: st().slam_in_progress())
+        b("can_pause_slam", lambda: st().can_pause_slam())
+        b("can_stop_slam", lambda: st().can_stop_slam())
+        b("slam_work_directory", lambda: st().slam_work_directory() if st().stage == 4 else "")
+        b("slam_work_directory_overridden", lambda: bool(st().slam_work_directory_override))
+        b("can_start_slam", lambda: st().can_start_slam())
+        for i in range(4):
+            b(f"step{i}_on", lambda i=i: st().slam_step_active(i))
+            b(f"step{i}_done", lambda i=i: st().slam_step_done(i))
+            b(f"step{i}_v", lambda i=i: self._step_value(i))
+        b("step3_has_progress", lambda: (
+            st().slam_step_active(3)
+            and str(st().snap.get("state", "")).lower() in ("draining depth", "adding depth")
+        ))
+        b("track_progress", self._track_progress)
+        b("slam_msg", self._slam_msg)
+        b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
+        b("mask_audit_text", self._mask_audit_text)
+        b("pause_label", lambda: lf.ui.tr("slam.resume" if st().snap.get("paused") else "slam.pause"))
+        b("pause_icon", lambda: ("../icon/sequencer/play.png" if st().snap.get("paused")
+                                 else "../icon/sequencer/pause.png"))
+        b("stop_slam_label", lambda: lf.ui.tr("capture.stop_slam"))
+        b("timeline_label", lambda: lf.ui.tr("capture.timeline_label"))
+        b("timeline_tooltip", self._timeline_tooltip)
+        b("timeline_visible", lambda: st().timeline_is_visible())
+        b("visuals_btn", lambda: _tr("capture.slam_hide_options", "Hide options")
+          if st().show_visuals else _tr("capture.slam_visuals", "3D Overlays"))
+        b("show_visuals", lambda: st().show_visuals)
+        b("color_live_rgb", lambda: st().color_mode == "live_rgb")
+        b("color_rgb", lambda: st().color_mode == "rgb")
+        b("color_lidar", lambda: st().color_mode == "lidar")
+        b("vis_overlays", lambda: bool(st().visual_opts.get("show_overlays", True)))
+        b("vis_traj", lambda: bool(st().visual_opts.get("show_trajectory_ribbon", True)))
+        b("vis_frustum", lambda: bool(st().visual_opts.get("show_camera_frustum", True)))
+        b("vis_loops", lambda: bool(st().visual_opts.get("show_loop_rings", True)))
+        b("vis_beam", lambda: bool(st().visual_opts.get("show_scan_beam", True)))
+        b("vis_wavefront", lambda: bool(st().visual_opts.get("scan_wavefront", True)))
+        b("vis_landmarks", lambda: bool(st().visual_opts.get("show_active_landmarks", True)))
+        b("vis_rays", lambda: bool(st().visual_opts.get("show_sighting_rays", True)))
+        b("vis_gap_fill", lambda: bool(st().visual_opts.get("sparse_gap_fill", True)))
+        b("vis_cutaway", lambda: st().cutaway_mode == "on")
+        b("vis_slam_mask", lambda: bool(st().visual_opts.get("show_slam_mask", True)))
+        b("vis_overlay_child_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)))
+        b("vis_wavefront_inactive", lambda: st().color_mode != "live_rgb" or not st().slam_in_progress())
+        b("vis_live_only_inactive", lambda: not bool(st().visual_opts.get("show_overlays", True)) or not st().slam_in_progress())
+        b("vis_gap_fill_inactive", lambda: getattr(st(), "source_kind", "") in ("lidar_rig_mcap", "tersus_mcap"))
+        b("vis_slam_mask_inactive", lambda: not st().slam_in_progress() or not st().has_any_mask())
+
+        # Stage 5: Train handoff (no duplicate training controls!)
+        b("result_line", self._result_line)
+        b("result_line2", self._result_line2)
+        b("result_masks", self._result_masks)
+        b("result_range", self._result_range)
+        b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
+        b("fs_spatial", lambda: bool(st().frame_sel_spatial))
+        model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
+                   lambda v: st().set_frame_sel_min_sharpness_pct(float(v)))
+        b("fs_min_sharp_text", lambda: f"{int(round(st().frame_sel_min_sharpness_pct))} %")
+        model.bind("fs_max_overlap_pct", lambda: st().frame_sel_max_overlap_pct,
+                   lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
+        b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
+        b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5)
+        model.bind("fs_export_fps_idx", lambda: float(st().frame_sel_export_fps_index()),
+                   lambda v: st().set_frame_sel_export_fps_index(float(v)))
+        b("fs_export_fps_text", self._export_fps_text)
+        b("proposal_text", self._proposal_text)
+        b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("handoff_progress", self._handoff_progress)
+        b("handoff_progress_pct", self._handoff_progress_pct)
+        b("export_in_progress", lambda: st().handoff_phase == "exporting")
+        b("dataset_exporting", lambda: st().dataset_export_only and st().handoff_phase == "exporting")
+        model.bind("dataset_export_format", lambda: st().dataset_export_format,
+                   lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
+        model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
+                   lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
+        b("input_color_available", lambda: st().input_color_available())
+        b("input_color_locked", lambda: st().input_color_locked())
+        b("input_color_status", lambda: st().input_color_status() if st().input_color_available() else "")
+        model.bind("input_color", self._input_color, self._set_input_color)
+        b("input_color_label", lambda: lf.ui.tr(
+            "capture.input_color_default" if len(st().clips) > 1 else "capture.input_color"))
+        b("color_detected", lambda: self._capture_color_badge(0)[1])
+        b("color_detected_style", lambda: self._capture_color_badge(0)[0])
+        b("color_override", lambda: self._capture_color_badge(1)[1])
+        b("color_override_style", lambda: self._capture_color_badge(1)[0])
+        model.bind_record_list("log_profiles")
+        b("handoff_text", self._handoff_text)
+        b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
+        b("train_label", self._train_label)
+        b("handed_off", lambda: st().handoff_phase == "handed_off")
+        b("export_note", self._export_note)
+
+        b("has_error", lambda: bool(st().error) or st().has_frame_preview_error)
+        b("close_label", lambda: lf.ui.tr("common.close"))
+        b("error_text", lambda: st().error or (
+            lf.ui.tr("capture.err_frame_preview_unavailable") if st().has_frame_preview_error else ""
+        ))
+
+        events = {
+            "add_video_folder": lambda: st().add_video_folder(),
+            "toggle_recent": self._toggle_recent,
+            "dismiss_error": lambda: st().dismiss_error(),
+            "stage1": lambda: st().open_stage(1),
+            "stage2": lambda: st().open_stage(2),
+            "stage3": lambda: st().open_stage(3),
+            "stage4": lambda: st().open_stage(4),
+            "stage5": lambda: st().open_stage(5),
+            "pick_folder": lambda: st().pick_folder(),
+            "pick_file": lambda: st().pick_file(),
+            "add_videos": lambda: st().add_videos(),
+            "choose_calibration": self._choose_calibration,
+            "choose_cube_lut": lambda: st().choose_cube_lut(),
+            "clear_calibration": lambda: st().set_calibration(""),
+            "clear_source": lambda: st().clear_source(),
+            "toggle_packed_options": self._toggle_packed_options,
+            "packed_flat": lambda: st().change_packed_layout(""),
+            "packed_side_by_side": lambda: st().change_packed_layout(
+                "side_by_side", st().metadata.get("reverse_packed_lenses", False)),
+            "packed_top_bottom": lambda: st().change_packed_layout(
+                "top_bottom", st().metadata.get("reverse_packed_lenses", False)),
+            "layout_equirectangular": lambda: st().change_packed_layout("equirectangular"),
+            "packed_swap": lambda: st().change_packed_layout(
+                st().metadata.get("packed_fisheye_layout", ""),
+                not st().metadata.get("reverse_packed_lenses", False)),
+            "continue1": lambda: st().open_stage(2),
+            "continue2": lambda: st().open_stage(3),
+            "continue3": lambda: st().continue_to_slam(),
+            "cancel_operator_mask": lambda: st().cancel_operator_mask(),
+            "reset_range": lambda: st().reset_range(),
+            "range_mark_in": lambda: st().set_range_draft_edge(False),
+            "range_mark_out": lambda: st().set_range_draft_edge(True),
+            "range_add_interval": lambda: st().apply_range_draft("add"),
+            "range_apply_interval": lambda: st().apply_range_draft("apply"),
+            "range_cut_interval": lambda: st().apply_range_draft("cut"),
+            "range_reset_intervals": lambda: st().apply_range_draft("reset"),
+            "accept_suggestion": lambda: st().accept_suggestion(),
+            "restore_span": lambda: st().restore_excluded(),
+            "browse_slam_work_directory": lambda: st().choose_slam_work_directory(),
+            "reset_slam_work_directory": lambda: st().choose_slam_work_directory(reset=True),
+            "start_slam": lambda: st().start_slam(),
+            "pause_slam": lambda: st().pause_slam(),
+            "stop_slam": lambda: st().stop_slam(),
+            "show_timeline": lambda: st().toggle_timeline(),
+            "open_timeline": lambda: st().show_timeline(),
+            "toggle_visuals": self._toggle_visuals_drawer,
+            "set_color_live_rgb": lambda: st().set_color_mode("live_rgb"),
+            "set_color_rgb": lambda: st().set_color_mode("rgb"),
+            "set_color_lidar": lambda: st().set_color_mode("lidar"),
+            "toggle_vis_overlays": lambda: st().toggle_visual_option("show_overlays"),
+            "toggle_vis_traj": lambda: st().toggle_visual_option("show_trajectory_ribbon"),
+            "toggle_vis_frustum": lambda: st().toggle_visual_option("show_camera_frustum"),
+            "toggle_vis_loops": lambda: st().toggle_visual_option("show_loop_rings"),
+            "toggle_vis_beam": lambda: st().toggle_visual_option("show_scan_beam"),
+            "toggle_vis_wavefront": lambda: st().toggle_visual_option("scan_wavefront"),
+            "toggle_vis_landmarks": lambda: st().toggle_visual_option("show_active_landmarks"),
+            "toggle_vis_rays": lambda: st().toggle_visual_option("show_sighting_rays"),
+            "toggle_vis_gap_fill": lambda: st().toggle_visual_option("sparse_gap_fill"),
+            "toggle_vis_cutaway": lambda: st().toggle_visual_option("cutaway"),
+            "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
+            "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
+            "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
+            "train": lambda: st().train(choose_destination=True),
+            "export_dataset": lambda: st().export_dataset(),
+            "open_training_tab": lambda: st().open_training_tab(),
+        }
+        for name, fn in events.items():
+            model.bind_event(name, lambda *_a, fn=fn: fn())
+
+        self._handle = model.get_handle()
+        self._handle.update_record_list("log_profiles", [
+            {"value": f"builtin:{profile['id']}", "name": profile["name"]} for profile in lf.capture.log_profiles()
+        ])
+        st().rail_handle = self._handle
+
+    def on_mount(self, doc):
+        self._doc = doc
+        self._recent_rows = None
+        self._shelf_built = False
+        self._clips_sig = None
+        self._camera_masks_sig = None
+        self._interval_sig = None
+        self._interval_focus = None
+        self._thumb_path = ""
+        s = controller_mod.get()
+        s.ensure_hooks()
+        s.rail_handle = self._handle
+        s.rail_doc = doc
+        doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
+
+    def on_unmount(self, doc):
+        s = controller_mod.get()
+        if s.rail_handle is self._handle:
+            s.rail_handle = None
+        if s.rail_doc is doc:
+            s.rail_doc = None
+        doc.remove_data_model(MODEL)
+        self._handle = None
+        self._doc = None
+        self._clip_drag = None
+
+    def on_update(self, doc):
+        s = controller_mod.get()
+        if self._recent_rows is not None:
+            if s.stage != 1 or s.loading:
+                self._recent_rows = None
+                s.touch(timeline=False)
+            elif not self._shelf_built and doc.get_element_by_id("cs-shelf") is not None:
+                self._build_shelf(doc, self._recent_rows)
+                self._shelf_built = True
+        reviewing = s.stage == 2 and len(s.clips) > 1
+        list_id = "cs-range-clips" if reviewing else "cs-clips"
+        if not s.capture_path or doc.get_element_by_id(list_id) is None:
+            self._end_clip_drag(None)
+            self._clips_sig = None
+        else:
+            clips = s.clips
+            can_edit = not s.loading and (reviewing or s.can_edit_videos())
+            reorder = can_edit and not reviewing and s.can_reorder_videos()
+            csig = (list_id, s.source, can_edit, reorder, s.active_clip_index(),
+                    s.range_rev if reviewing else tuple(s.dropped_mask_paths),
+                    None if reviewing else (s.input_color, tuple(sorted(s.clip_input_colors.items())),
+                                            s.loading, s.input_color_locked()))
+            if csig != self._clips_sig:
+                self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
+                self._clips_sig = csig
+        cam_masks_el = doc.get_element_by_id("cs-camera-masks") if s.capture_path and s.stage == 3 else None
+        if cam_masks_el is None:
+            self._camera_masks_sig = None
+        else:
+            can_edit_static = (
+                s.can_edit_static_masks()
+                if hasattr(s, "can_edit_static_masks")
+                else (not s.mask_edit_locked() and s.can_edit_masks() and not s.slam_in_progress())
+            )
+            locked = not can_edit_static
+            target_count = s.mask_target_count() if hasattr(s, "mask_target_count") else max(1, int(s.lens_count))
+            label_fn = s.mask_target_label if hasattr(s, "mask_target_label") else s.lens_label
+            dir_fn = s.lens_mask_dir_paths if hasattr(s, "lens_mask_dir_paths") else (lambda _l: ())
+            msig = (
+                s.source,
+                target_count,
+                tuple(label_fn(l) for l in range(target_count)),
+                tuple(tuple(s.lens_static_mask_paths(l)) for l in range(target_count)),
+                tuple(tuple(dir_fn(l)) for l in range(target_count)),
+                locked,
+                lf.ui.get_current_language() if hasattr(lf.ui, "get_current_language") else "",
+            )
+            if msig != self._camera_masks_sig:
+                self._build_camera_masks(doc, cam_masks_el, s, locked)
+                self._camera_masks_sig = msig
+        self._update_range_intervals(doc, s)
+        thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
+        if thumb != self._thumb_path:
+            el = doc.get_element_by_id("cs-device-thumb")
+            if el is not None:
+                self._thumb_path = thumb
+                src = _preview_src(thumb, 128)
+                if src:
+                    el.set_property("decorator", f"image({src} cover center)")
+                else:
+                    el.remove_property("decorator")
+        return False
+
+    @staticmethod
+    def _range_clip_name(s):
+        index = s.active_clip_index()
+        if 0 <= index < len(s.clips):
+            clip = s.clips[index]
+            return str(clip.get("display_name") or PurePath(clip.get("path", "")).name)
+        return PurePath(s.capture_path).name
+
+    def _update_range_intervals(self, doc, s):
+        element = doc.get_element_by_id("cs-range-intervals")
+        if element is None or not s.can_edit_range_intervals():
+            if element is not None and self._interval_sig is not None:
+                element.set_inner_rml("")
+            self._interval_sig = None
+            self._interval_focus = None
+            return
+        index = s.active_clip_index()
+        intervals = s.range_intervals(index)
+        selected = s.selected_range_interval()
+        signature = (s.source, index, s.range_rev, intervals, selected)
+        if signature == self._interval_sig:
+            return
+        self._interval_sig = signature
+        first, _ = s.review_clip_span(index) or (0, len(s.frame_times))
+        origin = s.frame_times[first]
+        remove = html_lib.escape(lf.ui.tr("common.remove"), quote=True)
+        rows = []
+        for i, interval in enumerate(intervals):
+            a, b = interval
+            frame_label = " – ".join((str(a - first + 1), str(b - first)))
+            start = controller_mod.fmt_clock(s.frame_times[a] - origin)
+            end = controller_mod.fmt_clock(s.frame_times[b - 1] - origin)
+            label = " – ".join((start, end))
+            remove_label = " ".join((remove, label))
+            active = interval == selected
+            rows.append(
+                f'<div class="cs-clip-row{" is-active" if active else ""}">'
+                f'<button type="button" class="cs-clip-text cs-range-interval-row" id="cs-interval-{i}" '
+                f'aria-pressed="{str(active).lower()}" title="{frame_label}"><span class="cs-clip-name">{label}</span></button>'
+                f'<button type="button" class="cs-clip-rm" id="cs-interval-remove-{i}" '
+                f'title="{remove}" aria-label="{remove_label}"'
+                f'{" disabled" if len(intervals) == 1 else ""}>×</button></div>')
+        restore_focus = self._interval_focus
+        element.set_inner_rml("".join(rows))
+        context = (s.source, index, s.range_rev)
+
+        def edit_interval(span, remove=False):
+            if context != (s.source, s.active_clip_index(), s.range_rev) or not s.can_edit_range_intervals():
+                return
+            if remove:
+                row = intervals.index(span)
+                next_row = row + 1 if row + 1 < len(intervals) else row - 1
+                self._interval_focus = (s.source, index, intervals[next_row]) if len(intervals) > 1 else None
+                s.set_range_interval(index, span, None)
+            else:
+                s.select_range_interval(span)
+
+        for i, interval in enumerate(intervals):
+            select = element.get_element_by_id(f"cs-interval-{i}")
+            remove_button = element.get_element_by_id(f"cs-interval-remove-{i}")
+            select.add_event_listener("click", lambda _, span=interval: edit_interval(span))
+            remove_button.add_event_listener("click", lambda _, span=interval: edit_interval(span, remove=True))
+            key = (s.source, index, interval)
+            select.add_event_listener("focus", lambda _, key=key: setattr(self, "_interval_focus", key))
+            select.add_event_listener("blur", lambda _, key=key: self._clear_interval_focus(key))
+            if key == restore_focus:
+                select.focus()
+
+    def _clear_interval_focus(self, key):
+        if self._interval_focus == key:
+            self._interval_focus = None
+
+    def _build_clips(self, doc, clips, can_edit: bool, *, list_id="cs-clips", reviewing=False):
+        el = doc.get_element_by_id(list_id)
+        if el is None:
+            return
+        self._end_clip_drag(None)
+        html = []
+        s = controller_mod.get()
+        reorder = can_edit and not reviewing and s.can_reorder_videos()
+        drag_label = html_lib.escape(lf.ui.tr("capture.reorder_clip"), quote=True) if reorder else ""
+        prefix = "cs-range-clip" if reviewing else "cs-clip"
+        active = s.active_clip_index()
+        remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
+        choose_colors = not reviewing and len(clips) > 1 and s.input_color_available()
+        for i, c in enumerate(clips):
+            path = str(c.get("path", ""))
+            title = html_lib.escape(path, quote=True)
+            name = html_lib.escape(str(c.get("display_name") or PurePath(path).name))
+            w = int(c.get("width", 0) or 0)
+            h = int(c.get("height", 0) or 0)
+            dur = controller_mod.fmt_clock(float(c.get("duration", 0.0) or 0.0), False)
+            meta = f"{w}×{h} · {dur}" if w > 0 and h > 0 else dur
+            action, glyph = remove, "×"
+            if reviewing:
+                span = s.review_clip_span(i)
+                kept = s.clip_kept_frames(span) if span is not None else None
+                intervals = s.range_intervals(i) if kept is not None else ()
+                if kept is None:
+                    meta = lf.ui.tr("capture.clip_excluded")
+                elif len(intervals) > 1:
+                    meta = f"{len(intervals)} · {lf.ui.tr('video_extractor.kept_ranges')}"
+                else:
+                    origin = s.frame_times[span[0]]
+                    a = controller_mod.fmt_clock(s.frame_times[kept[0]] - origin)
+                    b = controller_mod.fmt_clock(s.frame_times[kept[1] - 1] - origin)
+                    meta = f"{a} – {b}"
+                if s.clip_is_excluded(i):
+                    action, glyph = lf.ui.tr("capture.clip_include_action"), "+"
+                else:
+                    action = lf.ui.tr("capture.clip_exclude_action")
+                action = html_lib.escape(action, quote=True)
+            selected = " is-active" if i == active else ""
+            can_remove = can_edit and (reviewing or s.can_remove_video(i))
+            rm_btn = (f'<button type="button" class="cs-clip-rm" id="{prefix}-rm-{i}"'
+                      f' title="{action}" aria-label="{action}">{glyph}</button>') if can_remove else ""
+            grip = (f'<span class="cs-clip-grip" id="{prefix}-grip-{i}"'
+                    f' title="{drag_label}" aria-label="{drag_label}">'
+                    '<img src="../icon/scene/grip.png"/></span>') if reorder else ""
+            badge, color_select = (self._clip_color_control(s, i, f"{prefix}-color-{i}") if choose_colors
+                                   else ("", ""))
+            row = (
+                f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
+                f'{grip}<span class="cs-clip-idx" id="{prefix}-idx-{i}">{i + 1}</span>'
+                f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
+                f'<div class="cs-clip-facts"><span class="cs-clip-meta">{meta}</span>{badge}</div>{color_select}</div>'
+                f'{rm_btn}</div>'
+            )
+            html.append(f'<div class="cs-clip-slot" id="{prefix}-slot-{i}">{row}</div>' if reorder else row)
+        rows = "".join(html)
+        el.set_inner_rml(f'<div class="cs-clip-slots" id="cs-clip-slots">{rows}</div>' if reorder else rows)
+        if reorder:
+            slots = doc.get_element_by_id("cs-clip-slots")
+            if slots is not None:
+                slots.add_event_listener("dragdrop", self._drop_clip)
+        for i, c in enumerate(clips):
+            row = doc.get_element_by_id(f"{prefix}-{i}")
+            if row is not None:
+                start_t = float(c.get("start_time", 0.0) or 0.0)
+                row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
+            color_select = doc.get_element_by_id(f"{prefix}-color-{i}") if choose_colors else None
+            if color_select is not None:
+                # The row seeks to its clip when clicked.
+                color_select.add_event_listener("click", lambda ev: ev.stop_propagation())
+                color_select.add_event_listener(
+                    "change", lambda ev, path=c.get("path"): self._set_clip_input_color(ev, path))
+                if self._clip_color_focus_path == c.get("path"):
+                    self._clip_color_focus_path = None
+                    color_select.focus()
+            if reorder and row is not None:
+                grip = doc.get_element_by_id(f"{prefix}-grip-{i}")
+                if grip is not None:
+                    grip.set_attribute("aria-keyshortcuts", "ArrowUp ArrowDown")
+                    grip.add_event_listener("dragstart", lambda ev, idx=i: self._start_clip_drag(ev, idx))
+                    grip.add_event_listener("drag", self._move_clip_drag)
+                    grip.add_event_listener("dragend", self._end_clip_drag)
+                    grip.add_event_listener("keydown", lambda ev, idx=i: self._reorder_clip_with_key(ev, idx))
+                    if self._clip_focus_path == c.get("path"):
+                        self._clip_focus_path = None
+                        grip.set_class("has-restored-focus", True)
+                        grip.add_event_listener("blur", self._clear_clip_focus_style)
+                        grip.add_event_listener("mousedown", self._clear_clip_focus_style)
+                        grip.focus()
+                slot = doc.get_element_by_id(f"{prefix}-slot-{i}")
+                if slot is not None:
+                    slot.add_event_listener("dragover", lambda _ev, idx=i: self._preview_clip_drop(idx))
+            if can_edit:
+                rm = doc.get_element_by_id(f"{prefix}-rm-{i}")
+                if rm is not None:
+                    def _on_rm(ev, idx=i):
+                        ev.stop_propagation()
+                        if reviewing:
+                            controller_mod.get().toggle_clip_exclusion(idx)
+                        else:
+                            controller_mod.get().remove_video(idx)
+                    rm.add_event_listener("click", _on_rm)
+
+    @staticmethod
+    def _build_camera_masks(doc, container, s, locked: bool) -> None:
+        tr = lf.ui.tr
+        add_label = html_lib.escape(tr("capture.mask_add_file"))
+        rm_label = html_lib.escape(tr("capture.mask_remove_file"), quote=True)
+        disabled = ' disabled="disabled"' if locked else ""
+        rm_title = "" if locked else f' title="{rm_label}"'
+        groups_html = []
+        rm_bindings: list[tuple[str, int, str]] = []
+        dir_rm_bindings: list[tuple[str, int, str]] = []
+        target_count = s.mask_target_count() if hasattr(s, "mask_target_count") else max(1, int(s.lens_count))
+        dir_fn = s.lens_mask_dir_paths if hasattr(s, "lens_mask_dir_paths") else (lambda _l: ())
+        for lens in range(target_count):
+            label = html_lib.escape(
+                s.mask_target_label(lens) if hasattr(s, "mask_target_label") else s.lens_label(lens)
+            )
+            paths = s.lens_static_mask_paths(lens)
+            dirs = dir_fn(lens)
+            files_html = []
+            for idx, mpath in enumerate(paths):
+                name = html_lib.escape(os.path.basename(mpath))
+                full = html_lib.escape(mpath, quote=True)
+                rm_id = f"cs-cam-mask-rm-{lens}-{idx}"
+                rm_bindings.append((rm_id, lens, mpath))
+                files_html.append(
+                    f'<div class="cs-cam-mask-file" title="{full}">'
+                    f'<span class="cs-cam-mask-name">{name}</span>'
+                    f'<button type="button" class="cs-cam-mask-rm" id="{rm_id}"'
+                    f'{rm_title} aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'</div>'
+                )
+            for idx, dpath in enumerate(dirs):
+                base = os.path.basename(dpath.rstrip("/\\")) or dpath
+                name = html_lib.escape(f"{base}/")
+                full = html_lib.escape(dpath, quote=True)
+                rm_id = f"cs-cam-mask-dir-rm-{lens}-{idx}"
+                dir_rm_bindings.append((rm_id, lens, dpath))
+                files_html.append(
+                    f'<div class="cs-cam-mask-file" title="{full}">'
+                    f'<span class="cs-cam-mask-name">{name}</span>'
+                    f'<button type="button" class="cs-cam-mask-rm" id="{rm_id}"'
+                    f'{rm_title} aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'</div>'
+                )
+            files_block = f'<div class="cs-cam-mask-files">{"".join(files_html)}</div>' if files_html else ""
+            groups_html.append(
+                f'<div class="cs-cam-mask-group">'
+                f'<div class="cs-cam-mask-head">'
+                f'<span class="cs-cam-mask-label">{label}</span>'
+                f'<button type="button" class="btn btn--secondary cs-cam-mask-add"'
+                f' id="cs-cam-mask-add-{lens}"{disabled}>{add_label}</button>'
+                f'</div>'
+                f'{files_block}'
+                f'</div>'
+            )
+        container.set_inner_rml("".join(groups_html))
+        for lens in range(target_count):
+            add_btn = doc.get_element_by_id(f"cs-cam-mask-add-{lens}")
+            if add_btn is not None:
+                def _on_add(ev, l=lens):
+                    ev.stop_propagation()
+                    controller_mod.get().choose_lens_static_mask(l)
+                add_btn.add_event_listener("click", _on_add)
+        for rm_id, lens, mpath in rm_bindings:
+            rm_btn = doc.get_element_by_id(rm_id)
+            if rm_btn is not None:
+                def _on_rm_file(ev, l=lens, p=mpath):
+                    ev.stop_propagation()
+                    controller_mod.get().remove_lens_static_mask(l, p)
+                rm_btn.add_event_listener("click", _on_rm_file)
+        for rm_id, lens, dpath in dir_rm_bindings:
+            rm_btn = doc.get_element_by_id(rm_id)
+            if rm_btn is not None:
+                def _on_rm_dir(ev, l=lens, p=dpath):
+                    ev.stop_propagation()
+                    controller_mod.get().remove_lens_mask_dir(l, p)
+                rm_btn.add_event_listener("click", _on_rm_dir)
+
+    @staticmethod
+    def _clear_clip_focus_style(event):
+        event.current_target().set_class("has-restored-focus", False)
+
+    def _reorder_clip_with_key(self, event, index):
+        key = int(event.get_parameter("key_identifier", "0"))
+        if key not in (KI_UP, KI_DOWN):
+            return
+        event.stop_propagation()
+        s = controller_mod.get()
+        target = index + (-1 if key == KI_UP else 1)
+        if s.can_reorder_videos() and 0 <= index < len(s.clips) and 0 <= target < len(s.clips):
+            moved_path = s.clips[index]["path"]
+            s.move_video(index, target, on_commit=lambda p=moved_path: setattr(self, "_clip_focus_path", p))
+
+    def _start_clip_drag(self, event, index):
+        s = controller_mod.get()
+        doc = self._doc
+        count = len(s.clips)
+        if doc is None or not s.can_reorder_videos() or not 0 <= index < count:
+            return
+        slots = doc.get_element_by_id("cs-clip-slots")
+        row = doc.get_element_by_id(f"cs-clip-{index}")
+        if slots is None or row is None:
+            return
+        grab_offset = float(event.get_parameter("mouse_y", "0")) - row.absolute_top
+        self._clip_drag = (s.source, count, index, index, grab_offset)
+        slots.set_class("is-reordering", True)
+        row.set_class("is-dragged", True)
+
+    def _move_clip_drag(self, event):
+        if self._clip_drag is None:
+            return
+        _, count, index, _, grab_offset = self._clip_drag
+        doc = self._doc
+        row = doc.get_element_by_id(f"cs-clip-{index}")
+        slot = doc.get_element_by_id(f"cs-clip-slot-{index}")
+        first = doc.get_element_by_id("cs-clip-slot-0")
+        last = doc.get_element_by_id(f"cs-clip-slot-{count - 1}")
+        if row is None or slot is None or first is None or last is None:
+            self._end_clip_drag(event)
+            return
+        y = float(event.get_parameter("mouse_y", "0")) - grab_offset
+        offset = min(max(y, first.absolute_top), last.absolute_top) - slot.absolute_top
+        row.set_property("top", f"{offset:g}px")
+
+    def _preview_clip_drop(self, target):
+        if self._clip_drag is None:
+            return
+        source, count, index, previous, grab_offset = self._clip_drag
+        if source is not controller_mod.get().source or not 0 <= target < count or previous == target:
+            return
+        doc = self._doc
+        # Keep the hit targets in their original slots while moving the cards.
+        slots, rows, badges = [
+            [doc.get_element_by_id(f"cs-clip-{prefix}{i}") for i in range(count)]
+            for prefix in ("slot-", "", "idx-")
+        ]
+        if any(el is None for elements in (slots, rows, badges) for el in elements):
+            self._end_clip_drag(None)
+            return
+        self._clip_drag = (source, count, index, target, grab_offset)
+        order = list(range(count))
+        order.insert(target, order.pop(index))
+        for position, clip in enumerate(order):
+            if clip != index:
+                offset = slots[position].absolute_top - slots[clip].absolute_top
+                rows[clip].set_property("top", f"{offset:g}px")
+            badges[clip].set_inner_rml(str(position + 1))
+
+    def _end_clip_drag(self, _event):
+        drag, self._clip_drag = self._clip_drag, None
+        doc = self._doc
+        if drag is None or doc is None:
+            return
+        slots = doc.get_element_by_id("cs-clip-slots")
+        if slots is not None:
+            slots.set_class("is-reordering", False)
+        for i in range(drag[1]):
+            row = doc.get_element_by_id(f"cs-clip-{i}")
+            if row is not None:
+                row.remove_property("top")
+                row.set_class("is-dragged", False)
+            badge = doc.get_element_by_id(f"cs-clip-idx-{i}")
+            if badge is not None:
+                badge.set_inner_rml(str(i + 1))
+
+    def _drop_clip(self, event):
+        drag = self._clip_drag
+        if drag is None:
+            return
+        self._end_clip_drag(event)
+        s = controller_mod.get()
+        if drag[0] is s.source:
+            event.stop_propagation()
+            s.move_video(drag[2], drag[3])
+
+    def _toggle_recent(self):
+        s = controller_mod.get()
+        self._recent_rows = s.recent_shelf() if self._recent_rows is None else None
+        self._shelf_built = False
+        s.touch(timeline=False)
+
+    def _packed_options_open(self, controller):
+        if controller.metadata.get("packed_fisheye_layout") or controller.metadata.get("assume_equirectangular"):
+            return True
+        if self._layout_options_source == controller.capture_path and self._layout_options_override is not None:
+            return self._layout_options_override
+        return bool(controller.metadata.get("packed_fisheye_suggested"))
+
+    def _toggle_packed_options(self):
+        s = controller_mod.get()
+        if not s.can_change_packed_layout() or s.source_change_blocked():
+            return
+        self._layout_options_override = not self._packed_options_open(s)
+        self._layout_options_source = s.capture_path
+        s.touch(timeline=False)
+
+    def _open_recent(self, path):
+        s = controller_mod.get()
+        self._recent_rows = None
+        s.touch(timeline=False)
+        open_capture(path, append_videos=True)
+
+    def _build_shelf(self, doc, rows):
+        el = doc.get_element_by_id("cs-shelf")
+        if el is None:
+            return
+        html = []
+        for i, r in enumerate(rows):
+            src = _preview_src(r["thumb"], 128)
+            thumb_style = f' style="decorator: image({src} cover center);"' if src else ""
+            name_esc = html_lib.escape(str(r["name"]))
+            meta_esc = html_lib.escape(str(r["meta"]))
+            html.append(
+                f'<div class="cs-shelf-row" id="cs-shelf-{i}">'
+                f'<div class="cs-shelf-thumb"{thumb_style}></div>'
+                f'<div class="cs-shelf-text"><span class="cs-shelf-name">{name_esc}</span>'
+                f'<span class="cs-shelf-meta">{meta_esc}</span></div></div>'
+            )
+        el.set_inner_rml("".join(html))
+        for i, r in enumerate(rows):
+            row = doc.get_element_by_id(f"cs-shelf-{i}")
+            if row is not None:
+                row.add_event_listener("click", lambda _e, p=r["path"]: self._open_recent(p))
+
+    @staticmethod
+    def _toggle_visuals_drawer():
+        s = controller_mod.get()
+        s.show_visuals = not s.show_visuals
+        s.touch(timeline=False)
+
+    # ------------------------------------------------------------------ Text helpers
+    @staticmethod
+    def _flow_text() -> str:
+        return controller_mod.get().flow_text()
+
+    @staticmethod
+    def _dev_name() -> str:
+        s = controller_mod.get()
+        if not s.capture_path:
+            return ""
+        if len(s.clips) > 1 and not os.path.isdir(s.capture_path):
+            return lf.ui.tr("capture.videos_count").format(count=len(s.clips))
+        return PurePath(s.capture_path).name or s.capture_path
+
+    @staticmethod
+    def _dev_product() -> str:
+        s = controller_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            model = str((s.metadata or {}).get("device_model") or "MVP-S1")
+            return f"Tersus {model} · LiDAR · fisheye · IMU"
+        if s.source_kind == "video":
+            if s.is_fisheye and s.lens_count == 2:
+                return lf.ui.tr("capture.source_dual_fisheye")
+            if s.lens_count > 1:
+                return lf.ui.tr("capture.source_rig")
+            return lf.ui.tr("capture.source_video")
+        if s.source_kind == "image_folder":
+            return lf.ui.tr("capture.source_image_folder")
+        return lf.ui.tr("capture.inspecting") if s.loading else ""
+
+    @staticmethod
+    def _dev_serial() -> str:
+        s = controller_mod.get()
+        m = s.metadata or {}
+        sn = str(m.get("serial_number") or "")
+        fw = str(m.get("firmware") or "")
+        if sn and fw:
+            return f"SN {sn} · FW {fw}"
+        if sn:
+            return f"SN {sn}"
+        return ""
+
+    @staticmethod
+    def _pill_cam() -> str:
+        s = controller_mod.get()
+        if not s.lenses:
+            return "…"
+        resolutions = [f"{lens['width']}×{lens['height']}" for lens in s.lenses]
+        if len(set(resolutions)) == 1:
+            return f"{len(resolutions)}× {resolutions[0]}"
+        return " · ".join(resolutions)
+
+    @staticmethod
+    def _pill_calib() -> str:
+        s = controller_mod.get()
+        if s.metadata.get("packed_fisheye_layout") and not s.calibration_path:
+            return lf.ui.tr("common.auto")
+        cal = str((s.metadata or {}).get("calibration_time") or "")
+        if cal:
+            return lf.ui.tr("capture.calibration_factory").format(date=cal[:10])
+        return lf.ui.tr("status.ready" if (s.report or {}).get("tracking_calibration_ready") else "common.auto")
+
+    @staticmethod
+    def _pill_mount() -> str:
+        s = controller_mod.get()
+        return lf.ui.tr("capture.mount_calibrated" if (s.metadata or {}).get("imu_calibrated") else "capture.mount_nominal")
+
+    @staticmethod
+    def _pill_rtk() -> str:
+        s = controller_mod.get()
+        rtk = str((s.metadata or {}).get("rtk_fixed_ratio") or "")
+        if not rtk or rtk.startswith("0.00"):
+            return lf.ui.tr("capture.rtk_no_fix")
+        return rtk
+
+    @staticmethod
+    def _fact_size() -> str:
+        s = controller_mod.get()
+        n = int((s.metadata or {}).get("folder_bytes") or 0)
+        if n <= 0 and s.video_paths:
+            total = 0
+            for vp in s.video_paths:
+                try:
+                    total += os.path.getsize(vp)
+                except OSError:
+                    pass
+            n = total
+        if n <= 0 and s.capture_path and os.path.isfile(s.capture_path):
+            try:
+                n = os.path.getsize(s.capture_path)
+            except OSError:
+                n = 0
+        return controller_mod.fmt_bytes(n) if n > 0 else "—"
+
+    @staticmethod
+    def _facts() -> str:
+        s = controller_mod.get()
+        parts = []
+        dt = controller_mod.fmt_capture_date(str((s.metadata or {}).get("capture_time") or ""))
+        if dt:
+            parts.append(dt)
+        if s.frame_count > 0:
+            key = "capture.frame_groups_count" if s.lens_count > 1 else "capture.frames_count"
+            parts.append(lf.ui.tr(key).format(count=f"{s.frame_count:,}"))
+        return " · ".join(parts)
+
+    @staticmethod
+    def _source_note() -> str:
+        s = controller_mod.get()
+        if s.loading:
+            return lf.ui.tr("capture.inspecting")
+        if s.preview_cloud:
+            return lf.ui.tr("capture.source_cloud_ready").format(count=f"{s.preview_point_count / 1e6:.1f}")
+        return ""
+
+    @staticmethod
+    def _sum1() -> str:
+        s = controller_mod.get()
+        if not s.capture_path:
+            return ""
+        name = PurePath(s.capture_path).name
+        if len(s.clips) > 1:
+            count = lf.ui.tr("capture.videos_count").format(count=len(s.clips))
+            return f"{name} · {count}" if os.path.isdir(s.capture_path) else count
+        if s.odometry:
+            return f"{name} · {s.odometry['path_length_m']:.0f} m"
+        return name
+
+    @staticmethod
+    def _sum2() -> str:
+        s = controller_mod.get()
+        if s.frame_count <= 0:
+            return ""
+        kept = s.kept_count()
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        ex = f" · {len(s.excluded)} excluded" if s.excluded else ""
+        return f"{kept} / {s.frame_count} {unit}{ex}"
+
+    @staticmethod
+    def _suggestion_text() -> str:
+        s = controller_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"Excluded {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
+
+    @staticmethod
+    def _suggestion_hint() -> str:
+        s = controller_mod.get()
+        if s.suggestion is None:
+            return ""
+        a, b = s.suggestion
+        return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
+
+    @staticmethod
+    def _cov(lens: int) -> str:
+        s = controller_mod.get()
+        if lens >= len(s.coverage):
+            return ""
+        c = s.coverage[lens]
+        target = s._external_mask_target(lens) if hasattr(s, "_external_mask_target") else lens
+        if hasattr(s, "mask_target_label"):
+            label = s.mask_target_label(target)
+        elif hasattr(s, "lens_label"):
+            label = s.lens_label(lens)
+        else:
+            label = _tr("capture.mask_lens_label", "Lens {lens}").format(lens=lens + 1)
+        parts = [f"{label}: {100.0 * c['masked']:.1f}% masked"]
+        if c["rim"] > 0.001:
+            parts.append(f"rim {100.0 * c['rim']:.1f}%")
+        if c["paint"] > 0.001:
+            parts.append(f"paint {100.0 * c['paint']:.1f}%")
+        if c["sam"] > 0.001:
+            if s.operator_mask_has_masks() and not s.sam_enabled_for(s.frame):
+                parts.append(f"{lf.ui.tr('capture.mask_operator_short')} {100.0 * c['sam']:.1f}%")
+            else:
+                parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
+        return " · ".join(parts)
+
+    @staticmethod
+    def _engine_text() -> str:
+        s = controller_mod.get()
+        if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
+            return "Tersus LiDAR-Inertial-Visual SLAM · IESKF · loop closure · visual-LiDAR BA"
+        if cameras := s.calibration_info.get("cameras"):
+            return lf.ui.tr("capture.rig_cameras").format(count=len(cameras))
+        if len(s.clips) > 1:
+            return f"Multi-video Visual SLAM ({len(s.clips)} videos) · cross-clip relocalization · global BA"
+        return "Visual SLAM · unified mask filtering · bundle adjustment"
+
+    @staticmethod
+    def _step_value(i: int) -> str:
+        s = controller_mod.get()
+        snap = s.snap
+        if not snap:
+            return ""
+        if i == 0:
+            kf = int(snap.get("keyframes", 0) or 0)
+            if cameras := s.calibration_info.get("cameras"):
+                rig = lf.ui.tr("capture.rig_cameras").format(count=len(cameras))
+                return f"{rig} · {kf} KF"
+            vc = max(int(snap.get("video_count", 0) or 0), len(s.video_paths))
+            if vc > 1:
+                vi = int(snap.get("active_video_index", 0) or 0)
+                return f"Vid {min(vi + 1, vc)}/{vc} · {kf} KF"
+            return f"{kf} KF"
+        if i == 1:
+            loops = int(snap.get("loop_closures", 0) or 0)
+            return f"{loops} loop{'s' if loops != 1 else ''}" if loops else "—"
+        if i == 2:
+            rp = float(snap.get("reprojection_median_px", 0.0) or 0.0)
+            return f"{rp:.2f} px" if rp > 0.0 else "…"
+        if i == 3:
+            if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+                dv = int(snap.get("depth_views", 0) or 0)
+                dt = int(snap.get("depth_total", 0) or 0)
+                if dt > 0:
+                    return f"{min(dv, dt)}/{dt} views"
+            pts = int(snap.get("map_points", 0) or 0)
+            return f"{pts / 1e6:.2f} M pts" if pts >= 1e6 else (f"{pts / 1e3:.0f}k pts" if pts > 0 else "…")
+        return ""
+
+    @staticmethod
+    def _track_progress() -> str:
+        s = controller_mod.get()
+        snap = s.snap
+        if not snap:
+            return "0"
+        if str(snap.get("phase", "")).lower() in ("opening", "initializing"):
+            return str(float(snap.get("startup_progress", 0.0) or 0.0))
+        if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+            dm = str(snap.get("depth_message") or "")
+            frac = None
+            if "/" in dm:
+                parts = dm.split("/")
+                try:
+                    num = float(parts[0].strip().split()[-1])
+                    den = float(parts[1].strip().split()[0])
+                    if den > 0:
+                        frac = min(1.0, max(0.0, num / den))
+                except (ValueError, IndexError):
+                    frac = None
+            dml = dm.lower()
+            if "estimating depth" in dml:
+                p = 0.05 + 0.45 * (frac if frac is not None else 0.0)
+            elif "refining depth (mvs)" in dml:
+                p = 0.55 + 0.25 * (frac if frac is not None else 0.0)
+            elif "refining depth" in dml:
+                p = 0.52
+            elif "fusing" in dml:
+                p = 0.82 + 0.10 * (frac if frac is not None else 0.0)
+            elif "carving" in dml or "consolidat" in dml:
+                p = 0.94
+            else:
+                dv = float(snap.get("depth_views", 0) or 0)
+                dt = float(snap.get("depth_total", 0) or 0)
+                p = 0.10 + 0.40 * min(1.0, dv / dt) if dt > 0 else 0.15
+            return f"{min(0.98, max(0.05, p)):.3f}"
+        dur = max(0.001, float(snap.get("duration", s.duration) or s.duration or 1.0))
+        ts = float(snap.get("timestamp", 0.0) or 0.0)
+        return str(min(1.0, max(0.0, ts / dur)))
+
+    @staticmethod
+    def _slam_msg() -> str:
+        s = controller_mod.get()
+        if s.slam_stopping():
+            return lf.ui.tr("runtime.task_cancelling")
+        if s.slam_phase == "done":
+            return _fmt_ba(str(s.snap.get("final_ba_status") or "Finished"))
+        if str(s.snap.get("state", "")).lower() in ("draining depth", "adding depth"):
+            dm = str(s.snap.get("depth_message") or "").strip()
+            if dm:
+                return dm
+        return str(s.snap.get("message") or "Starting SLAM…")
+
+    @staticmethod
+    def _mask_audit_text() -> str:
+        s = controller_mod.get()
+        rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
+        inside = int(s.snap.get("masked_keypoints_in_mask", 0) or 0)
+        return f"Masks: {rej:,} rejected · {inside} inside"
+
+    @staticmethod
+    def _sum4() -> str:
+        s = controller_mod.get()
+        if s.slam_phase == "done":
+            label, val = s.fit_chip()
+            return f"{label} {val}"
+        if s.slam_phase in ("starting", "running", "finishing"):
+            return str(s.snap.get("state") or "Running")
+        return ""
+
+    @classmethod
+    def _sum5(cls) -> str:
+        s = controller_mod.get()
+        if s.dataset_export_only and s.handoff_phase == "exporting":
+            shown = getattr(s, "_shown_export_progress", None)
+            phase, _done, total = shown or (0, 0, 0)
+            label = cls._export_phase_label(int(phase), int(total))
+            pct = cls._handoff_progress_pct()
+            return f"{label} · {pct}" if pct else label
+        if s.handoff_phase == "handed_off":
+            return "Training tab active"
+        if s.handoff_phase in ("exporting", "loading", "settling"):
+            return "Preparing…"
+        return ""
+
+    @staticmethod
+    def _result_line() -> str:
+        s = controller_mod.get()
+        snap = s.snap
+        pts = int(snap.get("map_points", 0) or 0)
+        cloud = f"{pts / 1e6:.2f} M points" if pts >= 1e6 else f"{pts:,} points"
+        kf = int(snap.get("keyframes", 0) or 0)
+        loops = int(snap.get("loop_closures", 0) or 0)
+        return f"{kf} keyframes · {loops} loops · {cloud}"
+
+    @staticmethod
+    def _result_line2() -> str:
+        s = controller_mod.get()
+        label, val = s.fit_chip()
+        rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
+        if rej > 0:
+            return f"{label} {val} · {rej:,} masked keypoints rejected"
+        return f"{label} {val}"
+
+    @staticmethod
+    def _result_masks() -> str:
+        s = controller_mod.get()
+        op_state = s.snap.get("operator_mask")
+        stage3_status = (
+            s.operator_mask_result_status
+            if s.auto_operator_mask and s.operator_mask_has_terminal_status()
+            else ""
+        )
+        if stage3_status == "partial" or (not op_state or op_state == "off"):
+            if stage3_status:
+                op_state = stage3_status
+        operator = {
+            "masked": "capture.operator_masked",
+            "partial": "capture.operator_partial",
+            "not_found": "capture.operator_not_found",
+            "missing_weights": "capture.operator_missing_weights",
+            "failed": "capture.operator_failed",
+        }.get(op_state)
+        summary = f"Unified masks: {s.mask_summary(all_clips=True)}"
+        return f"{summary} · {lf.ui.tr(operator)}" if operator else summary
+
+    @staticmethod
+    def _result_range() -> str:
+        s = controller_mod.get()
+        kept = s.kept_count() if s.frame_count else 0
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        return f"Training range: {kept} / {s.frame_count} {unit}"
+
+    @staticmethod
+    def _export_fps_text() -> str:
+        s = controller_mod.get()
+        fps = max(0.1, float(s.frame_sel_export_fps or 2.0))
+        est = s.estimated_export_frames()
+        rate = f"{fps:g} fps"
+        return f"{rate} (~{est:,})" if est > 0 else rate
+
+    @staticmethod
+    def _proposal_text() -> str:
+        s = controller_mod.get()
+        p = s.frame_proposal
+        if p is None:
+            if s._proposal_future is not None:
+                return "Analyzing frame sharpness…"
+            return ""
+        tot = int(p.get("total_keyframes", 0) or 0)
+        prop = int(p.get("proposed_keyframes", 0) or 0)
+        blur = int(p.get("blurry_rejected", 0) or 0)
+        spat = int(p.get("spatial_rejected", 0) or 0)
+        unit = "pairs" if s.lens_count > 1 else "frames"
+        if tot <= 0:
+            return ""
+        parts = []
+        if blur > 0:
+            parts.append(f"{blur:,} blurry")
+        if spat > 0:
+            parts.append(f"{spat:,} skipped")
+        suffix = f" ({' · '.join(parts)})" if parts else ""
+        return f"Proposed: {prop:,} / {tot:,} {unit}{suffix}"
+
+    @staticmethod
+    def _export_phase_label(phase: int, total: int) -> str:
+        if phase == 0:
+            key = "capture.export_scoring_sharpness" if total > 0 else "runtime.export_preparing_data"
+            return lf.ui.tr(key)
+        phases = (
+            "runtime.export_preparing_data",
+            "capture.export_extracting_images",
+            "capture.export_writing_masks",
+            "capture.dataset_export_undistort",
+            "runtime.export_writing_colmap",
+            "capture.export_finalizing",
+        )
+        return lf.ui.tr(phases[phase] if 0 <= phase < len(phases) else phases[0])
+
+    @staticmethod
+    def _format_eta(seconds: float) -> str:
+        secs = max(1, int(round(seconds)))
+        if secs < 60:
+            return f"~{secs}s"
+        mins, rem = divmod(secs, 60)
+        return f"~{mins}m {rem:02d}s"
+
+    @staticmethod
+    def _export_phase_fraction(phase: int, completed: int, total: int, *, undistort: bool = False) -> float:
+        sub = min(1.0, max(0.0, float(completed) / float(total))) if total > 0 else 0.0
+        if undistort:
+            ranges = (
+                (0.02, 0.12),  # 0: preparing / sharpness analysis
+                (0.12, 0.58),  # 1: images
+                (0.58, 0.68),  # 2: masks
+                (0.68, 0.92),  # 3: undistort
+                (0.94, 0.98),  # 4: writing sparse model
+                (0.98, 0.99),  # 5: finalizing output folder
+            )
+        else:
+            ranges = (
+                (0.02, 0.12),  # 0: preparing / sharpness analysis
+                (0.12, 0.80),  # 1: images
+                (0.80, 0.90),  # 2: masks
+                (0.90, 0.94),  # 3: undistort (unused when off)
+                (0.94, 0.98),  # 4: writing sparse model
+                (0.98, 0.99),  # 5: finalizing output folder
+            )
+        if 0 <= phase < len(ranges):
+            lo, hi = ranges[phase]
+            return lo + (hi - lo) * sub
+        return 0.02
+
+    @classmethod
+    def _handoff_progress_value(cls) -> float:
+        s = controller_mod.get()
+        phase_name = getattr(s, "handoff_phase", "")
+        shown = getattr(s, "_shown_export_progress", None)
+        if phase_name == "exporting":
+            p, done, total = shown or (0, 0, 0)
+            undistort = bool(getattr(s, "_export_has_undistort", getattr(s, "dataset_export_undistort", False)))
+            frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=undistort)
+            if not getattr(s, "dataset_export_only", True):
+                return frac * 0.70
+            return frac
+        if phase_name == "loading":
+            if shown is not None:
+                p, done, total = shown
+                frac = cls._export_phase_fraction(int(p), int(done), int(total), undistort=False)
+                return frac * 0.88
+            return 0.75
+        if phase_name == "settling":
+            return 0.92
+        return 0.0
+
+    @classmethod
+    def _handoff_progress(cls) -> str:
+        val = cls._handoff_progress_value()
+        return "0" if val <= 0.0 else f"{min(1.0, max(0.0, val)):.3f}"
+
+    @classmethod
+    def _handoff_progress_pct(cls) -> str:
+        s = controller_mod.get()
+        if getattr(s, "handoff_phase", "") not in ("exporting", "loading", "settling"):
+            return ""
+        val = cls._handoff_progress_value()
+        return f"{int(round(min(1.0, max(0.0, val)) * 100))}%"
+
+    @classmethod
+    def _handoff_text(cls) -> str:
+        s = controller_mod.get()
+        shown = getattr(s, "_shown_export_progress", None)
+        if s.handoff_phase == "exporting" or (s.handoff_phase == "loading" and shown is not None):
+            phase, completed, total = shown or (0, 0, 0)
+            phase_i, done_i, total_i = int(phase), int(completed), int(total)
+            if s.handoff_phase == "loading" and phase_i == 4:
+                return "Loading dataset & enabling Mask Mode…"
+            label = cls._export_phase_label(phase_i, total_i)
+            timing = getattr(s, "_export_phase_timing", None)
+            elapsed = (time.monotonic() - float(timing[1])) if (timing is not None and timing[0] == phase_i) else 0.0
+            if total_i <= 0:
+                return f"{label} · {int(elapsed)}s" if elapsed >= 2.0 else label
+            text = f"{label} · {done_i:,} / {total_i:,}"
+            if timing is not None and timing[0] == phase_i and 0 < done_i < total_i:
+                delta = done_i - int(timing[2])
+                if elapsed >= 1.5 and delta > 0:
+                    rate = delta / elapsed
+                    eta = (total_i - done_i) / rate
+                    text = f"{text} · {rate:.0f}/s · {cls._format_eta(eta)}"
+            elif timing is not None and timing[0] == phase_i and done_i == 0 and elapsed >= 2.0:
+                text = f"{text} · {int(elapsed)}s"
+            return text
+        if s.handoff_phase == "loading":
+            return "Loading dataset & enabling Mask Mode…"
+        if s.handoff_phase == "settling":
+            return "Framing scene & opening Training tab…"
+        if s.handoff_phase == "handed_off":
+            cams = int(s.handoff_counts.get("cameras", 0))
+            masks = int(s.handoff_counts.get("masks", 0))
+            return f"Loaded {cams:,} cameras · {masks:,} masks · Mask Mode enabled"
+        return ""
+
+    @staticmethod
+    def _mask_busy_text() -> str:
+        s = controller_mod.get()
+        if s.operator_mask_running():
+            return mk.operator_mask_status_text(s)
+        if s._people_range is not None or s._active_range_job is not None:
+            return mk.sam_tool_status(s)
+        if s.people_proposal is not None and not s.people_proposal.ready:
+            return s.people_status
+        if s.sam.busy:
+            return mk.sam_live_phase_text(s)
+        if s.auto_operator_mask and s.operator_mask_has_terminal_status():
+            return mk.operator_mask_status_text(s)
+        return ""
+
+    @staticmethod
+    def _mask_busy_has_progress() -> bool:
+        s = controller_mod.get()
+        if s.operator_mask_running():
+            return mk.operator_mask_has_progress(s)
+        if s._people_range is not None or s._active_range_job is not None:
+            return True
+        return mk.sam_download_progress(s)[0]
+
+    @staticmethod
+    def _mask_busy_progress() -> str:
+        s = controller_mod.get()
+        if s.operator_mask_running():
+            return str(mk.operator_mask_progress(s))
+        if s._people_range is not None or s._active_range_job is not None:
+            return str(float((s.mask_range_status or {}).get("progress", 0.0)))
+        has_dl, frac = mk.sam_download_progress(s)
+        return str(frac if has_dl else 0.0)
+
+    @staticmethod
+    def _timeline_tooltip() -> str:
+        label = lf.ui.tr("capture.timeline_label")
+        keymap = lf.keymap
+        trigger = keymap.get_trigger_description(
+            keymap.Action.CAPTURE_TOGGLE_TIMELINE, keymap.ToolMode.CAPTURE,
+        )
+        return f"{label} ({trigger})" if trigger else label
+
+    @staticmethod
+    def _train_label() -> str:
+        s = controller_mod.get()
+        if s.handoff_phase in ("exporting", "loading", "settling"):
+            return lf.ui.tr("capture.exporting_scene")
+        return lf.ui.tr("capture.prepare_training")
+
+    @staticmethod
+    def _export_note() -> str:
+        s = controller_mod.get()
+        if s.exported_dataset_dir:
+            return lf.ui.tr("capture.dataset_exported").format(path=s.exported_dataset_dir)
+        if s.dataset_dir:
+            return f"Dataset: {s.dataset_dir}"
+        return ""

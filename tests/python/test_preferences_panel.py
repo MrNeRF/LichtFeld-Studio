@@ -31,7 +31,8 @@ def test_project_folder_remove_label_uses_sentence_case_in_all_locales():
 
 
 @pytest.fixture
-def preferences_panel_module(monkeypatch):
+def preferences_panel_module(monkeypatch, tmp_path):
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path))
     project_root = Path(__file__).parent.parent.parent
     source_python = project_root / "src" / "python"
     if str(source_python) in sys.path:
@@ -305,7 +306,7 @@ def preferences_panel_module(monkeypatch):
             {
                 name: index
                 for index, name in enumerate(
-                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW")
+                    ("GLOBAL", "SELECTION", "TRANSLATE", "ROTATE", "SCALE", "ALIGN", "CROP_BOX", "WALK", "VR", "EDITOR", "IMAGE_PREVIEW", "CAPTURE")
                 )
             },
         ),
@@ -321,6 +322,11 @@ def preferences_panel_module(monkeypatch):
             IMAGE_PREVIEW_DELETE=SimpleNamespace(name="IMAGE_PREVIEW_DELETE", value=114),
             IMAGE_PREVIEW_GENERATE=SimpleNamespace(name="IMAGE_PREVIEW_GENERATE", value=115),
             IMAGE_PREVIEW_REMOVE_POINT=SimpleNamespace(name="IMAGE_PREVIEW_REMOVE_POINT", value=116),
+            CAPTURE_TOGGLE_TIMELINE=SimpleNamespace(name="CAPTURE_TOGGLE_TIMELINE", value=120),
+            CAPTURE_TOGGLE_MASK_OVERLAY=SimpleNamespace(name="CAPTURE_TOGGLE_MASK_OVERLAY", value=121),
+            CAPTURE_MASK_BRUSH=SimpleNamespace(name="CAPTURE_MASK_BRUSH", value=122),
+            CAPTURE_MASK_ERASE=SimpleNamespace(name="CAPTURE_MASK_ERASE", value=123),
+            CAPTURE_EXCLUDE_SPAN=SimpleNamespace(name="CAPTURE_EXCLUDE_SPAN", value=124),
             CAMERA_ORBIT=SimpleNamespace(name="CAMERA_ORBIT", value=1),
             CAMERA_PAN=SimpleNamespace(name="CAMERA_PAN", value=2),
             CAMERA_ZOOM=SimpleNamespace(name="CAMERA_ZOOM", value=3),
@@ -365,6 +371,8 @@ def preferences_panel_module(monkeypatch):
             ),
             DEPTH_ADJUST_FAR=SimpleNamespace(name="DEPTH_ADJUST_FAR", value=36),
             APPLY_CROP_BOX=SimpleNamespace(name="APPLY_CROP_BOX", value=37),
+            ALIGN_PREVIOUS_PAIR=SimpleNamespace(name="ALIGN_PREVIOUS_PAIR", value=118),
+            ALIGN_NEXT_PAIR=SimpleNamespace(name="ALIGN_NEXT_PAIR", value=119),
             NODE_PICK=SimpleNamespace(name="NODE_PICK", value=38),
             NODE_RECT_SELECT=SimpleNamespace(name="NODE_RECT_SELECT", value=39),
             UNDO=SimpleNamespace(name="UNDO", value=40),
@@ -408,8 +416,9 @@ def preferences_panel_module(monkeypatch):
             TOOL_SCALE_DISTANCE=SimpleNamespace(name="TOOL_SCALE_DISTANCE", value=94),
             PIE_MENU=SimpleNamespace(name="PIE_MENU", value=62),
             TOGGLE_UI=SimpleNamespace(name="TOGGLE_UI", value=63),
-            TOGGLE_LEFT_DOCK=SimpleNamespace(name="TOGGLE_LEFT_DOCK", value=110),
-            TOGGLE_RIGHT_DOCK=SimpleNamespace(name="TOGGLE_RIGHT_DOCK", value=111),
+            TOGGLE_LEFT_DOCK=SimpleNamespace(name="TOGGLE_LEFT_DOCK", value=125),
+            TOGGLE_RIGHT_DOCK=SimpleNamespace(name="TOGGLE_RIGHT_DOCK", value=126),
+            TOGGLE_BOTTOM_DOCK=SimpleNamespace(name="TOGGLE_BOTTOM_DOCK", value=127),
             TOGGLE_FULLSCREEN=SimpleNamespace(name="TOGGLE_FULLSCREEN", value=64),
             OPEN_PREFERENCES=SimpleNamespace(name="OPEN_PREFERENCES", value=65),
             TOGGLE_MCP_SERVER=SimpleNamespace(name="TOGGLE_MCP_SERVER", value=66),
@@ -551,6 +560,30 @@ def test_language_selection_does_not_reload_active_language(preferences_panel_mo
     assert state.set_language_calls == []
 
 
+def test_mask_overlay_color_select_and_appearance_reset(preferences_panel_module, tmp_path, monkeypatch):
+    module, _state = preferences_panel_module
+    for name in ("set_theme", "set_progress_bar_style", "set_viewport_chrome_style",
+                 "set_viewport_toolbar_position", "set_ui_scale", "set_scene_reconstruction",
+                 "reset_scene_reconstruction_preferences"):
+        monkeypatch.setattr(module.lf.ui, name, lambda *_args: None, raising=False)
+    from lfs_plugins import mask_overlay_preferences as prefs
+    panel = module.PreferencesPanel()
+    red = str(prefs.COLORS.index("red"))
+
+    assert panel._mask_overlay_color_index() == "0"
+    panel._set_mask_overlay_color_index(red)
+
+    assert panel._mask_overlay_color_index() == red
+    saved = json.loads((tmp_path / "image_preview.json").read_text(encoding="utf-8"))
+    assert saved["mask_overlay_color"] == "red"
+
+    panel._set_mask_overlay_color_index("99")
+    assert prefs.get_color() == "red"
+
+    panel._reset_section("appearance")
+    assert prefs.get_color() == "theme"
+
+
 def test_project_manager_preferences_round_trip_and_reset(preferences_panel_module):
     module, state = preferences_panel_module
     panel = module.PreferencesPanel()
@@ -572,6 +605,34 @@ def test_project_manager_preferences_round_trip_and_reset(preferences_panel_modu
         "openAtStartup": True,
         "rememberState": True,
     }
+
+
+def test_slam_work_directory_reset_follows_general_section(preferences_panel_module, tmp_path, monkeypatch):
+    module, _state = preferences_panel_module
+    from lfs_plugins.capture import preferences as capture_prefs
+
+    panel = module.PreferencesPanel()
+    monkeypatch.setattr(module.lf.ui, "set_scene_graph_selection_markers", lambda _: None, raising=False)
+    monkeypatch.setattr(module.lf.ui, "reset_layout", lambda: None, raising=False)
+    dirty = []
+    panel._handle = SimpleNamespace(dirty=dirty.append, update_record_list=lambda *_: None)
+    capture_prefs.set_slam_work_directory(str(tmp_path))
+    capture_prefs.set_use_legacy_windows(True)
+
+    panel._set_project_location_draft("")
+    assert panel._commit_project_location()
+    assert capture_prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
+
+    panel._reset_section("interface")
+    assert capture_prefs.read_preferences()["slam_work_directory"] == str(tmp_path)
+    assert not capture_prefs.use_legacy_windows()
+
+    capture_prefs.set_use_legacy_windows(True)
+    dirty.clear()
+    panel._reset_section("general")
+    assert "slam_work_directory" in dirty
+    assert capture_prefs.slam_work_directory() == ""
+    assert capture_prefs.use_legacy_windows()
 
 
 def test_project_folders_preferences_add_remove_and_protect_default(preferences_panel_module, monkeypatch):
@@ -852,6 +913,13 @@ def test_general_preferences_expose_project_location_controls():
     assert 'data-value="project_location"' in rml
     assert 'data-event-click="browse_project_location"' in rml
     assert 'data-event-click="use_default_project_location"' in rml
+    from xml.etree import ElementTree
+    document = ElementTree.fromstring(rml)
+    for event in ("browse_slam_work_directory", "reset_slam_work_directory"):
+        general = document.find(".//div[@data-if='show_general']")
+        assert general is not None
+        assert general.find(f".//button[@data-event-click='{event}']") is not None
+        assert len(document.findall(f".//button[@data-event-click='{event}']")) == 1
 
 
 def test_project_manager_uses_a_standard_section_and_uniform_control_width():
@@ -1025,14 +1093,15 @@ def test_starting_listener_does_not_retry_an_already_confirmed_port(
     assert state.set_mcp_calls == []
 
 
-def test_mcp_section_request_is_consumed_once(preferences_panel_module):
+@pytest.mark.parametrize("section", ["mcp", "integrations"])
+def test_section_request_is_consumed_once(preferences_panel_module, section):
     module, state = preferences_panel_module
     panel = module.PreferencesPanel()
-    state.section_request = "mcp"
+    state.section_request = section
 
     panel._consume_section_request()
 
-    assert panel._section == "mcp"
+    assert panel._section == section
     assert state.section_request == ""
 
 
@@ -1722,6 +1791,7 @@ def test_input_group_collapses_without_changing_page_and_children_reopen_it(pref
 
 @pytest.mark.parametrize("section,safe,visible", [
     ("portal", False, False), ("file_associations", False, False),
+    ("integrations", False, False),
     ("mcp", True, False), ("mcp", False, True), ("input", True, True),
 ])
 def test_reset_visibility_respects_scope_and_safe_mode(preferences_panel_module, section, safe, visible):

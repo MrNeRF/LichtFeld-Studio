@@ -7,9 +7,11 @@
 #include "core/export.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_image.hpp"
 #include "rendering/depth_window_state.hpp"
 #include "rendering/dirty_flags.hpp"
 #include "rendering/rendering_types.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <any>
 #include <array>
 #include <chrono>
@@ -87,6 +89,7 @@ namespace lfs::vis::op {
         bool consolidated = false;
         std::size_t consolidated_extent = 0;
         bool scoped = false;
+        bool ignore_stream_residency = false;
 
         friend bool operator==(
             const SceneTopologyProof&,
@@ -514,9 +517,11 @@ namespace lfs::vis::op {
         bool include_scene_context = true;
         bool preserve_node_ids = false;
         bool scoped_topology = false;
+        bool preserve_stream_frame_visibility = false;
         // A missing allowlist preserves the legacy FULL capture behavior. An
         // engaged allowlist captures payloads only for these node UUIDs.
         std::optional<std::vector<lfs::core::Uuid>> payload_uuids = std::nullopt;
+        bool capture_splat_payload_on_cpu = false;
     };
 
     struct CameraMaskAssetSnapshot {
@@ -537,7 +542,14 @@ namespace lfs::vis::op {
         std::optional<lfs::core::Uuid> mask_asset_uuid;
         std::shared_ptr<const void> mask_asset_owner;
         std::shared_ptr<CameraMaskAssetSnapshot> mask_asset;
+        std::vector<std::filesystem::path> extra_mask_paths;
         std::filesystem::path depth_path;
+        std::filesystem::path normal_path;
+        lfs::core::Camera::PriorSize depth_prior_size;
+        lfs::core::Camera::PriorSize normal_prior_size;
+        bool has_image = true;
+        bool has_alpha = false;
+        std::optional<double> capture_seconds;
         lfs::core::CameraSplit split = lfs::core::CameraSplit::Train;
         float focal_x = 0.0f;
         float focal_y = 0.0f;
@@ -549,6 +561,9 @@ namespace lfs::vis::op {
         int image_height = 0;
         int uid = -1;
         int camera_id = 0;
+        bool undistort_precomputed = false;
+        bool undistort_prepared = false;
+        lfs::core::UndistortParams undistort_params{};
     };
 
     struct LFS_VIS_API SceneGraphNodeSnapshot {
@@ -583,6 +598,9 @@ namespace lfs::vis::op {
         std::shared_ptr<lfs::core::Tensor> selection_slice;
         std::unique_ptr<lfs::core::SplatData> model;
         std::shared_ptr<const lfs::core::SplatData> shared_model;
+        // A mask-only snapshot borrows the other state's immutable model.
+        // An engaged invalid tensor represents the absence of a deleted mask.
+        std::optional<lfs::core::Tensor> deleted_mask_override;
         std::shared_ptr<lfs::core::PointCloud> point_cloud;
         std::shared_ptr<lfs::core::MeshData> mesh;
         std::shared_ptr<const lfs::core::CollisionVolume> collision;
@@ -597,8 +615,10 @@ namespace lfs::vis::op {
     struct SceneGraphContextSnapshot {
         int content_type = 0;
         std::filesystem::path dataset_path;
+        bool colmap_from_scene = false;
         lfs::core::Uuid training_model_uuid;
         std::string training_model_node_name;
+        std::vector<lfs::core::param::CameraMaskSpec> camera_masks;
     };
 
     struct LFS_VIS_API SceneGraphStateSnapshot {
@@ -606,6 +626,7 @@ namespace lfs::vis::op {
         bool preserve_node_ids = false;
         bool complete_root_order = false;
         bool scoped_topology = false;
+        bool preserve_stream_frame_visibility = false;
         std::optional<std::vector<lfs::core::Uuid>> selected_node_uuids;
         std::optional<std::vector<std::string>> selected_node_names;
         std::optional<SceneGraphContextSnapshot> context;
@@ -664,6 +685,42 @@ namespace lfs::vis::op {
         SceneTopologyProof expected_topology_;
     };
 
+    struct CameraTrainingFlagDiff {
+        lfs::core::Uuid camera_uuid;
+        bool before = true;
+        bool after = true;
+    };
+
+    struct CameraTrainingScheduleDiff {
+        ParameterManager::StepScheduleState before;
+        ParameterManager::StepScheduleState after;
+        ParameterManager::StepScheduleEligibility before_eligibility;
+        ParameterManager::StepScheduleEligibility after_eligibility;
+    };
+
+    class LFS_VIS_API CameraTrainingMaskEntry : public UndoEntry {
+    public:
+        CameraTrainingMaskEntry(SceneManager& scene,
+                                std::string name,
+                                std::vector<CameraTrainingFlagDiff> diffs,
+                                std::optional<CameraTrainingScheduleDiff> schedule_diff = std::nullopt);
+
+        void undo() override;
+        void redo() override;
+        [[nodiscard]] std::string name() const override { return name_; }
+        [[nodiscard]] UndoMetadata metadata() const override;
+        [[nodiscard]] size_t estimatedBytes() const override;
+        [[nodiscard]] DirtyMask dirtyFlags() const override;
+
+    private:
+        void apply(bool use_after_state);
+
+        SceneManager& scene_;
+        std::string name_;
+        std::vector<CameraTrainingFlagDiff> diffs_;
+        std::optional<CameraTrainingScheduleDiff> schedule_diff_;
+    };
+
     class LFS_VIS_API SceneGraphPatchEntry : public UndoEntry {
     public:
         static SceneGraphStateSnapshot captureState(const SceneManager& scene,
@@ -692,6 +749,7 @@ namespace lfs::vis::op {
     private:
         void applyState(const SceneGraphStateSnapshot& desired,
                         const SceneGraphStateSnapshot& current);
+        void retainRemovedPlySources();
 
         SceneManager& scene_;
         std::string name_;
@@ -699,6 +757,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot after_;
         SceneTopologyProof expected_topology_;
         std::unordered_map<lfs::core::Uuid, PendingHydratedPayload> pending_hydration_nodes_;
+        std::vector<std::shared_ptr<const lfs::core::Uuid>> removed_ply_sources_;
     };
 
 } // namespace lfs::vis::op

@@ -27,6 +27,7 @@
 #include "formats/archive_member_names.hpp"
 #include "io/atomic_output.hpp"
 #include "io/error.hpp"
+#include "sog_quantization.hpp"
 #include <algorithm>
 #include <archive.h>
 #include <archive_entry.h>
@@ -106,69 +107,8 @@ namespace lfs::io {
             return lhs * rhs;
         }
 
-        float inverse_log_transform(float value) {
-            float sign = value >= 0 ? 1.0f : -1.0f;
-            return sign * (std::exp(std::abs(value)) - 1.0f);
-        }
-
-        std::array<float, 4> unpack_quaternion(
-            uint8_t a, uint8_t b, uint8_t c, uint8_t type) {
-
-            // Determine which component was largest during packing
-            int largest = type - 252; // 0=w, 1=x, 2=y, 3=z
-            if (largest < 0 || largest > 3) {
-                LOG_WARN("Invalid quaternion type: {}, defaulting to w", type);
-                largest = 0;
-            }
-
-            // Unpack the three stored components with sqrt(2) scaling
-            constexpr float sqrt2 = 1.41421356237f;
-            float v0 = (a / 255.0f - 0.5f) * sqrt2;
-            float v1 = (b / 255.0f - 0.5f) * sqrt2;
-            float v2 = (c / 255.0f - 0.5f) * sqrt2;
-
-            // Reconstruct the largest component
-            float largest_val = std::sqrt(std::clamp(1.0f - (v0 * v0 + v1 * v1 + v2 * v2), 0.0f, 1.0f));
-
-            // Build the quaternion [x, y, z, w] based on what was packed
-            std::array<float, 4> quat; // [x, y, z, w]
-
-            if (largest == 0) {
-                // w was largest, stored [x, y, z]
-                quat[0] = v0;          // x
-                quat[1] = v1;          // y
-                quat[2] = v2;          // z
-                quat[3] = largest_val; // w
-            } else if (largest == 1) {
-                // x was largest, stored [w, y, z]
-                quat[0] = largest_val; // x
-                quat[1] = v1;          // y
-                quat[2] = v2;          // z
-                quat[3] = v0;          // w
-            } else if (largest == 2) {
-                // y was largest, stored [w, x, z]
-                quat[0] = v1;          // x
-                quat[1] = largest_val; // y
-                quat[2] = v2;          // z
-                quat[3] = v0;          // w
-            } else {                   // largest == 3
-                // z was largest, stored [w, x, y]
-                quat[0] = v1;          // x
-                quat[1] = v2;          // y
-                quat[2] = largest_val; // z
-                quat[3] = v0;          // w
-            }
-
-            // Normalize quaternion
-            float len = std::sqrt(quat[0] * quat[0] + quat[1] * quat[1] +
-                                  quat[2] * quat[2] + quat[3] * quat[3]);
-            if (len > 0) {
-                for (auto& v : quat)
-                    v /= len;
-            }
-
-            return quat; // Returns [x, y, z, w]
-        }
+        using sog::inverse_log_transform;
+        using sog::unpack_quaternion;
 
         std::expected<DecodedImage, std::string> decode_webp(
             const uint8_t* data, const size_t size) {
@@ -226,6 +166,7 @@ namespace lfs::io {
             int count = 0;
             int width = 0;
             int height = 0;
+            bool antialiased = false;
 
             // Position bounds
             std::vector<float> means_mins;
@@ -271,6 +212,15 @@ namespace lfs::io {
                 }
                 if (json.contains("height")) {
                     meta.height = json["height"].get<int>();
+                }
+                if (json.contains("model") && json["model"].is_string()) {
+                    const std::string model = json["model"].get<std::string>();
+                    std::string lower;
+                    lower.reserve(model.size());
+                    for (const unsigned char c : model) {
+                        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c));
+                    }
+                    meta.antialiased = (lower == "antialiased");
                 }
 
                 // Position bounds
@@ -967,6 +917,7 @@ namespace lfs::io {
                     std::move(rotations),
                     std::move(opacity),
                     1.0f); // scene_scale
+                splat_data->set_antialiased(meta.antialiased);
             }
 
             LOG_INFO("Successfully reconstructed {} splats", num_splats);
@@ -1329,7 +1280,7 @@ namespace lfs::io {
             return 1.0 / (1.0 + std::exp(-x));
         }
 
-        Tensor as_cuda_contiguous(const Tensor& tensor) {
+        Tensor as_gpu_contiguous(const Tensor& tensor) {
             if (tensor.device() == Device::GPU) {
                 return tensor.is_contiguous() ? tensor : tensor.contiguous();
             }
@@ -1471,7 +1422,15 @@ namespace lfs::io {
 
     } // anonymous namespace
 
+    std::vector<float> sog::cluster_codebook(const float* values, size_t count) {
+        if (count == 0 || count > INT32_MAX)
+            throw std::runtime_error("SOG codebook input exceeds the supported size");
+        return lfs::core::cluster_scalar(values, static_cast<int>(count), 1, 10, true).centroids;
+    }
+
     Result<void> encode_sog(const SplatData& splat_data, const SogEncodeOptions& options_in, SogSink& archive) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         // The SOG reader refuses more splats than MAX_SOG_SPLATS, so the export refuses them before writing anything.
         const auto export_count = splat_data.has_deleted_mask() ? static_cast<size_t>(splat_data.visible_count())
                                                                 : splat_data.size();
@@ -1612,7 +1571,7 @@ namespace lfs::io {
                 }
 
                 if (shN_raw.ndim() == 1 && shN_raw.dtype() == lfs::core::DataType::Float32) {
-                    shN_float_swizzled = shN_raw;
+                    shN_float_swizzled = as_gpu_contiguous(shN_raw);
                 } else if (shN_raw.dtype() == lfs::core::DataType::Float16 &&
                            splat_data.shN_value_quantized() &&
                            splat_data.shN_value_bounds().is_valid() &&
@@ -1620,11 +1579,15 @@ namespace lfs::io {
                     const size_t n = static_cast<size_t>(num_rows);
                     const uint32_t k = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
                     const size_t float_count = lfs::core::sh_swizzled_float_count(n, k);
-                    const lfs::core::GpuBackendScope scope(*lfs::core::gpu_backend_of(shN_raw));
+                    // Managed exports can own packed SH on the host. Keep the
+                    // codes packed and upload only the decoder inputs.
+                    const Tensor codes = as_gpu_contiguous(shN_raw);
+                    const Tensor bounds = as_gpu_contiguous(splat_data.shN_value_bounds());
+                    const lfs::core::GpuBackendScope scope(*lfs::core::gpu_backend_of(codes));
                     shN_float_swizzled = Tensor::empty(
                         {float_count}, Device::GPU, lfs::core::DataType::Float32);
-                    lfs::core::sh_codec(splat_data.shN_raw(), shN_float_swizzled,
-                                        {.source_format = lfs::core::ShFormat::Q16, .source_rows = n, .destination_rows = n, .count = n, .source_rest = k, .destination_rest = k}, nullptr, &splat_data.shN_value_bounds());
+                    lfs::core::sh_codec(codes, shN_float_swizzled,
+                                        {.source_format = lfs::core::ShFormat::Q16, .source_rows = n, .destination_rows = n, .count = n, .source_rest = k, .destination_rest = k}, nullptr, &bounds);
                     lfs::core::TensorCompletion completion;
                     completion.include(shN_float_swizzled);
                     completion.wait();
@@ -1689,8 +1652,8 @@ namespace lfs::io {
                 start_sh_kmeans();
 
             const auto morton_started = std::chrono::steady_clock::now();
-            auto means_cuda = as_cuda_contiguous(splat_data.means_raw());
-            auto sort_indices_tensor = options.presorted ? Tensor{} : core::morton_sort_indices(means_cuda);
+            auto means_gpu = as_gpu_contiguous(splat_data.means_raw());
+            auto sort_indices_tensor = options.presorted ? Tensor{} : core::morton_sort_indices(means_gpu);
             if (!options.presorted && !sort_indices_tensor.is_valid()) {
                 join_sh_kmeans_if_started();
                 return make_error(ErrorCode::ENCODING_FAILED,
@@ -1700,7 +1663,7 @@ namespace lfs::io {
             auto sort_indices_cpu = options.presorted ? Tensor{} : sort_indices_tensor.to_pageable_host();
             const auto* indices = options.presorted ? nullptr : sort_indices_cpu.ptr<int32_t>();
 
-            auto means_cpu = means_cuda.to_pageable_host();
+            auto means_cpu = means_gpu.to_pageable_host();
             const auto* means_ptr = means_cpu.ptr<float>();
             const auto morton_finished = std::chrono::steady_clock::now();
             const auto source_index = [&](int64_t sorted_index) -> int64_t {
@@ -2246,6 +2209,9 @@ namespace lfs::io {
                     nlohmann::json::parse(core::provenance_to_json(*options.provenance));
             }
             meta["count"] = num_rows;
+            if (splat_data.is_antialiased()) {
+                meta["model"] = "antialiased";
+            }
 
             meta["means"]["mins"] = {means_min_max[0][0], means_min_max[1][0], means_min_max[2][0]};
             meta["means"]["maxs"] = {means_min_max[0][1], means_min_max[1][1], means_min_max[2][1]};

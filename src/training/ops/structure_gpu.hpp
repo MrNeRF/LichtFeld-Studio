@@ -25,36 +25,45 @@ namespace lfs::training::structure_detail {
         using Tensor = core::Tensor;
         using Workspace = kernels::RidgeWorkspace;
         using GradientWorkspace = kernels::GradientResidualWorkspace;
-        static void ridge(const Tensor& image, Tensor& output, Workspace& workspace,
-                          const Tensor& photometric_mask, const gpu_ops::MaskPhotoMode mask_mode) {
+        // Returns the mask as [H, W], or an invalid tensor without one.
+        static Tensor check_ridge(const Tensor& image, const Tensor& output, const Tensor& photometric_mask) {
             LFS_ASSERT(image.device() == core::Device::GPU && image.ndim() == 3 && image.shape()[0] == 3);
             LFS_ASSERT(image.is_contiguous() && image.shape()[1] > 0 && image.shape()[2] > 0);
             LFS_ASSERT(image.dtype() == core::DataType::Float32 || image.dtype() == core::DataType::UInt8);
             const auto h = image.shape()[1], w = image.shape()[2];
-            const Tensor mask = photometric_mask.is_valid() && photometric_mask.ndim() == 3
-                                    ? photometric_mask.squeeze(0)
-                                    : photometric_mask;
-            const bool masked = mask.is_valid() && mask.numel() > 0;
-            if (masked) {
-                LFS_ASSERT((mask.device() == core::Device::GPU && mask.shape() == core::TensorShape{h, w}));
-                LFS_ASSERT(mask.dtype() == core::DataType::Float32 || mask.dtype() == core::DataType::UInt8 || mask.dtype() == core::DataType::Bool);
-            }
             LFS_ASSERT((output.shape() == core::TensorShape{h, w}));
             LFS_ASSERT(output.dtype() == core::DataType::Float32 && output.is_contiguous());
-            const auto band_rows = workspace.band_rows(h, w);
-            workspace.ensure_size(band_rows, w, masked);
+            if (!photometric_mask.is_valid() || photometric_mask.numel() == 0)
+                return {};
+            const Tensor mask = photometric_mask.ndim() == 3 ? photometric_mask.squeeze(0) : photometric_mask;
+            LFS_ASSERT((mask.device() == core::Device::GPU && mask.shape() == core::TensorShape{h, w}));
+            LFS_ASSERT(mask.dtype() == core::DataType::Float32 || mask.dtype() == core::DataType::UInt8 || mask.dtype() == core::DataType::Bool);
+            return mask;
+        }
+        static Parameters ridge_parameters(const Tensor& image, const Tensor& output, const Workspace& workspace,
+                                           const Tensor& mask, const gpu_ops::MaskPhotoMode mask_mode) {
+            const bool masked = mask.is_valid();
             Parameters p;
             p.a = Backend::address(image);
-            p.b = Backend::address(workspace.horizontal);
             p.c = Backend::address(output);
             p.d = Backend::address(workspace.reduction);
             p.e = masked ? Backend::address(mask) : 0;
-            p.width = static_cast<int>(w);
-            p.height = static_cast<int>(h);
-            p.stride = static_cast<uint32_t>(workspace.horizontal.numel() / 3);
+            p.width = static_cast<int>(image.shape()[2]);
+            p.height = static_cast<int>(image.shape()[1]);
             p.image_byte = image.dtype() == core::DataType::UInt8;
             p.mask_byte = masked && mask.dtype() != core::DataType::Float32;
             p.reserved = static_cast<uint32_t>(mask_mode);
+            return p;
+        }
+        static void ridge(const Tensor& image, Tensor& output, Workspace& workspace,
+                          const Tensor& photometric_mask, const gpu_ops::MaskPhotoMode mask_mode) {
+            const Tensor mask = check_ridge(image, output, photometric_mask);
+            const auto h = image.shape()[1], w = image.shape()[2];
+            const auto band_rows = workspace.band_rows(h, w);
+            workspace.ensure_size(band_rows, w, mask.is_valid());
+            auto p = ridge_parameters(image, output, workspace, mask, mask_mode);
+            p.b = Backend::address(workspace.horizontal);
+            p.stride = static_cast<uint32_t>(workspace.horizontal.numel() / 3);
             p.first_scale = 1;
             for (double sigma : {0.8, 1.2, 1.8, 2.5}) {
                 p.radius = static_cast<uint32_t>(4.0 * sigma + 0.5);
@@ -77,9 +86,14 @@ namespace lfs::training::structure_detail {
                 }
                 p.first_scale = 0;
             }
-            p.blocks = static_cast<uint32_t>(std::min((h * w + 255) / 256, size_t{1024}));
+            normalize(p, image, output, workspace);
+        }
+        // Scales the summed responses of `p` to a mean of one.
+        static void normalize(Parameters& p, const Tensor& image, Tensor& output, Workspace& workspace) {
+            const size_t pixels = size_t(p.width) * p.height;
+            p.blocks = static_cast<uint32_t>(std::min((pixels + 255) / 256, size_t{1024}));
             Backend::launch(2, p, {&image, &output}, {&workspace.reduction}, size_t(p.blocks) * 256);
-            Backend::launch(3, p, {&workspace.reduction, &output}, {&output}, h * w);
+            Backend::launch(3, p, {&workspace.reduction, &output}, {&output}, pixels);
         }
         static void photometric_weight(const Tensor& structure, const Tensor& base, Tensor& output, float gain, bool valid_padding) {
             LFS_ASSERT(structure.device() == core::Device::GPU && structure.ndim() == 2 && structure.dtype() == core::DataType::Float32);

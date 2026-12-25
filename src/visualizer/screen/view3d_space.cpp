@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <glm/common.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -86,6 +87,18 @@ namespace lfs::vis::screen {
                         return false;
                     const float value = v.get<float>();
                     if (!std::isfinite(value) || value < lo || value > hi)
+                        return false;
+                    out = value;
+                    return true;
+                });
+            }
+
+            void number(const char* key, double& out) {
+                read(key, [&](const Json& v) {
+                    if (!v.is_number())
+                        return false;
+                    const double value = v.get<double>();
+                    if (!std::isfinite(value))
                         return false;
                     out = value;
                     return true;
@@ -354,6 +367,30 @@ namespace lfs::vis::screen {
             {"equirectangular", s.equirectangular},
             {"orthographic", s.orthographic},
             {"ortho_scale", s.ortho_scale},
+            {"haze_enabled", s.haze_enabled},
+            {"haze_mode", s.haze_mode},
+            {"haze_strength", s.haze_strength},
+            {"haze_visibility", s.haze_visibility},
+            {"haze_start", s.haze_start},
+            {"haze_variation", s.haze_variation},
+            {"haze_scale", s.haze_scale},
+            {"haze_turbulence", s.haze_turbulence},
+            {"haze_direction", s.haze_direction},
+            {"haze_speed", s.haze_speed},
+            {"haze_offset_x", s.haze_offset_x},
+            {"haze_offset_z", s.haze_offset_z},
+            {"haze_color", vec3Json(s.haze_color)},
+            {"chromatic_aberration_enabled", s.chromatic_aberration_enabled},
+            {"chromatic_shift", s.chromatic_shift},
+            {"chromatic_edge_bias", s.chromatic_edge_bias},
+            {"chromatic_reverse", s.chromatic_reverse},
+            {"depth_of_field", s.depth_of_field},
+            {"focus_distance", s.focus_distance},
+            {"aperture_fstop", s.aperture_fstop},
+            {"lens_scene_units_per_meter", s.lens_scene_units_per_meter},
+            {"focus_point_locked", s.focus_point_locked},
+            {"show_focus_point", s.show_focus_point},
+            {"focus_point", vec3Json(s.focus_point)},
             {"show_coord_axes", s.show_coord_axes},
             {"axes_size", s.axes_size},
             {"axes_visibility", Json::array({s.axes_visibility[0], s.axes_visibility[1], s.axes_visibility[2]})},
@@ -400,6 +437,30 @@ namespace lfs::vis::screen {
         r.boolean("equirectangular", s.equirectangular);
         r.boolean("orthographic", s.orthographic);
         r.number("ortho_scale", s.ortho_scale, 1.0e-6f, kHuge);
+        r.boolean("haze_enabled", s.haze_enabled);
+        r.integer("haze_mode", s.haze_mode, 0, 1);
+        r.number("haze_strength", s.haze_strength, -kHuge, kHuge);
+        r.number("haze_visibility", s.haze_visibility, -kHuge, kHuge);
+        r.number("haze_start", s.haze_start, -kHuge, kHuge);
+        r.number("haze_variation", s.haze_variation, -kHuge, kHuge);
+        r.number("haze_scale", s.haze_scale, -kHuge, kHuge);
+        r.number("haze_turbulence", s.haze_turbulence, -kHuge, kHuge);
+        r.number("haze_direction", s.haze_direction, -kHuge, kHuge);
+        r.number("haze_speed", s.haze_speed, -kHuge, kHuge);
+        r.number("haze_offset_x", s.haze_offset_x);
+        r.number("haze_offset_z", s.haze_offset_z);
+        r.vec3("haze_color", s.haze_color);
+        r.boolean("chromatic_aberration_enabled", s.chromatic_aberration_enabled);
+        r.number("chromatic_shift", s.chromatic_shift, -kHuge, kHuge);
+        r.number("chromatic_edge_bias", s.chromatic_edge_bias, -kHuge, kHuge);
+        r.boolean("chromatic_reverse", s.chromatic_reverse);
+        r.boolean("depth_of_field", s.depth_of_field);
+        r.number("focus_distance", s.focus_distance, 0.01f, 100000.0f);
+        r.number("aperture_fstop", s.aperture_fstop, 0.7f, 64.0f);
+        r.number("lens_scene_units_per_meter", s.lens_scene_units_per_meter, 0.001f, 1000.0f);
+        r.boolean("focus_point_locked", s.focus_point_locked);
+        r.boolean("show_focus_point", s.show_focus_point);
+        r.vec3("focus_point", s.focus_point);
         r.boolean("show_coord_axes", s.show_coord_axes);
         r.number("axes_size", s.axes_size, 0.0f, kHuge);
         r.read("axes_visibility", [&](const Json& v) {
@@ -453,6 +514,18 @@ namespace lfs::vis::screen {
             const glm::vec3 t = translation.value_or(s.depth_filter_transform.getTranslation());
             s.depth_filter_transform = lfs::geometry::EuclideanTransform(glm::quat_cast(R), t);
         }
+        // The same limits the renderer applies to edited settings.
+        s.haze_strength = std::clamp(s.haze_strength, 0.0f, 100.0f);
+        s.haze_visibility = std::clamp(s.haze_visibility, 0.01f, 100000.0f);
+        s.haze_start = std::clamp(s.haze_start, 0.0f, 100000.0f);
+        s.haze_variation = std::clamp(s.haze_variation, 0.0f, 100.0f);
+        s.haze_scale = std::clamp(s.haze_scale, 25.0f, 300.0f);
+        s.haze_turbulence = std::clamp(s.haze_turbulence, 0.0f, 100.0f);
+        s.haze_direction = std::clamp(s.haze_direction, 0.0f, 360.0f);
+        s.haze_speed = std::clamp(s.haze_speed, 0.0f, 100.0f);
+        s.haze_color = glm::clamp(s.haze_color, 0.0f, 1.0f);
+        s.chromatic_shift = std::clamp(s.chromatic_shift, 0.0f, max_chromatic_shift);
+        s.chromatic_edge_bias = std::clamp(s.chromatic_edge_bias, 0.0f, 100.0f);
         sanitizeDepthViewSettings(s);
         sanitizeGTComparisonSettings(s);
         return s;

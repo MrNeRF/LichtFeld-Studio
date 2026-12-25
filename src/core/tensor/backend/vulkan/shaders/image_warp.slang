@@ -23,7 +23,7 @@ struct WarpPush {
     // module reflection needs typed pointers; both layouts remain 56 bytes.
     uint64_t input, output, validity, camera;
 #endif
-    int width, height, channels, mode, inverse, quadrature;
+    int width, height, channels, mode, inverse, reserved;
 };
 [[vk::push_constant]] ConstantBuffer<WarpPush> pc;
 float hypot(float x, float y) { return sqrt(x * x + y * y); }
@@ -39,8 +39,7 @@ static const float INVERSE_MAX_STEP = 2.0f;
 static const float COLMAP_MIN_SCALE = 0.2f;
 static const float COLMAP_MAX_SCALE = 2.0f;
 static const int AREA_QUADRATURE = 8;
-static const int LANCZOS_RADIUS = 3;
-static const int OUTPUT_TILE_ROWS = 256;
+static const int MAX_ADAPTIVE_QUADRATURE = 64;
 static const float MIN_SIGNED_WEIGHT_RATIO = 1.0e-4f;
 static const float EVALUATION_MIN_COVERAGE = 0.999f;
 
@@ -70,23 +69,30 @@ float2 source_position(float pixel_x, float pixel_y, UndistortParams p) {
     return float2(dx * p.src_fx + p.src_cx - 0.5f, dy * p.src_fy + p.src_cy - 0.5f);
 }
 
-    bool remap_tap(inout int x, inout int y, int width, int height, bool panorama) {
-        if (x >= 0 && x < width && y >= 0 && y < height)
-            return true;
-        if (!panorama)
-            return false;
-        while (y < 0 || y >= height) {
-            y = y < 0 ? -1 - y : height - 1 - (y - height);
-            x += width / 2;
-        }
-        // Wrap the Lanczos halo using nonnegative operands on both sides of the seam.
-        if (x < 0)
-            x = width - 1 - int(uint(-(x + 1)) % uint(width));
-        else if (x >= width)
-            x = int(uint(x) % uint(width));
+// Moves a tap that leaves a panorama over the pole or the seam back onto it. Crossing a pole turns half the
+// width, which in an odd-width panorama ends between two columns: `halfway` asks for the mean of x and x + 1.
+bool remap_tap(inout int x, inout int y, out bool halfway, int width, int height, bool panorama) {
+    halfway = false;
+    if (x >= 0 && x < width && y >= 0 && y < height)
         return true;
+    if (!panorama)
+        return false;
+    while (y < 0 || y >= height) {
+        y = y < 0 ? -1 - y : height - 1 - (y - height);
+        if ((uint(width) & 1u) != 0u) {
+            if (halfway)
+                ++x;
+            halfway = !halfway;
+        }
+        x += width / 2;
     }
-
+    // Wrap the Lanczos halo using nonnegative operands on both sides of the seam.
+    if (x < 0)
+        x = width - 1 - int(uint(-(x + 1)) % uint(width));
+    else if (x >= width)
+        x = int(uint(x) % uint(width));
+    return true;
+}
 
 // Mode bits 0..7 select the operation; bit 8 identifies RGB8 storage.
 // Keep WarpPush at 56 bytes on Vulkan and Metal. Vulkan byte storage uses
@@ -101,17 +107,14 @@ typedef uint64_t ImageSource;
 [SpecializationConstant] const uint warpMode = 0;
 [SpecializationConstant] const uint warpInverse = 0;
 [SpecializationConstant] const uint warpChannels = 3;
-[SpecializationConstant] const uint warpQuadrature = 8;
 [SpecializationConstant] const uint warpModel = 0;
 #define WARP_MODE int(warpMode)
 #define WARP_INVERSE int(warpInverse)
 #define WARP_CHANNELS int(warpChannels)
-#define WARP_QUADRATURE int(warpQuadrature)
 #else
 #define WARP_MODE pc.mode
 #define WARP_INVERSE pc.inverse
 #define WARP_CHANNELS pc.channels
-#define WARP_QUADRATURE pc.quadrature
 #endif
 float read_image_sample(ImageSource source, int index) {
     if ((WARP_MODE & 256) != 0) {
@@ -127,13 +130,36 @@ ImageSource offset_image_source(ImageSource source, int elements) {
     return source + elements * ((WARP_MODE & 256) != 0 ? 1u : 4u);
 }
 
+// The forward resampling of core/device/lens_sampling.hpp, which the CPU, CUDA and HIP paths compile.
+// One texel of a plane. A pole crossing of an odd-width panorama lands between two columns.
+float load_tap(ImageSource plane, const int x, const int y, const bool halfway, const int width, const int stride) {
+    const float value = read_image_sample(plane, y * stride + x);
+    return halfway ? 0.5f * (value + read_image_sample(plane, y * stride + int(uint(x + 1) % uint(width)))) : value;
+}
+
+// Rounds down to a pixel index. Coordinates past the int range land outside the image on their own side.
+bool floor_coordinate_to_int(const float value, const int extent, out int result) {
+    result = 0;
+    if (!isfinite(value))
+        return false;
+    const float rounded_down = floor(value);
+    if (rounded_down <= -2147483648.0f)
+        result = -2;
+    else if (rounded_down >= 2147483648.0f)
+        result = extent + 1;
+    else
+        result = int(rounded_down);
+    return true;
+}
+
 float bilinear_sample_renormalized(
     ImageSource src,
-    const int width, const int height, const int stride,
+    const int width, const int height,
     const float sx, const float sy,
-    const bool positive_only = false, const bool panorama = false) {
-    const int x0 = int(floor(sx));
-    const int y0 = int(floor(sy));
+    const bool positive_only, const bool panorama) {
+    int x0, y0;
+    if (!floor_coordinate_to_int(sx, width, x0) || !floor_coordinate_to_int(sy, height, y0))
+        return 0.0f;
     const float fx = sx - float(x0);
     const float fy = sy - float(y0);
     float value = 0.0f;
@@ -141,11 +167,12 @@ float bilinear_sample_renormalized(
     for (int dy = 0; dy < 2; ++dy) {
         const float wy = dy == 0 ? 1.0f - fy : fy;
         for (int dx = 0; dx < 2; ++dx) {
-            int y = y0 + dy;
             int x = x0 + dx;
-            if (!remap_tap(x, y, width, height, panorama))
+            int y = y0 + dy;
+            bool halfway;
+            if (!remap_tap(x, y, halfway, width, height, panorama))
                 continue;
-            const float sample = read_image_sample(src, y * stride + x);
+            const float sample = load_tap(src, x, y, halfway, width, width);
             if (!isfinite(sample) || (positive_only && sample <= 0.0f))
                 continue;
             const float wx = dx == 0 ? 1.0f - fx : fx;
@@ -158,60 +185,134 @@ float bilinear_sample_renormalized(
         return value / weight_sum;
     if (positive_only)
         return 0.0f;
-    int nearest_x = int(floor(sx + 0.5f));
-    int nearest_y = int(floor(sy + 0.5f));
-    if (!remap_tap(nearest_x, nearest_y, width, height, panorama)) {
+    int nearest_x, nearest_y;
+    if (!floor_coordinate_to_int(sx + 0.5f, width, nearest_x) ||
+        !floor_coordinate_to_int(sy + 0.5f, height, nearest_y))
+        return 0.0f;
+    bool halfway;
+    if (!remap_tap(nearest_x, nearest_y, halfway, width, height, panorama)) {
         nearest_x = min(max(nearest_x, 0), width - 1);
         nearest_y = min(max(nearest_y, 0), height - 1);
     }
-    return read_image_sample(src, nearest_y * stride + nearest_x);
+    return load_tap(src, nearest_x, nearest_y, halfway, width, width);
 }
 
-float lanczos3_weight(const float value) {
-    const float absolute_value = abs(value);
-    if (absolute_value >= float(LANCZOS_RADIUS))
-        return 0.0f;
-    if (absolute_value < 1.0e-6f)
-        return 1.0f;
-    static const float PI = 3.14159265358979323846f;
-    const float pi_value = PI * value;
-    return sin(pi_value) / pi_value *
-           (sin(pi_value / float(LANCZOS_RADIUS)) /
-            (pi_value / float(LANCZOS_RADIUS)));
+// Lanczos-3 weights of the taps floor - 2 .. floor + 3 at the fraction `frac` past the floor.
+void lanczos3_weights(const float frac, out float w[6]) {
+    if (frac < 1.0e-6f || frac >= 1.0f - 1.0e-6f) {
+        const int center = frac < 0.5f ? 2 : 3;
+        for (int i = 0; i < 6; ++i)
+            w[i] = i == center ? 1.0f : 0.0f;
+        return;
+    }
+    static const float PI_OVER_3 = 1.04719755119659774615f;
+    static const float SQRT3_OVER_2 = 0.86602540378443864676f;
+    static const float THREE_OVER_PI2 = 0.30396355092701331433f;
+
+    // The kernel is even, so the weights at frac are those at 1 - frac in reverse. Evaluating the smaller
+    // fraction keeps the sines clear of cancellation next to the upper tap, which a border sample that
+    // renormalizes over the small remaining weights would amplify.
+    const bool mirrored = frac > 0.5f;
+    const float f = mirrored ? 1.0f - frac : frac;
+
+    // sin(pi*(f-k)) = (-1)^k * sin(pi*f), and sin(pi*f) = 3*s - 4*s^3 for s = sin(pi/3*f). The angle stays
+    // below pi/6, where these series are exact in float; shader sines may only be good to 2^-11.
+    const float angle = PI_OVER_3 * f;
+    const float a2 = angle * angle;
+    const float s = angle * (1.0f + a2 * (-1.0f / 6.0f + a2 * (1.0f / 120.0f + a2 * (-1.0f / 5040.0f + a2 / 362880.0f))));
+    const float c = 1.0f + a2 * (-0.5f + a2 * (1.0f / 24.0f + a2 * (-1.0f / 720.0f + a2 / 40320.0f)));
+    const float s_pi = s * (3.0f - 4.0f * s * s);
+    const float scale = THREE_OVER_PI2 * s_pi;
+
+    const float n0 = scale * (SQRT3_OVER_2 * c - 0.5f * s);
+    const float n1 = scale * (-(SQRT3_OVER_2 * c + 0.5f * s));
+    const float n2 = scale * s;
+
+    const float d0 = f + 2.0f;
+    const float d1 = f + 1.0f;
+    const float d2 = f;
+    const float d3 = f - 1.0f;
+    const float d4 = f - 2.0f;
+    const float d5 = f - 3.0f;
+
+    const float w0 = n0 / (d0 * d0);
+    const float w1 = n1 / (d1 * d1);
+    const float w2 = n2 / (d2 * d2);
+    const float w3 = n0 / (d3 * d3);
+    const float w4 = n1 / (d4 * d4);
+    const float w5 = n2 / (d5 * d5);
+    w[0] = mirrored ? w5 : w0;
+    w[1] = mirrored ? w4 : w1;
+    w[2] = mirrored ? w3 : w2;
+    w[3] = mirrored ? w2 : w3;
+    w[4] = mirrored ? w1 : w4;
+    w[5] = mirrored ? w0 : w5;
 }
 
 bool lanczos3_sample(
     ImageSource src,
     const int width, const int height, const int channels,
     const float sx, const float sy,
-    inout float values[4], out float absolute_inside, out float absolute_full, const bool panorama = false) {
-    const int base_x = int(floor(sx));
-    const int base_y = int(floor(sy));
+    out float values[4], out float absolute_inside, out float absolute_full, const bool panorama) {
+    values = {0.0f, 0.0f, 0.0f, 0.0f};
+    absolute_inside = 0.0f;
+    absolute_full = 0.0f;
+    int base_x, base_y;
+    if (!floor_coordinate_to_int(sx, width, base_x) || !floor_coordinate_to_int(sy, height, base_y))
+        return false;
     float weights_x[6];
     float weights_y[6];
-    for (int i = 0; i < 6; ++i) {
-        weights_x[i] = lanczos3_weight(sx - float(base_x + i - 2));
-        weights_y[i] = lanczos3_weight(sy - float(base_y + i - 2));
+    lanczos3_weights(sx - float(base_x), weights_x);
+    lanczos3_weights(sy - float(base_y), weights_y);
+
+    const int plane = width * height;
+    if (base_x >= 2 && base_x + 3 < width && base_y >= 2 && base_y + 3 < height) {
+        float sum_wx = 0.0f;
+        float sum_wy = 0.0f;
+        float abs_wx = 0.0f;
+        float abs_wy = 0.0f;
+        for (int i = 0; i < 6; ++i) {
+            sum_wx += weights_x[i];
+            sum_wy += weights_y[i];
+            abs_wx += abs(weights_x[i]);
+            abs_wy += abs(weights_y[i]);
+        }
+        const float signed_total = sum_wx * sum_wy;
+        const float absolute_total = abs_wx * abs_wy;
+        if (abs(signed_total) > MIN_SIGNED_WEIGHT_RATIO * absolute_total) {
+            absolute_inside = absolute_total;
+            absolute_full = absolute_total;
+            const float inverse_wx = 1.0f / sum_wx;
+            const float inverse_wy = 1.0f / sum_wy;
+            for (int j = 0; j < 6; ++j) {
+                const int row = (base_y - 2 + j) * width + base_x - 2;
+                const float weight_y = weights_y[j] * inverse_wy;
+                for (int channel = 0; channel < channels; ++channel) {
+                    float row_sum = 0.0f;
+                    for (int i = 0; i < 6; ++i)
+                        row_sum = mad(weights_x[i] * inverse_wx, read_image_sample(src, channel * plane + row + i), row_sum);
+                    values[channel] = mad(weight_y, row_sum, values[channel]);
+                }
+            }
+            return true;
+        }
     }
 
     float weighted[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float signed_inside = 0.0f;
-    absolute_inside = 0.0f;
-    absolute_full = 0.0f;
-    const int plane = width * height;
     for (int j = 0; j < 6; ++j) {
         for (int i = 0; i < 6; ++i) {
-            int y = base_y + j - 2;
             int x = base_x + i - 2;
+            int y = base_y + j - 2;
             const float weight = weights_x[i] * weights_y[j];
             absolute_full += abs(weight);
-            if (!remap_tap(x, y, width, height, panorama))
+            bool halfway;
+            if (!remap_tap(x, y, halfway, width, height, panorama))
                 continue;
             signed_inside += weight;
             absolute_inside += abs(weight);
-            const int index = y * width + x;
             for (int channel = 0; channel < channels; ++channel)
-                weighted[channel] += read_image_sample(src, channel * plane + index) * weight;
+                weighted[channel] += load_tap(offset_image_source(src, channel * plane), x, y, halfway, width, width) * weight;
         }
     }
 
@@ -223,9 +324,219 @@ bool lanczos3_sample(
 
     for (int channel = 0; channel < channels; ++channel) {
         values[channel] = bilinear_sample_renormalized(
-            offset_image_source(src, channel * plane), width, height, width, sx, sy, false, panorama);
+            offset_image_source(src, channel * plane), width, height, sx, sy, false, panorama);
     }
     return false;
+}
+
+int quadrature_count_for_span(const float span) {
+    if (!isfinite(span) || span <= 1.15f)
+        return 2; // 2-point Gauss-Legendre (exact to degree 3)
+    if (span <= 2.25f)
+        return 3; // 3-point Gauss-Legendre (exact to degree 5)
+    if (span >= float(MAX_ADAPTIVE_QUADRATURE))
+        return MAX_ADAPTIVE_QUADRATURE;
+    return max(4, int(ceil(span)));
+}
+
+void quadrature_node(const int q, const int index, out float position, out float weight) {
+    if (q == 2) {
+        static const float GL2_OFFSET = 0.28867513459481288225f; // 1 / (2 * sqrt(3))
+        position = index == 0 ? 0.5f - GL2_OFFSET : 0.5f + GL2_OFFSET;
+        weight = 0.5f;
+        return;
+    }
+    if (q == 3) {
+        static const float GL3_OFFSET = 0.38729833462074168852f; // sqrt(3/5) / 2
+        position = index == 0 ? 0.5f - GL3_OFFSET : (index == 1 ? 0.5f : 0.5f + GL3_OFFSET);
+        weight = index == 1 ? 8.0f / 18.0f : 5.0f / 18.0f;
+        return;
+    }
+    const float inverse_q = 1.0f / float(q);
+    position = (float(index) + 0.5f) * inverse_q;
+    weight = inverse_q;
+}
+
+bool is_panorama(const UndistortParams params) {
+    return params.view != 0 && params.model_type == 3;
+}
+
+// Source pixels one destination pixel covers along each of its axes.
+float2 pixel_source_span(const int ox, const int oy, const UndistortParams params, const bool panorama) {
+    const float fx = float(ox);
+    const float fy = float(oy);
+    float2 along_x = source_position(fx + 1.0f, fy + 0.5f, params) - source_position(fx, fy + 0.5f, params);
+    float2 along_y = source_position(fx + 0.5f, fy + 1.0f, params) - source_position(fx + 0.5f, fy, params);
+    if (panorama) {
+        const float src_w = float(params.src_width);
+        const float half_w = 0.5f * src_w;
+        if (along_x.x > half_w)
+            along_x.x -= src_w;
+        else if (along_x.x < -half_w)
+            along_x.x += src_w;
+        if (along_y.x > half_w)
+            along_y.x -= src_w;
+        else if (along_y.x < -half_w)
+            along_y.x += src_w;
+    }
+    float2 span = float2(length(along_x), length(along_y));
+    if (panorama) {
+        // Near a panorama pole a face pixel spans 1 / cos(latitude) columns even if
+        // edge midpoints straddle the pole; keep the exact latitude floor on longitude.
+        const float nx = (fx + 0.5f - params.dst_cx) / params.dst_fx;
+        const float ny = (fy + 0.5f - params.dst_cy) / params.dst_fy;
+        const float x = params.view_rotation[0] * nx + params.view_rotation[1] * ny + params.view_rotation[2];
+        const float y = params.view_rotation[3] * nx + params.view_rotation[4] * ny + params.view_rotation[5];
+        const float z = params.view_rotation[6] * nx + params.view_rotation[7] * ny + params.view_rotation[8];
+        const float cos_latitude = length(float2(x, z)) / sqrt(x * x + y * y + z * z);
+        const float columns = max(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
+                              max(cos_latitude, 1.0f / float(MAX_ADAPTIVE_QUADRATURE));
+        span.x = max(span.x, columns);
+        if (cos_latitude < 0.25f)
+            span.y = max(span.y, columns);
+    }
+    return span;
+}
+
+bool valid_normal(const float3 normal) {
+    return isfinite(normal.x) && isfinite(normal.y) && isfinite(normal.z) && dot(normal, normal) >= 0.25f;
+}
+
+// Normalizes a mean of unit normals, or clears it where the normals it averages cancel.
+bool normalize_normal(inout float3 normal) {
+    const float norm_sq = dot(normal, normal);
+    if (!isfinite(norm_sq) || norm_sq < 0.25f) {
+        normal = float3(0.0f);
+        return false;
+    }
+    normal *= 1.0f / sqrt(norm_sq);
+    return true;
+}
+
+float3 load_normal_tap(ImageSource src, const int plane, const int x, const int y, const bool halfway, const int width) {
+    return float3(load_tap(src, x, y, halfway, width, width),
+                  load_tap(offset_image_source(src, plane), x, y, halfway, width, width),
+                  load_tap(offset_image_source(src, 2 * plane), x, y, halfway, width, width));
+}
+
+bool sample_valid_normal(ImageSource src, const int width, const int height,
+                         const float sx, const float sy, const bool panorama, out float3 normal) {
+    normal = float3(0.0f);
+    const int plane = width * height;
+    // Nearest texel must be valid (mirrors the prior resize to prevent neutral-sky bleed).
+    int nearest_x, nearest_y;
+    if (!floor_coordinate_to_int(sx + 0.5f, width, nearest_x) ||
+        !floor_coordinate_to_int(sy + 0.5f, height, nearest_y))
+        return false;
+    bool nearest_halfway;
+    if (!remap_tap(nearest_x, nearest_y, nearest_halfway, width, height, panorama) ||
+        !valid_normal(load_normal_tap(src, plane, nearest_x, nearest_y, nearest_halfway, width)))
+        return false;
+
+    int x0, y0;
+    if (!floor_coordinate_to_int(sx, width, x0) || !floor_coordinate_to_int(sy, height, y0))
+        return false;
+    const float fx = sx - float(x0);
+    const float fy = sy - float(y0);
+    float weight_sum = 0.0f;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            int x = x0 + dx;
+            int y = y0 + dy;
+            bool halfway;
+            if (!remap_tap(x, y, halfway, width, height, panorama))
+                continue;
+            const float3 texel = load_normal_tap(src, plane, x, y, halfway, width);
+            if (!valid_normal(texel))
+                continue;
+            const float weight = (dx == 0 ? 1.0f - fx : fx) * (dy == 0 ? 1.0f - fy : fy);
+            normal += texel * weight;
+            weight_sum += weight;
+        }
+    }
+    if (weight_sum <= 1.0e-8f)
+        return false;
+    normal *= 1.0f / weight_sum;
+    return normalize_normal(normal);
+}
+
+// Area samples of one pixel and what they add up to.
+static const int AREA_NONNEGATIVE = 0, AREA_DEPTH = 1, AREA_NORMAL = 2;
+struct AreaAccumulator {
+    float result[4];
+    int valid_samples;
+};
+
+bool accumulate_bilinear(ImageSource src, const int width, const int height, const int channels,
+                         const float sx, const float sy, const bool panorama, inout AreaAccumulator sum) {
+    int x0, y0;
+    if (!floor_coordinate_to_int(sx, width, x0) || !floor_coordinate_to_int(sy, height, y0))
+        return false;
+    const bool interior = x0 >= 0 && x0 < width - 1 && y0 >= 0 && y0 < height - 1;
+    const float fx = sx - float(x0);
+    const float fy = sy - float(y0);
+    const float w00 = (1.0f - fx) * (1.0f - fy);
+    const float w10 = fx * (1.0f - fy);
+    const float w01 = (1.0f - fx) * fy;
+    const float w11 = fx * fy;
+    for (int channel = 0; channel < channels; ++channel) {
+        const ImageSource plane = offset_image_source(src, channel * width * height);
+        if (interior) {
+            const int row = y0 * width + x0;
+            const float s00 = read_image_sample(plane, row);
+            const float s10 = read_image_sample(plane, row + 1);
+            const float s01 = read_image_sample(plane, row + width);
+            const float s11 = read_image_sample(plane, row + width + 1);
+            if (isfinite(s00) && isfinite(s10) && isfinite(s01) && isfinite(s11)) {
+                sum.result[channel] += mad(w00, s00, mad(w10, s10, mad(w01, s01, w11 * s11)));
+                continue;
+            }
+        }
+        sum.result[channel] += bilinear_sample_renormalized(plane, width, height, sx, sy, false, panorama);
+    }
+    return true;
+}
+
+void accumulate_area_sample(ImageSource src, const int width, const int height, const int channels, const int mode,
+                            const float sx, const float sy, const bool panorama, inout AreaAccumulator sum) {
+    if (mode == AREA_DEPTH) {
+        const float sample = bilinear_sample_renormalized(src, width, height, sx, sy, true, panorama);
+        if (sample > 0.0f && isfinite(sample)) {
+            sum.result[0] += sample;
+            ++sum.valid_samples;
+        }
+    } else if (mode == AREA_NORMAL) {
+        float3 normal;
+        if (sample_valid_normal(src, width, height, sx, sy, panorama, normal)) {
+            for (int axis = 0; axis < 3; ++axis)
+                sum.result[axis] += normal[axis];
+            ++sum.valid_samples;
+        }
+    } else if (accumulate_bilinear(src, width, height, channels, sx, sy, panorama, sum)) {
+        ++sum.valid_samples;
+    }
+}
+
+// Writes the area mean, or zero where no sample was valid. A normal needs half of its samples.
+void store_area_pixel(Ptr<float, Access.ReadWrite> dst, const int output_index, const int output_plane,
+                      const int channels, const int mode, const int total_samples, const bool converged,
+                      AreaAccumulator sum) {
+    if (!converged || sum.valid_samples <= 0 ||
+        (mode == AREA_NORMAL && 2 * sum.valid_samples < total_samples)) {
+        for (int channel = 0; channel < channels; ++channel)
+            dst[channel * output_plane + output_index] = 0.0f;
+        return;
+    }
+    for (int channel = 0; channel < channels; ++channel)
+        sum.result[channel] /= float(sum.valid_samples);
+    if (mode == AREA_NORMAL) {
+        float3 normal = float3(sum.result[0], sum.result[1], sum.result[2]);
+        normalize_normal(normal);
+        for (int axis = 0; axis < 3; ++axis)
+            sum.result[axis] = normal[axis];
+    }
+    for (int channel = 0; channel < channels; ++channel)
+        dst[channel * output_plane + output_index] = sum.result[channel];
 }
 
 void undistort_image_kernel(
@@ -233,36 +544,40 @@ void undistort_image_kernel(
     Ptr<float, Access.ReadWrite> dst,
     const int channels,
     const int ox, const int oy,
-    const int quadrature,
     const UndistortParams params) {
     if (ox >= params.dst_width || oy >= params.dst_height)
         return;
+    const bool panorama = is_panorama(params);
+    const float2 span = pixel_source_span(ox, oy, params, panorama);
+    const int qx_count = quadrature_count_for_span(span.x);
+    const int qy_count = quadrature_count_for_span(span.y);
 
     float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int qy = 0; qy < quadrature; ++qy) {
-        for (int qx = 0; qx < quadrature; ++qx) {
-            const float pixel_x = float(ox) +
-                                  (float(qx) + 0.5f) / quadrature;
-            const float pixel_y = float(oy) +
-                                  (float(qy) + 0.5f) / quadrature;
-            const float2 source = source_position(pixel_x, pixel_y, params);
-            const float sx = source.x, sy = source.y;
-            float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float absolute_inside = 0.0f;
-            float absolute_full = 0.0f;
-            lanczos3_sample(
-                src, params.src_width, params.src_height, channels,
-                sx, sy, sample, absolute_inside, absolute_full, params.view != 0 && params.model_type == 3);
+    for (int qy = 0; qy < qy_count; ++qy) {
+        float offset_y, weight_y;
+        quadrature_node(qy_count, qy, offset_y, weight_y);
+        // Sum each row separately to bound rounding at polar pixels
+        // with thousands of quadrature nodes.
+        float row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int qx = 0; qx < qx_count; ++qx) {
+            float offset_x, weight_x;
+            quadrature_node(qx_count, qx, offset_x, weight_x);
+            const float2 source = source_position(float(ox) + offset_x, float(oy) + offset_y, params);
+            float sample[4];
+            float absolute_inside, absolute_full;
+            lanczos3_sample(src, params.src_width, params.src_height, channels,
+                            source.x, source.y, sample, absolute_inside, absolute_full, panorama);
             for (int channel = 0; channel < channels; ++channel)
-                result[channel] += sample[channel];
+                row[channel] = mad(sample[channel], weight_x, row[channel]);
         }
+        for (int channel = 0; channel < channels; ++channel)
+            result[channel] = mad(row[channel], weight_y, result[channel]);
     }
 
     const int output_index = oy * params.dst_width + ox;
     const int output_plane = params.dst_width * params.dst_height;
-    const float inverse_samples = 1.0f / float(quadrature * quadrature);
     for (int channel = 0; channel < channels; ++channel)
-        dst[channel * output_plane + output_index] = result[channel] * inverse_samples;
+        dst[channel * output_plane + output_index] = result[channel];
 }
 
 void radial_mapping(const float r, const UndistortParams params,
@@ -455,12 +770,11 @@ void distort_image_to_source_kernel(
                 converged = false;
                 break;
             }
-            float sample[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            float absolute_inside = 0.0f;
-            float absolute_full = 0.0f;
+            float sample[4];
+            float absolute_inside, absolute_full;
             if (!lanczos3_sample(
                     src, params.dst_width, params.dst_height, channels,
-                    sx, sy, sample, absolute_inside, absolute_full)) {
+                    sx, sy, sample, absolute_inside, absolute_full, false)) {
                 converged = false;
                 break;
             }
@@ -495,80 +809,28 @@ void undistort_area_kernel(
     const int channels,
     const int mode,
     const int ox, const int oy,
-    const int quadrature,
     const UndistortParams params) {
     if (ox >= params.dst_width || oy >= params.dst_height)
         return;
+    const bool panorama = is_panorama(params);
+    const float2 span = pixel_source_span(ox, oy, params, panorama);
+    const int qx_count = quadrature_count_for_span(span.x);
+    const int qy_count = quadrature_count_for_span(span.y);
+    const float inverse_qx = 1.0f / float(qx_count);
+    const float inverse_qy = 1.0f / float(qy_count);
 
-    const bool panorama = params.view != 0 && params.model_type == 3;
-    int samples = quadrature;
-    if (panorama) {
-        // A face pixel spans 1 / cos(latitude) as many panorama columns as rows, so it takes that many more
-        // samples per axis to keep one per column it covers.
-        const float nx = (float(ox) + 0.5f - params.dst_cx) / params.dst_fx;
-        const float ny = (float(oy) + 0.5f - params.dst_cy) / params.dst_fy;
-
-        const float x = params.view_rotation[0] * nx + params.view_rotation[1] * ny + params.view_rotation[2];
-        const float y = params.view_rotation[3] * nx + params.view_rotation[4] * ny + params.view_rotation[5];
-        const float z = params.view_rotation[6] * nx + params.view_rotation[7] * ny + params.view_rotation[8];
-        const float cos_latitude = length(float2(x, z)) / sqrt(x * x + y * y + z * z);
-        const float columns = max(params.src_fx / params.dst_fx, params.src_fy / params.dst_fy) /
-                              max(cos_latitude, 1.0f / 64);
-        samples = max(quadrature, min(64, int(ceil(columns))));
-    }
-    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float valid_samples = 0.0f;
-    const int input_plane = params.src_width * params.src_height;
-    for (int qy = 0; qy < samples; ++qy) {
-        for (int qx = 0; qx < samples; ++qx) {
-            const float pixel_x = float(ox) +
-                                  (float(qx) + 0.5f) / samples;
-            const float pixel_y = float(oy) +
-                                  (float(qy) + 0.5f) / samples;
+    AreaAccumulator sum = {{0.0f, 0.0f, 0.0f, 0.0f}, 0};
+    for (int qy = 0; qy < qy_count; ++qy) {
+        const float pixel_y = float(oy) + (float(qy) + 0.5f) * inverse_qy;
+        for (int qx = 0; qx < qx_count; ++qx) {
+            const float pixel_x = float(ox) + (float(qx) + 0.5f) * inverse_qx;
             const float2 source = source_position(pixel_x, pixel_y, params);
-            const float sx = source.x, sy = source.y;
-            if (mode == 1) {
-                const float sample = bilinear_sample_renormalized(
-                    src, params.src_width, params.src_height, params.src_width,
-                    sx, sy, true, params.view != 0 && params.model_type == 3);
-                if (sample > 0.0f && isfinite(sample)) {
-                    result[0] += sample;
-                    valid_samples += 1.0f;
-                }
-            } else {
-                for (int channel = 0; channel < channels; ++channel) {
-                    result[channel] += bilinear_sample_renormalized(
-                        offset_image_source(src, channel * input_plane),
-                        params.src_width, params.src_height, params.src_width,
-                        sx, sy, false, params.view != 0 && params.model_type == 3);
-                }
-                valid_samples += 1.0f;
-            }
+            accumulate_area_sample(src, params.src_width, params.src_height, channels, mode,
+                                   source.x, source.y, panorama, sum);
         }
     }
-
-    const int output_index = oy * params.dst_width + ox;
-    const int output_plane = params.dst_width * params.dst_height;
-    if (valid_samples <= 0.0f) {
-        for (int channel = 0; channel < channels; ++channel)
-            dst[channel * output_plane + output_index] = 0.0f;
-        return;
-    }
-    for (int channel = 0; channel < channels; ++channel)
-        result[channel] /= valid_samples;
-    if (mode == 2) {
-        const float norm = sqrt(result[0] * result[0] + result[1] * result[1] +
-                                result[2] * result[2]);
-        if (norm > 1.0e-8f && isfinite(norm)) {
-            result[0] /= norm;
-            result[1] /= norm;
-            result[2] /= norm;
-        } else {
-            result[0] = result[1] = result[2] = 0.0f;
-        }
-    }
-    for (int channel = 0; channel < channels; ++channel)
-        dst[channel * output_plane + output_index] = result[channel];
+    store_area_pixel(dst, oy * params.dst_width + ox, params.dst_width * params.dst_height,
+                     channels, mode, qx_count * qy_count, true, sum);
 }
 
 void distort_area_to_source_kernel(
@@ -581,9 +843,7 @@ void distort_area_to_source_kernel(
     if (ox >= params.src_width || oy >= params.src_height)
         return;
 
-    float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float valid_samples = 0.0f;
-    const int input_plane = params.dst_width * params.dst_height;
+    AreaAccumulator sum = {{0.0f, 0.0f, 0.0f, 0.0f}, 0};
     bool converged = true;
     for (int qy = 0; qy < AREA_QUADRATURE && converged; ++qy) {
         for (int qx = 0; qx < AREA_QUADRATURE; ++qx) {
@@ -600,48 +860,11 @@ void distort_area_to_source_kernel(
             }
             const float sx = ux * params.dst_fx + params.dst_cx - PIXEL_CENTER_OFFSET;
             const float sy = uy * params.dst_fy + params.dst_cy - PIXEL_CENTER_OFFSET;
-            if (mode == 1) {
-                const float sample = bilinear_sample_renormalized(
-                    src, params.dst_width, params.dst_height, params.dst_width,
-                    sx, sy, true);
-                if (sample > 0.0f && isfinite(sample)) {
-                    result[0] += sample;
-                    valid_samples += 1.0f;
-                }
-            } else {
-                for (int channel = 0; channel < channels; ++channel) {
-                    result[channel] += bilinear_sample_renormalized(
-                        offset_image_source(src, channel * input_plane),
-                        params.dst_width, params.dst_height, params.dst_width,
-                        sx, sy);
-                }
-                valid_samples += 1.0f;
-            }
+            accumulate_area_sample(src, params.dst_width, params.dst_height, channels, mode, sx, sy, false, sum);
         }
     }
-
-    const int output_index = oy * params.src_width + ox;
-    const int output_plane = params.src_width * params.src_height;
-    if (!converged || valid_samples <= 0.0f) {
-        for (int channel = 0; channel < channels; ++channel)
-            dst[channel * output_plane + output_index] = 0.0f;
-        return;
-    }
-    for (int channel = 0; channel < channels; ++channel)
-        result[channel] /= valid_samples;
-    if (mode == 2) {
-        const float norm = sqrt(result[0] * result[0] + result[1] * result[1] +
-                                result[2] * result[2]);
-        if (norm > 1.0e-8f && isfinite(norm)) {
-            result[0] /= norm;
-            result[1] /= norm;
-            result[2] /= norm;
-        } else {
-            result[0] = result[1] = result[2] = 0.0f;
-        }
-    }
-    for (int channel = 0; channel < channels; ++channel)
-        dst[channel * output_plane + output_index] = result[channel];
+    store_area_pixel(dst, oy * params.src_width + ox, params.src_width * params.src_height,
+                     channels, mode, AREA_QUADRATURE * AREA_QUADRATURE, converged, sum);
 }
 
 #ifdef LFS_WARP_GPU_PROGRAM
@@ -668,12 +891,12 @@ void distort_area_to_source_kernel(
             if (WARP_INVERSE != 0)
                 distort_image_to_source_kernel(src, dst, (Ptr<int, Access.ReadWrite>)pc.validity, WARP_CHANNELS, x, y, params);
             else
-                undistort_image_kernel(src, dst, WARP_CHANNELS, x, y, WARP_QUADRATURE, params);
+                undistort_image_kernel(src, dst, WARP_CHANNELS, x, y, params);
         } else {
             if (WARP_INVERSE != 0)
                 distort_area_to_source_kernel(src, dst, WARP_CHANNELS, (WARP_MODE & 255) - 1, x, y, params);
             else
-                undistort_area_kernel(src, dst, WARP_CHANNELS, (WARP_MODE & 255) - 1, x, y, WARP_QUADRATURE, params);
+                undistort_area_kernel(src, dst, WARP_CHANNELS, (WARP_MODE & 255) - 1, x, y, params);
         }
     }
 }

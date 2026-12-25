@@ -232,6 +232,10 @@ namespace lfs::io::project {
             result.image_name = camera.image_name();
             result.image_path = lfs::core::path_to_utf8(camera.image_path());
             result.mask_path = lfs::core::path_to_utf8(camera.mask_path());
+            for (const auto& extra : camera.extra_mask_paths()) {
+                if (!extra.empty())
+                    result.extra_mask_paths.push_back(lfs::core::path_to_utf8(extra));
+            }
             result.mask_asset_uuid = camera.mask_asset_uuid();
             if (result.mask_asset_uuid)
                 result.mask_path.clear();
@@ -265,6 +269,7 @@ namespace lfs::io::project {
                 };
             }
             result.sfm_observation_count = camera.sfm_observation_count();
+            result.capture_seconds = camera.capture_seconds();
             return result;
         }
 
@@ -278,6 +283,13 @@ namespace lfs::io::project {
                     "A scene payload binding is invalid.",
                     "Payload binding has a null UUID, invalid fourcc, or empty source kind",
                     node.uuid);
+            }
+            if (binding.fourcc == "SEQR" &&
+                (training_model || node.type != lfs::core::NodeType::SPLAT ||
+                 node.payload_diverged || binding.source_kind != "ply_sequence_frame" || binding.reference_uuid)) {
+                return fail<void>(lfs::ErrorCode::FailedPrecondition,
+                                  "A streamed PLY frame has an invalid sequence binding.",
+                                  "Only unedited PLY sequence splats can use an SEQR binding", node.uuid);
             }
             // Streamed sources (live RAD, 3D Tiles, streamed SOG) are referenced, never embedded.
             if (binding.source_kind == "rad" || binding.source_kind == "tiles3d") {
@@ -363,6 +375,7 @@ namespace lfs::io::project {
                 .visible = node.visible.get(),
                 .locked = node.locked.get(),
                 .training_enabled = node.training_enabled,
+                .secondary_crop = node.cropRole() == lfs::core::CropRole::Secondary,
                 .payload_diverged = node.payload_diverged,
                 .point_cloud_source = node.point_cloud_source,
                 .georef_pose = std::nullopt,
@@ -530,8 +543,19 @@ namespace lfs::io::project {
                 }
             }
             camera->set_image_dimensions(value.image_width, value.image_height);
+            if (!value.extra_mask_paths.empty()) {
+                std::vector<std::filesystem::path> extras;
+                extras.reserve(value.extra_mask_paths.size());
+                for (const auto& extra : value.extra_mask_paths) {
+                    if (!extra.empty())
+                        extras.push_back(lfs::core::utf8_to_path(extra));
+                }
+                if (!extras.empty())
+                    camera->set_extra_mask_paths(std::move(extras));
+            }
             camera->set_has_alpha(value.has_alpha);
             camera->set_has_image(value.has_image);
+            camera->set_capture_seconds(value.capture_seconds);
             camera->set_split(value.split == "train" ? lfs::core::CameraSplit::Train
                                                      : lfs::core::CameraSplit::Eval);
             if (value.sfm_observation_count > 0) {
@@ -788,6 +812,7 @@ namespace lfs::io::project {
                 if (payload_units_only && !keep.contains(record.uuid)) {
                     continue;
                 }
+                const bool streamed_frame = record.payload && record.payload->fourcc == "SEQR";
                 lfs::core::Scene::RestoreNodeDesc desc{
                     .uuid = record.uuid,
                     .type = *type,
@@ -802,7 +827,7 @@ namespace lfs::io::project {
                     .point_cloud_source = record.point_cloud_source,
                     .payload_hydration =
                         is_geometry
-                            ? (defer_geometry_payloads
+                            ? (defer_geometry_payloads || streamed_frame
                                    ? lfs::core::PayloadHydrationState::Unloaded
                                    : lfs::core::PayloadHydrationState::Loaded)
                             : lfs::core::PayloadHydrationState::NotApplicable,
@@ -859,6 +884,7 @@ namespace lfs::io::project {
                                                record.cropbox->color[2]),
                             .line_width = record.cropbox->line_width,
                             .flash_intensity = 0.0f,
+                            .role = record.secondary_crop ? lfs::core::CropRole::Secondary : lfs::core::CropRole::Primary,
                         });
                 }
                 if (record.ellipsoid) {
@@ -874,6 +900,7 @@ namespace lfs::io::project {
                                                record.ellipsoid->color[2]),
                             .line_width = record.ellipsoid->line_width,
                             .flash_intensity = 0.0f,
+                            .role = record.secondary_crop ? lfs::core::CropRole::Secondary : lfs::core::CropRole::Primary,
                         });
                 }
                 if (record.crop_polygon) {
@@ -889,6 +916,7 @@ namespace lfs::io::project {
                                             record.crop_polygon->color[1],
                                             record.crop_polygon->color[2]);
                     data->line_width = record.crop_polygon->line_width;
+                    data->role = record.secondary_crop ? lfs::core::CropRole::Secondary : lfs::core::CropRole::Primary;
                     desc.crop_polygon = std::move(data);
                 }
                 if (record.camera) {
@@ -913,7 +941,7 @@ namespace lfs::io::project {
                         desc.camera->set_mask_path(std::move(path->path), record.camera->mask_asset_uuid, std::move(path->owner));
                     }
                 }
-                if (defer_geometry_payloads && is_geometry) {
+                if ((defer_geometry_payloads && is_geometry) || streamed_frame) {
                     staged.push_back(StagedNode{record, std::move(desc)});
                     continue;
                 }

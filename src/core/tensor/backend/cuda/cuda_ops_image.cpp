@@ -32,6 +32,11 @@ namespace lfs::core::internal {
         }
     }
 
+    Tensor CudaBackendOps::image_warp_three_class(const Tensor& mask, const UndistortParams& params, ExecContext context) {
+        const GpuBackendScope scope(GpuBackend::CUDA);
+        return cuda::undistort_mask_area(mask, params, context.cuda_stream, MaskSampling::ThreeClass);
+    }
+
     Tensor CudaBackendOps::image_undistort(const Tensor& input, const UndistortParams& params, bool mask, ExecContext context) {
         LFS_FACADE_TRACE(image_undistort);
         const CUDAStreamGuard guard(context.cuda_stream);

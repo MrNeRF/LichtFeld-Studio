@@ -17,31 +17,31 @@ namespace lfs::training {
         using lfs::gpu_ops::Out;
 
         // Preserve the legacy null-stream launches used by BilateralGrid.
+        kernels::BilateralSliceMode slice_mode(const GridSliceParams& params) {
+            return {.chw = params.layout == Layout::CHW,
+                    .exposure_chroma = params.transform == GridTransform::ExposureChroma};
+        }
         void slice_forward(In grid, In rgb, In shared_offset, Out output, const GridSliceParams& params) {
             const auto& shape = grid.shape();
             const auto& image = rgb.shape();
-            const bool chw = params.layout == Layout::CHW;
-            const int h = static_cast<int>(image[chw ? 1 : 0]);
-            const int w = static_cast<int>(image[chw ? 2 : 1]);
-            const auto launch = params.transform == GridTransform::ExposureChroma
-                                    ? (chw ? kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw : kernels::launch_bilateral_grid_slice_forward_exposure_chroma)
-                                    : (chw ? kernels::launch_bilateral_grid_slice_forward_chw : kernels::launch_bilateral_grid_slice_forward);
-            launch(grid.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(),
-                   static_cast<int>(shape[2]), static_cast<int>(shape[3]), static_cast<int>(shape[4]), h, w,
-                   shared_offset.ptr<float>(), nullptr);
+            const auto mode = slice_mode(params);
+            const int h = static_cast<int>(image[mode.chw ? 1 : 0]);
+            const int w = static_cast<int>(image[mode.chw ? 2 : 1]);
+            kernels::launch_bilateral_grid_slice_forward(
+                grid.ptr<float>(), kernels::FloatImageView(rgb), kernels::MutableFloatImageView(output),
+                static_cast<int>(shape[2]), static_cast<int>(shape[3]), static_cast<int>(shape[4]), h, w,
+                shared_offset.ptr<float>(), mode, nullptr);
         }
         void slice_backward(In grid, In rgb, In grad_output, In shared_offset, Out grad_grid, Out grad_rgb, const GridSliceParams& params) {
             const auto& shape = grid.shape();
             const auto& image = rgb.shape();
-            const bool chw = params.layout == Layout::CHW;
-            const int h = static_cast<int>(image[chw ? 1 : 0]);
-            const int w = static_cast<int>(image[chw ? 2 : 1]);
-            const auto launch = params.transform == GridTransform::ExposureChroma
-                                    ? (chw ? kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw : kernels::launch_bilateral_grid_slice_backward_exposure_chroma)
-                                    : (chw ? kernels::launch_bilateral_grid_slice_backward_chw : kernels::launch_bilateral_grid_slice_backward);
-            launch(grid.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
-                   static_cast<int>(shape[2]), static_cast<int>(shape[3]), static_cast<int>(shape[4]), h, w,
-                   shared_offset.ptr<float>(), nullptr);
+            const auto mode = slice_mode(params);
+            const int h = static_cast<int>(image[mode.chw ? 1 : 0]);
+            const int w = static_cast<int>(image[mode.chw ? 2 : 1]);
+            kernels::launch_bilateral_grid_slice_backward(
+                grid.ptr<float>(), kernels::FloatImageView(rgb), grad_output.ptr<float>(), grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                static_cast<int>(shape[2]), static_cast<int>(shape[3]), static_cast<int>(shape[4]), h, w,
+                shared_offset.ptr<float>(), mode, nullptr);
         }
         void tv_forward(In grids, Out loss, Out reduction_temp, int norm_n) {
             const auto& shape = grids.shape();
@@ -88,6 +88,7 @@ namespace lfs::training {
             .scale_moments = scale_moments,
             .upload_slice = upload_slice,
             .download_slice = download_slice,
+            .async_download = true,
             .in_place = true,
         };
     } // namespace

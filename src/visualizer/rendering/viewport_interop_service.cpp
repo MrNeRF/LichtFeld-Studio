@@ -12,6 +12,7 @@
 #include "window/vulkan_context.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <format>
 #include <optional>
@@ -30,6 +31,14 @@ namespace lfs::vis {
                 static_cast<int>(ceil64(static_cast<std::uint32_t>(std::max(valid.x, 0)))),
                 static_cast<int>(ceil64(static_cast<std::uint32_t>(std::max(valid.y, 0)))),
             };
+        }
+
+        // Passes cache descriptors by view handle and generation, and a driver may
+        // reuse the handle of a destroyed view. No two targets share a generation,
+        // also not across the services of a view that was dropped and created again.
+        [[nodiscard]] std::uint64_t firstTargetGeneration() noexcept {
+            static std::atomic<std::uint64_t> targets{0};
+            return (targets.fetch_add(1, std::memory_order_relaxed) + 1) << 32;
         }
     } // namespace
 
@@ -70,6 +79,7 @@ namespace lfs::vis {
         // the renderer returns the same logical image (cache HIT) even though
         // it allocated a fresh Tensor pointer.
         std::uint64_t uploaded_source_generation = 0;
+        bool uploaded_flip_y = false;
     };
 
     struct ViewportInteropService::Channel {
@@ -195,23 +205,41 @@ namespace lfs::vis {
         interop_pool_->pool.drain(force, producer_pred, consumer_pred, destroy_fn);
     }
 
+    void ViewportInteropService::trimInteropPoolAged(VulkanContext& context) {
+        if (!interop_pool_) {
+            return;
+        }
+        const auto destroy_fn = [&context](PooledInteropUnit& unit) { unit.destroy(context); };
+        interop_pool_->pool.trimAged(destroy_fn);
+    }
+
+    void ViewportInteropService::trimInteropPoolIdle(VulkanContext& context) {
+        if (!interop_pool_) {
+            return;
+        }
+        const auto destroy_fn = [&context](PooledInteropUnit& unit) { unit.destroy(context); };
+        interop_pool_->pool.trimIdle(destroy_fn);
+    }
+
     void ViewportInteropService::releaseSlotTarget(VulkanContext& context,
-                                                   VulkanSceneInteropTarget& target) {
+                                                   VulkanSceneInteropTarget& target,
+                                                   const bool evict) {
         // Pending vectors must never outlive the units they reference.
         if (target.unit != nullptr) {
             std::erase_if(pending_layout_commits_, [&](const PendingLayoutCommit& commit) {
                 return commit.unit == target.unit;
             });
         }
+        const auto retire = [&target] { target = {.generation = target.generation}; };
         if (target.pool_serial == 0 || !interop_pool_) {
-            target = {};
+            retire();
             return;
         }
         // Layout + timeline live on the pooled unit (already up to date).
         const std::uint64_t producer = 0;
         const std::uint64_t consumer = context.lastFrameSubmitSerial();
-        interop_pool_->pool.release(target.pool_serial, producer, consumer);
-        target = {};
+        interop_pool_->pool.release(target.pool_serial, producer, consumer, evict);
+        retire();
     }
 
     void ViewportInteropService::setSceneImage(std::shared_ptr<const lfs::core::Tensor> image,
@@ -316,6 +344,13 @@ namespace lfs::vis {
         clearPublished(channel);
     }
 
+    void ViewportInteropService::dropSources() {
+        setSceneImage({}, {}, false, 0);
+        external_scene_image_generation_ = 0;
+        clearSplitRightImage();
+        clearDepthBlitImage();
+    }
+
     void ViewportInteropService::resetChannel(Channel& channel) {
         // Pending vectors must never outlive the units they reference.
         std::erase_if(pending_layout_commits_, [&](const PendingLayoutCommit& commit) {
@@ -335,11 +370,12 @@ namespace lfs::vis {
             (void)teardown_context_->waitForSubmittedFrames();
             for (auto& target : channel.targets) {
                 if (target) {
-                    releaseSlotTarget(*teardown_context_, *target);
+                    releaseSlotTarget(*teardown_context_, *target, /*evict=*/true);
                 }
             }
             // Force-drain retired/free units (destroy path includes waitForImmediateSubmits).
             drainInteropPool(*teardown_context_, /*force=*/true);
+            trimInteropPoolIdle(*teardown_context_);
         }
         channel.targets.clear();
     }
@@ -390,8 +426,20 @@ namespace lfs::vis {
 
         // An unchanged image can be sampled again without rewriting its slot.
         const ViewportInteropDecision decision = decideViewportInteropEarly(inputs);
-        if (decision.action == ViewportInteropAction::Disabled ||
-            decision.action == ViewportInteropAction::ExternalSkip) {
+        if (decision.action == ViewportInteropAction::Disabled) {
+            return;
+        }
+        if (decision.action == ViewportInteropAction::ExternalSkip) {
+            // External VkSplat image owns presentation now; retire unused tensor
+            // interop images so their full-viewport allocations can be reclaimed.
+            if (!channel.targets.empty()) {
+                for (auto& target : channel.targets) {
+                    if (target) {
+                        releaseSlotTarget(context, *target, /*evict=*/true);
+                    }
+                }
+                channel.targets.clear();
+            }
             return;
         }
         if (decision.action == ViewportInteropAction::InvalidReset) {
@@ -452,6 +500,7 @@ namespace lfs::vis {
         auto& target_ptr = channel.targets[frame_slot];
         if (!target_ptr) {
             target_ptr = std::make_unique<VulkanSceneInteropTarget>();
+            target_ptr->generation = firstTargetGeneration();
         }
 
         const glm::ivec2 valid_size = channel.source_size;
@@ -470,9 +519,11 @@ namespace lfs::vis {
         }
 
         if (recreate) {
-            // Retire previous unit into the pool (Live→Retired); no destroy on this path.
+            // Retire previous unit into the pool (Live->Retired); evict outdated
+            // resize buckets instead of keeping stale dimensions resident forever.
             if (target_ptr->pool_serial != 0) {
-                releaseSlotTarget(context, *target_ptr);
+                const bool size_mismatch = target_ptr->alloc_size != alloc_size;
+                releaseSlotTarget(context, *target_ptr, /*evict=*/size_mismatch);
             }
 
             const VkExtent2D extent{
@@ -596,10 +647,21 @@ namespace lfs::vis {
         rollbackUnsubmittedLayoutCommits(context);
     }
 
+    void ViewportInteropService::trimIdle(VulkanContext& context) {
+        if (shut_down_ || !interop_pool_) {
+            return;
+        }
+        teardown_context_ = &context;
+        drainInteropPool(context, /*force=*/false);
+        trimInteropPoolIdle(context);
+    }
+
     void ViewportInteropService::prepareFrame(VulkanContext& context, const bool resize_deferring) {
         teardown_context_ = &context;
         context.resetImmediateSubmitsThisFrame();
-        drainInteropPool(context, false);
+        // Non-blocking drain and age-based trim once per prepareFrame.
+        drainInteropPool(context, /*force=*/false);
+        trimInteropPoolAged(context);
         syncUnsubmittedLayoutCommits(context);
         pending_uploads_.clear();
         prepareChannel(context, channels_->scene, resize_deferring);
@@ -674,6 +736,7 @@ namespace lfs::vis {
             pending_layout_commits_.push_back({&unit, pending.channel, commit_marker, pending.target, unit.layout});
             unit.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             pending.target->uploaded_source_generation = pending.source_generation;
+            pending.target->uploaded_flip_y = pending.channel->flip_y;
             ++pending.target->generation;
             if (pending.channel->policy.publishes_published)
                 publishFromTarget(*pending.channel, *pending.target);
@@ -687,6 +750,7 @@ namespace lfs::vis {
                                                     const bool resize_deferring) const {
         const auto& scene = channels_->scene;
         params.scene_image = scene.source_image;
+        params.scene_source_generation = scene.source_generation;
         params.scene_image_size = scene.source_size;
         params.scene_image_flip_y = scene.flip_y;
         params.scene_image_crop_to_fill = scene_image_crop_to_fill_;
@@ -706,14 +770,13 @@ namespace lfs::vis {
             params.external_scene_image_generation = external_scene_image_generation_;
         } else {
             // Tensor path: a successful cached bind below sets valid/alloc from the
-            // pooled unit. Until then the sampled fallback texture is tight, so the
-            // default must stay preserve-or-size, never the source bucket.
+            // pooled unit, including when a resize keeps the previous image.
             params.scene_image_alloc_size =
                 params.scene_image_alloc_size.x > 0 && params.scene_image_alloc_size.y > 0
                     ? params.scene_image_alloc_size
                     : params.scene_image_size;
         }
-        const auto bind_cached_interop_slot = [&](const std::size_t slot) -> bool {
+        const auto bind_cached_interop_slot = [&](const std::size_t slot, const bool allow_previous) -> bool {
             if (slot >= scene.targets.size()) {
                 return false;
             }
@@ -721,7 +784,6 @@ namespace lfs::vis {
             if (!target ||
                 !target->unit ||
                 !(target->unit->image.image != VK_NULL_HANDLE) ||
-                target->valid_size != params.scene_image_size ||
                 scene.source_generation == 0) {
                 return false;
             }
@@ -729,17 +791,21 @@ namespace lfs::vis {
             // upload, so a slot whose upload of the current content is queued is
             // bound in its post-upload state; otherwise every new image would
             // present without a scene image until a later frame re-binds it.
-            const bool upload_queued = std::ranges::any_of(
-                pending_frame_barriers_, [&](const PendingFrameBarrier& pending) {
-                    return pending.target == target.get() &&
-                           pending.source_generation == scene.source_generation;
-                });
-            if (!upload_queued &&
-                (target->unit->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-                 target->uploaded_source_generation != scene.source_generation)) {
+            const bool size_matches = target->valid_size == params.scene_image_size;
+            const bool upload_queued = size_matches && std::ranges::any_of(
+                                                           pending_frame_barriers_, [&](const PendingFrameBarrier& pending) {
+                                                               return pending.target == target.get() &&
+                                                                      pending.source_generation == scene.source_generation;
+                                                           });
+            const bool uploaded = target->unit->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                                  target->uploaded_source_generation != 0;
+            const bool current = size_matches && target->uploaded_source_generation == scene.source_generation;
+            if (!upload_queued && !(uploaded && (current || allow_previous))) {
                 return false;
             }
 
+            params.scene_image_flip_y = upload_queued || current ? scene.flip_y : target->uploaded_flip_y;
+            params.scene_source_generation = upload_queued ? scene.source_generation : target->uploaded_source_generation;
             params.external_scene_image = target->unit->image.image;
             params.external_scene_image_view = target->unit->image.view;
             params.external_scene_image_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -749,20 +815,23 @@ namespace lfs::vis {
             return true;
         };
         if (params.external_scene_image == VK_NULL_HANDLE) {
-            const bool bound_current_slot = bind_cached_interop_slot(frame_slot);
+            const bool bound_current_slot = bind_cached_interop_slot(frame_slot, false);
             if (!bound_current_slot && export_locked) {
                 // Export mode freezes the viewport and skips new Vulkan interop uploads.
                 // Reuse any already-prepared slot so multi-buffered frames keep the same image.
                 for (std::size_t slot = 0; slot < scene.targets.size(); ++slot) {
-                    if (slot != frame_slot && bind_cached_interop_slot(slot)) {
+                    if (slot != frame_slot && bind_cached_interop_slot(slot, false)) {
                         break;
                     }
                 }
             }
-            params.preserve_scene_image_binding =
-                params.external_scene_image == VK_NULL_HANDLE &&
-                params.scene_image &&
-                resize_deferring;
+            if (params.external_scene_image == VK_NULL_HANDLE && resize_deferring) {
+                // Keep this slot's last completed upload while recreation is deferred.
+                // Its normal frame fence still protects the image from the next copy.
+                if (scene.disabled || !sourceOk(scene) || !bind_cached_interop_slot(frame_slot, true)) {
+                    params.scene_image.reset();
+                }
+            }
         }
 
         const auto& depth = channels_->depth_blit;

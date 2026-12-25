@@ -874,7 +874,7 @@ namespace {
         // target, and that gradient back through the grid and PPISP in place.
         Tensor raster_gradient(const Tensor& image) {
             Tensor grad = ppisp.apply(image, 0, 0);
-            grid.apply_in_place(grad, 0);
+            grad = grid.apply(grad, 0);
             grad.clamp_(0.0f, 1.0f);
             grad.sub_(target);
             grid.backward_in_place(ppisp.apply(image, 0, 0), grad, 0);
@@ -885,7 +885,7 @@ namespace {
         // The appearance updates the trainer makes after the count has resolved.
         void commit() {
             grid.step_image(0, 1.0f);
-            ppisp.reg_backward();
+            ppisp.reg_forward_and_backward(/*need_loss=*/false);
             ppisp.optimizer_step();
             ppisp.project_mean();
             ppisp.zero_grad();
@@ -1009,7 +1009,8 @@ namespace {
         auto expect_same = [](const std::vector<float>& a, const std::vector<float>& b, const char* name) {
             ASSERT_EQ(a.size(), b.size()) << name;
             for (size_t i = 0; i < a.size(); ++i)
-                EXPECT_NEAR(a[i], b[i], 1e-6f) << name << " at " << i;
+                // The workgroups add to a splat's sums in any order, which moves the last bits of a large sum.
+                EXPECT_NEAR(a[i], b[i], 1e-6f * std::max(1.0f, std::abs(b[i]))) << name << " at " << i;
         };
         expect_same(replay_params.means, baseline_params.means, "means");
         expect_same(replay_params.scales, baseline_params.scales, "scales");

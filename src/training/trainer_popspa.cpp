@@ -127,6 +127,7 @@ namespace lfs::training {
         opt.normal_loss_weight = 0.0f;
         opt.normal_consistency_weight = 0.0f;
         opt.normal_flatten_weight = 0.0f;
+        opt.depth_coherence_reg = 0.0f;
         opt.ppisp_use_controller = false;
         opt.ppisp_freeze_gaussians_on_distill = false;
         return opt;
@@ -251,10 +252,13 @@ namespace lfs::training {
                                            popspa_controller_.score_view_count(), cameras.size(), popspa_controller_.state_size(), model.size()));
             }
             popspa_dataset_validated_ = true;
+            publish_settled_model();
             while (!popspa_optimizing() && popspa_controller_.phase() != POPSpaPhase::Complete) {
                 handle_control_requests(completed_iteration, stop_token);
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {
                     consume_popspa_project_snapshot(completed_iteration);
+                    // Paused, the step's end, where its save hooks run, is not reached.
+                    run_save_hooks();
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                     handle_control_requests(completed_iteration, stop_token);
                 }
@@ -268,10 +272,13 @@ namespace lfs::training {
                                                                  static_cast<uint64_t>(std::numeric_limits<int>::max()));
                     auto& bg = background_for_step(background_step);
                     core::Tensor image_bg;
-                    if (params_.optimization.bg_mode == core::param::BackgroundMode::Image)
+                    const auto eff_bg_mode = effective_bg_mode(params_.optimization);
+                    if (eff_bg_mode == core::param::BackgroundMode::Image)
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
-                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Random)
+                    else if (eff_bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
+                    else if (eff_bg_mode == core::param::BackgroundMode::Skysphere && skybox_active())
+                        image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
                     RenderOutput rendered;
                     if (params_.optimization.gut) {
                         const auto& ops = *training_ops_->gsplat;

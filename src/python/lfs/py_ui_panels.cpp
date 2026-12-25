@@ -283,6 +283,8 @@ namespace lfs::python {
                 values.add(nb::cast(gui::PanelOption::DEFAULT_CLOSED));
             if ((options & static_cast<uint32_t>(gui::PanelOption::HIDE_HEADER)) != 0)
                 values.add(nb::cast(gui::PanelOption::HIDE_HEADER));
+            if ((options & static_cast<uint32_t>(gui::PanelOption::FILL_VIEWPORT)) != 0)
+                values.add(nb::cast(gui::PanelOption::FILL_VIEWPORT));
             return values;
         }
 
@@ -460,6 +462,7 @@ namespace lfs::python {
             adapter = std::make_shared<gui::RmlImModePanelAdapter>(
                 lfs::python::get_rml_manager(),
                 instance,
+                panel_id,
                 has_poll,
                 default_immediate_document_for_space(space));
         } else {
@@ -601,7 +604,8 @@ namespace lfs::python {
             .value("CONTENT", PanelHeightMode::Content);
         nb::enum_<gui::PanelOption>(m, "PanelOption")
             .value("DEFAULT_CLOSED", gui::PanelOption::DEFAULT_CLOSED)
-            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER);
+            .value("HIDE_HEADER", gui::PanelOption::HIDE_HEADER)
+            .value("FILL_VIEWPORT", gui::PanelOption::FILL_VIEWPORT);
         nb::enum_<PollDependency>(m, "PollDependency")
             .value("NONE", PollDependency::NONE)
             .value("SELECTION", PollDependency::SELECTION)
@@ -736,6 +740,35 @@ namespace lfs::python {
                     std::vector<gui::PanelSummary>{});
             },
             "Get all main panel tabs as typed panel summaries");
+
+        m.def(
+            "get_bottom_dock_height", [] {
+                return invoke_on_viewer(
+                    [] {
+                        const auto* gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->bottomAreaHeight() : 0.0f;
+                    },
+                    0.0f);
+            },
+            "Get the height of the bottom editor area in logical pixels, 0 when none is open.");
+
+        m.def(
+            "set_bottom_dock_height", [](const float height) {
+                invoke_on_viewer([height] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->setBottomAreaHeight(height);
+                });
+            },
+            nb::arg("height"), "Set the height of the bottom editor area in logical pixels.");
+
+        m.def(
+            "activate_bottom_dock_tab", [](const std::string& panel_id) {
+                invoke_on_viewer([panel_id] {
+                    if (auto* const gui_manager = get_gui_manager())
+                        gui_manager->openPanelArea(panel_id);
+                });
+            },
+            nb::arg("panel_id"), "Show a panel in its editor area and open the area if it is closed.");
 
         m.def(
             "set_main_panel_active_tab", [](const std::string& panel_id) {

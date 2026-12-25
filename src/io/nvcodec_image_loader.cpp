@@ -35,6 +35,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 
@@ -361,7 +362,7 @@ namespace lfs::io {
                 nvimgcodecCodeStreamGetImageInfo(code_stream, &info) == NVIMGCODEC_STATUS_SUCCESS) {
                 const auto width = info.plane_info[0].width;
                 const auto height = info.plane_info[0].height;
-                pixels = Tensor::empty(TensorShape({height, width, 3}), Device::CUDA, DataType::UInt8);
+                pixels = Tensor::empty(TensorShape({height, width, 3}), Device::GPU, DataType::UInt8);
 
                 nvimgcodecImageInfo_t output{};
                 output.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
@@ -944,8 +945,12 @@ namespace lfs::io {
         std::vector<std::vector<lfs::core::Tensor>> sentinel_flag_views;
         std::mutex pool_mutex;
         std::condition_variable pool_cv;
+        // An nvImageCodec encoder keeps per-submission state, so each handle takes one encode at a time.
+        // JPEG and JPEG 2000 have their own handle and mutex and encode in parallel.
         nvimgcodecEncoder_t encoder = nullptr;
         std::mutex encoder_mutex;
+        nvimgcodecEncoder_t jpeg2k_encoder = nullptr;
+        std::mutex jpeg2k_encoder_mutex;
         int device_id = 0;
         int max_num_cpu_threads = 0;
         bool fallback_enabled = true;
@@ -1005,7 +1010,8 @@ namespace lfs::io {
                 return sentinel_flag_scratch.at(idx);
             }
 
-            size_t new_capacity = 1;
+            // Growing frees the old block with cudaFree, which waits for the whole device.
+            size_t new_capacity = 64;
             while (new_capacity < count) {
                 new_capacity *= 2;
             }
@@ -1084,6 +1090,7 @@ namespace lfs::io {
                     }
                     if (cuda_context_poisoned_for_nvcodec_teardown(completion_status)) {
                         encoder = nullptr;
+                        jpeg2k_encoder = nullptr;
                         decoder_pool.clear();
                         cuda_fallback_decoder_pool.clear();
                         decoder_available.clear();
@@ -1107,6 +1114,10 @@ namespace lfs::io {
                     if (encoder) {
                         nvimgcodecEncoderDestroy(encoder);
                         encoder = nullptr;
+                    }
+                    if (jpeg2k_encoder) {
+                        nvimgcodecEncoderDestroy(jpeg2k_encoder);
+                        jpeg2k_encoder = nullptr;
                     }
 
                     for (auto& decoder : decoder_pool) {
@@ -1251,6 +1262,26 @@ namespace lfs::io {
         if (status != NVIMGCODEC_STATUS_SUCCESS) {
             LOG_WARN("[NvCodecImageLoader] Encoder unavailable: {}", nvimgcodec_status_to_string(status));
             impl_->encoder = nullptr;
+        }
+
+        // JPEG 2000 images are encoded one at a time on the calling thread, so one worker slot is enough.
+        // nvImageCodec clamps an explicit request to cores - 1, which must not reach zero.
+        const char* const jpeg2k_plugin_id = "nvjpeg2k_encoder";
+        const nvimgcodecPluginSelection_t jpeg2k_selection{
+            NVIMGCODEC_STRUCTURE_TYPE_PLUGIN_SELECTION,
+            sizeof(nvimgcodecPluginSelection_t),
+            nullptr,
+            "jpeg2k",
+            1,
+            &jpeg2k_plugin_id};
+        nvimgcodecExecutionParams_t jpeg2k_exec_params = exec_params;
+        jpeg2k_exec_params.max_num_cpu_threads = std::thread::hardware_concurrency() == 1 ? 0 : 1;
+        jpeg2k_exec_params.num_selections = 1;
+        jpeg2k_exec_params.selections = &jpeg2k_selection;
+        status = nvimgcodecEncoderCreate(impl_->instance, &impl_->jpeg2k_encoder, &jpeg2k_exec_params, nullptr);
+        if (status != NVIMGCODEC_STATUS_SUCCESS) {
+            LOG_WARN("[NvCodecImageLoader] JPEG2000 encoder unavailable: {}", nvimgcodec_status_to_string(status));
+            impl_->jpeg2k_encoder = nullptr;
         }
 
         const auto init_vram_after = cuda_usage_snapshot_now();
@@ -1432,6 +1463,12 @@ namespace lfs::io {
                                                 : lfs::core::DataType::UInt8;
         const size_t bytes_per_sample = decode_u16 ? 2 : 1;
 
+        // An 8-bit color JPEG returned as is decodes straight into the CHW result. The masked fill and Lanczos
+        // read HWC; JPEG 2000 and grayscale sources keep the interleaved path, which expands one component to RGB.
+        const bool decode_planar = !is_grayscale && output_uint8 && !decode_u16 && !needs_resize && !masked_fill &&
+                                   std::string_view(image_info.codec_name) == "jpeg" &&
+                                   image_info.chroma_subsampling != NVIMGCODEC_SAMPLING_GRAY;
+
         LOG_DEBUG("Image info: {}x{} -> {}x{} (resize_factor={}, max_width={})",
                   src_width, src_height, target_width, target_height, resize_factor, max_width);
 
@@ -1442,6 +1479,11 @@ namespace lfs::io {
         if (is_grayscale) {
             image_tensor_aux = Tensor::empty(
                 TensorShape({static_cast<size_t>(src_height), static_cast<size_t>(src_width)}),
+                Device::GPU,
+                DataType::UInt8);
+        } else if (decode_planar) {
+            image_tensor_aux = Tensor::empty(
+                TensorShape({3, static_cast<size_t>(src_height), static_cast<size_t>(src_width)}),
                 Device::GPU,
                 DataType::UInt8);
         } else {
@@ -1463,17 +1505,21 @@ namespace lfs::io {
             output_info.sample_format = NVIMGCODEC_SAMPLEFORMAT_P_Y;
             output_info.color_spec = NVIMGCODEC_COLORSPEC_GRAY;
         } else {
-            output_info.sample_format = NVIMGCODEC_SAMPLEFORMAT_I_RGB;
+            output_info.sample_format = decode_planar ? NVIMGCODEC_SAMPLEFORMAT_P_RGB
+                                                      : NVIMGCODEC_SAMPLEFORMAT_I_RGB;
             output_info.color_spec = NVIMGCODEC_COLORSPEC_SRGB;
         }
         output_info.chroma_subsampling = NVIMGCODEC_SAMPLING_444;
-        output_info.num_planes = 1;
-        output_info.plane_info[0].height = src_height;
-        output_info.plane_info[0].width = src_width;
-        output_info.plane_info[0].row_stride = src_width * num_channels * bytes_per_sample;
-        output_info.plane_info[0].num_channels = num_channels;
-        output_info.plane_info[0].sample_type = decode_u16 ? NVIMGCODEC_SAMPLE_DATA_TYPE_UINT16
-                                                           : NVIMGCODEC_SAMPLE_DATA_TYPE_UINT8;
+        output_info.num_planes = decode_planar ? 3 : 1;
+        const int channels_per_plane = decode_planar ? 1 : num_channels;
+        for (uint32_t p = 0; p < output_info.num_planes; ++p) {
+            output_info.plane_info[p].height = src_height;
+            output_info.plane_info[p].width = src_width;
+            output_info.plane_info[p].row_stride = src_width * channels_per_plane * bytes_per_sample;
+            output_info.plane_info[p].num_channels = channels_per_plane;
+            output_info.plane_info[p].sample_type = decode_u16 ? NVIMGCODEC_SAMPLE_DATA_TYPE_UINT16
+                                                               : NVIMGCODEC_SAMPLE_DATA_TYPE_UINT8;
+        }
 
         output_info.buffer_kind = NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_DEVICE;
         output_info.buffer = gpu_image_buffer;
@@ -1553,7 +1599,9 @@ namespace lfs::io {
         const Tensor& resize_input_image = u16_as_float ? *u16_as_float : image_tensor_aux;
 
         Tensor output_tensor;
-        if (needs_resize) {
+        if (decode_planar) {
+            output_tensor = std::move(image_tensor_aux);
+        } else if (needs_resize) {
             if (is_grayscale) {
                 output_tensor = lfs::core::shared_image_ops(lfs::core::GpuBackend::CUDA)->resize(resize_input_image, target_height, target_width, lfs::gpu_ops::Resample::LanczosGray, LANCZOS_KERNEL_SIZE);
             } else {
@@ -1719,7 +1767,7 @@ namespace lfs::io {
                 if (reusable && i < reusable->size() && (*reusable)[i] &&
                     (*reusable)[i]->is_valid() &&
                     (*reusable)[i]->shape() == dst_shape &&
-                    (*reusable)[i]->device() == Device::CUDA &&
+                    (*reusable)[i]->device() == Device::GPU &&
                     (*reusable)[i]->dtype() == DataType::UInt8) {
                     decoded[i] = *(*reusable)[i];
                 } else {
@@ -1735,7 +1783,7 @@ namespace lfs::io {
 
                 nvimgcodecImageInfo_t output = describe_destination(i, decoded[i].data_ptr());
                 if (impl_->sentinel_test_skipped_member == static_cast<int>(i)) {
-                    primary_discard = Tensor::empty(dst_shape, Device::CUDA, DataType::UInt8);
+                    primary_discard = Tensor::empty(dst_shape, Device::GPU, DataType::UInt8);
                     if (cuda_stream) {
                         primary_discard.set_stream(static_cast<cudaStream_t>(cuda_stream));
                     }
@@ -1788,7 +1836,7 @@ namespace lfs::io {
                     decoder_idx, members.size());
                 auto& flag_views = impl_->sentinel_flag_views[decoder_idx];
                 while (flag_views.size() < members.size()) {
-                    flag_views.push_back(Tensor::from_blob(device_flags + flag_views.size(), {1}, Device::CUDA, DataType::UInt32, stream));
+                    flag_views.push_back(Tensor::from_blob(device_flags + flag_views.size(), {1}, Device::GPU, DataType::UInt32, stream));
                 }
                 if (const cudaError_t err = cudaMemsetAsync(
                         device_flags, 0xff, members.size() * sizeof(uint32_t), stream);
@@ -1849,7 +1897,7 @@ namespace lfs::io {
                     if (impl_->sentinel_test_skip_cuda_retry &&
                         impl_->sentinel_test_skipped_member == static_cast<int>(member)) {
                         retry_discard = Tensor::empty(
-                            decoded_shape(member), Device::CUDA, DataType::UInt8);
+                            decoded_shape(member), Device::GPU, DataType::UInt8);
                         if (cuda_stream) {
                             retry_discard.set_stream(stream);
                         }
@@ -1931,7 +1979,9 @@ namespace lfs::io {
                     outputs.push_back(std::move(output));
                 }
             }
-            if (synchronize) {
+            // Overwrite validation has already waited for the decode. Wait again only for work queued after it.
+            const bool work_after_validation = !output_uint8 || !skipped_members.empty();
+            if (synchronize && work_after_validation) {
                 if (const auto err = cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
                     err != cudaSuccess) {
                     throw std::runtime_error(std::string("CUDA sync failed: ") + cudaGetErrorString(err));
@@ -1947,7 +1997,8 @@ namespace lfs::io {
     std::vector<uint8_t> NvCodecImageLoader::encode_to_jpeg(
         const lfs::core::Tensor& image,
         const int quality,
-        void* cuda_stream) {
+        void* cuda_stream,
+        const bool chroma_444) {
         cuda_stream = image_execution_stream(cuda_stream);
         const lfs::core::CUDAStreamGuard execution_scope(static_cast<cudaStream_t>(cuda_stream));
 
@@ -2015,6 +2066,9 @@ namespace lfs::io {
         nvimgcodecImageInfo_t output_info{};
         output_info.struct_type = NVIMGCODEC_STRUCTURE_TYPE_IMAGE_INFO;
         output_info.struct_size = sizeof(nvimgcodecImageInfo_t);
+        if (chroma_444) {
+            output_info.chroma_subsampling = NVIMGCODEC_SAMPLING_444;
+        }
         std::snprintf(output_info.codec_name, sizeof(output_info.codec_name), "%s", "jpeg");
 
         nvimgcodecCodeStream_t code_stream = nullptr;
@@ -2074,11 +2128,11 @@ namespace lfs::io {
 
         using namespace lfs::core;
 
-        if (!impl_->encoder) {
+        if (!impl_->jpeg2k_encoder) {
             throw std::runtime_error("JPEG2000 encoder not available");
         }
 
-        std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+        std::lock_guard<std::mutex> lock(impl_->jpeg2k_encoder_mutex);
 
         image.sync_to_stream(static_cast<cudaStream_t>(cuda_stream));
         const auto& shape = image.shape();
@@ -2181,7 +2235,7 @@ namespace lfs::io {
 
         nvimgcodecFuture_t encode_future;
         status = nvimgcodecEncoderEncode(
-            impl_->encoder, &nv_image, &code_stream, 1, &encode_params, &encode_future);
+            impl_->jpeg2k_encoder, &nv_image, &code_stream, 1, &encode_params, &encode_future);
 
         if (status != NVIMGCODEC_STATUS_SUCCESS) {
             nvimgcodecCodeStreamDestroy(code_stream);
@@ -2216,11 +2270,11 @@ namespace lfs::io {
 
         using namespace lfs::core;
 
-        if (!impl_->encoder) {
+        if (!impl_->jpeg2k_encoder) {
             throw std::runtime_error("JPEG2000 encoder not available");
         }
 
-        std::lock_guard<std::mutex> lock(impl_->encoder_mutex);
+        std::lock_guard<std::mutex> lock(impl_->jpeg2k_encoder_mutex);
 
         image.sync_to_stream(static_cast<cudaStream_t>(cuda_stream));
         const auto& shape = image.shape();
@@ -2324,7 +2378,7 @@ namespace lfs::io {
 
         nvimgcodecFuture_t encode_future;
         status = nvimgcodecEncoderEncode(
-            impl_->encoder, &nv_image, &code_stream, 1, &encode_params, &encode_future);
+            impl_->jpeg2k_encoder, &nv_image, &code_stream, 1, &encode_params, &encode_future);
 
         if (status != NVIMGCODEC_STATUS_SUCCESS) {
             nvimgcodecCodeStreamDestroy(code_stream);

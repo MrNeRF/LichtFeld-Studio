@@ -9,6 +9,7 @@
 #include "core/export.hpp"
 #include "core/splat_data.hpp"
 #include "io/project_chapters.hpp"
+#include "io/temporal_splat_payload.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 
 namespace lfs::io::project {
 
+    struct CommitInfo;
     enum class SplatSourceKind : std::uint8_t {
         ImportedPly,
         ImportedSpz,
@@ -35,6 +37,11 @@ namespace lfs::io::project {
         Hash128 content_xxh3_128;
     };
 
+    struct LFS_IO_API HydratedTemporalSplat {
+        std::unique_ptr<lfs::core::SplatData> canonical;
+        TemporalSplatPlayback playback;
+    };
+
     class AsyncSplatCapture;
 
     enum class SplatCaptureFallback {
@@ -47,10 +54,18 @@ namespace lfs::io::project {
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
         from_lfsp(std::span<const std::byte> bytes);
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
-        from_lfsp(std::vector<std::byte>&& bytes);
+        from_lfsp(std::vector<std::byte>&& bytes, const CommitInfo* commit = nullptr);
         [[nodiscard]] static lfs::Result<SplatChapterPayload>
         capture(const lfs::core::SplatData& model, SplatSourceKind source_kind,
                 bool is_training_model);
+
+        [[nodiscard]] static lfs::Result<SplatChapterPayload>
+        capture_temporal(const lfs::core::SplatData& model, const TemporalSplatPlayback& playback);
+
+        [[nodiscard]] bool is_temporal() const noexcept;
+        [[nodiscard]] std::optional<TemporalSplatPayloadHeader> temporal_header() const;
+        [[nodiscard]] lfs::Result<HydratedTemporalSplat>
+        hydrate_temporal(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
 
         // Enqueue a device-only snapshot on a dedicated stream. Before returning,
         // order later source-stream writes after the snapshot without a host wait.
@@ -71,7 +86,7 @@ namespace lfs::io::project {
             return lfsp_version_;
         }
         [[nodiscard]] lfs::Result<std::unique_ptr<lfs::core::SplatData>>
-        hydrate(lfs::core::SplatTensorAllocator tensor_allocator = {}) const;
+        hydrate(lfs::core::SplatTensorAllocator tensor_allocator = {}, bool enable_playback = false) const;
 
         // Parse and hydrate an LFSP v2 raw splat from a seekable logical-payload
         // stream without materializing the full payload. The returned hash is
@@ -80,12 +95,16 @@ namespace lfs::io::project {
         hydrate_lfsp_stream(
             std::istream& stream, std::uint64_t size,
             lfs::core::SplatTensorAllocator allocator = {},
-            std::function<void(std::size_t, std::size_t)> progress = {});
+            std::function<void(std::size_t, std::size_t)> progress = {},
+            bool enable_playback = false);
 
         [[nodiscard]] static bool must_reference_external(
             SplatSourceKind source_kind) noexcept;
 
     private:
+        [[nodiscard]] static lfs::Result<SplatChapterPayload>
+        capture_canonical(const lfs::core::SplatData& model, SplatSourceKind source_kind, bool is_training_model);
+
         std::vector<std::byte> bytes_;
         std::uint32_t lfsp_version_ = 0;
     };

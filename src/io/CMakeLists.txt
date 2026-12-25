@@ -23,13 +23,18 @@ target_compile_definitions(spz_lib PUBLIC SPZ_BUILD_EXTENSIONS)
 target_compile_features(spz_lib PUBLIC cxx_std_17)
 set_target_properties(spz_lib PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# Video host adapters use the single FFmpeg provider in lfs_media.
+# Video host adapters use the single FFmpeg provider in lfs_media, which also compiles
+# the host side of video/ (metadata, Log detection and LUT, color settings).
 find_package(PkgConfig REQUIRED)
 if(LFS_USE_VULKAN)
     pkg_check_modules(LIBPLACEBO REQUIRED IMPORTED_TARGET libplacebo)
 endif()
 
 add_library(lfs_video STATIC
+        include/io/video/cube_lut.cuh
+        include/io/video/cube_lut.hpp
+        include/io/video/log_luts.hpp
+        include/io/video/video_color.hpp
         include/io/video/video_encoder_interface.hpp
         include/io/video/video_export_options.hpp
         include/io/video/video_frame_rate.hpp
@@ -165,6 +170,7 @@ endif()
 add_library(lfs_io STATIC
         argument_parser.cpp
     collision_export.cpp
+    schematic.cpp
         # Implementation file only (header is in include/io/)
         loader.cpp
         ppisp_file.cpp
@@ -176,18 +182,31 @@ add_library(lfs_io STATIC
         loader_registry.hpp
         loader_service.hpp
         loader_service.cpp
+        include/io/sidecar_discovery.hpp
+        sidecar_discovery.cpp
+        include/io/camera_mask_resolver.hpp
+        camera_mask_discovery.cpp
 
         # Format implementations (load + save)
+        capture_range.cpp
+        formats/mcap_reader.cpp
+        formats/pcd.cpp
+        formats/tersus_capture_io.cpp
         formats/ply.hpp
         formats/ply.cpp
+        include/io/colmap_writer.hpp
         formats/colmap.hpp
         formats/colmap.cpp
         formats/transforms.hpp
         formats/transforms.cpp
+        formats/opf.hpp
+        formats/opf.cpp
         formats/sogs.hpp
         formats/sogs.cpp
         formats/ssog.hpp
         formats/ssog.cpp
+        formats/lcc2.hpp
+        formats/lcc2.cpp
         formats/html.hpp
         formats/html.cpp
         formats/rad.hpp
@@ -217,14 +236,24 @@ add_library(lfs_io STATIC
         loaders/missing_dataset_images.hpp
         loaders/ply_loader.hpp
         loaders/ply_loader.cpp
+        loaders/animated_splat_loader.cpp
+        formats/trigsbin.cpp
+        formats/asog_stream.cpp
+        formats/asog.cpp
+        formats/asog_export.cpp
+        formats/temporal_export.cpp
         loaders/colmap_loader.hpp
         loaders/colmap_loader.cpp
         loaders/blender_loader.hpp
         loaders/blender_loader.cpp
+        loaders/opf_loader.hpp
+        loaders/opf_loader.cpp
         loaders/sogs_loader.hpp
         loaders/sogs_loader.cpp
         loaders/ssog_loader.hpp
         loaders/ssog_loader.cpp
+        loaders/lcc2_loader.hpp
+        loaders/lcc2_loader.cpp
         loaders/spz_loader.hpp
         loaders/spz_loader.cpp
         loaders/tiles3d_loader.hpp
@@ -266,6 +295,7 @@ add_library(lfs_io STATIC
         project/project_inspector.cpp
         project/project_operations.cpp
         project/splat_chapter.cpp
+        project/temporal_splat_payload.cpp
         project/scene_chapter_adapter.cpp
         project/geometry_payload.cpp
         project/selection_chapter.cpp
@@ -277,9 +307,14 @@ target_sources(lfs_io PRIVATE
     masked_image_fill.hpp
     masked_image_fill_host.cpp
     pipelined_image_loader.cpp
-    pipelined_image_loader_portable.cpp)
+    pipelined_image_loader_portable.cpp
+    pipelined_image_loader_prior.cpp
+    video/cube_lut_tensor.hpp
+    video/cube_lut_tensor.cpp)
+lfs_add_gpu_program(lfs_io cube_lut_program SOURCE video/cube_lut.slang COMPUTE applyLut)
 if(LFS_HAS_CUDA)
     target_sources(lfs_io PRIVATE
+        video/cube_lut.cu
         nvcodec_image_loader.hpp
         nvcodec_image_loader.cpp
         cuda/masked_image_fill.cu
@@ -378,6 +413,10 @@ if(LFS_HAS_CUDA AND TARGET nvimgcodec)
 elseif(LFS_HAS_CUDA)
     message(WARNING "nvImageCodec target not found - JPEG hardware decode will not work")
 endif()
+
+# media_cuda_backend.cpp uses NvCodecImageLoader and the LUT kernels from lfs_io.
+# Keeping the edge strictly lfs_video -> lfs_io avoids static link cycles.
+target_link_libraries(lfs_video PRIVATE lfs_io)
 
 if(TARGET nvimgcodec_imgproc_static)
     target_compile_options(nvimgcodec_imgproc_static PRIVATE

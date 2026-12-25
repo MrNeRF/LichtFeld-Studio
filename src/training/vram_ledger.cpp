@@ -124,29 +124,40 @@ namespace lfs::training {
         return ledger;
     }
 
+    namespace {
+        template <class Visit>
+        void for_each_state_tensor(const core::SplatData& splat, const AdamOptimizer* optimizer, Visit&& visit) {
+            for (const auto* tensor : {&splat.means(), &splat.sh0(), &splat.shN(), &splat.shN_value_bounds(),
+                                       &splat.scaling_raw(), &splat.rotation_raw(), &splat.opacity_raw(),
+                                       &splat._densification_info, &splat.deleted()})
+                visit(*tensor);
+            if (optimizer == nullptr)
+                return;
+            for (const auto type : AdamOptimizer::all_param_types()) {
+                if (const auto* state = optimizer->get_state(type)) {
+                    visit(state->exp_avg);
+                    visit(state->joint_bounds);
+                    visit(state->grad);
+                }
+            }
+        }
+    } // namespace
+
     std::size_t compute_training_state_reserved_bytes(const core::SplatData& splat,
                                                       const AdamOptimizer* optimizer) {
         std::size_t bytes = 0;
-        bytes += tensor_reserved_bytes(splat.means());
-        bytes += tensor_reserved_bytes(splat.sh0());
-        bytes += tensor_reserved_bytes(splat.shN());
-        bytes += tensor_reserved_bytes(splat.shN_value_bounds());
-        bytes += tensor_reserved_bytes(splat.scaling_raw());
-        bytes += tensor_reserved_bytes(splat.rotation_raw());
-        bytes += tensor_reserved_bytes(splat.opacity_raw());
-        bytes += tensor_reserved_bytes(splat._densification_info);
-        bytes += tensor_reserved_bytes(splat.deleted());
-        if (optimizer != nullptr) {
-            for (const auto type : AdamOptimizer::all_param_types()) {
-                const auto* state = optimizer->get_state(type);
-                if (state == nullptr) {
-                    continue;
-                }
-                bytes += tensor_reserved_bytes(state->exp_avg);
-                bytes += tensor_reserved_bytes(state->joint_bounds);
-                bytes += tensor_reserved_bytes(state->grad);
-            }
-        }
+        for_each_state_tensor(splat, optimizer, [&](const core::Tensor& tensor) { bytes += tensor_reserved_bytes(tensor); });
+        return bytes;
+    }
+
+    std::size_t compute_training_state_spare_bytes(const core::SplatData& splat,
+                                                   const AdamOptimizer* optimizer) {
+        std::size_t bytes = 0;
+        for_each_state_tensor(splat, optimizer, [&](const core::Tensor& tensor) {
+            if (tensor.is_valid() && tensor.ndim() > 0 && tensor.committed_rows() == tensor.capacity() &&
+                tensor.capacity() > tensor.shape()[0])
+                bytes += tensor_reserved_bytes(tensor) - tensor_logical_bytes(tensor);
+        });
         return bytes;
     }
 

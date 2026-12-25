@@ -15,8 +15,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,7 +42,9 @@ namespace lfs::io {
         constexpr size_t DEFAULT_IO_THREADS = 2;
         constexpr size_t DEFAULT_COLD_THREADS = 2;
         constexpr size_t DEFAULT_MAX_CACHE_BYTES = 0;
+        constexpr size_t DEFAULT_MAX_DECODED_CACHE_BYTES = 0;
         constexpr int DEFAULT_JPEG_QUALITY = 95;
+        constexpr size_t DEFAULT_MAX_SPILL_BYTES = size_t{16} << 30;
         constexpr std::uintmax_t DEFAULT_MIN_SPILL_FREE_BYTES = std::uintmax_t{20} << 30;
         constexpr int DEFAULT_BATCH_TIMEOUT_MS = 3;
         constexpr int DEFAULT_OUTPUT_TIMEOUT_MS = 50;
@@ -79,18 +83,26 @@ namespace lfs::io {
         size_t output_queue_size = config::DEFAULT_OUTPUT_QUEUE_SIZE;
         // Maximum number of reusable decoded RGB frame slots. Zero keeps the
         // historical 14-slot limit; training normally narrows this to the
-        // tuned prefetch target plus two safety slots.
+        // tuned prefetch target plus headroom. The adaptive target may grow
+        // into all but two slots (one held by training and one in handoff).
         size_t decode_frame_ring_capacity = DECODE_FRAME_RING_CAPACITY;
         size_t decoder_pool_size = config::DEFAULT_BATCH_SIZE;
         size_t io_threads = config::DEFAULT_IO_THREADS;
         size_t cold_process_threads = config::DEFAULT_COLD_THREADS;
         size_t max_cache_bytes = config::DEFAULT_MAX_CACHE_BYTES;
+        // Estimated bytes for all derived RGB and normal tensors in this run.
+        size_t derived_working_set_bytes = 0;
         int cache_jpeg_quality = config::DEFAULT_JPEG_QUALITY;
+        // Maximum total size of on-disk run-spill blobs (0 = unbounded, still bounded by min_spill_free_bytes).
+        size_t max_spill_bytes = config::DEFAULT_MAX_SPILL_BYTES;
         // A run spill never takes its volume below this much free space; an image it cannot spill is decoded again.
         std::uintmax_t min_spill_free_bytes = config::DEFAULT_MIN_SPILL_FREE_BYTES;
         std::chrono::milliseconds batch_collect_timeout{config::DEFAULT_BATCH_TIMEOUT_MS};
         std::chrono::milliseconds output_wait_timeout{config::DEFAULT_OUTPUT_TIMEOUT_MS};
         bool use_16bit_color = false;
+        // Disable nvImageCodec GPU decode on compact <=2.5MP datasets where CPU
+        // libjpeg-turbo outpaces training and avoids ~40 MiB GPU codec VRAM.
+        bool use_gpu_jpeg_decode = true;
 
         // Default preserves today's unconditional "skip and continue" behavior
         // for every optional sidecar. Required fails the whole camera
@@ -98,6 +110,13 @@ namespace lfs::io {
         SidecarPolicy mask_policy = SidecarPolicy::WarnAndContinue;
         SidecarPolicy depth_policy = SidecarPolicy::WarnAndContinue;
         SidecarPolicy normal_policy = SidecarPolicy::WarnAndContinue;
+
+        // Maximum host RAM for decoded uint8 CHW frames (0 = auto-sized within the host
+        // RAM cache budget and earlyoom-safe headroom). Set > 0 to enforce an explicit cap.
+        size_t max_decoded_cache_bytes = config::DEFAULT_MAX_DECODED_CACHE_BYTES;
+        // Keep decoded uint8 CHW frames in host RAM, up to the cap, so that later epochs
+        // upload them instead of decoding again.
+        bool enable_decoded_u8_cache = true;
     };
 
     /**
@@ -106,6 +125,7 @@ namespace lfs::io {
     struct MaskParams {
         bool invert = false;    // Invert mask values (1.0 - mask)
         float threshold = 0.0f; // Binary threshold: >= threshold → 1.0, else → 0.0
+        lfs::core::MaskSampling sampling = lfs::core::MaskSampling::Continuous;
     };
 
     struct ImageRequest {
@@ -115,6 +135,8 @@ namespace lfs::io {
         LoadParams params;
         // Optional mask to load alongside the image
         std::optional<std::filesystem::path> mask_path;
+        // Optional static per-camera masks combined additively (pixel-wise min) with mask_path / rgb_mask.
+        std::vector<std::filesystem::path> extra_mask_paths;
         // Optional depth map to load alongside the image
         std::optional<std::filesystem::path> depth_path;
         // Optional normal map to load alongside the image
@@ -134,6 +156,8 @@ namespace lfs::io {
         // always resize.
         bool depth_own_size = false;
         bool normal_own_size = false;
+        // Skip encoding/caching depth and normal sidecars when expected visits per view are <= 1.
+        bool skip_sidecar_cache = false;
         MaskParams mask_params;
         bool extract_alpha_as_mask = false;
         bool alpha_is_transparency = false;
@@ -147,8 +171,9 @@ namespace lfs::io {
 
     struct ReadyImage {
         size_t sequence_id;
-        lfs::core::Tensor tensor;              // Image tensor [C,H,W], float32
-        std::optional<lfs::core::Tensor> mask; // Optional mask [H,W], float32
+        lfs::core::Tensor tensor; // Image tensor [C,H,W], float32
+        // Optional mask [H,W], float32; the CUDA decoder delivers uint8 {0,1} when a threshold is set.
+        std::optional<lfs::core::Tensor> mask;
         std::optional<lfs::core::TensorFence> image_ready = {};
         std::optional<lfs::core::TensorFence> mask_ready = {};
         // Depth and normals arrive at the request's aux_target_* size, or at their
@@ -166,6 +191,8 @@ namespace lfs::io {
         int prior_target_height = 0;
         bool depth_own_size = false;
         bool normal_own_size = false;
+        bool depth_failed = false;
+        bool normal_failed = false;
     };
 
     // Terminal, exactly-once outcome for one accepted prefetch() sequence.
@@ -255,6 +282,15 @@ namespace lfs::io {
             std::uint64_t succeeded_sequences = 0;
             std::uint64_t cancelled_sequences = 0;
             std::uint64_t failed_sequences = 0;
+            // Decoded uint8 CHW host-RAM cache stats
+            size_t decoded_u8_cache_entries = 0;
+            size_t decoded_u8_cache_bytes = 0;
+            size_t decoded_u8_cache_hits = 0;
+            size_t decoded_u8_cache_misses = 0;
+            size_t decoded_u8_cache_evictions = 0;
+            size_t decoded_u8_cache_bypasses = 0;
+            size_t decoded_u8_cache_cap_bytes = 0;
+            size_t gpu_jpeg_batch_decodes = 0;
         };
 
         explicit PipelinedImageLoader(PipelinedLoaderConfig config = {});
@@ -290,9 +326,14 @@ namespace lfs::io {
         // uploads it. One image waits in host memory; nothing is allocated on the device ahead of that call.
         void decode_ahead(const std::filesystem::path& path, const LoadParams& params);
 
+        static void release_ready_image(ReadyImage& image);
+
         size_t ready_count() const;
         size_t in_flight_count() const;
-        void observe_training_iteration(double train_ms, double dl_wait_ms, std::size_t iter);
+        void observe_training_iteration(double train_ms,
+                                        double dl_wait_ms,
+                                        std::size_t iter,
+                                        std::size_t outstanding = 0);
         void record_decode_latency(double decode_ms);
         [[nodiscard]] size_t adaptive_prefetch_target() const;
         void clear();
@@ -310,6 +351,49 @@ namespace lfs::io {
         friend struct PipelinedImageLoaderTestAccess;
         friend struct PipelinedPreparedCacheTestAccess;
 
+        // An RGB image in [3, height, width] layout.
+        struct DecodedU8Frame {
+            size_t height = 0;
+            size_t width = 0;
+            std::shared_ptr<const uint8_t[]> pixels;
+
+            [[nodiscard]] size_t bytes() const { return 3 * height * width; }
+            [[nodiscard]] lfs::core::TensorShape shape() const { return {3, height, width}; }
+        };
+
+        // Decoded frames in host memory, which later epochs upload instead of decoding again.
+        // A full cache keeps the frames it holds. Every view comes up once per epoch, so making room for one frame
+        // by dropping another cannot raise the hit rate, but would cost a copy and an allocation on every miss.
+        // Frames leave through release() and erase() only.
+        class DecodedU8Cache {
+        public:
+            struct Released {
+                size_t bytes = 0;
+                size_t frames = 0;
+            };
+
+            [[nodiscard]] std::shared_ptr<const DecodedU8Frame> find(const std::string& key);
+            [[nodiscard]] bool contains(const std::string& key) const;
+            [[nodiscard]] bool has_room(size_t frame_bytes, size_t budget_bytes) const;
+            // Declines a frame that exceeds the remaining budget and a key that is already present.
+            bool try_insert(const std::string& key, std::shared_ptr<const DecodedU8Frame> frame, size_t budget_bytes);
+            void erase(const std::string& key);
+            // Drops the least recently used frames until at least `bytes` are released or none remain.
+            Released release(size_t bytes);
+            [[nodiscard]] size_t bytes() const { return bytes_.load(std::memory_order_relaxed); }
+            [[nodiscard]] size_t entries() const;
+
+        private:
+            struct Entry {
+                std::shared_ptr<const DecodedU8Frame> frame;
+                std::list<std::string>::iterator lru_it;
+            };
+            mutable std::mutex mutex_;
+            std::list<std::string> lru_;
+            std::unordered_map<std::string, Entry> frames_;
+            std::atomic<size_t> bytes_{0};
+        };
+
         struct PrefetchedImage {
             size_t sequence_id;
             std::uint64_t loader_generation = 0;
@@ -317,10 +401,12 @@ namespace lfs::io {
             LoadParams params;
             std::string cache_key;
             std::shared_ptr<std::vector<uint8_t>> jpeg_data;
+            std::shared_ptr<const DecodedU8Frame> decoded_u8;
             std::vector<uint8_t> raw_bytes;
             bool is_cache_hit = false;
             bool is_original_jpeg = false;
             bool needs_processing = false;
+            bool cpu_decode = false; // PNG or WebP mask: decoded from its path, raw_bytes stays empty
             // Optional auxiliary image fields
             bool is_mask = false;        // True if this item is a mask (not an image)
             bool is_depth = false;       // True if this item is a depth map (not an image)
@@ -338,8 +424,10 @@ namespace lfs::io {
             MaskParams alpha_mask_params;
             bool fill_masked_rgb = true;
             bool mask_keep_high_band = false;
+            bool skip_sidecar_cache = false;
             std::optional<std::filesystem::path> rgb_mask_path;
             std::optional<lfs::core::Tensor> rgb_mask;
+            std::vector<std::filesystem::path> extra_mask_paths;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar
             // is queued first so a single cold worker can satisfy the future.
             std::shared_ptr<std::promise<lfs::core::Tensor>> mask_source_promise;
@@ -347,6 +435,8 @@ namespace lfs::io {
             // Portable masked RGB: the prepared image, and an alpha mask's alpha, are
             // cached under cache_key. On a hit, jpeg_data and alpha_data hold them.
             bool caches_filled_rgb = false;
+            // Portable: copy the finished uint8 RGB into the decoded cache under cache_key.
+            bool keeps_decoded_u8 = false;
             std::shared_ptr<std::vector<uint8_t>> alpha_data;
             const lfs::core::UndistortParams* undistort = nullptr;
         };
@@ -486,7 +576,7 @@ namespace lfs::io {
 
         void prefetch_thread_func();
         void gpu_batch_decode_thread_func();
-        void cold_process_thread_func(size_t worker_index);
+        void cold_process_thread_func(void* stream);
         void portable_process_thread_func();
         // Decodes `encoded` (the file's bytes) when given, else reads `path`.
         lfs::core::Tensor decode_portable_rgb(const std::filesystem::path& path,
@@ -501,13 +591,18 @@ namespace lfs::io {
         bool uses_portable_prepared_cache(const LoadParams& params) const;
         // Masked RGB filled on the host, and the alpha that selected its kept pixels.
         bool caches_portable_filled_rgb(const LoadParams& params) const;
-        std::string portable_alpha_cache_key(const std::filesystem::path& path, const LoadParams& params,
-                                             bool alpha_is_transparency) const;
+        std::string alpha_cache_key(const std::filesystem::path& path, const LoadParams& params,
+                                    lfs::core::MaskSampling sampling, bool alpha_is_transparency) const;
         void cache_portable_filled_rgb(const std::string& key, const lfs::core::Tensor& image, const LoadParams& params);
         lfs::core::Tensor decode_portable_filled_rgb(const std::vector<uint8_t>& bytes, const LoadParams& params,
                                                      lfs::core::TensorUpload& upload);
         lfs::core::Tensor decode_portable_alpha(const std::vector<uint8_t>& bytes, size_t width, size_t height,
                                                 lfs::core::TensorUpload& upload);
+        lfs::core::Tensor load_portable_mask(const PrefetchedImage& item, const LoadParams& params);
+        lfs::core::Tensor load_portable_fill_mask(const PrefetchedImage& item, lfs::core::TensorUpload& upload);
+        static lfs::core::Tensor upload_portable_decoded_u8(const std::shared_ptr<const DecodedU8Frame>& frame,
+                                                            lfs::core::TensorUpload& upload);
+        void capture_portable_decoded_u8(const PrefetchedImage& item, const lfs::core::Tensor& image);
 
         std::string make_cache_key(const std::filesystem::path& path, const LoadParams& params) const;
         bool decodes_16bit(const LoadParams& params) const { return config_.use_16bit_color || params.decode_16bit; }
@@ -515,7 +610,8 @@ namespace lfs::io {
         bool is_jpeg_data(const std::vector<uint8_t>& data) const;
         std::vector<uint8_t> read_file(const std::filesystem::path& path,
                                        std::optional<size_t> expected_size = std::nullopt) const;
-        std::shared_ptr<std::vector<uint8_t>> load_cached_jpeg_blob(const std::string& cache_key);
+        std::shared_ptr<std::vector<uint8_t>> load_cached_jpeg_blob(
+            const std::string& cache_key, const LoadParams& params);
         lfs::core::Tensor decode_file_on_cpu(const std::filesystem::path& path,
                                              const LoadParams& params) const;
 
@@ -541,11 +637,39 @@ namespace lfs::io {
         std::optional<HostDecodeKind> host_decode_kind(const std::filesystem::path& path, const LoadParams& params);
         static HostPixels decode_on_host(const std::filesystem::path& path, HostDecodeKind kind);
         std::optional<HostPixels> take_decoded_ahead(const std::filesystem::path& path, HostDecodeKind kind) const;
-        void write_derived_cache(NvCodecImageLoader& nvcodec,
-                                 const lfs::core::Tensor& tensor,
-                                 const std::string& cache_key,
-                                 void* cuda_stream,
-                                 const LoadParams& params);
+        // Whether stage_derived_cache will allocate a GPU HWC copy for nvImageCodec.
+        [[nodiscard]] bool needs_derived_cache_gpu_stage(const lfs::core::Tensor& tensor,
+                                                         const LoadParams& params) const;
+        // Copies a finished RGB image for its cache entry, on params.cuda_stream, so the image can be
+        // delivered before encode_derived_cache runs. Unquantized float entries are stored right here.
+        // Returns an invalid tensor when nothing is left to encode.
+        lfs::core::Tensor stage_derived_cache(const lfs::core::Tensor& tensor,
+                                              const std::string& cache_key,
+                                              const LoadParams& params);
+        // Encodes and stores a staged [H,W,3] copy. A failure only leaves the image uncached.
+        void encode_derived_cache(NvCodecImageLoader& nvcodec,
+                                  const lfs::core::Tensor& staged,
+                                  const std::string& cache_key,
+                                  const LoadParams& params);
+        [[nodiscard]] bool caches_losslessly(const LoadParams& params) const {
+            // A LUT magnifies JPEG losses, and later epochs must train on the pixels of the first.
+            return decodes_16bit(params) || params.input_lut;
+        }
+
+        // A cache entry that is encoded after its image was delivered. Whoever has received the image
+        // finds the entry: cache lookups and statistics wait for the encode to finish.
+        struct PendingCacheWrite {
+            std::string key;
+            size_t sequence_id = 0;
+            std::uint64_t loader_generation = 0;
+            bool delivered = false;
+        };
+        class CacheWriteGuard;
+        class DerivedCacheStageGuard;
+        class GpuDownscaleGuard;
+        void mark_cache_writes_delivered(std::uint64_t sequence_id, std::uint64_t loader_generation);
+        // Only delivered images are waited for, so a worker blocked on a full output queue never is.
+        void wait_for_delivered_cache_writes(const std::string* cache_key = nullptr) const;
 
         // Priors resized to the request's target are cached at that size after their
         // transform and undistortion (Depth, DepthFloat, Normal). Priors at their own
@@ -575,21 +699,48 @@ namespace lfs::io {
         std::optional<lfs::core::TensorFence> record_sidecar_ready_event(void* stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
 
+        [[nodiscard]] HostMemorySnapshot sample_host_memory() const;
+        [[nodiscard]] HostMemorySnapshot sample_host_memory_cached() const;
+        [[nodiscard]] bool is_decoded_u8_cache_eligible(const LoadParams& params) const;
+        [[nodiscard]] size_t current_decoded_u8_budget_bytes() const;
+        std::shared_ptr<const DecodedU8Frame> load_cached_decoded_u8(const std::string& cache_key,
+                                                                     const LoadParams& params);
+        // Whether a decoded frame of this size may be copied to the host now; counts the frames that find no room.
+        bool admits_decoded_u8_frame(const std::string& cache_key,
+                                     const LoadParams& params,
+                                     size_t frame_bytes,
+                                     std::uint64_t expected_generation);
+        bool put_in_decoded_u8_cache(const std::string& cache_key,
+                                     std::shared_ptr<const DecodedU8Frame> frame,
+                                     std::uint64_t expected_generation);
+        size_t trim_decoded_u8_cache_to_bytes(size_t target_bytes, bool count_evictions);
+        // CUDA capture and upload of cached frames.
+        void capture_decoded_u8_tensor(const std::string& cache_key,
+                                       const LoadParams& params,
+                                       const lfs::core::Tensor& tensor,
+                                       void* stream,
+                                       std::uint64_t expected_generation);
+        static void copy_decoded_u8_frame(const DecodedU8Frame& frame, lfs::core::Tensor& output, void* stream);
+        static lfs::core::Tensor upload_decoded_u8_frame(const DecodedU8Frame& frame, void* stream);
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void invalidate_cache_entry(const std::string& cache_key);
-        void evict_jpeg_cache_if_needed(size_t required_bytes);
-        size_t spill_least_recent_until_locked(size_t cached_bytes_target);
+        void evict_jpeg_cache_if_needed_locked(size_t required_bytes);
+        size_t enqueue_lru_spills_locked(size_t cached_bytes_target, bool allow_drop_if_backlogged);
+        void enqueue_spill_entry_locked(const std::string& cache_key,
+                                        std::shared_ptr<std::vector<uint8_t>> data,
+                                        bool allow_drop_if_backlogged);
+        void drain_spill_writer();
+        void spill_writer_thread_func();
         void relieve_host_memory_pressure();
-        void spill_cache_entry_locked(const std::string& cache_key,
-                                      const std::shared_ptr<std::vector<uint8_t>>& data);
         void cleanup_run_spill_directory();
         static void cleanup_stale_run_spill_directories();
 
         // Auxiliary image pairing helpers
         std::string make_mask_cache_key(
             const std::filesystem::path& path,
-            const LoadParams& params) const;
+            const LoadParams& params,
+            lfs::core::MaskSampling sampling) const;
         void try_complete_pair(
             size_t sequence_id,
             std::uint64_t loader_generation,
@@ -633,6 +784,7 @@ namespace lfs::io {
         void publish_loader_vram_gauges() const;
 
         PipelinedLoaderConfig config_;
+        size_t derived_budget_ = 0;
         std::atomic<bool> running_{false};
         std::vector<std::thread> io_threads_;
         std::thread gpu_decode_thread_;
@@ -643,6 +795,7 @@ namespace lfs::io {
         // Images are still stream-synced before handoff (materialized on arrival).
         std::unique_ptr<lfs::core::TensorWorkQueue> decode_queue_;
         std::vector<std::unique_ptr<lfs::core::TensorWorkQueue>> sidecar_queues_;
+        // nvImageCodec is available and this run uses it: the GPU decode thread drains the hot queue.
         bool nvcodec_hot_path_ = false;
         lfs::core::Tensor (PipelinedImageLoader::*cuda_immediate_)(
             const std::filesystem::path&, const LoadParams&) = nullptr;
@@ -656,21 +809,57 @@ namespace lfs::io {
 
         struct JpegCacheEntry {
             std::shared_ptr<std::vector<uint8_t>> data;
-            std::chrono::steady_clock::time_point last_access;
+            std::list<std::string>::iterator lru_it;
             size_t size_bytes;
         };
+        std::list<std::string> jpeg_lru_;
         std::unordered_map<std::string, JpegCacheEntry> jpeg_cache_;
         mutable std::mutex jpeg_cache_mutex_;
         std::atomic<size_t> jpeg_cache_bytes_{0};
+
+        DecodedU8Cache decoded_u8_cache_;
+        size_t max_decoded_u8_cache_bytes_ = 0;
+        bool decoded_u8_shares_ram_budget_ = true;
+        std::atomic<size_t> decoded_u8_freed_since_trim_{0};
+        // Pinned slots through which the CUDA decode thread uploads cached frames.
+        struct PinnedUploadStaging;
+        std::shared_ptr<PinnedUploadStaging> decode_staging_;
+
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};
+        size_t total_physical_ram_bytes_ = 0;
+        mutable std::mutex host_mem_mutex_;
+        mutable HostMemorySnapshot cached_host_mem_{};
+        mutable std::chrono::steady_clock::time_point next_host_mem_sample_{};
+        std::atomic<uint32_t> host_cache_release_active_{0};
 
         struct SpillCacheEntry {
             std::filesystem::path path;
-            std::chrono::steady_clock::time_point last_access;
+            std::list<std::string>::iterator lru_it;
             size_t size_bytes = 0;
         };
+        struct PendingSpillEntry {
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::uint64_t generation = 0;
+            size_t size_bytes = 0;
+        };
+        struct SpillWriteTask {
+            std::string key;
+            std::shared_ptr<std::vector<uint8_t>> data;
+            std::uint64_t generation = 0;
+        };
+        std::list<std::string> spill_lru_;
         std::unordered_map<std::string, SpillCacheEntry> spill_cache_;
+        std::unordered_map<std::string, PendingSpillEntry> inflight_spills_;
+        std::deque<SpillWriteTask> spill_write_queue_;
+        std::condition_variable spill_writer_cv_;
+        std::condition_variable spill_drain_cv_;
+        std::thread spill_writer_thread_;
+        bool spill_writer_stop_ = false;
+        bool spill_writer_active_ = false;
+        size_t spill_queued_bytes_ = 0;
+        std::uint64_t spill_generation_ = 0;
         std::filesystem::path run_spill_folder_;
+        std::atomic<bool> warned_8bit_input_lut_{false};
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;
         bool spill_floor_reported_ = false;
@@ -687,6 +876,22 @@ namespace lfs::io {
         mutable std::mutex portable_warp_mutex_;
         std::atomic<bool> portable_cache_warning_logged_{false};
 
+        mutable std::mutex cache_writes_mutex_;
+        mutable std::condition_variable cache_writes_cv_;
+        std::list<PendingCacheWrite> cache_writes_;
+
+        // Caps concurrent GPU HWC staging copies for derived RGB and normal caches to one,
+        // matching the serialized encoder without inflating peak VRAM across cold workers.
+        std::mutex derived_cache_stage_mutex_;
+        std::condition_variable derived_cache_stage_cv_;
+        bool derived_cache_stage_busy_ = false;
+
+        // Caps concurrent full-resolution GPU downscale uploads/decodes to match the
+        // tuned decoder concurrency budget (1 or 2) across both GPU and CPU-decoded sources.
+        mutable std::mutex gpu_downscale_mutex_;
+        mutable std::condition_variable gpu_downscale_cv_;
+        mutable size_t gpu_downscale_active_ = 0;
+
         mutable std::mutex stats_mutex_;
         mutable CacheStats stats_;
         mutable std::mutex adaptive_mutex_;
@@ -696,6 +901,7 @@ namespace lfs::io {
         size_t adaptive_wait_samples_ = 0;
         size_t adaptive_target_ = config::DEFAULT_PREFETCH_COUNT;
         size_t adaptive_max_target_ = 12;
+        size_t current_ring_capacity_ = DECODE_FRAME_RING_CAPACITY;
         size_t adaptive_low_recommendation_windows_ = 0;
         size_t adaptive_growth_cooldown_windows_ = 0;
         size_t adaptive_occupancy_ = 0;
@@ -732,6 +938,15 @@ namespace lfs::io {
         std::atomic<std::uint64_t> failed_sequences_{0};
         std::atomic<std::uint64_t> cancelled_sequences_{0};
         std::atomic<std::uint64_t> loader_generation_{0};
+        mutable std::mutex extra_mask_cache_mutex_;
+        std::unordered_map<std::string, lfs::core::Tensor> extra_mask_cpu_cache_;
+        size_t extra_mask_cache_bytes_ = 0;
+        [[nodiscard]] lfs::core::Tensor load_extra_mask(const std::filesystem::path& path, void* stream);
+        // Combines the camera's extra masks with a Float32 [H,W] mask, before the request's inversion.
+        [[nodiscard]] lfs::core::Tensor combine_extra_masks(lfs::core::Tensor mask,
+                                                            const std::vector<std::filesystem::path>& extra_mask_paths,
+                                                            const MaskParams& mask_params,
+                                                            void* stream);
     };
 
 } // namespace lfs::io

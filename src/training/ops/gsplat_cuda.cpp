@@ -15,6 +15,11 @@ namespace lfs::training {
             .record_vram = gsplat_record_vram,
             .release_caches = gsplat_release_caches,
             .pop_scores = gsplat_pop_scores,
+            .surface_depth = true,
+            .value_only_geometry_grad = true,
+            .sh_color_gradient = true,
+            .begin_loss_phase = gsplat_begin_loss_phase,
+            .loss_phase_available_bytes = gsplat_loss_phase_available_bytes,
         };
         return ops;
     }

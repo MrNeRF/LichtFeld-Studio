@@ -153,8 +153,8 @@ TEST_F(FusedRegLossTest, FusedBackwardLossMatchesLossOnly) {
     FastGSFusedExtraGradients extra;
     extra.scale_reg_weight = kScaleWeight;
     extra.opacity_reg_weight = kOpacityWeight;
-    extra.scale_reg_loss_out = scale_loss.ptr<float>();
-    extra.opacity_reg_loss_out = opacity_loss.ptr<float>();
+    extra.scale_reg_loss = scale_loss;
+    extra.opacity_reg_loss = opacity_loss;
 
     auto grad_out = Tensor::zeros_like(result->first.image);
     fast_rasterize_backward(result->second, grad_out, *splat_, opt, {}, {},
@@ -195,9 +195,9 @@ TEST_F(FusedRegLossTest, LogScaleAndEffectiveRankMatchCpuReference) {
     extra.scale_reg_weight = kScaleWeight;
     extra.scale_reg_log = true;
     extra.scale_reg_normalizer = kNormalizer;
-    extra.scale_reg_loss_out = scale_loss.ptr<float>();
+    extra.scale_reg_loss = scale_loss;
     extra.erank_reg_weight = kRankWeight;
-    extra.erank_reg_loss_out = rank_loss.ptr<float>();
+    extra.erank_reg_loss = rank_loss;
     auto grad_out = Tensor::zeros_like(fwd->first.image);
     fast_rasterize_backward(fwd->second, grad_out, *splat_, opt, {}, {},
                             DensificationType::None, 1, extra);
@@ -248,7 +248,7 @@ TEST_F(FusedRegLossTest, DirectColorRegularizationMatchesCpuReference) {
     auto loss = Tensor::zeros({1}, Device::GPU);
     FastGSFusedExtraGradients extra;
     extra.dc_reg_weight = kWeight;
-    extra.dc_reg_loss_out = loss.ptr<float>();
+    extra.dc_reg_loss = loss;
     auto grad_out = Tensor::zeros_like(fwd->first.image);
     fast_rasterize_backward(fwd->second, grad_out, *model, opt, {}, {},
                             DensificationType::None, 1, extra);
@@ -284,7 +284,7 @@ TEST_F(FusedRegLossTest, HigherOrderColorRegularizationMatchesCpuReference) {
     auto loss = Tensor::zeros({1}, Device::GPU);
     FastGSFusedExtraGradients extra;
     extra.sh_rest_reg_weight = kWeight;
-    extra.sh_rest_reg_loss_out = loss.ptr<float>();
+    extra.sh_rest_reg_loss = loss;
     auto grad_out = Tensor::zeros_like(fwd->first.image);
     fast_rasterize_backward(fwd->second, grad_out, *model, opt, {}, {},
                             DensificationType::None, 1001, extra);
@@ -343,10 +343,10 @@ TEST_F(FusedRegLossTest, FusedPathHasNoPerCallRegLossAllocs) {
         extra.opacity_reg_weight = kOpacityWeight;
         extra.dc_reg_weight = kDcWeight;
         extra.sh_rest_reg_weight = kShRestWeight;
-        extra.scale_reg_loss_out = scale_loss.ptr<float>();
-        extra.opacity_reg_loss_out = opacity_loss.ptr<float>();
-        extra.dc_reg_loss_out = dc_loss.ptr<float>();
-        extra.sh_rest_reg_loss_out = sh_rest_loss.ptr<float>();
+        extra.scale_reg_loss = scale_loss;
+        extra.opacity_reg_loss = opacity_loss;
+        extra.dc_reg_loss = dc_loss;
+        extra.sh_rest_reg_loss = sh_rest_loss;
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto snap = alloc_counter::snapshot();
         fast_rasterize_backward(fwd->second, grad_out, *model, opt, {}, {},

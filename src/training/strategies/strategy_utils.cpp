@@ -4,6 +4,7 @@
 
 #include "strategy_utils.hpp"
 #include "core/assert.hpp"
+#include "core/checked_arithmetic.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/lazy_direct_storage.hpp"
 #include "core/logger.hpp"
@@ -12,6 +13,7 @@
 #include "core/tensor_backend.hpp"
 #include "core/tensor_completion.hpp"
 #include "core/tensor_execution.hpp"
+#include "lfs/training/ops/extensions.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "lfs/training/vram_ledger.hpp"
@@ -81,6 +83,14 @@ namespace lfs::training {
         };
         FrozenMaskCache g_frozen_mask_cache;
 
+        // Direct storage is unmapped on release, so the copy out of it finishes first.
+        void copy_before_release(lfs::core::Tensor destination, const lfs::core::Tensor& source) {
+            destination.copy_(source);
+            lfs::core::TensorCompletion completion;
+            completion.include(destination);
+            completion.wait();
+        }
+
         void grow_score_preserving_prefix(
             lfs::core::Tensor& scores,
             const size_t desired_capacity,
@@ -100,10 +110,7 @@ namespace lfs::training {
             auto grown = lfs::core::Tensor::zeros_direct(
                 source.shape(), desired_capacity, device, source.dtype());
             if (source.numel() > 0) {
-                grown.flatten().slice(0, 0, source.numel()).copy_(source);
-                lfs::core::TensorCompletion completion;
-                completion.include(grown);
-                completion.wait();
+                copy_before_release(grown.flatten().slice(0, 0, source.numel()), source);
             }
             scores = std::move(grown);
         }
@@ -120,7 +127,6 @@ namespace lfs::training {
 
     namespace {
         std::atomic<size_t> g_vram_limit_logged_n{0};
-        std::atomic<size_t> g_vram_extra_reserve{0};
 
         // Written on the training thread, read by the GUI.
         std::mutex g_densification_room_mutex;
@@ -141,6 +147,7 @@ namespace lfs::training {
         std::atomic<size_t> g_refine_transient_per_gaussian{kDefaultRefineTransientBytesPerGaussian};
         std::atomic<bool> g_refine_window_open{false};
         std::atomic<size_t> g_refine_window_start{0};
+        std::atomic<size_t> g_refine_window_used_start{0};
         std::atomic<size_t> g_pool_reserved_high_closed{0};
         std::atomic<size_t> g_pool_used_high_closed{0};
         std::atomic<size_t> g_refine_windows{0};
@@ -178,25 +185,32 @@ namespace lfs::training {
             }
         }
 
-        // Pool bytes the open refine window reserved beyond its start.
+        // Pool bytes the open refine window took beyond its start. Idle blocks it reused do not raise the reserved
+        // bytes, and blocks it could not reuse do not show in the used ones, so the larger rise counts.
         [[nodiscard]] size_t refine_window_transient_bytes() {
             if (!g_refine_window_open.load(std::memory_order_relaxed)) {
                 return 0;
             }
-            const size_t high = pool_info().pool_reserved_high;
-            const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
-            return high > start ? high - start : 0;
+            const auto pool = pool_info();
+            const auto rise = [](const size_t high, const std::atomic<size_t>& start) {
+                return high - std::min(high, start.load(std::memory_order_relaxed));
+            };
+            return std::max(rise(pool.pool_reserved_high, g_refine_window_start),
+                            rise(pool.pool_used_high, g_refine_window_used_start));
         }
     } // namespace
 
-    RefineVramWindow::RefineVramWindow(const lfs::core::SplatData& splat_data)
-        : splat_data_(splat_data),
-          pressure_episodes_(lfs::core::MemoryPressureCoordinator::instance().episode_count()) {
-        fold_high(g_pool_reserved_high_closed, pool_info().pool_reserved_high);
-        if (!reset_pool_peaks(false, true)) {
+    RefineVramWindow::RefineVramWindow(const lfs::core::SplatData& splat_data, AdamOptimizer* optimizer)
+        : splat_data_(splat_data), optimizer_(optimizer), pressure_episodes_(lfs::core::MemoryPressureCoordinator::instance().episode_count()) {
+        const auto before = pool_info();
+        fold_high(g_pool_reserved_high_closed, before.pool_reserved_high);
+        fold_high(g_pool_used_high_closed, before.pool_used_high);
+        if (!reset_pool_peaks(true, true)) {
             return;
         }
-        g_refine_window_start.store(pool_info().pool_reserved_current, std::memory_order_relaxed);
+        const auto start = pool_info();
+        g_refine_window_start.store(start.pool_reserved_current, std::memory_order_relaxed);
+        g_refine_window_used_start.store(start.pool_used_current, std::memory_order_relaxed);
         g_refine_window_open.store(true, std::memory_order_relaxed);
         g_refine_windows.fetch_add(1, std::memory_order_relaxed);
     }
@@ -206,8 +220,8 @@ namespace lfs::training {
         g_refine_window_open.store(false, std::memory_order_relaxed);
         // Relief took the idle arena, which the next frame commits again, so
         // the next refine would run short the same way.
-        if (lfs::core::MemoryPressureCoordinator::instance().episode_count() != pressure_episodes_) {
-            raise_vram_growth_reserve(kPoolReserveBytes);
+        if (optimizer_ && lfs::core::MemoryPressureCoordinator::instance().episode_count() != pressure_episodes_) {
+            optimizer_->raise_vram_growth_reserve(kPoolReserveBytes);
         }
         const size_t n = static_cast<size_t>(splat_data_.size());
         if (n == 0) {
@@ -264,8 +278,20 @@ namespace lfs::training {
                         pool_info().pool_used_high);
     }
 
+    size_t refine_trim_threshold_bytes() {
+        constexpr size_t AMPLE_FREE_BYTES = size_t{4} << 30;
+        const size_t free_bytes =
+            lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend(), false).free_bytes;
+        return free_bytes >= AMPLE_FREE_BYTES ? size_t{512} << 20 : size_t{32} << 20;
+    }
+
+    void restart_tensor_pool_high_marks() {
+        g_pool_reserved_high_closed.store(0, std::memory_order_relaxed);
+        g_pool_used_high_closed.store(0, std::memory_order_relaxed);
+        (void)reset_pool_peaks(true, true);
+    }
+
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap) {
-        g_vram_extra_reserve.store(0, std::memory_order_relaxed);
         g_frame_transient.store(0, std::memory_order_relaxed);
         lfs::core::set_measured_frame_headroom_bytes(0);
         g_vram_limit_logged_n.store(0, std::memory_order_relaxed);
@@ -288,12 +314,27 @@ namespace lfs::training {
         lfs::training::sh_value::apply_shN_value_quant(splat_data);
     }
 
+    double fast_group_lr_boost(
+        const lfs::core::param::SchedulePolicy& schedule,
+        const ParamType type) {
+        switch (type) {
+        case ParamType::Opacity:
+        case ParamType::Scaling:
+        case ParamType::ShN:
+        case ParamType::Rotation: return schedule.lr_boost;
+        case ParamType::Means:
+        case ParamType::Sh0: break;
+        }
+        return 1.0;
+    }
+
     std::unique_ptr<AdamOptimizer> create_optimizer(
         lfs::core::SplatData& splat_data,
         const lfs::core::param::OptimizationParameters& params) {
 
         // Create Adam config with per-parameter learning rates
         AdamConfig config;
+        const lfs::core::param::SchedulePolicy schedule(params);
         config.lr = params.means_lr * splat_data.get_scene_scale(); // Default LR (for means)
         // Use double literals (not float!) to match legacy precision
         config.beta1 = 0.9;
@@ -303,11 +344,13 @@ namespace lfs::training {
         // Set per-parameter learning rates (matching legacy MCMC strategy)
         config.param_lrs["means"] = params.means_lr * splat_data.get_scene_scale();
         config.param_lrs["sh0"] = params.shs_lr;
-        config.param_lrs["shN"] = params.shs_lr / 20.0f; // ShN uses reduced LR (1/20 of SH0)
-        config.param_lrs["scaling"] = params.scaling_lr;
-        config.param_lrs["rotation"] = params.rotation_lr;
-        config.param_lrs["opacity"] = params.opacity_lr;
+        // ShN uses reduced LR (1/20 of SH0)
+        config.param_lrs["shN"] = params.shs_lr / 20.0f * fast_group_lr_boost(schedule, ParamType::ShN);
+        config.param_lrs["scaling"] = params.scaling_lr * fast_group_lr_boost(schedule, ParamType::Scaling);
+        config.param_lrs["rotation"] = params.rotation_lr * fast_group_lr_boost(schedule, ParamType::Rotation);
+        config.param_lrs["opacity"] = params.opacity_lr * fast_group_lr_boost(schedule, ParamType::Opacity);
         config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
+        config.fixed_geometry = params.colors_only;
 
         // Pre-allocate optimizer state capacity to avoid reallocations during training
         // This dramatically reduces peak memory usage by avoiding double-buffering during growth
@@ -380,16 +423,54 @@ namespace lfs::training {
 
     } // namespace
 
-    void raise_vram_growth_reserve(const size_t bytes) {
-        const size_t reserve = g_vram_extra_reserve.fetch_add(bytes, std::memory_order_relaxed) + bytes;
-        LOG_WARN("Training ran out of VRAM; densification now keeps {} MiB more free", reserve >> 20);
+    double forecast_arena_bytes(const FastGSPhaseMemory& m, const size_t rows) {
+        if (!m.rows)
+            return 0.0;
+        const double scale = static_cast<double>(rows) / static_cast<double>(m.rows);
+        const double retained = scale * static_cast<double>(m.retained_prefix_bytes);
+        return static_cast<double>(m.tile_bytes) + scale * static_cast<double>(m.persistent_primitive_bytes) +
+               std::max({scale * static_cast<double>(m.forward_scratch_bytes),
+                         retained + static_cast<double>(m.loss_scratch_bytes),
+                         retained + scale * static_cast<double>(m.backward_scratch_bytes)});
+    }
+
+    double forecast_arena_bytes(const FastGSPhaseEnvelope& envelope, const size_t rows) {
+        if (envelope.empty())
+            return 0.0;
+        const double r = static_cast<double>(rows);
+        const double retained = envelope.max_retained_per_row * r;
+        return envelope.max_tile_bytes + envelope.max_persistent_per_row * r +
+               std::max({envelope.max_forward_per_row * r,
+                         retained + envelope.max_loss_scratch_bytes,
+                         retained + envelope.max_backward_per_row * r});
+    }
+
+    double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,
+                                   const FastGSPhaseMemory& memory, const size_t growth) {
+        if (!rows || !growth)
+            return 0.0;
+        const double delta = forecast_arena_bytes(memory, core::saturating_add(rows, growth)) -
+                             forecast_arena_bytes(memory, rows);
+        return static_cast<double>(ledger_bytes) / static_cast<double>(rows) +
+               static_cast<double>(core::saturating_add(kStrategyBytesPerGaussian, additional_per_row)) +
+               kArenaViewVariance * std::max(0.0, delta) / static_cast<double>(growth);
+    }
+
+    double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,
+                                   const FastGSPhaseEnvelope& envelope, const size_t growth) {
+        if (!rows || !growth)
+            return 0.0;
+        const double delta = forecast_arena_bytes(envelope, core::saturating_add(rows, growth)) -
+                             forecast_arena_bytes(envelope, rows);
+        return static_cast<double>(ledger_bytes) / static_cast<double>(rows) +
+               static_cast<double>(core::saturating_add(kStrategyBytesPerGaussian, additional_per_row)) +
+               kArenaViewVariance * std::max(0.0, delta) / static_cast<double>(growth);
     }
 
     size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                              const AdamOptimizer* optimizer,
-                             const size_t transient_bytes_per_gaussian) {
-        // Blocks the pool caches without using would otherwise look taken.
-        lfs::core::gpu_trim_cached_memory(lfs::core::default_gpu_backend());
+                             const size_t transient_bytes_per_gaussian,
+                             const size_t additional_state_bytes_per_gaussian) {
         const auto device = device_free_total();
         if (!device) {
             return std::numeric_limits<size_t>::max();
@@ -404,7 +485,7 @@ namespace lfs::training {
         size_t arena_recommit = 0;
         {
             const auto info = arena_info();
-            arena_bytes = std::max(info.arena_capacity + info.recommit_bytes, info.peak_usage);
+            arena_bytes = std::max(core::saturating_add(info.arena_capacity, info.recommit_bytes), info.peak_usage);
             arena_recommit = info.recommit_bytes;
         }
         const auto ledger = compute_training_state_ledger(splat_data, optimizer);
@@ -413,37 +494,66 @@ namespace lfs::training {
         const size_t transient = std::max({transient_bytes_per_gaussian,
                                            g_refine_transient_per_gaussian.load(std::memory_order_relaxed),
                                            refine_window_transient_bytes() / n});
-        const double per_gaussian =
-            static_cast<double>(ledger.total_bytes) / static_cast<double>(n) +
-            static_cast<double>(kStrategyBytesPerGaussian) +
-            kArenaViewVariance * static_cast<double>(arena_bytes) / static_cast<double>(n);
+        FastGSPhaseEnvelope memory = optimizer ? optimizer->phase_memory : FastGSPhaseEnvelope{};
+        if (memory.empty()) // No FastGS sample yet. Conservatively scale the whole arena.
+            memory.record({.rows = n, .forward_scratch_bytes = arena_bytes});
 
         // The arena's growth headroom is needed while it commits in forward;
         // a refine's transient comes after, with the arena already grown. The
         // two never coexist, so the larger one is kept free, not their sum.
         const double reserve =
-            static_cast<double>(kPoolReserveBytes + g_vram_extra_reserve.load(std::memory_order_relaxed));
+            static_cast<double>(core::saturating_add(kPoolReserveBytes, optimizer ? optimizer->vram_growth_reserve() : 0));
         const double arena_headroom =
             static_cast<double>(lfs::core::raster_arena_growth_headroom_bytes(total_bytes));
         // Arena memory a refine took under pressure is free only until the next frame.
-        double available = -static_cast<double>(arena_recommit);
-        // What the open refine holds is already part of its transient.
-        if (g_refine_window_open.load(std::memory_order_relaxed)) {
-            const size_t held = pool_info().pool_reserved_current;
-            const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
-            available += static_cast<double>(held > start ? held - start : 0);
-        }
-        // Rows the viewer-shared parameter block keeps committed past live N
-        // need no new memory.
-        if (const auto& means = splat_data.means(); means.external_storage_kind() == "splat.exportable" &&
-                                                    means.capacity() > n) {
-            available += static_cast<double>(means.capacity() - n) *
-                         static_cast<double>(ledger.params_bytes) / static_cast<double>(n);
-        }
+        // Rows the viewer-shared parameter block, and every buffer on a device
+        // without on-demand commits, keep past live N need no new memory.
+        const double available = static_cast<double>(compute_training_state_spare_bytes(splat_data, optimizer)) -
+                                 static_cast<double>(arena_recommit);
+        // Blocks the pool caches without using would otherwise look taken.
+        const auto pool_idle_bytes = [] {
+            const auto pool = pool_info();
+            return pool.pool_reserved_current > pool.pool_used_current
+                       ? pool.pool_reserved_current - pool.pool_used_current
+                       : 0;
+        };
+        size_t pool_idle = 0;
         const auto rooms = [&](const size_t free_now) {
-            const double usable = static_cast<double>(free_now) + available - reserve;
+            double usable = static_cast<double>(free_now) + static_cast<double>(pool_idle) + available - reserve;
+            // What the open refine holds is already part of its transient.
+            if (g_refine_window_open.load(std::memory_order_relaxed)) {
+                const size_t reserved = pool_info().pool_reserved_current;
+                const size_t held = reserved - std::min(reserved, pool_idle);
+                const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
+                usable += static_cast<double>(held > start ? held - start : 0);
+            }
             return std::pair{usable - arena_headroom, usable - static_cast<double>(transient) * static_cast<double>(n)};
         };
+        // The dominant phase can change after growth. Solve both monotone room
+        // constraints against the forecast at the candidate row count.
+        const auto cost_for = [&](size_t growth) {
+            return marginal_gaussian_bytes(n, ledger.total_bytes, additional_state_bytes_per_gaussian, memory, growth);
+        };
+        // Handing idle blocks back syncs the whole device. Skip it while the free
+        // VRAM alone would let the model double, more than a refine asks for, and
+        // only count the idle blocks as free.
+        constexpr size_t kAmpleFreeBytes = size_t{4} << 30;
+        const auto doubling_fits = [&] {
+            const auto [after_arena, after_refine] = rooms(free_bytes);
+            const double bytes = static_cast<double>(n) * cost_for(n);
+            return bytes <= after_arena &&
+                   bytes + static_cast<double>(n) * static_cast<double>(transient) <= after_refine;
+        };
+        if (free_bytes >= kAmpleFreeBytes && doubling_fits()) {
+            pool_idle = pool_idle_bytes();
+        } else {
+            lfs::core::gpu_trim_cached_memory(lfs::core::default_gpu_backend());
+            const auto trimmed = device_free_total();
+            if (!trimmed) {
+                return 0;
+            }
+            free_bytes = trimmed->first;
+        }
         // Lazy tensors' commit-ahead pages serve only the tensor that mapped
         // them, and a small growth leaves most of them unused, so they are not
         // counted as free. Once they matter for the room left, hand them back.
@@ -458,19 +568,26 @@ namespace lfs::training {
             free_bytes = after->first;
             std::tie(room_after_arena, room_after_refine) = rooms(free_bytes);
         }
-        // Growth by d needs room - d * per_gaussian to stay positive: the
-        // reserve plus both the arena headroom and the grown model's refine
-        // transient remain free.
-        // Whichever bound is tighter sets what each new Gaussian costs.
-        const double refine_cost = per_gaussian + static_cast<double>(transient);
-        const bool refine_bound = room_after_refine / refine_cost < room_after_arena / per_gaussian;
-        const double cost = refine_bound ? refine_cost : per_gaussian;
-        const size_t limit = room_after_arena <= 0.0 || room_after_refine <= 0.0
-                                 ? 0
-                                 : static_cast<size_t>((refine_bound ? room_after_refine : room_after_arena) / cost);
+        const auto bounded = [](double bytes) {
+            constexpr size_t max = std::numeric_limits<size_t>::max();
+            return bytes >= static_cast<double>(max) ? max : static_cast<size_t>(std::max(0.0, bytes));
+        };
+        size_t limit = 0;
+        size_t high = std::min(std::numeric_limits<size_t>::max() - n, bounded(room_after_arena / kStrategyBytesPerGaussian));
+        while (limit < high) {
+            const size_t mid = high - (high - limit) / 2;
+            const double bytes = static_cast<double>(mid) * cost_for(mid);
+            if (bytes <= room_after_arena && bytes + static_cast<double>(mid) * static_cast<double>(transient) <= room_after_refine)
+                limit = mid;
+            else
+                high = mid - 1;
+        }
+        const double cost = cost_for(std::max<size_t>(1, limit));
+        const double refine_cost = cost + static_cast<double>(transient);
+        const bool refine_bound = room_after_refine / refine_cost < room_after_arena / cost;
         store_densification_room(DensificationVramRoom{
             .capacity = n + limit,
-            .bytes_per_gaussian = static_cast<size_t>(std::ceil(cost))});
+            .bytes_per_gaussian = bounded(std::ceil(refine_bound ? refine_cost : cost))});
         return limit;
     }
 
@@ -486,7 +603,7 @@ namespace lfs::training {
         // One line per 1% of model growth, not one per refine.
         const size_t n = static_cast<size_t>(splat_data.size());
         const size_t logged = g_vram_limit_logged_n.load(std::memory_order_relaxed);
-        if (n <= logged + logged / 100 && n + n / 100 >= logged) {
+        if (n <= core::saturating_add(logged, logged / 100) && core::saturating_add(n, n / 100) >= logged) {
             return;
         }
         g_vram_limit_logged_n.store(n, std::memory_order_relaxed);
@@ -498,12 +615,13 @@ namespace lfs::training {
             training_ops(lfs::core::default_gpu_backend()).session->direct_storage_live_bytes(), state_bytes);
         const size_t pool_bytes = pool_info().pool_reserved_current;
         const size_t used_bytes = total_bytes - std::min(free_bytes, total_bytes);
-        const size_t accounted = direct_bytes + arena_bytes + pool_bytes;
+        const size_t accounted = core::saturating_add(direct_bytes, core::saturating_add(arena_bytes, pool_bytes));
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
         const size_t step_headroom = lfs::core::raster_arena_growth_headroom_bytes(total_bytes);
-        const size_t refine_plan = g_refine_transient_per_gaussian.load(std::memory_order_relaxed) * n;
+        const size_t refine_plan = core::saturating_multiply(g_refine_transient_per_gaussian.load(std::memory_order_relaxed), n);
         LOG_INFO("VRAM limits densification at {} Gaussians (+{} of {} requested): Gaussians {:.2f} GiB "
-                 "({:.2f} GiB model and optimizer), rasterizer {:.2f} GiB, tensor pool {:.2f} GiB, "
+                 "({:.2f} GiB model and optimizer), rasterizer {:.2f} GiB, "
+                 "tensor pool {:.2f} GiB, "
                  "other {:.2f} GiB, free {:.2f} GiB (keeps the larger of {:.2f} GiB step headroom and "
                  "{:.2f} GiB refine peak, plus {:.2f} GiB reserve)",
                  n, granted, requested, static_cast<double>(direct_bytes) / kGiB,
@@ -512,17 +630,19 @@ namespace lfs::training {
                  static_cast<double>(used_bytes - std::min(used_bytes, accounted)) / kGiB,
                  static_cast<double>(free_bytes) / kGiB, static_cast<double>(step_headroom) / kGiB,
                  static_cast<double>(refine_plan) / kGiB,
-                 static_cast<double>(kPoolReserveBytes + g_vram_extra_reserve.load(std::memory_order_relaxed)) / kGiB);
+                 static_cast<double>(core::saturating_add(kPoolReserveBytes, optimizer ? optimizer->vram_growth_reserve() : 0)) / kGiB);
     }
 
     size_t clamp_growth_to_vram(const size_t requested,
                                 const lfs::core::SplatData& splat_data,
                                 const AdamOptimizer* optimizer,
-                                const size_t transient_bytes_per_gaussian) {
+                                const size_t transient_bytes_per_gaussian,
+                                const size_t additional_state_bytes_per_gaussian) {
         if (requested == 0) {
             return 0;
         }
-        const size_t limit = vram_growth_limit(splat_data, optimizer, transient_bytes_per_gaussian);
+        const size_t limit = vram_growth_limit(splat_data, optimizer, transient_bytes_per_gaussian,
+                                               additional_state_bytes_per_gaussian);
         if (limit >= requested) {
             return requested;
         }
@@ -962,22 +1082,66 @@ namespace lfs::training {
         }
         // Release the old buffer first so both never hold VRAM at once.
         info = Tensor();
-        Tensor resized = error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        Tensor resized = [&]() {
+            if (device == Device::GPU && n > 0) {
+                return error_row_only ? Tensor::zeros_direct({n}, n, device)
+                                      : Tensor::zeros_direct({rows, n}, rows, device);
+            }
+            return error_row_only ? Tensor::zeros({n}, device) : Tensor::zeros({rows, n}, device);
+        }();
         if (error_row.is_valid()) {
             Tensor destination = error_row_only ? resized : resized.slice(0, 1, 2).reshape(TensorShape({n}));
-            destination.copy_(error_row);
+            copy_before_release(std::move(destination), error_row);
         }
         info = std::move(resized);
         info.set_name("splat.densification_info");
     }
 
     lfs::core::Tensor zero_splat_vector(const size_t n, const lfs::core::Device device) {
-        if (device != lfs::core::Device::CUDA) {
+        if (device != lfs::core::Device::GPU) {
             return lfs::core::Tensor::zeros({n}, device);
         }
         auto tensor = lfs::core::Tensor::empty_exact({n}, lfs::core::DataType::Float32);
         tensor.zero_();
         return tensor;
+    }
+
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, const size_t new_n, const size_t capacity) {
+        using namespace lfs::core;
+        if (!tensor.is_valid()) {
+            return;
+        }
+        const size_t rows = tensor.numel();
+        if (rows >= new_n) {
+            return;
+        }
+        if (tensor.device() != Device::GPU) {
+            tensor = Tensor::cat(std::vector<Tensor>{tensor, zero_splat_vector(new_n - rows, tensor.device())}, 0);
+            return;
+        }
+        if (tensor.capacity() >= new_n) {
+            tensor.append_zeros(new_n - rows);
+            return;
+        }
+        const size_t cap = std::max(capacity, new_n);
+        Tensor grown = Tensor::zeros_direct({new_n}, cap, Device::GPU, tensor.dtype());
+        if (rows > 0) {
+            copy_before_release(grown.slice(0, 0, rows), tensor.flatten());
+        }
+        tensor = std::move(grown);
+    }
+
+    size_t error_densification_rows() {
+        return training_op_extensions(lfs::core::default_gpu_backend()).error_only_densification ? 1 : 2;
+    }
+
+    bool has_densification_error(const lfs::core::Tensor& densification_info, const size_t n) {
+        if (!densification_info.is_valid() || n == 0)
+            return false;
+        if (densification_info.ndim() == 1)
+            return densification_info.numel() == n &&
+                   training_op_extensions(lfs::core::default_gpu_backend()).error_only_densification;
+        return densification_info.ndim() == 2 && densification_info.shape()[0] >= 2 && densification_info.shape()[1] == n;
     }
 
     void ensure_score_buffer_inplace(
@@ -1104,6 +1268,8 @@ namespace lfs::training {
         }
         // The deleted mask and strategy buffers may be dropped or rebuilt
         // by a refine; one that did not exist before goes away again.
+        record(optimizer.lazy_last_step_mutable(), true);
+        record(optimizer.geom_last_step_mutable(), true);
         record(splat.deleted(), true);
         if (strategy_rows) {
             strategy_rows([&](lfs::core::Tensor& rows) { record(rows, true); });

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "bilateral_grid_reference.hpp"
 #include "components/bilateral_grid.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/gpu_elapsed.hpp"
@@ -19,21 +20,43 @@
 #include <format>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
+    using lfs::core::DataType;
     using lfs::core::Device;
     using lfs::core::Tensor;
+    using lfs::gpu_ops::AppearanceCoordinates;
+    using lfs::gpu_ops::AppearanceGate;
+    using lfs::test::launch_bilateral_grid_slice_backward_chw_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_exposure_chroma_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_reference;
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw_reference;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_reference;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_reference;
+    using lfs::training::kernels::AppearanceGradientGate;
+    using lfs::training::kernels::BilateralSliceMode;
+    using lfs::training::kernels::GridCoordinates;
+    using lfs::training::kernels::kSealSolidAlpha;
+    using lfs::training::kernels::launch_bilateral_grid_slice_backward;
 
     class BilateralGridBackwardTiledTest : public lfs::test::CudaDeviceTest {};
+    // The reference and the raw launcher take CUDA pointers for the mapped coordinates and the gate.
+    class BilateralGridMappedBackwardTest : public lfs::test::CudaBackendTest {};
+
+    GridCoordinates raw_coordinates(const AppearanceCoordinates& coords) {
+        return {coords.uv.is_valid() ? reinterpret_cast<const float2*>(coords.uv.ptr<float>()) : nullptr, coords.periodic};
+    }
+
+    AppearanceGradientGate raw_gate(const AppearanceGate& gate) {
+        return {gate.seal.is_valid() ? gate.seal.ptr<uint8_t>() : nullptr,
+                gate.alpha.is_valid() ? gate.alpha.ptr<float>() : nullptr,
+                gate.full_width, gate.full_height, gate.tile_x_offset, gate.tile_y_offset};
+    }
 
     std::vector<float> cpu_copy(const Tensor& tensor) {
         return tensor.cpu().contiguous().to_vector();
@@ -82,13 +105,13 @@ namespace {
         std::cout << std::format("[bilateral] {} max_abs={:.9g}\n", ctx, max_diff);
     }
 
-    using ReferenceLauncher = void (*)(const float*, const float*, const float*, float*, float*,
-                                       int, int, int, int, int, const float*, cudaStream_t);
+    using ReferenceLauncher = decltype(&launch_bilateral_grid_slice_backward_reference);
 
     // Evaluate the independent scatter reference on its native device, even when the
     // implementation under test uses the Vulkan backend selected on the command line.
     std::pair<std::vector<float>, std::vector<float>> reference_gradients(
-        ReferenceLauncher launch, BilateralGrid& grid, const Tensor& image, const Tensor& upstream, int h, int w) {
+        ReferenceLauncher launch, BilateralGrid& grid, const Tensor& image, const Tensor& upstream, int h, int w,
+        const AppearanceCoordinates& coords = {}) {
         const auto convert = [](const Tensor& tensor) {
             return tensor.to(lfs::core::GpuBackend::CUDA).contiguous();
         };
@@ -98,7 +121,7 @@ namespace {
         auto grid_result = Tensor::zeros(grid.grad_slice().shape(), Device::GPU);
         auto rgb_result = Tensor::empty(image.shape(), Device::GPU);
         launch(coefficients.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), grid_result.ptr<float>(), rgb_result.ptr<float>(),
-               grid.grid_guidance(), grid.grid_height(), grid.grid_width(), h, w, offset.ptr<float>(), nullptr);
+               grid.grid_guidance(), grid.grid_height(), grid.grid_width(), h, w, offset.ptr<float>(), nullptr, raw_coordinates(coords));
         return {cpu_copy(grid_result), cpu_copy(rgb_result)};
     }
 
@@ -297,6 +320,10 @@ namespace {
         BilateralGridParameterization param;
         bool chw;
         ReferenceLauncher reference;
+
+        [[nodiscard]] BilateralSliceMode mode() const {
+            return {.chw = chw, .exposure_chroma = param == BilateralGridParameterization::ExposureChroma};
+        }
     };
 
     const BackwardVariant kVariants[] = {
@@ -449,6 +476,244 @@ namespace {
                               << (content == Content::Noise ? " noise " : " smooth ") << "median_ms=" << median
                               << " grad_rgb_fnv=" << std::hex << fnv1a(cpu_copy(grad_rgb)) << std::dec << "\n";
                 }
+            }
+        }
+    }
+
+    Tensor make_mapped_uv(const int h, const int w, const bool periodic) {
+        std::vector<float> uv(static_cast<size_t>(h) * static_cast<size_t>(w) * 2u);
+        for (int y = 0; y < h; ++y) {
+            const float fy = static_cast<float>(y) / static_cast<float>(std::max(1, h - 1));
+            for (int x = 0; x < w; ++x) {
+                const float fx = static_cast<float>(x) / static_cast<float>(std::max(1, w - 1));
+                float u = 0.0f;
+                float v = 0.0f;
+                if (periodic) {
+                    // Crosses the 1.0 -> 0.0 panorama seam horizontally while curving vertically.
+                    u = std::fmod(0.82f + 0.36f * fx + 0.04f * std::sin(3.14159f * fy), 1.0f);
+                    if (u < 0.0f)
+                        u += 1.0f;
+                    v = std::clamp(0.15f + 0.70f * fy + 0.05f * std::cos(6.28318f * fx), 0.0f, 1.0f);
+                } else {
+                    // Fisheye-like curved sub-region spanning multiple parent grid cells.
+                    const float dx = fx - 0.5f;
+                    const float dy = fy - 0.5f;
+                    const float r2 = dx * dx + dy * dy;
+                    u = std::clamp(0.5f + 0.78f * dx * (1.0f - 0.25f * r2), 0.0f, 1.0f);
+                    v = std::clamp(0.5f + 0.78f * dy * (1.0f - 0.25f * r2), 0.0f, 1.0f);
+                }
+                const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 2u;
+                uv[idx + 0] = u;
+                uv[idx + 1] = v;
+            }
+        }
+        return Tensor::from_vector(uv, {static_cast<size_t>(h), static_cast<size_t>(w), size_t{2}}, Device::GPU);
+    }
+
+    Tensor make_alternating_image(const int h, const int w, const bool chw) {
+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
+        std::vector<float> values(3 * hw);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                const float lum = ((x + y) & 1) ? 0.92f : 0.08f;
+                for (int c = 0; c < 3; ++c) {
+                    const float v = std::clamp(lum + 0.03f * static_cast<float>(c - 1), 0.0f, 1.0f);
+                    values[chw ? static_cast<size_t>(c) * hw + pix : pix * 3 + static_cast<size_t>(c)] = v;
+                }
+            }
+        }
+        return Tensor::from_vector(values,
+                                   chw ? lfs::core::TensorShape{size_t{3}, static_cast<size_t>(h), static_cast<size_t>(w)}
+                                       : lfs::core::TensorShape{static_cast<size_t>(h), static_cast<size_t>(w), size_t{3}},
+                                   Device::GPU);
+    }
+
+    TEST_F(BilateralGridMappedBackwardTest, MappedCoordinatesMatchReferenceAcrossLayoutsAndSeam) {
+        struct Size {
+            int w;
+            int h;
+        };
+        const Size sizes[] = {{333, 97}, {256, 192}};
+        uint32_t seed = 401;
+        for (const Size size : sizes) {
+            for (const bool periodic : {false, true}) {
+                const auto uv = make_mapped_uv(size.h, size.w, periodic);
+                const AppearanceCoordinates coords{uv, periodic};
+                for (const int pattern : {0, 1, 2}) {
+                    for (const BackwardVariant& variant : kVariants) {
+                        ++seed;
+                        const std::string ctx = std::string(variant.name) + " " + std::to_string(size.w) + "x" +
+                                                std::to_string(size.h) + (periodic ? " periodic" : " clamped") +
+                                                (pattern == 0 ? " smooth" : pattern == 1 ? " noise"
+                                                                                         : " alternating");
+                        BilateralGrid grid(1, 16, 16, 8, 20, {}, variant.param);
+                        fill_grid(grid, 0.43f * static_cast<float>(seed));
+                        const auto image = pattern == 2
+                                               ? make_alternating_image(size.h, size.w, variant.chw)
+                                               : make_image(size.h, size.w, variant.chw,
+                                                            pattern == 0 ? Content::Smooth : Content::Noise, seed);
+                        const auto gout = make_grad(image.shape(), seed + 13);
+
+                        grid.zero_grad();
+                        const auto grad_rgb = grid.backward(image, gout, 0, coords);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        const auto got_grid = cpu_copy(grid.grad_slice());
+                        const auto got_rgb = cpu_copy(grad_rgb);
+
+                        const auto [ref_grid, ref_rgb] =
+                            reference_gradients(variant.reference, grid, image, gout, size.h, size.w, coords);
+                        const RelError grid_err = relative_error(got_grid, ref_grid);
+                        const RelError rgb_err = relative_error(got_rgb, ref_rgb);
+                        EXPECT_LT(grid_err.normwise, 2e-5) << ctx;
+                        EXPECT_LT(grid_err.elementwise, 5e-4) << ctx;
+                        EXPECT_LT(rgb_err.normwise, 1e-5) << ctx;
+
+                        auto in_place = gout.clone();
+                        grid.backward_in_place(image, in_place, 0, coords);
+                        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        EXPECT_EQ(cpu_copy(in_place), got_rgb) << ctx;
+                        EXPECT_LT(relative_error(cpu_copy(grid.grad_slice()), got_grid).normwise, 1e-5) << ctx;
+                    }
+                }
+            }
+        }
+    }
+
+    // Fails if the parameter gate alters RGB gradients, ignores tile offsets or mapped coordinates,
+    // or if raw launchers accept a seal without alpha or a tile overrunning seal bounds.
+    TEST_F(BilateralGridMappedBackwardTest, SealGateMatchesZeroedUpstreamAndRejectsInvalidGates) {
+        constexpr int tile_h = 5, tile_w = 7, full_h = 10, full_w = 12, off_x = 4, off_y = 3;
+        const auto hwc_tile = random_image({tile_h, tile_w, 3}, 2.0f);
+        const auto chw_tile = hwc_to_chw(hwc_tile);
+        std::vector<float> seal_values(static_cast<size_t>(full_h * full_w), 0.0f);
+        for (const auto [x, y] : {std::pair{0, 0}, {6, 1}, {2, 3}, {5, 4}})
+            seal_values[static_cast<size_t>((y + off_y) * full_w + x + off_x)] = 1.0f;
+        const auto seal = Tensor::from_vector(seal_values, {size_t{full_h}, size_t{full_w}}, Device::GPU).to(DataType::UInt8);
+        std::vector<float> alpha_values(static_cast<size_t>(tile_h * tile_w), 0.1f);
+        for (const auto [idx, val] : {std::pair{0, 0.5f}, {tile_w + 6, kSealSolidAlpha - 0.001f}, {3 * tile_w + 2, 0.0f}, {4 * tile_w + 5, kSealSolidAlpha}})
+            alpha_values[static_cast<size_t>(idx)] = val;
+        const auto alpha = Tensor::from_vector(alpha_values, {size_t{tile_h}, size_t{tile_w}}, Device::GPU);
+        const AppearanceGate gate{seal, alpha, full_w, full_h, off_x, off_y};
+
+        for (const bool chw : {true, false}) {
+            const auto& image = chw ? chw_tile : hwc_tile;
+            const auto grad_output = random_grad(image.shape(), 47.0f);
+            auto expected_values = cpu_copy(grad_output);
+            for (const int pixel : {0, tile_w + 6, 3 * tile_w + 2})
+                for (int c = 0; c < 3; ++c)
+                    expected_values[static_cast<size_t>(chw ? c * tile_h * tile_w + pixel : 3 * pixel + c)] = 0.0f;
+            const auto expected_upstream = Tensor::from_vector(expected_values, image.shape(), Device::GPU);
+
+            for (const auto param : {BilateralGridParameterization::Affine, BilateralGridParameterization::ExposureChroma}) {
+                for (const bool mapped : {false, true}) {
+                    const auto uv = mapped ? make_mapped_uv(tile_h, tile_w, true) : Tensor{};
+                    const AppearanceCoordinates coords{uv, mapped};
+                    const std::string ctx = std::string(chw ? "CHW " : "HWC ") + (param == BilateralGridParameterization::Affine ? "affine" : "chroma") + (mapped ? " mapped" : " id");
+                    BilateralGrid grid(1, 8, 8, 4, 20, {}, param);
+                    fill_grid(grid, mapped ? 5.3f : 4.7f);
+                    const auto run = [&](const Tensor& in, const AppearanceGate& g = {}) {
+                        auto rgb = in.clone();
+                        grid.backward_in_place(image, rgb, 0, coords, g);
+                        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess) << ctx;
+                        return std::pair{cpu_copy(rgb), cpu_copy(grid.grad_slice())};
+                    };
+                    const auto [rgb_ungated, grid_ungated] = run(grad_output);
+                    const auto [rgb_gated, grid_gated] = run(grad_output, gate);
+                    const auto [_, grid_expected] = run(expected_upstream);
+                    EXPECT_EQ(rgb_gated, rgb_ungated) << ctx;
+                    expect_rel_near(grid_gated, grid_expected, 2e-5f, ctx, 2e-6f);
+                    EXPECT_GT(relative_error(grid_gated, grid_ungated).normwise, 1e-6) << ctx;
+                }
+            }
+        }
+
+        BilateralGrid grid(1, 8, 8, 4, 20);
+        const auto grid_cuda = grid.grids().to(Device::GPU).contiguous();
+        auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::GPU);
+        for (const auto& variant : kVariants) {
+            const auto& image = variant.chw ? chw_tile : hwc_tile;
+            auto grad_rgb = Tensor::empty(image.shape(), Device::GPU);
+            for (const AppearanceGate& bad : {
+                     AppearanceGate{.seal = seal, .full_width = full_w, .full_height = full_h},
+                     AppearanceGate{.seal = seal, .alpha = alpha, .full_width = full_w, .full_height = full_h, .tile_x_offset = 6},
+                     AppearanceGate{.seal = seal, .alpha = alpha, .full_width = full_w, .full_height = full_h, .tile_y_offset = 6}})
+                EXPECT_THROW(launch_bilateral_grid_slice_backward(grid_cuda.ptr<float>(), image.ptr<float>(), image.ptr<float>(), grad_grid.ptr<float>(),
+                                                                  grad_rgb.ptr<float>(), grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                                                  tile_h, tile_w, grid.shared_offset().ptr<float>(), variant.mode(), nullptr, {}, raw_gate(bad), nullptr),
+                             std::runtime_error);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+
+    TEST_F(BilateralGridMappedBackwardTest, DISABLED_MicroBenchBackwardMapped) {
+        constexpr int w = 2000;
+        constexpr int h = 2000;
+        const auto uv_periodic = make_mapped_uv(h, w, true);
+        const auto uv_clamped = make_mapped_uv(h, w, false);
+        struct Case {
+            const char* label;
+            int pattern; // 0=constant, 1=smooth, 2=noise, 3=alternating
+            bool periodic;
+        };
+        const Case cases[] = {
+            {"const_clamped", 0, false},
+            {"smooth_clamped", 1, false},
+            {"noise_clamped", 2, false},
+            {"alt_seam", 3, true},
+        };
+        for (const Case& c : cases) {
+            const auto& uv = c.periodic ? uv_periodic : uv_clamped;
+            const GridCoordinates coords{reinterpret_cast<const float2*>(uv.ptr<float>()), c.periodic};
+            for (const BackwardVariant& variant : {kVariants[1], kVariants[3]}) {
+                BilateralGrid grid(1, 16, 16, 8, 20, {}, variant.param);
+                fill_grid(grid, 4.1f);
+                const auto image = c.pattern == 0
+                                       ? Tensor::full({size_t{3}, size_t{h}, size_t{w}}, 0.45f, Device::GPU)
+                                   : c.pattern == 3 ? make_alternating_image(h, w, true)
+                                                    : make_image(h, w, true, c.pattern == 1 ? Content::Smooth : Content::Noise, 21);
+                const auto gout = make_grad(image.shape(), 23);
+                auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::GPU);
+                auto grad_rgb = Tensor::empty(image.shape(), Device::GPU);
+                const auto grid_cuda = grid.grids().to(Device::GPU).contiguous();
+                const auto measure = [&](auto fn) {
+                    for (int i = 0; i < 5; ++i)
+                        fn();
+                    cudaDeviceSynchronize();
+                    cudaEvent_t start = nullptr, stop = nullptr;
+                    cudaEventCreate(&start);
+                    cudaEventCreate(&stop);
+                    std::vector<float> times;
+                    for (int i = 0; i < 30; ++i) {
+                        cudaEventRecord(start);
+                        fn();
+                        cudaEventRecord(stop);
+                        cudaEventSynchronize(stop);
+                        float ms = 0.0f;
+                        cudaEventElapsedTime(&ms, start, stop);
+                        times.push_back(ms);
+                    }
+                    cudaEventDestroy(start);
+                    cudaEventDestroy(stop);
+                    std::sort(times.begin(), times.end());
+                    return 0.5f * (times[14] + times[15]);
+                };
+                const float tiled_ms = measure([&]() {
+                    launch_bilateral_grid_slice_backward(
+                        grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                        grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                        grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                        h, w, grid.shared_offset().ptr<float>(), variant.mode(), nullptr, coords);
+                });
+                const float ref_ms = measure([&]() {
+                    variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                                      grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                                      grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                      h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                });
+                std::cout << "[MappedBwdMicroBench] " << variant.name << " " << c.label
+                          << " tiled_ms=" << tiled_ms << " ref_ms=" << ref_ms
+                          << " speedup=" << (ref_ms / std::max(1e-4f, tiled_ms)) << "x\n";
             }
         }
     }

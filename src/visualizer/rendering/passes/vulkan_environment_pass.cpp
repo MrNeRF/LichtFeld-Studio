@@ -6,11 +6,14 @@
 #include "shared_viewport_gpu_assets.hpp"
 
 #include "core/logger.hpp"
+#include "core/skybox_sh_snapshot.hpp"
+#include "rendering/viewport_draw_types.hpp"
 #include "window/vulkan_context.hpp"
 #include "window/vulkan_result.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <glm/glm.hpp>
@@ -31,9 +34,16 @@ namespace lfs::vis {
             float cam_to_world[16];
             float intrinsics[4];
             float viewport_exposure[4]; // size.xy, exposure, rotation_radians
-            float flags[4];             // x = is_equirectangular_view
+            float flags[4];             // x = is_equirectangular_view, y = is_skybox_sh, z = is_orthographic_view
+            float rect_origin_size[4];  // framebuffer rect offset.xy, extent.xy (top-origin)
         };
-        static_assert(sizeof(EnvPush) == 112);
+        static_assert(sizeof(EnvPush) == 128);
+
+        struct SkyboxShUbo {
+            float coeffs[lfs::core::kSkyboxShMaxCoeffs][4];
+            std::int32_t meta[4]; // x = degree (0..3)
+        };
+        static_assert(sizeof(SkyboxShUbo) == 272);
 
     } // namespace
 
@@ -50,6 +60,13 @@ namespace lfs::vis {
         struct FrameDescriptor {
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkImageView bound_view = VK_NULL_HANDLE;
+            VkBuffer skybox_ubo = VK_NULL_HANDLE;
+            VmaAllocation skybox_ubo_alloc = VK_NULL_HANDLE;
+            bool skybox_ready = false;
+            bool skybox_textured = false; // residual texture bound, not the placeholder
+            bool skybox_uploaded = false;
+            int uploaded_skybox_degree = -1;
+            std::array<float, lfs::core::kSkyboxShMaxCoeffs * 3> uploaded_skybox_coeffs{};
         };
         std::vector<FrameDescriptor> frame_descriptors;
         VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
@@ -95,6 +112,13 @@ namespace lfs::vis {
         }
 
         void destroy() {
+            for (auto& descriptor : frame_descriptors) {
+                if (descriptor.skybox_ubo != VK_NULL_HANDLE) {
+                    vmaDestroyBuffer(allocator, descriptor.skybox_ubo, descriptor.skybox_ubo_alloc);
+                    descriptor.skybox_ubo = VK_NULL_HANDLE;
+                    descriptor.skybox_ubo_alloc = VK_NULL_HANDLE;
+                }
+            }
             if (pipeline != VK_NULL_HANDLE) {
                 vkDestroyPipeline(device, pipeline, nullptr);
                 pipeline = VK_NULL_HANDLE;
@@ -118,48 +142,52 @@ namespace lfs::vis {
         }
 
         bool createDescriptors() {
-            VkDescriptorSetLayoutBinding b{};
-            b.binding = 0;
-            b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            b.descriptorCount = 1;
-            b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            std::array<VkDescriptorSetLayoutBinding, 2> bindings{};
+            bindings[0].binding = 0;
+            bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[0].descriptorCount = 1;
+            bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            bindings[1].binding = 1;
+            bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            bindings[1].descriptorCount = 1;
+            bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             VkDescriptorSetLayoutCreateInfo li{};
             li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-            li.bindingCount = 1;
-            li.pBindings = &b;
+            li.bindingCount = static_cast<std::uint32_t>(bindings.size());
+            li.pBindings = bindings.data();
             if (!vk_try_bool(
                     vkCreateDescriptorSetLayout(device, &li, nullptr, &desc_layout),
                     "vkCreateDescriptorSetLayout(device, &li, nullptr, &desc_layout)",
                     lfs::rendering::formatVulkanDiagnostic(
-                        "Environment descriptor-set layout creation failed (device={:#x}, binding_count={}, descriptor_type={})",
+                        "Environment descriptor-set layout creation failed (device={:#x}, binding_count={})",
                         vkHandleValue(device),
-                        li.bindingCount,
-                        static_cast<int>(b.descriptorType)),
+                        li.bindingCount),
                     std::source_location::current())) {
                 return false;
             }
             context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,
                                         desc_layout,
                                         "environment.descriptor.layout");
-            VkDescriptorPoolSize ps{};
-            ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             const std::uint32_t frame_count = static_cast<std::uint32_t>(
                 std::max<std::size_t>(1, context->framesInFlight()));
-            ps.descriptorCount = frame_count;
+            std::array<VkDescriptorPoolSize, 2> pool_sizes{};
+            pool_sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            pool_sizes[0].descriptorCount = frame_count;
+            pool_sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            pool_sizes[1].descriptorCount = frame_count;
             VkDescriptorPoolCreateInfo pci{};
             pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
             pci.maxSets = frame_count;
-            pci.poolSizeCount = 1;
-            pci.pPoolSizes = &ps;
+            pci.poolSizeCount = static_cast<std::uint32_t>(pool_sizes.size());
+            pci.pPoolSizes = pool_sizes.data();
             if (!vk_try_bool(
                     vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool),
                     "vkCreateDescriptorPool(device, &pci, nullptr, &desc_pool)",
                     lfs::rendering::formatVulkanDiagnostic(
-                        "Environment descriptor-pool creation failed (device={:#x}, frame_count={}, max_sets={}, descriptor_count={})",
+                        "Environment descriptor-pool creation failed (device={:#x}, frame_count={}, max_sets={})",
                         vkHandleValue(device),
                         frame_count,
-                        pci.maxSets,
-                        ps.descriptorCount),
+                        pci.maxSets),
                     std::source_location::current())) {
                 return false;
             }
@@ -187,11 +215,55 @@ namespace lfs::vis {
             }
             frame_descriptors.resize(frame_count);
             for (std::size_t i = 0; i < sets.size(); ++i) {
-                frame_descriptors[i].set = sets[i];
+                auto& fd = frame_descriptors[i];
+                fd.set = sets[i];
                 context->setDebugObjectNamef(VK_OBJECT_TYPE_DESCRIPTOR_SET,
                                              sets[i],
                                              "environment.descriptor[{}]",
                                              i);
+                VkBufferCreateInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                bi.size = sizeof(SkyboxShUbo);
+                bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+                bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                VmaAllocationCreateInfo ubo_ai{};
+                ubo_ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+                ubo_ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT;
+                if (!vk_try_bool(
+                        vmaCreateBuffer(allocator, &bi, &ubo_ai, &fd.skybox_ubo, &fd.skybox_ubo_alloc, nullptr),
+                        "vmaCreateBuffer(skybox_ubo)",
+                        "Environment skybox SH uniform-buffer allocation failed",
+                        std::source_location::current())) {
+                    return false;
+                }
+                context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER,
+                                             fd.skybox_ubo,
+                                             "environment.skybox_sh_ubo[{}]",
+                                             i);
+                VkDescriptorBufferInfo buf_info{};
+                buf_info.buffer = fd.skybox_ubo;
+                buf_info.offset = 0;
+                buf_info.range = sizeof(SkyboxShUbo);
+                VkDescriptorImageInfo img_info{};
+                img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                const SharedEnvironmentTexture placeholder = assets->environmentPlaceholder();
+                img_info.imageView = placeholder.image_view;
+                img_info.sampler = placeholder.sampler;
+                std::array<VkWriteDescriptorSet, 2> writes{};
+                writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[0].dstSet = fd.set;
+                writes[0].dstBinding = 0;
+                writes[0].descriptorCount = 1;
+                writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                writes[0].pImageInfo = &img_info;
+                writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                writes[1].dstSet = fd.set;
+                writes[1].dstBinding = 1;
+                writes[1].descriptorCount = 1;
+                writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                writes[1].pBufferInfo = &buf_info;
+                vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                fd.bound_view = placeholder.image_view;
             }
             return true;
         }
@@ -237,6 +309,47 @@ namespace lfs::vis {
             write.pImageInfo = &image_info;
             vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
             descriptor.bound_view = texture.image_view;
+        }
+
+        bool uploadSkyboxShUbo(FrameDescriptor& descriptor, const lfs::core::SkyboxSHSnapshot& snap) const {
+            if (descriptor.skybox_ubo == VK_NULL_HANDLE || descriptor.skybox_ubo_alloc == VK_NULL_HANDLE) {
+                return false;
+            }
+            if (descriptor.skybox_uploaded &&
+                descriptor.uploaded_skybox_degree == snap.degree &&
+                descriptor.uploaded_skybox_coeffs == snap.coeffs) {
+                return true;
+            }
+            SkyboxShUbo ubo{};
+            const int deg = std::clamp(snap.degree, 0, lfs::core::kSkyboxShMaxDegree);
+            const int k_count = lfs::core::skybox_sh_num_coeffs(deg);
+            for (int k = 0; k < k_count; ++k) {
+                ubo.coeffs[k][0] = snap.coeffs[static_cast<std::size_t>(3 * k + 0)];
+                ubo.coeffs[k][1] = snap.coeffs[static_cast<std::size_t>(3 * k + 1)];
+                ubo.coeffs[k][2] = snap.coeffs[static_cast<std::size_t>(3 * k + 2)];
+                ubo.coeffs[k][3] = 0.0f;
+            }
+            ubo.meta[0] = deg;
+            void* mapped = nullptr;
+            const VkResult mr = vmaMapMemory(allocator, descriptor.skybox_ubo_alloc, &mapped);
+            if (mr != VK_SUCCESS) {
+                return reportVkFailure("vmaMapMemory(skybox_ubo)", mr, "Skybox SH uniform map failed");
+            }
+            std::memcpy(mapped, &ubo, sizeof(ubo));
+            const VkResult fr = vmaFlushAllocation(allocator, descriptor.skybox_ubo_alloc, 0, sizeof(ubo));
+            vmaUnmapMemory(allocator, descriptor.skybox_ubo_alloc);
+            if (fr != VK_SUCCESS) {
+                return reportVkFailure("vmaFlushAllocation(skybox_ubo)", fr, "Skybox SH uniform flush failed");
+            }
+            descriptor.uploaded_skybox_degree = snap.degree;
+            descriptor.uploaded_skybox_coeffs = snap.coeffs;
+            descriptor.skybox_uploaded = true;
+            return true;
+        }
+
+        [[nodiscard]] bool hasReadySource(const FrameDescriptor& descriptor) const noexcept {
+            return descriptor.skybox_ready ||
+                   (descriptor.bound_view != VK_NULL_HANDLE && descriptor.bound_view != assets->environmentPlaceholder().image_view);
         }
 
         bool createPipeline(VkFormat color_format, VkFormat depth_format) {
@@ -395,9 +508,20 @@ namespace lfs::vis {
             assets->prepareEnvironment(params, frame_slot);
             if (!params.enabled) {
                 descriptor.bound_view = VK_NULL_HANDLE;
+                descriptor.skybox_ready = false;
                 return;
             }
-            const SharedEnvironmentTexture texture = assets->environmentTexture();
+            if (params.skybox_sh) {
+                const SharedEnvironmentTexture residual =
+                    params.skybox_sh->has_residual() ? assets->environmentTexture() : SharedEnvironmentTexture{};
+                descriptor.skybox_textured = residual.image_view != VK_NULL_HANDLE;
+                rebindDescriptor(descriptor, descriptor.skybox_textured ? residual : assets->environmentPlaceholder());
+                descriptor.skybox_ready = uploadSkyboxShUbo(descriptor, *params.skybox_sh);
+                return;
+            }
+            descriptor.skybox_ready = false;
+            const SharedEnvironmentTexture texture =
+                params.map_path && !params.map_path->empty() ? assets->environmentTexture() : SharedEnvironmentTexture{};
             if (texture.image_view == VK_NULL_HANDLE) {
                 descriptor.bound_view = VK_NULL_HANDLE;
                 return;
@@ -419,7 +543,9 @@ namespace lfs::vis {
                     __FILE__,
                     __LINE__));
             }
-            if (!params.enabled || pipeline == VK_NULL_HANDLE || descriptor.bound_view == VK_NULL_HANDLE ||
+            const bool is_skybox = params.skybox_sh != nullptr;
+            if (!params.enabled || pipeline == VK_NULL_HANDLE || !hasReadySource(descriptor) ||
+                is_skybox != descriptor.skybox_ready ||
                 screen_quad_buffer == VK_NULL_HANDLE) {
                 return;
             }
@@ -440,23 +566,42 @@ namespace lfs::vis {
             vkCmdBindVertexBuffers(cb, 0, 1, &screen_quad_buffer, &offset);
 
             EnvPush push{};
+            const glm::mat3 r = is_skybox
+                                    ? computeSkyboxEffectiveRotation(
+                                          params.skybox_world_to_data,
+                                          params.rotation_radians,
+                                          params.camera_to_world)
+                                    : params.camera_to_world;
             // mat3 → mat4 with column-major glm layout (last column unused).
-            const glm::mat3& r = params.camera_to_world;
             const float m[16] = {
                 r[0][0], r[0][1], r[0][2], 0.0f,
                 r[1][0], r[1][1], r[1][2], 0.0f,
                 r[2][0], r[2][1], r[2][2], 0.0f,
                 0.0f, 0.0f, 0.0f, 1.0f};
             std::memcpy(push.cam_to_world, m, sizeof(push.cam_to_world));
-            push.intrinsics[0] = params.intrinsics.x;
-            push.intrinsics[1] = params.intrinsics.y;
-            push.intrinsics[2] = params.intrinsics.z;
-            push.intrinsics[3] = params.intrinsics.w;
+            if (params.orthographic) {
+                push.intrinsics[0] = params.ortho_shear.x;
+                push.intrinsics[1] = params.ortho_shear.y;
+                push.intrinsics[2] = 0.0f;
+                push.intrinsics[3] = 0.0f;
+            } else {
+                push.intrinsics[0] = params.intrinsics.x;
+                push.intrinsics[1] = params.intrinsics.y;
+                push.intrinsics[2] = params.intrinsics.z;
+                push.intrinsics[3] = params.intrinsics.w;
+            }
             push.viewport_exposure[0] = params.viewport_size.x;
             push.viewport_exposure[1] = params.viewport_size.y;
             push.viewport_exposure[2] = params.exposure;
-            push.viewport_exposure[3] = params.rotation_radians;
+            push.viewport_exposure[3] = is_skybox ? 0.0f : params.rotation_radians;
             push.flags[0] = params.equirectangular_view ? 1.0f : 0.0f;
+            push.flags[1] = is_skybox ? 1.0f : 0.0f;
+            push.flags[2] = params.orthographic ? 1.0f : 0.0f;
+            push.flags[3] = is_skybox && descriptor.skybox_textured ? 1.0f : 0.0f;
+            push.rect_origin_size[0] = vp.x;
+            push.rect_origin_size[1] = vp.y;
+            push.rect_origin_size[2] = vp.width;
+            push.rect_origin_size[3] = vp.height;
             vkCmdPushConstants(cb, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
             vkCmdDraw(cb, 6, 1, 0, 0);
@@ -497,7 +642,7 @@ namespace lfs::vis {
     }
 
     bool VulkanEnvironmentPass::hasTexture(const std::size_t frame_slot) const {
-        return impl_ && impl_->descriptorForFrame(frame_slot).bound_view != VK_NULL_HANDLE;
+        return impl_ && impl_->hasReadySource(impl_->descriptorForFrame(frame_slot));
     }
 
 } // namespace lfs::vis

@@ -115,6 +115,7 @@ protected:
         if (stream_) {
             EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             guard_.reset();
+            lfs::core::release_cuda_stream(stream_);
             EXPECT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
         }
     }
@@ -198,12 +199,10 @@ TEST_F(MrnfOpsBytes, GumbelMatchesLauncher) {
             constexpr size_t k = 17;
             auto actual = Tensor::empty({k}, Device::GPU, DataType::Int64);
             auto direct = actual.clone();
-            lfs::training::GumbelTopKScratch scratch_a;
-            lfs::training::GumbelTopKScratch scratch_b;
+            lfs::training::GumbelTopKScratch scratch;
             kernels::launch_gumbel_topk(
-                weights.ptr<float>(), n, k, params.seed, direct.ptr<int64_t>(), nullptr,
-                params.compact_sparse, use_scratch ? &scratch_b : nullptr, params.known_nnz);
-            cuda_ops().gumbel(use_scratch ? &scratch_a : nullptr, weights, actual, params);
+                weights.ptr<float>(), n, k, params.seed, direct.ptr<int64_t>());
+            cuda_ops().gumbel(use_scratch ? &scratch : nullptr, weights, actual, params);
             same(actual, direct);
             changed(actual, bytes(Tensor::zeros({k}, Device::GPU, DataType::Int64)));
         }

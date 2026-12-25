@@ -5,6 +5,7 @@
 #pragma once
 
 #include "blob_seeding.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "istrategy.hpp"
@@ -12,17 +13,29 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
 #include "strategy_utils.hpp"
+#include "support_envelope.hpp"
 #include <cassert>
+#include <cstdint>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
 #include <thread>
+#include <unordered_set>
 
 namespace lfs::training::sh_value {
     class ShNMutationBatch;
 }
 
 class MRNFStrategyTest_GrowAndSplitDoesNotReserveOversizeCandidates_Test;
+class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
+class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+class MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+class MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
+class MRNFStrategyTest_SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries_Test;
+class MRNFStrategyTest_ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain_Test;
+class MRNFStrategyTest_ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes_Test;
+class MRNFStrategyTest_SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -33,10 +46,12 @@ class MRNFStrategyTest_GrowthExchangeMatchesDemandWithoutDeletingParents_Test;
 class MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
 class MRNFRecipeTest_NeedGuidedGrowthAtTheCap_Test;
 class MRNFRecipeTest_RefineErrorIsTheCompressedViewMean_Test;
+class MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
 class MRNFRecipeTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFRecipeTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFRecipeTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
 class MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+class MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
 class MRNFStrategyTest_EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores_Test;
 class MRNFStrategyTest_GrowAndSplitResetsOptimizerStateForParents_Test;
 class MRNFStrategyTest_SHDegree0KeepsShNEmptyAndFusedAdamUsableAfterGrowth_Test;
@@ -64,7 +79,13 @@ class MRNFStrategyTest_ZeroVisibilityProducesNoGrowth_Test;
 class MRNFStrategyTest_DirectAuxiliaryGrowthPreservesPrefix_Test;
 class MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
 class MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+class MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
 class MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
+class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
+class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+class MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
 
 namespace lfs::training {
 
@@ -75,10 +96,14 @@ namespace lfs::training {
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
     lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
 
-    class MRNF : public IStrategy, public ICheckpointStateAdopter {
+    class MRNF : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         MRNF() = delete;
         explicit MRNF(lfs::core::SplatData& splat_data);
+        ~MRNF() override;
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         MRNF(const MRNF&) = delete;
         MRNF& operator=(const MRNF&) = delete;
@@ -111,6 +136,9 @@ namespace lfs::training {
 
         void serialize(std::ostream& os) const override;
         void deserialize(std::istream& is) override;
+        [[nodiscard]] bool has_trailing_state() const override { return true; }
+        void serialize_trailing_state(std::ostream& os) const override;
+        void deserialize_trailing_state(std::istream& is) override;
         bool has_checkpoint_runtime_state() const noexcept override { return static_cast<bool>(_optimizer); }
         bool can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept override;
         void adopt_checkpoint_state(IStrategy& loaded) noexcept override;
@@ -123,7 +151,48 @@ namespace lfs::training {
         std::shared_ptr<CameraDataset> get_training_dataset() const override { return _views; }
         lfs::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
+        void on_edge_score_accumulated_sparse(int iter, const lfs::core::Tensor& visible_rows) override;
+        bool fold_step_stats_sparse(int backward_iter, const lfs::core::Tensor& visible_rows) override;
+        bool prepare_fastgs_fused_mrnf_hooks(int backward_iter, bool allow_noise, FastGSFusedMrnfHooks& out) override;
+        void commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& prepared) override;
         lfs::core::Tensor blend_peak_scratch(int iter) override;
+        void set_raw_support_mask(lfs::core::Tensor mask) override { _raw_support_mask = std::move(mask); }
+        void set_flat_class_mask(lfs::core::Tensor mask) override { _flat_class_mask = std::move(mask); }
+        void set_planar_surfel_mask(lfs::core::Tensor mask) override;
+        size_t append_external_zone_b_seeds(const std::vector<float>& means,
+                                            const std::vector<float>& colors,
+                                            const std::vector<float>& log_scales) override;
+        size_t replace_lowest_opacity_with_seeds(const std::vector<float>& means,
+                                                 const std::vector<float>& colors,
+                                                 const std::vector<float>& log_scales,
+                                                 float opacity = 0.25f) override;
+        void set_blob_seed_reject_filter(std::function<bool(const float[3], const float[3])> fn) override {
+            _blob_seed_reject_fn = std::move(fn);
+        }
+        void set_coarse_resolution_cap(float cap_fraction) override;
+        // True once the blob seeder has seen what the sampler will show it.
+        [[nodiscard]] bool blob_views_complete() const noexcept;
+        [[nodiscard]] const lfs::core::param::SchedulePolicy& schedule() const noexcept { return _schedule; }
+        // What the schedule makes of the private state at `iter`, read by tests only.
+        struct DebugState {
+            float coarse_resolution_cap;
+            int blob_views_seen;        // full-resolution draws
+            int blob_unique_views_seen; // different views among them
+            bool persistent_growth;
+            int growth_capacity;
+            size_t exchange_quota; // with `live` rows and none freed yet
+        };
+        [[nodiscard]] DebugState debug_state(int iter = 0, size_t live = 0) const {
+            return {.coarse_resolution_cap = _coarse_resolution_cap,
+                    .blob_views_seen = _full_res_blob_views_seen,
+                    .blob_unique_views_seen = static_cast<int>(_full_res_blob_view_uids.size()),
+                    .persistent_growth = persistent_growth(),
+                    .growth_capacity = growth_capacity(iter),
+                    .exchange_quota = exchange_quota(iter, live, 0)};
+        }
+        // MRNF_RETIRE_SHARE x rate x live at iter, tapering linearly from first_iter (the first refine at the
+        // cap) to 0 at stop; 0 before the cap.
+        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live, double rate = 1.0);
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -133,6 +202,8 @@ namespace lfs::training {
         const lfs::gpu_ops::MrnfOps* mrnf_ops_ = nullptr;
 
         friend class ::MRNFStrategyTest_GrowAndSplitDoesNotReserveOversizeCandidates_Test;
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
+        friend class ::MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
         friend class ::MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
         friend class ::MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
         friend class ::MRNFStrategyTest_EdgeWindowNormalizesViewsAndClosesBeforeRefineBackward_Test;
@@ -164,6 +235,7 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_PerSplatMeanStepScalesWithExtentAndClamps_Test;
         friend class ::MRNFStrategyTest_RayDepthStateFollowsItsSplats_Test;
         friend class ::MRNFStrategyTest_LateLrAnnealDecaysOpacityAndColorAfterGrowth_Test;
+        friend class ::MrnfAutomaticScheduleTest_FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
         friend class ::MRNFStrategyTest_GrowthExchangeMarksSplitParentsAndChildrenNewborn_Test;
         friend class ::MRNFStrategyTest_RemoveGaussiansKeepsGrowthExchangeStateAligned_Test;
@@ -172,20 +244,56 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_GrowthExchangeCosineQuotaAtStartMiddleAndEnd_Test;
         friend class ::MRNFRecipeTest_NeedGuidedGrowthAtTheCap_Test;
         friend class ::MRNFRecipeTest_RefineErrorIsTheCompressedViewMean_Test;
+        friend class ::MRNFStrategyTest_OpportunityGrowthLifecycle_Test;
         friend class ::MRNFRecipeTest_GrowthExchangeRanksByContributionPerView_Test;
         friend class ::MRNFRecipeTest_SplitAtTheCapConservesTheOpacity_Test;
         friend class ::MRNFRecipeTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
+        friend class ::MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
+        friend class ::MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+        friend class ::MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+        friend class ::MRNFStrategyTest_CheckpointSectionStaysReadableByOlderBuilds_Test;
+        friend class ::MRNFStrategyTest_DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls_Test;
+        friend class ::MRNFStrategyTest_ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState_Test;
+        friend class ::MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
+        friend class ::MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
+        friend class ::MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
+        friend class ::MRNFStrategyTest_SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries_Test;
+        friend class ::MRNFStrategyTest_ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain_Test;
+        friend class ::MRNFStrategyTest_ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes_Test;
+        friend class ::MRNFStrategyTest_SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
+        void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
         // Frees rows the way refine() prunes them: free mask, deleted mask, zero
         // quaternion (early exit in preprocessing) and fresh optimizer state.
         void soft_delete_rows(const lfs::core::Tensor& indices);
 
         // Growth at the cap (mrnf_growth.cpp).
-        void fold_step_error(int iter);
+        void fold_step_stats_dense(int iter);
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;
         [[nodiscard]] bool at_cap(size_t active) const;
+        [[nodiscard]] bool surfel_mode() const noexcept {
+            return _params && _params->use_lidar_priors &&
+                   _params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f;
+        }
+        [[nodiscard]] bool subsurface_guard_active() const noexcept {
+            return _support_envelope.valid() && _params && !_temporal_motion && !_params->use_lidar_priors &&
+                   !surfel_mode() && !_params->flat_init && !_params->random && !_params->gut &&
+                   !_topology_frozen;
+        }
+        [[nodiscard]] bool should_build_support_envelope() const noexcept;
+        void build_support_envelope(const std::vector<SupportEnvelopeCameraSample>& cameras);
+        [[nodiscard]] bool make_subsurface_evidence(
+            size_t n,
+            float max_reach,
+            lfs::gpu_ops::BurialEvidence& out) const;
+        // Grow across windows if a pass outlasts the base peak half-life.
+        static constexpr size_t base_peak_half_life = 800;
+        static constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
+        [[nodiscard]] bool persistent_growth() const;
+        [[nodiscard]] lfs::core::Tensor growth_visibility() const;
+        [[nodiscard]] int growth_capacity(int iter) const;
         void fold_need_into_refine_weights();
         [[nodiscard]] int exchange_warmup_windows() const;
         [[nodiscard]] size_t exchange_quota(int iter, size_t active, size_t freed) const;
@@ -195,25 +303,29 @@ namespace lfs::training {
             size_t count,
             const lfs::core::Tensor& excluded = {});
         [[nodiscard]] static float cap_split_axis_scale(bool at_cap);
-        // Marks rows filled by growth as newborn: no importance yet and not ranked until a
-        // full pass over the training views has scored them.
+        // Both halves need fresh evidence after a split.
         void record_exchange_births(const lfs::core::Tensor& split_parents = {});
         void reset_exchange_window_outputs();
         void reset_exchange_state();
 
         // Retire quota and keep covered (mrnf_retire.cpp).
         [[nodiscard]] bool peak_rows_on() const;
+        [[nodiscard]] double peak_half_life_steps() const;
+        [[nodiscard]] int min_retire_iter() const;
         // Sizes the peak rows to the model (new rows zero), or drops them without peak rows.
         void ensure_peak_rows();
+        // The retire start and the peak rows: version 4 sections end with them, the trailing state holds them since.
+        void write_peak_state(std::ostream& os) const;
+        void read_peak_state(std::istream& is);
+        void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
-        // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
-        // cap) to 0 at stop; 0 before the cap.
-        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
         size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
         [[nodiscard]] lfs::core::Tensor covered_factor() const;
+        [[nodiscard]] lfs::core::Tensor build_prune_mask(int iter);
+        size_t prune_at_step(int iter, bool flush_peaks);
 
         void refine(int iter);
         struct GrowthResult {
@@ -228,7 +340,8 @@ namespace lfs::training {
             int iter,
             int pruned_count,
             lfs::core::Tensor refine_candidates = {},
-            size_t exchange_quota = 0);
+            size_t exchange_quota = 0,
+            bool replace_only = false);
         // Splits the given parents and places their children (free slots first,
         // then appended rows) in chunks of at most chunk_rows children.
         // Returns {children placed in free slots, children appended}. split_at_cap selects the split at
@@ -249,9 +362,9 @@ namespace lfs::training {
         void reset_edge_accumulator();
         void start_blob_seeding();
         void cancel_blob_seeding();
-        void append_blob_seeds(BlobSeeds seeds);
+        size_t append_blob_seeds(BlobSeeds seeds);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
-        void refresh_camera_hull();
+        void refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* out_samples = nullptr);
         void refresh_far_field_mask(size_t n);
         void publish_mean_step_far_mask();
         void ensure_mean_step_far_mask();
@@ -282,7 +395,7 @@ namespace lfs::training {
         void publish_vram_attribution() noexcept;
         size_t active_count() const;
         size_t free_count() const;
-        [[nodiscard]] lfs::core::Tensor get_active_indices() const;
+        size_t trainable_free_count() const;
         void mark_as_free(const lfs::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
         std::pair<lfs::core::Tensor, int64_t> fill_free_slots_with_data(
@@ -293,13 +406,16 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
-        [[nodiscard]] lfs::core::Tensor edge_guidance_factor();
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* precomputed_free_indices = nullptr,
+            size_t* precomputed_free_offset = nullptr);
+        [[nodiscard]] lfs::gpu_ops::EdgeGuidance edge_guidance();
 
         std::unique_ptr<AdamOptimizer> _optimizer;
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr;
         std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
+        lfs::core::param::SchedulePolicy _schedule; // of _params
 
         std::shared_ptr<CameraDataset> _views;
 
@@ -311,6 +427,7 @@ namespace lfs::training {
         lfs::core::Tensor _edge_score_sum;
         lfs::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
+        bool _edge_view_scores_clean = false;
         std::unique_ptr<BlobSeeder> _blob_seeder;
         // Triangulation runs off the training thread; its seeds join at the first refine after it finishes.
         std::future<BlobSeeds> _blob_seeds;
@@ -320,11 +437,14 @@ namespace lfs::training {
         lfs::core::Tensor _ray_depth_state;
         float _cam_centroid[3] = {0.0f, 0.0f, 0.0f};
         float _orbit_radius = 0.0f;
+        float _projection_limit = 1.0f;
         bool _camera_hull_valid = false;
         lfs::core::Tensor _free_mask;
         bool _topology_frozen = false;
 
-        // Growth exchange state; transient (rebuilt after a resume).
+        // Long passes retain completed windows in the optional checkpoint block.
+        size_t _initial_active = 0;
+        lfs::core::Tensor _opportunity_error;           // [N] compressed error sum, weighted like the view count
         lfs::core::Tensor _exchange_importance_sum;     // [N] faded summed blend weight over about one pass
         lfs::core::Tensor _exchange_birth;              // [N] window in which the row was last filled
         lfs::core::Tensor _exchange_view_count;         // [N] faded count of covering views
@@ -333,12 +453,22 @@ namespace lfs::training {
         int _exchange_windows = 0;                      // windows in the current importance memory
 
         // Peak rows of the retire quota and keep covered; transient (fresh after a resume).
-        lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight
+        lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
+        SupportEnvelope _support_envelope;                                      // immutable camera-oriented ground envelope
+        bool _support_envelope_attempted = false;                               // built or rejected once at init/resume
+        bool _support_envelope_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
+        double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
+        bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
+        bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise
         int _retire_first_iter = -1;                                            // first refine at the cap
         size_t _last_retired = 0;                                               // retirees of the current refine
         float _covered_log_size_floor = std::numeric_limits<float>::infinity(); // log of the keep-covered size floor
+        lfs::core::Tensor _raw_support_mask;                                    // [N] bool raw LiDAR sub-voxel mask
+        lfs::core::Tensor _flat_class_mask;                                     // [N] bool planar SOLID surfel mask
+        lfs::core::Tensor _planar_surfel_mask;                                  // [N] bool persistent planar wall mask for decay relief
+        std::function<bool(const float[3], const float[3])> _blob_seed_reject_fn;
 
         DensifyNScratch _densify_n_scratch;
         lfs::core::Tensor _refine_counts_dev;
@@ -361,7 +491,7 @@ namespace lfs::training {
             size_t n,
             const lfs::core::Tensor& active_mask,
             const lfs::core::Tensor& trainable_mask,
-            const lfs::core::Tensor& edge_guidance,
+            const lfs::gpu_ops::EdgeGuidance& edge_guidance,
             const lfs::core::Tensor& need = {}) const;
 
         // Grow MRNF bookkeeping after parameter preflight and before any
@@ -375,6 +505,11 @@ namespace lfs::training {
         double _scale_lr_current = 0.0;
         double _mean_lr_gamma = 1.0;
         double _scale_lr_gamma = 1.0;
+
+        // Set by the trainer during the fast schedule's coarse stage; 1 at full resolution.
+        float _coarse_resolution_cap = 1.0f;
+        int _full_res_blob_views_seen = 0;                // full-resolution draws, repeats included
+        std::unordered_set<int> _full_res_blob_view_uids; // the distinct views among them
     };
 
 } // namespace lfs::training

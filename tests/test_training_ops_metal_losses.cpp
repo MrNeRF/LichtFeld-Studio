@@ -676,6 +676,185 @@ namespace {
         EXPECT_EQ(download(loss)[0], 0.f);
     }
 
+    TEST_P(PortableLosses, IgnoreHaloMatchesReference) {
+        constexpr int h = 37, w = 53;
+        const size_t n = size_t(h) * w;
+        const TensorShape shape({size_t(h), size_t(w)});
+        const auto base = uniform(n, 41, 0.1f, 1.f);
+        // One pixel of every kind far enough apart that each leaves a mark of its own, two of them on the border.
+        std::vector<uint8_t> bytes(n, 255);
+        std::vector<float> floats(n, 1.f);
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN(), infinity = std::numeric_limits<float>::infinity();
+        const std::array<std::pair<int, int>, 8> places{{{0, 0}, {5, 14}, {4, 28}, {9, 44}, {21, 3}, {22, 18}, {25, 34}, {36, 52}}};
+        const std::array<uint8_t, 8> byte_values{0, 1, 127, 128, 200, 250, 0, 0};
+        const std::array<float, 8> float_values{0.f, 0.49f, 0.5f, nan, infinity, 0.6f, -1.f, -infinity};
+        for (size_t i = 0; i < places.size(); ++i) {
+            const size_t at = size_t(places[i].first) * w + places[i].second;
+            bytes[at] = byte_values[i];
+            floats[at] = float_values[i];
+        }
+        const Tensor weight = upload(base, shape);
+        for (const bool use_bytes : {false, true}) {
+            const Tensor mask = use_bytes ? upload_bytes(bytes, shape) : upload(floats, shape);
+            for (const int mode : {0, 1}) {
+                const auto ignored = [&](const size_t i) {
+                    if (use_bytes)
+                        return mode == 1 ? bytes[i] < 128 : bytes[i] == 0;
+                    return !std::isfinite(floats[i]) || floats[i] < (mode == 1 ? k::kMaskSegmentMin : 0.5f);
+                };
+                for (const int radius : {1, 4, 10, 60}) {
+                    Tensor temp = Tensor::full(shape, -9.f, Device::GPU), out = Tensor::full(shape, -9.f, Device::GPU);
+                    table_->masks->erode_ignore_halo(weight, mask, temp, out, radius, static_cast<ops::MaskPhotoMode>(mode));
+                    std::vector<float> want(base);
+                    for (int y = 0; y < h; ++y)
+                        for (int x = 0; x < w; ++x)
+                            for (int sy = std::max(0, y - radius); sy <= std::min(h - 1, y + radius); ++sy)
+                                for (int sx = std::max(0, x - radius); sx <= std::min(w - 1, x + radius); ++sx)
+                                    if (ignored(size_t(sy) * w + sx))
+                                        want[size_t(y) * w + x] = 0.f;
+                    EXPECT_EQ(download(out), want) << "bytes=" << use_bytes << " mode=" << mode << " radius=" << radius;
+                }
+                Tensor values = weight.clone();
+                table_->masks->zero_unweighted(values, mask, static_cast<ops::MaskPhotoMode>(mode));
+                std::vector<float> want(base);
+                for (size_t i = 0; i < n; ++i) {
+                    const bool kept = mode == 1 ? (use_bytes ? bytes[i] / 255.f : floats[i]) > k::kMaskKeepMin
+                                                : (use_bytes ? bytes[i] != 0 : floats[i] > 0.f);
+                    // A NaN weight is neither; the photometric loss reports it instead.
+                    if (!kept && (use_bytes || mode == 1 || !std::isnan(floats[i])))
+                        want[i] = 0.f;
+                }
+                EXPECT_EQ(download(values), want) << "bytes=" << use_bytes << " mode=" << mode;
+            }
+        }
+    }
+
+    TEST_P(PortableLosses, CensoredClippingMatchesReference) {
+        constexpr size_t h = 33, w = 35, n = h * w;
+        const auto smooth = [](const double lo, const double hi, const double x) {
+            const double t = std::clamp((x - lo) / (hi - lo), 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
+        };
+        std::vector<uint8_t> bytes(3 * n);
+        std::vector<float> floats(3 * n);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t c = 0; c < 3; ++c) {
+                const size_t step = (i * 5 + c * 3) % 16;
+                bytes[c * n + i] = static_cast<uint8_t>(i % 4 == 0   ? step
+                                                        : i % 4 == 1 ? 240 + step
+                                                        : i % 4 == 2 ? (c == 0 ? 255 : 0)
+                                                                     : 40 + 9 * step);
+                floats[c * n + i] = static_cast<float>(bytes[c * n + i]) / 255.f;
+            }
+        const auto noise = uniform(3 * n, 43, -0.03f, 0.07f);
+        std::vector<float> corrected_h(3 * n);
+        for (size_t i = 0; i < 3 * n; ++i)
+            corrected_h[i] = floats[i] + noise[i];
+        auto base_h = uniform(n, 44);
+        for (size_t i = 0; i < n; i += 7)
+            base_h[i] = 0.f;
+        std::vector<uint8_t> base_bytes(n);
+        for (size_t i = 0; i < n; ++i)
+            base_bytes[i] = i % 5 == 0 ? 0 : static_cast<uint8_t>(i % 256 | 1);
+        for (const bool use_bytes : {false, true}) {
+            const Tensor image = use_bytes ? upload_bytes(bytes, {3, h, w}) : upload(floats, {3, h, w});
+            for (const int base_kind : {0, 1, 2}) {
+                const std::string tag = std::format("bytes={} base={}", use_bytes, base_kind);
+                const Tensor base = base_kind == 0 ? Tensor{} : base_kind == 1 ? upload(base_h, {h, w})
+                                                                               : upload_bytes(base_bytes, {h, w});
+                const auto base_at = [&](const size_t i) { return base_kind == 0 ? 1.0 : base_kind == 1 ? double(base_h[i])
+                                                                                                        : (base_bytes[i] ? 1.0 : 0.0); };
+                const auto extremes = [&](const size_t i) {
+                    const auto [low, high] = std::minmax({floats[i], floats[n + i], floats[2 * n + i]});
+                    return std::pair{double(low), double(high)};
+                };
+                Tensor weight = Tensor::full({h, w}, -9.f, Device::GPU);
+                table_->masks->censored_clipping_weight(base, image, weight);
+                Field want(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const auto [low, high] = extremes(i);
+                    want[i] = base_at(i) * smooth(6 / 255.0, 14 / 255.0, high) * (1.0 - smooth(246 / 255.0, 252 / 255.0, low));
+                }
+                expect_field(download(weight), want, 1e-5, 0.0, "censored weight " + tag);
+
+                for (const auto dtype : {DataType::Float32, DataType::Float16}) {
+                    const Tensor corrected = upload(corrected_h, {3, h, w}).to(dtype);
+                    const auto corrected_at = download(corrected);
+                    Tensor grad = Tensor::full({3, h, w}, 0.25f, Device::GPU), temp = Tensor::zeros({1024}, Device::GPU);
+                    Tensor loss = Tensor::full({1}, -9.f, Device::GPU);
+                    constexpr float scale = 400.f;
+                    table_->masks->censored_clipping_hinge(corrected, image, base, grad, temp, loss, scale);
+                    Field want_grad(3 * n, 0.25);
+                    double sum = 0.0;
+                    for (size_t i = 0; i < n; ++i) {
+                        const auto [low, high] = extremes(i);
+                        const double shadow = base_at(i) * 0.12 * (1.0 - smooth(6 / 255.0, 14 / 255.0, high));
+                        const double highlight = base_at(i) * 0.15 * smooth(246 / 255.0, 252 / 255.0, low);
+                        for (size_t at = i; at < 3 * n; at += n) {
+                            const double over = double(corrected_at[at]) - floats[at];
+                            const double push = over > 0 ? shadow : -highlight;
+                            if (over != 0) {
+                                want_grad[at] += push * scale / (3.0 * n);
+                                sum += push * over;
+                            }
+                        }
+                    }
+                    expect_field(download(grad), want_grad, 1e-5, 1e-5, "hinge grad " + tag);
+                    expect_value(download(loss)[0], scale * sum / (3.0 * n), 1e-4, "hinge loss " + tag);
+                }
+            }
+        }
+        Tensor grad = Tensor::full({3, h, w}, 0.25f, Device::GPU), temp = Tensor::zeros({1024}, Device::GPU);
+        Tensor loss = Tensor::full({1}, -9.f, Device::GPU);
+        table_->masks->censored_clipping_hinge(upload(corrected_h, {3, h, w}), upload(floats, {3, h, w}), {}, grad, temp, loss, 0.f);
+        expect_field(download(grad), Field(3 * n, 0.25), 0.0, 0.0, "zero-weight hinge grad");
+        EXPECT_EQ(download(loss)[0], 0.f);
+    }
+
+    TEST_P(PortableLosses, SolidColorTransmittanceMatchesReference) {
+        constexpr size_t h = 33, w = 35, n = h * w;
+        constexpr std::array<float, 3> background{0.9f, 0.5f, 0.1f};
+        constexpr float nan = std::numeric_limits<float>::quiet_NaN(), infinity = std::numeric_limits<float>::infinity();
+        const auto noise = uniform(3 * n, 45, -0.09f, 0.09f);
+        std::vector<uint8_t> bytes(3 * n);
+        std::vector<float> floats(3 * n);
+        for (size_t i = 0; i < 3 * n; ++i) {
+            const bool elsewhere = i % n % 6 == 0;
+            bytes[i] = static_cast<uint8_t>(std::lround(255.f * std::clamp(elsewhere ? 0.3f : background[i / n] + noise[i], 0.f, 1.f)));
+            floats[i] = static_cast<float>(bytes[i]) / 255.f;
+        }
+        auto alpha_h = uniform(n, 46, -0.1f, 1.1f);
+        auto support_h = uniform(n, 47, 0.f, 2.f);
+        alpha_h[1] = nan;
+        alpha_h[2] = -infinity;
+        support_h[3] = infinity;
+        support_h[4] = nan;
+        support_h[5] = -1.f;
+        const Tensor alpha = upload(alpha_h, {h, w});
+        const auto smooth = [](const double x) { const double t = std::clamp(x, 0.0, 1.0); return t * t * (3.0 - 2.0 * t); };
+        for (const bool use_bytes : {false, true}) {
+            const Tensor image = use_bytes ? upload_bytes(bytes, {3, h, w}) : upload(floats, {3, h, w});
+            for (const bool supported : {false, true}) {
+                for (const bool accumulate : {false, true}) {
+                    Tensor grad = Tensor::full({h, w}, 0.5f, Device::GPU);
+                    table_->masks->solid_color_transmittance_penalty(image, alpha, supported ? upload(support_h, {h, w}) : Tensor{},
+                                                                     grad, background, 1.7f, accumulate);
+                    Field want(n, accumulate ? 0.5 : 0.0);
+                    for (size_t i = 0; i < n; ++i) {
+                        const double through = 1.0 - alpha_h[i], support = supported ? support_h[i] : 1.0;
+                        double distance = 0.0;
+                        for (size_t c = 0; c < 3; ++c)
+                            distance = std::max(distance, std::abs(double(floats[c * n + i]) - background[c]));
+                        if (std::isfinite(through) && through > 0.05 && std::isfinite(support) && support > 0 && distance < 0.14)
+                            want[i] -= 1.7 * support * smooth((0.14 - distance) / 0.06) * smooth((through - 0.05) / 0.15);
+                    }
+                    expect_field(download(grad), want, 2e-5, 0.0,
+                                 std::format("transmittance bytes={} support={} accumulate={}", use_bytes, supported, accumulate));
+                }
+            }
+        }
+    }
+
     // ---- Extra loss (regularization.cu) ------------------------------------------
 
     TEST_P(PortableLosses, ExtraLossMatchesReference) {
@@ -749,7 +928,7 @@ namespace {
     }
 
     struct DepthRef {
-        std::array<double, 10> finals{};
+        std::array<double, 13> finals{};
         double loss = 0.0;
         Field grad_depth, grad_alpha;
     };
@@ -764,77 +943,79 @@ namespace {
         const auto pixel_weight = [&](const size_t i) {
             return !weighted ? 1.0 : (finite(in.weight[i]) && in.weight[i] > 0 ? double(in.weight[i]) : 0.0);
         };
-        const auto expected = [&](const size_t i) { return std::max(double(in.depth[i]), 0.0) / in.alpha[i]; };
-        DepthRef ref;
-        double sum_alpha = 0, sum_e = 0, count = 0;
-        for (size_t i = 0; i < n; ++i)
-            if (active(i) && pixel_weight(i) != 0) {
-                const double aw = in.alpha[i] * pixel_weight(i);
-                sum_alpha += aw;
-                sum_e += aw * expected(i);
-                count += 1;
-            }
-        bool valid = sum_alpha > 0;
-        const double mean_e = valid ? sum_e / sum_alpha : 0;
-        ref.finals[slots::kFloor] = std::max(1e-8, k::kDepthLossFloorFraction * mean_e);
         const bool anchor = p.anchor && p.anchor->valid;
-        const double floor_f = anchor && p.anchor->floor > 0 ? p.anchor->floor : ref.finals[slots::kFloor];
-        double p1 = 0, p2 = 0;
-        if (valid)
-            for (size_t i = 0; i < n; ++i)
-                if (active(i) && pixel_weight(i) != 0) {
-                    const double inv = 1.0 / (expected(i) + floor_f), aw = in.alpha[i] * pixel_weight(i);
-                    p1 += aw * inv;
-                    p2 += aw * inv * inv;
-                }
         const double a_floor = anchor ? p.anchor->floor : 0, a_scale = anchor ? p.anchor->scale : 0;
         const double a_shift = anchor ? p.anchor->shift : 0;
-        valid = valid && a_floor > 0;
-        double sigma = 0;
-        if (valid) {
-            const double mean = p1 / sum_alpha;
-            sigma = std::sqrt(std::max(std::max(p2 / sum_alpha - mean * mean, 0.0), 1e-20));
-            ref.finals[slots::kFloor] = a_floor;
-        }
-        ref.finals[slots::kValid] = valid ? 1 : 0;
-        ref.finals[slots::kModel] = anchor ? p.anchor->model : 0;
-        ref.finals[slots::kScale] = a_scale;
-        ref.finals[slots::kShift] = a_shift;
-        ref.finals[slots::kSigmaP] = sigma;
-        ref.finals[slots::kInvNorm] = valid ? 1.0 / sum_alpha : 0;
-        ref.finals[slots::kSumAlpha] = sum_alpha;
-        ref.finals[slots::kCount] = count;
-        ref.finals[slots::kMeanExpectedDepth] = mean_e;
-
-        const double fl = ref.finals[slots::kFloor], inv_norm = ref.finals[slots::kInvNorm];
-        const double inv_sigma = valid && sigma > 0 ? 1.0 / (k::kDepthLossResidualScale * sigma) : 0;
-        const double p_max = 1.0 / fl, half_step = 0.5 * std::max(p.prior_quantization_step, 0.f) * std::abs(a_scale);
+        const double half_step = 0.5 * std::max(p.prior_quantization_step, 0.f) * std::abs(a_scale);
         const int model = anchor ? p.anchor->model : 0;
+        const bool metric = anchor && p.anchor->metric;
         struct S {
             bool ok = false;
-            double alpha = 0, wa = 0, e = 0, p = 0, d = 0, delta = 0;
+            double alpha = 0, wa = 0, e = 0, p = 0, d = 0, fit = 0, delta = 0;
         };
         const auto sample = [&](const size_t i) {
             S s;
-            if (!active(i) || pixel_weight(i) == 0)
+            if (!(a_floor > 0) || !active(i) || pixel_weight(i) == 0)
+                return s;
+            s.fit = a_scale * in.target[i] + a_shift;
+            if (!(s.fit > 0) || !finite(s.fit))
                 return s;
             s.alpha = in.alpha[i];
             s.wa = in.alpha[i] * pixel_weight(i);
-            s.e = expected(i);
-            s.p = 1.0 / (s.e + fl);
-            const double fit = a_scale * in.target[i] + a_shift;
-            if (!(fit > 0))
-                return s;
+            s.e = std::max(double(in.depth[i]), 0.0) / in.alpha[i];
+            s.p = 1.0 / (s.e + a_floor);
             if (model == 0) {
-                s.d = std::min(fit, p_max);
+                s.d = std::min(s.fit, 1.0 / a_floor);
                 s.delta = half_step;
             } else {
-                s.d = 1.0 / (fit + fl);
+                s.d = 1.0 / (s.fit + a_floor);
                 s.delta = half_step * s.d * s.d;
             }
             s.ok = true;
             return s;
         };
+        DepthRef ref;
+        double sum_alpha = 0, count = 0, mean_e = 0, mean_p = 0, mean_d = 0, mean_floor = 0;
+        for (size_t i = 0; i < n; ++i)
+            if (const S s = sample(i); s.ok) {
+                sum_alpha += s.wa;
+                count += 1;
+                mean_e += s.wa * s.e;
+                mean_p += s.wa * s.p;
+                mean_d += s.wa * s.d;
+                mean_floor += s.wa * (metric ? (k::kDepthLossMetricSigmaAbs + k::kDepthLossMetricSigmaRel * s.fit) * s.d * s.d : s.delta);
+            }
+        const bool valid = sum_alpha > 0;
+        double sigma = 0;
+        if (valid) {
+            for (double* const mean : {&mean_e, &mean_p, &mean_d, &mean_floor})
+                *mean /= sum_alpha;
+            double var_p = 0, var_d = 0;
+            for (size_t i = 0; i < n; ++i)
+                if (const S s = sample(i); s.ok) {
+                    var_p += s.wa * (s.p - mean_p) * (s.p - mean_p) / sum_alpha;
+                    var_d += s.wa * (s.d - mean_d) * (s.d - mean_d) / sum_alpha;
+                }
+            const double noise = metric ? mean_floor : std::max(mean_floor, k::kDepthLossMinRelSigma * mean_p);
+            const double fraction = k::kDepthLossTargetSigmaFraction;
+            sigma = std::sqrt(std::max({var_p, fraction * fraction * var_d, noise * noise, 1e-20}));
+        }
+        ref.finals[slots::kValid] = valid ? 1 : 0;
+        ref.finals[slots::kModel] = model;
+        ref.finals[slots::kScale] = a_scale;
+        ref.finals[slots::kShift] = a_shift;
+        ref.finals[slots::kFloor] = valid ? a_floor : 1e-8;
+        ref.finals[slots::kSigmaP] = sigma;
+        ref.finals[slots::kInvNorm] = valid ? 1.0 / sum_alpha : 0;
+        ref.finals[slots::kSumAlpha] = sum_alpha;
+        ref.finals[slots::kCount] = count;
+        ref.finals[slots::kMeanExpectedDepth] = mean_e;
+        ref.finals[slots::kMeanP] = mean_p;
+        ref.finals[slots::kMeanD] = mean_d;
+        ref.finals[slots::kSigmaFloor] = mean_floor;
+
+        const double inv_norm = ref.finals[slots::kInvNorm];
+        const double inv_sigma = valid ? 1.0 / (k::kDepthLossResidualScale * sigma) : 0;
         const auto rho = [](const double x) { return 0.5 * x * x / (1 + x * x); };
         const auto psi = [](const double x) { return x / ((1 + x * x) * (1 + x * x)); };
         const auto deadband = [](const double r, const double delta) {
@@ -907,9 +1088,14 @@ namespace {
         anchor.scale = 1.1f;
         anchor.shift = 0.05f;
         anchor.floor = 0.01f;
-        const std::tuple<int, float, bool> cases[] = {{0, 0.f, true}, {0, 1.f / 255.f, false}, {1, 1.f / 255.f, true}};
-        for (const auto& [model, step, weighted] : cases) {
+        const std::tuple<int, float, bool, bool> cases[] = {
+            {0, 0.f, true, false},
+            {0, 1.f / 255.f, false, false},
+            {1, 1.f / 255.f, true, false},
+            {1, 0.f, true, true}};
+        for (const auto& [model, step, weighted, metric] : cases) {
             anchor.model = model;
+            anchor.metric = metric;
             const ops::DepthParams params{0.5f, 0.25f, step, &anchor};
             Tensor gd = Tensor::full(plane, 3.f, Device::GPU), ga = Tensor::full(plane, 3.f, Device::GPU);
             Tensor loss = Tensor::zeros({1}, Device::GPU);
@@ -917,7 +1103,7 @@ namespace {
             table_->geometry->depth(upload(in.depth, plane), upload(in.alpha, plane), upload(in.target, plane),
                                     weighted ? upload(in.weight, plane) : Tensor{}, gd, ga, loss, partials, params);
             const DepthRef ref = depth_reference(in, weighted, params);
-            const std::string tag = std::format("model={} step={} weighted={}", model, step, weighted);
+            const std::string tag = std::format("model={} step={} weighted={} metric={}", model, step, weighted, metric);
             expect_finals(download(partials), ref.finals.data(), ref.finals.size(), "depth finals " + tag);
             expect_value(download(loss)[0], ref.loss, 2e-5, "depth loss " + tag);
             expect_field(download(gd), ref.grad_depth, 1e-12, 1e-4, "depth grad_depth " + tag);
@@ -1033,6 +1219,9 @@ namespace {
             e = std::max(double(in.depth[i]), 0.0) / a;
             return e >= 1e-6;
         };
+        const auto pixel_weight = [&](const size_t i) {
+            return !weighted ? 1.0 : (in.weight[i] > 0 ? double(in.weight[i]) : 0.0);
+        };
         struct S {
             bool active = false;
             double alpha = 0, sign = 0, raw_norm = 0, cos = 0, aw = 0, render_norm = 0;
@@ -1045,16 +1234,16 @@ namespace {
                 return s;
             const size_t i = static_cast<size_t>(y) * W + x;
             double ec, ac;
-            if (!expected(i, ec, ac))
+            if (pixel_weight(i) == 0 || !expected(i, ec, ac))
                 return s;
             const size_t nb[4] = {i + 1, i - 1, i + W, i - W};
             for (int q = 0; q < 4; ++q)
-                if (!expected(nb[q], s.e[q], s.a[q]) || std::abs(s.e[q] - ec) > k::kNormalConsistencyMaxRelDepthJump * ec)
+                if (pixel_weight(nb[q]) == 0 || !expected(nb[q], s.e[q], s.a[q]) || std::abs(s.e[q] - ec) > k::kNormalConsistencyMaxRelDepthJump * ec)
                     return s;
             s.tx = s.e[0] * ray(x + 1, y) - s.e[1] * ray(x - 1, y);
             s.ty = s.e[2] * ray(x, y + 1) - s.e[3] * ray(x, y - 1);
             const Vec3 raw = cross(s.tx, s.ty);
-            if (dot(raw, raw) < 1e-24)
+            if (dot(raw, raw) < 1e-36 || dot(raw, raw) < 1e-6 * dot(s.tx, s.tx) * dot(s.ty, s.ty))
                 return s;
             s.sign = dot(raw, ray(x, y)) > 0 ? -1.0 : 1.0;
             s.raw_norm = norm(raw);
@@ -1067,7 +1256,7 @@ namespace {
             s.hat = (1 / other_norm) * other;
             s.render_norm = other_norm;
             s.cos = dot(s.nd, s.hat);
-            s.aw = s.alpha * (!weighted ? 1.0 : (in.weight[i] > 0 ? double(in.weight[i]) : 0.0));
+            s.aw = s.alpha * pixel_weight(i);
             s.active = s.aw != 0;
             return s;
         };

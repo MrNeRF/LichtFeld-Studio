@@ -725,7 +725,21 @@ namespace lfs::mcp {
         }
 
         const char* const bind_address = config.expose_network ? "0.0.0.0" : "127.0.0.1";
-        if (!http_server_->bind_to_port(bind_address, config.port)) {
+        int bound_port = config.port;
+        bool bound = http_server_->bind_to_port(bind_address, bound_port);
+        if (!bound && config.allow_port_fallback) {
+            constexpr int kMaxFallbackOffset = 16;
+            const int max_port = std::min(65535, config.port + kMaxFallbackOffset);
+            for (int candidate = config.port + 1; candidate <= max_port; ++candidate) {
+                http_server_->stop();
+                if (http_server_->bind_to_port(bind_address, candidate)) {
+                    bound_port = candidate;
+                    bound = true;
+                    break;
+                }
+            }
+        }
+        if (!bound) {
             // A failed bind decommissions cpp-httplib until stop() resets it.
             http_server_->stop();
             last_announced_listener_url_.clear();
@@ -746,8 +760,15 @@ namespace lfs::mcp {
             });
             return false;
         }
+        request_config_.port = bound_port;
+        auto bound_endpoints = networkEndpoints(config.expose_network, bound_port);
+        {
+            std::lock_guard status_lock(status_mutex_);
+            status_.port = bound_port;
+            status_.endpoints = std::move(bound_endpoints);
+        }
 
-        const auto listener_url = std::format("http://{}:{}/mcp", bind_address, config.port);
+        const auto listener_url = std::format("http://{}:{}/mcp", bind_address, bound_port);
         const bool announce_listener = listener_url != last_announced_listener_url_;
         if (announce_listener)
             LOG_INFO("MCP HTTP server listening on {}", listener_url);
@@ -830,13 +851,14 @@ namespace lfs::mcp {
             .expose_network = config.expose_network,
             .port = config.port,
             .request_logging = request_logging,
+            .allow_port_fallback = config.allow_port_fallback,
         };
         has_applied_config_ = true;
         appendSessionLog({
             {"event", "state"},
             {"state", "started"},
             {"address", bind_address},
-            {"port", config.port},
+            {"port", bound_port},
         });
 
         return true;
@@ -881,14 +903,18 @@ namespace lfs::mcp {
                 effective_enabled ? http_server_->is_running() : true;
             if (has_applied_config_ && applied_config_.enabled == effective_enabled &&
                 applied_config_.expose_network == config.expose_network &&
-                applied_config_.port == config.port && listener_healthy) {
-                auto endpoints = networkEndpoints(config.expose_network, config.port);
+                applied_config_.port == config.port &&
+                applied_config_.allow_port_fallback == config.allow_port_fallback &&
+                listener_healthy) {
+                const int active_port = effective_enabled ? request_config_.port : config.port;
+                auto endpoints = networkEndpoints(config.expose_network, active_port);
                 {
                     std::lock_guard status_lock(status_mutex_);
                     status_.enabled = effective_enabled;
                     status_.running = effective_enabled;
                     status_.phase = effective_enabled ? McpHttpPhase::Running
                                                       : McpHttpPhase::Disabled;
+                    status_.port = active_port;
                     status_.request_logging = effective_logging;
                     status_.endpoints = std::move(endpoints);
                 }

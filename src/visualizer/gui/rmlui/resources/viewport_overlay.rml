@@ -22,12 +22,13 @@
     </div>
     <div id="comparison-name-left" class="comparison-name hidden"></div>
     <div id="comparison-name-right" class="comparison-name hidden"></div>
-    <div id="split-divider-overlay" class="viewport-split-divider hidden"></div>
     <div id="empty-state-hint" class="empty-state-hint hidden" data-class-hidden="!show_empty_state">
-        <img class="empty-state-icon" src="../icon/archive.png" />
-        <div class="empty-state-title">{{empty_state_title}}</div>
-        <div class="empty-state-subtitle">{{empty_state_subtitle}}</div>
-        <div class="empty-state-import">{{empty_state_import_hint}}</div>
+        <div class="empty-state-body">
+            <img class="empty-state-icon" src="../icon/archive.png" />
+            <div class="empty-state-title">{{empty_state_title}}</div>
+            <div class="empty-state-subtitle">{{empty_state_subtitle}}</div>
+            <div class="empty-state-import">{{empty_state_import_hint}}</div>
+        </div>
     </div>
     <div id="project-drop-overlay" class="project-drop-overlay hidden">
         <div class="project-drop-card">
@@ -37,8 +38,29 @@
         </div>
     </div>
 
+    <div id="ply-source-transport" class="hidden">
+        <button id="ply-source-first" class="transport-btn" data-tooltip="sequencer.source_first"><img class="transport-icon" src="../icon/sequencer/skip-back.png" /></button>
+        <button id="ply-source-previous" class="transport-btn" data-tooltip="sequencer.source_previous"><img class="transport-icon" src="../icon/sequencer/step-back.png" /></button>
+        <button id="ply-source-play" class="transport-btn" data-tooltip="tooltip.seq_play">
+            <img id="ply-source-play-icon" class="transport-icon" src="../icon/sequencer/play.png" />
+        </button>
+        <button id="ply-source-next" class="transport-btn" data-tooltip="sequencer.source_next"><img class="transport-icon" src="../icon/sequencer/step-forward.png" /></button>
+        <button id="ply-source-last" class="transport-btn" data-tooltip="sequencer.source_last"><img class="transport-icon" src="../icon/sequencer/skip-forward.png" /></button>
+        <input id="ply-source-frame" type="range" min="0" max="1" step="1" value="0" />
+        <div class="ply-transport-field">
+            <input id="ply-source-frame-number" type="text" data-tooltip="sequencer.source_frame_number" />
+            <span id="ply-source-frame-total" />
+        </div>
+        <button id="ply-source-reverse" class="transport-btn" aria-pressed="false" data-tooltip="sequencer.source_reverse"><img class="transport-icon" src="../icon/sequencer/rotate-ccw.png" /></button>
+        <button id="ply-source-repeat" class="transport-btn"><img class="transport-icon" src="../icon/sequencer/loop.png" /></button>
+        <div class="ply-transport-field">
+            <input id="ply-source-fps" type="text" data-tooltip="sequencer.source_sampling_fps" />
+            <span>@tr:status.fps</span>
+        </div>
+    </div>
+
     <div id="view-toolbar-root" class="panel-toolbar-root">
-        <div id="view-utility-toolbar" class="toolbar-container toolbar-vertical">
+        <div id="view-utility-toolbar" class="toolbar-container toolbar-vertical" data-class-hidden="show_model_alignment_toolbar">
             <div id="view-utility-toolbar-handle" class="toolbar-drag-handle"
                  title="@tr:preferences.viewport_toolbar_drag">
                 <span class="toolbar-drag-line"></span>
@@ -130,7 +152,7 @@
             </div>
         </div>
 
-        <div class="toolbar-hcenter toolbar-layer-primary" data-class-align-active="show_align_toolbar" data-class-scale-distance-active="show_scale_distance_toolbar">
+        <div class="toolbar-hcenter toolbar-layer-primary" data-class-align-active="show_align_toolbar" data-class-model-align-active="show_model_alignment_toolbar" data-class-scale-distance-active="show_scale_distance_toolbar">
             <div id="primary-transform-toolbar" class="toolbar-container hidden"
                  data-class-hidden="!show_transform_toolbar">
                 <div class="icon-btn"
@@ -160,19 +182,21 @@
                 </div>
             </div>
             <div id="primary-align-toolbar" class="toolbar-container align-toolbar hidden"
-                 data-class-hidden="!show_align_toolbar">
-                <div class="icon-btn"
-                     data-for="button : align_action_buttons"
-                     data-attr-id="button.button_id"
-                     data-class-selected="button.selected"
-                     data-class-has-label="button.label != ''"
-                     data-attr-data-action="button.action_id"
-                     data-attr-title="button.tooltip_text"
-                     data-attrif-disabled="!button.enabled"
-                     data-class-disabled="!button.enabled"
-                     data-event-click="toolbar_action(button.action, button.value)">
-                    <img data-attr-src="button.icon_src" />
-                    <span class="align-button-label" data-if="button.label != ''">{{button.label}}</span>
+                 data-class-hidden="!show_align_toolbar" data-class-ground-align-toolbar="!show_model_alignment_toolbar">
+                <div class="align-action-item" data-for="button : align_action_buttons">
+                    <div class="toolbar-separator hidden" data-class-hidden="!button.separator_before"></div>
+                    <div class="icon-btn"
+                         data-attr-id="button.button_id"
+                         data-class-selected="button.selected"
+                         data-class-has-label="button.label != ''"
+                         data-attr-data-action="button.action_id"
+                         data-attr-title="button.tooltip_text"
+                         data-attrif-disabled="!button.enabled"
+                         data-class-disabled="!button.enabled"
+                         data-event-click="toolbar_action(button.action, button.value)">
+                        <img data-if="button.icon_src != ''" data-attr-src="button.icon_src" />
+                        <span class="align-button-label" data-if="button.label != ''">{{button.label}}</span>
+                    </div>
                 </div>
             </div>
             <div id="primary-scale-distance-toolbar" class="toolbar-container scale-distance-toolbar hidden"
@@ -284,7 +308,7 @@
                                step="0.01"
                                data-value="cropbox_lr_scale"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_lr_scale}}</span>
+                        <span class="slider-value">{{cropbox_lr_scale_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -299,7 +323,7 @@
                                step="0.01"
                                data-value="cropbox_loss_weight"
                                data-attrif-disabled="!crop_roi_params_available" />
-                        <span class="slider-value">{{cropbox_loss_weight}}</span>
+                        <span class="slider-value">{{cropbox_loss_weight_percent}}</span>
                     </div>
                 </div>
                 <div class="setting-row crop-roi-setting-row"
@@ -496,11 +520,7 @@
                  data-if="selection_depth_mode_active"
                  data-tooltip="tooltip.selection_depth_range">
                 <div class="depth-axis-group depth-axis-group-nf">
-                <!-- Keep the chip first in the centered Near/Far group at every width.
-                     As a direct child of the wrapping row, it would take a separate line
-                     before the flex-basis:100% group, with the pinned sync toggle beside it.
-                     Keep the chip in flow, not pinned to the row's left edge. -->
-                <div class="viewport-transform-axis viewport-selection-depth-axis depth-axis-near" data-tooltip="tooltip.selection_depth_near">
+                <div class="viewport-transform-axis viewport-selection-depth-axis depth-axis-near viewport-selection-depth-near" data-tooltip="tooltip.selection_depth_near">
                     <span class="viewport-transform-axis-label">{{ui_near_label}}</span>
                     <input type="range"
                            id="selection-depth-near-slider"
@@ -509,7 +529,8 @@
                            max="1000"
                            data-attr-min="selection_depth_near_slider_min"
                            data-attr-max="selection_depth_near_slider_max"
-                           step="0.05"
+                           data-attr-step="selection_depth_near_slider_step"
+                           step="1"
                            data-value="selection_depth_near_value"
                            data-attrif-disabled="!selection_has_scene" />
                     <input type="text"
@@ -518,7 +539,7 @@
                            data-value="selection_depth_near_str"
                            data-attrif-disabled="!selection_has_scene" />
                 </div>
-                <div class="viewport-transform-axis viewport-selection-depth-axis depth-axis-far" data-tooltip="tooltip.selection_depth_far">
+                <div class="viewport-transform-axis viewport-selection-depth-axis depth-axis-far viewport-selection-depth-far" data-tooltip="tooltip.selection_depth_far">
                     <span class="viewport-transform-axis-label">{{ui_far_label}}</span>
                     <input type="range"
                            id="selection-depth-far-slider"
@@ -527,7 +548,8 @@
                            max="1000"
                            data-attr-min="selection_depth_far_slider_min"
                            data-attr-max="selection_depth_far_slider_max"
-                           step="0.05"
+                           data-attr-step="selection_depth_far_slider_step"
+                           step="1"
                            data-value="selection_depth_far_value"
                            data-attrif-disabled="!selection_has_scene" />
                     <input type="text"
@@ -592,7 +614,6 @@
                            data-value="selection_depth_offset_y_str"
                            data-attrif-disabled="!selection_has_scene" />
                 </div>
-                </div>
                 <button class="icon-btn viewport-transform-action viewport-selection-viz-action"
                         data-attr-title="selection_viz_mode_label"
                         data-tooltip="tooltip.selection_viz_mode"
@@ -600,6 +621,7 @@
                         data-event-click="selection_action('cycle_viz')">
                     <img data-attr-src="selection_viz_mode_icon" />
                 </button>
+                </div>
             </div>
         </div>
     </div>
@@ -688,6 +710,9 @@
                         <option value="normal">@tr:ui.normal</option>
                         <option value="depth">@tr:ui.depth</option>
                         <option value="loss">@tr:status.loss</option>
+                    </select>
+                    <select id="gt-compare-view-select"
+                            class="viewport-depth-mode-select viewport-gt-compare-view-select hidden">
                     </select>
                     <button class="icon-btn viewport-gt-compare-actual-size"
                             data-class-selected="gt_compare_actual_size_active"
@@ -1254,7 +1279,8 @@
                 <span class="viewport-transfer-detail" data-if="job.detail != ''">{{job.detail}}</span>
                 <span class="status-error" data-if="job.reason != ''">{{job.reason}}</span>
                 <div class="viewport-transfer-actions">
-                    <button class="btn btn--secondary" data-if="job.can_pause" data-event-click="gallery_transfer_action('pause', job.id)">{{gallery_transfer_pause_label}}</button>
+                    <button class="btn btn--primary" data-if="job.can_open" data-event-click="gallery_transfer_action('open', job.id)">{{gallery_transfer_open_label}}</button>
+                    <button class="btn btn--secondary" data-if="job.can_pause" data-event-click="gallery_transfer_action('pause', job.id)">{{job.pause_label}}</button>
                     <button class="btn btn--success" data-if="job.can_resume" data-event-click="gallery_transfer_action('resume', job.id)">{{job.action_label}}</button>
                     <button class="btn btn--secondary" data-if="job.can_cancel" data-event-click="gallery_transfer_action('cancel', job.id)">{{gallery_transfer_cancel_label}}</button>
                 </div>
@@ -1266,6 +1292,23 @@
         <span class="viewport-transfer-detail" data-class-status-error="gallery_transfer_message_error" data-if="gallery_transfer_message != ''">{{gallery_transfer_message}}</span>
     </div>
 
+    <div id="slam-status-overlay"
+         class="viewport-status-overlay viewport-status-overlay--passive hidden"
+         data-class-hidden="!show_slam_overlay">
+        <div class="viewport-status-panel">
+            <span class="viewport-status-title">{{ slam_title }}</span>
+            <div class="viewport-status-progress">
+                <progress max="1" data-attr-value="slam_progress_value"></progress>
+                <span class="progress__text">{{ slam_progress_pct }}</span>
+            </div>
+            <span class="viewport-status-stage" data-if="show_slam_stage">{{ slam_stage }}</span>
+            <span class="viewport-status-stage text-disabled">{{ slam_elapsed_text }}</span>
+            <div class="viewport-status-actions">
+                <button class="btn btn--secondary"
+                        data-event-click="overlay_action('cancel_slam')">{{ slam_cancel_label }}</button>
+            </div>
+        </div>
+    </div>
     </div>
 </body>
 </rml>

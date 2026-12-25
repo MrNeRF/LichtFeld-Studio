@@ -3,6 +3,7 @@
 #include "core/logger.hpp"
 #include "core/tensor_backend.hpp"
 #include "cuda/sharpness_score.cuh"
+#include "io/video/cube_lut.cuh"
 #include "media/media_backends.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
@@ -51,8 +52,8 @@ namespace lfs::io {
                   out_height(s.output_height),
                   rotation(s.rotation) {
                 const bool using_hw_decode = s.hardware_decode;
-                const bool needs_scale = s.needs_scale;
-                const bool convert_hdr_to_sdr = s.hdr_to_sdr;
+                // The LUT conversion resizes in the same pass; the plain CUDA conversion does not.
+                const bool gpu_converts_to_output = !s.hdr_to_sdr && (s.color_lut || !s.needs_scale);
                 const int estimated_total = s.estimated_frames;
                 std::size_t cuda_free_bytes = 0;
                 std::size_t cuda_total_bytes = 0;
@@ -67,8 +68,7 @@ namespace lfs::io {
                     const std::size_t headroom = std::max(
                         MIN_CUDA_MEMORY_HEADROOM, cuda_total_bytes / 10);
                     const std::size_t auxiliary_frame_count =
-                        using_hw_decode && !needs_scale &&
-                                !convert_hdr_to_sdr
+                        using_hw_decode && gpu_converts_to_output
                             ? (rotation == 0 ? 1 : 2)
                             : 0;
                     const std::size_t auxiliary_bytes =
@@ -114,11 +114,9 @@ namespace lfs::io {
                         "falling back to CPU");
                 }
 
-                if (using_hw_decode && gpu_batch_buffer && !needs_scale) {
-                    const std::size_t src_frame_size =
-                        static_cast<std::size_t>(src_width) * src_height * 3;
+                if (using_hw_decode && gpu_batch_buffer && gpu_converts_to_output) {
                     const cudaError_t allocation_result =
-                        cudaMalloc(&gpu_rgb_buffer, src_frame_size);
+                        cudaMalloc(&gpu_rgb_buffer, frame_size);
                     if (allocation_result != cudaSuccess) {
                         LOG_WARN("Failed to allocate CUDA RGB buffer: {}",
                                  cudaGetErrorString(allocation_result));
@@ -126,9 +124,7 @@ namespace lfs::io {
                     }
                 }
 
-                if (using_hw_decode && gpu_batch_buffer && gpu_rgb_buffer &&
-                    !needs_scale && !convert_hdr_to_sdr &&
-                    rotation != 0) {
+                if (gpu_rgb_buffer && rotation != 0) {
                     const cudaError_t allocation_result =
                         cudaMalloc(&gpu_rotated_buffer, frame_size);
                     if (allocation_result != cudaSuccess) {
@@ -160,6 +156,12 @@ namespace lfs::io {
                                                src_width, src_height, frame.row_stride[0], frame.row_stride[1],
                                                frame.layout == media::detail::CudaVideoLayout::P010, frame.color);
                 requireCudaSuccess(cudaGetLastError(), "CUDA video-to-RGB conversion failed");
+            }
+            void convertHardwareWithLut(const media::detail::CudaDecodeContext& decoder,
+                                        const video::YuvSurface& surface,
+                                        const video::CubeLut& lut) override {
+                handoff = std::make_unique<video::CudaFrameHandoff>(decoder);
+                video::yuvToRgbLutCuda(surface, &lut, gpu_rgb_buffer, out_width, out_height, nullptr);
             }
             std::optional<double> scoreHardware(SharpnessAlgorithm algorithm) override {
                 return scorer.scoreDevice(gpu_rgb_buffer, out_width, out_height, algorithm);

@@ -19,6 +19,13 @@ namespace lfs::vis::gui {
         constexpr float CENTER_HIT_RADIUS_PX = 12.0f;
         constexpr float PLANE_NEAR_PX = 24.0f;
         constexpr float PLANE_FAR_PX = 48.0f;
+        // A plane handle seen edge-on collapses onto the axis line it shares, where it would
+        // take that axis handle's clicks. Below this projected thickness the handle is off.
+        constexpr float PLANE_MIN_PROJECTED_THICKNESS_PX = 2.0f;
+        constexpr float PLANE_MIN_PROJECTED_AREA_PX2 =
+            PLANE_MIN_PROJECTED_THICKNESS_PX * (PLANE_FAR_PX - PLANE_NEAR_PX);
+        // An axis pointing at the viewer has no screen direction to drag along.
+        constexpr float AXIS_MIN_PROJECTED_LENGTH_PX = 2.0f;
         constexpr float SCALE_DRAG_PIXELS = 96.0f;
         constexpr float MIN_SCALE_FACTOR = 0.01f;
         constexpr float DELTA_EPSILON = 0.000001f;
@@ -154,6 +161,14 @@ namespace lfs::vis::gui {
             return lengthSquared(p - (a + ab * t));
         }
 
+        // Half the cross product of the diagonals. Differences of nearby corners keep it exact
+        // where the shoelace sum over absolute screen coordinates cancels.
+        [[nodiscard]] float quadArea(const std::array<glm::vec2, 4>& quad) {
+            const glm::vec2 d0 = quad[2] - quad[0];
+            const glm::vec2 d1 = quad[3] - quad[1];
+            return 0.5f * std::abs(d0.x * d1.y - d0.y * d1.x);
+        }
+
         [[nodiscard]] bool pointInConvexQuad(const glm::vec2& p, const std::array<glm::vec2, 4>& quad) {
             float sign = 0.0f;
             for (int i = 0; i < 4; ++i) {
@@ -251,6 +266,10 @@ namespace lfs::vis::gui {
                 projected[i].plane = planes[i];
                 projected[i].quad = planeQuad(config, view_projection, axes, planes[i], world_per_pixel,
                                               projected[i].valid);
+                // One validity for drawing and hit-testing: a collapsed plane is neither shown nor hit.
+                const float area = quadArea(projected[i].quad);
+                projected[i].valid = projected[i].valid && std::isfinite(area) &&
+                                     area >= PLANE_MIN_PROJECTED_AREA_PX2;
             }
             return projected;
         }
@@ -277,6 +296,9 @@ namespace lfs::vis::gui {
                 projected[i].axis = axes[i];
                 projected[i].valid = axisSegment(config, view_projection, axes[i], world_per_pixel,
                                                  projected[i].start, projected[i].end);
+                const float length = glm::length(projected[i].end - projected[i].start);
+                projected[i].valid = projected[i].valid && std::isfinite(length) &&
+                                     length >= AXIS_MIN_PROJECTED_LENGTH_PX;
             }
             return projected;
         }

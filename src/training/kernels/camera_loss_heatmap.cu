@@ -5,45 +5,56 @@
 #include "core/cuda_error.hpp"
 
 #include "kernel_stream.hpp"
+#include <cmath>
 
 namespace lfs::training::kernels {
 
     namespace {
-        __global__ void update_camera_loss_heatmap_kernel(
-            const float* __restrict__ loss_scalar,
-            const int camera_slot,
-            const float ema_alpha,
-            float* __restrict__ latest_losses,
-            float* __restrict__ ema_losses,
-            const std::size_t slot_count) {
+        __global__ void update_camera_loss_kernel(
+            const float* __restrict__ total_loss,
+            const float* __restrict__ image_loss,
+            const float* __restrict__ mask_penalty,
+            CameraLossRecord* __restrict__ record,
+            const CameraLossAlphas alphas) {
+            const auto follow = [](const float average, const float alpha, const float loss) {
+                return average + alpha * (loss - average);
+            };
 
-            if (camera_slot < 0 || static_cast<std::size_t>(camera_slot) >= slot_count) {
-                return;
+            CameraLossRecord entry = *record;
+            const float total = *total_loss;
+            entry.latest_loss = total;
+            entry.ema_loss = entry.ema_loss >= 0.0f ? follow(entry.ema_loss, alphas.ema, total) : total;
+
+            if (image_loss != nullptr) {
+                const float loss = mask_penalty != nullptr ? *image_loss - *mask_penalty : *image_loss;
+                if (isfinite(loss) && loss >= 0.0f) {
+                    CameraLossSample& trend = entry.photometric;
+                    const bool visited = trend.visit_count > 0u;
+                    trend.ema_fast = visited ? follow(trend.ema_fast, alphas.fast, loss) : loss;
+                    trend.ema_slow = visited ? follow(trend.ema_slow, alphas.slow, loss) : loss;
+                    ++trend.visit_count;
+                }
             }
-
-            const float loss = loss_scalar[0];
-            latest_losses[camera_slot] = loss;
-
-            const float prev = ema_losses[camera_slot];
-            ema_losses[camera_slot] = prev >= 0.0f
-                                          ? prev + ema_alpha * (loss - prev)
-                                          : loss;
+            *record = entry;
         }
     } // namespace
 
-    void launch_update_camera_loss_heatmap(
-        const float* loss_scalar,
-        const int camera_slot,
-        const float ema_alpha,
-        float* latest_losses,
-        float* ema_losses,
-        const std::size_t slot_count,
-        cudaStream_t stream) {
+    void launch_update_camera_loss(
+        const float* const total_loss,
+        const float* const image_loss,
+        const float* const mask_penalty,
+        CameraLossRecord* const record,
+        cudaStream_t stream,
+        const CameraLossAlphas alphas) {
         stream = resolve_stream(stream);
-
-        update_camera_loss_heatmap_kernel<<<1, 1, 0, stream>>>(
-            loss_scalar, camera_slot, ema_alpha, latest_losses, ema_losses, slot_count);
+        update_camera_loss_kernel<<<1, 1, 0, stream>>>(total_loss, image_loss, mask_penalty, record, alphas);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.heatmap.update_camera_loss");
+    }
+
+    void reset_camera_loss_trends(CameraLossRecord* const records, const std::size_t count, cudaStream_t stream) {
+        // A visit count of 0 marks the trend as unused.
+        LFS_CUDA_CHECK(cudaMemset2DAsync(&records->photometric, sizeof(CameraLossRecord), 0,
+                                         sizeof(CameraLossSample), count, resolve_stream(stream)));
     }
 
 } // namespace lfs::training::kernels

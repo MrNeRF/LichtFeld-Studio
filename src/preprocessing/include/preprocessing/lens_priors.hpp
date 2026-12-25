@@ -52,7 +52,7 @@ namespace lfs::preprocessing {
         std::vector<float> mask;    // [size * size], >= 0.5 where the estimate is valid
     };
 
-    using LensFaceInference = std::function<LensFaceOutputs(const std::vector<float>& face_rgb, int size)>;
+    using LensFaceInference = std::function<LensFaceOutputs(const std::vector<float>& face_rgb, const LensFace& face)>;
 
     struct LensPriors {
         int width = 0;

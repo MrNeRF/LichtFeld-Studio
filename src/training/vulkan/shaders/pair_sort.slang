@@ -23,6 +23,8 @@ uint4 ballotMatch(uint digit) {
 #define PAIR_SORT_MATCH(value) WaveMatch(value)
 #endif
 
+#include "../../../core/include/core/gpu_address.slangh"
+
 static const uint kWorkers = PAIR_SORT_SUBGROUP_MATCH != 0 ? 128 : 32;
 static const uint kItemsPerWorker = PAIR_SORT_SUBGROUP_MATCH != 0 ? 16 : 64;
 static const uint kPartitionWidth = kWorkers * kItemsPerWorker;
@@ -30,6 +32,7 @@ static const uint kDigitCount = 256;
 static const uint kMaxSubgroups = PAIR_SORT_SUBGROUP_MATCH != 0 ? 4 : 16;
 
 [SpecializationConstant] const uint kStage = 0;
+[SpecializationConstant] const uint kKeyWidth = 32; // bits of a stored key: 16, 32 or 64
 
 struct SortParameters {
     uint64_t sourceKeys;
@@ -41,7 +44,7 @@ struct SortParameters {
     uint elementCount;
     uint partitionCount;
     uint bitOffset;
-    uint keyWidth;
+    uint reserved;
     uint significantBits;
     uint passCount;
     uint passIndex;
@@ -54,7 +57,12 @@ groupshared uint subgroupCounts[kMaxSubgroups * kDigitCount];
 groupshared uint subgroupTotals[kMaxSubgroups];
 groupshared uint chunkCarry;
 #if PAIR_SORT_SUBGROUP_MATCH
-groupshared uint sortedIndex[kPartitionWidth];
+// Only the scatter needs room for a partition, and only 64-bit keys have a high word.
+static const uint kSortedWidth = kStage == 3u ? kPartitionWidth : 1u;
+groupshared uint sortedKeys[kSortedWidth];
+groupshared uint sortedHighKeys[kKeyWidth == 64u ? kSortedWidth : 1u];
+groupshared uint sortedValues[kSortedWidth];
+groupshared uint2 digitTotals[4];
 void subgroupBarrier() {
     const uint scope = 3, semantics = 264;
     spirv_asm { OpControlBarrier $scope $scope $semantics; };
@@ -80,7 +88,9 @@ uint loadDigit(uint2 key, SortParameters parameters) {
 }
 
 uint2 loadKey(SortParameters parameters, uint index) {
-    if (parameters.keyWidth == 32u) {
+    if (kKeyWidth == 16u)
+        return uint2(elementAt<uint16_t>(parameters.sourceKeys, index)[0], 0u);
+    if (kKeyWidth == 32u) {
         Ptr<uint, Access.Read> keys = (Ptr<uint, Access.Read>)parameters.sourceKeys;
         return uint2(keys[index], 0u);
     }
@@ -89,42 +99,17 @@ uint2 loadKey(SortParameters parameters, uint index) {
 }
 
 void storeKey(SortParameters parameters, uint index, uint2 key) {
-    if (parameters.keyWidth == 32u) {
+    if (kKeyWidth == 16u) {
+        elementAt<uint16_t>(parameters.destinationKeys, index)[0] = uint16_t(key.x);
+        return;
+    }
+    if (kKeyWidth == 32u) {
         Ptr<uint, Access.ReadWrite> keys = (Ptr<uint, Access.ReadWrite>)parameters.destinationKeys;
         keys[index] = key.x;
         return;
     }
     Ptr<uint2, Access.ReadWrite> keys = (Ptr<uint2, Access.ReadWrite>)parameters.destinationKeys;
     keys[index] = key;
-}
-
-uint matchCount(uint4 matchMask) {
-    return countbits(matchMask.x) + countbits(matchMask.y) +
-           countbits(matchMask.z) + countbits(matchMask.w);
-}
-
-uint matchPrefix(uint4 matchMask, uint lane) {
-    const uint word = lane >> 5u;
-    const uint bit = lane & 31u;
-    uint result = 0u;
-    if (word > 0u) result += countbits(matchMask.x);
-    if (word > 1u) result += countbits(matchMask.y);
-    if (word > 2u) result += countbits(matchMask.z);
-    const uint bits = bit == 0u ? 0u : (1u << bit) - 1u;
-    if (word == 0u) result += countbits(matchMask.x & bits);
-    else if (word == 1u) result += countbits(matchMask.y & bits);
-    else if (word == 2u) result += countbits(matchMask.z & bits);
-    else result += countbits(matchMask.w & bits);
-    return result;
-}
-
-bool firstMatchingLane(uint4 matchMask, uint lane) {
-    uint first = 0u;
-    if (matchMask.x != 0u) first = firstbitlow(matchMask.x);
-    else if (matchMask.y != 0u) first = 32u + firstbitlow(matchMask.y);
-    else if (matchMask.z != 0u) first = 64u + firstbitlow(matchMask.z);
-    else first = 96u + firstbitlow(matchMask.w);
-    return lane == first;
 }
 
 [numthreads(kWorkers, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID,
@@ -152,20 +137,10 @@ bool firstMatchingLane(uint4 matchMask, uint lane) {
             for (uint digit = lane; digit < kDigitCount; digit += kWorkers)
                 localCounts[digit] = 0u;
             GroupMemoryBarrierWithGroupSync();
-            for (uint item = 0u; item < kItemsPerWorker; ++item) {
+            [unroll] for (uint item = 0u; item < kItemsPerWorker; ++item) {
                 const uint index = first + item * kWorkers + lane;
-                const bool valid = index < parameters.elementCount;
-                const uint digit = valid ? loadDigit(loadKey(parameters, index), parameters)
-                                         : kDigitCount;
-#if PAIR_SORT_SUBGROUP_MATCH
-                const uint4 matches = PAIR_SORT_MATCH(digit);
-                const uint subgroupLane = WaveGetLaneIndex();
-                if (valid && firstMatchingLane(matches, subgroupLane))
-                    InterlockedAdd(localCounts[digit], matchCount(matches));
-#else
-                if (valid)
-                    InterlockedAdd(localCounts[digit], 1u);
-#endif
+                if (index < parameters.elementCount)
+                    InterlockedAdd(localCounts[loadDigit(loadKey(parameters, index), parameters)], 1u);
             }
             GroupMemoryBarrierWithGroupSync();
             for (uint digit = lane; digit < kDigitCount; digit += kWorkers)
@@ -244,57 +219,70 @@ bool firstMatchingLane(uint4 matchMask, uint lane) {
         for (uint slot = lane; slot < 4 * kDigitCount; slot += kWorkers)
             subgroupCounts[slot] = 0;
         GroupMemoryBarrierWithGroupSync();
+        // Rank and digit of the lane's keys. The leader of equal digits counts them and hands its count to the others.
+        uint2 keys[kItemsPerWorker];
         uint ranks[kItemsPerWorker];
-        for (uint item = 0; item < kItemsPerWorker; ++item) {
-            uint localIndex = subgroup * 32 * kItemsPerWorker + item * 32 + subgroupLane;
-            uint index = partition * kPartitionWidth + localIndex;
-            bool valid = index < parameters.elementCount;
-            uint digit = valid ? loadDigit(loadKey(parameters,index),parameters) : 0;
-            uint4 matches = PAIR_SORT_MATCH(valid ? digit : 256);
-            uint rank = subgroupCounts[subgroup*kDigitCount+digit] + matchPrefix(matches,subgroupLane);
+        const uint source = partition * kPartitionWidth + subgroup * 32 * kItemsPerWorker + subgroupLane;
+        [unroll] for (uint item = 0; item < kItemsPerWorker; ++item) {
+            const uint index = source + item * 32;
+            const bool valid = index < parameters.elementCount;
+            keys[item] = valid ? loadKey(parameters, index) : uint2(0);
+            const uint digit = valid ? loadDigit(keys[item], parameters) : 0;
+            const uint4 matches = PAIR_SORT_MATCH(valid ? digit : 256);
+            const uint leader = firstbitlow(matches.x);
+            uint counted = 0;
+            if (valid && leader == subgroupLane) {
+                counted = subgroupCounts[subgroup * kDigitCount + digit];
+                subgroupCounts[subgroup * kDigitCount + digit] = counted + countbits(matches.x);
+            }
+            ranks[item] = (WaveReadLaneAt(counted, leader) + countbits(matches.x & ((1u << subgroupLane) - 1u))) | digit << 16;
             subgroupBarrier();
-            if (valid && firstMatchingLane(matches,subgroupLane))
-                subgroupCounts[subgroup*kDigitCount+digit] += matchCount(matches);
-            subgroupBarrier();
-            ranks[item] = rank;
         }
         GroupMemoryBarrierWithGroupSync();
-        uint carry = 0;
+        // Prefix sums over the digits: of this partition's keys, and of all keys, which `offsets` holds the totals of.
+        uint2 carry = uint2(0);
         for (uint chunk = 0; chunk < kDigitCount; chunk += kWorkers) {
-            uint digit = chunk + lane, amount = 0;
+            const uint digit = chunk + lane, slot = parameters.passIndex * kDigitCount + digit;
+            uint local = 0;
             for (uint wave = 0; wave < 4; ++wave) {
-                uint count = subgroupCounts[wave*kDigitCount+digit];
-                subgroupCounts[wave*kDigitCount+digit] = amount;
-                amount += count;
+                const uint count = subgroupCounts[wave * kDigitCount + digit];
+                subgroupCounts[wave * kDigitCount + digit] = local;
+                local += count;
             }
-            uint prefix = WavePrefixSum(amount), sum = WaveActiveSum(amount);
-            if (subgroupLane == 0) subgroupTotals[subgroup] = sum;
+            const uint2 amount = uint2(local, offsets[slot]);
+            uint2 prefix = carry + WavePrefixSum(amount);
+            const uint2 sum = WaveActiveSum(amount);
+            if (subgroupLane == 0)
+                digitTotals[subgroup] = sum;
             GroupMemoryBarrierWithGroupSync();
-            uint earlier = 0;
-            for (uint previous = 0; previous < subgroup; ++previous) earlier += subgroupTotals[previous];
-            roundPrefix[digit] = carry + earlier + prefix;
-            for (uint previous = 0; previous < 4; ++previous) carry += subgroupTotals[previous];
+            for (uint previous = 0; previous < 4; ++previous) {
+                carry += digitTotals[previous];
+                if (previous < subgroup)
+                    prefix += digitTotals[previous];
+            }
+            for (uint wave = 0; wave < 4; ++wave)
+                subgroupCounts[wave * kDigitCount + digit] += prefix.x;
+            // Where a digit's keys go, less their place in the sorted partition.
+            roundPrefix[digit] = prefix.y + counts[slot * parameters.partitionCount + partition] - prefix.x;
             GroupMemoryBarrierWithGroupSync();
         }
-        for (uint item = 0; item < kItemsPerWorker; ++item) {
-            uint localIndex = subgroup * 32 * kItemsPerWorker + item * 32 + subgroupLane;
-            uint index = partition * kPartitionWidth + localIndex;
+        [unroll] for (uint item = 0; item < kItemsPerWorker; ++item) {
+            const uint index = source + item * 32;
             if (index < parameters.elementCount) {
-                uint digit = loadDigit(loadKey(parameters,index),parameters);
-                uint rank = roundPrefix[digit] + subgroupCounts[subgroup*kDigitCount+digit] + ranks[item];
-                sortedIndex[rank] = localIndex;
+                const uint rank = subgroupCounts[subgroup * kDigitCount + (ranks[item] >> 16)] + (ranks[item] & 0xffffu);
+                sortedKeys[rank] = keys[item].x;
+                if (kKeyWidth == 64u)
+                    sortedHighKeys[rank] = keys[item].y;
+                sortedValues[rank] = valuesIn[index];
             }
         }
         GroupMemoryBarrierWithGroupSync();
-        uint validCount = min(kPartitionWidth, parameters.elementCount-partition*kPartitionWidth);
+        const uint validCount = min(kPartitionWidth, parameters.elementCount - partition * kPartitionWidth);
         for (uint localIndex = lane; localIndex < validCount; localIndex += kWorkers) {
-            uint sourceIndex = partition*kPartitionWidth + sortedIndex[localIndex];
-            uint2 key = loadKey(parameters,sourceIndex);
-            uint digit = loadDigit(key,parameters);
-            uint row = (parameters.passIndex*kDigitCount+digit)*parameters.partitionCount;
-            uint outIndex = offsets[parameters.passIndex*kDigitCount+digit]+counts[row+partition]+localIndex-roundPrefix[digit];
-            storeKey(parameters,outIndex,key);
-            valuesOut[outIndex] = valuesIn[sourceIndex];
+            const uint2 key = uint2(sortedKeys[localIndex], kKeyWidth == 64u ? sortedHighKeys[localIndex] : 0u);
+            const uint outIndex = roundPrefix[loadDigit(key, parameters)] + localIndex;
+            storeKey(parameters, outIndex, key);
+            valuesOut[outIndex] = sortedValues[localIndex];
         }
 #else
 

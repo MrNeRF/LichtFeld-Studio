@@ -49,7 +49,7 @@ namespace lfs::vis {
         ASSERT_TRUE(second->createFeature(VK_NULL_HANDLE, feature));
         LfsSceneUpscalerEvaluateV1 evaluation{.struct_size = sizeof(evaluation), .view = *view_a};
         EXPECT_TRUE(first->evaluate(evaluation));
-        first->releaseFeature(*view_a);
+        first->releaseViewIdentity(*view_a);
         evaluation.view = *view_b;
         EXPECT_TRUE(first->evaluate(evaluation));
         evaluation.view = *view_other;

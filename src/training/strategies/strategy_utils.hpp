@@ -7,13 +7,16 @@
 #include <optional>
 
 #include "core/parameters.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
+#include "core/tensor_execution.hpp"
 #include "lfs/training/screen_share.cuh"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 namespace lfs::training {
@@ -45,6 +48,12 @@ namespace lfs::training {
     // Initialize Gaussians (move to GPU, pre-allocate capacity, etc.)
     void initialize_gaussians(lfs::core::SplatData& splat_data, int max_cap = 0);
 
+    // Learning-rate factor of a parameter group: SchedulePolicy::lr_boost for opacity, scale, SH-rest and rotation, 1 for
+    // means and sh0.
+    [[nodiscard]] double fast_group_lr_boost(
+        const lfs::core::param::SchedulePolicy& schedule,
+        ParamType type);
+
     // Create optimizer for splat data
     std::unique_ptr<AdamOptimizer> create_optimizer(
         lfs::core::SplatData& splat_data,
@@ -65,10 +74,17 @@ namespace lfs::training {
     // subset; never a frozen or deleted row. None when they fit.
     [[nodiscard]] std::optional<lfs::core::Tensor> rows_over_cap(const lfs::core::SplatData& splat_data, int max_cap);
 
+    [[nodiscard]] double forecast_arena_bytes(const FastGSPhaseMemory& memory, size_t rows);
+    [[nodiscard]] double forecast_arena_bytes(const FastGSPhaseEnvelope& envelope, size_t rows);
+    [[nodiscard]] double marginal_gaussian_bytes(size_t rows, size_t ledger_bytes, size_t additional_per_row,
+                                                 const FastGSPhaseMemory& memory, size_t growth = 1);
+    [[nodiscard]] double marginal_gaussian_bytes(size_t rows, size_t ledger_bytes, size_t additional_per_row,
+                                                 const FastGSPhaseEnvelope& envelope, size_t growth = 1);
+
     // Gaussians the device can still add without running the rasterizer out
     // of memory. Each new Gaussian costs its persistent state (parameters,
     // optimizer moments, gradients, strategy buffers) and its share of the
-    // rasterizer arena, which grows with N; a strategy step that briefly holds
+    // variable part of the rasterizer arena; a strategy step that briefly holds
     // a second copy of one per-Gaussian buffer (compaction) passes that buffer's
     // bytes as transient_bytes_per_gaussian; refines measured by
     // RefineVramWindow raise it to what they took. A pool reserve plus the
@@ -76,7 +92,8 @@ namespace lfs::training {
     // planned for. SIZE_MAX when the device cannot be queried.
     [[nodiscard]] size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                                            const AdamOptimizer* optimizer,
-                                           size_t transient_bytes_per_gaussian = 0);
+                                           size_t transient_bytes_per_gaussian = 0,
+                                           size_t additional_state_bytes_per_gaussian = 0);
 
     // Brackets one refine (prune, relocate, grow, split) so later growth plans
     // for what refines really take. The tensor pool's peak reservation during
@@ -87,13 +104,14 @@ namespace lfs::training {
     // window per refine.
     class RefineVramWindow {
     public:
-        explicit RefineVramWindow(const lfs::core::SplatData& splat_data);
+        explicit RefineVramWindow(const lfs::core::SplatData& splat_data, AdamOptimizer* optimizer = nullptr);
         ~RefineVramWindow();
         RefineVramWindow(const RefineVramWindow&) = delete;
         RefineVramWindow& operator=(const RefineVramWindow&) = delete;
 
     private:
         const lfs::core::SplatData& splat_data_;
+        AdamOptimizer* optimizer_;
         std::uint64_t pressure_episodes_ = 0;
     };
 
@@ -121,11 +139,11 @@ namespace lfs::training {
     [[nodiscard]] size_t tensor_pool_reserved_high_bytes();
     // Same for the pool's peak use, which frame probes restart.
     [[nodiscard]] size_t tensor_pool_used_high_bytes();
-
-    // Called after training recovered from running out of VRAM: the plan
-    // missed something, so later growth keeps `bytes` more free. Cleared when
-    // a training run initializes its Gaussians.
-    void raise_vram_growth_reserve(size_t bytes);
+    // Idle tensor-pool bytes a refine may leave cached. With ample free VRAM the next steps reuse the blocks; a tight
+    // device gets them back at once.
+    [[nodiscard]] size_t refine_trim_threshold_bytes();
+    // Starts both peaks over from what the pool holds now, so the next run reports its own.
+    void restart_tensor_pool_high_marks();
 
     // Logs (once per 1% of model growth) that VRAM granted fewer new
     // Gaussians than the strategy requested.
@@ -137,7 +155,8 @@ namespace lfs::training {
     [[nodiscard]] size_t clamp_growth_to_vram(size_t requested,
                                               const lfs::core::SplatData& splat_data,
                                               const AdamOptimizer* optimizer,
-                                              size_t transient_bytes_per_gaussian = 0);
+                                              size_t transient_bytes_per_gaussian = 0,
+                                              size_t additional_state_bytes_per_gaussian = 0);
 
     // Build the row mask for splats loaded via --add-splat ... --freeze.
     // Invalid/empty means no frozen rows for the requested size.
@@ -321,6 +340,12 @@ namespace lfs::training {
         lfs::core::Device device,
         size_t n_rows = 2);
 
+    // Rows for strategies that read only the accumulated error: 1 where the backend writes it alone, else 2.
+    [[nodiscard]] size_t error_densification_rows();
+
+    // Whether `densification_info` holds an error per Gaussian for n of them.
+    [[nodiscard]] bool has_densification_error(const lfs::core::Tensor& densification_info, size_t n);
+
     void ensure_score_buffer_inplace(
         lfs::core::Tensor& scores,
         size_t n,
@@ -329,6 +354,10 @@ namespace lfs::training {
 
     // [n] Float32 zeros; on CUDA an exact allocation without spare capacity.
     [[nodiscard]] lfs::core::Tensor zero_splat_vector(size_t n, lfs::core::Device device);
+
+    // Grow a 1D splat-tracking vector to `new_n` zero-filled rows, appending in place
+    // when reserved capacity suffices and preserving the prefix via zeros_direct otherwise.
+    void extend_splat_vector_with_zeros(lfs::core::Tensor& tensor, size_t new_n, size_t capacity);
 
     inline void ensure_max_screen_share_shape(
         lfs::core::SplatData& splat,
@@ -357,6 +386,32 @@ namespace lfs::training {
             static_cast<int>(splat._max_screen_share.numel()),
             params.max_screen_share,
             params.screen_share_penalty * penalty_scale);
+    }
+
+    // Runs the current queue after the writes still pending on these GPU tensors. The ones that are not const continue
+    // there.
+    template <typename... Tensors>
+    void continue_on_current_queue(Tensors&... tensors) {
+        const auto target = lfs::core::TensorExecutionTarget::current();
+        const auto move_over = [&](auto& tensor) {
+            if (!tensor.is_valid() || tensor.numel() == 0 || tensor.device() != lfs::core::Device::GPU)
+                return;
+            tensor.sync_to_stream(target);
+            if constexpr (!std::is_const_v<std::remove_reference_t<decltype(tensor)>>)
+                tensor.set_stream(target);
+        };
+        (move_over(tensors), ...);
+    }
+
+    // The last optimizer step may still use `rows` on its own queue: the current queue continues after it.
+    inline void order_after_step(lfs::core::Tensor& rows, const AdamOptimizer* optimizer) {
+        if (!rows.is_valid() || rows.numel() == 0)
+            return;
+        continue_on_current_queue(rows);
+        if (optimizer && optimizer->last_execution_target()) {
+            rows.set_stream(*optimizer->last_execution_target());
+            continue_on_current_queue(rows);
+        }
     }
 
     /// Zero fp32 Adam grad rows at indices (and ShN via swizzled zero when

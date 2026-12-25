@@ -11,13 +11,18 @@
 #include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_cuda_interop.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "lens_domain.hpp"
 #include "lfs/training/ops/fast_cuda.hpp"
 #include "lfs/training/perf_bench.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "lfs/training/vram_ledger.hpp"
 #include "pop_scores_cuda.hpp"
+#include "training/kernels/background_sh.hpp"
+#include "training/kernels/densification_rows.hpp"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -26,9 +31,11 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace lfs::training {
     // Forward pass context - holds intermediate buffers needed for backward
@@ -55,6 +62,7 @@ namespace lfs::training {
 
         lfs::core::Tensor image;
         lfs::core::Tensor alpha;
+        lfs::core::Tensor depth;    // Empty unless rendered
         lfs::core::Tensor bg_color; // Saved for alpha gradient computation
 
         // Gaussian parameters (saved to avoid re-fetching in backward)
@@ -85,6 +93,8 @@ namespace lfs::training {
         lfs::core::Tensor bg_image;
         // Q16 bounds handle captured with the forward. Empty unless that forward was Q16.
         lfs::core::Tensor sh_value_bounds;
+        // The lens' active tiles, read by the forward and kept until the frame is over.
+        kernels::CameraSupport camera_support{};
 
         void set_forward_context(fast_lfs::rasterization::ForwardContext ctx) noexcept {
             release_forward_context();
@@ -95,18 +105,21 @@ namespace lfs::training {
 
         void release_forward_context() noexcept {
             if (!owns_forward_context_) {
+                camera_support = {};
                 return;
             }
             owns_forward_context_ = false;
             fast_lfs::rasterization::release_forward_context(forward_ctx, completion_stream);
             forward_ctx = {};
             completion_stream = nullptr;
+            camera_support = {};
         }
 
         void mark_forward_context_released() noexcept {
             owns_forward_context_ = false;
             forward_ctx = {};
             completion_stream = nullptr;
+            camera_support = {};
         }
 
     private:
@@ -115,6 +128,7 @@ namespace lfs::training {
         void move_from(CudaFastFrame&& other) noexcept {
             image = std::move(other.image);
             alpha = std::move(other.alpha);
+            depth = std::move(other.depth);
             bg_color = std::move(other.bg_color);
             means = std::move(other.means);
             raw_scales = std::move(other.raw_scales);
@@ -135,6 +149,7 @@ namespace lfs::training {
             mip_filter = std::exchange(other.mip_filter, false);
             bg_image = std::move(other.bg_image);
             sh_value_bounds = std::move(other.sh_value_bounds);
+            camera_support = std::exchange(other.camera_support, {});
             owns_forward_context_ = std::exchange(other.owns_forward_context_, false);
         }
     };
@@ -152,6 +167,8 @@ namespace lfs::training {
         struct CudaFastState : lfs::gpu_ops::BackendState {
             FastCaches caches;
             CudaFastFrame frame;
+            // Arena use of the last successful backward.
+            FastGSPhaseMemory phase_memory{};
             std::string message;
         };
 
@@ -175,6 +192,139 @@ namespace lfs::training {
 
         [[nodiscard]] bool has_background_image(const core::Tensor& bg_image) {
             return bg_image.is_valid() && !bg_image.is_empty();
+        }
+
+        // The rasterizer clips here. The ray-depth step stops at the far plane unless the caller sets a limit.
+        constexpr float kNearPlane = 0.01f;
+        constexpr float kFarPlane = 1e10f;
+
+        [[nodiscard]] core::NativeLens native_lens(const lfs::gpu_ops::FastNativeLens& lens) {
+            core::NativeLens native;
+            native.kind = static_cast<core::ProjectionKind>(lens.kind);
+            native.num_distortion = lens.num_distortion;
+            std::copy(lens.distortion.begin(), lens.distortion.end(), std::begin(native.distortion));
+            native.domain_limit = lens.domain_limit;
+            native.has_prism_or_tangential = lens.has_prism_or_tangential;
+            native.render_min_dx = lens.render_min_dx;
+            native.render_max_dx = lens.render_max_dx;
+            native.render_min_dy = lens.render_min_dy;
+            native.render_max_dy = lens.render_max_dy;
+            return native;
+        }
+
+        // The rays of the whole render through its lens. A thin prism lens packs more than k1..k4, and with zero
+        // coefficients there both fisheye models are the same.
+        [[nodiscard]] kernels::BackgroundShCamera support_camera(const core::NativeLens& lens,
+                                                                 const lfs::gpu_ops::FastParams& params) {
+            const auto model = lens.kind == core::ProjectionKind::DistortedPerspective ? core::CameraModelType::PINHOLE
+                               : lens.has_prism_or_tangential                          ? core::CameraModelType::THIN_PRISM_FISHEYE
+                                                                                       : core::CameraModelType::FISHEYE;
+            kernels::BackgroundShCamera view{.fx = params.intrinsics.fx,
+                                             .fy = params.intrinsics.fy,
+                                             .cx = params.intrinsics.cx,
+                                             .cy = params.intrinsics.cy,
+                                             .width = params.full_image.w,
+                                             .height = params.full_image.h,
+                                             .model = static_cast<int>(model),
+                                             .num_distortion = lens.num_distortion,
+                                             .radial_limit = lens.domain_limit,
+                                             .calibrated = true,
+                                             .native_lens_domain = true};
+            std::copy_n(lens.distortion, 12, view.distortion);
+            return view;
+        }
+
+        // Whether every tile of the full frame sees the lens domain, so the rasterizer needs no per-tile test.
+        using FullSupportCache = CalibrationCache<21, bool>;
+
+        [[nodiscard]] FullSupportCache& full_support_cache() {
+            static FullSupportCache cache;
+            return cache;
+        }
+
+        // Every calibration input of cache_camera_support().
+        [[nodiscard]] FullSupportCache::Key support_key(const kernels::BackgroundShCamera& view) {
+            FullSupportCache::Key key{std::bit_cast<std::uint32_t>(view.fx), std::bit_cast<std::uint32_t>(view.fy),
+                                      std::bit_cast<std::uint32_t>(view.cx), std::bit_cast<std::uint32_t>(view.cy),
+                                      static_cast<std::uint32_t>(view.width), static_cast<std::uint32_t>(view.height),
+                                      static_cast<std::uint32_t>(view.model),
+                                      static_cast<std::uint32_t>(view.num_distortion),
+                                      std::bit_cast<std::uint32_t>(view.radial_limit)};
+            for (size_t i = 0; i < 12; ++i)
+                key[9 + i] = std::bit_cast<std::uint32_t>(view.distortion[i]);
+            return key;
+        }
+
+        // Reads the tile bitset back and waits for it. Empty when there is no bitset or the readback fails.
+        [[nodiscard]] std::optional<bool> read_all_tiles_active(const std::uint32_t* active_tiles, const size_t n_tiles,
+                                                                const cudaStream_t stream) {
+            if (!active_tiles || n_tiles == 0)
+                return std::nullopt;
+            std::vector<std::uint32_t> words((n_tiles + 31) / 32);
+            cudaError_t err = cudaMemcpyAsync(words.data(), active_tiles, words.size() * sizeof(std::uint32_t),
+                                              cudaMemcpyDeviceToHost, stream);
+            if (err == cudaSuccess)
+                err = cudaStreamSynchronize(stream);
+            if (err != cudaSuccess) {
+                LOG_WARN("FastGS could not read back the lens support tiles, keeping the per-tile test: {}",
+                         cudaGetErrorString(err));
+                // The forward pass checks the last error and must not report this one as its own.
+                (void)cudaGetLastError();
+                return std::nullopt;
+            }
+            if (const auto rem = static_cast<unsigned>(n_tiles % 32); rem != 0)
+                words.back() |= ~((1u << rem) - 1u);
+            return std::all_of(words.begin(), words.end(), [](const std::uint32_t word) { return word == 0xffffffffu; });
+        }
+
+        // The tiles of this render that see the lens domain. No bitset when all do or the crop is not on the grid.
+        [[nodiscard]] fast_lfs::rasterization::NativeLensTiles lens_tiles(
+            const core::NativeLens& lens, const lfs::gpu_ops::FastParams& params, const int width, const int height,
+            const cudaStream_t stream, kernels::CameraSupport& support) {
+            const int full_width = params.full_image.w, full_height = params.full_image.h;
+            if (lens.kind == core::ProjectionKind::Pinhole || params.tile_x % 16 != 0 || params.tile_y % 16 != 0 ||
+                params.tile_x < 0 || params.tile_y < 0 || params.tile_x > full_width - width ||
+                params.tile_y > full_height - height) {
+                return {};
+            }
+            const auto view = support_camera(lens, params);
+            const auto key = support_key(view);
+            auto all_active = full_support_cache().find(key);
+            if (all_active.value_or(false))
+                return {};
+            support = kernels::cache_camera_support(view, stream);
+            const auto stride = static_cast<unsigned>((full_width + 15) / 16);
+            if (!all_active.has_value()) {
+                all_active = read_all_tiles_active(
+                    support.active_tiles, static_cast<size_t>(stride) * static_cast<size_t>((full_height + 15) / 16), stream);
+                if (all_active.has_value())
+                    full_support_cache().store(key, *all_active);
+            }
+            if (all_active.value_or(false))
+                return {};
+            return {support.active_tiles, stride, static_cast<unsigned>(params.tile_x / 16),
+                    static_cast<unsigned>(params.tile_y / 16)};
+        }
+
+        void require_rows(const core::Tensor& tensor, const core::DataType dtype, const size_t rows, const char* name) {
+            if (tensor.is_valid() && (tensor.device() != core::Device::GPU || tensor.dtype() != dtype ||
+                                      !tensor.is_contiguous() || tensor.numel() < rows))
+                throw std::invalid_argument(std::format("FastGS {} must hold {} contiguous rows on the GPU", name, rows));
+        }
+
+        void require_weight(const float weight, const char* name) {
+            if (!std::isfinite(weight) || weight < 0.0f)
+                throw std::runtime_error(std::format("{} must be finite and nonnegative", name));
+        }
+
+        // Tensors are handles; an input handle still names writable storage.
+        template <typename T>
+        [[nodiscard]] T* data(const core::Tensor& tensor) {
+            return tensor.is_valid() && tensor.numel() > 0 ? core::Tensor(tensor).ptr<T>() : nullptr;
+        }
+
+        [[nodiscard]] int rows_of(const core::Tensor& tensor) {
+            return tensor.is_valid() ? checked_dim_to_int(tensor.numel(), "rows") : 0;
         }
 
     } // namespace
@@ -411,8 +561,9 @@ namespace lfs::training {
         const bool mip_filter = params.mip_filter;
         const bool render_normal = params.render_normal;
         const bool render_depth = params.render_depth;
-        constexpr float near_plane = 0.01f;
-        constexpr float far_plane = 1e10f;
+        constexpr float near_plane = kNearPlane;
+        constexpr float far_plane = kFarPlane;
+        const core::NativeLens lens = params.lens ? native_lens(*params.lens) : core::NativeLens{};
 
         const int n_primitives = checked_dim_to_int(means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
@@ -462,10 +613,12 @@ namespace lfs::training {
             if (depth.stream() != raster_stream)
                 depth.set_stream(raster_stream);
         }
-        if (render_normal &&
-            (!normal.is_valid() ||
-             normal.shape() != core::TensorShape({3, static_cast<size_t>(height), static_cast<size_t>(width)}) ||
-             normal.stream() != raster_stream)) {
+        if (!render_normal) {
+            // Normal supervision can end long before the run does.
+            normal = core::Tensor();
+        } else if (!normal.is_valid() ||
+                   normal.shape() != core::TensorShape({3, static_cast<size_t>(height), static_cast<size_t>(width)}) ||
+                   normal.stream() != raster_stream) {
             normal = core::Tensor::empty_exact({3, static_cast<size_t>(height), static_cast<size_t>(width)});
             if (normal.stream() != raster_stream)
                 normal.set_stream(raster_stream);
@@ -477,6 +630,7 @@ namespace lfs::training {
         // Call forward_raw with raw pointers (no PyTorch wrappers)
         // Use adjusted cx/cy for tile rendering
         fast_lfs::rasterization::ForwardContext forward_ctx;
+        kernels::CameraSupport support;
         try {
             const float* bg_image_ptr =
                 has_background_image(bg_image) ? bg_image.ptr<float>() : nullptr;
@@ -508,6 +662,7 @@ namespace lfs::training {
                 shN_ptr = shN.ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
+            const auto tiles = lens_tiles(lens, params, width, height, raster_stream, support);
             forward_ctx = fast_lfs::rasterization::forward_raw(
                 means.ptr<float>(),
                 raw_scales.ptr<float>(),
@@ -544,7 +699,13 @@ namespace lfs::training {
                  max_screen_share.numel() >= static_cast<size_t>(n_primitives))
                     ? max_screen_share.ptr<float>()
                     : nullptr,
-                params.dilation_scale);
+                params.dilation_scale,
+                params.surface_depth,
+                params.radial_sort,
+                lens,
+                tiles,
+                params.reserve_sky_nullspace,
+                params.reserve_edge_scores);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(
@@ -614,10 +775,12 @@ namespace lfs::training {
         // the arena frame active.
         CudaFastFrame ctx;
         ctx.set_forward_context(forward_ctx);
+        ctx.camera_support = std::move(support);
 
         // Prepare context for backward
         ctx.image = image;
         ctx.alpha = alpha;
+        ctx.depth = depth;
         ctx.bg_color = bg_color; // Save bg_color for alpha gradient
         ctx.bg_image = bg_image; // Save bg_image for alpha gradient
 
@@ -646,6 +809,8 @@ namespace lfs::training {
         outputs.alpha = alpha;
         outputs.depth = render_depth ? depth : core::Tensor{};
         outputs.normal = render_normal ? normal : core::Tensor{};
+        state.phase_memory = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
+        state.phase_memory.rows = static_cast<size_t>(n_primitives);
         state.frame = std::move(ctx);
         return {
             .code = lfs::gpu_ops::RasterResult::Code::Success,
@@ -653,6 +818,89 @@ namespace lfs::training {
             .message = {},
         };
     }
+
+    namespace {
+
+        using TensorList = std::vector<const core::Tensor*>;
+
+        TensorList bound(const std::initializer_list<const core::Tensor*> tensors) {
+            TensorList list;
+            for (const auto* tensor : tensors)
+                if (tensor->is_valid())
+                    list.push_back(tensor);
+            return list;
+        }
+
+        TensorList fast_adam_inputs(const lfs::gpu_ops::BackwardAdam& adam) {
+            return bound({&adam.mean_step_far_mask, &adam.splat_zones, &adam.fold.frozen, &adam.noise.visibility,
+                          &adam.noise.frozen, &adam.clamp.deleted, &adam.clamp.skip, &adam.clamp.flat_skip,
+                          &adam.sky.exclude, &adam.sky.render_mask, &adam.sky.backward_mask, &adam.sky.sh, &adam.sky.alpha,
+                          &adam.coherence.lidar_depth, &adam.coherence.line_of_sight_block, &adam.coherence.solid_depth,
+                          &adam.coherence.band_depth, &adam.coherence.valid_pixels, &adam.coherence.band_splats,
+                          &adam.coherence.votes_foreground, &adam.coherence.votes_sky});
+        }
+
+        TensorList fast_adam_outputs(const lfs::gpu_ops::BackwardAdam& adam) {
+            return bound({&adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss,
+                          &adam.scale_reg_loss, &adam.opacity_reg_loss, &adam.impact_sum, &adam.impact_peak,
+                          &adam.blend_peak, &adam.color_variance_loss, &adam.grad_w2c, &adam.grad_cam_position,
+                          &adam.ray_depth_state, &adam.lazy_geometry.last_step, &adam.lazy_sh_rest.last_step,
+                          &adam.visibility_weight, &adam.fold.refine_weight, &adam.fold.densification_info,
+                          &adam.fold.coverage_views, &adam.fold.step_peak, &adam.fold.peak, &adam.fold.renders});
+        }
+
+        // Depth, LiDAR and sky opacity terms along the rays. Off unless a weight and the map it needs are bound.
+        fast_lfs::rasterization::DepthCoherenceLoss fast_depth_coherence(
+            const lfs::gpu_ops::DepthCoherence& terms, const CudaFastFrame& frame, const size_t n) {
+            require_weight(terms.weight, "Depth coherence weight");
+            require_weight(terms.solid_weight, "LiDAR solid opacity weight");
+            require_weight(terms.band_weight, "LiDAR band opacity weight");
+            require_weight(terms.band_conic_scale, "LiDAR band conic scale");
+            const size_t pixels = static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height);
+            const bool line_of_sight = terms.line_of_sight_weight > 0.0f && terms.lidar_depth.is_valid();
+            const bool solid = terms.solid_weight > 0.0f && terms.solid_depth.is_valid();
+            const bool band = terms.band_weight > 0.0f && terms.band_depth.is_valid();
+            if (!(terms.weight > 0.0f || line_of_sight || solid || band))
+                return {};
+            if (terms.weight > 0.0f && (!frame.depth.is_valid() || frame.depth.numel() < pixels))
+                throw std::runtime_error("Depth coherence requires forward render_depth=true");
+            require_rows(terms.lidar_depth, core::DataType::Float32, pixels, "LiDAR depth");
+            require_rows(terms.line_of_sight_block, core::DataType::UInt8, pixels, "LiDAR line-of-sight mask");
+            require_rows(terms.solid_depth, core::DataType::Float32, pixels, "LiDAR solid depth");
+            require_rows(terms.band_depth, core::DataType::Float32, pixels, "LiDAR band depth");
+            require_rows(terms.valid_pixels, core::DataType::Float32, pixels, "pixel validity");
+            require_rows(terms.votes_foreground, core::DataType::Int32, n, "foreground votes");
+            require_rows(terms.votes_sky, core::DataType::Int32, n, "sky votes");
+            core::pin_operands({&frame.depth, &frame.alpha, &terms.lidar_depth, &terms.solid_depth, &terms.band_depth});
+
+            fast_lfs::rasterization::DepthCoherenceLoss loss;
+            loss.depth_map = data<float>(frame.depth);
+            loss.weight = terms.weight;
+            loss.lidar_depth_map = data<float>(terms.lidar_depth);
+            loss.lidar_los_block_mask = data<std::uint8_t>(terms.line_of_sight_block);
+            loss.lidar_los_weight = terms.line_of_sight_weight;
+            loss.lidar_solid_depth_map = data<float>(terms.solid_depth);
+            loss.lidar_solid_weight = terms.solid_weight;
+            loss.lidar_band_depth_map = data<float>(terms.band_depth);
+            loss.lidar_band_weight = terms.band_weight;
+            loss.lidar_band_conic_scale = terms.band_conic_scale;
+            loss.valid_pixel_mask = data<float>(terms.valid_pixels);
+            loss.lidar_solid_band_mask = data<bool>(terms.band_splats);
+            loss.lidar_solid_band_mask_n = rows_of(terms.band_splats);
+            loss.sky_carve_cap_center = {terms.carve_center[0], terms.carve_center[1], terms.carve_center[2]};
+            loss.sky_carve_cap_radius = terms.carve_radius;
+            loss.sfm_sky_vote_fg = data<int>(terms.votes_foreground);
+            loss.sfm_sky_vote_sky = data<int>(terms.votes_sky);
+            loss.sfm_sky_vote_n = std::min(rows_of(terms.votes_foreground), rows_of(terms.votes_sky));
+            loss.lidar_depth_is_radial = terms.radial_depth;
+            loss.lidar_ray_fx = terms.ray_intrinsics.fx;
+            loss.lidar_ray_fy = terms.ray_intrinsics.fy;
+            loss.lidar_ray_cx = terms.ray_intrinsics.cx;
+            loss.lidar_ray_cy = terms.ray_intrinsics.cy;
+            return loss;
+        }
+
+    } // namespace
 
     void fast_ops_backward(
         lfs::gpu_ops::FastSaved& saved,
@@ -667,10 +915,10 @@ namespace lfs::training {
         auto fused_adam = fast_adam_settings(adam);
         if (adam.ray_depth_state.is_valid()) {
             fused_adam.ray_depth_state = core::Tensor(adam.ray_depth_state).ptr<float>();
-            fused_adam.ray_depth_n = int(adam.ray_depth_state.size(0));
+            fused_adam.ray_depth_n = static_cast<int>(std::min(adam.ray_depth_state.size(0), adam.groups[0].parameter.size(0)));
             fused_adam.ray_depth_lr = adam.ray_depth_lr;
             fused_adam.ray_depth_mean_lr = adam.ray_depth_mean_lr;
-            fused_adam.ray_depth_far_limit = 1e10f;
+            fused_adam.ray_depth_far_limit = adam.ray_depth_far_limit > 0.f ? adam.ray_depth_far_limit : kFarPlane;
         }
         if (adam.grad_w2c.is_valid())
             fused_adam.enabled = true;
@@ -690,13 +938,16 @@ namespace lfs::training {
         const int W = checked_dim_to_int(grad_image.shape()[2], "grad_image width");
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         ctx.completion_stream = stream;
-        for (const auto* input : std::initializer_list<const core::Tensor*>{&grad_image, &grad_alpha_extra, &grad_depth, &grad_normal,
-                                                                            &ctx.bg_image, &ctx.bg_color, &ctx.image, &ctx.alpha, &error_map,
-                                                                            &adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss,
-                                                                            &adam.scale_reg_loss, &adam.opacity_reg_loss, &adam.mean_step_far_mask, &adam.impact_sum, &adam.impact_peak, &adam.blend_peak, &adam.grad_w2c, &adam.grad_cam_position, &adam.ray_depth_state}) {
+        const auto adam_reads = fast_adam_inputs(adam);
+        const auto adam_writes = fast_adam_outputs(adam);
+        for (const core::Tensor* input : std::initializer_list<const core::Tensor*>{&grad_image, &grad_alpha_extra, &grad_depth, &grad_normal, &ctx.bg_image, &ctx.bg_color,
+                                                                                    &ctx.image, &ctx.alpha, &ctx.depth, &error_map}) {
             if (input->is_valid())
                 input->sync_to_stream(stream);
         }
+        for (const auto* tensors : {&adam_reads, &adam_writes})
+            for (const auto* tensor : *tensors)
+                tensor->sync_to_stream(stream);
         for (const auto& group : adam.groups)
             if (group.gradient.is_valid())
                 group.gradient.sync_to_stream(stream);
@@ -764,6 +1015,8 @@ namespace lfs::training {
         core::Tensor grad_depth_2d;
         const float* grad_depth_ptr = nullptr;
         if (grad_depth.is_valid() && grad_depth.numel() > 0) {
+            if (!ctx.depth.is_valid() || ctx.depth.numel() == 0)
+                throw std::runtime_error("grad_depth requires forward render_depth=true");
             grad_depth_2d = grad_depth;
             if (grad_depth_2d.ndim() == 3 && grad_depth_2d.shape()[0] == 1) {
                 grad_depth_2d = grad_depth_2d.squeeze(0);
@@ -802,9 +1055,8 @@ namespace lfs::training {
         }
 
         const int n_primitives = checked_dim_to_int(ctx.means.shape()[0], "n_primitives");
-        // densification has shape [2, N]
-        const bool update_densification = densification.ndim() == 2 &&
-                                          densification.shape()[1] >= static_cast<size_t>(n_primitives);
+        const auto densification_rows = kernels::densification_rows(densification, static_cast<size_t>(n_primitives));
+        const bool update_densification = densification_rows.error != nullptr;
         const bool use_pixel_error_densification = update_densification &&
                                                    error_map.is_valid() &&
                                                    error_map.numel() > 0;
@@ -867,10 +1119,34 @@ namespace lfs::training {
         }
         if (update_densification)
             densification.set_stream(stream);
+        // Coverage can add up over several views, but the entropy gradient must see only the footprint of this one.
+        core::Tensor view_coverage;
+        if (densification_rows.weight && adam.opacity_entropy_weight > 0.0f && adam.visibility_weight.is_valid()) {
+            view_coverage = adam.visibility_weight.slice(0, 0, n_primitives);
+            view_coverage.zero_();
+        }
+        const auto depth_coherence = fast_depth_coherence(adam.coherence, ctx, static_cast<size_t>(n_primitives));
+        // The rows are arena memory of this frame, so the callback runs before the backward returns them.
+        struct VisibleRows {
+            const std::function<void(lfs::gpu_ops::In, bool)>* callback;
+            bool fuses_mrnf;
+        } visible_rows{&adam.on_visible_rows, fused_adam.mrnf_fold.refine_weight != nullptr ||
+                                                  fused_adam.mrnf_fold.step_peak != nullptr || fused_adam.mrnf_noise.enabled};
+        fast_lfs::rasterization::PostBackwardVisibleHook visible_hook;
+        if (adam.on_visible_rows) {
+            visible_hook.user = &visible_rows;
+            visible_hook.fn = [](void* user, const uint* indices, const size_t count, const bool sparse,
+                                 const cudaStream_t backward_stream) {
+                const auto& rows = *static_cast<const VisibleRows*>(user);
+                const auto tensor = count > 0 ? core::Tensor::from_blob(const_cast<uint*>(indices), {count}, core::Device::GPU,
+                                                                        core::DataType::UInt32, backward_stream)
+                                              : core::Tensor::empty({0}, core::Device::GPU, core::DataType::UInt32);
+                (*rows.callback)(tensor, sparse&& rows.fuses_mrnf);
+            };
+        }
         auto backward_result = fast_lfs::rasterization::backward_raw(
-            update_densification ? densification.ptr<float>() : nullptr,
-            // Error row of the [2, N] densification statistics.
-            update_densification ? densification.ptr<float>() + densification.shape()[1] : nullptr,
+            view_coverage.is_valid() ? view_coverage.ptr<float>() : densification_rows.weight,
+            densification_rows.error,
             use_pixel_error_densification ? error_map_2d.ptr<float>() : nullptr,
             grad_image.ptr<float>(),
             background_grad,
@@ -906,14 +1182,16 @@ namespace lfs::training {
             bwd_shN_bits,
             edge_weight,
             edge_score,
-            variance);
-        for (const core::Tensor* output : std::initializer_list<const core::Tensor*>{
-                 &adam.rendered_count, &adam.erank_reg_loss, &adam.dc_reg_loss, &adam.sh_rest_reg_loss,
-                 &adam.impact_sum, &adam.impact_peak, &adam.blend_peak, &adam.color_variance_loss, &adam.grad_w2c, &adam.grad_cam_position, &adam.ray_depth_state}) {
-            if (output->is_valid()) {
-                output->record_stream(stream);
-                core::bridgeStreams(stream, output->stream());
-            }
+            variance,
+            visible_hook,
+            depth_coherence);
+        if (backward_result.success) {
+            state.phase_memory = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
+            state.phase_memory.rows = static_cast<size_t>(n_primitives);
+        }
+        for (const auto* output : adam_writes) {
+            output->record_stream(stream);
+            core::bridgeStreams(stream, output->stream());
         }
 
         for (const auto& group : adam.groups)
@@ -926,6 +1204,8 @@ namespace lfs::training {
         if (!backward_result.success) {
             throw std::runtime_error(std::string("Backward failed: ") + backward_result.error_message);
         }
+        if (view_coverage.is_valid())
+            densification.slice(0, 0, 1).squeeze(0).slice(0, 0, n_primitives).add_(view_coverage);
     }
 
     fast_lfs::rasterization::FusedAdamParam fast_adam_group(const lfs::gpu_ops::BackwardAdamParam& src) {
@@ -964,6 +1244,7 @@ namespace lfs::training {
         dst.step_size = src.step_size;
         dst.bias_correction2_sqrt_rcp = src.bc2_sqrt_rcp;
         dst.enabled = src.enabled;
+        dst.hold_invisible = src.hold_invisible;
         if (src.gradient.is_valid() && src.gradient.numel() > 0)
             dst.gradient_out = core::Tensor(src.gradient).ptr<float>();
         if (src.screen_share.is_valid() && src.screen_share.numel() > 0 &&
@@ -1029,10 +1310,124 @@ namespace lfs::training {
             fused.mean_step_far_mask = adam.mean_step_far_mask.ptr<bool>();
             fused.mean_step_far_mask_n = static_cast<int>(std::min(adam.mean_step_far_mask.numel(), static_cast<size_t>(fused.means.n_primitives)));
         }
+        const size_t n = adam.groups[0].parameter.is_valid() ? adam.groups[0].parameter.size(0) : 0;
+        fused.sh_rest_band_weighted = adam.sh_rest_band_weighted;
+        fused.value_only_geometry_grad = adam.value_only_geometry_grad;
+        fused.vis_opacity_entropy_reg_weight = adam.opacity_entropy_weight;
+        fused.splat_zone_flags = data<std::uint8_t>(adam.splat_zones);
+        fused.splat_zone_flags_n = std::min(rows_of(adam.splat_zones), static_cast<int>(n));
+
+        // One step counter drives the lazy tags and the stochastic rounding.
+        fused.step_seed = adam.lazy_geometry.last_step.is_valid()  ? adam.lazy_geometry.current_step
+                          : adam.lazy_sh_rest.last_step.is_valid() ? adam.lazy_sh_rest.current_step
+                                                                   : adam.step_seed;
+        const auto bind_rows = [&](const lfs::gpu_ops::LazyRows& rows, std::uint16_t*& tags, int& count) {
+            if (!rows.last_step.is_valid())
+                return;
+            require_rows(rows.last_step, core::DataType::UInt8, 2 * n, "lazy Adam tags");
+            if (rows.current_step != fused.step_seed)
+                throw std::invalid_argument("FastGS lazy Adam rows must share one current step");
+            tags = reinterpret_cast<std::uint16_t*>(data<std::uint8_t>(rows.last_step));
+            count = checked_dim_to_int(rows.last_step.numel() / 2, "lazy Adam tags");
+        };
+        bind_rows(adam.lazy_geometry, fused.geom_last_step, fused.geom_last_step_n);
+        bind_rows(adam.lazy_sh_rest, fused.lazy_last_step, fused.lazy_last_step_n);
+
+        if (adam.fold.refine_weight.is_valid() || adam.fold.step_peak.is_valid()) {
+            const auto& fold = adam.fold;
+            for (const auto& [tensor, rows] : {std::pair{&fold.refine_weight, n}, {&fold.densification_info, 2 * n}, {&fold.coverage_views, n}, {&fold.step_peak, n}, {&fold.peak, n}, {&fold.renders, n}})
+                require_rows(*tensor, core::DataType::Float32, rows, "MRNF fold rows");
+            auto& dst = fused.mrnf_fold;
+            dst.refine_weight = data<float>(fold.refine_weight);
+            dst.densification_info = data<float>(fold.densification_info);
+            dst.coverage_views = data<float>(fold.coverage_views);
+            dst.frozen_mask = data<bool>(fold.frozen);
+            dst.frozen_n = static_cast<size_t>(rows_of(fold.frozen));
+            dst.step_peak = data<float>(fold.step_peak);
+            dst.peak = data<float>(fold.peak);
+            dst.renders = data<float>(fold.renders);
+            dst.inv_peak_scale = fold.inverse_peak_scale;
+            dst.n_primitives = n;
+        }
+        fused.mrnf_fold.hold_invisible_means = adam.fold.hold_invisible_means;
+        if (adam.noise.enabled) {
+            const auto& noise = adam.noise;
+            require_rows(noise.visibility, core::DataType::Float32, n, "MRNF noise visibility");
+            auto& dst = fused.mrnf_noise;
+            dst.vis_count = data<float>(noise.visibility);
+            dst.frozen_mask = data<bool>(noise.frozen);
+            dst.frozen_mask_size = static_cast<size_t>(rows_of(noise.frozen));
+            dst.lr_mean_noise_weight = noise.lr_mean_noise_weight;
+            dst.median_scale = noise.median_scale;
+            dst.max_logit = noise.max_logit;
+            dst.seed = noise.seed;
+            dst.enabled = true;
+        }
+        if (adam.clamp.enabled) {
+            const auto& clamp = adam.clamp;
+            auto& dst = fused.elongation;
+            dst.enabled = true;
+            dst.max_ratio = clamp.max_elongation;
+            dst.min_thickness_ratio = clamp.min_thickness;
+            dst.deleted_mask = data<bool>(clamp.deleted);
+            dst.deleted_mask_size = static_cast<size_t>(rows_of(clamp.deleted));
+            dst.skip_mask = data<bool>(clamp.skip);
+            dst.skip_mask_size = static_cast<size_t>(rows_of(clamp.skip));
+            dst.flat_skip_mask = data<bool>(clamp.flat_skip);
+            dst.flat_skip_mask_size = static_cast<size_t>(rows_of(clamp.flat_skip));
+        }
+        if (adam.sky.weight > 0.f) {
+            const auto& sky = adam.sky;
+            require_rows(sky.sh, core::DataType::Float32, static_cast<size_t>((sky.sh_degree + 1) * (sky.sh_degree + 1) * 3),
+                         "background SH");
+            fused.sky_nullspace_reg_weight = sky.weight;
+            fused.sky_nullspace_exclude_mask = data<bool>(sky.exclude);
+            fused.sky_nullspace_exclude_mask_n = rows_of(sky.exclude);
+            if (sky.render_mask.is_valid() && sky.render_mask.ndim() == 2) {
+                fused.sky_fg_render_mask = data<std::uint8_t>(sky.render_mask);
+                fused.sky_fg_bwd_mask = data<std::uint8_t>(sky.backward_mask);
+                fused.sky_mask_h = checked_dim_to_int(sky.render_mask.size(0), "sky mask height");
+                fused.sky_mask_w = checked_dim_to_int(sky.render_mask.size(1), "sky mask width");
+                fused.sky_mask_x_offset = sky.mask_x;
+                fused.sky_mask_y_offset = sky.mask_y;
+            }
+            fused.sky_sh_coeffs = data<float>(sky.sh);
+            fused.sky_sh_degree = sky.sh_degree;
+            fused.sky_up_x = sky.up[0];
+            fused.sky_up_y = sky.up[1];
+            fused.sky_up_z = sky.up[2];
+            fused.sky_cap_center_x = sky.capture_center[0];
+            fused.sky_cap_center_y = sky.capture_center[1];
+            fused.sky_cap_center_z = sky.capture_center[2];
+            fused.sky_cap_radius = sky.capture_radius;
+            if (sky.alpha.is_valid() && sky.alpha.ndim() >= 2) {
+                fused.sky_render_alpha = data<float>(sky.alpha);
+                fused.sky_render_alpha_h = checked_dim_to_int(sky.alpha.size(sky.alpha.ndim() - 2), "sky alpha height");
+                fused.sky_render_alpha_w = checked_dim_to_int(sky.alpha.size(sky.alpha.ndim() - 1), "sky alpha width");
+            }
+        }
         fused.enabled = false;
         for (const auto* group : {&fused.means, &fused.scaling, &fused.rotation, &fused.opacity, &fused.sh0, &fused.shN})
             fused.enabled = fused.enabled || group->enabled || group->gradient_out != nullptr;
         return fused;
+    }
+
+    void fast_settle_lazy(const lfs::gpu_ops::BackwardAdam& adam, const lfs::gpu_ops::ShParams& sh) {
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        for (const auto* tags : {&adam.lazy_geometry.last_step, &adam.lazy_sh_rest.last_step})
+            if (tags->is_valid())
+                core::Tensor(*tags).set_stream(stream);
+        const auto fused = fast_adam_settings(adam);
+        if (!fused.enabled || (!fused.geom_last_step && !fused.lazy_last_step))
+            return;
+        fast_lfs::rasterization::flush_lazy_adam_raw(
+            fused, checked_dim_to_int(adam.groups[0].parameter.size(0), "n_primitives"),
+            static_cast<int>(sh.active_bases), static_cast<int>(sh.layout_bases), stream);
+    }
+
+    FastGSPhaseMemory cuda_fast_phase_memory(const lfs::gpu_ops::FastSaved& saved) {
+        const auto* state = state_of(saved);
+        return state ? state->phase_memory : FastGSPhaseMemory{};
     }
 
     void fast_ops_release(lfs::gpu_ops::FastSaved& saved) noexcept {
@@ -1123,6 +1518,25 @@ namespace lfs::training {
                     return gpu_ops::StepScratch{.native = allocate(bytes)};
                 };
             },
+            .native_lens = true,
+            .surface_depth = true,
+            .radial_sort = true,
+            .lazy_adam = true,
+            .fused_mrnf = true,
+            .shape_clamp = true,
+            .sky_nullspace = true,
+            .depth_coherence = true,
+            .visible_rows = true,
+            .sh_rest_band_weights = true,
+            .value_only_geometry_grad = true,
+            .opacity_entropy = true,
+            .splat_zones = true,
+            .ray_depth_far_limit = true,
+            .settle_lazy = fast_settle_lazy,
+            .loss_phase_available_bytes = [](const gpu_ops::FastSaved& saved) -> size_t {
+                const auto* state = state_of(saved);
+                return state ? fast_lfs::rasterization::loss_phase_available_bytes(state->frame.forward_ctx) : 0;
+            },
         };
         return ops;
     }
@@ -1148,6 +1562,7 @@ namespace lfs::training {
         view.contributor_masks = frame.forward_ctx.contributor_masks;
         view.contributor_positions = frame.forward_ctx.contributor_positions;
         view.primitive_touched = frame.forward_ctx.primitive_touched;
+        view.depth_planes = static_cast<const float3*>(frame.forward_ctx.depth_planes);
         // forward_capture_view throws only outside these bounds; the scalar snapshot stays valid without it.
         const auto tiles = [&] {
             return ((static_cast<size_t>(frame.width) + 15) / 16) * ((static_cast<size_t>(frame.height) + 15) / 16);

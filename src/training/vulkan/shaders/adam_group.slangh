@@ -1,0 +1,69 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_ADAM_GROUP_SLANGH
+#define LFS_ADAM_GROUP_SLANGH
+// A parameter group as the fused FastGS backward and the lazy optimizer steps see it.
+#include "adam_codec.slangh"
+#include "../../../core/include/core/gpu_address.slangh"
+#include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+// Mirrored by AdamGroup in adam_group.hpp. Groups are in the order of AdamSlot: means, scaling, rotation, opacity,
+// sh0, SH-rest.
+struct AdamGroup {
+    uint64_t parameter, packed, bounds, valueBounds, frozen, crop, share;
+    uint enabled, bits, attributes, valueBits, valueCells, frozenCount, cropCount, shareCount;
+    float step, bc2, frozenScale, cropScale, shareLimit, sharePenalty;
+    // Rows the blend did not use decay their moments but do not move.
+    uint hold, padding;
+};
+// The group of a slot, from the parameters of the shader that includes this.
+AdamGroup adamGroup(uint slot);
+static const uint kRestSlot = 5;
+uint slotWidth(uint slot) { return slot == 2 ? 4 : slot == 3 ? 1 : 3; }
+
+bool flagAt(uint64_t mask, uint count, uint row) {
+    return mask != 0 && row < count && elementAt<uint8_t>(mask, row)[0] != 0;
+}
+// Weight of the first-moment-only push of a splat that covers too much of the screen (see screen_share.cuh), or 0.
+// The push is this times the denominator of the splat's step.
+float shareHinge(AdamGroup g, uint row) {
+    if (g.share == 0 || row >= g.shareCount || !(g.shareLimit > 0 && g.shareLimit < 1) || !(g.sharePenalty > 0))
+        return 0;
+    const float share = elementAt<float>(g.share, row)[0];
+    return share > g.shareLimit ? g.sharePenalty * log2(share / g.shareLimit) : 0;
+}
+// The learning rate of a row under its masks. A mask of scale 0 leaves the row and its moments alone.
+bool rowStep(AdamGroup g, uint row, out float step) {
+    step = g.step;
+    bool apply = true;
+    if (flagAt(g.frozen, g.frozenCount, row)) {
+        step *= g.frozenScale;
+        apply = g.frozenScale != 0;
+    }
+    if (flagAt(g.crop, g.cropCount, row)) {
+        step *= g.cropScale;
+        apply = apply && g.cropScale != 0;
+    }
+    return apply;
+}
+// A row of SH-rest coefficients in one of the three storages, `address` its first cell.
+struct ShRow {
+    uint64_t address;
+    uint format; // of shReadCell
+    float2 bounds;
+    float load(uint cell) {
+        const uint index = shRowIndex(format, cell);
+        if (format == 3)
+            return fma(bounds.y - bounds.x, float(((Ptr<uint16_t, Access.Read>)address)[index]) * (1.0f / 65535.0f), bounds.x);
+        return format == 2 ? f16tof32(((Ptr<uint16_t, Access.Read>)address)[index]) : ((Ptr<float, Access.Read>)address)[index];
+    }
+    void store(uint cell, float value, float2 to) {
+        const uint index = shRowIndex(format, cell);
+        if (format == 3)
+            ((Ptr<uint16_t, Access.ReadWrite>)address)[index] = uint16_t(qCode(value, to.x, to.y, 16));
+        else if (format == 2)
+            ((Ptr<uint16_t, Access.ReadWrite>)address)[index] = uint16_t(f32tof16(value));
+        else
+            ((Ptr<float, Access.ReadWrite>)address)[index] = value;
+    }
+};
+#endif

@@ -29,7 +29,8 @@ namespace lfs::training {
             int32_t width, height;
             uint32_t num_blocks, has_weight;
             float fx, fy, cx, cy;
-            float loss_weight, lambda_grad, quantization_step, floor_override;
+            float loss_weight, lambda_grad, quantization_step;
+            uint32_t metric;
             int32_t anchor_model;
             float anchor_scale, anchor_shift, anchor_floor;
             float min_count, min_weight;
@@ -79,7 +80,7 @@ namespace lfs::training {
             const int width = static_cast<int>(depth.shape()[1]), height = static_cast<int>(depth.shape()[0]);
             const size_t pixels = static_cast<size_t>(width) * height;
             GeomParams params = base_params(alpha, pixel_weight, loss, partials, width, height,
-                                            k::depth_loss_slots::kSlotCount, k::depth_loss_partial_count(pixels),
+                                            k::depth_loss_slots::kScratchSlotCount, k::depth_loss_partial_count(pixels),
                                             "depth loss");
             const bool anchor = p.anchor != nullptr && p.anchor->valid;
             params.depth = mk::address(depth);
@@ -89,7 +90,7 @@ namespace lfs::training {
             params.loss_weight = p.weight;
             params.lambda_grad = p.gradient_weight;
             params.quantization_step = std::max(p.prior_quantization_step, 0.0f);
-            params.floor_override = anchor ? p.anchor->floor : 0.0f;
+            params.metric = anchor && p.anchor->metric;
             params.anchor_model = anchor ? p.anchor->model : 0;
             params.anchor_scale = anchor ? p.anchor->scale : 0.0f;
             params.anchor_shift = anchor ? p.anchor->shift : 0.0f;

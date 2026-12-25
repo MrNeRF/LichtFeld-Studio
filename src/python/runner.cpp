@@ -1240,6 +1240,11 @@ _add_dll_dirs()
 #ifdef LFS_MACOS_PORTABLE_APP
                 config.write_bytecode = 0;
 #endif
+#ifdef LFS_BUILD_PORTABLE
+                // Isolate portable bundles from external system PYTHONPATH / PYTHONHOME
+                // whose mismatched stdlib or native DLLs can abort or crash embedded Python.
+                config.use_environment = 0;
+#endif
 
                 const auto python_home = lfs::core::getPythonHome();
                 if (!python_home.empty()) {
@@ -2416,6 +2421,186 @@ def _lfs_format_code(code, comment_preamble):
         }
 
         return result;
+    }
+
+    void reset_slam_project() {
+        if (!Py_IsInitialized())
+            return;
+        const GilAcquire gil;
+        if (auto* cap_mod = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.capture")) {
+            auto* res = PyObject_CallMethod(cap_mod, "reset_for_new_project", nullptr);
+            if (!res) {
+                PyErr_Print();
+                LOG_ERROR("Failed to reset Capture for the new project");
+            }
+            Py_XDECREF(res);
+        }
+        auto* module = PyDict_GetItemString(PyImport_GetModuleDict(), "lfs_plugins.slam_panel");
+        if (!module)
+            return;
+        auto* result = PyObject_CallMethod(module, "reset_project", nullptr);
+        if (!result) {
+            PyErr_Print();
+            LOG_ERROR("Failed to reset Camera Tracking for the new project");
+        }
+        Py_XDECREF(result);
+    }
+
+    namespace {
+        // The GIL must be held.
+        bool query_legacy_capture_windows(PyObject* const capture_module) {
+            PyObject* const preference = PyObject_GetAttrString(capture_module, "use_legacy_windows");
+            if (!preference) {
+                PyErr_Clear();
+                return false;
+            }
+            bool legacy = false;
+            if (PyCallable_Check(preference)) {
+                if (PyObject* const result = PyObject_CallNoArgs(preference)) {
+                    legacy = PyObject_IsTrue(result) == 1;
+                    Py_DECREF(result);
+                }
+                PyErr_Clear();
+            }
+            Py_DECREF(preference);
+            return legacy;
+        }
+    } // namespace
+
+    bool uses_legacy_capture_windows() {
+        if (!can_acquire_gil())
+            return false;
+        const GilAcquire gil;
+        PyObject* const capture_module = PyImport_ImportModule("lfs_plugins.capture");
+        if (!capture_module) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool legacy = query_legacy_capture_windows(capture_module);
+        Py_DECREF(capture_module);
+        return legacy;
+    }
+
+    bool open_slam_capture(const std::filesystem::path& path,
+                           const bool auto_start,
+                           const std::filesystem::path& output_path) {
+        return open_slam_capture(std::vector<std::filesystem::path>{path}, auto_start, output_path);
+    }
+
+    bool open_slam_capture(const std::vector<std::filesystem::path>& paths,
+                           const bool auto_start,
+                           const std::filesystem::path& output_path,
+                           const std::filesystem::path& calibration_path,
+                           const std::vector<std::filesystem::path>& mask_paths,
+                           const bool append_videos) {
+        if (paths.empty() && calibration_path.empty() && mask_paths.empty())
+            return false;
+        if (const auto init = ensure_initialized(); !init) {
+            LOG_ERROR("Cannot open SLAM capture: Python initialization failed");
+            return false;
+        }
+        ensure_builtin_ui_registered();
+        const GilAcquire gil;
+
+        auto make_path_arg = [&]() -> PyObject* {
+            if (paths.empty())
+                return PyUnicode_FromString("");
+            if (paths.size() == 1) {
+                const std::string path_utf8 = lfs::core::path_to_utf8(paths.front());
+                return PyUnicode_FromStringAndSize(path_utf8.data(), static_cast<Py_ssize_t>(path_utf8.size()));
+            }
+            PyObject* list = PyList_New(static_cast<Py_ssize_t>(paths.size()));
+            for (size_t i = 0; i < paths.size(); ++i) {
+                const std::string utf8 = lfs::core::path_to_utf8(paths[i]);
+                PyList_SET_ITEM(list, static_cast<Py_ssize_t>(i),
+                                PyUnicode_FromStringAndSize(utf8.data(), static_cast<Py_ssize_t>(utf8.size())));
+            }
+            return list;
+        };
+        const std::string label_utf8 =
+            !paths.empty() ? lfs::core::path_to_utf8(paths.front()) : lfs::core::path_to_utf8(calibration_path);
+        const std::string output_utf8 = output_path.empty() ? std::string{} : lfs::core::path_to_utf8(output_path);
+        const std::string calib_utf8 =
+            calibration_path.empty() ? std::string{} : lfs::core::path_to_utf8(calibration_path);
+
+        if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
+            if (!query_legacy_capture_windows(cap_mod)) {
+                PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
+                Py_DECREF(cap_mod);
+                if (open_fn && PyCallable_Check(open_fn)) {
+                    PyObject* py_args = PyTuple_New(3);
+                    PyTuple_SET_ITEM(py_args, 0, make_path_arg());
+                    PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
+                    PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
+                    PyObject* py_kwargs = PyDict_New();
+                    if (append_videos)
+                        PyDict_SetItemString(py_kwargs, "append_videos", Py_True);
+                    if (!calib_utf8.empty()) {
+                        PyObject* py_cal = PyUnicode_FromStringAndSize(calib_utf8.data(), static_cast<Py_ssize_t>(calib_utf8.size()));
+                        PyDict_SetItemString(py_kwargs, "calibration_path", py_cal);
+                        Py_DECREF(py_cal);
+                    }
+                    if (!mask_paths.empty()) {
+                        PyObject* py_masks = PyList_New(static_cast<Py_ssize_t>(mask_paths.size()));
+                        for (size_t i = 0; i < mask_paths.size(); ++i) {
+                            const std::string m_utf8 = lfs::core::path_to_utf8(mask_paths[i]);
+                            PyList_SET_ITEM(py_masks, static_cast<Py_ssize_t>(i),
+                                            PyUnicode_FromStringAndSize(m_utf8.data(), static_cast<Py_ssize_t>(m_utf8.size())));
+                        }
+                        PyDict_SetItemString(py_kwargs, "mask_paths", py_masks);
+                        Py_DECREF(py_masks);
+                    }
+                    PyObject* py_res = PyObject_Call(open_fn, py_args, py_kwargs);
+                    Py_DECREF(py_kwargs);
+                    Py_DECREF(py_args);
+                    Py_DECREF(open_fn);
+                    if (!py_res) {
+                        PyErr_Print();
+                        LOG_ERROR("Failed to open capture '{}' in Capture", label_utf8);
+                        return false;
+                    }
+                    Py_DECREF(py_res);
+                    return true;
+                }
+                Py_XDECREF(open_fn);
+                PyErr_Clear();
+            } else {
+                Py_DECREF(cap_mod);
+            }
+        } else {
+            PyErr_Clear();
+        }
+
+        PyObject* slam_mod = PyImport_ImportModule("lfs_plugins.slam_panel");
+        if (!slam_mod) {
+            PyErr_Print();
+            LOG_ERROR("Failed to import lfs_plugins.slam_panel");
+            return false;
+        }
+        PyObject* open_fn = PyObject_GetAttrString(slam_mod, "open_video");
+        Py_DECREF(slam_mod);
+        if (!open_fn || !PyCallable_Check(open_fn)) {
+            Py_XDECREF(open_fn);
+            PyErr_Clear();
+            LOG_ERROR("lfs_plugins.slam_panel.open_video is unavailable");
+            return false;
+        }
+
+        PyObject* py_args = PyTuple_New(3);
+        PyTuple_SET_ITEM(py_args, 0, make_path_arg());
+        PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
+        PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
+
+        PyObject* py_res = PyObject_CallObject(open_fn, py_args);
+        Py_DECREF(py_args);
+        Py_DECREF(open_fn);
+        if (!py_res) {
+            PyErr_Print();
+            LOG_ERROR("Failed to open SLAM capture '{}' in Camera Tracking panel", label_utf8);
+            return false;
+        }
+        Py_DECREF(py_res);
+        return true;
     }
 
 } // namespace lfs::python

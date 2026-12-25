@@ -31,9 +31,9 @@ namespace lfs::vis::training_session_detail {
             params.eval_steps = steps;
     }
 
-    [[nodiscard]] inline lfs::Error training_initialization_error(std::string message) {
+    [[nodiscard]] inline lfs::Error training_start_error(std::string message, const lfs::ErrorCode code) {
         return lfs::make_legacy_error(std::move(message), lfs::LegacyErrorContext{
-                                                              .code = lfs::ErrorCode::FailedPrecondition,
+                                                              .code = code,
                                                               .domain = lfs::ErrorDomain::Training,
                                                               .operation = "training.start",
                                                               .source = LFS_SOURCE_SITE_CURRENT(),
@@ -41,34 +41,8 @@ namespace lfs::vis::training_session_detail {
                                                           });
     }
 
-    inline void refreshCameraEvaluationSplit(
-        lfs::core::Scene& scene,
-        const bool hold_out,
-        const int test_every) {
-        auto cameras = scene.getActiveCameras();
-        std::erase_if(cameras, [](const auto& camera) {
-            return !camera || !camera->has_image();
-        });
-        std::sort(
-            cameras.begin(), cameras.end(),
-            [](const auto& lhs, const auto& rhs) {
-                return lhs->uid() < rhs->uid();
-            });
-
-        const auto split_interval = static_cast<size_t>(std::max(1, test_every));
-        size_t eval_count = 0;
-        for (size_t i = 0; i < cameras.size(); ++i) {
-            const bool is_eval = hold_out && (i % split_interval) == 0;
-            cameras[i]->set_split(
-                is_eval ? lfs::core::CameraSplit::Eval
-                        : lfs::core::CameraSplit::Train);
-            eval_count += is_eval;
-        }
-
-        LOG_INFO(
-            "Refreshed camera evaluation split: {} train, {} val images",
-            cameras.size() - eval_count,
-            eval_count);
+    [[nodiscard]] inline lfs::Error training_initialization_error(std::string message) {
+        return training_start_error(std::move(message), lfs::ErrorCode::FailedPrecondition);
     }
 
     [[nodiscard]] inline lfs::io::project::TrainingFinishReason

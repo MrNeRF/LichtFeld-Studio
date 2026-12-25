@@ -307,7 +307,7 @@ def iter_licht_projects(
     cache = scan_cache or _DirectoryScanCache()
     root = Path(directory).expanduser()
     if not root.is_dir():
-        _log.warning("Asset Manager folder is unavailable: %s", root)
+        _log.debug("Asset Manager folder is unavailable: %s", root)
         return
 
     pruned_user_directories: set[str] = set()
@@ -472,7 +472,7 @@ def scan_asset_folder(
     if cancel_event is not None and cancel_event.is_set():
         return AssetFolderScanResult(cancelled=True)
     if not Path(directory).expanduser().is_dir():
-        _log.warning("Asset Manager folder is unavailable: %s", directory)
+        _log.debug("Asset Manager folder is unavailable: %s", directory)
         return AssetFolderScanResult(unavailable=True)
     if progress is not None:
         progress.report(current_root=directory)

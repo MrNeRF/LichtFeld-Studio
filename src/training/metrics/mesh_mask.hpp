@@ -32,4 +32,8 @@ namespace lfs::training {
                                                     int radius, int close, const core::UndistortParams* distortion = nullptr,
                                                     void* stream = nullptr);
 
+    // The same for a camera FastGS renders through its calibrated lens.
+    [[nodiscard]] core::Tensor splat_point_coverage(const core::Tensor& means, const MeshMaskCamera& camera,
+                                                    int radius, int close, const core::NativeLens& lens);
+
 } // namespace lfs::training

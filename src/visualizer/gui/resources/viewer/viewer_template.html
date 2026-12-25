@@ -29,7 +29,11 @@
                 noanim: url.searchParams.has('noanim'),
                 ministats: url.searchParams.has('ministats'),
                 unified: url.searchParams.has('unified'),
-                aa: url.searchParams.has('aa')
+                aa: url.searchParams.has('aa'),
+                // navigation sensitivity overrides (NaN when absent)
+                rotsens: parseFloat(url.searchParams.get('rotsens')),
+                zoomsens: parseFloat(url.searchParams.get('zoomsens')),
+                movesens: parseFloat(url.searchParams.get('movesens'))
             };
 
             window.sse = {
@@ -199,6 +203,25 @@
                     <input id="fovSlider" type="range" min="10" max="120" step="0.5" value="50">
                     <div id="fovValue">50°</div>
                     <button id="fovReset">Reset FOV</button>
+                </div>
+                <div class="divider"></div>
+                <div class="settingsRow">
+                    <div class="sensLabel">Rotate</div>
+                    <input id="rotateSlider" class="sensSlider" type="range" min="0.1" max="3" step="0.05" value="1">
+                    <div id="rotateValue" class="sensValue">100%</div>
+                </div>
+                <div class="settingsRow">
+                    <div class="sensLabel">Zoom</div>
+                    <input id="zoomSlider" class="sensSlider" type="range" min="0.1" max="3" step="0.05" value="1">
+                    <div id="zoomValue" class="sensValue">100%</div>
+                </div>
+                <div class="settingsRow">
+                    <div class="sensLabel">Move</div>
+                    <input id="moveSlider" class="sensSlider" type="range" min="0.1" max="3" step="0.05" value="1">
+                    <div id="moveValue" class="sensValue">100%</div>
+                </div>
+                <div class="settingsRow">
+                    <button id="sensReset">Reset Sensitivity</button>
                 </div>
                 <div class="settingsRow">
                     <button id="frame">Frame</button>

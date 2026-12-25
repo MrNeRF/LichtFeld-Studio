@@ -511,8 +511,10 @@ namespace lfs::core {
                             PinnedMemoryAllocator::instance().deallocate(p, s);
                     });
                 } else {
-                    // Use regular malloc for CPU memory
-                    ptr = std::malloc(bytes);
+                    // Use calloc for pageable host allocations: for large buffers glibc
+                    // backs calloc with zero-filled anonymous mmap pages (zero physical
+                    // faults until written, identical syscall cost to malloc).
+                    ptr = std::calloc(1, bytes);
                     if (!ptr) {
                         throw std::runtime_error(std::format(
                             "Out of memory: failed to allocate {} bytes ({:.2f} GB) of CPU memory.",
@@ -595,7 +597,7 @@ namespace lfs::core {
                         break;
                     case DataType::UInt32:
                         operand = internal::scalar_operand(
-                            static_cast<int64_t>(static_cast<uint32_t>(value)));
+                            static_cast<int64_t>(static_cast<uint32_t>(std::max(value, 0.0f))));
                         break;
                     }
                     backend_ops.load_fill(
@@ -615,15 +617,15 @@ namespace lfs::core {
                 } else if (result.dtype_ == DataType::Int32) {
                     int* ptr = static_cast<int*>(result.data_);
                     std::fill_n(ptr, result.numel(), static_cast<int>(value));
+                } else if (result.dtype_ == DataType::UInt32) {
+                    uint32_t* ptr = static_cast<uint32_t*>(result.data_);
+                    std::fill_n(ptr, result.numel(), static_cast<uint32_t>(std::max(value, 0.0f)));
                 } else if (result.dtype_ == DataType::Int64) {
                     int64_t* ptr = static_cast<int64_t*>(result.data_);
                     std::fill_n(ptr, result.numel(), static_cast<int64_t>(value));
                 } else if (result.dtype_ == DataType::UInt8) {
                     uint8_t* ptr = static_cast<uint8_t*>(result.data_);
                     std::fill_n(ptr, result.numel(), static_cast<uint8_t>(std::clamp(value, 0.0f, 255.0f)));
-                } else if (result.dtype_ == DataType::UInt32) {
-                    uint32_t* ptr = static_cast<uint32_t*>(result.data_);
-                    std::fill_n(ptr, result.numel(), static_cast<uint32_t>(value));
                 }
             }
             break;
@@ -2625,14 +2627,21 @@ namespace lfs::core {
 
         size_t element_size = dtype_size(first_dtype);
 
-        // ============= OPTIMIZED PATH: First dimension =============
-        if (resolved_dim == 0) {
-            // Concatenating along first dimension - completely contiguous
+        size_t outer_size = 1;
+        for (int i = 0; i < resolved_dim; ++i) {
+            outer_size *= first_shape[i];
+        }
+
+        // ============= OPTIMIZED PATH: Unit outer size (contiguous per-tensor copy) =============
+        if (outer_size == 1) {
+            // Concatenating along dim 0 or any dim whose leading dims are all 1 is completely contiguous.
             if (first_device == Device::GPU) {
                 // Queue-ordered copies, as in the in-place path: no host wait per input.
                 size_t offset = 0;
                 for (const auto& t : tensors) {
                     size_t bytes = t.bytes();
+                    if (bytes == 0)
+                        continue;
                     internal::backend_ops_for(result).copy_device_to_device(
                         internal::CopyRequest{
                             .src = internal::storage_ref(t),
@@ -2648,6 +2657,8 @@ namespace lfs::core {
                 size_t offset = 0;
                 for (const auto& t : tensors) {
                     size_t bytes = t.bytes();
+                    if (bytes == 0)
+                        continue;
                     std::memcpy(
                         static_cast<char*>(result.data_ptr()) + offset,
                         t.data_ptr(),
@@ -2709,11 +2720,6 @@ namespace lfs::core {
         }
 
         // ============= GENERAL PATH: Middle dimensions =============
-        size_t outer_size = 1;
-        for (int i = 0; i < resolved_dim; ++i) {
-            outer_size *= first_shape[i];
-        }
-
         size_t inner_size = 1;
         for (size_t i = resolved_dim + 1; i < first_shape.rank(); ++i) {
             inner_size *= first_shape[i];

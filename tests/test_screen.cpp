@@ -967,9 +967,9 @@ namespace lfs::vis::screen {
         const auto second = source.screen().split(first, SplitAxis::Columns, 0.5f);
         ASSERT_TRUE(second.valid());
         EXPECT_EQ(source.viewSettings(second.value)->split_view_mode, SplitViewMode::Disabled);
-        source.editViewSettings(second.value, [](ViewSettings& s) { s.split_view_mode = SplitViewMode::PLYComparison; });
+        source.editViewSettings(second.value, [](ViewSettings& s) { s.split_view_mode = SplitViewMode::NodeComparison; });
         EXPECT_EQ(source.viewSettings(first.value)->split_view_mode, SplitViewMode::Disabled);
-        EXPECT_EQ(source.viewSettings(second.value)->split_view_mode, SplitViewMode::PLYComparison);
+        EXPECT_EQ(source.viewSettings(second.value)->split_view_mode, SplitViewMode::NodeComparison);
     }
 
     TEST(ViewSettingsOwnershipTest, ComparisonTransferRequestsBothViews) {
@@ -982,7 +982,7 @@ namespace lfs::vis::screen {
         source.editViewSettings(first.value, [](ViewSettings& s) { s.split_view_mode = SplitViewMode::GTComparison; });
         EXPECT_EQ(changed, std::vector<ViewId>{first.value});
         changed.clear();
-        source.editViewSettings(second.value, [](ViewSettings& s) { s.split_view_mode = SplitViewMode::PLYComparison; });
+        source.editViewSettings(second.value, [](ViewSettings& s) { s.split_view_mode = SplitViewMode::NodeComparison; });
         EXPECT_EQ(changed, (std::vector<ViewId>{first.value, second.value}));
         changed.clear();
         source.editViewSettings(second.value, [](ViewSettings& s) { s.focal_length_mm = 55.0f; });

@@ -25,6 +25,7 @@ namespace lfs::core {
         const FailureReport& report);
 
     enum class FailureReportSeverity : uint8_t {
+        Warning,
         Error,
         Critical,
     };

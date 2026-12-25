@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,12 +30,16 @@ namespace lfs::training {
 
         struct Push {
             uint64_t alpha, mask, roi, output, partials;
+            uint64_t extra;
             uint32_t count, mask_bytes, has_roi, mode;
             float power, grad_scale, keep_min, segment_min;
+            float bg_r, bg_g, bg_b;
+            uint32_t flags;
+            uint32_t width, height, radius, padding;
         };
-        static_assert(sizeof(Push) == 72);
-        static_assert(offsetof(Push, count) == 40);
-        static_assert(offsetof(Push, power) == 56);
+        static_assert(sizeof(Push) == 112);
+        static_assert(offsetof(Push, count) == 48);
+        static_assert(offsetof(Push, power) == 64);
 
         struct Pipeline {
             std::shared_ptr<VulkanContext> context;
@@ -162,9 +167,10 @@ namespace lfs::training {
             const StorageRef partial_ref = partials.is_valid() ? ref(partials) : StorageRef{};
             return {alpha.is_valid() ? vk::address(alpha_ref) : 0, vk::address(m),
                     use_roi ? vk::address(roi_ref) : 0, vk::address(out),
-                    partials.is_valid() ? vk::address(partial_ref) : 0,
+                    partials.is_valid() ? vk::address(partial_ref) : 0, 0,
                     count, byte_mask(mask) ? 1u : 0u, use_roi ? 1u : 0u, mode,
-                    0.0f, 0.0f, kernels::kMaskKeepMin, kernels::kMaskSegmentMin};
+                    0.0f, 0.0f, kernels::kMaskKeepMin, kernels::kMaskSegmentMin,
+                    0.0f, 0.0f, 0.0f, 0u, 0u, 0u, 0u, 0u};
         }
 
         std::vector<StorageRef> mask_reads(In mask, In roi) {
@@ -289,12 +295,151 @@ namespace lfs::training {
             return mask;
         }
 
+        void zero_unweighted(Out values, In mask, MaskPhotoMode mode) {
+            const uint32_t count = pixel_count(mask);
+            if (count == 0)
+                return;
+            const Tensor mask_c = mask.contiguous();
+            Tensor no_alpha, no_roi, no_partials;
+            const Push push = make_push(no_alpha, mask_c, no_roi, values, no_partials, count, static_cast<uint32_t>(mode));
+            const auto context = acquire_vulkan_context();
+            launch(context, push, 5, {ref(mask_c)}, {ref(values)}, vk::dispatch_groups(*context, count));
+        }
+
+        void erode_ignore_halo(In weight, In mask, Out temp, Out out, const int radius, const MaskPhotoMode mode) {
+            const uint32_t count = pixel_count(mask);
+            if (count == 0 || radius <= 0)
+                return;
+            const Tensor mask_c = mask.contiguous();
+            const Tensor weight_c = weight.contiguous();
+            const Tensor no_roi;
+            Push push = make_push(weight_c, mask_c, no_roi, out, temp, count, static_cast<uint32_t>(mode));
+            push.height = static_cast<uint32_t>(mask.shape()[0]);
+            push.width = static_cast<uint32_t>(mask.shape()[1]);
+            push.radius = static_cast<uint32_t>(radius);
+            const auto context = acquire_vulkan_context();
+            const uint32_t groups = vk::dispatch_groups(*context, count);
+            launch(context, push, 9, {ref(mask_c)}, {ref(temp)}, groups);
+            launch(context, push, 10, {ref(temp), ref(weight_c)}, {ref(out)}, groups);
+        }
+
+        void censored_clipping_weight(In base_weight, In image, Out weight) {
+            const size_t pixels = image.shape()[1] * image.shape()[2];
+            if (pixels == 0)
+                return;
+            LFS_ASSERT_MSG(pixels <= UINT32_MAX, "Vulkan censored clipping exceeds 32-bit indexing");
+            const auto count = static_cast<uint32_t>(pixels);
+            const Tensor image_c = image.contiguous();
+            const bool has_base = base_weight.is_valid() && base_weight.numel() > 0;
+            const Tensor base_c = has_base ? base_weight.contiguous() : Tensor{};
+            if (has_base)
+                validate_mask(base_c);
+            const StorageRef img_ref = ref(image_c), out_ref = ref(weight);
+            const StorageRef base_ref = has_base ? ref(base_c) : StorageRef{};
+            Push push{};
+            push.mask = has_base ? vk::address(base_ref) : 0;
+            push.output = vk::address(out_ref);
+            push.extra = vk::address(img_ref);
+            push.count = count;
+            push.mask_bytes = (has_base && byte_mask(base_c)) ? 1u : 0u;
+            push.flags = (image_c.dtype() == core::DataType::UInt8 ? 1u : 0u) | (has_base ? 8u : 0u);
+            std::vector<StorageRef> reads{img_ref};
+            if (has_base)
+                reads.push_back(base_ref);
+            const auto context = acquire_vulkan_context();
+            launch(context, push, 6, reads, {out_ref}, vk::dispatch_groups(*context, count));
+        }
+
+        void censored_clipping_hinge(In corrected, In image, In base_weight, Out grad_corrected,
+                                     Out reduction_temp, Out loss, float weight) {
+            const size_t pixels = corrected.shape()[1] * corrected.shape()[2];
+            if (pixels == 0 || weight <= 0.0f) {
+                loss.zero_();
+                return;
+            }
+            LFS_ASSERT_MSG(pixels <= UINT32_MAX / 3u, "Vulkan censored clipping hinge exceeds 32-bit indexing");
+            const auto count = static_cast<uint32_t>(pixels);
+            const uint32_t groups = reduce_groups(count);
+            const Tensor corrected_c = corrected.contiguous();
+            const Tensor image_c = image.contiguous();
+            const bool has_base = base_weight.is_valid() && base_weight.numel() > 0;
+            const Tensor base_c = has_base ? base_weight.contiguous() : Tensor{};
+            if (has_base)
+                validate_mask(base_c);
+            const StorageRef corr_ref = ref(corrected_c), img_ref = ref(image_c),
+                             grad_ref = ref(grad_corrected), scratch_ref = ref(reduction_temp),
+                             loss_ref = ref(loss);
+            const StorageRef base_ref = has_base ? ref(base_c) : StorageRef{};
+            Push push{};
+            push.alpha = vk::address(corr_ref);
+            push.mask = has_base ? vk::address(base_ref) : 0;
+            push.output = vk::address(grad_ref);
+            push.partials = vk::address(scratch_ref);
+            push.extra = vk::address(img_ref);
+            push.count = count;
+            push.mask_bytes = (has_base && byte_mask(base_c)) ? 1u : 0u;
+            push.grad_scale = weight / static_cast<float>(3u * count);
+            push.flags = (image_c.dtype() == core::DataType::UInt8 ? 1u : 0u) |
+                         (corrected_c.dtype() == core::DataType::Float16 ? 2u : 0u) |
+                         (has_base ? 8u : 0u);
+            std::vector<StorageRef> reads{corr_ref, img_ref};
+            if (has_base)
+                reads.push_back(base_ref);
+            const auto context = acquire_vulkan_context();
+            launch(context, push, 7, reads, {grad_ref, scratch_ref}, groups);
+
+            Push reduce{};
+            reduce.output = vk::address(loss_ref);
+            reduce.partials = vk::address(scratch_ref);
+            reduce.count = 3u * count;
+            reduce.mode = groups;
+            reduce.power = weight;
+            launch(context, reduce, 3, {scratch_ref}, {loss_ref}, 1);
+        }
+
+        void solid_color_transmittance_penalty(In image, In alpha, In support, Out grad_alpha,
+                                               const std::array<float, 3> background, float weight, bool accumulate) {
+            const size_t pixels = alpha.numel();
+            if (pixels == 0 || !(weight > 0.0f) || !std::isfinite(weight))
+                return;
+            LFS_ASSERT_MSG(pixels <= UINT32_MAX, "Vulkan solid transmittance penalty exceeds 32-bit indexing");
+            const auto count = static_cast<uint32_t>(pixels);
+            const Tensor image_c = image.contiguous();
+            const Tensor alpha_c = alpha.contiguous();
+            const bool has_support = support.is_valid() && support.numel() > 0;
+            const Tensor support_c = has_support ? support.contiguous() : Tensor{};
+            const StorageRef img_ref = ref(image_c), alpha_ref = ref(alpha_c), grad_ref = ref(grad_alpha);
+            const StorageRef sup_ref = has_support ? ref(support_c) : StorageRef{};
+            Push push{};
+            push.alpha = vk::address(alpha_ref);
+            push.roi = has_support ? vk::address(sup_ref) : 0;
+            push.output = vk::address(grad_ref);
+            push.extra = vk::address(img_ref);
+            push.count = count;
+            push.has_roi = has_support ? 1u : 0u;
+            push.power = weight;
+            push.bg_r = background[0];
+            push.bg_g = background[1];
+            push.bg_b = background[2];
+            push.flags = (image_c.dtype() == core::DataType::UInt8 ? 1u : 0u) | (accumulate ? 4u : 0u);
+            std::vector<StorageRef> reads{img_ref, alpha_ref};
+            if (has_support)
+                reads.push_back(sup_ref);
+            const auto context = acquire_vulkan_context();
+            launch(context, push, 8, reads, {grad_ref}, vk::dispatch_groups(*context, count));
+        }
+
         const MaskOps kVulkanMaskOps{
             .point_coverage = point_coverage,
             .photometric_weight = photometric_weight,
             .opacity_penalty = opacity_penalty,
             .alpha_consistency = alpha_consistency,
             .mesh_coverage = mesh_coverage,
+            .zero_unweighted = zero_unweighted,
+            .erode_ignore_halo = erode_ignore_halo,
+            .censored_clipping_weight = censored_clipping_weight,
+            .censored_clipping_hinge = censored_clipping_hinge,
+            .solid_color_transmittance_penalty = solid_color_transmittance_penalty,
         };
     } // namespace
 

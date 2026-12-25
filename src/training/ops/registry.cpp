@@ -58,6 +58,12 @@ namespace lfs::training {
             case Family::Popspa:
                 return ops.popspa != nullptr && (ops.fast == nullptr || ops.fast->pop_scores != nullptr) &&
                        (ops.gsplat == nullptr || ops.gsplat->pop_scores != nullptr);
+            case Family::Background:
+                return ops.background != nullptr;
+            case Family::Lidar:
+                return ops.lidar != nullptr;
+            case Family::Temporal:
+                return ops.temporal != nullptr;
             case Family::Count:
                 return false;
             }
@@ -132,6 +138,9 @@ namespace lfs::training {
         case Family::Blob: return "Blob";
         case Family::Structure: return "Structure";
         case Family::Popspa: return "Popspa";
+        case Family::Background: return "Background";
+        case Family::Lidar: return "Lidar";
+        case Family::Temporal: return "Temporal";
         case Family::Count: break;
         }
         return {};

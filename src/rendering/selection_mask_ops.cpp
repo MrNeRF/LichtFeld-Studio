@@ -13,6 +13,7 @@
 #include "rendering/render_constants.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <glm/gtc/type_ptr.hpp>
@@ -126,20 +127,27 @@ namespace lfs::rendering {
                           add_mode, transform_indices, valid_nodes, replace_mode);
     }
 
-    void filter_selection_by_node_mask(Tensor& selection, const Tensor& indices, const std::vector<bool>& valid) {
-        if (!selection.is_valid() || !indices.is_valid() || valid.empty() || !nodeMaskRestrictsSelection(valid) ||
-            selection.numel() == 0 || indices.numel() != selection.numel())
-            return;
+    bool filter_selection_by_node_mask(Tensor& selection, const Tensor& indices, const std::vector<bool>& valid) {
+        if (!selection.is_valid())
+            return false;
+        if (valid.empty() || !nodeMaskRestrictsSelection(valid) || selection.numel() == 0)
+            return true;
+        if (!indices.is_valid() || indices.numel() != selection.numel()) {
+            selection.zero_();
+            return false;
+        }
         const auto backend = requireGpuBackend(selection, "node filtering requires a GPU mask");
         const GpuBackendScope scope(backend);
         const auto ids = groupInput(indices, backend, DataType::Int32);
         const auto allowed = Tensor::from_vector(valid, {valid.size()}, Device::GPU);
         lfs::core::filter_points(selection, nullptr, {.indices = &ids, .allowed = &allowed});
+        return true;
     }
 
     namespace {
-        void preparePointFilter(lfs::core::PointFilter& filter, Tensor& matrices, Tensor& ids, const Tensor* transforms,
-                                const Tensor* indices, size_t n, GpuBackend backend) {
+        // Rows whose index names no transform fail the filter instead of borrowing the nearest one.
+        void preparePointFilter(lfs::core::PointFilter& filter, Tensor& matrices, Tensor& ids, Tensor& known,
+                                const Tensor* transforms, const Tensor* indices, size_t n, GpuBackend backend) {
             if (transforms && transforms->is_valid() && transforms->numel()) {
                 matrices = groupInput(*transforms, backend, DataType::Float32);
                 filter.transforms = &matrices;
@@ -147,6 +155,10 @@ namespace lfs::rendering {
             if (indices && indices->is_valid() && indices->numel() == n) {
                 ids = groupInput(*indices, backend, DataType::Int32);
                 filter.indices = &ids;
+            }
+            if (filter.transforms && filter.indices) {
+                known = Tensor::ones({matrices.numel() / 16}, Device::GPU, DataType::Bool);
+                filter.allowed = &known;
             }
         }
     } // namespace
@@ -199,25 +211,29 @@ namespace lfs::rendering {
         }
     } // namespace
 
-    void filter_selection_by_crop(Tensor& selection, const Tensor& means, const Tensor* box_transform,
+    bool filter_selection_by_crop(Tensor& selection, const Tensor& means, const Tensor* box_transform,
                                   const Tensor* box_min, const Tensor* box_max, bool box_inverse,
                                   const Tensor* ellipsoid_transform, const Tensor* ellipsoid_radii,
                                   bool ellipsoid_inverse, const Tensor* transforms, const Tensor* indices, const int scope_node_index,
                                   const SelectionCropPolygon* crop_polygon) {
-        if (!selection.is_valid() || !means.is_valid() || selection.numel() == 0 || means.size(0) != selection.numel())
-            return;
+        if (!selection.is_valid() || !means.is_valid() || means.size(0) != selection.numel())
+            return false;
         const auto complete = [](const Tensor* t, size_t n) { return t && t->is_valid() && t->numel() >= n; };
         const bool box = complete(box_transform, 16) && complete(box_min, 3) && complete(box_max, 3);
         const bool ellipsoid = complete(ellipsoid_transform, 16) && complete(ellipsoid_radii, 3);
         const auto polygon = hostCropPolygon(crop_polygon);
-        if (!box && !ellipsoid && !polygon)
-            return;
+        // A volume the caller passed but that cannot be read must not pass for "no volume".
+        const bool all_volumes_evaluated = (box || !(box_transform || box_min || box_max)) &&
+                                           (ellipsoid || !(ellipsoid_transform || ellipsoid_radii)) &&
+                                           (polygon || !crop_polygon);
+        if ((!box && !ellipsoid && !polygon) || selection.numel() == 0)
+            return all_volumes_evaluated;
         const auto backend = requireGpuBackend(selection, "crop filtering requires a GPU mask");
         const GpuBackendScope scope(backend);
         const auto points = meansNx3(means, selection.numel(), backend);
-        Tensor matrices, ids, bt, bmin, bmax, et, radii;
+        Tensor matrices, ids, known, bt, bmin, bmax, et, radii;
         lfs::core::PointFilter filter{.box_inverse = box_inverse, .ellipsoid_inverse = ellipsoid_inverse};
-        preparePointFilter(filter, matrices, ids, transforms, indices, selection.numel(), backend);
+        preparePointFilter(filter, matrices, ids, known, transforms, indices, selection.numel(), backend);
         const auto shape = [&](const Tensor& t, size_t n) {
             return groupInput(t, backend, DataType::Float32).slice(0, 0, n);
         };
@@ -236,9 +252,9 @@ namespace lfs::rendering {
             filter.ellipsoid_radii = &radii;
         }
         if (scope_node_index >= 0 && !ids.is_valid() && scope_node_index != 0)
-            return;
+            return all_volumes_evaluated;
         const auto original = scope_node_index >= 0 && ids.is_valid() ? selection.clone() : Tensor{};
-        if (box || ellipsoid)
+        if (box || ellipsoid || filter.allowed)
             lfs::core::filter_points(selection, &points, filter);
         if (polygon) {
             // |z| <= half_depth in the polygon frame and the even-odd rule over the outline.
@@ -248,6 +264,7 @@ namespace lfs::rendering {
         }
         if (original.is_valid())
             selection.copy_from(Tensor::where(ids == scope_node_index, selection, original));
+        return all_volumes_evaluated;
     }
 
     void filter_selection_by_screen_window(Tensor& selection, const Tensor& means, const std::array<float, 9>& rotation,
@@ -262,9 +279,19 @@ namespace lfs::rendering {
         const auto backend = requireGpuBackend(selection, "screen filtering requires a GPU mask");
         const GpuBackendScope scope(backend);
         const auto points = meansNx3(means, selection.numel(), backend);
-        const float sanitized_ortho = std::isfinite(ortho) && ortho > 1.e-5f ? ortho : DEFAULT_ORTHO_SCALE;
+        const float sanitized_ortho = sanitizeRasterOrthoScale(ortho);
+        // The point filter only keeps depths in front of its eye. An orthographic window may
+        // reach behind the camera; stepping back along the view keeps the image and shifts the depths.
+        std::array<float, 3> eye = translation;
+        if (model == core::PointProjectionModel::Orthographic && std::isfinite(near_depth) && near_depth <= 0.0f) {
+            const float setback = std::max(1.0f, -near_depth) * 1.0e-3f - near_depth;
+            for (size_t axis = 0; axis < 3; ++axis)
+                eye[axis] += rotation[6 + axis] * setback;
+            near_depth += setback;
+            far_depth += setback;
+        }
         const lfs::core::PointFilterWindow window{.projection = {.rotation = rotation,
-                                                                 .translation = translation,
+                                                                 .translation = eye,
                                                                  .focal_x = fx,
                                                                  .focal_y = fy,
                                                                  .center_x = cx,
@@ -280,8 +307,8 @@ namespace lfs::rendering {
                                                   .offset_x = offset_x,
                                                   .offset_y = offset_y};
         lfs::core::PointFilter filter{.window = &window};
-        Tensor matrices, ids;
-        preparePointFilter(filter, matrices, ids, transforms, indices, selection.numel(), backend);
+        Tensor matrices, ids, known;
+        preparePointFilter(filter, matrices, ids, known, transforms, indices, selection.numel(), backend);
         lfs::core::filter_points(selection, &points, filter);
     }
 

@@ -21,6 +21,7 @@
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_motion.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_execution.hpp"
@@ -227,7 +228,7 @@ namespace {
         const auto cpu = view.cpu().contiguous();
         const auto* bytes = static_cast<const uint8_t*>(cpu.data_ptr());
         const size_t lane_bytes = blocks * sizeof(double);
-        EXPECT_EQ(cpu.bytes(), 3 * lane_bytes);
+        EXPECT_EQ(cpu.bytes(), static_cast<size_t>(lfs::training::kernels::kNormalScratchStatCount) * lane_bytes);
         for (const auto [stat_name, index] : {std::pair{"loss", size_t{0}}, std::pair{"cosine", size_t{2}}}) {
             Field field{"geometry." + std::string(name) + ".partials." + stat_name, Kind::Float, kReduce, {}, {}};
             field.values.resize(blocks);
@@ -289,6 +290,9 @@ namespace {
         case lfs::training::Family::Structure: return table.structure != nullptr;
         case lfs::training::Family::Blob: return table.blob != nullptr;
         case lfs::training::Family::Popspa: return table.popspa != nullptr;
+        case lfs::training::Family::Background: return table.background != nullptr;
+        case lfs::training::Family::Lidar: return table.lidar != nullptr;
+        case lfs::training::Family::Temporal: return table.temporal != nullptr;
         case lfs::training::Family::Count: return false;
         }
         return false;
@@ -564,6 +568,7 @@ namespace {
 
         // September scales the applied mean step, leaving encoded moments unchanged.
         auto mean_step = steps.front();
+        groups[0].gradient.copy_from(pattern({static_cast<size_t>(mean_step.primitives), 3}, 1e-3f, 1)); // the step before may have cleared it
         mean_step.apply_mean_step = true;
         mean_step.bc1_rcp = bc1(2);
         mean_step.bc2_sqrt_rcp = bc2(2);
@@ -621,7 +626,7 @@ namespace {
             }
             auto format_packed = Tensor::zeros(sh_packed.shape(), Device::GPU, DataType::UInt8);
             auto format_moments = Tensor::zeros(sh_bounds.shape(), Device::GPU);
-            auto format_gradient = sh_gradient.clone();
+            auto format_gradient = pattern({floats}, 1e-3f, 41); // a step may clear the one it read
             table->step_sh(value_parameter, format_packed, format_moments, value_bounds,
                            format_gradient, masks, hyper, modifiers,
                            {.primitives = static_cast<int>(n),
@@ -645,6 +650,7 @@ namespace {
             if (active_bases == 16) {
                 // Lower active degree after a populated step: the CUDA kernel
                 // decays inactive moments while retaining their SH values.
+                format_gradient.copy_from(pattern({floats}, 1e-3f, 41));
                 table->step_sh(value_parameter, format_packed, format_moments, value_bounds,
                                format_gradient, masks, hyper, modifiers,
                                {.primitives = static_cast<int>(n),
@@ -836,6 +842,78 @@ namespace {
         table->alpha_consistency(alpha, mask, roi, grad, temp, loss, 10.f);
         keep(out.snapshot, backend, "masks.alpha.grad", grad, kReduce);
         keep(out.snapshot, backend, "masks.alpha.loss", loss, kReduce);
+
+        // Zeroing, and the ignore band grown by a radius, at the values that decide each reading of a mask.
+        constexpr float kNan = std::numeric_limits<float>::quiet_NaN(), kInfinity = std::numeric_limits<float>::infinity();
+        auto spots = Tensor::full({h, w}, 255.f, Device::CPU, DataType::UInt8);
+        auto float_spots = Tensor::full({h, w}, 1.f, Device::CPU);
+        constexpr std::array spot_bytes{0, 1, 127, 128, 250, 251};
+        constexpr std::array spot_floats{0.f, 0.49f, 0.5f, kNan, 0.6f, kInfinity, -1.f, 0.99f};
+        for (size_t s = 0; s < spot_bytes.size(); ++s)
+            spots.ptr<uint8_t>()[(s * 7 % h) * w + (s * 11 + 3) % w] = static_cast<uint8_t>(spot_bytes[s]);
+        for (size_t s = 0; s < spot_floats.size(); ++s)
+            float_spots.ptr<float>()[(s * 9 % h) * w + (s * 13 + 1) % w] = spot_floats[s];
+        const auto base = pattern({h, w}, 1.f, 21);
+        for (const auto mode : {ops::MaskPhotoMode::BinaryGt0, ops::MaskPhotoMode::SegmentAndIgnore}) {
+            for (const auto& [kind, source] : {std::pair{"u8", spots}, std::pair{"f32", float_spots}}) {
+                const std::string tag = std::string(kind) + (mode == ops::MaskPhotoMode::BinaryGt0 ? ".binary" : ".segment");
+                const auto user = source.gpu();
+                auto values = Tensor::full({h, w}, 3.f, Device::GPU);
+                table->zero_unweighted(values, user, mode);
+                keep(out.snapshot, backend, "masks.zero." + tag, values, kExact);
+                for (const int radius : {1, 4, 40}) {
+                    auto halo_temp = Tensor::full({h, w}, -9.f, Device::GPU);
+                    auto eroded = Tensor::full({h, w}, -9.f, Device::GPU);
+                    table->erode_ignore_halo(base, user, halo_temp, eroded, radius, mode);
+                    keep(out.snapshot, backend, "masks.erode." + tag + "." + std::to_string(radius), eroded, kExact);
+                }
+            }
+        }
+
+        // Crushed shadows, clipped highlights, saturated colours and the ramps between them.
+        constexpr size_t n = h * w;
+        auto clipped = Tensor::empty({3, h, w}, Device::CPU, DataType::UInt8);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t c = 0; c < 3; ++c) {
+                const size_t step = (i * 5 + c * 3) % 16;
+                const size_t value = i % 4 == 0 ? step : i % 4 == 1 ? 240 + step
+                                                     : i % 4 == 2   ? (c == 0 ? 255 : 0)
+                                                                    : 40 + 9 * step;
+                clipped.ptr<uint8_t>()[c * n + i] = static_cast<uint8_t>(value);
+            }
+        }
+        const auto image_u8 = clipped.gpu();
+        const auto image_f32 = image_u8.to(DataType::Float32) / 255.f;
+        const auto corrected = image_f32 + pattern({3, h, w}, 0.1f, 23) - 0.03f;
+        const auto byte_base = spots.gpu();
+        for (const bool bytes : {false, true}) {
+            const auto& image = bytes ? image_u8 : image_f32;
+            for (const auto& [kind, base_weight] : {std::pair{"none", Tensor{}}, std::pair{"f32", base}, std::pair{"u8", byte_base}}) {
+                const std::string tag = std::string(bytes ? "u8." : "f32.") + kind;
+                auto censored = Tensor::full({h, w}, -9.f, Device::GPU);
+                table->censored_clipping_weight(base_weight, image, censored);
+                keep(out.snapshot, backend, "masks.censored.weight." + tag, censored, kReduce);
+                for (const auto dtype : {DataType::Float32, DataType::Float16}) {
+                    auto hinge_grad = Tensor::full({3, h, w}, 0.25f, Device::GPU);
+                    auto hinge_loss = Tensor::full({1}, -9.f, Device::GPU);
+                    table->censored_clipping_hinge(corrected.to(dtype), image, base_weight, hinge_grad, temp, hinge_loss, 400.f);
+                    const std::string name = "masks.censored.hinge." + tag + (dtype == DataType::Float16 ? ".half" : ".float");
+                    keep(out.snapshot, backend, name + ".grad", hinge_grad, kReduce);
+                    keep(out.snapshot, backend, name + ".loss", hinge_loss, kReduce);
+                }
+            }
+            auto see_through = pattern({h, w}, 1.f, 25).cpu();
+            see_through.ptr<float>()[5] = kNan;
+            for (const bool accumulate : {false, true}) {
+                for (const bool supported : {false, true}) {
+                    auto closing = Tensor::full({h, w}, 0.5f, Device::GPU);
+                    table->solid_color_transmittance_penalty(image, see_through.gpu(), supported ? base : Tensor{}, closing,
+                                                             {0.97f, 0.98f, 1.f}, 2.f, accumulate);
+                    keep(out.snapshot, backend,
+                         std::format("masks.transmittance.{}.{}.{}", bytes ? "u8" : "f32", accumulate, supported), closing, kReduce);
+                }
+            }
+        }
         return out;
     }
 
@@ -934,8 +1012,9 @@ namespace {
                 keep_geometry_stats(out.snapshot, backend,
                                     std::string_view(name).substr(std::string_view("geometry.").size()),
                                     partials, prefix, k::geometry_loss_block_count(N));
-            } else {
-                keep(out.snapshot, backend, std::string(name) + ".partials.stats", partials.slice(0, prefix, partials_n), kExact);
+            } else if (std::string_view(name) == "geometry.normal") {
+                const size_t shared_end = prefix + 2 * static_cast<size_t>(k::kNormalStatCount) * k::geometry_loss_block_count(N);
+                keep(out.snapshot, backend, std::string(name) + ".partials.stats", partials.slice(0, prefix, shared_end), kExact);
             }
         };
         run("geometry.depth", [&](Tensor& gd, Tensor& ga, Tensor&, Tensor& loss, Tensor& partials) { table->depth(depth_t, alpha_t, target_t, weight_t, gd, ga, loss, partials, {0.5f, 0.25f, 0.f, &anchor}); }, k::depth_loss_partial_count(N), false, true);
@@ -963,6 +1042,16 @@ namespace {
         const auto edge_normal_t = Tensor::from_vector(edge_normal, {3, H, W}, Device::GPU);
         const auto edge_weight_t = Tensor::from_vector(edge_weight, {H, W}, Device::GPU);
         run("geometry.consistency_edges", [&](Tensor& gd, Tensor& ga, Tensor& gn, Tensor& loss, Tensor& partials) { table->consistency(edge_normal_t, edge_depth_t, edge_alpha_t, edge_weight_t, gn, gd, ga, loss, partials, intr, 0.5f); }, k::normal_loss_partial_count(N), true, true);
+
+        // A pixel counts only when its four neighbours are weighted too, so solid regions reach the weighted sums.
+        // The scatter to the neighbours is atomic, in no fixed order, which the exact self-check cannot compare.
+        if (large_unweighted) {
+            auto region_weight = weight;
+            for (size_t i = 0; i < N; ++i)
+                region_weight[i] = (i % W) % 11 == 0 || (i / W) % 13 == 0 ? 0.f : 0.5f + 0.25f * static_cast<float>(i % 3);
+            const auto region_weight_t = Tensor::from_vector(region_weight, {H, W}, Device::GPU);
+            run("geometry.consistency_regions", [&](Tensor& gd, Tensor& ga, Tensor& gn, Tensor& loss, Tensor& partials) { table->consistency(normal_t, depth_t, alpha_t, region_weight_t, gn, gd, ga, loss, partials, intr, 0.5f); }, k::normal_loss_partial_count(N), true, true);
+        }
 
         std::vector<float> xyz(1024 * 3);
         for (size_t i = 0; i < 1024; ++i) {
@@ -1113,8 +1202,20 @@ namespace {
         auto ec_grad_output = pattern(ec_rgb.shape(), 1.f, 47);
         auto ec_grad_grid = Tensor::zeros(ec_grid.shape(), Device::GPU);
         auto ec_grad_rgb = Tensor::zeros(ec_rgb.shape(), Device::GPU);
-        table->slice_backward(ec_grid, ec_rgb, ec_grad_output, ec_offset, ec_grad_grid, ec_grad_rgb, ec_params);
+        auto ec_all_rows = Tensor::zeros(ec_grid.shape(), Device::GPU);
+        table->slice_backward(ec_grid, ec_rgb, ec_grad_output, ec_offset, ec_all_rows, ec_grad_rgb, ec_params);
         keep(out.snapshot, backend, "bilateral.exposure_chroma.backward.rgb", ec_grad_rgb, kConv);
+        // CUDA adds the pixel rows of one call to the grid in no fixed order, so its last bits vary. The exact
+        // self-check gets the same gradient added one row at a time.
+        for (size_t row = 0; row < ec_rgb.shape()[0]; ++row) {
+            auto row_gradient = Tensor::zeros(ec_rgb.shape(), Device::GPU);
+            row_gradient.slice(0, row, row + 1).copy_from(ec_grad_output.slice(0, row, row + 1));
+            auto row_rgb = Tensor::zeros(ec_rgb.shape(), Device::GPU);
+            table->slice_backward(ec_grid, ec_rgb, row_gradient, ec_offset, ec_grad_grid, row_rgb, ec_params);
+        }
+        const float ec_scale = ec_all_rows.abs().max().item<float>();
+        EXPECT_GT(ec_scale, 0.f);
+        EXPECT_LE((ec_all_rows - ec_grad_grid).abs().max().item<float>(), 1e-6f * ec_scale);
         keep(out.snapshot, backend, "bilateral.exposure_chroma.backward.grid", ec_grad_grid, kConv);
 
         auto tv_grid = pattern({2, 9, 3, 4, 5}, 1.f, 5);
@@ -1306,6 +1407,29 @@ namespace {
         table->normalize_scalar(skipped, small_scalar, 1e-6f);
         keep(out.snapshot, backend, "image.normalize.skipped", skipped, kExact);
         keep(out.snapshot, backend, "image.normalize.skipped_reference", skipped_before, kExact);
+
+        // Coarse masks keep the smallest value under each pixel: exact halves and quarters, then fractional footprints.
+        constexpr size_t mask_h = 32, mask_w = 48;
+        auto mask_floats = pattern({2, mask_h, mask_w}, 1.f, 9).cpu();
+        auto mask_bytes = Tensor::empty({2, mask_h, mask_w}, Device::CPU, DataType::UInt8);
+        auto mask_bools = Tensor::empty({2, mask_h, mask_w}, Device::CPU, DataType::Bool);
+        constexpr std::array hole_values{-0.5f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), 0.f};
+        constexpr std::array<uint8_t, 3> segments{0, 128, 255};
+        for (size_t i = 0; i < mask_floats.numel(); ++i) {
+            if (i % 37 == 0)
+                mask_floats.ptr<float>()[i] = hole_values[i / 37 % hole_values.size()];
+            mask_bytes.ptr<uint8_t>()[i] = segments[i * 2654435761u % 97 < 5 ? 0 : i * 40503u % 89 < 12 ? 1
+                                                                                                        : 2];
+            static_cast<uint8_t*>(mask_bools.data_ptr())[i] = i * 2654435761u % 101 < 6 ? 0 : 1;
+        }
+        for (const auto& [coarse_h, coarse_w] : {std::pair<size_t, size_t>{16, 24}, {8, 12}, {13, 21}, {31, 48}, {1, 1}}) {
+            for (const auto& [kind, source_mask] :
+                 {std::pair{"f32", mask_floats}, std::pair{"u8", mask_bytes}, std::pair{"bool", mask_bools}}) {
+                auto coarse = Tensor::empty({2, coarse_h, coarse_w}, Device::GPU, source_mask.dtype());
+                table->downsample(source_mask.gpu(), coarse, ops::DownsampleKind::Mask);
+                keep(out.snapshot, backend, std::format("image.coarse_mask.{}.{}x{}", kind, coarse_h, coarse_w), coarse, kExact);
+            }
+        }
         return out;
     }
 
@@ -2077,6 +2201,148 @@ namespace {
         return out;
     }
 
+    Capture capture_background(GpuBackend backend) {
+        Capture out;
+        const auto* table = lfs::training::training_ops(backend).background;
+        if (!table) {
+            out.error = "missing Background table";
+            return out;
+        }
+        auto state = table->create();
+        constexpr int degree = 2;
+        constexpr size_t K = (degree + 1) * (degree + 1);
+        constexpr size_t H = 16, W = 20;
+        const auto coeffs = pattern({K, 3}, 0.25f, 3);
+        ops::SkyCamera cam{};
+        cam.view = Tensor::from_vector(
+            std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::GPU);
+        cam.intrinsics = {20.f, 20.f, 10.f, 8.f};
+        cam.image = {static_cast<int>(H), static_cast<int>(W)};
+        const ops::SkyMask mask{};
+        Tensor kept_bg;
+        auto image = Tensor::zeros({3, H, W}, Device::GPU);
+        table->render(*state, coeffs, degree, cam, mask, kept_bg, nullptr, image);
+        keep(out.snapshot, backend, "background.image", image, kReduce);
+
+        const auto grad_image = pattern({3, H, W}, 0.1f, 7);
+        const auto alpha = pattern({H, W}, 0.4f, 11) + 0.5f;
+        auto grad_coeffs = Tensor::zeros({K, 3}, Device::GPU);
+        Tensor grad_res, res_hits;
+        table->backward(*state, coeffs, degree, cam, mask, grad_image, alpha, nullptr,
+                        grad_coeffs, grad_res, res_hits, false);
+        keep(out.snapshot, backend, "background.grad_coeffs", grad_coeffs, kReduce);
+
+        auto adam_state = Tensor::zeros({3, K, 3}, Device::GPU);
+        adam_state.slice(0, 0, 1).squeeze(0).copy_from(coeffs);
+        const auto sphere_basis = pattern({64, K}, 0.2f, 13);
+        ops::SkyAdam adam{};
+        adam.lr_dc = 1e-2f;
+        adam.lr_rest = 1e-3f;
+        adam.beta1 = 0.9f;
+        adam.beta2 = 0.999f;
+        adam.eps = 1e-8f;
+        adam.bc1_rcp = 1.f / 0.1f;
+        adam.bc2_sqrt_rcp = 1.f / std::sqrt(0.001f);
+        table->step(adam_state, grad_coeffs, coeffs, sphere_basis, adam);
+        keep(out.snapshot, backend, "background.step.state", adam_state, kReduce);
+        return out;
+    }
+
+    Capture capture_lidar(GpuBackend backend) {
+        Capture out;
+        const auto* table = lfs::training::training_ops(backend).lidar;
+        if (!table) {
+            out.error = "missing Lidar table";
+            return out;
+        }
+        constexpr size_t H = 16, W = 16;
+        std::vector<float> solid_depth_v(H * W, 0.f);
+        std::vector<uint8_t> fg_v(H * W, 0), bw_v(H * W, 0);
+        for (size_t i = 0; i < H * W; ++i) {
+            if (i % 3 != 0) {
+                solid_depth_v[i] = 1.5f + 0.01f * static_cast<float>(i % 19);
+                fg_v[i] = 255;
+                bw_v[i] = 1;
+            }
+        }
+        const auto solid_depth = Tensor::from_vector(solid_depth_v, {H, W}, Device::GPU);
+        auto fg_cpu = Tensor::empty({H, W}, Device::CPU, DataType::UInt8);
+        auto bw_cpu = Tensor::empty({H, W}, Device::CPU, DataType::UInt8);
+        std::memcpy(fg_cpu.data_ptr(), fg_v.data(), fg_v.size());
+        std::memcpy(bw_cpu.data_ptr(), bw_v.data(), bw_v.size());
+        const auto foreground = fg_cpu.gpu();
+        const auto backward_mask = bw_cpu.gpu();
+        auto seal = Tensor::zeros({H, W}, Device::GPU, DataType::UInt8);
+        auto seal_depth = Tensor::zeros({H, W}, Device::GPU);
+        table->foreground_seal(solid_depth, foreground, backward_mask, seal, seal_depth);
+        keep(out.snapshot, backend, "lidar.seal", seal, kExact);
+        keep(out.snapshot, backend, "lidar.seal_depth", seal_depth, kExact);
+
+        const auto alpha = pattern({H, W}, 0.4f, 5) + 0.4f;
+        auto err_map = Tensor::zeros({H, W}, Device::GPU);
+        Tensor empty;
+        table->solid_hole_error(alpha, solid_depth, foreground, empty, empty, err_map, 0.5f);
+        keep(out.snapshot, backend, "lidar.solid_hole_error", err_map, kReduce);
+        return out;
+    }
+
+    Capture capture_temporal(GpuBackend backend) {
+        Capture out;
+        const auto* table = lfs::training::training_ops(backend).temporal;
+        if (!table) {
+            out.error = "missing Temporal table";
+            return out;
+        }
+        constexpr size_t n = 32;
+        constexpr size_t words = sizeof(lfs::core::TemporalMotion) / sizeof(std::int32_t);
+        const auto means = pattern({n, 3}, 1.f, 5);
+        std::vector<float> rots_v(n * 4, 0.f);
+        for (size_t i = 0; i < n; ++i)
+            rots_v[4 * i] = 1.f;
+        const auto rots = Tensor::from_vector(rots_v, {n, 4}, Device::GPU);
+        const auto logits = pattern({n}, 1.f, 7);
+        std::vector<lfs::core::TemporalMotion> motion_v(n);
+        for (size_t i = 0; i < n; ++i) {
+            motion_v[i].anchor = {0.1, 0.2, 0.3};
+            motion_v[i].base.linear = {0.02 * static_cast<double>(i % 5), -0.01, 0.015};
+            motion_v[i].base.angular = {0.01, -0.02, 0.005 * static_cast<double>(i % 3)};
+            motion_v[i].center_seconds = 0.5;
+            motion_v[i].log_duration = 0.0;
+        }
+        std::vector<std::int32_t> motion_words(n * words);
+        std::memcpy(motion_words.data(), motion_v.data(), n * sizeof(lfs::core::TemporalMotion));
+        auto motion = Tensor::from_vector(motion_words, {n, words}, Device::GPU);
+
+        auto def_means = Tensor::zeros({n, 3}, Device::GPU);
+        auto def_rots = Tensor::zeros({n, 4}, Device::GPU);
+        auto def_logits = Tensor::zeros({n}, Device::GPU);
+        table->deform({means, rots, logits}, motion, 0.75, {def_means, def_rots, def_logits}, 0.0, 0.0);
+        keep(out.snapshot, backend, "temporal.deform.means", def_means, kReduce);
+        keep(out.snapshot, backend, "temporal.deform.rots", def_rots, kReduce);
+        keep(out.snapshot, backend, "temporal.deform.logits", def_logits, kReduce);
+
+        const auto grad_def_means = pattern({n, 3}, 0.05f, 11);
+        const auto grad_def_rots = pattern({n, 4}, 0.05f, 13);
+        const auto grad_def_logits = pattern({n}, 0.05f, 17);
+        auto grad_can_means = Tensor::zeros({n, 3}, Device::GPU);
+        auto grad_can_rots = Tensor::zeros({n, 4}, Device::GPU);
+        auto grad_can_logits = Tensor::zeros({n}, Device::GPU);
+        auto grad_motion = Tensor::zeros({n, words}, Device::GPU, DataType::Int32);
+        table->backward({means, rots, logits}, motion, 0.75,
+                        {grad_def_means, grad_def_rots, grad_def_logits},
+                        {grad_can_means, grad_can_rots, grad_can_logits},
+                        grad_motion);
+        keep(out.snapshot, backend, "temporal.backward.means", grad_can_means, kReduce);
+        keep(out.snapshot, backend, "temporal.backward.rots", grad_can_rots, kReduce);
+        keep(out.snapshot, backend, "temporal.backward.motion", grad_motion, kExact);
+
+        auto m1 = Tensor::zeros({n, words}, Device::GPU, DataType::Int32);
+        auto m2 = Tensor::zeros({n, words}, Device::GPU, DataType::Int32);
+        table->step(motion, grad_motion, m1, m2, {});
+        keep(out.snapshot, backend, "temporal.step.motion", motion, kExact);
+        return out;
+    }
+
     Capture capture(lfs::training::Family family, GpuBackend backend) {
         const lfs::test::DefaultGpuBackendForTesting session(backend);
         if (!session.switched()) {
@@ -2105,6 +2371,9 @@ namespace {
         case lfs::training::Family::Structure: return capture_structure(backend);
         case lfs::training::Family::Blob: return capture_blob(backend);
         case lfs::training::Family::Popspa: return capture_popspa(backend);
+        case lfs::training::Family::Background: return capture_background(backend);
+        case lfs::training::Family::Lidar: return capture_lidar(backend);
+        case lfs::training::Family::Temporal: return capture_temporal(backend);
         case lfs::training::Family::Count: break;
         }
         Capture out;
@@ -2859,7 +3128,12 @@ namespace {
             const auto prefix = std::format("calibration.tile.{}", tile_index);
             ops.sample(tile, field, 0, original, rendered, sampled, {empty, empty, empty, empty, empty, empty, nullptr, nullptr, nullptr, nullptr});
             record(prefix + ".samples", sampled, kExact); // integer source coordinates
-            ops.accumulate(tile, field, 0, sampled, rendered, gradient, weights, float(rendered.numel()), 5, 1, tile_index == 0, partials);
+            const float values = float(rendered.numel());
+            auto from_gpu = partials.clone();
+            ops.accumulate(tile, field, 0, sampled, rendered, gradient, weights, values, empty, 5, 1, tile_index == 0, partials);
+            // The number of values may also be a result that is still on the GPU.
+            ops.accumulate(tile, field, 0, sampled, rendered, gradient, weights, 1.f, Tensor::full({1}, values, Device::GPU), 5, 1, tile_index == 0, from_gpu);
+            EXPECT_EQ(partials.to_vector(), from_gpu.to_vector()) << prefix;
             // Each partial sums at most one cell; FMA rounding accumulates across its pixels.
             record(prefix + ".partials", partials, {2e-6, 2e-5});
             if (tile_index == 1) {
@@ -2898,7 +3172,7 @@ namespace {
             Tensor::from_vector(rotations, {views, 9}, Device::GPU),
             Tensor::from_vector(offsets, {rows, 6}, Device::GPU),
             Tensor::zeros({rows, 6}, Device::GPU), Tensor::zeros({rows, 6}, Device::GPU),
-            Tensor::zeros({rows}, Device::GPU), Tensor::empty({views, 4, 4}, Device::GPU), Tensor::empty({3}, Device::GPU)};
+            Tensor::zeros({rows}, Device::GPU), Tensor::empty({views, 4, 4}, Device::GPU), Tensor::empty({views, 3}, Device::GPU)};
         Capture result;
         for (int iteration = 0; iteration < 3; ++iteration) {
             std::vector<float> matrix(16), centre(3);

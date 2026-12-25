@@ -6,6 +6,7 @@
 #include "core/include/core/events.hpp"
 #include "core/include/core/json_utils.hpp"
 #include "core/include/core/logger.hpp"
+#include "core/training_progress_json.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -20,7 +21,6 @@ namespace lfs::core {
 
 namespace lfs::core::events::state {
     ENABLE_TO_JSON(TrainingStarted, total_iterations);
-    ENABLE_TO_JSON(TrainingProgress, iteration, loss, num_gaussians, is_refining);
     ENABLE_TO_JSON(TrainingPaused, iteration);
     ENABLE_TO_JSON(TrainingResumed, iteration);
     ENABLE_TO_JSON(TrainingCompleted, iteration, final_loss, elapsed_seconds, success, user_stopped, error, error_info);

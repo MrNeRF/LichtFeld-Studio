@@ -15,16 +15,23 @@ namespace lfs::training {
 
         // Preserve the mutable pointer access at the original call sites: even read-only
         // kernel inputs must detach pending lazy snapshots before escaping as raw pointers.
-        void conserving_split(const RefineOutputs& parents, const RefineOutputs& children, const Tensor& indices, float scale) {
+        void shaped_split(const RefineOutputs& parents, const RefineOutputs& children, const Tensor& indices,
+                          const lfs::gpu_ops::SplitParams& params) {
             kernels::launch_long_axis_split_gaussians_inplace(
                 parents.means.ptr<float>(), parents.rotations.ptr<float>(), parents.scales.ptr<float>(),
                 parents.sh0.ptr<float>(), nullptr, parents.opacity.ptr<float>(),
                 children.means.ptr<float>(), children.rotations.ptr<float>(), children.scales.ptr<float>(),
                 children.sh0.ptr<float>(), nullptr, children.opacity.ptr<float>(),
-                const_cast<Tensor&>(indices).ptr<int64_t>(), indices.numel(), 0, core::getCurrentCUDAStream(), scale);
+                const_cast<Tensor&>(indices).ptr<int64_t>(), indices.numel(), 0, core::getCurrentCUDAStream(),
+                params.conserve_scale, params.preserve_opacity,
+                params.surfels.is_valid() ? params.surfels.ptr<bool>() : nullptr,
+                params.surfels.is_valid() ? params.surfels.numel() : 0);
+        }
+        void conserving_split(const RefineOutputs& parents, const RefineOutputs& children, const Tensor& indices, float scale) {
+            shaped_split(parents, children, indices, {.conserve_scale = scale});
         }
         void split(const RefineOutputs& parents, const RefineOutputs& children, const Tensor& indices) {
-            conserving_split(parents, children, indices, 0.f);
+            shaped_split(parents, children, indices, {});
         }
         void fill_slots(const Tensor& indices, const RefineInputs& source, const RefineOutputs& destination, Tensor& free_mask) {
             kernels::launch_fill_free_slots_fused(
@@ -65,6 +72,28 @@ namespace lfs::training {
             pruning::launch_compute_near_zero_rotation_mask(rotations.ptr<float>(), mask.ptr<uint8_t>(),
                                                             rotations.shape()[0], core::getCurrentCUDAStream());
         }
+        void normalize_and_accumulate_edge_scores_sparse(const Tensor& visible, Tensor& view_scores, Tensor& score_sum,
+                                                         const Tensor& frozen) {
+            kernels::launch_normalize_and_accumulate_edge_scores_sparse(
+                view_scores.ptr<float>(), score_sum.ptr<float>(), frozen.is_valid() ? frozen.ptr<bool>() : nullptr,
+                frozen.is_valid() ? frozen.numel() : 0, visible.ptr<uint32_t>(), visible.numel(),
+                core::getCurrentCUDAStream());
+        }
+        void normalize_and_accumulate_edge_scores(Tensor& view_scores, Tensor& score_sum, const Tensor& frozen) {
+            kernels::launch_normalize_and_accumulate_edge_scores_sparse(
+                view_scores.ptr<float>(), score_sum.ptr<float>(), frozen.is_valid() ? frozen.ptr<bool>() : nullptr,
+                frozen.is_valid() ? frozen.numel() : 0, nullptr, view_scores.numel(), core::getCurrentCUDAStream());
+        }
+        float select_positive_median(const Tensor& values) {
+            return kernels::launch_select_positive_median(values.ptr<float>(), values.numel(), core::getCurrentCUDAStream());
+        }
+        void hard_invalid_mask(const Tensor& means, const Tensor& log_scales, const Tensor& rotations,
+                               const Tensor& raw_opacity, Tensor& mask, float min_raw_opacity, float min_log_scale) {
+            pruning::launch_compute_mrnf_hard_invalid_mask(
+                means.ptr<float>(), log_scales.ptr<float>(), rotations.ptr<float>(), raw_opacity.ptr<float>(),
+                static_cast<uint8_t*>(mask.data_ptr()), means.shape()[0], min_raw_opacity, min_log_scale,
+                core::getCurrentCUDAStream());
+        }
         const lfs::gpu_ops::RefineOps kCudaRefineOps{
             .split = split,
             .fill_slots = fill_slots,
@@ -75,6 +104,11 @@ namespace lfs::training {
             .dead_mask = dead_mask,
             .rotation_mask = rotation_mask,
             .conserving_split = conserving_split,
+            .shaped_split = shaped_split,
+            .normalize_and_accumulate_edge_scores_sparse = normalize_and_accumulate_edge_scores_sparse,
+            .normalize_and_accumulate_edge_scores = normalize_and_accumulate_edge_scores,
+            .select_positive_median = select_positive_median,
+            .hard_invalid_mask = hard_invalid_mask,
         };
     } // namespace
 

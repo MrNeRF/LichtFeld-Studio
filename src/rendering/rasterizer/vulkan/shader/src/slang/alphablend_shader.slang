@@ -377,10 +377,12 @@ void main(
     #endif
     bool is_inside = (pix_coord.x < W && pix_coord.y < H);
     const uint pix_id = pix_coord.y * W + pix_coord.x;
+    const bool fringe_depth_fallback = (uniforms.mip_filter & 32u) != 0u;
     float4 curr_pixel_state = float4(0, 0, 0, 1);
     float median_depth = FAR_DEPTH;
     float weighted_depth = 0.0f;
     float weighted_alpha = 0.0f;
+    float fringe_depth_num = 0.0f;
     int32_t local_n_contrib = 0;
 #if LFS_STOCHASTIC_RASTER
     uint selected_id = 0xffffffffu;
@@ -397,14 +399,20 @@ void main(
             weighted_depth = final_pixel_depth[pix_id];
             weighted_alpha = pixel_depth_weight[pix_id];
         } else {
-            median_depth = final_pixel_depth[pix_id];
+            const float stored_depth = final_pixel_depth[pix_id];
+            if (fringe_depth_fallback && stored_depth < 0.0f) {
+                median_depth = FAR_DEPTH;
+                fringe_depth_num = (-stored_depth) * max(1.0f - curr_pixel_state.a, 0.0f);
+            } else {
+                median_depth = stored_depth;
+            }
         }
     }
 #if LFS_SELECTION_OUTLINE
     uint outline_id = uniforms.depth_wave > 0u && is_inside ? outline_ids[pix_id] & 0x3fffffffu : 0u;
     const bool outline_has_indices = overlay_enabled(overlay_params[OVERLAY_PARAM_EMPHASIS_FLAGS].y);
     // All lanes in this workgroup belong to the same render tile. The
-    // prepass stores its final selected rank in the canonical radial sort.
+    // prepass stores its final selected rank in the canonical depth sort.
     uint outline_tile_bound = outline_tiles[groupID.y * uniforms.grid_width + groupID.x];
     uint outline_rank_offset = uniforms.grid_width * uniforms.grid_height;
     bool outline_active = is_inside && outline_tile_bound != 0u;
@@ -579,6 +587,7 @@ void main(
               #endif
 #if LFS_STOCHASTIC_RASTER
                 float splat_depth = collected_depth[j];
+                // The projection's sort key: axial in orthographic views, radial otherwise.
                 float depth_metric = collected_depth_metric[j];
                 // Unsorted traversal still permits an early depth test. Reject
                 // farther fragments before evaluating their Gaussian kernel.
@@ -754,6 +763,10 @@ void main(
                     weighted_depth += depth_weight * splat_depth;
                     weighted_alpha += depth_weight;
                 }
+                if (fringe_depth_fallback && median_depth >= FAR_DEPTH &&
+                    splat_depth > 0.0f && splat_depth < FAR_DEPTH) {
+                    fringe_depth_num += (gauss_rgba.a * curr_pixel_state.a) * splat_depth;
+                }
                 if (median_depth >= FAR_DEPTH && curr_pixel_state.a > 0.5f && new_pixel_state.a <= 0.5f) {
                     median_depth = splat_depth;
                 }
@@ -789,7 +802,8 @@ void main(
 #if !LFS_OUTLINE_ONLY
 #if LFS_STOCHASTIC_RASTER
         n_contributors[pix_id] = asint(selected_id);
-        // Preserve native alpha blending's radial ordering while retaining
+        // Preserve native alpha blending's sort ordering (squared radial
+        // distance; shifted axial depth in orthographic views) while retaining
         // view-space Z separately for reprojection, picking, and mesh depth.
         pixel_depth_weight[pix_id] = nearest_metric;
 #else
@@ -805,7 +819,14 @@ void main(
             final_pixel_depth[pix_id] = weighted_depth;
             pixel_depth_weight[pix_id] = weighted_alpha;
         } else {
-            final_pixel_depth[pix_id] = median_depth;
+            float out_depth = median_depth;
+            if (out_depth >= FAR_DEPTH && fringe_depth_fallback) {
+                const float fringe_alpha = max(1.0f - curr_pixel_state.a, 0.0f);
+                if (fringe_alpha > 1.0e-4f && fringe_depth_num > 0.0f) {
+                    out_depth = -clamp(fringe_depth_num / fringe_alpha, 1.0e-4f, 1.0e8f);
+                }
+            }
+            final_pixel_depth[pix_id] = out_depth;
         }
 #endif
     }

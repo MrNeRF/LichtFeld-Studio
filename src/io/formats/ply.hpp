@@ -10,6 +10,10 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 
+namespace lfs::io::project {
+    struct TemporalSplatPlayback;
+}
+
 namespace lfs::io {
 
     namespace ply_constants {
@@ -28,7 +32,7 @@ namespace lfs::io {
     // Result end to end (Section 5.4); PLYLoader adapts to the legacy io::Result
     // surface at the loader boundary.
     lfs::Result<LoadOutcome<SplatData>> load_ply(const std::filesystem::path& filepath,
-                                                 const LoadOptions& options = {});
+                                                 const LoadOptions& options = {}, project::TemporalSplatPlayback* playback = nullptr);
 
     // Override the streamed q16 encode band (primitives). Must be a multiple of
     // 256, or 0 to restore the default (1 << 20). Tests only.

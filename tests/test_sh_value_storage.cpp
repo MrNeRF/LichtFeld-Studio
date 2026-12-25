@@ -13,6 +13,7 @@
 #include "core/tensor_cuda_interop.hpp"
 #include "core/tensor_upload.hpp"
 #include "cuda_backend_test.hpp"
+#include "diagnostics/vram_profiler.hpp"
 #include "fast_raster_test_helpers.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/ply.hpp"
@@ -251,6 +252,35 @@ TEST_F(ShValueStorageTest, Q16WorkspaceGrowthAfterReleasedStreamDoesNotReportCud
     sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
 }
 
+TEST_F(ShValueStorageTest, Q16SplitKeepsNoBlockRunWorkspace) {
+    auto& profiler = lfs::diagnostics::VramProfiler::instance();
+    struct Restore {
+        lfs::diagnostics::VramProfiler& profiler;
+        bool profiling;
+        ~Restore() {
+            profiler.setEnabled(profiling);
+            sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
+        }
+    } restore{profiler, profiler.enabled()};
+    profiler.setEnabled(true);
+    auto splat = make_random_sh3(2 * (512 * kN + 17));
+    const auto rows = static_cast<size_t>(splat.size());
+    const Tensor canonical = splat.shN_canonical();
+    sh_value::set_sh_value_quant_enabled_for_testing(true);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(splat));
+    {
+        const Tensor indices = Tensor::arange(static_cast<float>(rows)).to(DataType::Int64);
+        LiveModelMutationGuard mutation_guard("q16_split_workspace_test");
+        sh_value::scatter_canonical_into_shN(splat, indices, canonical);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    size_t workspace_bytes = 0;
+    for (const auto& row : profiler.snapshot().rows)
+        if (row.label.starts_with("training.q16.block_runs"))
+            workspace_bytes += row.live_bytes;
+    EXPECT_EQ(workspace_bytes, 0u) << "the split's block-run workspace stays on the device after the split";
+}
+
 TEST_F(ShValueStorageTest, CanonicalExportIsFp32BitCompat) {
     sh_value::set_sh_value_quant_enabled_for_testing(true);
     auto splat = make_random_sh3(64);
@@ -413,6 +443,28 @@ TEST_F(ShValueStorageTest, ViewerExternalBindAcceptsCompleteQ16PairWithoutRehome
     sh_value::set_sh_value_quant_enabled_for_testing(std::nullopt);
 }
 
+TEST_F(ShValueStorageTest, ViewerExternalBindRetainsClipPlayback) {
+    auto splat = make_random_sh3(64);
+    auto motion = std::make_shared<const std::vector<lfs::core::TemporalSplatRow>>(splat.size());
+    auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+    timeline->fps = 2;
+    timeline->frames = 4;
+    timeline->clips = {{0, 4, 0, 4}};
+    timeline->groups = {{splat.size(), 0}};
+    splat.temporal_rows = motion;
+    splat.temporal_time_range = lfs::core::TemporalSplatTimeRange{0, 1.5};
+    splat.playback_timeline = timeline;
+
+    int allocations = 0;
+    const auto result = lfs::io::migrateSplatTensorsToAllocator(splat, counting_viewer_allocator(allocations));
+    ASSERT_TRUE(result.has_value()) << result.error().format();
+    ASSERT_GT(allocations, 0);
+    EXPECT_TRUE(splat.has_temporal_motion());
+    EXPECT_EQ(splat.temporal_rows, motion);
+    EXPECT_EQ(splat.playback_timeline, timeline);
+    EXPECT_EQ(splat.temporal_time_range->last_seconds, 1.5);
+}
+
 TEST_F(ShValueStorageTest, ViewerExternalBindRehomesDegradedQ16BoundsAsPair) {
     sh_value::set_sh_value_quant_enabled_for_testing(true);
     auto splat = make_random_sh3(64);
@@ -510,7 +562,9 @@ TEST_F(ShValueStorageTest, Q16DeletedMaskMergeBoundsDeviceAllocations) {
 
     ASSERT_NE(merged, nullptr);
     ASSERT_EQ(merged->size(), count - count / 32);
-    EXPECT_LE(merge_allocations, 8u)
+    // The row list, one buffer per copied parameter (5), the decoded rows of the SH coefficients and their upload,
+    // and the quantized coefficients with their bounds.
+    EXPECT_LE(merge_allocations, 10u)
         << "compact deleted-row merge should not allocate a full-source decode and a second gather";
     expect_tensors_bitwise_equal(expected, merged->shN_canonical_cpu(),
                                  "q16 deleted-row merge shN");

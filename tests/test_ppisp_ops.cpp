@@ -6,10 +6,12 @@
 #include "core/tensor_cuda_interop.hpp"
 #include "cuda_backend_test.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "training/components/ppisp_controller_pool.hpp"
 #include "training/kernels/ppisp.cuh"
 #include "training/kernels/ppisp_controller.cuh"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <vector>
@@ -95,8 +97,7 @@ namespace {
         const ops::PPISPAdamUpdateParams h{0.003f, 0.9f, 0.999f, 10.f, 31.622776f, 1e-8f};
         Group a(257), b(257);
         ppisp().adam(a.bindings(), h);
-        kernels::launch_ppisp_adam_update(b.p.ptr<float>(), b.m.ptr<float>(), b.v.ptr<float>(),
-                                          b.g.ptr<float>(), 257, h.lr, h.beta1, h.beta2, h.bc1_rcp, h.bc2_sqrt_rcp, h.eps, nullptr);
+        kernels::launch_ppisp_adam_update_batched(b.native(), {}, {}, {}, h.lr, h.beta1, h.beta2, h.bc1_rcp, h.bc2_sqrt_rcp, h.eps, nullptr);
         same(a.p, b.p);
         same(a.m, b.m);
         same(a.v, b.v);
@@ -129,7 +130,7 @@ namespace {
             Tensor absent;
             ppisp().vignetting_regularization(p, mode == 0 ? absent : ga, mode == 1 ? absent : la, .01f, .02f, .03f);
             kernels::launch_ppisp_vignetting_reg(p.ptr<float>(), mode == 0 ? nullptr : gb.ptr<float>(),
-                                                 mode == 1 ? nullptr : lb.ptr<float>(), 1, .01f, .02f, .03f, nullptr);
+                                                 mode == 1 ? nullptr : lb.ptr<float>(), 1, .01f, .02f, .03f, 0.f, nullptr);
             same(ga, gb);
             same(la, lb);
         }
@@ -170,6 +171,49 @@ namespace {
             same(wa, wb);
             same(ba, bb);
         }
+    }
+
+    TEST_F(PPISPOpsTest, ControllerStepOnAnotherStreamIsSeenByTheDefaultStream) {
+        cudaStream_t other = nullptr;
+        ASSERT_EQ(cudaStreamCreateWithFlags(&other, cudaStreamNonBlocking), cudaSuccess);
+        {
+            lfs::training::PPISPControllerPool::Config config;
+            config.lr = 0.01;
+            config.warmup_steps = 1;
+            lfs::training::PPISPControllerPool pool(1, 1000, config);
+            pool.allocate_buffers(48, 48);
+            const auto predict = [&] {
+                return pool.predict(0, Tensor::full({1, 3, 48, 48}, 0.2f, Device::GPU), 0.5f).cpu().to_vector();
+            };
+            const auto expect_near = [](const std::vector<float>& actual, const std::vector<float>& expected) {
+                ASSERT_EQ(actual.size(), 9u);
+                for (size_t i = 0; i < actual.size(); ++i)
+                    EXPECT_NEAR(actual[i], expected[i], 1e-4f) << i;
+            };
+            const auto reference = predict();
+            ASSERT_EQ(reference.size(), 9u);
+
+            std::vector<float> updated;
+            {
+                const lfs::core::CUDAStreamGuard guard(other);
+                expect_near(predict(), reference);
+                pool.backward(0, Tensor::ones({1, 9}, Device::GPU));
+                pool.optimizer_step(0);
+                pool.zero_grad();
+                updated = predict();
+            }
+            ASSERT_EQ(updated.size(), 9u);
+            float change = 0.f;
+            for (size_t i = 0; i < updated.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(updated[i]));
+                change = std::max(change, std::abs(updated[i] - reference[i]));
+            }
+            EXPECT_GT(change, 1e-6f);
+            // The default stream must read the weights the other stream wrote.
+            expect_near(predict(), updated);
+        }
+        lfs::core::release_cuda_stream(other);
+        EXPECT_EQ(cudaStreamDestroy(other), cudaSuccess);
     }
 
     TEST(TrainingOpsPPISP, RequiresEnabledFamiliesAndLeavesOtherBackendsUnavailable) {

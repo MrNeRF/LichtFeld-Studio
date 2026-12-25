@@ -57,10 +57,11 @@ def test_viewer_equirectangular_software_projection_uses_rasterizer_mapping():
 def test_gpu_environment_pass_uses_top_down_viewport_coordinates():
     source = _read("src/visualizer/rendering/resources/viewport/environment.frag")
 
-    assert "vec2 viewport_uv = vec2(TexCoord.x, 1.0 - TexCoord.y);" in source
-    assert "return lfs_equirect_direction(vec2(viewport_uv.x, 1.0 - viewport_uv.y));" in source
+    assert "vec2 screen_uv = (gl_FragCoord.xy - push.rect_origin_size.xy) / max(push.rect_origin_size.zw, vec2(1.0));" in source
+    assert "return lfs_equirect_direction(screen_uv);" in source
     assert "return lfs_equirect_uv(dir);" in source
-    assert "vec2 pixel = viewport_uv * viewport;" in source
+    assert "vec2 pixel = screen_uv * viewport;" in source
+    assert "(push.intrinsics.w - pixel.y) / max(push.intrinsics.y, 1e-6)" in source
 
 
 def test_video_export_forwards_panorama_to_every_gaussian_readback():

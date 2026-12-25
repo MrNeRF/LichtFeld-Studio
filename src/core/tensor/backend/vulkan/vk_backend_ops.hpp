@@ -206,6 +206,8 @@ namespace lfs::core::internal {
         void set_allocation_iteration(int) override;
         void record_tensor_allocation(StorageRef, const StridedLayout&, size_t) override;
         void copy_host_to_device(const CopyRequest&) override;
+        // The upload ring has taken the bytes by then.
+        [[nodiscard]] bool uploads_read_source_later() const override { return false; }
         void copy_device_to_host(const CopyRequest&) override;
         void copy_device_to_device(const CopyRequest&) override;
         void memset(const FillRequest&) override;

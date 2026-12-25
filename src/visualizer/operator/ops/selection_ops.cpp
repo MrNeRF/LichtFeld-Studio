@@ -100,7 +100,7 @@ namespace lfs::vis::op {
 
     OperatorResult SelectionStrokeOperator::modal(OperatorContext& ctx, OperatorProperties& /*props*/) {
         auto* const service = ctx.scene().getSelectionService();
-        if (!service) {
+        if (!service || !service->isInteractiveSelectionActive()) {
             return OperatorResult::CANCELLED;
         }
 
@@ -116,10 +116,6 @@ namespace lfs::vis::op {
             }
 
             service->updateInteractiveSelection(glm::vec2(move->position));
-            if (shape_ == lfs::vis::SelectionShape::Box ||
-                shape_ == lfs::vis::SelectionShape::Sphere) {
-                service->refreshInteractivePreview();
-            }
             if (shape_ == lfs::vis::SelectionShape::Polygon) {
                 return service->isInteractivePolygonVertexDragActive()
                            ? OperatorResult::RUNNING_MODAL

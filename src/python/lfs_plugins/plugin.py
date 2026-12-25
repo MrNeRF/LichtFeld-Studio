@@ -51,6 +51,7 @@ class PluginInfo:
     plugin_api: str = ""
     lichtfeld_version: str = ""
     required_features: List[str] = field(default_factory=list)
+    display_name: str = ""
 
 
 @dataclass

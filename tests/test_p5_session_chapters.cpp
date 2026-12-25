@@ -105,6 +105,84 @@ namespace {
         std::optional<std::string> previous_;
     };
 
+    TEST(P5SessionChapterTest, CameraAtmosphereDoesNotLeakIntoOlderViews) {
+        lfs::vis::RenderSettings settings;
+        settings.haze_enabled = true;
+        settings.haze_mode = 1;
+        settings.haze_strength = 64.0f;
+        settings.haze_visibility = 35.0f;
+        settings.haze_variation = 55.0f;
+        settings.haze_color = {0.35f, 0.55f, 0.65f};
+        settings.haze_speed = 45.0f;
+        settings.haze_offset_x = -0.123456789;
+        settings.haze_offset_z = 0.625;
+        settings.haze_direction = 270.0f;
+        settings.haze_scale = 72.0f;
+        settings.haze_turbulence = 85.0f;
+        settings.haze_start = 1.5f;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->haze_enabled);
+        EXPECT_EQ(restored->haze_mode, 1);
+        EXPECT_FLOAT_EQ(restored->haze_strength, 64.0f);
+        EXPECT_FLOAT_EQ(restored->haze_visibility, 35.0f);
+        EXPECT_FLOAT_EQ(restored->haze_variation, 55.0f);
+        EXPECT_EQ(restored->haze_color, settings.haze_color);
+        EXPECT_FLOAT_EQ(restored->haze_speed, 45.0f);
+        EXPECT_DOUBLE_EQ(restored->haze_offset_x, settings.haze_offset_x);
+        EXPECT_DOUBLE_EQ(restored->haze_offset_z, settings.haze_offset_z);
+        EXPECT_FLOAT_EQ(restored->haze_direction, 270.0f);
+        EXPECT_FLOAT_EQ(restored->haze_scale, 72.0f);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, 85.0f);
+        EXPECT_FLOAT_EQ(restored->haze_start, 1.5f);
+
+        for (const auto* key : {"haze_enabled", "haze_mode", "haze_strength", "haze_visibility", "haze_variation",
+                                "haze_color", "haze_speed", "haze_start", "haze_direction", "haze_scale",
+                                "haze_turbulence", "haze_offset_x", "haze_offset_z"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        const lfs::vis::RenderSettings defaults;
+        EXPECT_FALSE(restored->haze_enabled);
+        EXPECT_EQ(restored->haze_mode, defaults.haze_mode);
+        EXPECT_FLOAT_EQ(restored->haze_strength, defaults.haze_strength);
+        EXPECT_FLOAT_EQ(restored->haze_visibility, defaults.haze_visibility);
+        EXPECT_FLOAT_EQ(restored->haze_variation, defaults.haze_variation);
+        EXPECT_FLOAT_EQ(restored->haze_start, defaults.haze_start);
+        EXPECT_FLOAT_EQ(restored->haze_speed, defaults.haze_speed);
+        EXPECT_EQ(restored->haze_offset_x, defaults.haze_offset_x);
+        EXPECT_EQ(restored->haze_offset_z, defaults.haze_offset_z);
+        EXPECT_FLOAT_EQ(restored->haze_direction, defaults.haze_direction);
+        EXPECT_FLOAT_EQ(restored->haze_scale, defaults.haze_scale);
+        EXPECT_FLOAT_EQ(restored->haze_turbulence, defaults.haze_turbulence);
+        EXPECT_EQ(restored->haze_color, defaults.haze_color);
+    }
+
+    TEST(P5SessionChapterTest, ChromaticAberrationRestoresPerView) {
+        lfs::vis::RenderSettings settings;
+        settings.chromatic_aberration_enabled = true;
+        settings.chromatic_shift = 0.125f;
+        settings.chromatic_edge_bias = 35.0f;
+        settings.chromatic_reverse = true;
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, settings.chromatic_shift);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, settings.chromatic_edge_bias);
+        EXPECT_TRUE(restored->chromatic_reverse);
+
+        for (const auto* key : {"chromatic_aberration_enabled", "chromatic_shift", "chromatic_edge_bias", "chromatic_reverse"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        EXPECT_FALSE(restored->chromatic_aberration_enabled);
+        EXPECT_FLOAT_EQ(restored->chromatic_shift, lfs::vis::RenderSettings{}.chromatic_shift);
+        EXPECT_FLOAT_EQ(restored->chromatic_edge_bias, lfs::vis::RenderSettings{}.chromatic_edge_bias);
+        EXPECT_FALSE(restored->chromatic_reverse);
+    }
+
     TEST(P5SessionChapterTest, ShaderAssetCountAndAggregateSourceBoundaries) {
         using Json = lfs::io::JsonChapterDom::Json;
         auto root = json_root(ShaderLibraryChapter{}.dom());
@@ -1482,6 +1560,42 @@ namespace {
         EXPECT_TRUE(renderSettingsFromProjectJson(written));
     }
 
+    TEST(P5SessionChapterTest, DepthOfFieldRoundTripsWithoutLeakingIntoOlderProjects) {
+        lfs::vis::RenderSettings settings;
+        settings.depth_of_field = true;
+        settings.aperture_fstop = 2.8f;
+        settings.focus_distance = 13.0f;
+        settings.lens_scene_units_per_meter = 5.0f;
+        settings.focus_point_locked = true;
+        settings.show_focus_point = false;
+        settings.focus_point = {2.0f, 4.0f, -8.0f};
+        auto json = renderSettingsToProjectJson(settings);
+        auto restored = renderSettingsFromProjectJson(json);
+        ASSERT_TRUE(restored);
+        EXPECT_TRUE(restored->depth_of_field);
+        EXPECT_FLOAT_EQ(restored->aperture_fstop, 2.8f);
+        EXPECT_FLOAT_EQ(restored->focus_distance, 13.0f);
+        EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, 5.0f);
+        EXPECT_TRUE(restored->focus_point_locked);
+        EXPECT_FALSE(restored->show_focus_point);
+        EXPECT_EQ(restored->focus_point, settings.focus_point);
+        EXPECT_FLOAT_EQ(restored->focusDistanceForView(glm::mat4(1.0f)), 8.0f);
+
+        for (const auto* key : {"depth_of_field", "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
+                                "focus_point_locked", "show_focus_point", "focus_point"})
+            json.erase(key);
+        restored = renderSettingsFromProjectJson(json, settings);
+        ASSERT_TRUE(restored);
+        const lfs::vis::RenderSettings defaults;
+        EXPECT_FALSE(restored->depth_of_field);
+        EXPECT_FALSE(restored->focus_point_locked);
+        EXPECT_TRUE(restored->show_focus_point);
+        EXPECT_FLOAT_EQ(restored->focusDistanceForView(glm::mat4(1.0f)), defaults.focus_distance);
+        EXPECT_FLOAT_EQ(restored->aperture_fstop, defaults.aperture_fstop);
+        EXPECT_FLOAT_EQ(restored->focus_distance, defaults.focus_distance);
+        EXPECT_FLOAT_EQ(restored->lens_scene_units_per_meter, defaults.lens_scene_units_per_meter);
+    }
+
     TEST(P5SessionChapterTest,
          GalleryColorSettingsPersistAndOldProjectsKeepTheirAppearance) {
         lfs::vis::RenderSettings settings;
@@ -1879,6 +1993,29 @@ namespace {
             lfs::vis::ToolType::None);
         EXPECT_TRUE(
             viewer.getGuiManager()->isSequencerVisible());
+    }
+
+    // Entering a node comparison starts at its first pair, unless the restored project names one.
+    TEST(P5SessionChapterTest, SplitViewOffsetSurvivesNodeComparisonRestore) {
+        lfs::event::EventBridge::instance().clear_all();
+        lfs::vis::ViewerOptions options;
+        options.show_startup_overlay = false;
+        lfs::vis::VisualizerImpl viewer(options);
+        auto* rendering = viewer.getRenderingManager();
+        ASSERT_NE(rendering, nullptr);
+        constexpr std::size_t saved_offset = 7;
+
+        auto staged = rendering->getSettings();
+        staged.split_view_offset = saved_offset;
+        rendering->updateSettings(staged);
+        rendering->restoreSplitViewMode(lfs::vis::SplitViewMode::NodeComparison, viewer.getViewport());
+        EXPECT_EQ(rendering->getSettings().split_view_offset, 0u);
+
+        rendering->restoreSplitViewMode(lfs::vis::SplitViewMode::Disabled, viewer.getViewport());
+        rendering->restoreSplitViewMode(lfs::vis::SplitViewMode::NodeComparison, viewer.getViewport(),
+                                        std::nullopt, saved_offset);
+        EXPECT_EQ(rendering->getSettings().split_view_mode, lfs::vis::SplitViewMode::NodeComparison);
+        EXPECT_EQ(rendering->getSettings().split_view_offset, saved_offset);
     }
 
     TEST(P5SessionChapterTest,
@@ -3339,6 +3476,50 @@ namespace {
         EXPECT_TRUE(restore("plugin", "camera_selector.pick", "lfs_plugins.camera_selector.Panel")
                         .unsupported_settings.empty());
         EXPECT_EQ(restore("builtin", "builtin.future_tool", "lfs.future_panel").unsupported_settings.size(), 2u);
+    }
+
+    TEST(P5SessionChapterTest, DisabledRegisteredTabsAreNotReportedAsNewerSettings) {
+        using lfs::vis::gui::PanelSpace;
+        UnknownSessionValueFixture test;
+        const auto restore_tabs = [&](const char* name, const std::string& bottom, const std::string& main) {
+            return test.restore(name, [&](Json&, Json& gui, Json&) {
+                auto& spaces = gui["layouts"][0]["areas"][0]["spaces"];
+                spaces[0]["opaque_payload"]["bottom_dock_active_tab"] = bottom;
+                spaces[1]["opaque_payload"]["active_tabs"]["main_panel"] = main;
+            });
+        };
+        struct RegisteredPanels {
+            std::vector<std::string> ids;
+            ~RegisteredPanels() {
+                for (const auto& id : ids)
+                    lfs::vis::gui::PanelRegistry::instance().unregister_panel(id);
+            }
+        } registered;
+        const auto register_disabled = [&](const std::string& id, const PanelSpace space) {
+            registered.ids.push_back(id);
+            const bool added = lfs::vis::gui::PanelRegistry::instance().register_panel({
+                .panel = std::make_shared<UnknownSessionValueFixture::TestPanel>(),
+                .label = "Disabled test tab",
+                .id = id,
+                .space = space,
+                .default_enabled = false,
+            });
+            lfs::vis::gui::PanelRegistry::instance().set_panel_enabled(id, false);
+            return added;
+        };
+        ASSERT_TRUE(register_disabled("lfs.test_bottom_tab", PanelSpace::BottomArea));
+        ASSERT_TRUE(register_disabled("lfs.test_main_tab", PanelSpace::MainPanelTab));
+        EXPECT_TRUE(restore_tabs("disabled_tabs", "lfs.test_bottom_tab", "lfs.test_main_tab")
+                        .unsupported_settings.empty());
+
+        const auto future = restore_tabs("future_tabs", "lfs.future_bottom", "lfs.future_main");
+        ASSERT_EQ(future.unsupported_settings.size(), 2u);
+        EXPECT_TRUE(std::ranges::any_of(future.unsupported_settings, [](const auto& setting) {
+            return setting.value == "lfs.future_bottom";
+        }));
+        EXPECT_TRUE(std::ranges::any_of(future.unsupported_settings, [](const auto& setting) {
+            return setting.value == "lfs.future_main";
+        }));
     }
 
     TEST(P5SessionChapterTest, UnknownValuesSurviveCaptureAndResave) {

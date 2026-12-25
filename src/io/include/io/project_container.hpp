@@ -157,6 +157,11 @@ namespace lfs::io::project {
         COLLISION_VOLUMES_V1 = 11,
         USER_SHADERS_V1 = 12,
         CAMERA_MASK_ASSETS_V1 = 13,
+        TEMPORAL_SPLATS_V1 = 14,
+        TEMPORAL_CAPTURE_V1 = 15,
+        TEMPORAL_PLAYBACK_TIMELINE_V1 = 16,
+        TEMPORAL_AXIAL_QUARTIC_V1 = 17,
+        TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1 = 18,
     };
 
     [[nodiscard]] LFS_IO_API CapabilitySet supported_reader_capabilities();

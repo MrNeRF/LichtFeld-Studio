@@ -7,7 +7,6 @@
 #include "core/tensor.hpp"
 #include "cuda_backend_test.hpp"
 #include "fast_raster_test_helpers.hpp"
-#include "training/kernels/grad_alpha.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 
 #include <cmath>

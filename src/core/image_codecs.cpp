@@ -286,6 +286,56 @@ namespace lfs::core::image_codecs {
             return true;
         }
 
+        struct PngMemoryWriter {
+            std::vector<std::byte>* out = nullptr;
+            bool failed = false;
+        };
+
+        void png_write_to_memory_cb(png_structp png, png_bytep data, png_size_t length) {
+            auto* writer = static_cast<PngMemoryWriter*>(png_get_io_ptr(png));
+            if (!writer || !writer->out) {
+                png_error(png, "PNG memory writer unavailable");
+                return;
+            }
+            try {
+                const auto* bytes = reinterpret_cast<const std::byte*>(data);
+                writer->out->insert(writer->out->end(), bytes, bytes + length);
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): libpng C callback boundary cannot propagate C++ exceptions; report via png_error.
+                writer->failed = true;
+                png_error(png, "PNG memory allocation failed");
+            }
+        }
+
+        void png_flush_memory_cb(png_structp) {}
+
+        bool write_png_to_memory_stream(png_structp png, png_infop info, PngMemoryWriter* writer,
+                                        const int width, const int height, const int color_type,
+                                        png_bytepp rows) {
+            // Keep C++ owners outside the setjmp frame so longjmp on libpng error never skips destructors.
+            if (setjmp(png_jmpbuf(png)))
+                return false;
+            png_set_write_fn(png, writer, png_write_to_memory_cb, png_flush_memory_cb);
+            png_set_IHDR(png, info, static_cast<png_uint_32>(width), static_cast<png_uint_32>(height),
+                         8, color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT,
+                         PNG_FILTER_TYPE_DEFAULT);
+            png_set_filter(png, PNG_FILTER_TYPE_BASE, PNG_FILTER_NONE);
+            png_set_compression_level(png, Z_BEST_SPEED);
+            png_write_info(png, info);
+            png_write_image(png, rows);
+            png_write_end(png, info);
+            return true;
+        }
+
+        bool write_png_pixels(png_structp png, png_infop info, png_bytepp rows) {
+            // Keep the caller's row buffer alive when libpng reports an I/O error.
+            if (setjmp(png_jmpbuf(png)))
+                return false;
+            png_write_image(png, rows);
+            png_write_end(png, info);
+            return true;
+        }
+
         bool configure_png_target(png_structp png, png_infop info, DecodeTarget& target,
                                   Probe& result, std::string& error) {
             png_uint_32 width = 0;
@@ -536,6 +586,42 @@ namespace lfs::core::image_codecs {
             if (cinfo.output_components != target.channels) {
                 error = "JPEG target channel mismatch";
                 return false;
+            }
+            if (target.footprint_x && target.footprint_y && cinfo.scale_denom > 1) {
+                // A component whose scaled IDCT leaves it short of the MCU is upsampled; libjpeg fancy upsampling
+                // reads the neighboring MCU only when enabled and the component's scaled DCT size exceeds 1 (1x1 uses
+                // nearest replication), affecting decoded pixels within half a chroma stride of an MCU edge.
+                int reach_x = 0;
+                int reach_y = 0;
+                if (cinfo.do_fancy_upsampling) {
+                    for (int c = 0; c < cinfo.num_components; ++c) {
+                        const auto& component = cinfo.comp_info[c];
+#if JPEG_LIB_VERSION >= 70
+                        const int scaled_x = component.DCT_h_scaled_size;
+                        const int scaled_y = component.DCT_v_scaled_size;
+                        const int min_x = cinfo.min_DCT_h_scaled_size;
+                        const int min_y = cinfo.min_DCT_v_scaled_size;
+#else
+                        const int scaled_x = component.DCT_scaled_size;
+                        const int scaled_y = component.DCT_scaled_size;
+                        const int min_x = cinfo.min_DCT_scaled_size;
+                        const int min_y = cinfo.min_DCT_scaled_size;
+#endif
+                        const int comp_x = component.h_samp_factor * scaled_x;
+                        const int full_x = cinfo.max_h_samp_factor * min_x;
+                        if (scaled_x > 1 && comp_x > 0 && comp_x < full_x)
+                            reach_x = std::max(reach_x, std::max(1, (full_x + 2 * comp_x - 1) / (2 * comp_x)));
+                        const int comp_y = component.v_samp_factor * scaled_y;
+                        const int full_y = cinfo.max_v_samp_factor * min_y;
+                        if (scaled_y > 1 && comp_y > 0 && comp_y < full_y)
+                            reach_y = std::max(reach_y, std::max(1, (full_y + 2 * comp_y - 1) / (2 * comp_y)));
+                    }
+                }
+                const auto scale = static_cast<int>(cinfo.scale_denom);
+                const auto source_width = static_cast<int>(cinfo.image_width);
+                const auto source_height = static_cast<int>(cinfo.image_height);
+                *target.footprint_x = {source_width, scale, DCTSIZE * cinfo.max_h_samp_factor, reach_x};
+                *target.footprint_y = {source_height, scale, DCTSIZE * cinfo.max_v_samp_factor, reach_y};
             }
             const auto width = static_cast<int>(cinfo.output_width);
             const auto height = static_cast<int>(cinfo.output_height);
@@ -1429,6 +1515,37 @@ namespace lfs::core::image_codecs {
             return true;
         }
 
+        bool png_has_iend_trailer(std::FILE* const file) {
+            static constexpr std::array<std::uint8_t, 12> kPngIendChunk{
+                0x00, 0x00, 0x00, 0x00, 'I', 'E', 'N', 'D', 0xAE, 0x42, 0x60, 0x82};
+#ifdef _WIN32
+            if (_fseeki64(file, 0, SEEK_END) != 0)
+                return false;
+            const std::int64_t file_size = _ftelli64(file);
+#else
+            if (fseeko(file, 0, SEEK_END) != 0)
+                return false;
+            const std::int64_t file_size = static_cast<std::int64_t>(ftello(file));
+#endif
+            // 8-byte PNG signature + 25-byte IHDR chunk + 12-byte IEND chunk.
+            if (file_size < 45)
+                return false;
+            const std::size_t tail_len = static_cast<std::size_t>(std::min<std::int64_t>(file_size, 64));
+#ifdef _WIN32
+            if (_fseeki64(file, file_size - static_cast<std::int64_t>(tail_len), SEEK_SET) != 0)
+                return false;
+#else
+            if (fseeko(file, static_cast<off_t>(file_size - static_cast<std::int64_t>(tail_len)), SEEK_SET) != 0)
+                return false;
+#endif
+            std::array<std::uint8_t, 64> tail{};
+            if (std::fread(tail.data(), 1, tail_len, file) != tail_len)
+                return false;
+            return std::search(tail.begin(), tail.begin() + static_cast<std::ptrdiff_t>(tail_len),
+                               kPngIendChunk.begin(), kPngIendChunk.end()) !=
+                   tail.begin() + static_cast<std::ptrdiff_t>(tail_len);
+        }
+
         bool probe_png_file(const std::filesystem::path& path, Probe& result, std::string& error) {
             auto* file = open_binary_file(path);
             if (!file) {
@@ -1459,10 +1576,15 @@ namespace lfs::core::image_codecs {
             const int channels = color_type == PNG_COLOR_TYPE_GRAY ? 1 : color_type == PNG_COLOR_TYPE_GRAY_ALPHA                                ? 2
                                                                      : color_type == PNG_COLOR_TYPE_PALETTE || color_type == PNG_COLOR_TYPE_RGB ? 3
                                                                                                                                                 : 4;
+            png_destroy_read_struct(&png, &info, nullptr);
+            const bool has_iend = png_has_iend_trailer(file);
+            std::fclose(file);
+            if (!has_iend) {
+                error = "PNG file is truncated (missing IEND chunk)";
+                return false;
+            }
             result = {static_cast<int>(width), static_cast<int>(height), channels,
                       bit_depth == 16 ? SampleType::UInt16 : SampleType::UInt8};
-            png_destroy_read_struct(&png, &info, nullptr);
-            std::fclose(file);
             return true;
         }
 
@@ -1909,9 +2031,15 @@ namespace lfs::core::image_codecs {
                 jpeg_write_marker(&state->codec, JPEG_COM, reinterpret_cast<const JOCTET*>(comment),
                                   static_cast<unsigned int>(std::min<std::size_t>(comment_size, 65533)));
             }
+            std::array<JSAMPROW, 16> rows{};
             while (state->codec.next_scanline < state->codec.image_height) {
-                JSAMPROW row = const_cast<JSAMPROW>(data + static_cast<std::size_t>(state->codec.next_scanline) * row_stride);
-                jpeg_write_scanlines(&state->codec, &row, 1);
+                const JDIMENSION remaining = state->codec.image_height - state->codec.next_scanline;
+                const JDIMENSION batch = std::min<JDIMENSION>(remaining, static_cast<JDIMENSION>(rows.size()));
+                for (JDIMENSION i = 0; i < batch; ++i) {
+                    rows[i] = const_cast<JSAMPROW>(
+                        data + static_cast<std::size_t>(state->codec.next_scanline + i) * row_stride);
+                }
+                jpeg_write_scanlines(&state->codec, rows.data(), batch);
             }
             jpeg_finish_compress(&state->codec);
             return true;
@@ -3261,6 +3389,7 @@ namespace lfs::core::image_codecs {
             error = "Could not open JPEG output " + path_to_utf8(path);
             return false;
         }
+        std::setvbuf(state->file, nullptr, _IOFBF, 256 * 1024);
         if (!encode_jpeg(state.get(), data, width, height, channels, quality,
                          comment ? comment->data() : nullptr, comment ? comment->size() : 0, full_chroma,
                          static_cast<std::size_t>(width) * channels)) {
@@ -3447,6 +3576,12 @@ namespace lfs::core::image_codecs {
             stripe.ok = done;
         }
 
+        // Only for files this encoder opened itself; a borrowed handle belongs to its caller.
+        void remove_partial_png(const std::filesystem::path& path) {
+            std::error_code ec;
+            lfs::core::native_fs::remove(path, ec);
+        }
+
         bool write_png_parallel(const std::filesystem::path& path, const std::uint8_t* pixels, const int width,
                                 const int height, const int channels, const int compression_level,
                                 const std::optional<std::string>& comment, std::string& error, FILE* borrowed,
@@ -3536,8 +3671,11 @@ namespace lfs::core::image_codecs {
             ok = ok && write_png_chunk(output, "IDAT", checksum.data(), checksum.size()) &&
                  write_png_chunk(output, "IEND", nullptr, 0);
             const bool closed = memory || (borrowed ? !std::ferror(borrowed) : std::fclose(owned.release()) == 0);
-            if (!ok || !closed)
+            if (!ok || !closed) {
+                if (!memory && !borrowed)
+                    remove_partial_png(path);
                 error = "Could not write PNG output " + path_to_utf8(path);
+            }
             return ok && closed;
         }
     } // namespace
@@ -3547,23 +3685,27 @@ namespace lfs::core::image_codecs {
         if (width <= 0 || height <= 0 || channels < 1 || channels > 4 ||
             std::uint64_t(width) * height * channels != pixels.size())
             return {};
-        png_image image{};
-        const std::unique_ptr<png_image, decltype(&png_image_free)> guard(&image, png_image_free);
-        image.version = PNG_IMAGE_VERSION;
-        image.width = width;
-        image.height = height;
-        constexpr png_uint_32 formats[]{PNG_FORMAT_GRAY, PNG_FORMAT_GA, PNG_FORMAT_RGB, PNG_FORMAT_RGBA};
-        image.format = formats[channels - 1];
-        image.flags = PNG_IMAGE_FLAG_FAST;
-        png_alloc_size_t size = 0;
-        if (!png_image_write_to_memory(&image, nullptr, &size, 0, pixels.data(), 0, nullptr)) {
+        png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+        png_infop info = png ? png_create_info_struct(png) : nullptr;
+        if (!png || !info) {
+            png_destroy_write_struct(&png, &info);
             return {};
         }
-        std::vector<std::byte> encoded(size);
-        const bool written = png_image_write_to_memory(&image, encoded.data(), &size, 0, pixels.data(), 0, nullptr) != 0;
-        if (!written)
+        const int color_type = channels == 1 ? PNG_COLOR_TYPE_GRAY : channels == 2 ? PNG_COLOR_TYPE_GRAY_ALPHA
+                                                                 : channels == 3   ? PNG_COLOR_TYPE_RGB
+                                                                                   : PNG_COLOR_TYPE_RGBA;
+        const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
+        std::vector<png_bytep> rows(static_cast<std::size_t>(height));
+        for (int y = 0; y < height; ++y)
+            rows[static_cast<std::size_t>(y)] = const_cast<png_bytep>(pixels.data() + static_cast<std::size_t>(y) * row_bytes);
+
+        std::vector<std::byte> encoded;
+        encoded.reserve(std::min<std::size_t>(pixels.size() / 4 + 1024, std::size_t{4} << 20));
+        PngMemoryWriter writer{&encoded, false};
+        const bool ok = write_png_to_memory_stream(png, info, &writer, width, height, color_type, rows.data());
+        png_destroy_write_struct(&png, &info);
+        if (!ok || writer.failed)
             return {};
-        encoded.resize(size);
         return encoded;
     }
 
@@ -3688,6 +3830,8 @@ namespace lfs::core::image_codecs {
         const bool encoded = encode_png_serial(&state, static_cast<const std::uint8_t*>(data), width, height,
                                                channels, bit_depth, row_bytes, compression_level, comment, xmp);
         const bool closed = borrowed ? !std::ferror(borrowed) : std::fclose(owned.release()) == 0;
+        if (!borrowed && (!encoded || !closed))
+            remove_partial_png(path);
         if (!encoded)
             error = "PNG encode failed";
         else if (!closed)

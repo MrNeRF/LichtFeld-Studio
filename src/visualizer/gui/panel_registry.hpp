@@ -92,6 +92,7 @@ namespace lfs::vis::gui {
         HIDE_HEADER = 1 << 1,
         SELF_MANAGED = 1 << 2,
         FLOAT_IN_VIEWPORT = 1 << 3,
+        FILL_VIEWPORT = 1 << 4,
     };
 
     using PollDependency = lfs::vis::op::PollDependency;
@@ -162,7 +163,7 @@ namespace lfs::vis::gui {
     struct PanelDirectRenderResult {
         bool handled = false;
         float height = 0.0f;
-        std::optional<PanelDrawBounds> title_controls_bounds;
+        std::optional<PanelDrawBounds> title_controls_bounds{};
     };
 
     struct PanelRenderCapabilities {
@@ -435,7 +436,8 @@ namespace lfs::vis::gui {
         [[nodiscard]] bool has_active_floating_drag() const;
         void cancel_floating_interactions();
         void suspend_input(PanelSpace space, std::string_view root_id = {});
-        bool isPositionOverFloatingPanel(double x, double y) const;
+        bool isPositionOverFloatingPanel(double x, double y, std::string_view above_panel = {},
+                                         bool include_fill_viewport = true) const;
         void set_panel_enabled(const std::string& id, bool enabled);
         bool bring_panel_to_front(const std::string& id);
         [[nodiscard]] std::optional<FloatingWindowState> floating_window_state(const std::string& id) const;
@@ -502,6 +504,7 @@ namespace lfs::vis::gui {
         std::unordered_map<std::string, std::string>
             requested_panel_payloads_;
         uint64_t next_float_stack_order_ = 1;
+        bool explicit_floating_raise_pending_ = false;
         uint64_t registration_revision_ = 0;
         uint64_t visibility_revision_ = 0;
         uint64_t localized_label_generation_ = 0;

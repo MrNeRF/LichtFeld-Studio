@@ -90,11 +90,16 @@ float4 gridFragment(GridOutput input) : SV_Target {
     float3 origin = input.rayOrigin;
     float3 direction = normalize(input.rayDir);
     float3 normal = plane == 0 ? float3(1, 0, 0) : (plane == 1 ? float3(0, 1, 0) : float3(0, 0, 1));
+    bool orthographic = p.planeOpacityOrtho.z > 0.5;
     float d = dot(direction, normal);
-    if (abs(d) < 1e-6)
+    // A perspective camera on the grid plane projects the same axis over the whole image.
+    // Orthographic ray origins vary across the image, so the eye position says nothing there:
+    // that view degenerates only when its rays run along the plane.
+    if (orthographic ? abs(d) < 1e-5 : (abs(dot(origin, normal)) < 1e-5 || abs(d) < 1e-6))
         discard;
+    // Orthographic views draw at and behind the eye plane, so t is signed there.
     float t = -dot(origin, normal) / d;
-    if (t < 0.0)
+    if (!orthographic && t < 0.0)
         discard;
 
     float3 world = origin + direction * t;
@@ -105,7 +110,7 @@ float4 gridFragment(GridOutput input) : SV_Target {
 
     // Soft horizon: fade out where the view ray grazes the plane. Orthographic rays are all
     // parallel, so there is no horizon and the floor fade alone bounds the grid.
-    float horizon = p.planeOpacityOrtho.z > 0.5 ? 1.0 : smoothstep(0.0, 0.18, abs(d));
+    float horizon = orthographic ? 1.0 : smoothstep(0.0, 0.18, abs(d));
     float fade = horizon * saturate(p.planeOpacityOrtho.y);
     // The grid is a floor under the orbit pivot that dissolves outward.
     float3 pivot = p.pivotRadius.xyz;

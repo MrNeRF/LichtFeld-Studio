@@ -2,18 +2,23 @@
 #include "../../../core/include/core/gpu_address.slangh"
 
 #include "sh_codec.slangh"
+#include "q16_code.slangh"
 
 [SpecializationConstant] const uint operation = 0;
 
 groupshared float lows[256];
 groupshared float highs[256];
+groupshared uint marks[256];
 
-float minNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a : min(a, b); }
-float maxNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a : max(a, b); }
-uint q16Code(float value, float lo, float hi) {
-    float scaled = roundedMul(roundedMul(65535.0f, roundedSub(value,lo)), 1.0f / maxNumber(roundedSub(hi,lo), 1e-20f));
-    float base = floor(scaled);
-    return uint(minNumber(maxNumber(base + (scaled - base >= 0.5f ? 1.0f : 0.0f), 0.0f), 65535.0f));
+// Turns marks into its running sums, each including its own lane.
+void prefixMarks(uint lane) {
+    GroupMemoryBarrierWithGroupSync();
+    for (uint offset = 1; offset < 256; offset <<= 1) {
+        const uint before = lane >= offset ? marks[lane - offset] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        marks[lane] += before;
+        GroupMemoryBarrierWithGroupSync();
+    }
 }
 
 struct ReencodeParams {
@@ -138,17 +143,44 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters 
         }
         return;
     }
-    if (operation == 3) { // sorted block runs
-        if (gid.x != 0 || lane != 0) return;
+    // Runs of equal sorted block ids, in chunks of 256 ids: the runs starting in each chunk (stage 0), those before
+    // each chunk (stage 1, one group), then every run's block and first position (stage 2).
+    if (operation == 3) {
         Ptr<float, Access.Read> input = (Ptr<float, Access.Read>)p.source;
-        Ptr<int, Access.ReadWrite> ids = (Ptr<int, Access.ReadWrite>)p.destination;
-        Ptr<int, Access.ReadWrite> offsets = (Ptr<int, Access.ReadWrite>)p.destinationBounds;
-        Ptr<int, Access.ReadWrite> runCount = (Ptr<int, Access.ReadWrite>)p.sourceBounds;
-        uint runs = 0;
-        for (uint i = 0; i < p.count; ++i) {
-            if (i == 0 || input[i] != input[i - 1]) { ids[runs] = int(input[i]); offsets[runs] = int(i); ++runs; }
+        Ptr<uint, Access.ReadWrite> chunkRuns = (Ptr<uint, Access.ReadWrite>)p.indices;
+        const uint stage = p.padding, chunks = (p.count + 255) / 256;
+        if (stage == 1) {
+            const uint span = (chunks + 255) / 256, first = lane * span, last = min(first + span, chunks);
+            uint own = 0;
+            for (uint chunk = first; chunk < last; ++chunk)
+                own += chunkRuns[chunk];
+            marks[lane] = own;
+            prefixMarks(lane);
+            uint before = marks[lane] - own;
+            if (lane == 255)
+                ((Ptr<int, Access.ReadWrite>)p.sourceBounds)[0] = int(marks[lane]);
+            for (uint chunk = first; chunk < last; ++chunk) {
+                const uint runs = chunkRuns[chunk];
+                chunkRuns[chunk] = before;
+                before += runs;
+            }
+            return;
         }
-        runCount[0] = int(runs);
+        for (uint chunk = gid.x; chunk < chunks; chunk += groups.x) {
+            const uint i = chunk * 256 + lane;
+            const bool starts = i < p.count && (i == 0 || input[i] != input[i - 1]);
+            marks[lane] = starts ? 1 : 0;
+            prefixMarks(lane);
+            if (stage == 0) {
+                if (lane == 255)
+                    chunkRuns[chunk] = marks[lane];
+            } else if (starts) {
+                const uint run = chunkRuns[chunk] + marks[lane] - 1;
+                ((Ptr<int, Access.ReadWrite>)p.destination)[run] = int(input[i]);
+                ((Ptr<int, Access.ReadWrite>)p.destinationBounds)[run] = int(i);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
         return;
     }
     if (operation == 4) { // decode canonical scalar range

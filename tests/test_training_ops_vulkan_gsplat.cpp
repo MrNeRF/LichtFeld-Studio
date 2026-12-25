@@ -115,7 +115,7 @@ namespace {
                 bounds = {};
             }
         }
-        ops::GsplatParams p{.full_image = {19, 17}, .intrinsics = {18.f, 19.f, 8.5f, 9.5f}, .sh = {.storage = backend == GpuBackend::CUDA ? ops::ShStorage::Float32 : camera.storage, .active_bases = (degree + 1) * (degree + 1), .layout_bases = 16}, .camera_model = camera.model, .render_mode = mode, .scaling_modifier = camera.transform ? 1.3f : 1.f, .antialiased = camera.distorted};
+        ops::GsplatParams p{.full_image = {19, 17}, .intrinsics = {18.f, 19.f, 8.5f, 9.5f}, .sh = {.storage = backend == GpuBackend::CUDA ? ops::ShStorage::Float32 : camera.storage, .active_bases = (degree + 1) * (degree + 1), .layout_bases = 16}, .camera_model = camera.model, .render_mode = mode, .scaling_modifier = 1.f, .antialiased = camera.distorted};
         if (tile) {
             p.tile_x = 2;
             p.tile_y = 1;

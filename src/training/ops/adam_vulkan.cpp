@@ -5,20 +5,13 @@
 
 #include "core/assert.hpp"
 #include "core/tensor/backend/vulkan/vk_context.hpp"
-#include "core/tensor/backend/vulkan/vk_memory.hpp"
 #include "core/tensor/backend/vulkan/vk_ops_common.hpp"
-#include "core/tensor/backend/vulkan/vk_recorder.hpp"
-#include "core/tensor/internal/tensor_impl.hpp"
-#include "training_shader_table.hpp"
+#include "vulkan/lazy_adam.hpp"
 
 #include <algorithm>
 #include <array>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <ranges>
+#include <format>
 #include <stdexcept>
-#include <string_view>
 #include <vector>
 
 namespace lfs::training {
@@ -41,117 +34,26 @@ namespace lfs::training {
             uint64_t mean_scales, mean_far;
             uint32_t mean_scale_count, mean_far_count;
             float mean_median;
+            uint32_t color_stride;
+            uint64_t color, means, view;
         };
-        static_assert(sizeof(Params) == 216);
+        static_assert(sizeof(Params) == 240);
         static_assert(offsetof(Params, primitives) == 80);
         static_assert(offsetof(Params, lr) == 140);
 
-        struct Push {
-            uint64_t parameters;
-        };
-        static_assert(sizeof(Push) == 8);
+        // Bits of Params::entry_count.
+        constexpr uint32_t kMeanStep = 1, kScreenShare = 2, kClearGradient = 4;
 
-        struct Pipeline {
-            std::shared_ptr<VulkanContext> context;
-            VkPipelineLayout layout = VK_NULL_HANDLE;
-            VkPipeline handle = VK_NULL_HANDLE;
-            ~Pipeline() {
-                if (!context || context->device() == VK_NULL_HANDLE)
-                    return;
-                if (handle != VK_NULL_HANDLE)
-                    vkDestroyPipeline(context->device(), handle, nullptr);
-                if (layout != VK_NULL_HANDLE)
-                    vkDestroyPipelineLayout(context->device(), layout, nullptr);
-            }
-        };
+        using vulkan::address;
+        using vulkan::ref;
 
-        std::shared_ptr<Pipeline> pipeline_for(const std::shared_ptr<VulkanContext>& context) {
-            static std::mutex mutex;
-            static std::map<uint64_t, std::shared_ptr<Pipeline>> cache;
-            std::lock_guard lock(mutex);
-            if (const auto found = cache.find(context->context_id()); found != cache.end())
-                return found->second;
-            const auto modules = vulkan::embedded_training_shaders();
-            const auto module = std::ranges::find(modules, std::string_view("adam"),
-                                                  &vulkan::EmbeddedShader::name);
-            LFS_ASSERT_MSG(module != modules.end(), "Vulkan Adam shader module is missing");
-            VkShaderModuleCreateInfo shader_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-            shader_info.codeSize = module->words.size_bytes();
-            shader_info.pCode = module->words.data();
-            VkShaderModule shader = VK_NULL_HANDLE;
-            vk_check(context.get(), vkCreateShaderModule(context->device(), &shader_info, nullptr, &shader),
-                     "vkCreateShaderModule(training.adam)");
-            auto pipeline = std::make_shared<Pipeline>();
-            pipeline->context = context;
-            VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
-            VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-            layout_info.pushConstantRangeCount = 1;
-            layout_info.pPushConstantRanges = &range;
-            vk_check(context.get(), vkCreatePipelineLayout(context->device(), &layout_info, nullptr, &pipeline->layout),
-                     "vkCreatePipelineLayout(training.adam)");
-            VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-            stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-            stage.module = shader;
-            stage.pName = "main";
-            VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-            info.stage = stage;
-            info.layout = pipeline->layout;
-            vk_check(context.get(), vkCreateComputePipelines(context->device(), context->pipeline_cache(), 1, &info, nullptr, &pipeline->handle),
-                     "vkCreateComputePipelines(training.adam)");
-            vkDestroyShaderModule(context->device(), shader, nullptr);
-            cache.emplace(context->context_id(), pipeline);
-            vulkan::release_at_shutdown(*context, mutex, cache);
-            return pipeline;
-        }
-
-        struct ParamsBlock {
-            VulkanContext* context;
-            StorageRef storage;
-            ~ParamsBlock() { context->memory().deallocate(storage); }
-        };
-
-        std::shared_ptr<ParamsBlock> upload_params(VulkanContext& context, Params params) {
-            auto block = std::make_shared<ParamsBlock>();
-            block->context = &context;
-            block->storage = context.memory().allocate(sizeof(Params), 16, {});
-            context.memory().copy_host_to_device(CopyRequest{
-                .src = raw_storage_ref(&params),
-                .dst = block->storage,
-                .bytes = sizeof(params),
-                .synchronous = false});
-            return block;
-        }
-
-        StorageRef ref(const Tensor& tensor) {
-            const auto storage = storage_ref(tensor);
-            LFS_ASSERT_MSG(storage.backend == core::GpuBackend::Vulkan,
-                           "Vulkan Adam received storage from another backend");
-            return storage;
-        }
-
-        uint64_t address(const Tensor& tensor) {
-            return tensor.is_valid() ? vk::address(ref(tensor)) : 0;
-        }
-
-        void launch(Params params, const std::span<const StorageRef> reads,
+        // `groups` covers every block; the shader strides where a device allows fewer.
+        void launch(const Params& params, const std::span<const StorageRef> reads,
                     const std::span<const StorageRef> writes, const uint32_t groups) {
             if (groups == 0)
                 return;
-            auto context = acquire_vulkan_context();
-            auto parameter_block = upload_params(*context, params);
-            auto pipeline = pipeline_for(context);
-            const Push push{vk::address(parameter_block->storage)};
-            std::vector<StorageRef> all_reads(reads.begin(), reads.end());
-            all_reads.push_back(parameter_block->storage);
-            context->recorders().record(
-                all_reads, writes,
-                [pipeline, push, groups](VkCommandBuffer command) {
-                    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->handle);
-                    vkCmdPushConstants(command, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                       0, sizeof(push), &push);
-                    vkCmdDispatch(command, groups, 1, 1);
-                },
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_WHOLE_SIZE, parameter_block);
+            vulkan::dispatch("adam", params, reads, writes,
+                             std::min(groups, acquire_vulkan_context()->caps().max_workgroup_count[0]), params.operation);
         }
 
         uint32_t groups(const size_t work) {
@@ -213,7 +115,9 @@ namespace lfs::training {
 
                 p.screen_limit = modifiers.screen_share_limit;
                 p.screen_penalty = modifiers.screen_share_penalty;
-                p.entry_count = (step->apply_screen_share ? 2u : 0u) | (step->apply_mean_step ? 1u : 0u);
+                p.entry_count = (step->apply_screen_share ? kScreenShare : 0u) | (step->apply_mean_step ? kMeanStep : 0u) |
+                                // The FastGS backward steps from gradients it overwrites on every frame.
+                                (fused ? 0u : kClearGradient);
                 p.mean_scales = optional<float>(masks.mean_step_scales);
                 p.mean_far = optional<bool>(masks.mean_step_far);
                 p.mean_scale_count = optional_count(masks.mean_step_scales);
@@ -226,7 +130,9 @@ namespace lfs::training {
                     if (tensor->is_valid() && tensor->numel() != 0)
                         reads.push_back(ref(*tensor));
                 }
-                const std::array writes{ref(step->parameter), ref(step->packed), ref(step->bounds)};
+                std::vector<StorageRef> writes{ref(step->parameter), ref(step->packed), ref(step->bounds)};
+                if (!fused)
+                    writes.push_back(ref(step->gradient));
                 launch(p, reads, writes, (p.primitives + 255u) / 256u);
             }
         }
@@ -236,9 +142,19 @@ namespace lfs::training {
             step_rows(steps, masks, hyper, modifiers, false);
         }
 
-        void step_sh(Out parameter, Out packed, Out bounds, Out value_bounds, In gradient,
-                     const AdamMasks& masks, const AdamHyper& hyper,
-                     const AdamModifiers& modifiers, const ShStepParams& step) {
+        void check_color(const ShColorGradient& color, const size_t rows) {
+            const auto& gradient = color.color_gradient;
+            LFS_ASSERT_MSG(gradient.is_valid() && gradient.dtype() == core::DataType::Float32 && gradient.is_contiguous() &&
+                               gradient.ndim() == 2 && gradient.shape()[0] == rows && gradient.shape()[1] >= 3,
+                           "SH Adam needs one contiguous float32 row of color gradients per splat");
+            LFS_ASSERT_MSG(color.means.is_valid() && color.means.numel() == rows * 3 && color.view.is_valid() && color.view.numel() == 16,
+                           "SH Adam needs the positions and the 4x4 view the colors were evaluated with");
+        }
+
+        // A null `color` reads the stored gradient, which `clear` empties.
+        void step_sh_dense(Out parameter, Out packed, Out bounds, Out value_bounds, In gradient, const ShColorGradient* color,
+                           const AdamMasks& masks, const AdamHyper& hyper,
+                           const AdamModifiers& modifiers, const ShStepParams& step, const bool clear) {
             if (step.primitives <= 0 || step.layout_slots <= 0)
                 return;
             LFS_ASSERT_MSG(step.active_bases == 4 || step.active_bases == 9 || step.active_bases == 16,
@@ -249,7 +165,7 @@ namespace lfs::training {
             p.parameter = address(parameter);
             p.packed = address(packed);
             p.bounds = address(bounds);
-            p.gradient = address(gradient);
+            p.gradient = color ? 0 : address(gradient);
             p.value_bounds = optional<float>(value_bounds);
             p.frozen = optional<bool>(masks.frozen);
             p.crop = optional<bool>(masks.crop_damping);
@@ -270,9 +186,22 @@ namespace lfs::training {
             p.eps = hyper.eps;
             p.frozen_scale = modifiers.frozen_lr_scale;
             p.crop_scale = modifiers.cropbox_lr_scale;
-            p.entry_count = 0;
-            std::vector<StorageRef> reads{ref(parameter), ref(packed), ref(bounds), ref(gradient)};
+            p.entry_count = clear && !color ? kClearGradient : 0;
+            std::vector<StorageRef> reads{ref(parameter), ref(packed), ref(bounds)};
             std::vector<StorageRef> writes{ref(parameter), ref(packed), ref(bounds)};
+            if (color) {
+                check_color(*color, p.primitives);
+                p.color = address(color->color_gradient);
+                p.color_stride = uint32_t(color->color_gradient.shape()[1]);
+                p.means = address(color->means);
+                p.view = address(color->view);
+                for (const Tensor* tensor : {&color->color_gradient, &color->means, &color->view})
+                    reads.push_back(ref(*tensor));
+            } else {
+                reads.push_back(ref(gradient));
+                if (clear)
+                    writes.push_back(ref(gradient));
+            }
             if (value_bounds.is_valid()) {
                 reads.push_back(ref(value_bounds));
                 writes.push_back(ref(value_bounds));
@@ -282,6 +211,113 @@ namespace lfs::training {
                     reads.push_back(ref(*tensor));
             }
             launch(p, reads, writes, (p.primitives + 255u) / 256u);
+        }
+
+        void step_sh(Out parameter, Out packed, Out bounds, Out value_bounds, In gradient,
+                     const AdamMasks& masks, const AdamHyper& hyper,
+                     const AdamModifiers& modifiers, const ShStepParams& step) {
+            step_sh_dense(parameter, packed, bounds, value_bounds, gradient, nullptr, masks, hyper, modifiers, step, true);
+        }
+
+        using vulkan::LazyOperation;
+        using vulkan::LazyStep;
+
+        // Binds sh0 and rotation, which share their step tags. The absent one is skipped.
+        LazyStep lazy_rows(const JointStep& sh0, const JointStep& rotation, const LazyRows& lazy,
+                           const AdamMasks& masks, const AdamHyper& hyper, const AdamModifiers& modifiers, const bool gradients) {
+            const auto& any = sh0.parameter.is_valid() ? sh0 : rotation;
+            LazyStep step(any.parameter.is_valid() ? size_t(any.primitives) : 0, hyper);
+            for (const auto& [slot, row, attributes] : {std::tuple{AdamSlot::Sh0, &sh0, 3}, std::tuple{AdamSlot::Rotation, &rotation, 4}}) {
+                if (!row->parameter.is_valid())
+                    continue;
+                LFS_ASSERT_MSG(row->bits == 16 && row->attributes == attributes && row->primitives == any.primitives,
+                               std::format("Lazy Adam steps rows of {} values with 16-bit moments", attributes));
+                LFS_ASSERT_MSG(!row->apply_screen_share && !row->apply_mean_step, "Lazy Adam has no screen share or mean step factor");
+                step.group(slot, row->parameter, row->packed, row->bounds, row->lr * row->bc1_rcp, row->bc2_sqrt_rcp);
+                step.masks(slot, masks.frozen, modifiers.frozen_lr_scale, masks.crop_damping, modifiers.cropbox_lr_scale);
+                if (gradients)
+                    step.push.gradients[static_cast<size_t>(slot)] = step.write(row->gradient);
+            }
+            if (step.push.rows != 0) {
+                step.row_tags(lazy);
+                LFS_ASSERT_MSG(step.push.row_tag_count != 0, "Lazy Adam needs the rows' step tags");
+                step.push.seed = lazy.current_step;
+            }
+            return step;
+        }
+
+        void step_lazy(const JointStep& sh0, const JointStep& rotation, const LazyRows& lazy,
+                       const AdamMasks& masks, const AdamHyper& hyper, const AdamModifiers& modifiers) {
+            lazy_rows(sh0, rotation, lazy, masks, hyper, modifiers, true).run(LazyOperation::StepRows);
+        }
+
+        void settle(const JointStep& sh0, const JointStep& rotation, const LazyRows& lazy,
+                    const AdamMasks& masks, const AdamHyper& hyper, const AdamModifiers& modifiers) {
+            lazy_rows(sh0, rotation, lazy, masks, hyper, modifiers, false).run(LazyOperation::SettleRows);
+        }
+
+        uint32_t rest_bands(const int slots) {
+            LFS_ASSERT_MSG(slots == 3 || slots == 6 || slots == 12, std::format("SH-rest rows have 3, 6 or 12 slots, not {}", slots));
+            return slots == 12 ? 15 : slots == 6 ? 8
+                                                 : 3;
+        }
+
+        LazyStep lazy_sh(Out parameter, Out packed, Out bounds, Out value_bounds, const LazyRows& lazy, const AdamMasks& masks,
+                         const AdamHyper& hyper, const AdamModifiers& modifiers, const ShStepParams& step) {
+            LFS_ASSERT_MSG(step.active_bases == 4 || step.active_bases == 9 || step.active_bases == 16,
+                           "Vulkan SH Adam active_bases must be 4, 9, or 16");
+            LazyStep lazy_step(size_t(step.primitives), hyper);
+            lazy_step.group(AdamSlot::ShN, parameter, packed, bounds, step.step_size, step.bc2_sqrt_rcp);
+            lazy_step.masks(AdamSlot::ShN, masks.frozen, modifiers.frozen_lr_scale, masks.crop_damping, modifiers.cropbox_lr_scale);
+            const auto storage = step.value_bits == 0                              ? ShStorage::Float32
+                                 : value_bounds.is_valid() && step.value_cells > 0 ? ShStorage::Q16
+                                                                                   : ShStorage::IeeeFloat16;
+            lazy_step.sh_layout(storage, rest_bands(step.layout_slots), uint32_t(step.active_bases), value_bounds, uint32_t(step.value_cells));
+            lazy_step.sh_tags(lazy);
+            lazy_step.push.seed = lazy.current_step;
+            return lazy_step;
+        }
+
+        void step_sh_lazy(Out parameter, Out packed, Out bounds, Out value_bounds, In gradient, const ShColorGradient* color,
+                          const LazyRows& lazy, const AdamMasks& masks, const AdamHyper& hyper, const AdamModifiers& modifiers,
+                          const ShStepParams& step) {
+            if (step.primitives <= 0 || step.layout_slots <= 0)
+                return;
+            if (!lazy.last_step.is_valid()) {
+                step_sh_dense(parameter, packed, bounds, value_bounds, gradient, color, masks, hyper, modifiers, step, true);
+                return;
+            }
+            auto lazy_step = lazy_sh(parameter, packed, bounds, value_bounds, lazy, masks, hyper, modifiers, step);
+            if (!color) {
+                lazy_step.push.gradients[static_cast<size_t>(AdamSlot::ShN)] = lazy_step.write(gradient);
+                lazy_step.run(LazyOperation::StepSh);
+                return;
+            }
+            check_color(*color, size_t(step.primitives));
+            lazy_step.push.color = lazy_step.read(color->color_gradient);
+            lazy_step.push.color_stride = uint32_t(color->color_gradient.shape()[1]);
+            lazy_step.push.means = lazy_step.read(color->means);
+            lazy_step.push.view = lazy_step.read(color->view);
+            lazy_step.run(LazyOperation::StepShColor);
+        }
+
+        void settle_sh(Out parameter, Out packed, Out bounds, Out value_bounds, const LazyRows& lazy, const AdamMasks& masks,
+                       const AdamHyper& hyper, const AdamModifiers& modifiers, const ShStepParams& step) {
+            if (step.primitives <= 0 || step.layout_slots <= 0)
+                return;
+            LFS_ASSERT_MSG(lazy.last_step.is_valid(), "Lazy Adam needs the rows' step tags");
+            lazy_sh(parameter, packed, bounds, value_bounds, lazy, masks, hyper, modifiers, step).run(LazyOperation::SettleSh);
+        }
+
+        void tighten_sh_bounds(Out packed, Out bounds, const int primitives, const int layout_slots) {
+            if (primitives <= 0 || layout_slots <= 0)
+                return;
+            LazyStep step(size_t(primitives), {});
+            Tensor none;
+            step.group(AdamSlot::ShN, none, packed, bounds, 0.f, 1.f);
+            step.push.rest = rest_bands(layout_slots);
+            step.push.active_bases = step.push.rest + 1;
+            step.run(LazyOperation::TightenSh);
         }
 
         void encode_zero(Out packed, Out bounds, In indices, const JointCodecParams& codec) {
@@ -318,12 +354,25 @@ namespace lfs::training {
             .step_batch = step_batch,
             .step_sh = step_sh,
             .encode_zero = encode_zero,
+            .clears_gradients = true,
+            .lazy = true,
+            .step_lazy = step_lazy,
+            .settle = settle,
+            .step_sh_lazy = step_sh_lazy,
+            .settle_sh = settle_sh,
+            .tighten_sh_bounds = tighten_sh_bounds,
         };
     } // namespace
 
     void vulkan_fused_adam_rows(const gpu_ops::JointStep& step, const gpu_ops::AdamMasks& masks,
                                 const gpu_ops::AdamHyper& hyper, const gpu_ops::AdamModifiers& modifiers) {
         step_rows(std::span(&step, 1), masks, hyper, modifiers, true);
+    }
+
+    void vulkan_fused_adam_sh(gpu_ops::Out parameter, gpu_ops::Out packed, gpu_ops::Out bounds, gpu_ops::Out value_bounds,
+                              gpu_ops::In gradient, const gpu_ops::AdamMasks& masks, const gpu_ops::AdamHyper& hyper,
+                              const gpu_ops::AdamModifiers& modifiers, const gpu_ops::ShStepParams& step) {
+        step_sh_dense(parameter, packed, bounds, value_bounds, gradient, nullptr, masks, hyper, modifiers, step, false);
     }
 
     const AdamOps& vulkan_adam_ops() { return kVulkanAdamOps; }

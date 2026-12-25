@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <math.h> // The header calls isfinite unqualified.
 #include <vector>
 
 #define __host__

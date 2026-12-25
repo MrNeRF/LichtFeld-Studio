@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,6 +53,23 @@ namespace lfs::core::internal {
         LFS_CORE_API void copy_host_to_device(const CopyRequest& request);
         void copy_device_to_device(const CopyRequest& request);
         LFS_CORE_API void memset(const FillRequest& request);
+        // A copy of the parameters of one command, readable through its address and as a uniform block: `set`, of
+        // parameter_layout(), with the dynamic offset `offset`. Devices keep uniform blocks in fast constant storage,
+        // so shaders with large parameters need far fewer registers than with loads through the address.
+        struct ParameterBlock {
+            VkDeviceAddress address = 0;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            uint32_t offset = 0;
+        };
+        // Binding 0 is a dynamic uniform buffer of kUniformRange bytes.
+        [[nodiscard]] VkDescriptorSetLayout parameter_layout() const { return parameter_layout_; }
+        // Records a command with a copy of `parameters`. The copy is written through a mapping, so it takes no
+        // transfer, and stays until the command has completed.
+        LFS_CORE_API uint64_t record_with_parameters(
+            std::span<const std::byte> parameters, std::span<const StorageRef> reads,
+            std::span<const StorageRef> writes,
+            const std::function<void(VkCommandBuffer, const ParameterBlock&)>& command,
+            VkPipelineStageFlags2 stage, std::shared_ptr<void> lifetime);
         [[nodiscard]] uint64_t copy_to_readback(StorageRef src, StorageRef dst, size_t bytes);
         // The caller has waited for writes and the host-read barrier.
         void copy_mapped(StorageRef storage, void* destination, size_t bytes);
@@ -99,9 +118,33 @@ namespace lfs::core::internal {
         [[nodiscard]] StorageRef allocate_storage(size_t bytes, size_t alignment,
                                                   bool host_visible,
                                                   const ExecContext& context);
-        void ensure_staging(size_t bytes);
-        [[nodiscard]] StagingSlice acquire_staging(size_t bytes, size_t alignment);
+        // A mapped buffer that commands read once. Positions count up without end; the buffer holds the last
+        // `size` bytes of them, and a use frees everything before its end when its command completes.
+        struct StagingRing {
+            struct Use {
+                VkDeviceSize end = 0;
+                uint64_t value = 0;
+            };
+            explicit StagingRing(VkDeviceSize initial) : initial_size(initial) {}
+
+            const VkDeviceSize initial_size;
+            mutable std::mutex mutex;
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            std::byte* mapped = nullptr;
+            VkDeviceAddress address = 0;
+            VkDeviceSize size = 0, head = 0, tail = 0;
+            std::deque<Use> uses;
+        };
+        void ensure_staging(StagingRing& ring, size_t bytes);
+        [[nodiscard]] StagingSlice acquire_staging(StagingRing& ring, size_t bytes, size_t alignment);
+        // `value` completes the command that reads the slices acquired so far.
+        static void retire_staging(StagingRing& ring, uint64_t value);
+        void destroy_staging(StagingRing& ring);
+        void create_parameter_set();
         void collect_retired_locked(uint64_t completed);
+        [[nodiscard]] bool keep_spare_locked(std::unique_ptr<AllocationRecord>& record,
+                                             std::vector<std::unique_ptr<AllocationRecord>>& released);
         void destroy_free_when_idle_locked();
         void destroy_free_locked();
         [[nodiscard]] AllocationRecord& allocation_for(StorageRef storage) const;
@@ -112,6 +155,7 @@ namespace lfs::core::internal {
         VkExportMetalObjectCreateInfoEXT metal_export_info_{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
 #endif
         VmaPool device_pool_ = VK_NULL_HANDLE;
+        VmaPool export_pool_ = VK_NULL_HANDLE;
 #ifdef __APPLE__
         VmaPool host_pool_ = VK_NULL_HANDLE;
 #endif
@@ -127,13 +171,16 @@ namespace lfs::core::internal {
             readback_free_lists_;
         std::multimap<VkDeviceSize, std::unique_ptr<AllocationRecord>> held_;
         uint32_t freed_memory_holds_ = 0;
-        mutable std::mutex staging_mutex_;
-        VkBuffer staging_buffer_ = VK_NULL_HANDLE;
-        VmaAllocation staging_allocation_ = VK_NULL_HANDLE;
-        std::byte* staging_mapped_ = nullptr;
-        VkDeviceSize staging_size_ = 0;
-        VkDeviceSize staging_head_ = 0;
-        uint64_t staging_retire_value_ = 0;
+        // The most bytes of completed direct buffers kept for the next request without a hold.
+        VkDeviceSize spare_limit_ = 0;
+        StagingRing uploads_;
+        // Shader parameters have their own ring: an image upload on another thread must not hold up a dispatch.
+        StagingRing parameters_;
+        static constexpr VkDeviceSize kUniformRange = 4096;
+        VkDescriptorSetLayout parameter_layout_ = VK_NULL_HANDLE;
+        VkDescriptorPool parameter_pool_ = VK_NULL_HANDLE;
+        VkDescriptorSet parameter_set_ = VK_NULL_HANDLE;
+        VkDeviceSize parameter_alignment_ = 16;
         bool shutting_down_ = false;
         static std::atomic<uint64_t> g_last_shutdown_live_allocations;
     };

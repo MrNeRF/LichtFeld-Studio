@@ -24,6 +24,7 @@ namespace lfs::vis {
         glm::mat4 view_projection{1.0f};
         glm::vec3 camera_position{0.0f};
         glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+        bool orthographic = false;
         bool depth_view = false;
         float depth_view_min = 0.0f;
         float depth_view_max = 1.0f;
@@ -33,6 +34,9 @@ namespace lfs::vis {
         VulkanEnvironmentParams environment;
         VulkanDepthBlitParams depth_blit;
         VulkanSplitViewParams split_view;
+        // The colour that depth_blit belongs to. Camera effects need the pair.
+        VkImageView dof_color_view = VK_NULL_HANDLE;
+        std::uint64_t dof_color_generation = 0;
         std::optional<TemporalFrame> temporal;
         std::array<std::shared_ptr<void>, 2> split_output_lifetimes;
 

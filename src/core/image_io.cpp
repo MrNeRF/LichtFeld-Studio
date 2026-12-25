@@ -304,6 +304,42 @@ namespace {
         return static_cast<T>(whole + (value - static_cast<double>(whole) >= 0.5 ? 1u : 0u));
     }
 
+    // Center-aligned bilinear taps of output pixel `index` when `source` pixels resample to `target`.
+    struct BilinearTaps {
+        int first;
+        int second;
+        float weight;
+    };
+
+    BilinearTaps bilinear_taps(const int index, const int source, const int target) {
+        const float s = (static_cast<float>(index) + 0.5f) * static_cast<float>(source) / target - 0.5f;
+        const int first = std::clamp(static_cast<int>(std::floor(s)), 0, source - 1);
+        return {first, std::min(first + 1, source - 1), s - std::floor(s)};
+    }
+
+    // Full-resolution range each of `target` preview pixels reads along one axis of a `decoded` image.
+    std::vector<std::array<int, 2>> preview_source_ranges(const int target, const int decoded,
+                                                          const image_codecs::DecodeFootprint& decode) {
+        const int source = decode.source > 0 ? decode.source : decoded;
+        std::vector<std::array<int, 2>> ranges(static_cast<size_t>(target));
+        const int out_mcu = (decode.scale > 1) ? std::max(1, decode.block / decode.scale) : 1;
+        for (int i = 0; i < target; ++i) {
+            const auto taps = target == decoded ? BilinearTaps{i, i, 0.0f} : bilinear_taps(i, decoded, target);
+            const int t0 = taps.first;
+            const int t1 = (taps.weight > 0.0f) ? taps.second : taps.first;
+            int first = t0 * decode.scale;
+            int last = t1 * decode.scale + decode.scale - 1;
+            if (decode.scale > 1) {
+                const int mcu0 = t0 / out_mcu - (decode.reach > 0 && (t0 % out_mcu) < decode.reach ? 1 : 0);
+                const int mcu1 = t1 / out_mcu + (decode.reach > 0 && (t1 % out_mcu) >= out_mcu - decode.reach ? 1 : 0);
+                first = mcu0 * decode.block;
+                last = (mcu1 + 1) * decode.block - 1;
+            }
+            ranges[static_cast<size_t>(i)] = {std::max(first, 0), std::min(last, source - 1)};
+        }
+        return ranges;
+    }
+
     template <typename T>
     T* downscale_resample_nch(const T* src,
                               int w, int h, int nw, int nh,
@@ -314,15 +350,9 @@ namespace {
             throw std::bad_alloc();
         tbb::parallel_for(tbb::blocked_range<int>(0, nh), [&](const tbb::blocked_range<int>& rows) {
             for (int y = rows.begin(); y < rows.end(); ++y) {
-                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(h) / nh - 0.5f;
-                const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, h - 1);
-                const int y1 = std::min(y0 + 1, h - 1);
-                const float fy = sy - std::floor(sy);
+                const auto [y0, y1, fy] = bilinear_taps(y, h, nh);
                 for (int x = 0; x < nw; ++x) {
-                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(w) / nw - 0.5f;
-                    const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, w - 1);
-                    const int x1 = std::min(x0 + 1, w - 1);
-                    const float fx = sx - std::floor(sx);
+                    const auto [x0, x1, fx] = bilinear_taps(x, w, nw);
                     for (int c = 0; c < channels; ++c) {
                         const float top = static_cast<float>(src[(static_cast<size_t>(y0) * w + x0) * channels + c]) * (1.0f - fx) +
                                           static_cast<float>(src[(static_cast<size_t>(y0) * w + x1) * channels + c]) * fx;
@@ -426,7 +456,7 @@ namespace {
             throw std::runtime_error("save_image: channels must be in [1..4]");
 
         const std::string path_utf8 = lfs::core::path_to_utf8(path);
-        LOG_INFO("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
+        LOG_DEBUG("Saving image: {} shape: [{}, {}, {}]", path_utf8, height, width, channels);
         auto ext = lfs::core::path_to_utf8(path.extension());
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
         if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".tif" && ext != ".tiff" && ext != ".jxl" && ext != ".avif")
@@ -591,23 +621,8 @@ namespace {
     template <typename T>
     std::tuple<T*, int, int, int> resize_loaded_rgb(T* base, const int source_width, const int source_height,
                                                     const int res_div, const int max_width) {
-        int target_width = source_width;
-        int target_height = source_height;
-        if (res_div == 2 || res_div == 4 || res_div == 8) {
-            target_width = std::max(1, target_width / res_div);
-            target_height = std::max(1, target_height / res_div);
-        } else if (res_div > 1) {
-            LOG_ERROR("load_image: unsupported resize factor {}", res_div);
-        }
-        if (max_width > 0 && (target_width > max_width || target_height > max_width)) {
-            if (target_width > target_height) {
-                target_height = std::max(1, max_width * target_height / target_width);
-                target_width = max_width;
-            } else {
-                target_width = std::max(1, max_width * target_width / target_height);
-                target_height = max_width;
-            }
-        }
+        const auto [target_width, target_height] =
+            lfs::core::resized_image_dimensions(source_width, source_height, res_div, max_width);
         if (target_width == source_width && target_height == source_height)
             return {base, source_width, source_height, 3};
         T* resized = nullptr;
@@ -622,11 +637,15 @@ namespace {
         return {resized, target_width, target_height, 3};
     }
 
-    template <typename T>
+    struct EmptyFootprint {};
+
+    template <typename T, bool RecordFootprint = false>
     std::tuple<T*, int, int, int>
     load_image_t(std::filesystem::path p, int res_div, int max_width,
                  const bool prefer_embedded_thumbnail = false,
-                 bool* used_embedded_thumbnail = nullptr) {
+                 bool* used_embedded_thumbnail = nullptr,
+                 const bool allow_jpeg_dct_scale = false,
+                 lfs::core::PreviewFootprint* footprint = nullptr) {
         LOG_TIMER("load_image total");
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = false;
@@ -634,8 +653,19 @@ namespace {
         const auto encoding = tiff_display_encoding(p);
         constexpr auto sample_type = std::is_same_v<T, uint8_t> ? image_codecs::SampleType::UInt8
                                                                 : image_codecs::SampleType::UInt16;
+        const int dct_target_width =
+            prefer_embedded_thumbnail ? max_width : (allow_jpeg_dct_scale ? max_width * 2 : 0);
+        using FootprintStorage =
+            std::conditional_t<RecordFootprint,
+                               std::pair<image_codecs::DecodeFootprint, image_codecs::DecodeFootprint>,
+                               EmptyFootprint>;
+        FootprintStorage decode_footprint{};
         image_codecs::DecodeTarget target{3, sample_type, nullptr, allocate_image_buffer, nullptr,
-                                          prefer_embedded_thumbnail ? max_width : 0};
+                                          dct_target_width};
+        if constexpr (RecordFootprint) {
+            target.footprint_x = &decode_footprint.first;
+            target.footprint_y = &decode_footprint.second;
+        }
         image_codecs::Probe direct_info;
         std::string error;
         int source_width = 0;
@@ -692,6 +722,18 @@ namespace {
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = decoded_embedded;
 
+        if constexpr (RecordFootprint) {
+            const auto [target_width, target_height] =
+                lfs::core::resized_image_dimensions(source_width, source_height, res_div, max_width);
+            const auto& [decode_footprint_x, decode_footprint_y] = decode_footprint;
+            *footprint = {
+                .source_width = decode_footprint_x.source > 0 ? decode_footprint_x.source : source_width,
+                .source_height = decode_footprint_y.source > 0 ? decode_footprint_y.source : source_height,
+                .columns = preview_source_ranges(target_width, source_width, decode_footprint_x),
+                .rows = preview_source_ranges(target_height, source_height, decode_footprint_y)};
+        } else {
+            (void)footprint;
+        }
         return resize_loaded_rgb<T>(base, source_width, source_height, res_div, max_width);
     }
 
@@ -704,17 +746,19 @@ namespace lfs::core {
         int target_width = source_width;
         int target_height = source_height;
         if (resize_factor == 2 || resize_factor == 4 || resize_factor == 8) {
-            target_width = std::max(1, target_width / resize_factor);
-            target_height = std::max(1, target_height / resize_factor);
+            target_width = (std::max)(1, target_width / resize_factor);
+            target_height = (std::max)(1, target_height / resize_factor);
         } else if (resize_factor > 1) {
             LOG_ERROR("load_image: unsupported resize factor {}", resize_factor);
         }
         if (max_width > 0 && (target_width > max_width || target_height > max_width)) {
             if (target_width > target_height) {
-                target_height = std::max(1, max_width * target_height / target_width);
+                target_height = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_height / target_width));
                 target_width = max_width;
             } else {
-                target_width = std::max(1, max_width * target_width / target_height);
+                target_width = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_width / target_height));
                 target_height = max_width;
             }
         }
@@ -802,6 +846,61 @@ namespace lfs::core {
         return ::resize_loaded_rgb(out, decoded.width, decoded.height, res_div, max_width);
     }
 
+    bool encode_jpeg_memory(const uint8_t* data, const int width, const int height,
+                            const int channels, const int quality, std::vector<uint8_t>& out) {
+        out.clear();
+        if (!data || width <= 0 || height <= 0 || channels <= 0)
+            return false;
+        const size_t row_bytes = static_cast<size_t>(width) * static_cast<size_t>(channels);
+        return image_codecs::encode_jpeg_memory({data, row_bytes * static_cast<size_t>(height)}, width, height,
+                                                channels, row_bytes, out, {.quality = quality})
+            .has_value();
+    }
+
+    std::tuple<unsigned char*, int, int>
+    load_image_grayscale_from_memory(const uint8_t* const data, const size_t size) {
+        image_codecs::DecodeTarget target{1, image_codecs::SampleType::UInt8, nullptr, allocate_image_buffer, nullptr};
+        image_codecs::Probe direct_info;
+        std::string direct_error;
+        if (image_codecs::decode_memory_to_buffer(data, size, target, direct_info, direct_error) &&
+            target.data && direct_info.width > 0 && direct_info.height > 0 && direct_info.channels == 1) {
+            return {static_cast<unsigned char*>(target.data), direct_info.width, direct_info.height};
+        }
+        if (target.data)
+            std::free(target.data);
+        image_codecs::Image decoded;
+        std::string error;
+        if (!image_codecs::decode_memory(data, size, decoded, error))
+            throw std::runtime_error("Load grayscale from memory failed: " + error);
+        if (decoded.width <= 0 || decoded.height <= 0 || decoded.channels <= 0)
+            throw std::runtime_error("Invalid grayscale image dimensions");
+        const size_t pixel_count = static_cast<size_t>(decoded.width) * decoded.height;
+        auto* out = static_cast<unsigned char*>(std::malloc(pixel_count));
+        if (!out)
+            throw std::bad_alloc();
+        if (decoded.sample_type == image_codecs::SampleType::UInt8) {
+            if (decoded.channels == 1) {
+                std::memcpy(out, decoded.data.data(), pixel_count);
+            } else {
+                const auto* src = decoded.data.data();
+                const size_t stride = static_cast<size_t>(decoded.channels);
+                for (size_t i = 0; i < pixel_count; ++i)
+                    out[i] = src[i * stride];
+            }
+        } else if (decoded.sample_type == image_codecs::SampleType::UInt16) {
+            const auto* src = reinterpret_cast<const uint16_t*>(decoded.data.data());
+            const size_t stride = static_cast<size_t>(decoded.channels);
+            for (size_t i = 0; i < pixel_count; ++i)
+                out[i] = static_cast<unsigned char>(std::lround(src[i * stride] / 257.0));
+        } else {
+            const auto* src = reinterpret_cast<const float*>(decoded.data.data());
+            const size_t stride = static_cast<size_t>(decoded.channels);
+            for (size_t i = 0; i < pixel_count; ++i)
+                out[i] = static_cast<unsigned char>(std::lround(std::clamp(src[i * stride], 0.0f, 1.0f) * 255.0f));
+        }
+        return {out, decoded.width, decoded.height};
+    }
+
     std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div, int max_width) {
         return ::load_image_t<unsigned char>(p, res_div, max_width);
@@ -857,6 +956,52 @@ namespace lfs::core {
             Device::CPU,
             DataType::UInt8,
             std::move(owner));
+    }
+
+    std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview(std::filesystem::path p, const int max_width, PreviewFootprint* const footprint) {
+        if (max_width <= 0)
+            throw std::invalid_argument("load_image_dct_preview: max_width must be positive");
+        return footprint
+                   ? ::load_image_t<unsigned char, true>(std::move(p), -1, max_width, false, nullptr, true, footprint)
+                   : ::load_image_t<unsigned char, false>(std::move(p), -1, max_width, false, nullptr, true, nullptr);
+    }
+
+    std::tuple<unsigned char*, int, int, int>
+    load_image_dct_preview_from_memory(const uint8_t* data, const size_t size, const int max_width) {
+        if (!data || size == 0)
+            throw std::invalid_argument("load_image_dct_preview_from_memory: empty buffer");
+        if (max_width <= 0)
+            throw std::invalid_argument("load_image_dct_preview_from_memory: max_width must be positive");
+
+        image_codecs::DecodeTarget target{3, image_codecs::SampleType::UInt8, nullptr,
+                                          ::allocate_image_buffer, nullptr, max_width * 2};
+        image_codecs::Probe direct_info;
+        std::string error;
+        unsigned char* base = nullptr;
+        int source_width = 0;
+        int source_height = 0;
+
+        if (image_codecs::decode_memory_to_buffer(data, size, target, direct_info, error) &&
+            target.data && direct_info.width > 0 && direct_info.height > 0) {
+            base = static_cast<unsigned char*>(target.data);
+            source_width = direct_info.width;
+            source_height = direct_info.height;
+        } else {
+            if (target.data)
+                std::free(target.data);
+            image_codecs::Image decoded;
+            if (!image_codecs::decode_memory(data, size, decoded, error) ||
+                decoded.width <= 0 || decoded.height <= 0 || decoded.channels <= 0) {
+                throw std::runtime_error("load_image_dct_preview_from_memory failed" +
+                                         (error.empty() ? std::string{} : (": " + error)));
+            }
+            source_width = decoded.width;
+            source_height = decoded.height;
+            base = ::convert_to_rgb<unsigned char>(decoded);
+        }
+
+        return ::resize_loaded_rgb(base, source_width, source_height, -1, max_width);
     }
 
     std::tuple<uint16_t*, int, int, int>

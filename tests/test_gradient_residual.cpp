@@ -6,11 +6,13 @@
 #include "core/scene.hpp"
 #include "io/argument_parser.hpp"
 #include "io/project_document.hpp"
+#include "lfs/training/ops/registry.hpp"
 #include "licht_test_support.hpp"
 #include "training/kernels/gradient_residual.hpp"
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +54,10 @@ namespace {
             ASSERT_EQ(values.size(), reference.size());
             EXPECT_EQ(std::memcmp(values.data(), reference.data(), values.size() * sizeof(float)), 0);
         }
+    }
+
+    const lfs::gpu_ops::StructureOps* structure_ops() {
+        return lfs::training::training_ops(default_gpu_backend()).structure;
     }
 
     double cpu_loss(const std::vector<float>& image, const std::vector<float>& target,
@@ -337,4 +343,155 @@ TEST(GradientResidual, ParameterJsonCliBoundsAndProjectRoundTrip) {
     const auto restored = require_result(ProjectDocument::open(path));
     EXPECT_FLOAT_EQ(require_result(restored.parameters().snapshot()).active_optimization().gradient_loss_weight, 2.3f);
     std::filesystem::remove(path);
+}
+
+// The crop box loss report evaluates the residual without a gradient; it must equal the training call.
+TEST(GradientResidual, LossOnlyMatchesTheTrainingLoss) {
+    const auto* ops = structure_ops();
+    if (!ops->gradient_residual_value)
+        GTEST_SKIP() << "This backend reports no gradient residual without its gradient";
+    Tensor::manual_seed(7);
+    const auto image = Tensor::rand({3, 40, 56}, Device::GPU);
+    const auto target = Tensor::rand({3, 40, 56}, Device::GPU);
+    auto region = Tensor::zeros({40, 56}, Device::GPU);
+    region.slice(0, 8, 30).slice(1, 10, 44).fill_(1.0f);
+    GradientResidualWorkspace training, report;
+    auto gradient = Tensor::zeros_like(image);
+    for (const auto& weights : {region, Tensor{}}) {
+        const float trained = gradient_residual_loss_gradient(image, target, weights, gradient, 1.8f, training).item<float>();
+        EXPECT_EQ(ops->gradient_residual_value(image, target, weights, 1.8f, report).item<float>(), trained);
+    }
+    EXPECT_FALSE(ops->gradient_residual_value(image, target, region, 0.0f, report).is_valid());
+}
+
+TEST(GradientResidual, OverlapContextReceivesTheOwnedSobelGradient) {
+    const auto* ops = structure_ops();
+    if (!ops->measured_gradient_residual)
+        GTEST_SKIP() << "This backend has no measured gradient residual";
+    constexpr int center = 16 * SIDE + 16;
+    std::vector<float> values(3 * PIXELS, .25f), measure(PIXELS);
+    values[center + 1] = .75f;
+    measure[center] = 1;
+    const auto prediction = Tensor::from_vector(values, {3, SIDE, SIDE}, Device::GPU);
+    const auto target = Tensor::full(prediction.shape(), .25f, Device::GPU);
+    const auto valid = Tensor::ones({SIDE, SIDE}, Device::GPU);
+    const auto weight = Tensor::from_vector(measure, {SIDE, SIDE}, Device::GPU);
+    GradientResidualWorkspace workspace;
+    auto gradient = Tensor::zeros_like(target);
+    const auto loss = ops->measured_gradient_residual(prediction, target, valid, weight, {}, gradient, 1.f, workspace).item<float>();
+    const auto g = gradient.to_vector();
+    EXPECT_GT(loss, 0.f);
+    EXPECT_GT(g[center + 1], 0.f);
+    EXPECT_EQ(g[center - 1], -g[center + 1]);
+    EXPECT_EQ(g[center + 2], 0.f);
+    gradient.fill_(0.f);
+    const auto doubled = ops->measured_gradient_residual(prediction, target, valid, weight * 2.f, {}, gradient, 1.f, workspace);
+    EXPECT_FLOAT_EQ(doubled.item<float>(), 2 * loss);
+    EXPECT_FLOAT_EQ(gradient.to_vector()[center + 1], 2 * g[center + 1]);
+}
+
+TEST(GradientResidual, HaarDetailLossFiniteDifferencesZeroDcOddDimsAndMeasure) {
+    const auto haar_detail = structure_ops()->haar_detail;
+    if (!haar_detail)
+        GTEST_SKIP() << "This backend has no Haar detail loss";
+    // 1. Constant white (1.0) prediction vs constant white target -> exact zero loss and zero gradient.
+    {
+        constexpr int h = 36, w = 36;
+        const auto white = Tensor::ones({3, h, w}, Device::GPU);
+        auto grad = Tensor::zeros_like(white);
+        GradientResidualWorkspace ws;
+        const auto loss = haar_detail(white, white, {}, {}, grad, 1.5f, ws);
+        ASSERT_TRUE(loss.is_valid());
+        EXPECT_FLOAT_EQ(loss.item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+
+        // Even against a textured target, a flat constant white region (gradient of DC = 0) has exact 0 gradient.
+        Tensor::manual_seed(11);
+        const auto textured = Tensor::rand({3, h, w}, Device::GPU);
+        grad.zero_();
+        const auto flat_loss = haar_detail(white, textured, {}, {}, grad, 1.5f, ws);
+        ASSERT_TRUE(flat_loss.is_valid());
+        EXPECT_GT(flat_loss.item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(grad.abs().max().item<float>(), 0.0f);
+    }
+
+    // 2. Finite-difference gradient check on odd dimensions (35x37) with UInt8 mask + Float32 measure (2 octaves).
+    {
+        constexpr int h = 35, w = 37;
+        constexpr int pix = h * w;
+        Tensor::manual_seed(42);
+        const auto pred = Tensor::rand({3, h, w}, Device::GPU);
+        const auto tgt = Tensor::rand({3, h, w}, Device::GPU);
+        std::vector<int> mask_host(pix, 255);
+        for (int y = 4; y < 8; ++y)
+            for (int x = 6; x < 10; ++x)
+                mask_host[y * w + x] = 0;
+        const auto mask_u8 = Tensor::from_vector(mask_host, {h, w}, Device::GPU).to(DataType::UInt8);
+        const auto measure = Tensor::full({h, w}, 0.65f, Device::GPU);
+
+        GradientResidualWorkspace ws;
+        auto grad = Tensor::zeros_like(pred);
+        const auto base_loss = haar_detail(pred, tgt, mask_u8, measure, grad, 1.5f, ws);
+        ASSERT_TRUE(base_loss.is_valid());
+        EXPECT_TRUE(std::isfinite(base_loss.item<float>()));
+        const auto analytical = grad.cpu().to_vector();
+        const auto pixels = pred.cpu().to_vector();
+
+        constexpr float eps = 1e-3f;
+        const std::array<size_t, 5> probes = {
+            static_cast<size_t>(16 * w + 18),
+            static_cast<size_t>(pix + 17 * w + 19),
+            static_cast<size_t>(2 * pix + 14 * w + 21),
+            static_cast<size_t>(5 * w + 7),      // inside masked-out hole -> must be 0
+            static_cast<size_t>((h - 1) * w + 5) // odd trailing row -> must be 0
+        };
+        for (const size_t idx : probes) {
+            auto plus = pixels, minus = pixels;
+            plus[idx] += eps;
+            minus[idx] -= eps;
+            auto gp = Tensor::zeros_like(pred);
+            auto gm = Tensor::zeros_like(pred);
+            const float lp = haar_detail(
+                                 Tensor::from_vector(plus, pred.shape(), Device::GPU), tgt, mask_u8, measure, gp, 1.5f, ws)
+                                 .item<float>();
+            const float lm = haar_detail(
+                                 Tensor::from_vector(minus, pred.shape(), Device::GPU), tgt, mask_u8, measure, gm, 1.5f, ws)
+                                 .item<float>();
+            const float numerical = (lp - lm) / (2.0f * eps);
+            EXPECT_NEAR(analytical[idx], numerical, 5e-5f + 0.02f * std::abs(numerical)) << "idx=" << idx;
+        }
+        EXPECT_FLOAT_EQ(analytical[5 * w + 7], 0.0f);
+        EXPECT_FLOAT_EQ(analytical[(h - 1) * w + 5], 0.0f);
+    }
+}
+
+TEST(GradientResidual, ContrastDeficitErrorMapBoostsBlurAndRespectsMask) {
+    const auto contrast_deficit = structure_ops()->contrast_deficit;
+    if (!contrast_deficit)
+        GTEST_SKIP() << "This backend has no contrast deficit error map";
+    constexpr int h = 24, w = 24;
+    constexpr int pix = h * w;
+    // Target has crisp checkerboard texture; pred is flat gray (maximum contrast deficit).
+    std::vector<float> tgt_host(3 * pix, 0.2f);
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                tgt_host[c * pix + y * w + x] = ((x + y) % 2 == 0) ? 0.9f : 0.1f;
+    const auto tgt = Tensor::from_vector(tgt_host, {3, h, w}, Device::GPU);
+    const auto flat = Tensor::full({3, h, w}, 0.5f, Device::GPU);
+    std::vector<int> mask_host(pix, 1);
+    mask_host[12 * w + 12] = 0;
+    const auto mask = Tensor::from_vector(mask_host, {h, w}, Device::GPU).to(DataType::UInt8);
+
+    auto err = Tensor::zeros({h, w}, Device::GPU);
+    contrast_deficit(flat, tgt, mask, err, 0.5f);
+    const auto e_flat = err.cpu().to_vector();
+    EXPECT_GT(e_flat[6 * w + 6], 0.1f);
+    EXPECT_FLOAT_EQ(e_flat[12 * w + 12], 0.0f); // masked out
+    EXPECT_FLOAT_EQ(e_flat[0], 0.0f);           // border outside 5x5 interior
+
+    // Identical target & pred -> zero contrast deficit.
+    auto err_same = Tensor::zeros({h, w}, Device::GPU);
+    contrast_deficit(tgt, tgt, mask, err_same, 0.5f);
+    EXPECT_FLOAT_EQ(err_same.abs().max().item<float>(), 0.0f);
 }

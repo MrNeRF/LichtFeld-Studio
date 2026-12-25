@@ -11,6 +11,19 @@
 
 namespace lfs::vis::op {
 
+    // How the picked plane is seen. A perspective camera looks at a point along
+    // (camera_pos - point). Every orthographic ray shares the camera's backward axis, so there
+    // the facing test must not depend on where the triangle sits in the view.
+    struct AlignViewFacing {
+        glm::vec3 camera_pos{};
+        glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+        bool orthographic = false;
+
+        [[nodiscard]] glm::vec3 towardViewer(const glm::vec3& point) const {
+            return orthographic ? camera_backward : camera_pos - point;
+        }
+    };
+
     class LFS_VIS_API AlignPickPointOperator : public PointPickOperator {
     public:
         AlignPickPointOperator();
@@ -19,6 +32,11 @@ namespace lfs::vis::op {
 
         [[nodiscard]] const OperatorDescriptor& descriptor() const override { return DESCRIPTOR; }
         [[nodiscard]] bool poll(const OperatorContext& ctx, const OperatorProperties* props = nullptr) const override;
+
+        // View captured with the last accepted pick; review, preview and apply orient the normal with it.
+        [[nodiscard]] AlignViewFacing capturedFacing() const;
+        // View a pick made now would capture: the pick panel's camera, not the panel under the mouse.
+        [[nodiscard]] AlignViewFacing pickPanelFacing() const;
 
     private:
         friend class AlignPreviewTest;
@@ -31,7 +49,10 @@ namespace lfs::vis::op {
         };
         std::vector<PreviewTarget> preview_targets_;
         std::optional<glm::mat4> preview_snap_world_;
-        glm::vec3 preview_camera_{};
+        AlignViewFacing preview_facing_{};
+        // The camera position of a pick lives in Services; these complete its facing.
+        glm::vec3 pick_camera_backward_{0.0f, 0.0f, 1.0f};
+        bool pick_orthographic_ = false;
         void restorePreview(OperatorContext& ctx);
         [[nodiscard]] bool updatePreview(OperatorContext& ctx);
         [[nodiscard]] bool applyAlignment(OperatorContext& ctx);
@@ -42,7 +63,6 @@ namespace lfs::vis::op {
         void pointSampleApplied() override;
         void handleToolUiAction(OperatorContext& ctx, PointPickState::UiAction action) override;
         OperatorResult handleToolAction(OperatorContext& ctx, input::Action action) override;
-        [[nodiscard]] glm::vec3 resolvePickPanelCameraPosition() const;
     };
 
     void registerAlignOperators();
@@ -54,8 +74,8 @@ namespace lfs::vis::op {
                                                              const glm::mat4& node_world,
                                                              float max_degrees = kAlignAxisSnapDegrees);
 
-    // Flip face normal so it points toward the camera (shared by apply + overlay preview).
-    LFS_VIS_API void faceNormalTowardCamera(glm::vec3& normal, const glm::vec3& center, const glm::vec3& camera_pos);
+    // Flip face normal so it points toward the viewer (shared by apply + overlay preview).
+    LFS_VIS_API void faceNormalTowardViewer(glm::vec3& normal, const glm::vec3& center, const AlignViewFacing& facing);
 
     // True when exactly 3 points define a non-degenerate triangle (cross length > 1e-6).
     [[nodiscard]] LFS_VIS_API bool pointsAreNonDegenerate(const std::vector<glm::vec3>& points);
@@ -73,9 +93,19 @@ namespace lfs::vis::op {
         glm::vec3 camera_pos{};
         std::optional<glm::mat4> snap_node_world;
         bool edge_to_world_x = false;
+        // Orthographic views face the plane along camera_backward instead of from camera_pos.
+        bool orthographic = false;
+        glm::vec3 camera_backward{0.0f, 0.0f, 1.0f};
+
+        void setFacing(const AlignViewFacing& facing) {
+            camera_pos = facing.camera_pos;
+            camera_backward = facing.camera_backward;
+            orthographic = facing.orthographic;
+        }
+        [[nodiscard]] AlignViewFacing facing() const { return {camera_pos, camera_backward, orthographic}; }
     };
 
-    // Visualizer-world transform mapping the picked plane normal (camera-facing, optionally
+    // Visualizer-world transform mapping the picked plane normal (viewer-facing, optionally
     // snapped) onto +Y with the triangle centroid moved to y = 0, or nullopt if degenerate.
     [[nodiscard]] LFS_VIS_API std::optional<glm::mat4> computeAlignTransform(const AlignTransformInputs& in);
 

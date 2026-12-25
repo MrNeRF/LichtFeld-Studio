@@ -20,12 +20,13 @@ set(GSPLAT_SOURCES
         Intersect.cpp
         Projection.cpp
         Rasterization.cpp
-        SphericalHarmonics.cpp
 
         # CUDA files
         GeometryFeatures.cu
         IntersectTile.cu
         ProjectionUT3DGSFused.cu
+        ProjectionUT3DGSFusedEquirect.cu
+        ProjectionUT3DGSFusedFisheye.cu
         RasterizeToPixelsFromWorld3DGSBwd.cu
         RasterizeToPixelsFromWorld3DGSFwd.cu
         PopScores.cu

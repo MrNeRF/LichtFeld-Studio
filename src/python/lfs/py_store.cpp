@@ -300,6 +300,7 @@ namespace lfs::python {
 
         nb::dict task_progress_state_to_dict(const lfs::vis::AppStore::TaskProgressState& value) {
             nb::dict state;
+            state["handle"] = value.handle;
             state["active"] = value.active;
             state["progress"] = value.progress;
             state["stage"] = value.stage;
@@ -340,6 +341,7 @@ namespace lfs::python {
 
             const nb::dict dict = nb::cast<nb::dict>(value);
             lfs::vis::AppStore::TaskProgressState state;
+            state.handle = dict_value(dict, "handle", std::uint64_t{0});
             state.active = dict_value(dict, "active", false);
             state.progress = dict_value(dict, "progress", 0.0f);
             state.stage = dict_value(dict, "stage", std::string{});
@@ -496,6 +498,8 @@ namespace lfs::python {
                 return depth_window_draw_commit_to_dict(store.depth_window_draw_commit.get());
             if (field == "viewport_toolbar_generation")
                 return nb::cast(store.viewport_toolbar_generation.get());
+            if (field == "viewport_focus_generation")
+                return nb::cast(store.viewport_focus_generation.get());
             throw_unknown_field(field);
         }
 
@@ -578,6 +582,8 @@ namespace lfs::python {
                     store.depth_window_draw_commit, std::move(callback), depth_window_draw_commit_to_dict);
             if (field == "viewport_toolbar_generation")
                 return subscribe_observable(store.viewport_toolbar_generation, std::move(callback));
+            if (field == "viewport_focus_generation")
+                return subscribe_observable(store.viewport_focus_generation, std::move(callback));
             throw_unknown_field(field);
         }
 

@@ -3,11 +3,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "split_view_service.hpp"
+#include "core/camera.hpp"
+#include "core/camera_views.hpp"
+#include "core/events.hpp"
 #include "render_pass.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "scene/scene_manager.hpp"
 #include "viewport_request_builder.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 namespace lfs::vis {
 
@@ -126,6 +131,111 @@ namespace lfs::vis {
 
             return render_camera;
         }
+
+        SplitCompositeContentRect resolveSplitCompositeContentRect(
+            const glm::ivec2 output_size,
+            const bool letterbox,
+            const glm::ivec2 content_size) {
+            SplitCompositeContentRect rect{
+                .x = 0,
+                .y = 0,
+                .width = output_size.x,
+                .height = output_size.y};
+            if (!letterbox || content_size.x <= 0 || content_size.y <= 0 ||
+                output_size.x <= 0 || output_size.y <= 0) {
+                return rect;
+            }
+
+            const float content_aspect =
+                static_cast<float>(content_size.x) / static_cast<float>(content_size.y);
+            const float output_aspect =
+                static_cast<float>(output_size.x) / static_cast<float>(output_size.y);
+            if (content_aspect > output_aspect) {
+                rect.width = output_size.x;
+                rect.height = std::max(
+                    static_cast<int>(std::lround(static_cast<float>(output_size.x) / content_aspect)),
+                    1);
+                rect.x = 0;
+                rect.y = std::max((output_size.y - rect.height) / 2, 0);
+            } else {
+                rect.height = output_size.y;
+                rect.width = std::max(
+                    static_cast<int>(std::lround(static_cast<float>(output_size.y) * content_aspect)),
+                    1);
+                rect.x = std::max((output_size.x - rect.width) / 2, 0);
+                rect.y = 0;
+            }
+            rect.width = std::clamp(rect.width, 1, output_size.x);
+            rect.height = std::clamp(rect.height, 1, output_size.y);
+            return rect;
+        }
+
+        glm::ivec2 gtComparisonOutputSize(const glm::ivec2 viewport_size,
+                                          const float render_scale) {
+            const float gt_scale = effectiveSceneRenderScale(render_scale, 1.0f, false);
+            return {
+                std::max(static_cast<int>(std::lround(static_cast<float>(viewport_size.x) * gt_scale)), 1),
+                std::max(static_cast<int>(std::lround(static_cast<float>(viewport_size.y) * gt_scale)), 1)};
+        }
+
+        glm::ivec2 gtComparisonPreviewSize(const lfs::core::Camera& camera,
+                                           const glm::ivec2 viewport_size) {
+            int base_width = camera.camera_width();
+            int base_height = camera.camera_height();
+            if (base_width <= 0 || base_height <= 0) {
+                base_width = camera.image_width();
+                base_height = camera.image_height();
+            }
+            if (camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                camera.is_undistort_precomputed()) {
+                const auto& undistort = camera.undistort_params();
+                base_width = undistort.dst_width;
+                base_height = undistort.dst_height;
+            }
+
+            base_width = std::max(base_width, 1);
+            base_height = std::max(base_height, 1);
+            const int bound_width = std::max(viewport_size.x, 1);
+            const int bound_height = std::max(viewport_size.y, 1);
+            const bool width_limited = static_cast<std::int64_t>(base_width) * bound_height >=
+                                       static_cast<std::int64_t>(base_height) * bound_width;
+            const int max_dimension = std::max(width_limited ? bound_width : bound_height, 1);
+            if (base_width <= max_dimension && base_height <= max_dimension) {
+                return {base_width, base_height};
+            }
+            if (base_width >= base_height) {
+                return {max_dimension,
+                        std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_height /
+                                                  base_width),
+                                 1)};
+            }
+            return {std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_width / base_height), 1),
+                    max_dimension};
+        }
+
+        ResolvedGTCameraView resolveGTComparisonCameraView(
+            const std::shared_ptr<lfs::core::Camera>& camera,
+            const int requested_view_index,
+            const bool undistort_enabled) {
+            ResolvedGTCameraView result{
+                .active_camera = camera,
+                .active_view_index = requested_view_index};
+            if (!camera) {
+                return result;
+            }
+            if (requested_view_index >= 0) {
+                if (auto resolved = lfs::core::resolve_camera_view(*camera, requested_view_index)) {
+                    result.active_camera = std::move(resolved);
+                }
+            } else if (requested_view_index == lfs::core::events::cmd::kDefaultCameraViewIndex &&
+                       undistort_enabled && lfs::core::count_camera_views(*camera) > 1) {
+                if (auto resolved = lfs::core::resolve_camera_view(*camera, 0)) {
+                    result.active_camera = std::move(resolved);
+                    result.active_view_index = 0;
+                }
+            }
+            return result;
+        }
     } // namespace detail
 
     bool SplitViewService::hasValidGTContext() const {
@@ -140,6 +250,18 @@ namespace lfs::vis {
         return splitViewUsesGTComparison(settings.split_view_mode);
     }
 
+    bool SplitViewService::isIndependentDualActive(const RenderSettings& settings) const {
+        return splitViewUsesIndependentPanels(settings.split_view_mode);
+    }
+
+    std::optional<std::array<SplitViewPanelLayout, 2>>
+    SplitViewService::panelLayouts(const RenderSettings& settings, const int total_width) const {
+        if (!isIndependentDualActive(settings) || total_width <= 0) {
+            return std::nullopt;
+        }
+        return makeSplitViewPanelLayouts(total_width, settings.split_position);
+    }
+
     std::optional<glm::ivec2> SplitViewService::gtContentDimensions() const {
         if (!hasValidGTContext()) {
             return std::nullopt;
@@ -152,6 +274,7 @@ namespace lfs::vis {
         pre_gt_equirectangular_ = false;
         pre_gt_show_camera_frustums_ = false;
         gt_forced_camera_frustums_off_ = false;
+        focused_panel_ = SplitViewPanelId::Left;
         std::lock_guard<std::mutex> lock(info_mutex_);
         const SplitViewInfo empty_info{};
         if (current_info_ != empty_info) {
@@ -166,6 +289,7 @@ namespace lfs::vis {
 
     SplitViewService::ModeChangeResult SplitViewService::transitionToMode(RenderSettings& settings,
                                                                           const SplitViewMode target_mode,
+                                                                          const Viewport* const primary_viewport,
                                                                           const GTExitBehavior gt_exit_behavior) {
         const SplitViewMode previous_mode = settings.split_view_mode;
         ModeChangeResult result{
@@ -212,25 +336,154 @@ namespace lfs::vis {
         result.mode_changed = true;
         result.clear_viewport_output = splitViewEnabled(previous_mode) && !splitViewEnabled(target_mode);
 
-        if (splitViewUsesPLYComparison(target_mode) || splitViewUsesPLYComparison(previous_mode)) {
+        if (splitViewUsesNodeComparison(target_mode) || splitViewUsesNodeComparison(previous_mode)) {
             settings.split_view_offset = 0;
+        }
+        if (splitViewUsesNodeComparison(previous_mode) && !splitViewUsesNodeComparison(target_mode)) {
+            settings.split_view_left_node_id.reset();
+            settings.split_view_right_node_id.reset();
+        }
+
+        if (target_mode == SplitViewMode::IndependentDual) {
+            if (primary_viewport) {
+                secondary_viewport_ = *primary_viewport;
+            }
+            // The new panel starts at the zoom the primary panel shows, which is its own
+            // override when it has one.
+            secondary_viewport_.ortho_scale_override =
+                primary_viewport ? primary_viewport->effectiveOrthoScale(settings.ortho_scale)
+                                 : lfs::rendering::sanitizeOrthoScale(settings.ortho_scale);
+            focused_panel_ = SplitViewPanelId::Left;
+        } else if (previous_mode == SplitViewMode::IndependentDual) {
+            secondary_viewport_.ortho_scale_override.reset();
+            focused_panel_ = SplitViewPanelId::Left;
         }
 
         return result;
     }
 
     SplitViewService::ModeChangeResult SplitViewService::toggleMode(RenderSettings& settings,
-                                                                    const SplitViewMode target_mode) {
+                                                                    const SplitViewMode target_mode,
+                                                                    const Viewport* const primary_viewport) {
         const SplitViewMode next_mode =
             settings.split_view_mode == target_mode ? SplitViewMode::Disabled : target_mode;
-        return transitionToMode(settings, next_mode, GTExitBehavior::RestorePrevious);
+        return transitionToMode(settings, next_mode, primary_viewport, GTExitBehavior::RestorePrevious);
+    }
+
+    SplitViewService::ModeChangeResult SplitViewService::setMode(RenderSettings& settings,
+                                                                 const SplitViewMode target_mode,
+                                                                 const Viewport* const primary_viewport) {
+        return transitionToMode(settings, target_mode, primary_viewport, GTExitBehavior::RestorePrevious);
+    }
+
+    SplitViewService::ModeChangeResult SplitViewService::setNodeComparisonNodes(
+        RenderSettings& settings,
+        SceneManager* const scene_manager,
+        const std::optional<int32_t> left_node_id,
+        const std::optional<int32_t> right_node_id,
+        const bool enter_comparison) {
+        const auto sanitize = [](const std::optional<int32_t> id) -> std::optional<int32_t> {
+            return (id && *id != core::NULL_NODE) ? id : std::nullopt;
+        };
+        const auto next_left = sanitize(left_node_id);
+        const auto next_right = sanitize(right_node_id);
+
+        const bool slots_changed = settings.split_view_left_node_id != next_left ||
+                                   settings.split_view_right_node_id != next_right;
+        settings.split_view_left_node_id = next_left;
+        settings.split_view_right_node_id = next_right;
+
+        ModeChangeResult result{
+            .previous_mode = settings.split_view_mode,
+            .current_mode = settings.split_view_mode,
+            .render_settings_changed = slots_changed,
+        };
+
+        if (enter_comparison && scene_manager &&
+            !splitViewUsesNodeComparison(settings.split_view_mode) &&
+            resolveNodeComparisonPair(
+                scene_manager->getScene(),
+                settings.split_view_offset,
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id)
+                .has_value()) {
+            const auto saved_left = settings.split_view_left_node_id;
+            const auto saved_right = settings.split_view_right_node_id;
+            result = transitionToMode(
+                settings,
+                SplitViewMode::NodeComparison,
+                nullptr,
+                GTExitBehavior::RestorePrevious);
+            settings.split_view_left_node_id = saved_left;
+            settings.split_view_right_node_id = saved_right;
+            result.render_settings_changed = result.render_settings_changed || slots_changed;
+        } else if (splitViewUsesNodeComparison(settings.split_view_mode) && scene_manager) {
+            auto revalidated = handleComparableNodesChanged(settings, scene_manager);
+            revalidated.render_settings_changed = revalidated.render_settings_changed || slots_changed;
+            return revalidated;
+        }
+        return result;
+    }
+
+    SplitViewService::ModeChangeResult SplitViewService::setNodeComparisonNode(
+        RenderSettings& settings,
+        SceneManager* const scene_manager,
+        const SplitViewPanelId panel,
+        const std::optional<int32_t> node_id,
+        const bool enter_comparison) {
+        const auto sanitized = (node_id && *node_id != core::NULL_NODE) ? node_id : std::nullopt;
+        std::optional<int32_t> next_left = settings.split_view_left_node_id;
+        std::optional<int32_t> next_right = settings.split_view_right_node_id;
+
+        if (sanitized && scene_manager) {
+            const auto current_pair = resolveNodeComparisonPair(
+                scene_manager->getScene(),
+                settings.split_view_offset,
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id);
+            const std::optional<int32_t> current_left =
+                current_pair && current_pair->left.node
+                    ? std::optional<int32_t>(current_pair->left.node->id)
+                    : next_left;
+            const std::optional<int32_t> current_right =
+                current_pair && current_pair->right.node
+                    ? std::optional<int32_t>(current_pair->right.node->id)
+                    : next_right;
+
+            if (panel == SplitViewPanelId::Left) {
+                next_left = sanitized;
+                if (current_right == sanitized) {
+                    next_right = (current_left && current_left != sanitized) ? current_left : std::nullopt;
+                } else if (!next_right && current_right) {
+                    next_right = current_right;
+                }
+            } else {
+                next_right = sanitized;
+                if (current_left == sanitized) {
+                    next_left = (current_right && current_right != sanitized) ? current_right : std::nullopt;
+                } else if (!next_left && current_left) {
+                    next_left = current_left;
+                }
+            }
+        } else {
+            if (panel == SplitViewPanelId::Left) {
+                next_left = sanitized;
+            } else {
+                next_right = sanitized;
+            }
+        }
+
+        return setNodeComparisonNodes(settings, scene_manager, next_left, next_right, enter_comparison);
     }
 
     SplitViewService::ModeChangeResult SplitViewService::handleSceneLoaded(RenderSettings& settings) {
         auto result = transitionToMode(
             settings,
             isGTComparisonActive(settings) ? SplitViewMode::Disabled : settings.split_view_mode,
+            nullptr,
             GTExitBehavior::PreserveCurrent);
+        settings.split_view_left_node_id.reset();
+        settings.split_view_right_node_id.reset();
         {
             std::lock_guard<std::mutex> lock(info_mutex_);
             const SplitViewInfo empty_info{};
@@ -247,33 +500,74 @@ namespace lfs::vis {
         auto result = transitionToMode(
             settings,
             SplitViewMode::Disabled,
+            nullptr,
             GTExitBehavior::PreserveCurrent);
         clear();
         settings.split_view_offset = 0;
+        settings.split_view_left_node_id.reset();
+        settings.split_view_right_node_id.reset();
         result.current_mode = SplitViewMode::Disabled;
         result.clear_viewport_output = result.clear_viewport_output || splitViewEnabled(result.previous_mode);
         return result;
     }
 
-    SplitViewService::ModeChangeResult SplitViewService::handleVisiblePLYsChanged(RenderSettings& settings,
-                                                                                  SceneManager* scene_manager) {
-        if (!splitViewUsesPLYComparison(settings.split_view_mode) || !scene_manager) {
+    SplitViewService::ModeChangeResult SplitViewService::handleComparableNodesChanged(
+        RenderSettings& settings,
+        SceneManager* scene_manager) {
+        if (!scene_manager) {
             return {};
         }
 
-        if (plyComparisonNodes(scene_manager->getScene()).size() >= 2) {
-            return {};
+        const auto& scene = scene_manager->getScene();
+        const auto is_valid_pinned = [&scene](const std::optional<int32_t> id) {
+            if (!id || *id == core::NULL_NODE) {
+                return true;
+            }
+            const auto* const node = scene.getNodeById(*id);
+            return node && isNodeComparable(scene, *node);
+        };
+
+        bool pruned = false;
+        if (!is_valid_pinned(settings.split_view_left_node_id)) {
+            settings.split_view_left_node_id.reset();
+            pruned = true;
+        }
+        if (!is_valid_pinned(settings.split_view_right_node_id)) {
+            settings.split_view_right_node_id.reset();
+            pruned = true;
+        }
+
+        if (!splitViewUsesNodeComparison(settings.split_view_mode)) {
+            return {.previous_mode = settings.split_view_mode,
+                    .current_mode = settings.split_view_mode,
+                    .render_settings_changed = pruned};
+        }
+
+        if (resolveNodeComparisonPair(
+                scene,
+                settings.split_view_offset,
+                settings.split_view_left_node_id,
+                settings.split_view_right_node_id)
+                .has_value()) {
+            return {.previous_mode = settings.split_view_mode,
+                    .current_mode = settings.split_view_mode,
+                    .render_settings_changed = pruned};
         }
 
         auto result = transitionToMode(
             settings,
             SplitViewMode::Disabled,
+            nullptr,
             GTExitBehavior::PreserveCurrent);
         settings.split_view_offset = 0;
+        settings.split_view_left_node_id.reset();
+        settings.split_view_right_node_id.reset();
         return result;
     }
 
     void SplitViewService::advanceSplitOffset(RenderSettings& settings) {
+        settings.split_view_left_node_id.reset();
+        settings.split_view_right_node_id.reset();
         ++settings.split_view_offset;
     }
 

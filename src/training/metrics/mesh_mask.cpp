@@ -50,4 +50,11 @@ namespace lfs::training {
         }
         return mask;
     }
+    core::Tensor splat_point_coverage(const core::Tensor& means, const MeshMaskCamera& camera,
+                                      int radius, int close, const core::NativeLens& lens) {
+        const auto* ops = training_ops(core::default_gpu_backend()).masks;
+        if (!ops || !ops->native_point_coverage)
+            throw std::runtime_error("Evaluation point coverage through a camera lens is unavailable on the selected backend");
+        return ops->native_point_coverage(means, camera, radius, close, lens);
+    }
 } // namespace lfs::training

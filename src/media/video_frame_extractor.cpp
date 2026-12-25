@@ -11,7 +11,11 @@
 #include "core/path_utils.hpp"
 #include "decoded_video_frame_ffmpeg.hpp"
 #include "image_metadata.hpp"
+#include "io/video/cube_lut.cuh"
+#include "io/video/log_detection.hpp"
 #include "io/video/probed_stream_rewind.hpp"
+#include "io/video/video_color.hpp"
+#include "io/video/video_metadata.hpp"
 #include "linear_frame.hpp"
 #include "media/file_frame_sink.hpp"
 #include "media/frame_color_range.hpp"
@@ -45,6 +49,7 @@ extern "C" {
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <new>
@@ -136,34 +141,6 @@ namespace lfs::io {
                        context, sws_getCoefficients(source_matrix), source_range,
                        sws_getCoefficients(SWS_CS_ITU709), 1, 0, 1 << 16,
                        1 << 16) >= 0;
-        }
-
-        void inheritStreamColorimetry(AVFrame* const frame, const AVCodecParameters* const parameters,
-                                      const HdrFormat hdr_format) {
-            if (!frame || !parameters)
-                return;
-            if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
-                frame->colorspace = parameters->color_space != AVCOL_SPC_UNSPECIFIED
-                                        ? parameters->color_space
-                                        : AVCOL_SPC_BT2020_NCL;
-            if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
-                frame->color_range = parameters->color_range != AVCOL_RANGE_UNSPECIFIED
-                                         ? parameters->color_range
-                                         : AVCOL_RANGE_MPEG;
-            if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED)
-                frame->color_primaries = parameters->color_primaries != AVCOL_PRI_UNSPECIFIED
-                                             ? parameters->color_primaries
-                                             : AVCOL_PRI_BT2020;
-            if (frame->color_trc == AVCOL_TRC_UNSPECIFIED) {
-                frame->color_trc = parameters->color_trc != AVCOL_TRC_UNSPECIFIED
-                                       ? parameters->color_trc
-                                       : (hdr_format == HdrFormat::HLG ||
-                                                  hdr_format == HdrFormat::DOLBY_VISION_HLG
-                                              ? AVCOL_TRC_ARIB_STD_B67
-                                              : AVCOL_TRC_SMPTE2084);
-            }
-            if (frame->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
-                frame->chroma_location = parameters->chroma_location;
         }
 
         struct ExtractionCancelled final : std::exception {
@@ -1156,10 +1133,13 @@ namespace lfs::io {
             }
             const bool float_output = params.output_format == media::FramePixelFormat::RGBFloat32;
             const size_t pixel_bytes = float_output ? 12 : 3;
+            const video::VideoColorOptions color_options =
+                params.color.value_or(video::VideoColorOptions::fromHdrToSdr(params.convert_hdr_to_sdr))
+                    .forPath(params.video_path);
             if ((params.output_format != media::FramePixelFormat::RGB8 && !float_output) ||
-                (float_output && (!provided_sink || params.convert_hdr_to_sdr)) ||
+                (float_output && (!provided_sink || color_options.mode != video::VideoColorMode::Original)) ||
                 ((params.format == ImageFormat::EXR || params.format == ImageFormat::TIFF16 || params.format == ImageFormat::JXL || params.format == ImageFormat::AVIF) && !float_output)) {
-                failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "Float image extraction requires Float32 samples, a CPU sink and no implicit HDR-to-SDR tone mapping", .detection = LFS_SOURCE_SITE_CURRENT()});
+                failure_ = make_error({.code = ErrorCode::Unsupported, .domain = ErrorDomain::IO, .detail = "Float image extraction requires Float32 samples, a CPU sink and no implicit HDR-to-SDR tone mapping or 3D LUT", .detection = LFS_SOURCE_SITE_CURRENT()});
                 error = std::string(failure_->detail());
                 return false;
             }
@@ -1280,7 +1260,14 @@ namespace lfs::io {
                                                  ? detectDolbyVisionFormat(video_stream->codecpar->color_trc, dv_profile, dv_compatibility)
                                                  : detectHdrFormat(video_stream->codecpar->color_trc, source_bit_depth,
                                                                    has_mastering_metadata, has_content_light_metadata);
-                const bool convert_hdr_to_sdr = params.convert_hdr_to_sdr && isHdrTonemapSupported(hdr_format);
+                video::VideoSourceColor source_color(hdr_format);
+                if (color_options.mode == video::VideoColorMode::Auto)
+                    source_color.log_profile = video::detectLogProfile(fmt_ctx, params.video_path);
+                const video::ResolvedVideoColor resolved_color =
+                    video::resolveVideoColor(color_options, source_color);
+                const video::CubeLut* const lut = resolved_color.lut.get();
+                const bool convert_hdr_to_sdr =
+                    resolved_color.operation == video::ResolvedVideoColor::Operation::HdrToSdr;
                 AVColorSpace source_colorspace = video_stream->codecpar->color_space;
                 AVColorRange source_range = video_stream->codecpar->color_range;
                 if (convert_hdr_to_sdr && source_colorspace == AVCOL_SPC_UNSPECIFIED)
@@ -1531,6 +1518,8 @@ namespace lfs::io {
                 }
                 const bool needs_scale =
                     out_width != src_width || out_height != src_height;
+                // The LUT conversion resizes in the same pass; the plain CUDA conversion does not.
+                const bool gpu_converts_to_output = !convert_hdr_to_sdr && (lut || !needs_scale);
 
                 const int64_t stream_start_timestamp =
                     video_stream->start_time == AV_NOPTS_VALUE ? 0 : video_stream->start_time;
@@ -1751,12 +1740,12 @@ namespace lfs::io {
                 if (!custom_sink && params.allow_hardware_decode && params.allow_hardware_encode && params.format == ImageFormat::JPG)
                     gpu_jpeg = media::detail::createGpuJpegEncoder({src_width, src_height,
                                                                     out_width, out_height, estimated_total, params.rotation, using_hw_decode,
-                                                                    needs_scale, convert_hdr_to_sdr});
+                                                                    needs_scale, convert_hdr_to_sdr, lut != nullptr});
                 const std::size_t jpeg_batch_size = gpu_jpeg ? gpu_jpeg->capacity() : 0;
                 const bool gpu_encoding_enabled = jpeg_batch_size > 0;
                 const bool full_gpu_pipeline_available = using_hw_decode && gpu_encoding_enabled &&
                                                          hw_device_type == AV_HWDEVICE_TYPE_CUDA && gpu_jpeg->canConvertHardware() &&
-                                                         !needs_scale && !convert_hdr_to_sdr;
+                                                         gpu_converts_to_output;
                 std::unique_ptr<HdrLibplaceboRenderer> hdr_renderer;
                 std::vector<unsigned char> hdr_sdr_buffer;
                 HdrTonemapTiming hdr_timing_total{};
@@ -1779,7 +1768,7 @@ namespace lfs::io {
                         return static_cast<bool>(converted);
                     }
                     if (convert_hdr_to_sdr) {
-                        inheritStreamColorimetry(source, video_stream->codecpar, hdr_format);
+                        video::inheritHdrStreamColorimetry(source, video_stream->codecpar, hdr_format);
                         if (!hdr_renderer)
                             hdr_renderer = std::make_unique<HdrLibplaceboRenderer>();
                         std::string renderer_error;
@@ -1814,6 +1803,12 @@ namespace lfs::io {
                     if (source_width <= 0 || source_height <= 0) {
                         error = "Decoded video frame has invalid dimensions";
                         return false;
+                    }
+                    if (lut) {
+                        video::frameToRgbLutCpu(*source, video_stream->codecpar, *lut,
+                                                resolved_color.default_full_range,
+                                                cpu_contiguous_buffer, out_width, out_height);
+                        return true;
                     }
                     sws_ctx = sws_getCachedContext(
                         sws_ctx, source_width, source_height,
@@ -2147,10 +2142,14 @@ namespace lfs::io {
                         hw_sw_format != AV_PIX_FMT_NONE) {
                         decoded_software_format = hw_sw_format;
                     }
-                    const bool use_full_gpu_pipeline =
-                        full_gpu_pipeline_available && (hw_sw_format == AV_PIX_FMT_NV12 || hw_sw_format == AV_PIX_FMT_P010LE) &&
-                        hw_frame->width == src_width && hw_frame->height == src_height &&
-                        media::detail::cudaFrameColorSupported(hw_frame, source_colorspace);
+                    const bool high_bit_depth =
+                        hw_sw_format == AV_PIX_FMT_P010LE || hw_sw_format == AV_PIX_FMT_P016LE;
+                    const bool gpu_converts_frame =
+                        lut ? hw_sw_format == AV_PIX_FMT_NV12 || high_bit_depth
+                            : (hw_sw_format == AV_PIX_FMT_NV12 || hw_sw_format == AV_PIX_FMT_P010LE) &&
+                                  hw_frame->width == src_width && hw_frame->height == src_height &&
+                                  media::detail::cudaFrameColorSupported(hw_frame, source_colorspace);
+                    const bool use_full_gpu_pipeline = full_gpu_pipeline_available && gpu_converts_frame;
 
                     if (full_gpu_pipeline_available && !use_full_gpu_pipeline &&
                         !logged_hw_format_fallback) {
@@ -2160,12 +2159,23 @@ namespace lfs::io {
                     }
 
                     if (use_full_gpu_pipeline) {
-                        const auto hardware_frame = media::detail::cudaFrameView(hw_frame, source_range == AVCOL_RANGE_JPEG, source_colorspace);
-                        if (!hardware_frame)
-                            throw lfs::Exception(hardware_frame.error());
-                        gpu_jpeg->convertHardware(*hardware_frame);
+                        if (lut) {
+                            const auto decoder = media::detail::cudaDecodeContext(hw_frame);
+                            if (!decoder)
+                                throw lfs::Exception(decoder.error());
+                            gpu_jpeg->convertHardwareWithLut(
+                                *decoder,
+                                video::yuvSurfaceFromFrame(*hw_frame, video_stream->codecpar, true,
+                                                           resolved_color.default_full_range),
+                                *lut);
+                        } else {
+                            const auto hardware_frame = media::detail::cudaFrameView(hw_frame, source_range == AVCOL_RANGE_JPEG, source_colorspace);
+                            if (!hardware_frame)
+                                throw lfs::Exception(hardware_frame.error());
+                            gpu_jpeg->convertHardware(*hardware_frame);
+                        }
                         ++gpu_color_frames;
-                        if (hw_sw_format == AV_PIX_FMT_P010LE)
+                        if (high_bit_depth)
                             ++gpu_p010_frames;
                         else
                             ++gpu_nv12_frames;
@@ -2904,7 +2914,8 @@ namespace lfs::io {
                             {"pixel_format", "rgb24"},
                             {"color_space", convert_hdr_to_sdr
                                                 ? "sRGB transfer, BT.709 primaries, full range"
-                                                : "source conversion"},
+                                            : lut ? "3D LUT output, full range"
+                                                  : "source conversion"},
                             {"dithered", convert_hdr_to_sdr},
                             {"hdr_to_sdr", convert_hdr_to_sdr},
                             {"jpeg_quality", params.jpg_quality},
@@ -3009,6 +3020,12 @@ namespace lfs::io {
                                                  {"enabled", convert_hdr_to_sdr},
                                                  {"output", convert_hdr_to_sdr ? "sRGB transfer, BT.709 primaries, full range, 8-bit dithered" : "source"},
                                              }},
+                            {"color_lut", {
+                                              {"enabled", lut != nullptr},
+                                              {"transform", video::videoColorSpec(color_options)},
+                                              {"source_log_profile", source_color.log_profile},
+                                              {"content_hash", lut ? std::format("{:016x}", lut->contentHash()) : ""},
+                                          }},
                             {"image_encoder", {
                                                   {"backend", used_gpu_encoding ? "nvimagecodec_cuda" : sink.imageEncoderBackend()},
                                                   {"batch_size", used_gpu_encoding ? jpeg_batch_size : 1},

@@ -5,6 +5,7 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include <filesystem>
+#include <optional>
 #include <string>
 
 namespace lfs::io {
@@ -14,6 +15,27 @@ namespace lfs::io {
                (p.filename() == "lod-meta.json" && lfs::core::native_fs::is_regular_file(p, ec)) ||
                (lfs::core::native_fs::is_directory(p, ec) && lfs::core::native_fs::is_regular_file(p / "lod-meta.json", ec));
     }
+
+    // An LCC2 scene: its .lcc2 manifest, or a folder holding exactly one.
+    inline std::optional<std::filesystem::path> lcc2_manifest_path(const std::filesystem::path& p) {
+        namespace fs = lfs::core::native_fs;
+        std::error_code ec;
+        if (core::has_extension(p, ".lcc2"))
+            return fs::is_regular_file(p, ec) ? std::optional{p} : std::nullopt;
+        if (!fs::is_directory(p, ec))
+            return std::nullopt;
+        std::optional<std::filesystem::path> manifest;
+        for (auto it = fs::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+            const auto entry = p / it->path().filename();
+            if (!core::has_extension(entry, ".lcc2") || !fs::is_regular_file(entry, ec))
+                continue;
+            if (manifest)
+                return std::nullopt; // ambiguous
+            manifest = entry;
+        }
+        return manifest;
+    }
+    inline bool is_lcc2_path(const std::filesystem::path& p) { return lcc2_manifest_path(p).has_value(); }
 
     // Use the asset folder, rather than its generic JSON manifest, in the scene.
     inline std::string splat_import_name(const std::filesystem::path& source) {

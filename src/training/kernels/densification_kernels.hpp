@@ -52,6 +52,10 @@ namespace lfs::training::kernels {
      */
     inline constexpr float LONG_AXIS_SPLIT_CROSS_AXIS_SCALE = 0.85f;
     inline constexpr float LONG_AXIS_SPLIT_OPACITY_SCALE = 0.6f;
+    inline constexpr float SURFEL_SPLIT_LONG_SCALE = 0.60f;
+    inline constexpr float SURFEL_SPLIT_MID_SCALE = 0.85f;
+    inline constexpr float SURFEL_SPLIT_OFFSET_SCALE = 0.45f;
+    inline constexpr float SURFEL_SPLIT_MAX_OPACITY = 0.85f;
     void launch_long_axis_split_gaussians_inplace(
         float* positions,
         float* rotations,
@@ -69,7 +73,10 @@ namespace lfs::training::kernels {
         int num_split,
         int shN_dim,
         cudaStream_t stream = nullptr,
-        float conserve_axis_scale = 0.0f);
+        float conserve_axis_scale = 0.0f,
+        bool preserve_opacity = false,
+        const bool* surfel_split_mask = nullptr,
+        size_t surfel_split_mask_size = 0);
 
     /**
      * fused free-slot write.
@@ -127,6 +134,21 @@ namespace lfs::training::kernels {
     void launch_normalize_by_positive_median(
         float* data,
         size_t n,
+        cudaStream_t stream = nullptr);
+
+    /**
+     * Sparse equivalent of normalize_by_positive_median + zero_frozen + score_sum.add_(view_scores)
+     * + view_scores.zero_() when only indices in visible_indices[0..n_visible) can be non-zero.
+     * Leaves view_scores completely zeroed after completion. Without visible_indices, n_visible is the
+     * number of rows and all of them count.
+     */
+    void launch_normalize_and_accumulate_edge_scores_sparse(
+        float* view_scores,
+        float* score_sum,
+        const bool* frozen_mask,
+        size_t frozen_n,
+        const uint32_t* visible_indices,
+        size_t n_visible,
         cudaStream_t stream = nullptr);
 
     /// Exact (n/2)-th smallest of all n values in cub::DeviceRadixSort float

@@ -13,6 +13,7 @@
 #include "io/formats/ply.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
 #include "lfs/training/morton_reorder.hpp"
+#include "lfs/training/ops/registry.hpp"
 #include "rasterization/fastgs/rasterization/include/backward.h"
 #include "rasterization/fastgs/rasterization/include/forward.h"
 #include "rasterization/fastgs/utils/utils.h"
@@ -568,7 +569,7 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         }
     }
     const auto grad = Tensor::from_vector(gradient, {3, H, W}, Device::GPU);
-    auto run = [&](bool generic) {
+    auto run = [&](bool generic, bool mip) {
         Run result;
         result.model = std::make_unique<SplatData>(1, test_means.clone(), test_sh0.clone(), sh_rest.clone(),
                                                    test_scaling.clone(), test_rotation.clone(), test_opacity.clone(),
@@ -577,7 +578,7 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         result.optimizer = std::make_unique<AdamOptimizer>(*result.model, cfg);
         result.optimizer->allocate_gradients();
         result.optimizer->zero_grad(0);
-        auto forward_result = fast_rasterize_forward(*camera_, *result.model, bg_, 0, 0, 0, 0, false);
+        auto forward_result = fast_rasterize_forward(*camera_, *result.model, bg_, 0, 0, 0, 0, mip);
         if (!forward_result)
             throw std::runtime_error("FastGS forward failed in optimizer-state determinism control");
         fast_lfs::rasterization::set_force_generic_preprocess_for_testing(generic);
@@ -590,49 +591,53 @@ TEST_F(FastGSKernelTest, OptimizerStateRunToRunDeterminismControl) {
         return result;
     };
 
-    auto generic_a = run(true);
-    auto generic_b = run(true);
-    auto specialized_a = run(false);
-    auto specialized_b = run(false);
-    const auto generic_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer);
-    const auto specialized_diff = measure_joint_adam_state_difference(*specialized_a.optimizer,
-                                                                      *specialized_b.optimizer);
-    const auto cross_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *specialized_a.optimizer);
-    std::cout << "Optimizer state variation (bound/coordinate steps floored at float ULP, packed bytes differing/total): "
-              << "generic=" << generic_diff.max_bound_lsb << "," << generic_diff.max_coordinate_lsb << ","
-              << generic_diff.different_packed_bytes << "/" << generic_diff.packed_bytes
-              << " specialized=" << specialized_diff.max_bound_lsb << ","
-              << specialized_diff.max_coordinate_lsb << "," << specialized_diff.different_packed_bytes << "/"
-              << specialized_diff.packed_bytes << " cross=" << cross_diff.max_bound_lsb << ","
-              << cross_diff.max_coordinate_lsb << "," << cross_diff.different_packed_bytes << "/"
-              << cross_diff.packed_bytes << "\n";
-    EXPECT_LE(generic_diff.max_bound_lsb, 5.0f);
-    EXPECT_LE(generic_diff.max_coordinate_lsb, 5.0f);
-    EXPECT_LE(specialized_diff.max_bound_lsb, 5.0f);
-    EXPECT_LE(specialized_diff.max_coordinate_lsb, 5.0f);
-    for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
-                            ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
-        const auto* ga = generic_a.optimizer->get_state(type);
-        const auto* gb = generic_b.optimizer->get_state(type);
-        const auto* sa = specialized_a.optimizer->get_state(type);
-        const auto* sb = specialized_b.optimizer->get_state(type);
-        ASSERT_NE(ga, nullptr);
-        ASSERT_NE(gb, nullptr);
-        ASSERT_NE(sa, nullptr);
-        ASSERT_NE(sb, nullptr);
-        SCOPED_TRACE(static_cast<int>(type));
-        expect_joint_adam_state_equivalent(*ga, *gb);
-        expect_joint_adam_state_equivalent(*sa, *sb);
+    // Both mip filter modes: the fast preprocess compiles each mode in its own translation unit.
+    for (const bool mip : {false, true}) {
+        SCOPED_TRACE(mip ? "mip" : "no mip");
+        auto generic_a = run(true, mip);
+        auto generic_b = run(true, mip);
+        auto specialized_a = run(false, mip);
+        auto specialized_b = run(false, mip);
+        const auto generic_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer);
+        const auto specialized_diff = measure_joint_adam_state_difference(*specialized_a.optimizer,
+                                                                          *specialized_b.optimizer);
+        const auto cross_diff = measure_joint_adam_state_difference(*generic_a.optimizer, *specialized_a.optimizer);
+        std::cout << "Optimizer state variation (bound/coordinate steps floored at float ULP, packed bytes differing/total): "
+                  << "generic=" << generic_diff.max_bound_lsb << "," << generic_diff.max_coordinate_lsb << ","
+                  << generic_diff.different_packed_bytes << "/" << generic_diff.packed_bytes
+                  << " specialized=" << specialized_diff.max_bound_lsb << ","
+                  << specialized_diff.max_coordinate_lsb << "," << specialized_diff.different_packed_bytes << "/"
+                  << specialized_diff.packed_bytes << " cross=" << cross_diff.max_bound_lsb << ","
+                  << cross_diff.max_coordinate_lsb << "," << cross_diff.different_packed_bytes << "/"
+                  << cross_diff.packed_bytes << "\n";
+        EXPECT_LE(generic_diff.max_bound_lsb, 5.0f);
+        EXPECT_LE(generic_diff.max_coordinate_lsb, 5.0f);
+        EXPECT_LE(specialized_diff.max_bound_lsb, 5.0f);
+        EXPECT_LE(specialized_diff.max_coordinate_lsb, 5.0f);
+        for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
+                                ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
+            const auto* ga = generic_a.optimizer->get_state(type);
+            const auto* gb = generic_b.optimizer->get_state(type);
+            const auto* sa = specialized_a.optimizer->get_state(type);
+            const auto* sb = specialized_b.optimizer->get_state(type);
+            ASSERT_NE(ga, nullptr);
+            ASSERT_NE(gb, nullptr);
+            ASSERT_NE(sa, nullptr);
+            ASSERT_NE(sb, nullptr);
+            SCOPED_TRACE(static_cast<int>(type));
+            expect_joint_adam_state_equivalent(*ga, *gb);
+            expect_joint_adam_state_equivalent(*sa, *sb);
+        }
+        // The precision floor must still reject an actual change to codec bounds.
+        const auto* altered = generic_b.optimizer->get_state(ParamType::Means);
+        auto target_bounds = altered->joint_bounds;
+        auto altered_bounds = target_bounds.cpu();
+        altered_bounds.ptr<float>()[0] -= 1.0f;
+        ASSERT_EQ(cudaMemcpy(target_bounds.data_ptr(), altered_bounds.data_ptr(),
+                             altered_bounds.numel() * sizeof(float), cudaMemcpyHostToDevice),
+                  cudaSuccess);
+        EXPECT_GT(measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer).max_bound_lsb, 5.0f);
     }
-    // The precision floor must still reject an actual change to codec bounds.
-    const auto* altered = generic_b.optimizer->get_state(ParamType::Means);
-    auto target_bounds = altered->joint_bounds;
-    auto altered_bounds = target_bounds.cpu();
-    altered_bounds.ptr<float>()[0] -= 1.0f;
-    ASSERT_EQ(cudaMemcpy(target_bounds.data_ptr(), altered_bounds.data_ptr(),
-                         altered_bounds.numel() * sizeof(float), cudaMemcpyHostToDevice),
-              cudaSuccess);
-    EXPECT_GT(measure_joint_adam_state_difference(*generic_a.optimizer, *generic_b.optimizer).max_bound_lsb, 5.0f);
 }
 
 TEST_F(FastGSKernelTest, Forward_TileDepthOrdering) {
@@ -712,11 +717,11 @@ TEST_F(FastGSKernelTest, DisabledSeptemberFeaturesMatchGenericBackwardNumericall
     Tensor fast_opacity_loss = Tensor::zeros({1}, Device::GPU);
     FastGSFusedExtraGradients ref_extra, fast_extra;
     ref_extra.scale_reg_weight = fast_extra.scale_reg_weight = 0.01f;
-    ref_extra.scale_reg_loss_out = ref_scale_loss.ptr<float>();
-    fast_extra.scale_reg_loss_out = fast_scale_loss.ptr<float>();
+    ref_extra.scale_reg_loss = ref_scale_loss;
+    fast_extra.scale_reg_loss = fast_scale_loss;
     ref_extra.opacity_reg_weight = fast_extra.opacity_reg_weight = 0.01f;
-    ref_extra.opacity_reg_loss_out = ref_opacity_loss.ptr<float>();
-    fast_extra.opacity_reg_loss_out = fast_opacity_loss.ptr<float>();
+    ref_extra.opacity_reg_loss = ref_opacity_loss;
+    fast_extra.opacity_reg_loss = fast_opacity_loss;
     const auto grad_ref = single_pixel_image_gradient(reference_forward->first);
 
     fast_lfs::rasterization::set_force_generic_preprocess_for_testing(true);
@@ -864,23 +869,23 @@ TEST_F(FastGSKernelTest, MrnfEnabledSeptemberFeaturesMatchGenericBackwardNumeric
     FastGSFusedExtraGradients ref_extra, fast_extra;
     ref_extra.scale_reg_weight = fast_extra.scale_reg_weight = 0.01f;
     ref_extra.scale_reg_log = fast_extra.scale_reg_log = true;
-    ref_extra.scale_reg_loss_out = ref_scale_loss.ptr<float>();
-    fast_extra.scale_reg_loss_out = fast_scale_loss.ptr<float>();
+    ref_extra.scale_reg_loss = ref_scale_loss;
+    fast_extra.scale_reg_loss = fast_scale_loss;
     ref_extra.opacity_reg_weight = fast_extra.opacity_reg_weight = 0.01f;
-    ref_extra.opacity_reg_loss_out = ref_opacity_loss.ptr<float>();
-    fast_extra.opacity_reg_loss_out = fast_opacity_loss.ptr<float>();
+    ref_extra.opacity_reg_loss = ref_opacity_loss;
+    fast_extra.opacity_reg_loss = fast_opacity_loss;
     ref_extra.erank_reg_weight = fast_extra.erank_reg_weight = 0.001f;
-    ref_extra.erank_reg_loss_out = ref_erank_loss.ptr<float>();
-    fast_extra.erank_reg_loss_out = fast_erank_loss.ptr<float>();
+    ref_extra.erank_reg_loss = ref_erank_loss;
+    fast_extra.erank_reg_loss = fast_erank_loss;
     ref_extra.dc_reg_weight = fast_extra.dc_reg_weight = 0.001f;
-    ref_extra.dc_reg_loss_out = ref_dc_loss.ptr<float>();
-    fast_extra.dc_reg_loss_out = fast_dc_loss.ptr<float>();
+    ref_extra.dc_reg_loss = ref_dc_loss;
+    fast_extra.dc_reg_loss = fast_dc_loss;
     ref_extra.sh_rest_reg_weight = fast_extra.sh_rest_reg_weight = 0.001f;
-    ref_extra.sh_rest_reg_loss_out = ref_sh_rest_loss.ptr<float>();
-    fast_extra.sh_rest_reg_loss_out = fast_sh_rest_loss.ptr<float>();
+    ref_extra.sh_rest_reg_loss = ref_sh_rest_loss;
+    fast_extra.sh_rest_reg_loss = fast_sh_rest_loss;
     ref_extra.flatten_reg_weight = fast_extra.flatten_reg_weight = 0.001f;
-    ref_extra.rendered_count = ref_rendered_count.ptr<float>();
-    fast_extra.rendered_count = fast_rendered_count.ptr<float>();
+    ref_extra.rendered_count = ref_rendered_count;
+    fast_extra.rendered_count = fast_rendered_count;
 
     fast_lfs::rasterization::set_force_generic_preprocess_for_testing(true);
     fast_rasterize_backward(reference_forward->second, single_pixel_image_gradient(reference_forward->first),
@@ -941,8 +946,8 @@ TEST_F(FastGSKernelTest, EdgeWeightedContributionUsesFloatMapInMainBackward) {
         {H, W}, edge_weight, Device::GPU, DataType::Float32);
     auto edge_scores = Tensor::zeros({n_}, Device::GPU, DataType::Float32);
     FastGSFusedExtraGradients fused;
-    fused.edge_weight_map = edge_weights.ptr<float>();
-    fused.edge_score_out = edge_scores.ptr<float>();
+    fused.edge_weight_map = edge_weights;
+    fused.edge_scores = edge_scores;
 
     auto opt = make_optimizer();
     opt->zero_grad(0);
@@ -2539,15 +2544,13 @@ TEST_F(JointEncodeZero, Contiguous16BitMultiIndexSameBlock) {
                                       Device::GPU);
     auto idx = upload_i64(indices);
 
-    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(indices.size()),
-        n_attr,
-        bits,
-        n_prims,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = n_attr,
+        .bits = bits};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(indices.size()), n_prims);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     auto packed_cpu = packed.cpu();
@@ -2650,15 +2653,14 @@ TEST_F(JointEncodeZero, SwizzledShN8BitMultiIndexSameBlock) {
                                       Device::GPU);
     auto idx = upload_i64(indices);
 
-    fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(indices.size()),
-        slots,
-        bits,
-        n_prims,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = 4 * slots,
+        .bits = bits,
+        .swizzled_sh = true};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(indices.size()), n_prims);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     auto packed_cpu = packed.cpu();
@@ -3424,12 +3426,12 @@ TEST_F(FastGSTouchedGating, OccludedRowsKeepStatisticsRegularizersAndOptimizerHi
         extra.dc_reg_weight = 0.01f;
         extra.sh_rest_reg_weight = 0.01f;
         extra.flatten_reg_weight = 0.01f;
-        extra.rendered_count = rendered.ptr<float>();
-        extra.scale_reg_loss_out = losses.ptr<float>();
-        extra.opacity_reg_loss_out = losses.ptr<float>() + 1;
-        extra.erank_reg_loss_out = losses.ptr<float>() + 2;
-        extra.dc_reg_loss_out = losses.ptr<float>() + 3;
-        extra.sh_rest_reg_loss_out = losses.ptr<float>() + 4;
+        extra.rendered_count = rendered;
+        extra.scale_reg_loss = losses;
+        extra.opacity_reg_loss = losses.slice(0, 1, 2);
+        extra.erank_reg_loss = losses.slice(0, 2, 3);
+        extra.dc_reg_loss = losses.slice(0, 3, 4);
+        extra.sh_rest_reg_loss = losses.slice(0, 4, 5);
         Camera camera(Tensor::eye(3, Device::GPU),
                       Tensor::from_vector(std::vector<float>{0, 0, 4}, {3}, Device::GPU),
                       8.0f, 8.0f, 0.5f, 0.5f, {}, {}, CameraModelType::PINHOLE,
@@ -3450,11 +3452,11 @@ TEST_F(FastGSTouchedGating, OccludedRowsKeepStatisticsRegularizersAndOptimizerHi
                                 Tensor::full_like(forward->first.depth, 0.03f), Tensor::full_like(forward->first.normal, 0.04f));
         if (gated) {
             // The backward walk marks the rows it reaches; occluded rows stay clear.
-            std::vector<unsigned> touched(visible);
+            std::vector<std::uint8_t> touched(visible);
             // The backward ran on a nonblocking stream; legacy-stream copies do not wait for it.
             EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-            EXPECT_EQ(cudaMemcpy(touched.data(), touched_rows, touched.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), cudaSuccess);
-            const auto touched_count = std::count(touched.begin(), touched.end(), 1u);
+            EXPECT_EQ(cudaMemcpy(touched.data(), touched_rows, touched.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+            const auto touched_count = std::count(touched.begin(), touched.end(), std::uint8_t{1});
             EXPECT_GT(touched_count, 0);
             EXPECT_LT(touched_count, visible / 2);
         }
@@ -3482,4 +3484,149 @@ TEST_F(FastGSTouchedGating, OccludedRowsKeepStatisticsRegularizersAndOptimizerHi
             EXPECT_EQ(std::memcmp(reference[i].data_ptr(), candidate[i].data_ptr(), reference[i].bytes()), 0);
         }
     }
+}
+
+class FastGSTemporalBackward : public lfs::test::CudaBackendTest {};
+
+TEST_F(FastGSTemporalBackward, MatchesFiniteDifferencesAcrossBatchedViews) {
+    if (!training_ops(default_gpu_backend()).temporal)
+        GTEST_SKIP() << "This backend does not move splats over time.";
+    constexpr int w = 64, h = 48, n = 2;
+    auto make_cam = [&](const float tx, const int uid) {
+        return Camera(Tensor::eye(3, Device::CUDA),
+                      Tensor::from_vector(std::vector<float>{tx, 0.f, 3.f}, {3}, Device::CUDA),
+                      48.f, 48.f, w * 0.5f, h * 0.5f, {}, {}, CameraModelType::PINHOLE,
+                      "fastgs_temporal_" + std::to_string(uid), "", {}, w, h, uid);
+    };
+    auto first = make_cam(0.f, 0);
+    auto second = make_cam(-0.02f, 1);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    // Parameters: [0]=mean0.x, [1]=quat1.z, [2]=center0, [3]=log_dur0,
+    // [4]=anchor1.x, [5]=base_lin0.x, [6]=base_ang1.z, [7]=res1_lin0.x
+    using Params = std::array<double, 8>;
+    const auto evaluate = [&](const Params& offset, Params* derivative, const bool batched_scratch) {
+        SplatData model(0,
+                        Tensor::from_vector({-0.08f + static_cast<float>(offset[0]), 0.01f, 0.f,
+                                             0.08f, -0.01f, 0.f},
+                                            {n, 3}, Device::CUDA),
+                        Tensor::full({n, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({n, 0, 3}, Device::CUDA),
+                        Tensor::from_vector({-3.0f, -3.5f, -3.5f, -3.0f, -3.6f, -3.5f}, {n, 3}, Device::CUDA),
+                        Tensor::from_vector({1.f, 0.f, 0.f, 0.f,
+                                             1.f, 0.f, 0.f, 0.12f + static_cast<float>(offset[1])},
+                                            {n, 4}, Device::CUDA),
+                        Tensor::zeros({n}, Device::CUDA), 1.f);
+        std::array<TemporalMotion, n> rows{};
+        rows[0].center_seconds = 0.25 + offset[2];
+        rows[0].log_duration = 0.1 + offset[3];
+        rows[0].base.linear.x = 0.015 + offset[5];
+        rows[0].residuals[1].linear.x = 0.008 + offset[7];
+        rows[1].anchor.x = 0.04 + offset[4];
+        rows[1].base.angular.z = 0.4 + offset[6];
+        rows[1].base.linear.z = 0.02;
+
+        TemporalMotionState state(rows);
+        auto sample = state.sample(0.85);
+        TemporalRasterTensors shared_pose;
+        sample.batch_pose = &shared_pose;
+        TemporalRasterTensors grad_scratch;
+
+        AdamConfig config;
+        config.initial_capacity = n;
+        AdamOptimizer opt(model, config);
+        if (derivative) {
+            opt.allocate_gradients(n);
+            opt.zero_grad(1);
+        }
+
+        double loss = 0.0;
+        for (auto* cam : {&first, &second}) {
+            auto fwd = fast_rasterize_forward(*cam, model, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, {.temporal = &sample});
+            EXPECT_TRUE(fwd.has_value());
+            if (!fwd)
+                return 0.0;
+            const auto img = fwd->first.image.cpu().contiguous();
+            const auto* px = img.ptr<float>();
+            for (size_t i = 0; i < img.numel(); ++i)
+                loss += px[i];
+            if (!derivative)
+                continue;
+            fast_rasterize_backward(fwd->second, Tensor::ones_like(fwd->first.image), model, opt,
+                                    {}, {}, DensificationType::None, 1, {}, {}, {}, true, {},
+                                    batched_scratch ? &grad_scratch : nullptr);
+        }
+        if (derivative) {
+            if (batched_scratch && grad_scratch.means.is_valid()) {
+                accumulate_temporal_gradients(
+                    {model.means_raw(), model.rotation_raw(), model.opacity_raw()}, sample,
+                    grad_scratch, opt.get_grad(ParamType::Means), opt.get_grad(ParamType::Rotation),
+                    opt.get_grad(ParamType::Opacity));
+            }
+            const auto means_g = opt.get_grad(ParamType::Means).cpu();
+            const auto rot_g = opt.get_grad(ParamType::Rotation).cpu();
+            const auto motion_g = sample.gradient.cpu();
+            const auto* mg = reinterpret_cast<const TemporalMotion*>(motion_g.ptr<std::int32_t>());
+            *derivative = {
+                means_g.ptr<float>()[0],
+                rot_g.ptr<float>()[7],
+                mg[0].center_seconds,
+                mg[0].log_duration,
+                mg[1].anchor.x,
+                mg[0].base.linear.x,
+                mg[1].base.angular.z,
+                mg[0].residuals[1].linear.x,
+            };
+        }
+        return loss;
+    };
+
+    Params immediate{};
+    Params batched{};
+    evaluate({}, &immediate, false);
+    evaluate({}, &batched, true);
+    constexpr Params eps{1e-4, 1e-3, 1e-3, 1e-3, 1e-3, 1e-4, 1e-3, 1e-4};
+    for (size_t i = 0; i < immediate.size(); ++i) {
+        SCOPED_TRACE(i);
+        Params offset{};
+        offset[i] = eps[i];
+        const double plus = evaluate(offset, nullptr, false);
+        offset[i] = -eps[i];
+        const double numeric = (plus - evaluate(offset, nullptr, false)) / (2.0 * eps[i]);
+        EXPECT_GT(std::abs(numeric), 1e-3);
+        EXPECT_NEAR(immediate[i], numeric, 0.03 * std::abs(numeric));
+        EXPECT_NEAR(batched[i], immediate[i], std::max(1e-6, 1e-5 * std::abs(immediate[i])));
+    }
+}
+
+TEST_F(FastGSTemporalBackward, SubnormalVisibilityProducesFiniteGradients) {
+    if (!training_ops(default_gpu_backend()).temporal)
+        GTEST_SKIP() << "This backend does not move splats over time.";
+    SplatData model(0,
+                    Tensor::from_vector({0.f, 0.f, 0.f}, {1, 3}, Device::CUDA),
+                    Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                    Tensor::zeros({1, 0, 3}, Device::CUDA),
+                    Tensor::full({1, 3}, -3.f, Device::CUDA),
+                    Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA),
+                    Tensor::zeros({1}, Device::CUDA), 1.f);
+    std::array<TemporalMotion, 1> rows{};
+    rows[0].center_seconds = 0.0;
+    rows[0].log_duration = 0.0;
+    TemporalMotionState state(rows);
+    // exp(-0.5 * 38.2^2) ~= 1e-317 (subnormal double, strictly > 0.0)
+    auto sample = state.sample(38.2);
+    auto means_grad = Tensor::zeros({1, 3}, Device::CUDA);
+    auto rot_grad = Tensor::zeros({1, 4}, Device::CUDA);
+    auto op_grad = Tensor::zeros({1}, Device::CUDA);
+    auto posed_means_g = Tensor::zeros({1, 3}, Device::CUDA);
+    auto posed_rot_g = Tensor::zeros({1, 4}, Device::CUDA);
+    auto posed_op_g = Tensor::full({1}, 1.0f, Device::CUDA);
+    accumulate_temporal_gradients(
+        {model.means_raw(), model.rotation_raw(), model.opacity_raw()}, sample,
+        {posed_means_g, posed_rot_g, posed_op_g}, means_grad, rot_grad, op_grad);
+    const auto motion_g = sample.gradient.cpu();
+    const auto* mg = reinterpret_cast<const TemporalMotion*>(motion_g.ptr<std::int32_t>());
+    EXPECT_TRUE(std::isfinite(mg[0].center_seconds));
+    EXPECT_TRUE(std::isfinite(mg[0].log_duration));
+    EXPECT_TRUE(std::isfinite(op_grad.cpu().ptr<float>()[0]));
 }

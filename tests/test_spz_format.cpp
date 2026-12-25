@@ -945,3 +945,58 @@ TEST(SpzMembufTest, TinyWindowByteAndBulkReads) {
         EXPECT_EQ(static_cast<unsigned char>(tail[i]), pattern[n - 5 + i]) << i;
     }
 }
+
+TEST_F(SpzFormatTest, LargeExtentPositionsAvoid2048ClampInV4) {
+    auto original = create_test_splat(4, 0);
+    auto means_cpu = original.means().contiguous().to(Device::CPU);
+    auto* ptr = static_cast<float*>(means_cpu.data_ptr());
+    ptr[0] = 0.25f;
+    ptr[1] = -1.5f;
+    ptr[2] = 3.0f;
+    ptr[3] = 3500.0f;
+    ptr[4] = -4200.0f;
+    ptr[5] = 2800.0f;
+    original.means().copy_from(means_cpu);
+
+    const fs::path path = temp_dir / "large_extent_v4.spz";
+    ASSERT_TRUE(save_spz(original, {.output_path = path, .version = 4}).has_value());
+
+    const auto loaded = load_spz(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error();
+    ASSERT_EQ(loaded->size(), 4u);
+    const auto loaded_means = loaded->means().contiguous().to(Device::CPU);
+    const auto* out = static_cast<const float*>(loaded_means.data_ptr());
+    EXPECT_NEAR(out[0], 0.25f, 0.01f);
+    EXPECT_NEAR(out[1], -1.5f, 0.01f);
+    EXPECT_NEAR(out[2], 3.0f, 0.01f);
+    EXPECT_NEAR(out[3], 3500.0f, 0.05f);
+    EXPECT_NEAR(out[4], -4200.0f, 0.05f);
+    EXPECT_NEAR(out[5], 2800.0f, 0.05f);
+}
+
+TEST_F(SpzFormatTest, AntialiasedFlagRoundTripAcrossV3V4AndGlb) {
+    auto mip = create_test_splat(16, 0);
+    mip.set_antialiased(true);
+
+    for (const int version : {3, 4}) {
+        const fs::path path = temp_dir / ("mip_v" + std::to_string(version) + ".spz");
+        ASSERT_TRUE(save_spz(mip, {.output_path = path, .version = version}).has_value());
+        const auto loaded = load_spz(path);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error();
+        EXPECT_TRUE(loaded->is_antialiased());
+    }
+
+    const fs::path glb_path = temp_dir / "mip.glb";
+    ASSERT_TRUE(save_spz(mip, {.output_path = glb_path, .glb = true}).has_value());
+    const auto loaded_glb = load_spz(glb_path);
+    ASSERT_TRUE(loaded_glb.has_value()) << loaded_glb.error();
+    EXPECT_TRUE(loaded_glb->is_antialiased());
+
+    auto def = create_test_splat(16, 0);
+    def.set_antialiased(false);
+    const fs::path def_path = temp_dir / "default_v4.spz";
+    ASSERT_TRUE(save_spz(def, {.output_path = def_path, .version = 4}).has_value());
+    const auto loaded_def = load_spz(def_path);
+    ASSERT_TRUE(loaded_def.has_value()) << loaded_def.error();
+    EXPECT_FALSE(loaded_def->is_antialiased());
+}

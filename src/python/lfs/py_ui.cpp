@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "py_ui.hpp"
+#include "core/camera_views.hpp"
 #include "core/environment.hpp"
 #include "core/event_bridge/command_api.hpp"
 #include "core/event_bridge/command_center_bridge.hpp"
@@ -33,6 +34,7 @@
 #include "io/video/video_export_options.hpp"
 #include "mcp/mcp_http_server.hpp"
 #include "media/media_options.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "py_command.hpp"
@@ -57,12 +59,14 @@
 #include "rml_python_panel_adapter.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/core/editor_context.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/core/training_manager.hpp"
 #include "visualizer/gui/gizmo_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
 #include "visualizer/gui/sequencer_ui_state.hpp"
+#include "visualizer/gui_capabilities.hpp"
 #include "visualizer/input/sdl_coordinate_utils.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_history.hpp"
@@ -75,11 +79,15 @@
 #include "visualizer/theme/theme.hpp"
 #include "visualizer/tools/unified_tool_registry.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include "vr/openxr_runtimes.hpp"
 #include "window/window_manager.hpp"
 #include <RmlUi/Core/Core.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
+#include <nanobind/stl/vector.h>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -136,11 +144,22 @@ namespace lfs::python {
             event.type = vis::op::ModalEvent::Type::NONE;
             return vis::op::operators().dispatchModalEvent(event);
         }
+
     } // namespace
 
     using lfs::training::CommandCenter;
 
     namespace {
+
+        std::optional<vis::op::OperatorResult> dispatchModelAlignmentUiAction(vis::PointPickState::UiAction action) {
+            return invoke_on_viewer([action]() -> std::optional<vis::op::OperatorResult> {
+                auto* alignment = vis::op::ModelAlignmentOperator::active();
+                if (!alignment)
+                    return std::nullopt;
+                return dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(), action);
+            },
+                                    std::nullopt);
+        }
 
         std::string get_class_id(nb::object cls) {
             auto mod = nb::cast<std::string>(cls.attr("__module__"));
@@ -227,6 +246,17 @@ namespace lfs::python {
                     throw std::invalid_argument("DynamicTexture requires 3D tensor [H, W, C]");
                 if (t.size(2) != 3 && t.size(2) != 4)
                     throw std::invalid_argument("DynamicTexture channels must be 3 (RGB) or 4 (RGBA)");
+
+                if (t.device() == core::Device::CPU && t.dtype() == core::DataType::UInt8) {
+                    const auto bytes = t.contiguous();
+                    if (!texture_)
+                        texture_ = std::make_unique<lfs::vis::gui::UiTexture>();
+                    if (!texture_->upload(bytes.ptr<uint8_t>(), t.size(1), t.size(0), t.size(2)) || !texture_->valid())
+                        throw std::runtime_error("Failed to update UI texture");
+                    width_ = t.size(1);
+                    height_ = t.size(0);
+                    return;
+                }
 
                 const auto orig_dtype = t.dtype();
                 const auto device_tensor = t.device() == core::Device::CPU ? t.gpu() : t;
@@ -345,10 +375,19 @@ namespace lfs::python {
                     nb::list paths;
                     for (const auto& path : event.paths)
                         paths.append(lfs::core::path_to_utf8(path));
-                    if (g_show_load_file_confirmation_with_batch)
+                    if (event.continue_load) {
+                        // Preserve the public callback arity for both registration APIs.
+                        auto file_menu = nb::module_::import_("lfs_plugins.file_menu");
+                        file_menu.attr("_show_load_file_confirmation")(
+                            paths, event.is_dataset, event.replace, event.user_batch,
+                            nb::cpp_function([resume = event.continue_load](bool stop_training) {
+                                resume(stop_training);
+                            }));
+                    } else if (g_show_load_file_confirmation_with_batch) {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace, event.user_batch);
-                    else
+                    } else {
                         g_show_load_file_confirmation_callback(paths, event.is_dataset, event.replace);
+                    }
                 } catch (const std::exception& error) {
                     LOG_ERROR("Load-file confirmation callback error: {}", error.what());
                 }
@@ -358,6 +397,7 @@ namespace lfs::python {
         nb::object
             g_stop_training_confirmation_callback;
         nb::object g_open_camera_preview_callback;
+        bool g_open_camera_preview_accepts_view_index = false;
         nb::object g_open_image_preview_callback;
         bool g_open_image_preview_with_sequence = false;
         lfs::event::HandlerId g_open_camera_preview_handler_id = 0;
@@ -780,10 +820,14 @@ namespace lfs::python {
             HOME = 519,
             END = 520,
             F = 551,
+            B = 547,
+            E = 550,
             I = 554,
             M = 558,
+            O = 560,
             R = 563,
             T = 565,
+            X = 569,
             KEY_1 = 537,
             MINUS = 598,
             EQUAL = 602,
@@ -813,11 +857,15 @@ namespace lfs::python {
             case PyKey::DOWN: return SDL_SCANCODE_DOWN;
             case PyKey::HOME: return SDL_SCANCODE_HOME;
             case PyKey::END: return SDL_SCANCODE_END;
+            case PyKey::B: return SDL_SCANCODE_B;
+            case PyKey::E: return SDL_SCANCODE_E;
             case PyKey::F: return SDL_SCANCODE_F;
             case PyKey::I: return SDL_SCANCODE_I;
             case PyKey::M: return SDL_SCANCODE_M;
+            case PyKey::O: return SDL_SCANCODE_O;
             case PyKey::R: return SDL_SCANCODE_R;
             case PyKey::T: return SDL_SCANCODE_T;
+            case PyKey::X: return SDL_SCANCODE_X;
             case PyKey::KEY_1: return SDL_SCANCODE_1;
             case PyKey::MINUS: return SDL_SCANCODE_MINUS;
             case PyKey::EQUAL: return SDL_SCANCODE_EQUALS;
@@ -2801,8 +2849,7 @@ namespace lfs::python {
             "Get display work area size as (width, height)");
     }
 
-    // Register UI classes with nanobind module
-    void register_ui(nb::module_& m) {
+    static void register_ui_core_and_layout(nb::module_& m) {
         m.def("model_cache_snapshot", [] {
             require_ui_texture_creation_thread();
             nb::dict result;
@@ -3392,16 +3439,23 @@ namespace lfs::python {
             .def("crf_curve_preview", &PyUILayout::crf_curve_preview, nb::arg("label"), nb::arg("gamma"), nb::arg("toe"), nb::arg("shoulder"), nb::arg("gamma_r") = 0.0f, nb::arg("gamma_g") = 0.0f, nb::arg("gamma_b") = 0.0f, "Unsupported in layout APIs; use the retained RmlUi <crf-curve> custom element.")
             .def("chromaticity_diagram", &PyUILayout::chromaticity_diagram, nb::arg("label"), nb::arg("red_x"), nb::arg("red_y"), nb::arg("green_x"), nb::arg("green_y"), nb::arg("blue_x"), nb::arg("blue_y"), nb::arg("neutral_x"), nb::arg("neutral_y"), nb::arg("range") = 0.5f, "Unsupported in layout APIs; use the retained RmlUi <chromaticity-diagram> custom element.");
         add_template_methods_to_uilayout(layout_class);
+    }
+
+    static void register_ui_dialogs_and_input(nb::module_& m) {
+        const auto run_native_dialog = []<typename Fn>(Fn&& fn) {
+            nb::gil_scoped_release release;
+            return std::forward<Fn>(fn)();
+        };
 
         // File dialogs
         m.def(
             "open_image_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenImageFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenImageFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3409,12 +3463,12 @@ namespace lfs::python {
 
         m.def(
             "open_environment_map_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenEnvironmentMapFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenEnvironmentMapFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3422,27 +3476,35 @@ namespace lfs::python {
 
         m.def(
             "open_folder_dialog",
-            [](const std::string& /*title*/, const std::string& start_dir) -> std::string {
-                // `title` is accepted for Python API compatibility; native dialogs currently ignore it.
+            [run_native_dialog](const std::string& title, const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::PickFolderDialog(start_path);
+                const std::string custom_title = (title == "Select Folder") ? std::string{} : title;
+                auto result = run_native_dialog([&] { return lfs::vis::gui::PickFolderDialog(start_path, custom_title); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("title") = "Select Folder", nb::arg("start_dir") = "",
-            "Open a folder selection dialog. Returns empty string if cancelled. "
-            "title is accepted for compatibility and currently ignored.");
+            "Open a folder selection dialog. Returns empty string if cancelled.");
+
+        m.def(
+            "open_file_dialog",
+            [run_native_dialog](const std::string& start_dir) {
+                const auto start_path = core::utf8_to_path(start_dir);
+                const auto path = run_native_dialog([&] { return vis::gui::OpenFileDialog(start_path); });
+                return path.empty() ? std::string{} : core::path_to_utf8(path);
+            },
+            nb::arg("start_dir") = "", "Open a native file picker. Returns an empty string on cancellation.");
 
         m.def(
             "open_project_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenProjectFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenProjectFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3450,9 +3512,11 @@ namespace lfs::python {
 
         m.def(
             "save_project_file_dialog",
-            [](const std::string& default_name, const std::string& start_dir) -> std::string {
-                const auto result = lfs::vis::gui::SaveProjectFileDialog(
-                    default_name, lfs::core::utf8_to_path(start_dir));
+            [run_native_dialog](const std::string& default_name, const std::string& start_dir) -> std::string {
+                const auto start_path = lfs::core::utf8_to_path(start_dir);
+                const auto result = run_native_dialog([&] {
+                    return lfs::vis::gui::SaveProjectFileDialog(default_name, start_path);
+                });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "project.licht", nb::arg("start_dir") = "",
@@ -3464,12 +3528,12 @@ namespace lfs::python {
 
         m.def(
             "open_ply_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenPointCloudFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenPointCloudFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3477,12 +3541,12 @@ namespace lfs::python {
 
         m.def(
             "open_mesh_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenMeshFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenMeshFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3490,12 +3554,12 @@ namespace lfs::python {
 
         m.def(
             "open_init_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenInitFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenInitFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3503,20 +3567,20 @@ namespace lfs::python {
 
         m.def(
             "open_checkpoint_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenCheckpointFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCheckpointFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a checkpoint file. Returns empty string if cancelled.");
 
         m.def(
             "open_ppisp_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenPPISPFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenPPISPFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3524,40 +3588,48 @@ namespace lfs::python {
 
         m.def(
             "open_json_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenJsonFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenJsonFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a JSON config file. Returns empty string if cancelled.");
 
         m.def(
+            "open_cube_file_dialog",
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCubeFileDialog(); });
+                return result.empty() ? "" : lfs::core::path_to_utf8(result);
+            },
+            "Open a file dialog to select a .cube 3D LUT file. Returns empty string if cancelled.");
+
+        m.def(
             "open_csv_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenCsvFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCsvFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a CSV file. Returns empty string if cancelled.");
 
         m.def(
             "open_xml_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenXmlFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenXmlFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a Metashape XML file. Returns empty string if cancelled.");
 
         m.def(
             "open_las_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenLasFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenLasFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a LAS or LAZ point cloud file. Returns empty string if cancelled.");
 
         m.def(
             "save_las_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveLasFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveLasFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3565,8 +3637,8 @@ namespace lfs::python {
 
         m.def(
             "save_laz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveLazFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveLazFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3574,8 +3646,8 @@ namespace lfs::python {
 
         m.def(
             "save_text_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                const auto result = lfs::vis::gui::SaveTextFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveTextFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "lichtfeld_logs",
@@ -3583,16 +3655,19 @@ namespace lfs::python {
 
         m.def(
             "save_json_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                return lfs::core::path_to_utf8(lfs::vis::gui::SaveJsonFileDialog(default_name));
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveJsonFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "config.json",
             "Choose a JSON path. Returns empty string if cancelled.");
 
         m.def(
             "save_json_file_dialog_with_confirmation",
-            [](const std::string& default_name) -> std::tuple<std::string, bool> {
-                const auto [path, confirmed] = lfs::vis::gui::SaveJsonFileDialogWithConfirmation(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::tuple<std::string, bool> {
+                const auto [path, confirmed] = run_native_dialog([&] {
+                    return lfs::vis::gui::SaveJsonFileDialogWithConfirmation(default_name);
+                });
                 return {lfs::core::path_to_utf8(path), confirmed};
             },
             nb::arg("default_name") = "config.json",
@@ -3600,8 +3675,8 @@ namespace lfs::python {
 
         m.def(
             "save_png_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SavePngFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SavePngFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export.png",
@@ -3609,8 +3684,8 @@ namespace lfs::python {
 
         m.def(
             "save_jpg_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveJpgFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveJpgFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export.jpg",
@@ -3618,8 +3693,8 @@ namespace lfs::python {
 
         m.def(
             "save_ply_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SavePlyFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SavePlyFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3627,8 +3702,8 @@ namespace lfs::python {
 
         m.def(
             "save_sog_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSogFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSogFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3636,8 +3711,8 @@ namespace lfs::python {
 
         m.def(
             "save_ssog_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSsogFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSsogFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3645,17 +3720,44 @@ namespace lfs::python {
 
         m.def(
             "save_spz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSpzFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSpzFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
             "Open a save file dialog for SPZ files. Returns empty string if cancelled.");
 
         m.def(
+            "save_schematic_file_dialog",
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSchematicFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
+            },
+            nb::arg("default_name") = "scene.schem",
+            "Choose a Voxel Schematic path. Returns empty string if cancelled.");
+
+        m.def(
+            "save_asog_file_dialog",
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveAsogFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for an ASOG file. Returns empty string if cancelled.");
+
+        m.def(
+            "save_trigsbin_file_dialog",
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveTrigsbinFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
+            },
+            nb::arg("default_name") = "export",
+            "Open a save file dialog for a TRiGS file. Returns empty string if cancelled.");
+
+        m.def(
             "save_glb_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveGlbFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveGlbFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3663,8 +3765,8 @@ namespace lfs::python {
 
         m.def(
             "save_usd_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveUsdFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveUsdFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3672,8 +3774,8 @@ namespace lfs::python {
 
         m.def(
             "save_usdz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveUsdzFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveUsdzFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3681,8 +3783,8 @@ namespace lfs::python {
 
         m.def(
             "save_html_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveHtmlFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveHtmlFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "viewer",
@@ -3690,8 +3792,8 @@ namespace lfs::python {
 
         m.def(
             "save_rad_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveRadFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveRadFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3699,11 +3801,11 @@ namespace lfs::python {
 
         m.def(
             "open_dataset_folder_dialog",
-            [](const std::string& default_path) -> std::string {
+            [run_native_dialog](const std::string& default_path) -> std::string {
                 const auto default_fs_path = default_path.empty()
                                                  ? std::filesystem::path{}
                                                  : lfs::core::utf8_to_path(default_path);
-                auto result = lfs::vis::gui::OpenDatasetFolderDialog(default_fs_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenDatasetFolderDialog(default_fs_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_path") = "",
@@ -3711,11 +3813,11 @@ namespace lfs::python {
 
         m.def(
             "select_colmap_sparse_folder_dialog",
-            [](const std::string& default_path) -> std::string {
+            [run_native_dialog](const std::string& default_path) -> std::string {
                 const auto default_fs_path = default_path.empty()
                                                  ? std::filesystem::path{}
                                                  : lfs::core::utf8_to_path(default_path);
-                auto result = lfs::vis::gui::PickColmapSparseFolderDialog(default_fs_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::PickColmapSparseFolderDialog(default_fs_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_path") = "",
@@ -3723,11 +3825,43 @@ namespace lfs::python {
 
         m.def(
             "open_video_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenVideoFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenVideoFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a video file. Returns empty string if cancelled.");
+
+        m.def(
+            "open_slam_capture_file_dialog",
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenSlamCaptureFileDialog(); });
+                return result.empty() ? "" : lfs::core::path_to_utf8(result);
+            },
+            "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
+
+        m.def(
+            "open_slam_capture_files_dialog",
+            [run_native_dialog]() -> std::vector<std::string> {
+                const auto results = run_native_dialog([] { return lfs::vis::gui::OpenSlamCaptureFilesDialog(); });
+                std::vector<std::string> out;
+                out.reserve(results.size());
+                for (const auto& p : results) {
+                    if (!p.empty())
+                        out.push_back(lfs::core::path_to_utf8(p));
+                }
+                return out;
+            },
+            "Open a multi-file dialog to select one or more videos or an MCAP SLAM capture. Returns empty list if cancelled.");
+
+        m.def(
+            "open_new_project_file_dialog",
+            [run_native_dialog](const std::string& start_dir) -> std::string {
+                const auto start_path = start_dir.empty() ? std::filesystem::path{} : lfs::core::utf8_to_path(start_dir);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenNewProjectFileDialog(start_path); });
+                return result.empty() ? "" : lfs::core::path_to_utf8(result);
+            },
+            nb::arg("start_dir") = "",
+            "Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or .mcap capture.");
 
         m.def(
             "open_url",
@@ -3797,11 +3931,15 @@ namespace lfs::python {
             .value("DOWN", PyKey::DOWN)
             .value("HOME", PyKey::HOME)
             .value("END", PyKey::END)
+            .value("B", PyKey::B)
+            .value("E", PyKey::E)
             .value("F", PyKey::F)
             .value("I", PyKey::I)
             .value("M", PyKey::M)
+            .value("O", PyKey::O)
             .value("R", PyKey::R)
             .value("T", PyKey::T)
+            .value("X", PyKey::X)
             .value("_1", PyKey::KEY_1)
             .value("MINUS", PyKey::MINUS)
             .value("EQUAL", PyKey::EQUAL)
@@ -3889,7 +4027,9 @@ namespace lfs::python {
                     controller->endValueDrag();
             },
             "Release the value drag pointer lock and return the pointer to where the drag started.");
+    }
 
+    static void register_ui_localization_and_view_tools(nb::module_& m) {
         // Localization
         m.def(
             "tr",
@@ -4154,20 +4294,44 @@ namespace lfs::python {
             "on_open_camera_preview",
             [](nb::object callback) {
                 g_open_camera_preview_callback = callback;
+                g_open_camera_preview_accepts_view_index = false;
                 if (g_open_camera_preview_handler_id != 0) {
                     lfs::event::EventBridge::instance().unsubscribe(typeid(core::events::cmd::OpenCameraPreview), g_open_camera_preview_handler_id);
                     g_open_camera_preview_handler_id = 0;
                 }
                 if (!callback || callback.is_none())
                     return;
+                try {
+                    auto inspect = nb::module_::import_("inspect");
+                    auto params = inspect.attr("signature")(callback).attr("parameters").attr("values")();
+                    size_t positional_capacity = 0;
+                    for (auto param : params) {
+                        const int kind = nb::cast<int>(param.attr("kind"));
+                        if (kind == 2) {
+                            positional_capacity = 2;
+                            break;
+                        }
+                        if (kind == 0 || kind == 1) {
+                            ++positional_capacity;
+                        }
+                    }
+                    g_open_camera_preview_accepts_view_index = positional_capacity >= 2;
+                } catch (const std::exception& ex) {
+                    LOG_DEBUG("OpenCameraPreview callback signature inspection fallback: {}", ex.what());
+                    g_open_camera_preview_accepts_view_index = false;
+                }
                 g_open_camera_preview_handler_id = lfs::core::events::cmd::OpenCameraPreview::when([](const auto& e) {
-                    const auto open = [cam_id = e.cam_id] {
+                    const auto open = [cam_id = e.cam_id, view_index = e.view_index] {
                         if (!lfs::python::can_acquire_gil())
                             return;
                         nb::gil_scoped_acquire guard;
                         if (g_open_camera_preview_callback && !g_open_camera_preview_callback.is_none()) {
                             try {
-                                g_open_camera_preview_callback(cam_id);
+                                if (g_open_camera_preview_accepts_view_index) {
+                                    g_open_camera_preview_callback(cam_id, view_index);
+                                } else {
+                                    g_open_camera_preview_callback(cam_id);
+                                }
                             } catch (const std::exception& ex) {
                                 LOG_ERROR("OpenCameraPreview callback error: {}", ex.what());
                             }
@@ -4260,14 +4424,29 @@ namespace lfs::python {
                 if (it != tool_map.end()) {
                     const auto tool = it->second;
                     invoke_on_viewer([tool] {
-                        if (auto* const editor = get_editor_context())
-                            editor->setActiveTool(tool);
                         lfs::core::events::tools::SetToolbarTool{.tool_mode = static_cast<int>(tool)}.emit();
                         markProjectSessionChapterCommitted("VIEW");
                     });
                 }
             },
             nb::arg("id"), "Set the active tool via C++ event");
+
+        m.def(
+            "activate_crop_tool", [](const std::string& role) -> bool {
+                if (role != "roi" && role != "crop")
+                    return false;
+                return invoke_on_viewer([role] {
+                    const std::string id = "builtin." + role;
+                    auto& registry = vis::UnifiedToolRegistry::instance();
+                    auto* gui = get_gui_manager();
+                    if (!gui || !registry.poll(id) || !gui->gizmo().activateCropTool(id))
+                        return false;
+                    markProjectSessionChapterCommitted("VIEW");
+                    return true;
+                },
+                                        false);
+            },
+            nb::arg("role"), "Activate the pre-training roi or crop tool and select its volume, creating a box when there is none");
 
         m.def(
             "set_active_operator",
@@ -4471,19 +4650,173 @@ namespace lfs::python {
                 }
             },
             nb::arg("axis"), "Execute mirror on axis (x, y, z)");
+    }
 
+    static void register_ui_scene_actions(nb::module_& m) {
         // Scene panel context menu actions
         m.def(
             "go_to_camera_view",
-            [](int cam_uid) {
-                invoke_on_viewer([cam_uid] { lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid}.emit(); });
+            [](int cam_uid, int view_index) {
+                invoke_on_viewer([cam_uid, view_index] {
+                    lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
+                });
             },
-            nb::arg("cam_uid"), "Go to camera view by UID");
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Go to camera view by UID and optional split view index");
 
         m.def(
             "open_camera_preview",
-            [](int cam_uid) { lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid}.emit(); },
-            nb::arg("cam_uid"), "Open the image preview panel for a camera UID");
+            [](int cam_uid, int view_index) {
+                lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_uid, .view_index = view_index}.emit();
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Open the image preview panel for a camera UID and optional split view index");
+
+        m.def(
+            "get_camera_view_label",
+            [](int cam_uid, int view_index) -> std::string {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return "Raw";
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {};
+                const auto* params_mgr = vis::services().paramsOrNull();
+                const bool undistort_enabled = params_mgr && params_mgr->getActiveParams().undistort;
+                if (!undistort_enabled && view_index < 0)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                const int resolved = view_index >= 0 ? view_index : 0;
+                if (static_cast<size_t>(resolved) >= plan.size())
+                    return {};
+                return lfs::core::camera_view_display_label(plan[static_cast<size_t>(resolved)].suffix);
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            "Return the display label for a split camera view (empty if the camera does not split).");
+
+        m.def(
+            "get_camera_view_dimensions",
+            [](int cam_uid, int view_index, bool undistort) -> std::pair<int, int> {
+                if (view_index == lfs::core::events::cmd::kRawCameraViewIndex)
+                    return {0, 0};
+                auto* sm = lfs::python::get_scene_manager();
+                if (!sm || cam_uid < 0)
+                    return {0, 0};
+                const auto camera = sm->getScene().getCameraByUid(cam_uid);
+                if (!camera)
+                    return {0, 0};
+                if (view_index >= 0) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (static_cast<size_t>(view_index) < plan.size()) {
+                        const auto& params = plan[static_cast<size_t>(view_index)].params;
+                        return {params.dst_width, params.dst_height};
+                    }
+                    return {0, 0};
+                }
+                if (undistort) {
+                    const auto plan = lfs::core::plan_camera_views_default(*camera);
+                    if (!plan.empty()) {
+                        return {plan[0].params.dst_width, plan[0].params.dst_height};
+                    }
+                    if (camera->is_undistort_precomputed()) {
+                        const auto& params = camera->undistort_params();
+                        return {params.dst_width, params.dst_height};
+                    }
+                }
+                return {0, 0};
+            },
+            nb::arg("cam_uid"),
+            nb::arg("view_index") = lfs::core::events::cmd::kDefaultCameraViewIndex,
+            nb::arg("undistort") = false,
+            "Return the undistorted output (width, height) for a camera view, or (0, 0) if raw.");
+
+        m.def(
+            "get_gt_comparison_views",
+            []() -> std::vector<std::pair<int, std::string>> {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!rm || !sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return {};
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (!camera)
+                    return {};
+                const auto plan = lfs::core::plan_camera_views_default(*camera);
+                if (plan.size() <= 1)
+                    return {};
+                std::vector<std::pair<int, std::string>> views;
+                views.reserve(plan.size() + 1);
+                for (size_t i = 0; i < plan.size(); ++i) {
+                    views.emplace_back(static_cast<int>(i), lfs::core::camera_view_display_label(plan[i].suffix));
+                }
+                views.emplace_back(lfs::core::events::cmd::kRawCameraViewIndex, "Raw");
+                return views;
+            },
+            "Get available split pinhole views (index, label) for the current GT comparison camera.");
+
+        m.def(
+            "get_gt_comparison_view_index",
+            []() -> int {
+                auto* rm = lfs::python::get_rendering_manager();
+                if (!rm)
+                    return lfs::core::events::cmd::kDefaultCameraViewIndex;
+                const int idx = rm->getCurrentCameraViewIndex();
+                if (idx != lfs::core::events::cmd::kDefaultCameraViewIndex)
+                    return idx;
+                auto* sm = lfs::python::get_scene_manager();
+                const auto* params_mgr = vis::services().paramsOrNull();
+                if (!sm || !params_mgr || !params_mgr->getActiveParams().undistort)
+                    return idx;
+                const int cam_uid = rm->getCurrentCameraId();
+                std::shared_ptr<const lfs::core::Camera> camera;
+                if (cam_uid >= 0) {
+                    camera = sm->getScene().getCameraByUid(cam_uid);
+                } else {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty())
+                        camera = cameras->front();
+                }
+                if (camera && lfs::core::count_camera_views(*camera) > 1)
+                    return 0;
+                return idx;
+            },
+            "Get the active split view index for GT comparison.");
+
+        m.def(
+            "set_gt_comparison_view_index",
+            [](int view_index) {
+                auto* rm = lfs::python::get_rendering_manager();
+                auto* sm = lfs::python::get_scene_manager();
+                if (!rm)
+                    return;
+                int cam_uid = rm->getCurrentCameraId();
+                if (cam_uid < 0 && sm) {
+                    const auto cameras = sm->getScene().getAllCamerasCached();
+                    if (!cameras->empty() && cameras->front())
+                        cam_uid = cameras->front()->uid();
+                }
+                if (cam_uid < 0)
+                    return;
+                lfs::core::events::cmd::GoToCamView{.cam_id = cam_uid, .view_index = view_index}.emit();
+                markProjectSessionChapterCommitted("VIEW");
+            },
+            nb::arg("view_index"),
+            "Switch the active split pinhole view in GT comparison.");
 
         m.def(
             "toggle_gt_comparison",
@@ -4727,6 +5060,36 @@ namespace lfs::python {
             "Apply the active crop tool primitive through the node-backed crop command path");
 
         m.def(
+            "set_crop_polygon_outline", [](const std::string& uuid, const std::vector<std::array<float, 2>>& points) {
+                const auto parsed = core::Uuid::from_string(uuid);
+                if (!parsed)
+                    return false;
+                return invoke_on_viewer([uuid = *parsed, points] {
+                    auto* manager = get_scene_manager();
+                    const auto* node = manager ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+                    if (!node || !node->crop_polygon)
+                        return false;
+                    // Same availability as the crop tool: no edits while locked, tools are disabled or a
+                    // modal runs, and the retained training ROI stays fixed while training is active.
+                    auto& scene = manager->getScene();
+                    const auto* editor = vis::services().editorOrNull();
+                    const auto* trainer = vis::services().trainerOrNull();
+                    if (scene.isNodeEffectivelyLocked(node->id) || (editor && editor->isToolsDisabled()) ||
+                        vis::op::operators().hasModalOperator() ||
+                        (vis::isTrainingRoi(scene, *node) && trainer && trainer->isTrainingActive()))
+                        return false;
+                    std::vector<glm::vec2> vertices;
+                    vertices.reserve(points.size());
+                    for (const auto& p : points)
+                        vertices.emplace_back(p[0], p[1]);
+                    return static_cast<bool>(vis::cap::setCropPolygonOutline(
+                        *manager, get_rendering_manager(), node->id, std::move(vertices)));
+                },
+                                        false);
+            },
+            nb::arg("uuid"), nb::arg("vertices"), "Update a crop polygon outline in one undo step");
+
+        m.def(
             "start_crop_polygon",
             []() {
                 if (auto* const gui = lfs::python::get_gui_manager()) {
@@ -4734,6 +5097,77 @@ namespace lfs::python {
                 }
             },
             "Edit the selected splat's or point cloud's crop polygon, or start drawing one on a camera-facing plane");
+
+        nb::enum_<vis::op::ModelAlignmentDisplayMode>(m, "ModelAlignmentDisplayMode")
+            .value("SEPARATE", vis::op::ModelAlignmentDisplayMode::Separate)
+            .value("OVERLAY_LEFT", vis::op::ModelAlignmentDisplayMode::OverlayLeft)
+            .value("OVERLAY_RIGHT", vis::op::ModelAlignmentDisplayMode::OverlayRight)
+            .value("WIPE", vis::op::ModelAlignmentDisplayMode::Wipe);
+        nb::class_<vis::op::ModelAlignmentState>(m, "ModelAlignmentState")
+            .def_ro("active", &vis::op::ModelAlignmentState::active)
+            .def_ro("preview", &vis::op::ModelAlignmentState::preview)
+            .def_ro("can_apply", &vis::op::ModelAlignmentState::can_apply)
+            .def_ro("linked", &vis::op::ModelAlignmentState::linked)
+            .def_ro("display_mode", &vis::op::ModelAlignmentState::display_mode)
+            .def_ro("can_swap_roles", &vis::op::ModelAlignmentState::can_swap_roles)
+            .def_ro("has_pairs", &vis::op::ModelAlignmentState::has_pairs)
+            .def_ro("can_delete_pair", &vis::op::ModelAlignmentState::can_delete_pair)
+            .def_ro("can_undo", &vis::op::ModelAlignmentState::can_undo);
+        m.def("get_model_alignment_state", [] {
+            if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment)) return vis::op::ModelAlignmentState{};
+            return invoke_on_viewer([] {
+                const auto* alignment = vis::op::ModelAlignmentOperator::active();
+                return alignment ? alignment->state() : vis::op::ModelAlignmentState{};
+            }, vis::op::ModelAlignmentState{}); }, "Current model alignment controls with named fields");
+        m.def("get_model_alignment_pairs", [] { return invoke_on_viewer([] {
+                                                    std::vector<std::pair<size_t, bool>> pairs;
+                                                    if (const auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                        for (const auto& pair : alignment->pairs())
+                                                            pairs.emplace_back(pair.slot + 1, pair.complete());
+                                                    }
+                                                    return pairs;
+                                                },
+                                                                        std::vector<std::pair<size_t, bool>>{}); }, "Get alignment pair numbers and whether both endpoints are placed");
+        m.def("select_model_alignment_pair", [](size_t number) { invoke_on_viewer([number] {
+                                                                     if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && number > 0)
+                                                                         alignment->selectPair(number - 1);
+                                                                 }); }, nb::arg("number"), "Select a numbered alignment pair");
+        m.def("swap_model_alignment_roles", [] { invoke_on_viewer([] {
+                                                     auto* alignment = vis::op::ModelAlignmentOperator::active();
+                                                     const auto* scene = vis::services().sceneOrNull();
+                                                     if (alignment && scene && alignment->state().can_swap_roles)
+                                                         alignment->swapRoles(scene->getScene());
+                                                 }); }, "Swap reference and moving model before picking points");
+        m.def("set_model_alignment_display", [](vis::op::ModelAlignmentDisplayMode mode) { invoke_on_viewer([mode] {
+                                                                                               if (auto* alignment = vis::op::ModelAlignmentOperator::active()) {
+                                                                                                   alignment->setDisplayMode(mode);
+                                                                                               }
+                                                                                           }); }, nb::arg("mode"), "Choose separate views, an overlay in either panel, or a shared-camera wipe");
+        m.def("set_model_alignment_camera_link", [](bool linked) { invoke_on_viewer([linked] {
+                                                                       if (auto* alignment = vis::op::ModelAlignmentOperator::active(); alignment && alignment->state().linked != linked)
+                                                                           alignment->toggleCameraLink();
+                                                                   }); }, nb::arg("linked"), "Link or unlink navigation in the alignment preview");
+        m.def("cancel_model_alignment", [] { invoke_on_viewer([] {
+                                                 if (vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                     vis::op::operators().cancelModalOperator();
+                                             }); }, "Cancel model alignment and restore the previous views");
+        m.def("undo_model_alignment", [] { invoke_on_viewer([] {
+                                               if (!vis::op::operators().isModal(vis::op::BuiltinOp::ModelAlignment))
+                                                   return;
+                                               vis::op::ModalEvent event{};
+                                               event.type = vis::op::ModalEvent::Type::ACTION;
+                                               event.data = vis::op::ActionEvent{vis::input::Action::UNDO, 0, {0, 0}};
+                                               (void)vis::op::operators().dispatchModalEvent(event);
+                                           }); }, "Undo the last point edit or exit alignment preview");
+        m.def("delete_model_alignment_pair", [] { invoke_on_viewer([] {
+                                                      if (auto* alignment = vis::op::ModelAlignmentOperator::active())
+                                                          (void)dispatchPointPickUiAction(vis::op::BuiltinOp::ModelAlignment, alignment->pointState(),
+                                                                                          vis::PointPickState::UiAction::DeleteSelected);
+                                                  }); }, "Delete the selected matching point pair");
+
+        m.def("apply_model_alignment", [] { return dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Apply) == vis::op::OperatorResult::FINISHED; }, "Apply the matching-point alignment and end the session");
+        m.def("clear_model_alignment_points", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::Clear); }, "Clear matching points while keeping them available to Undo");
+        m.def("toggle_model_alignment_preview", [] { (void)dispatchModelAlignmentUiAction(vis::PointPickState::UiAction::TogglePreview); }, "Switch between picking matching points and previewing model alignment");
 
         m.def(
             "can_apply_align",
@@ -4969,6 +5403,11 @@ namespace lfs::python {
                     LOG_WARN("save_node_to_disk: node not found: '{}'", node_name);
                     return;
                 }
+                if (const auto* manager = get_scene_manager(); manager && &manager->getScene() == scene &&
+                                                               manager->isTemporalSplatExportBlocked(core::ExportFormat::PLY, std::span(&node_name, 1))) {
+                    LOG_WARN("{}", LOC("scene.temporal_operation_unavailable"));
+                    return;
+                }
 
                 std::string default_name = node_name;
                 if (default_name.empty())
@@ -5021,7 +5460,9 @@ namespace lfs::python {
             },
             nb::arg("node_name"),
             "Save a SPLAT or POINTCLOUD node to disk as a PLY file. Opens a file dialog; does nothing if cancelled.");
+    }
 
+    static void register_ui_images_and_overlays(nb::module_& m) {
         // Image texture APIs for Python image preview
         m.def(
             "load_image_texture",
@@ -5177,6 +5618,10 @@ namespace lfs::python {
                 selection.prepare_weights = [](const std::function<bool()>& cancelled) {
                     return preprocessing::ensure_llmdet_weights(true, cancelled);
                 };
+                selection.prepare_weights_with_progress = [](const std::function<bool()>& cancelled,
+                                                             const preprocessing::ModelPreparationCallback& progress) {
+                    return preprocessing::ensure_llmdet_weights(true, cancelled, progress);
+                };
                 const auto rows = nb::cast<nb::list>(context["descriptions"]);
                 if (rows.empty() || rows.size() > 16)
                     throw std::invalid_argument(LOC("image_preview.sam_semantic_invalid"));
@@ -5187,9 +5632,15 @@ namespace lfs::python {
                 }
                 if (context.contains("confidence"))
                     selection.confidence = nb::cast<float>(context["confidence"]);
+                if (context.contains("frames")) {
+                    const auto frames = nb::cast<nb::list>(context["frames"]);
+                    if (frames.size() != 2)
+                        throw std::invalid_argument(LOC("image_preview.sam_sequence_invalid"));
+                    selection.frames = std::array{nb::cast<int>(frames[0]), nb::cast<int>(frames[1])};
+                }
                 input.semantic = std::move(selection);
             }
-            return gui->asyncTasks().assistedMasking().submit(std::move(input)); }, nb::arg("path"), nb::arg("revision"), nb::arg("mtime_ns"), nb::arg("size_bytes"), nb::arg("points"), nb::arg("box") = nb::none(), nb::arg("refine_request") = 0, nb::arg("refine_candidate") = -1, nb::arg("weights") = "", nb::arg("export_candidate") = -1, nb::arg("exclude") = false, nb::arg("sequence") = nb::none(), nb::arg("semantic") = nb::none(), "UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; the shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.");
+            return gui->asyncTasks().assistedMasking().submit(std::move(input)); }, nb::arg("path"), nb::arg("revision"), nb::arg("mtime_ns"), nb::arg("size_bytes"), nb::arg("points"), nb::arg("box") = nb::none(), nb::arg("refine_request") = 0, nb::arg("refine_candidate") = -1, nb::arg("weights") = "", nb::arg("export_candidate") = -1, nb::arg("exclude") = false, nb::arg("sequence") = nb::none(), nb::arg("semantic") = nb::none(), "UI thread: queue native SAM inference, bounded text/category detection, sequence tracking/inspection, or render a selected original-resolution mask. Semantic descriptions are BERT token ID lists; optional frames [first, last] searches an inclusive zero-based extraction interval without approving or saving proposals. The shared cache downloads the verified native LLMDet Tiny archive. Apply is a separate explicit action.");
         m.def("sam_preview_sequence_frames", [](const std::string& run, size_t first, size_t count) {
             require_ui_texture_creation_thread();
             nb::list result;
@@ -5250,6 +5701,9 @@ namespace lfs::python {
             result["empty_approved"] = state.empty_approved;
             result["matched_objects"] = state.matched_objects;
             result["semantic_limited"] = state.semantic_limited;
+            result["download_model"] = state.download_model;
+            result["download_done"] = state.download_done;
+            result["download_total"] = state.download_total;
             nb::list overlays;
             for (const auto& mask : state.overlays)
                 overlays.append(nb::cast(PyTensor(mask)));
@@ -5424,6 +5878,9 @@ namespace lfs::python {
         m.def("set_sequencer_visible", &set_sequencer_visible, nb::arg("visible"),
               "Set sequencer panel visibility");
 
+        m.def("show_sequencer_export", &show_sequencer_export,
+              "Open the sequencer and its video export dialog; returns false when video export is unavailable");
+
         // Overlay state functions for Python overlay panels
         m.def("is_drag_hovering", &is_drag_hovering,
               "Check if files are being dragged over the window");
@@ -5503,7 +5960,9 @@ namespace lfs::python {
 
         m.def("cancel_video_export", &cancel_video_export,
               "Cancel an ongoing video export operation");
+    }
 
+    static void register_ui_sequencer_and_panels(nb::module_& m) {
         // Sequencer UI state for Python access
         nb::class_<SequencerUIStateData>(m, "SequencerUIState")
             .def_rw("show_camera_path", &SequencerUIStateData::show_camera_path, "Whether camera path is displayed in viewport")
@@ -5950,8 +6409,13 @@ namespace lfs::python {
             .def_prop_ro("width", &PyDynamicTexture::width)
             .def_prop_ro("height", &PyDynamicTexture::height)
             .def_prop_ro("valid", &PyDynamicTexture::valid)
+            .def_prop_ro("rml_source", [](const PyDynamicTexture& texture) {
+                return texture.rml_src_url(0, 0);
+            })
             .def_prop_ro("uv1", &PyDynamicTexture::uv1);
+    }
 
+    static void register_ui_view_preferences(nb::module_& m) {
         // Scene panel state for Python scene panel
         m.def(
             "get_selected_camera_uid",
@@ -6262,7 +6726,7 @@ namespace lfs::python {
                         modes.push_back(gamepad_binding_contexts[m]);
                 catalog["actions"].push_back({{"id", gamepad_actions[a]}, {"continuous", continuousAction(a)}, {"modes", modes}});
             }
-            for (int c = -1; c < SDL_GAMEPAD_AXIS_COUNT + SDL_GAMEPAD_BUTTON_COUNT; ++c)
+            for (int c = -1; c < static_cast<int>(SDL_GAMEPAD_AXIS_COUNT) + static_cast<int>(SDL_GAMEPAD_BUTTON_COUNT); ++c)
                 catalog["controls"].push_back({{"id", controlName(c)}, {"axis", c >= 0 && c < SDL_GAMEPAD_AXIS_COUNT}, {"signed", c >= 0 && c < SDL_GAMEPAD_AXIS_LEFT_TRIGGER}, {"index", c < SDL_GAMEPAD_AXIS_COUNT ? c : c - SDL_GAMEPAD_AXIS_COUNT}});
             return catalog.dump();
         });
@@ -6628,13 +7092,50 @@ namespace lfs::python {
             "Persist and immediately apply MCP HTTP server preferences");
 
         m.def(
+            "is_temporal_splat_export_blocked",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return !sm || sm->isTemporalSplatExportBlocked(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance});
+                },
+                                        true);
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Check the native export policy for the selected splat nodes");
+
+        m.def(
+            "temporal_splat_export_error",
+            [](const int format, const std::vector<std::string>& names, std::optional<double> output_fps, std::optional<double> opacity_tolerance) {
+                return invoke_on_viewer([&] {
+                    const auto* sm = get_scene_manager();
+                    return sm ? sm->temporalSplatExportError(static_cast<core::ExportFormat>(format), names, {.fps = output_fps, .motion_tolerance = {}, .opacity_tolerance = opacity_tolerance}) : std::string(LOC("scene.temporal_operation_unavailable"));
+                },
+                                        std::string(LOC("scene.temporal_operation_unavailable")));
+            },
+            nb::arg("format"), nb::arg("names"), nb::arg("output_fps") = nb::none(), nb::arg("opacity_tolerance") = nb::none(),
+            "Return the native export rejection reason, or an empty string when allowed.");
+
+        m.def(
             "get_vr_state",
             [] {
                 const auto state = vis::app_store().vr_state.get();
                 nb::dict result;
-                result["available"] = state.available;
+                const auto temporal_blocked = invoke_on_viewer([]() -> std::optional<bool> {
+                    const auto* sm = get_scene_manager();
+                    if (!sm)
+                        return std::nullopt;
+                    return sm->hasVisibleTemporalSplats();
+                },
+                                                               std::nullopt);
+                result["available"] = state.available && !temporal_blocked.value_or(true);
                 result["active"] = state.active;
-                result["status"] = LOCF(state.status_key, state.status_detail);
+                result["temporal_blocked"] = temporal_blocked.value_or(false);
+                if (!temporal_blocked.has_value())
+                    result["status"] = LOC("runtime.scene_manager_unavailable");
+                else if (*temporal_blocked)
+                    result["status"] = LOC("scene.temporal_operation_unavailable");
+                else
+                    result["status"] = LOCF(state.status_key, state.status_detail);
                 return result;
             },
             "Get whether VR can be entered, whether it is active, and the runtime status");
@@ -6860,6 +7361,9 @@ namespace lfs::python {
             },
             "Return the MCP per-session log directory");
 
+        m.def("open_preferences", &vis::gui::openPreferencesPanel,
+              nb::arg("section") = "", "Open Preferences at the requested section");
+
         m.def(
             "take_preferences_section_request",
             [] { return vis::gui::consumePreferencesSectionRequest(); },
@@ -6908,7 +7412,9 @@ namespace lfs::python {
             "set_mouse_cursor_hand",
             []() {},
             "Set mouse cursor to hand pointer for this frame");
+    }
 
+    static void register_ui_language_and_events(nb::module_& m) {
         // Language control (for Python-driven Edit menu)
         m.def(
             "set_language",
@@ -7010,12 +7516,19 @@ namespace lfs::python {
         if (const auto& enqueue_cb = get_modal_enqueue_callback())
             PyModalRegistry::instance().set_enqueue_callback(enqueue_cb);
         bridge.shutdown_ui_resources = []() { shutdown_dynamic_textures(); };
+        bridge.tick_ui_callbacks = []() { PyTickCallbackRegistry::instance().invoke_all(); };
+        bridge.dispatch_key_event = [](const int logical_key, const int physical_key,
+                                       const int mods, const bool repeat) {
+            return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
+        };
         bridge.cleanup = []() {
             auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
             if (!observer.is_none())
                 observer.attr("shutdown")();
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
+            PyTickCallbackRegistry::instance().clear_all();
+            PyKeyHandlerRegistry::instance().clear_all();
             PyMenuRegistry::instance().unregister_all();
             PyViewportDrawRegistry::instance().clear_all();
             PyGizmoRegistry::instance().unregister_all();
@@ -7043,6 +7556,7 @@ namespace lfs::python {
             g_stop_training_confirmation_callback =
                 nb::object();
             g_open_camera_preview_callback = nb::object();
+            g_open_camera_preview_accepts_view_index = false;
             g_open_image_preview_callback = nb::object();
             g_open_image_preview_with_sequence = false;
             if (g_open_camera_preview_handler_id != 0) {
@@ -7253,7 +7767,9 @@ namespace lfs::python {
                 return ec && ec->forcePointCloudMode();
             },
             "Check if point cloud mode is forced (pre-training mode)");
+    }
 
+    static void register_ui_status_and_hooks(nb::module_& m) {
         // Status bar bindings
         m.def(
             "get_fps", []() -> float {
@@ -7324,7 +7840,7 @@ namespace lfs::python {
                     return "none";
                 switch (rm->getSplitViewMode()) {
                 case vis::SplitViewMode::GTComparison: return "gt_comparison";
-                case vis::SplitViewMode::PLYComparison: return "ply_comparison";
+                case vis::SplitViewMode::NodeComparison: return "ply_comparison";
                 default: return "none";
                 }
             },
@@ -7400,6 +7916,19 @@ namespace lfs::python {
                 LEGACY_POPUP_SECTION_STR,
                 PyHookPosition::Append);
         });
+    }
+
+    // Register groups in the order expected by the Python UI and stub generator.
+    void register_ui(nb::module_& m) {
+        register_ui_core_and_layout(m);
+        register_ui_dialogs_and_input(m);
+        register_ui_localization_and_view_tools(m);
+        register_ui_scene_actions(m);
+        register_ui_images_and_overlays(m);
+        register_ui_sequencer_and_panels(m);
+        register_ui_view_preferences(m);
+        register_ui_language_and_events(m);
+        register_ui_status_and_hooks(m);
     }
 
     void register_class_api(nb::module_& m) {

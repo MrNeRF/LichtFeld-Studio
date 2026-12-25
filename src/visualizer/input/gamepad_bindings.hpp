@@ -85,15 +85,14 @@ namespace lfs::vis::input {
     }
     // Try each other mode once. The activation callback performs the real
     // capability/spawn check without committing failed candidates.
+    // Every mode navigates both projections.
     template <class Activate>
-    bool cycleGamepadNavigation(GamepadNavigationMode current, int direction, bool orthographic, Activate&& activate) {
+    bool cycleGamepadNavigation(GamepadNavigationMode current, int direction, Activate&& activate) {
         if (direction != 1 && direction != -1)
             return false;
         const int start = static_cast<int>(current);
         for (int offset = 1; offset < int(gamepad_modes.size()); ++offset) {
             const int index = (start + direction * offset + int(gamepad_modes.size())) % int(gamepad_modes.size());
-            if (orthographic && index > 1)
-                continue;
             if (activate(static_cast<GamepadNavigationMode>(index)))
                 return true;
         }

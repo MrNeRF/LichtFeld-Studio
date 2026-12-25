@@ -5,8 +5,13 @@
 #define GLM_ENABLE_EXPERIMENTAL
 
 #include "training_setup.hpp"
+#include "components/background_sh.hpp"
+#include "components/temporal_capture.hpp"
+#include "components/temporal_motion_state.hpp"
+#include "core/camera_training.hpp"
 #include "core/error.hpp"
 #include "core/events.hpp"
+#include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
 #include "core/native_fs.hpp"
@@ -17,23 +22,30 @@
 #include "core/sh_layout.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/shareable_allocation_limit.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/source_site.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "dataset.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
+#include "io/filesystem_utils.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/project_document.hpp"
 #include "io/splat_tile_source.hpp"
+#include "io/temporal_ply.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
 #include "rendering/mesh2splat.hpp"
+#include "strategies/istrategy.hpp"
 #include "strategies/strategy_utils.hpp"
 #include "trainer.hpp"
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -42,15 +54,19 @@
 #include <format>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtx/euler_angles.hpp>
+#include <limits>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <unordered_set>
 #include <variant>
 
 #include "io/dataset_scene_import_internal.hpp"
 namespace lfs::training {
+
     namespace {
         // The model local training continues from. A transient training model
         // is only a preview (e.g. a model trained elsewhere) that is never
@@ -60,33 +76,71 @@ namespace lfs::training {
             return node && node->transient ? nullptr : scene.getTrainingModel();
         }
 
-        void randomChoosePointCloud(lfs::core::PointCloud& point_cloud,
-                                    const int target_count,
-                                    const int seed = 0) {
+        std::vector<int> randomChoosePointCloud(lfs::core::PointCloud& point_cloud,
+                                                const int target_count,
+                                                const int seed = 0,
+                                                const bool preserve_row_order = false) {
             const int64_t source_count = point_cloud.size();
             if (target_count <= 0 || source_count <= 0 ||
                 static_cast<int64_t>(target_count) >= source_count) {
-                return;
+                return {};
             }
 
-            std::vector<int> all_indices(static_cast<std::size_t>(source_count));
-            std::iota(all_indices.begin(), all_indices.end(), 0);
+            const std::size_t n = static_cast<std::size_t>(source_count);
+            const std::size_t k = static_cast<std::size_t>(target_count);
+            std::vector<int> selected_indices;
+            selected_indices.reserve(k);
             std::mt19937 rng(seed);
-            std::shuffle(all_indices.begin(), all_indices.end(), rng);
-            std::vector<int> selected_indices(
-                all_indices.begin(),
-                all_indices.begin() + target_count);
+            if (k * 4 < n) {
+                // O(K) sparse partial Fisher-Yates avoids allocating O(N) index arrays on 50M+ clouds.
+                std::unordered_map<std::size_t, std::size_t> swapped;
+                swapped.reserve(k * 2);
+                for (std::size_t i = 0; i < k; ++i) {
+                    std::uniform_int_distribution<std::size_t> dist(i, n - 1);
+                    const std::size_t j = dist(rng);
+                    const auto it_j = swapped.find(j);
+                    const std::size_t val_j = it_j != swapped.end() ? it_j->second : j;
+                    const auto it_i = swapped.find(i);
+                    const std::size_t val_i = it_i != swapped.end() ? it_i->second : i;
+                    swapped[j] = val_i;
+                    selected_indices.push_back(static_cast<int>(val_j));
+                }
+            } else {
+                std::vector<int> all_indices(n);
+                std::iota(all_indices.begin(), all_indices.end(), 0);
+                for (std::size_t i = 0; i < k; ++i) {
+                    std::uniform_int_distribution<std::size_t> dist(i, n - 1);
+                    std::swap(all_indices[i], all_indices[dist(rng)]);
+                }
+                selected_indices.assign(all_indices.begin(), all_indices.begin() + static_cast<std::ptrdiff_t>(k));
+            }
+            if (preserve_row_order) {
+                std::sort(selected_indices.begin(), selected_indices.end());
+            }
+
+            lfs::core::Tensor indices_cpu;
+            lfs::core::Tensor indices_gpu;
+            const auto indices_for = [&](const lfs::core::Device device) -> const lfs::core::Tensor& {
+                if (device == lfs::core::Device::GPU) {
+                    if (!indices_gpu.is_valid()) {
+                        indices_gpu = lfs::core::Tensor::from_vector(
+                            selected_indices, lfs::core::TensorShape({k}), lfs::core::Device::GPU);
+                    }
+                    return indices_gpu;
+                }
+                if (!indices_cpu.is_valid()) {
+                    indices_cpu = lfs::core::Tensor::from_vector(
+                        selected_indices, lfs::core::TensorShape({k}), lfs::core::Device::CPU);
+                }
+                return indices_cpu;
+            };
 
             auto select_rows = [&](lfs::core::Tensor& tensor) {
                 if (!tensor.is_valid() || tensor.numel() == 0 || tensor.ndim() == 0 ||
                     static_cast<int64_t>(tensor.size(0)) != source_count) {
                     return;
                 }
-                auto indices = lfs::core::Tensor::from_vector(
-                    selected_indices,
-                    lfs::core::TensorShape({static_cast<std::size_t>(target_count)}),
-                    tensor.device());
-                tensor = tensor.index_select(0, indices).contiguous();
+                tensor = tensor.index_select(0, indices_for(tensor.device())).contiguous();
             };
 
             select_rows(point_cloud.means);
@@ -97,6 +151,7 @@ namespace lfs::training {
             select_rows(point_cloud.opacity);
             select_rows(point_cloud.scaling);
             select_rows(point_cloud.rotation);
+            return selected_indices;
         }
 
         std::optional<float> computeSceneScaleFromPositions(
@@ -190,6 +245,7 @@ namespace lfs::training {
             install.parent_id = context.parent_id;
             install.point_cloud_node_id = context.point_cloud_node_id;
             install.node_transform = context.node_transform;
+            install.roi_identity = context.roi_identity;
             install.has_preserved_cropbox = context.has_preserved_cropbox;
             install.preserved_cropbox_data = context.preserved_cropbox_data;
             install.preserved_cropbox_transform = context.preserved_cropbox_transform;
@@ -239,6 +295,8 @@ namespace lfs::training {
                                  full.render_splats);
                     }
                     warnIfMeshResolutionIgnored(params.optimization);
+                    if ((*splat_ptr)->playback_timeline)
+                        return std::unexpected("A splat with a clip schedule cannot initialize training");
                     model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
                 }
             }
@@ -270,23 +328,25 @@ namespace lfs::training {
                                     std::move(model));
         }
 
-        std::expected<std::unique_ptr<lfs::core::SplatData>, std::string> loadAddedSplat(
+        lfs::Result<std::unique_ptr<lfs::core::SplatData>> loadAddedSplat(
             const std::filesystem::path& path,
             const int target_degree) {
             auto loader = lfs::io::Loader::create();
             auto load_result = loader->load(path);
             if (!load_result) {
-                return std::unexpected(std::format("Failed to load added splat '{}': {}",
-                                                   lfs::core::path_to_utf8(path),
-                                                   load_result.error().format()));
+                return initFileError(std::format("Failed to load added splat '{}': {}",
+                                                 lfs::core::path_to_utf8(path),
+                                                 load_result.error().format()));
             }
 
             auto* splat_ptr = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&load_result->data);
             if (!splat_ptr || !*splat_ptr) {
-                return std::unexpected(std::format("'{}' is not a supported splat file",
-                                                   lfs::core::path_to_utf8(path)));
+                return initFileError(std::format("'{}' is not a supported splat file",
+                                                 lfs::core::path_to_utf8(path)));
             }
 
+            if ((*splat_ptr)->playback_timeline)
+                return initFileError("A splat with a clip schedule cannot be added to training");
             auto model = std::make_unique<lfs::core::SplatData>(std::move(**splat_ptr));
             applyTrainingSHDegree(*model, target_degree);
             LOG_INFO("Loaded added splat {}: {} Gaussians (sh={})",
@@ -318,6 +378,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
+            merged_with_base_scale.set_antialiased(merged->is_antialiased());
             applyTrainingSHDegree(merged_with_base_scale, sh_degree);
             merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
             model = std::move(merged_with_base_scale);
@@ -363,13 +424,13 @@ namespace lfs::training {
             for (const auto& path : params.add_splat_paths) {
                 auto splat = loadAddedSplat(path, params.optimization.sh_degree);
                 if (!splat)
-                    return initFileError(std::move(splat.error()));
+                    return std::move(splat.error());
                 added.push_back(std::move(*splat));
             }
             return added;
         }
 
-        std::expected<void, std::string> appendAddedSplats(
+        lfs::Result<void> appendAddedSplats(
             const lfs::core::param::TrainingParameters& params,
             lfs::core::SplatData& model,
             const glm::vec3& dataset_origin,
@@ -398,7 +459,7 @@ namespace lfs::training {
                 } else {
                     auto loaded = loadAddedSplat(params.add_splat_paths[i], params.optimization.sh_degree);
                     if (!loaded) {
-                        return std::unexpected(loaded.error());
+                        return lfs::Result<void>::failure(std::move(loaded.error()));
                     }
                     added = std::move(*loaded);
                 }
@@ -417,14 +478,14 @@ namespace lfs::training {
             const size_t merged_count = base_count + added_count;
             const int max_cap = params.optimization.max_cap;
             if (max_cap > 0 && merged_count > static_cast<size_t>(max_cap)) {
-                return std::unexpected(std::format(
+                return lfs::Result<void>::failure(initFileError(std::format(
                     "Added splats contain {} Gaussians for a total of {}, exceeding --max-cap {}. "
                     "Increase --max-cap or add fewer splats.",
-                    added_count, merged_count, max_cap));
+                    added_count, merged_count, max_cap)));
             }
 
             if (!replaceWithMerged(model, splats, std::move(frozen_ranges), params.optimization.sh_degree)) {
-                return std::unexpected("Failed to merge added splats into training model");
+                return lfs::Result<void>::failure(initFileError("Failed to merge added splats into training model"));
             }
 
             LOG_INFO("Added {} splat file{} to training model: {} + {} -> {} Gaussians",
@@ -442,6 +503,547 @@ namespace lfs::training {
         }
 
     } // namespace
+
+    static std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSynchronizedColmapCapture(
+        const core::param::TrainingParameters& params,
+        const std::span<const TemporalCaptureFrame> frames,
+        const std::stop_token stop, const bool load_seed_points) {
+        const auto& capture = *frames.front().colmap;
+        const auto& root = frames.front().dataset;
+        const auto invalid = [](std::string message) {
+            return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                                    .domain = lfs::ErrorDomain::Training,
+                                                    .user_message = std::move(message),
+                                                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        const auto cancelled = [] {
+            return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::Cancelled,
+                                                    .domain = lfs::ErrorDomain::Training,
+                                                    .user_message = "Capture loading cancelled",
+                                                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        if (capture.cameras.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) / frames.size())
+            return invalid("Synchronized COLMAP observation count exceeds the supported range");
+
+        const auto relative_images = core::utf8_to_path(params.dataset.images);
+        const auto image_root = root / relative_images;
+        std::vector<lfs::io::ColmapTimedObservation> observations;
+        observations.reserve(capture.cameras.size() * frames.size());
+        std::vector<std::uint64_t> reference_numbers;
+        std::vector<std::filesystem::path> seed_stems;
+        for (const auto& camera : capture.cameras) {
+            if (stop.stop_requested())
+                return cancelled();
+            const auto directory = core::utf8_to_path(camera);
+            const auto folder = image_root / directory;
+            std::error_code ec;
+            auto entries = core::native_fs::directory_iterator(folder, ec);
+            if (ec)
+                return invalid(std::format("Cannot list COLMAP camera '{}' in '{}'", camera, core::path_to_utf8(folder)));
+            std::map<std::uint64_t, std::filesystem::path> images;
+            for (const auto end = std::filesystem::directory_iterator{}; entries != end; entries.increment(ec)) {
+                if (ec)
+                    break;
+                if (stop.stop_requested())
+                    return cancelled();
+                const auto& entry = *entries;
+                if (!lfs::io::is_image_file(entry.path()))
+                    continue;
+                if (!core::native_fs::entry_is_regular_file(folder, entry))
+                    return invalid(std::format("COLMAP observation '{}' is not a regular file", core::path_to_utf8(entry.path())));
+                const auto filename = entry.path().filename();
+                const auto stem = core::path_to_utf8(filename.stem());
+                std::uint64_t number = 0;
+                const auto [number_end, error] = std::from_chars(stem.data(), stem.data() + stem.size(), number);
+                if (error != std::errc{} || number_end != stem.data() + stem.size() ||
+                    !images.emplace(number, filename).second)
+                    return invalid(std::format("Invalid or duplicate numbered image '{}' for COLMAP camera '{}'",
+                                               core::path_to_utf8(filename), camera));
+            }
+            if (ec)
+                return invalid(std::format("Cannot list all images for COLMAP camera '{}': {}", camera, ec.message()));
+            if (images.size() != capture.frame_count)
+                return invalid(std::format("COLMAP camera '{}' has {} images for {} timestamps",
+                                           camera, images.size(), capture.frame_count));
+
+            const bool first_camera = reference_numbers.empty();
+            std::size_t index = 0;
+            auto active = frames.begin();
+            for (const auto& [number, filename] : images) {
+                if (first_camera) {
+                    if (!reference_numbers.empty() && number - reference_numbers.back() != 1)
+                        return invalid(std::format("COLMAP camera '{}' has a gap before image {}", camera, number));
+                    reference_numbers.push_back(number);
+                } else if (reference_numbers[index] != number) {
+                    return invalid(std::format("COLMAP camera '{}' has image {} where image {} is expected",
+                                               camera, number, reference_numbers[index]));
+                }
+                if (active != frames.end() && static_cast<std::size_t>(active->frame) == index) {
+                    const auto relative_image = (directory / filename).generic_u8string();
+                    observations.push_back({camera, {relative_image.begin(), relative_image.end()}, active->seconds});
+                    if (first_camera)
+                        seed_stems.push_back(filename.stem());
+                    ++active;
+                }
+                ++index;
+            }
+            if (active != frames.end())
+                return invalid(std::format("COLMAP camera '{}' could not resolve capture index {}", camera, active->frame));
+        }
+
+        std::vector<std::pair<std::size_t, std::filesystem::path>> timed_seeds;
+        if (load_seed_points) {
+            for (std::size_t i = 0; i < seed_stems.size(); ++i) {
+                if (stop.stop_requested())
+                    return cancelled();
+                auto seed = root / "pcds" / seed_stems[i];
+                seed += ".ply";
+                if (core::native_fs::is_regular_file(seed))
+                    timed_seeds.emplace_back(i, std::move(seed));
+            }
+        }
+
+        auto colmap_params = params;
+        colmap_params.dataset.data_path = root;
+        colmap_params.dataset.centralize_dataset = "off";
+        auto loaded = loadTrainingData(colmap_params, stop,
+                                       {.allow_random_seed = false,
+                                        .load_seed_points = load_seed_points && timed_seeds.empty(),
+                                        .colmap_observations = observations});
+        if (!loaded)
+            return std::unexpected(lfs::io::to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT()));
+        auto* capture_scene = std::get_if<lfs::io::LoadedScene>(&loaded->data);
+        if (loaded->georeference)
+            return invalid("Synchronized COLMAP requires a local coordinate system shared by cameras and timed seeds");
+        if (!capture_scene || capture_scene->cameras.size() != observations.size())
+            return invalid("COLMAP calibration did not resolve every synchronized observation");
+        for (const auto& warning : loaded->warnings)
+            LOG_WARN("Synchronized COLMAP: {}", warning);
+
+        std::vector<TemporalTrainingFrame> result;
+        result.reserve(frames.size());
+        for (const auto& frame : frames)
+            result.push_back({frame.frame, frame.seconds, {}, loaded->images_have_alpha});
+        for (auto& camera : capture_scene->cameras) {
+            if (stop.stop_requested())
+                return cancelled();
+            if (!camera || !camera->has_image() || !camera->capture_seconds())
+                return invalid("A synchronized COLMAP observation has no image or capture time");
+            auto target = std::ranges::lower_bound(result, *camera->capture_seconds(), {}, &TemporalTrainingFrame::seconds);
+            if (target == result.end() || target->seconds != *camera->capture_seconds())
+                return invalid("A synchronized COLMAP observation has an unexpected capture time");
+            target->capture.cameras.push_back(std::move(camera));
+        }
+        if (!load_seed_points)
+            return result;
+
+        const auto available_ram = lfs::io::get_available_physical_memory();
+        const uint64_t seed_ram_budget =
+            available_ram ? std::max<uint64_t>(available_ram / 4, uint64_t{512} << 20) : 0;
+        uint64_t loaded_seed_bytes = 0;
+        for (const auto& [index, seed] : timed_seeds) {
+            if (stop.stop_requested())
+                return cancelled();
+            auto points = lfs::io::load_ply_point_cloud(seed, lfs::io::LoadOptions{
+                                                                  .cancel_requested = [stop] { return stop.stop_requested(); }});
+            if (stop.stop_requested())
+                return cancelled();
+            if (!points)
+                return invalid(std::format("Cannot load synchronized COLMAP seed '{}': {}",
+                                           core::path_to_utf8(seed), points.error()));
+            const uint64_t cloud_bytes =
+                (points->means.is_valid() ? points->means.bytes() : 0) +
+                (points->colors.is_valid() ? points->colors.bytes() : 0);
+            if (seed_ram_budget && cloud_bytes > seed_ram_budget - loaded_seed_bytes) {
+                return std::unexpected(lfs::make_error({
+                    .code = lfs::ErrorCode::ResourceExhausted,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = std::format(
+                        "Synchronized COLMAP timed seeds exceed the host memory budget ({:.1f} MiB limit)",
+                        static_cast<double>(seed_ram_budget) / (1024.0 * 1024.0)),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            loaded_seed_bytes += cloud_bytes;
+            result[index].capture.point_cloud = std::make_shared<core::PointCloud>(std::move(*points));
+        }
+        if (timed_seeds.empty())
+            result.front().capture.point_cloud = std::move(capture_scene->point_cloud);
+        return result;
+    }
+
+    static std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalCapture(
+        const lfs::core::param::TrainingParameters& params,
+        const std::span<const TemporalCaptureFrame> frames,
+        const std::stop_token stop, const bool load_seed_points = true) {
+        if (!frames.empty() && frames.front().colmap)
+            return loadSynchronizedColmapCapture(params, frames, stop, load_seed_points);
+
+        auto frame_params = params;
+        frame_params.dataset.centralize_dataset = "off";
+        std::vector<TemporalTrainingFrame> result;
+        result.reserve(frames.size());
+        for (const auto& frame : frames) {
+            if (stop.stop_requested())
+                return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::Cancelled,
+                                                        .domain = lfs::ErrorDomain::Training,
+                                                        .user_message = "Capture loading cancelled",
+                                                        .detection = LFS_SOURCE_SITE_CURRENT()}));
+            frame_params.dataset.data_path = frame.dataset;
+            auto loaded = loadTrainingData(frame_params, stop, {.allow_random_seed = false, .load_seed_points = load_seed_points});
+            if (!loaded)
+                return std::unexpected(lfs::io::to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT())
+                                           .with_context(std::format("Load temporal frame {}", frame.frame), LFS_SOURCE_SITE_CURRENT()));
+            for (const auto& warning : loaded->warnings)
+                LOG_WARN("Temporal frame {}: {}", frame.frame, warning);
+            auto* capture = std::get_if<lfs::io::LoadedScene>(&loaded->data);
+            if (!capture || capture->cameras.empty() || loaded->georeference ||
+                std::ranges::any_of(capture->cameras, [](const auto& camera) { return !camera->has_image(); }))
+                return std::unexpected(lfs::make_error({.code = lfs::ErrorCode::InvalidArgument,
+                                                        .domain = lfs::ErrorDomain::Training,
+                                                        .user_message = std::format("Frame {} requires a complete multiview dataset in the shared world", frame.frame),
+                                                        .detection = LFS_SOURCE_SITE_CURRENT()}));
+            result.push_back({frame.frame, frame.seconds, std::move(*capture), loaded->images_have_alpha});
+        }
+        return result;
+    }
+
+    std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalTrainingCapture(
+        const lfs::core::param::TrainingParameters& params,
+        const std::span<const TemporalCaptureFrame> frames,
+        const std::stop_token stop) {
+        return loadTemporalCapture(params, frames, stop);
+    }
+
+    static std::unexpected<lfs::Error> temporalObservationError(std::string message, const core::SourceSite site = LFS_SOURCE_SITE_CURRENT()) {
+        return std::unexpected(lfs::make_error({
+            .code = lfs::ErrorCode::FailedPrecondition,
+            .domain = lfs::ErrorDomain::Training,
+            .user_message = std::move(message),
+            .detection = site,
+        }));
+    }
+
+    std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSelectedTemporalTrainingCapture(
+        const core::param::TrainingParameters& params,
+        const std::vector<std::shared_ptr<core::Camera>>& active,
+        const bool load_seed_points,
+        const std::stop_token stop) {
+        const auto& path = params.dataset.data_path;
+        auto frames = read_temporal_capture(path, path.parent_path());
+        if (!frames)
+            return std::unexpected(std::move(frames.error()));
+
+        std::map<double, std::map<std::filesystem::path, core::Camera*>> observations;
+        for (const auto& camera : active) {
+            if (!camera || !camera->has_image())
+                continue;
+            const auto seconds = core::temporalObservationTime(camera.get());
+            if (!seconds)
+                return std::unexpected(seconds.error());
+            if (!observations[*seconds].emplace(camera->image_path(), camera.get()).second)
+                return temporalObservationError(std::format("Duplicate active camera '{}' at {} seconds",
+                                                            core::path_to_utf8(camera->image_path()), *seconds));
+        }
+        std::erase_if(*frames, [&](const auto& frame) { return !observations.contains(frame.seconds); });
+        if (frames->size() != observations.size()) {
+            for (const auto& [seconds, cameras] : observations) {
+                if (!std::ranges::binary_search(*frames, seconds, {}, &TemporalCaptureFrame::seconds))
+                    return temporalObservationError(std::format("Capture time {} for '{}' is absent from the manifest",
+                                                                seconds, core::path_to_utf8(cameras.begin()->first)));
+            }
+        }
+        if (frames->size() < 2)
+            return temporalObservationError("Temporal training requires active cameras at two or more capture times");
+        auto captures = loadTemporalCapture(params, *frames, stop, load_seed_points);
+        if (!captures)
+            return captures;
+        const bool sync_scene_camera_masks =
+            params.overrides.has_dataset_key("camera_masks") || !params.dataset.camera_masks.empty();
+        std::vector<std::pair<core::Camera*, std::vector<std::filesystem::path>>> synced_scene_extras;
+        for (auto& frame : *captures) {
+            auto& selected = observations.at(frame.seconds);
+            std::multimap<std::string, core::Camera*> by_name;
+            for (const auto& [path, camera] : selected)
+                by_name.emplace(camera->image_name(), camera);
+            std::unordered_set<const core::Camera*> matched;
+            for (auto& camera : frame.capture.cameras) {
+                core::Camera* saved = nullptr;
+                if (const auto it = selected.find(camera->image_path()); it != selected.end()) {
+                    saved = it->second;
+                } else {
+                    const auto [first, last] = by_name.equal_range(camera->image_name());
+                    for (auto it = first; it != last; ++it) {
+                        if (io::paths_equivalent_or_lexically_equal(it->second->image_path(), camera->image_path())) {
+                            if (saved)
+                                return temporalObservationError(std::format("Ambiguous camera '{}' in frame {}", camera->image_name(), frame.frame));
+                            saved = it->second;
+                        }
+                    }
+                }
+                if (!saved) {
+                    camera.reset();
+                    continue;
+                }
+                if (!matched.insert(saved).second)
+                    return temporalObservationError(std::format("Repeated camera '{}' in frame {}", camera->image_name(), frame.frame));
+                const auto& scene_camera = *saved;
+                if (!scene_camera.mask_path().empty()) {
+                    camera->set_mask_path(scene_camera.mask_path(), scene_camera.mask_asset_uuid(),
+                                          scene_camera.mask_asset_owner());
+                }
+                if (sync_scene_camera_masks) {
+                    synced_scene_extras.emplace_back(saved, camera->extra_mask_paths());
+                } else if (auto extras = scene_camera.extra_mask_paths(); !extras.empty()) {
+                    camera->set_extra_mask_paths(std::move(extras));
+                }
+                if (scene_camera.has_in_memory_mask())
+                    camera->set_mask_tensor(scene_camera.raw_mask_tensor());
+            }
+            std::erase(frame.capture.cameras, nullptr);
+            for (const auto& [path, camera] : selected) {
+                if (!matched.contains(camera))
+                    return temporalObservationError(std::format("Active camera '{}' is absent from capture frame {} ({} seconds)",
+                                                                core::path_to_utf8(path), frame.frame, frame.seconds));
+            }
+        }
+        for (auto& [scene_cam, extras] : synced_scene_extras) {
+            scene_cam->set_extra_mask_paths(std::move(extras));
+        }
+        return captures;
+    }
+
+    static std::shared_ptr<core::Camera> makeTemporalTrainingCamera(core::Camera&& source, const int uid,
+                                                                    const double seconds) {
+        auto camera = std::make_shared<core::Camera>(std::move(source), uid);
+        camera->set_split(core::CameraSplit::Train);
+        camera->set_capture_seconds(seconds);
+        return camera;
+    }
+
+    lfs::io::Result<lfs::io::LoadResult> loadTemporalDatasetPreview(
+        const lfs::core::param::TrainingParameters& params, const std::stop_token stop) {
+        const auto& path = params.dataset.data_path;
+        const auto invalid = [&path](const lfs::Error& error) {
+            return lfs::io::make_error(lfs::io::ErrorCode::INVALID_DATASET,
+                                       lfs::format_for_developer(error), path);
+        };
+        const auto frames = read_temporal_capture(path, path.parent_path());
+        if (!frames)
+            return invalid(frames.error());
+        auto captures = loadTemporalCapture(params, *frames, stop, false);
+        if (!captures) {
+            if (stop.stop_requested())
+                return lfs::io::make_error(lfs::io::ErrorCode::CANCELLED, "Temporal preview load cancelled", path);
+            return invalid(captures.error());
+        }
+
+        lfs::io::LoadedScene dataset;
+        bool images_have_alpha = false;
+        int uid = 0;
+        for (auto& frame : *captures) {
+            if (stop.stop_requested())
+                return lfs::io::make_error(lfs::io::ErrorCode::CANCELLED, "Temporal preview load cancelled", path);
+            images_have_alpha |= frame.images_have_alpha;
+            std::set<std::string> frame_views;
+            for (auto& camera : frame.capture.cameras) {
+                if (!camera || uid == std::numeric_limits<int>::max() ||
+                    !frame_views.insert(camera->image_name()).second)
+                    return lfs::io::make_error(lfs::io::ErrorCode::INVALID_DATASET,
+                                               std::format("Invalid or duplicate view at capture time {} s ({})", frame.seconds,
+                                                           camera ? camera->image_name() : "<missing camera>"),
+                                               path);
+                dataset.cameras.push_back(makeTemporalTrainingCamera(std::move(*camera), uid++, frame.seconds));
+            }
+        }
+        return lfs::io::LoadResult{
+            .data = std::move(dataset),
+            .scene_center = core::Tensor::zeros({3}, core::Device::CPU),
+            .images_have_alpha = images_have_alpha,
+            .loader_used = "Temporal capture",
+        };
+    }
+
+    std::expected<TemporalTrainingInput, lfs::Error> prepareTemporalTrainingInput(
+        const core::param::TrainingParameters& params,
+        std::vector<TemporalTrainingFrame>&& captures,
+        const std::stop_token stop) {
+        using namespace lfs::core;
+        const auto failure = [](std::string message, lfs::ErrorCode code = lfs::ErrorCode::InvalidArgument) {
+            return std::unexpected(lfs::make_error({.code = code,
+                                                    .domain = lfs::ErrorDomain::Training,
+                                                    .user_message = std::move(message),
+                                                    .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        if (captures.size() < 2 || params.optimization.random)
+            return failure("Temporal initialization needs at least two capture times and observed seed points");
+
+        struct SeedCohort {
+            std::size_t end_row;
+            double seconds;
+        };
+        std::vector<SeedCohort> cohorts;
+        std::vector<Tensor> positions, colors;
+        std::size_t seed_count = 0;
+        std::size_t view_count = 0;
+        bool images_have_alpha = false;
+        double previous_time = -1.0;
+        constexpr auto index_limit = static_cast<std::size_t>(std::numeric_limits<int>::max());
+        for (const auto& frame : captures) {
+            if (stop.stop_requested())
+                return failure("Temporal initialization cancelled", lfs::ErrorCode::Cancelled);
+            if (!std::isfinite(frame.seconds) || frame.seconds < 0.0 || frame.seconds <= previous_time ||
+                frame.capture.cameras.empty() || frame.capture.cameras.size() > index_limit - view_count)
+                return failure("Invalid camera count or timestamp in the temporal capture");
+            previous_time = frame.seconds;
+            view_count += frame.capture.cameras.size();
+            images_have_alpha |= frame.images_have_alpha;
+            const auto& source = frame.capture.point_cloud;
+            if (!source || source->size() == 0)
+                continue;
+            const auto count = static_cast<std::size_t>(source->size());
+            if (count > index_limit - seed_count || !source->colors.is_valid() ||
+                source->colors.shape() != source->means.shape() || source->means.ndim() != 2 ||
+                source->means.size(1) != 3)
+                return failure(std::format("Invalid seed point cloud in frame {}", frame.frame));
+            PointCloud cloud{source->means.cpu(), source->colors.cpu()};
+            cloud.normalize_colors();
+            positions.push_back(std::move(cloud.means));
+            colors.push_back(std::move(cloud.colors));
+            seed_count += count;
+            cohorts.push_back({seed_count, frame.seconds});
+        }
+        if (cohorts.empty())
+            return failure("The temporal capture contains no observed seed points");
+
+        PointCloud points{Tensor::cat(positions, 0), Tensor::cat(colors, 0)};
+        const auto selected = randomChoosePointCloud(points, params.optimization.max_cap, 0, true);
+        std::vector<std::size_t> cohort_ends;
+        for (const auto& cohort : cohorts) {
+            const auto end = selected.empty() ? cohort.end_row
+                                              : static_cast<std::size_t>(std::lower_bound(
+                                                                             selected.begin(), selected.end(), static_cast<int>(cohort.end_row)) -
+                                                                         selected.begin());
+            if (end > (cohort_ends.empty() ? 0 : cohort_ends.back()))
+                cohort_ends.push_back(end);
+        }
+        const auto scene_center = points.means.mean({0});
+        auto model = init_model_from_pointcloud(params, scene_center, points, params.optimization.max_cap,
+                                                {}, cohort_ends);
+        if (!model)
+            return std::unexpected(std::move(model.error()));
+        if (model->size() != static_cast<std::size_t>(points.size()) ||
+            !std::isfinite(model->get_scene_scale()) || model->get_scene_scale() <= 0.f)
+            return failure("The temporal seed points must span a nondegenerate scene");
+
+        TemporalTrainingInput prepared;
+        prepared.motion.reserve(model->size());
+        const auto anchor_rows = points.means.contiguous();
+        const auto* xyz = anchor_rows.ptr<float>();
+        for (std::size_t i = 0; i < model->size(); ++i) {
+            const auto original = selected.empty() ? i : static_cast<std::size_t>(selected[i]);
+            const auto cohort = std::upper_bound(cohorts.begin(), cohorts.end(), original,
+                                                 [](std::size_t row, const SeedCohort& group) {
+                                                     return row < group.end_row;
+                                                 });
+            // Uniform TRiGS initialization uses the interval between seed cohorts.
+            const double interval = cohorts.size() == 1           ? captures.back().seconds - captures.front().seconds
+                                    : cohort + 1 != cohorts.end() ? (cohort + 1)->seconds - cohort->seconds
+                                                                  : cohort->seconds - (cohort - 1)->seconds;
+            prepared.motion.push_back({.anchor = {xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]},
+                                       .center_seconds = cohort->seconds,
+                                       .log_duration = std::log(interval)});
+        }
+
+        prepared.scene = std::make_unique<Scene>();
+        prepared.scene->setSceneCenter(scene_center);
+        prepared.scene->setImagesHaveAlpha(images_have_alpha);
+        const auto group = prepared.scene->addCameraGroup("Training", NULL_NODE, view_count);
+        int uid = 0;
+        for (auto& frame : captures) {
+            if (stop.stop_requested())
+                return failure("Temporal initialization cancelled", lfs::ErrorCode::Cancelled);
+            for (auto& source : frame.capture.cameras) {
+                if (!source || !source->has_image())
+                    return failure(std::format("Missing training observation in frame {}", frame.frame));
+                auto camera = makeTemporalTrainingCamera(std::move(*source), uid++, frame.seconds);
+                prepared.scene->addCamera(camera->image_name(), group, camera);
+            }
+        }
+        if (const auto installed = installTrainingModel(*prepared.scene, {.model = std::make_unique<SplatData>(std::move(*model))}); !installed)
+            return failure(installed.error());
+        return prepared;
+    }
+
+    static lfs::Result<core::Tensor> readTemporalMotion(const Trainer& trainer) {
+        const auto& strategy = trainer.get_strategy();
+        const auto* temporal = dynamic_cast<const ITemporalTrainingStrategy*>(&strategy);
+        if (!temporal || !temporal->temporal_motion())
+            return lfs::make_error({
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Temporal splat data is unavailable",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+
+        return temporal->temporal_motion()->sample(0).motion.cpu();
+    }
+
+    lfs::Result<std::vector<core::TemporalSplatRow>> captureTemporalSplatRows(const Trainer& trainer) {
+        auto motion = readTemporalMotion(trainer);
+        if (!motion)
+            return std::move(motion.error());
+        std::vector<core::TemporalSplatRow> rows(motion->size(0));
+        for (size_t i = 0; i < rows.size(); ++i)
+            rows[i] = encode_temporal_motion_row(motion->ptr<std::int32_t>(), i);
+        return rows;
+    }
+
+    lfs::Status exportTemporalTrainingModel(
+        const Trainer& trainer, const std::filesystem::path& path) {
+        const auto range = trainer.temporal_observation_range();
+        if (!range)
+            return lfs::Status::failure(lfs::make_error({.code = lfs::ErrorCode::FailedPrecondition,
+                                                         .domain = lfs::ErrorDomain::Training,
+                                                         .user_message = "Temporal export requires initialized capture observations",
+                                                         .detection = LFS_SOURCE_SITE_CURRENT()}));
+        auto motion = readTemporalMotion(trainer);
+        if (!motion)
+            return lfs::Status::failure(std::move(motion.error()));
+        const auto& strategy = trainer.get_strategy();
+        const auto n = motion->size(0);
+        using namespace lfs::io::project;
+        const auto* source = motion->ptr<std::int32_t>();
+        return io::save_temporal_ply(strategy.get_model(), path, *range, n,
+                                     [source](size_t i) { return encode_temporal_motion_row(source, i); });
+    }
+
+    std::expected<void, std::string> loadTrainingInputIntoScene(
+        const lfs::core::param::TrainingParameters& params,
+        lfs::core::Scene& scene) {
+        if (params.temporal_training) {
+            const auto& path = params.dataset.data_path;
+            auto frames = read_temporal_capture(path, path.parent_path());
+            if (!frames)
+                return std::unexpected(lfs::format_for_developer(frames.error()));
+            auto captures = loadTemporalCapture(params, *frames, {}, false);
+            if (!captures)
+                return std::unexpected(lfs::format_for_developer(captures.error()));
+            size_t observations = 0;
+            for (const auto& frame : *captures)
+                observations += frame.capture.cameras.size();
+            const auto group = scene.addCameraGroup("Training", core::NULL_NODE, observations);
+            int uid = 0;
+            for (auto& frame : *captures) {
+                for (auto& source : frame.capture.cameras) {
+                    auto camera = makeTemporalTrainingCamera(std::move(*source), uid++, frame.seconds);
+                    scene.addCamera(camera->image_name(), group, camera);
+                }
+            }
+            return {};
+        }
+        return loadTrainingDataIntoScene(params, scene);
+    }
 
     std::optional<std::filesystem::path> gaussianSplatInitPath(
         const lfs::core::param::TrainingParameters& params) {
@@ -476,13 +1078,14 @@ namespace lfs::training {
                        : glm::inverse(scene.getWorldTransform(context.point_cloud_node_id)) *
                              scene.getWorldTransform(volume.id);
         };
-        if (const auto* polygon_node = scene.getNodeById(scene.getCropPolygonForSplat(context.point_cloud_node_id));
+        if (const auto* polygon_node = scene.getNodeById(scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROP_POLYGON));
             polygon_node && polygon_node->crop_polygon) {
+            context.roi_identity = PreservedRoiIdentity{polygon_node->uuid, polygon_node->name, polygon_node->visible, polygon_node->locked};
             context.preserved_crop_polygon = *polygon_node->crop_polygon;
             context.preserved_crop_polygon_transform = local_to_point_cloud(*polygon_node);
         }
 
-        const lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(context.point_cloud_node_id);
+        const lfs::core::NodeId cropbox_id = scene.getCropForRole(context.point_cloud_node_id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             return context;
         }
@@ -490,6 +1093,7 @@ namespace lfs::training {
         if (!cropbox_node || !cropbox_node->cropbox) {
             return context;
         }
+        context.roi_identity = PreservedRoiIdentity{cropbox_node->uuid, cropbox_node->name, cropbox_node->visible, cropbox_node->locked};
         context.preserved_cropbox_data = *cropbox_node->cropbox;
         context.preserved_cropbox_transform = local_to_point_cloud(*cropbox_node);
         context.has_preserved_cropbox = true;
@@ -514,7 +1118,7 @@ namespace lfs::training {
             -> std::expected<void, std::string> {
             applyTrainingSHDegree(model, params.optimization.sh_degree);
             if (auto result = appendAddedSplats(params, model, dataset_origin); !result) {
-                return result;
+                return std::unexpected(std::string(result.error().user_message()));
             }
             if (auto result = prependNoiseInfill(params, model, dataset_origin); !result) {
                 return std::unexpected(std::string(result.error().user_message()));
@@ -541,7 +1145,7 @@ namespace lfs::training {
                     return std::unexpected(std::move(loaded.error()));
                 }
                 if (auto result = appendAddedSplats(params, *loaded->model, dataset_origin, std::move(*added)); !result) {
-                    return std::unexpected(std::move(result.error()));
+                    return std::unexpected(std::string(result.error().user_message()));
                 }
                 const int max_cap = params.optimization.max_cap;
                 if (max_cap > 0 && loaded->model->size() > max_cap) {
@@ -565,7 +1169,7 @@ namespace lfs::training {
         if (auto* model = graph_capture ? graph_capture->training_model : localTrainingModel(scene)) {
             applyTrainingSHDegree(*model, params.optimization.sh_degree);
             if (auto result = appendAddedSplats(params, *model, dataset_origin); !result) {
-                return std::unexpected(std::move(result.error()));
+                return std::unexpected(std::string(result.error().user_message()));
             }
 
             const int max_cap = with_noise_outside_cap(params.optimization, model).max_cap;
@@ -601,36 +1205,47 @@ namespace lfs::training {
             // An enabled crop box previews the region and supplies ROI weights.
             // Only an explicit Apply removes seed points before training.
             point_cloud_to_use = *point_cloud;
-            if (max_cap > 0) {
-                point_cloud_to_use.means = point_cloud_to_use.means.cpu();
-                point_cloud_to_use.colors = point_cloud_to_use.colors.cpu();
-            }
         } else {
             LOG_WARN("No sparse points available; using random initialization with {} points and extent {}",
                      params.optimization.init_num_pts, params.optimization.init_extent);
             point_cloud_to_use = *createRandomPointCloud(params);
         }
 
-        if (!params.optimization.random && max_cap > 0 &&
-            point_cloud_to_use.size() > static_cast<int64_t>(max_cap)) {
-            LOG_WARN("Max cap ({}) is less than initial point count ({}), "
-                     "sampling point cloud before training tensor allocation",
-                     max_cap, point_cloud_to_use.size());
-            randomChoosePointCloud(point_cloud_to_use, max_cap);
+        if (!params.optimization.random && max_cap > 0) {
+            // In LiDAR profile, keep the full dense LiDAR cloud on scene.getInitialPointCloud() for
+            // LidarPriorProjector / LidarSolidField, while reserving ~50% of max_cap for MRNF growth
+            // and Zone-B far-field reconstruction instead of saturating the cap at step 0-800.
+            const int seed_cap = params.optimization.use_lidar_priors
+                                     ? std::max(1, max_cap / 2)
+                                     : max_cap;
+            if (point_cloud_to_use.size() > static_cast<int64_t>(seed_cap)) {
+                if (params.optimization.use_lidar_priors) {
+                    LOG_INFO("LiDAR init: seeding {} / {} surfels into model (reserving {} slots of max_cap={} for growth; full cloud kept for LiDAR priors)",
+                             seed_cap, point_cloud_to_use.size(), max_cap - seed_cap, max_cap);
+                } else {
+                    LOG_WARN("Max cap ({}) is less than initial point count ({}), "
+                             "sampling point cloud before training tensor allocation",
+                             max_cap, point_cloud_to_use.size());
+                }
+                randomChoosePointCloud(point_cloud_to_use, seed_cap);
+            }
         }
 
         lfs::core::Tensor scene_center = context.scene_center;
         if (!scene_center.is_valid() || scene_center.numel() == 0) {
             LOG_WARN("No scene center from loader, computing from point cloud");
             if (point_cloud_to_use.size() > 0) {
-                auto means_cpu = point_cloud_to_use.means.cpu();
-                auto mean = means_cpu.mean({0});
-                scene_center = max_cap > 0 ? mean : mean.gpu();
+                auto mean = point_cloud_to_use.means.mean({0});
+                scene_center = max_cap > 0
+                                   ? (mean.device() == lfs::core::Device::CPU ? mean : mean.cpu())
+                                   : (mean.device() == lfs::core::Device::GPU ? mean : mean.gpu());
             } else {
                 scene_center = lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU);
             }
         } else {
-            scene_center = max_cap > 0 ? scene_center.cpu() : scene_center.gpu();
+            scene_center = max_cap > 0
+                               ? (scene_center.device() == lfs::core::Device::CPU ? scene_center : scene_center.cpu())
+                               : (scene_center.device() == lfs::core::Device::GPU ? scene_center : scene_center.gpu());
         }
 
         auto splat_result = lfs::core::init_model_from_pointcloud(
@@ -659,7 +1274,11 @@ namespace lfs::training {
             LOG_INFO("Created training model with {} gaussians", model->size());
         }
         auto install = makeGraphInstall(context, std::move(model));
-        install.keep_initial_point_cloud = evalMaskNeedsInitialPoints(params);
+        // The skysphere takes its SfM support from the whole reconstruction, not the max_cap seed sample, so a
+        // resume rebuilds the same support.
+        install.keep_initial_point_cloud =
+            evalMaskNeedsInitialPoints(params) || params.optimization.use_lidar_priors ||
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere;
         return std::optional<TrainingModelGraphInstall>{std::move(install)};
     }
 
@@ -688,6 +1307,26 @@ namespace lfs::training {
             scene.setNodeTransform(model_id, install.node_transform);
         }
         scene.setTrainingModelNode(model_id);
+        if (install.roi_identity && (install.has_preserved_cropbox || install.preserved_crop_polygon)) {
+            lfs::core::Scene::RestoreNodeDesc desc;
+            desc.uuid = install.roi_identity->uuid;
+            desc.name = install.roi_identity->name;
+            desc.parent = model_id;
+            desc.visible = install.roi_identity->visible;
+            desc.locked = install.roi_identity->locked;
+            if (install.has_preserved_cropbox) {
+                desc.type = lfs::core::NodeType::CROPBOX;
+                desc.local_transform = install.preserved_cropbox_transform;
+                desc.cropbox = std::make_unique<lfs::core::CropBoxData>(install.preserved_cropbox_data);
+            } else {
+                desc.type = lfs::core::NodeType::CROP_POLYGON;
+                desc.local_transform = install.preserved_crop_polygon_transform;
+                desc.crop_polygon = std::make_unique<lfs::core::CropPolygonData>(*install.preserved_crop_polygon);
+            }
+            if (scene.restoreNodeWithUuid(std::move(desc)) == lfs::core::NULL_NODE)
+                return std::unexpected("Failed to preserve the training ROI in the scene");
+            return {};
+        }
         if (install.has_preserved_cropbox) {
             const lfs::core::NodeId model_cropbox_id = scene.addCropBox("Model_cropbox", model_id);
             if (model_cropbox_id != lfs::core::NULL_NODE) {
@@ -717,7 +1356,7 @@ namespace lfs::training {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
-        lfs::core::NodeId cropbox_id = scene.getCropBoxForSplat(model->id);
+        lfs::core::NodeId cropbox_id = scene.getCropForRole(model->id, lfs::core::CropRole::Primary, lfs::core::NodeType::CROPBOX);
         if (cropbox_id == lfs::core::NULL_NODE) {
             cropbox_id = scene.addCropBox("Model_cropbox", model->id);
         }
@@ -772,6 +1411,22 @@ namespace lfs::training {
             return std::unexpected(std::string(applied.error().user_message()));
         }
         return {};
+    }
+
+    std::vector<lfs::core::param::CameraMaskSpec> discoverCameraMasks(
+        const lfs::core::param::TrainingParameters& params,
+        const lfs::core::param::ExplicitTrainingOverrides& overrides,
+        const std::stop_token stop) {
+        const bool masking_off = overrides.has_optimization_key("mask_mode") &&
+                                 params.optimization.mask_mode == lfs::core::param::MaskMode::None;
+        if (params.temporal_training || params.dataset_project || !params.dataset.camera_masks.empty() ||
+            overrides.has_dataset_key("camera_masks") || masking_off ||
+            lfs::io::Loader::getDatasetType(params.dataset.data_path) != lfs::io::DatasetType::COLMAP)
+            return {};
+        lfs::io::LoadOptions options;
+        if (stop.stop_possible())
+            options.cancel_requested = [stop] { return stop.stop_requested(); };
+        return lfs::io::discover_colmap_camera_masks(params.dataset.data_path, params.dataset.images, options);
     }
 
     std::expected<ProjectCheckpointTrainer, std::string>
@@ -835,8 +1490,19 @@ namespace lfs::training {
             preloaded_model.set_frozen_ranges(hydrated->frozen_ranges());
             preloaded_model_ptr = &preloaded_model;
         }
+        std::vector<std::shared_ptr<core::Camera>> capture_cameras;
+        if (params.temporal_training) {
+            auto captures = loadSelectedTemporalTrainingCapture(params, scene.getActiveCameras(), false);
+            if (!captures)
+                return std::unexpected(lfs::format_for_developer(captures.error()));
+            int uid = 0;
+            for (auto& frame : *captures) {
+                for (auto& camera : frame.capture.cameras)
+                    capture_cameras.push_back(makeTemporalTrainingCamera(std::move(*camera), uid++, frame.seconds));
+            }
+        }
         if (const auto initialized =
-                trainer->initialize(params);
+                trainer->initialize(params, std::move(capture_cameras));
             !initialized) {
             return std::unexpected(std::format(
                 "Failed to initialize trainer from project: {}",
@@ -872,8 +1538,9 @@ namespace lfs::training {
         // A metadata save can change PRMS after the last CKPT was captured.
         // Explicit command-line overrides still take precedence on resume.
         auto resumed_params = trainer->getParams();
-        // Retain the effective folder used to hydrate cameras and load sidecar masks.
+        // Retain the effective folder and rebased/overridden camera masks used to hydrate cameras.
         resumed_params.dataset.images = params.dataset.images;
+        resumed_params.dataset.camera_masks = params.dataset.camera_masks;
         if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
             auto retention = document.parameters().checkpoint_retention(
                 resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);
@@ -936,6 +1603,8 @@ namespace lfs::training {
             case OutputFormat::USDA: return ".usda";
             case OutputFormat::USDC: return ".usdc";
             case OutputFormat::RAD: return ".rad";
+            case OutputFormat::LICHT: return ".licht";
+            default: return ".ply";
             }
             return ".ply";
         }
@@ -981,8 +1650,13 @@ namespace lfs::training {
                 return lfs::io::save_usd(splat, {.output_path = output, .provenance = provenance});
             case OutputFormat::RAD:
                 return lfs::io::save_rad(splat, {.output_path = output, .provenance = provenance});
+            case OutputFormat::LICHT:
+            default:
+                return std::unexpected(lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Unsupported final training splat export format",
+                    output));
             }
-            return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
         }
     } // namespace
 
@@ -1007,11 +1681,9 @@ namespace lfs::training {
         return std::optional<lfs::core::SplatData>{std::move(kept)};
     }
 
-    lfs::Status export_final_splats(const Trainer& trainer,
-                                    const lfs::core::param::TrainingParameters& params) {
-        if (params.export_formats.empty()) {
-            return {};
-        }
+    lfs::Status with_final_export_model(const Trainer& trainer,
+                                        const lfs::core::param::TrainingParameters& params,
+                                        const std::function<lfs::Status(const lfs::core::SplatData&)>& use) {
         const auto& trained = trainer.get_strategy().get_model();
         std::optional<lfs::core::SplatData> without_frozen;
         if (params.exclude_frozen_add_splats_from_export ||
@@ -1040,7 +1712,12 @@ namespace lfs::training {
             if (cropped)
                 LOG_INFO("Exporting the splats inside the crop box: {} of {}", cropped->size(), unfrozen.visible_count());
         }
-        const auto& model = cropped ? *cropped : unfrozen;
+        return use(cropped ? *cropped : unfrozen);
+    }
+
+    static lfs::Status write_final_splats(const Trainer& trainer,
+                                          const lfs::core::param::TrainingParameters& params,
+                                          const lfs::core::SplatData& model) {
         const std::filesystem::path out_dir = params.dataset.output_path;
         const std::string stem = params.dataset.output_name.empty()
                                      ? std::format("splat_{}", trainer.get_current_iteration())
@@ -1054,12 +1731,46 @@ namespace lfs::training {
             stamp.strategy = params.optimization.strategy;
         }
 
+        std::unique_ptr<lfs::core::SplatData> skybox_shell;
+        std::optional<lfs::core::SplatData> skybox_fitted_model;
+        if (params.optimization.export_sky_shell &&
+            trainer.skybox_active() &&
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+            if (const auto skybox = trainer.skybox_snapshot();
+                skybox && lfs::core::skybox_snapshot_is_non_black(*skybox)) {
+                try {
+                    const auto shell_opts = trainer.export_shell_options();
+                    skybox_shell = lfs::core::build_skybox_shell_splat_data(*skybox, &model, shell_opts);
+                    if (skybox_shell) {
+                        try {
+                            auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*skybox_shell);
+                            if (!bounds) {
+                                LOG_WARN("Final export fell back to analytic skybox bounds after shell sphere fit failed");
+                                const auto fallback = lfs::core::compute_skybox_shell_bounds(&model, shell_opts, skybox.get());
+                                if (fallback.valid())
+                                    bounds = fallback;
+                            }
+                            if (bounds)
+                                skybox_fitted_model = lfs::core::with_splats_inside_skybox(model, *bounds);
+                        } catch (const std::exception& e) {
+                            LOG_ERROR("Final export keeps unfitted splats outside skybox: {}", e.what());
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Failed to prepare skybox background for export; continuing with model export: {}", e.what());
+                    skybox_shell.reset();
+                    skybox_fitted_model.reset();
+                }
+            }
+        }
+        const auto& export_model = skybox_fitted_model ? *skybox_fitted_model : model;
+
         std::string failed;
         for (const auto format : params.export_formats) {
             const std::filesystem::path path = out_dir / (stem + final_export_extension(format));
             const std::string file = lfs::core::path_to_utf8(path);
             try {
-                if (const auto result = save_final_splat(model, path, format, stamp, params); !result) {
+                if (const auto result = save_final_splat(export_model, path, format, stamp, params); !result) {
                     LOG_ERROR("Failed to export final splat to {}: {}", file, result.error().message);
                     failed += failed.empty() ? file : ", " + file;
                     continue;
@@ -1072,6 +1783,26 @@ namespace lfs::training {
                 failed += failed.empty() ? file : ", " + file;
             }
         }
+        if (skybox_shell) {
+            const std::string bg_stem = params.dataset.output_name.empty()
+                                            ? std::format("skysphere_{}", trainer.get_current_iteration())
+                                            : params.dataset.output_stem() + "_skysphere";
+            for (const auto format : params.export_formats) {
+                const std::filesystem::path bg_path = out_dir / (bg_stem + final_export_extension(format));
+                const std::string bg_file = lfs::core::path_to_utf8(bg_path);
+                try {
+                    if (const auto result = save_final_splat(*skybox_shell, bg_path, format, stamp, params); !result) {
+                        LOG_ERROR("Failed to export skysphere background to {}: {}", bg_file, result.error().message);
+                        failed += failed.empty() ? bg_file : ", " + bg_file;
+                        continue;
+                    }
+                    LOG_INFO("Exported skysphere background: {}", bg_file);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Failed to export skysphere background to {}: {}", bg_file, e.what());
+                    failed += failed.empty() ? bg_file : ", " + bg_file;
+                }
+            }
+        }
         if (failed.empty()) {
             return {};
         }
@@ -1082,6 +1813,30 @@ namespace lfs::training {
             .detail = std::format("Final export failed for {}", failed),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
+    }
+
+    lfs::Status export_final_splats(const Trainer& trainer,
+                                    const lfs::core::param::TrainingParameters& params) {
+        if (params.export_formats.empty()) {
+            return {};
+        }
+        const auto* temporal = dynamic_cast<const ITemporalTrainingStrategy*>(&trainer.get_strategy());
+        if (temporal && temporal->temporal_motion()) {
+            if (std::ranges::any_of(params.export_formats, [](const auto format) { return format != core::param::OutputFormat::PLY; }))
+                return lfs::Status::failure(lfs::make_error({
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = "Temporal training supports PLY as its optional splat export format",
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            const auto stem = params.dataset.output_name.empty()
+                                  ? std::format("splat_{}", trainer.get_current_iteration())
+                                  : params.dataset.output_stem();
+            return exportTemporalTrainingModel(trainer, params.dataset.output_path / (stem + ".ply"));
+        }
+        return with_final_export_model(trainer, params, [&](const lfs::core::SplatData& model) {
+            return write_final_splats(trainer, params, model);
+        });
     }
 
 } // namespace lfs::training

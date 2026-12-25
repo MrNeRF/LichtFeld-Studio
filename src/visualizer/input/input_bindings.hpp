@@ -35,6 +35,7 @@ namespace lfs::vis::input {
         VR = 9,
         EDITOR = 10,
         IMAGE_PREVIEW = 11,
+        CAPTURE = 12,
     };
 
     enum class SelectionOp : uint8_t {
@@ -58,7 +59,7 @@ namespace lfs::vis::input {
         ToolMode::SCALE,
     };
 
-    inline constexpr std::array<ToolMode, 11> kAllKeymapScopes = {
+    inline constexpr std::array<ToolMode, 12> kAllKeymapScopes = {
         ToolMode::WALK,
         ToolMode::VR,
         ToolMode::GLOBAL,
@@ -70,6 +71,7 @@ namespace lfs::vis::input {
         ToolMode::SCALE,
         ToolMode::EDITOR,
         ToolMode::IMAGE_PREVIEW,
+        ToolMode::CAPTURE,
     };
 
     enum class Action {
@@ -212,6 +214,14 @@ namespace lfs::vis::input {
         IMAGE_PREVIEW_REMOVE_POINT,
         TOGGLE_LEFT_DOCK,
         TOGGLE_RIGHT_DOCK,
+        TOGGLE_BOTTOM_DOCK,
+        CAPTURE_TOGGLE_TIMELINE,
+        CAPTURE_TOGGLE_MASK_OVERLAY,
+        CAPTURE_MASK_BRUSH,
+        CAPTURE_MASK_ERASE,
+        CAPTURE_EXCLUDE_SPAN,
+        ALIGN_PREVIOUS_PAIR,
+        ALIGN_NEXT_PAIR,
     };
 
     enum class ShortcutScope : uint8_t {

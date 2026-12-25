@@ -11,6 +11,7 @@
 #include "core/tensor_backend.hpp"
 #include "lfs/training/ops/mrnf.hpp"
 #include "mrnf_growth_program.hpp"
+#include "mrnf_steps_portable.hpp"
 
 #include <array>
 #include <cstddef>
@@ -219,6 +220,14 @@ namespace lfs::training {
             .covered_factor = covered_factor,
             .retire_key = retire_key,
             .lowest_rows = lowest_rows,
+            .fold_step_stats_sparse = portable::fold_step_stats_sparse,
+            .fold_step_stats_dense = portable::fold_step_stats_dense,
+            .fold_need_buried = portable::fold_need_buried,
+            .fold_need_gpu_stats = portable::fold_need_gpu_stats,
+            .update_opportunities = portable::update_opportunities,
+            .peak_salience_rank = portable::peak_salience_rank,
+            .retire_candidates_and_key = portable::retire_candidates_and_key,
+            .filter_victims_by_cell_coverage = portable::filter_victims_by_cell_coverage,
         };
         return ops;
     }

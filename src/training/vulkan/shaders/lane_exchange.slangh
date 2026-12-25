@@ -1,0 +1,14 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_LANE_EXCHANGE_SLANGH
+#define LFS_LANE_EXCHANGE_SLANGH
+// The value of the subgroup's lane whose index differs in the bits of `mask`, a constant below the subgroup size.
+// WaveReadLaneAt(value, lane ^ mask) returns the same, but NVIDIA has a faster instruction for constant masks: with it
+// the 3DGUT backward raster takes 1.7 instead of 4.5 ms.
+float exchangeLanes(const float value, constexpr uint mask) {
+    return spirv_asm {
+        OpCapability GroupNonUniformShuffle;
+        result:$$float = OpGroupNonUniformShuffleXor Subgroup $value $mask
+    };
+}
+#endif

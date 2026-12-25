@@ -2805,8 +2805,7 @@ namespace lfs::core::internal {
             .height = height,
             .channels = channels,
             .mode = mode | (input.dtype() == DataType::UInt8 ? IMAGE_WARP_UINT8 : 0),
-            .inverse = inverse,
-            .quadrature = std::max(8, int(std::ceil(std::max(p.src_fx / p.dst_fx, p.src_fy / p.dst_fy))))};
+            .inverse = inverse};
         const std::array bindings{
             GpuKernelModule::Binding{0, &input},
             GpuKernelModule::Binding{8, &output, GpuKernelModule::Access::ReadWrite},

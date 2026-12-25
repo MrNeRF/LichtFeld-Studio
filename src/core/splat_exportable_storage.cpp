@@ -154,10 +154,11 @@ namespace lfs::core {
         if (live_or_needed == 0) {
             return max_capacity > 0 ? std::min<std::size_t>(1, max_capacity) : 1;
         }
-        // 1.5× headroom (same growth factor as AdamOptimizer).
+        // 1.25× headroom avoids over-committing large dead tails on dense scenes
+        // while keeping sparse chunk rebinds rare during densification.
         std::size_t grown = live_or_needed;
-        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 3 * 2) {
-            grown = live_or_needed + live_or_needed / 2;
+        if (live_or_needed <= std::numeric_limits<std::size_t>::max() / 5 * 4) {
+            grown = live_or_needed + live_or_needed / 4;
         }
         grown = std::max(grown, live_or_needed);
         if (max_capacity > 0) {
@@ -603,6 +604,7 @@ namespace lfs::core {
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
+            const bool antialiased = model.is_antialiased();
             auto frozen_ranges = model.frozen_ranges();
             Tensor deleted = model.has_deleted_mask() ? model.deleted() : Tensor{};
             Tensor densification_info = model._densification_info;
@@ -728,11 +730,13 @@ namespace lfs::core {
                               scene_scale,
                               SplatData::ShNLayout::Swizzled);
             rebound.set_active_sh_degree(active_sh, std::move(shN_bounds));
+            rebound.set_antialiased(antialiased);
             if (deleted.is_valid()) {
                 rebound.deleted() = std::move(deleted);
                 // Preserve soft-delete content across exportable rebind; force a
                 // version bump and reconcile if densify grew N under the old mask.
                 rebound.reconcile_deleted_mask();
+                rebound.refresh_deleted_count();
                 if (rebound.has_deleted_mask()) {
                     rebound.notify_deleted_mask_changed();
                 }

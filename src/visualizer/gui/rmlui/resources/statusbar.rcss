@@ -204,6 +204,9 @@ body {
     display: none;
 }
 
+.status-item.hidden,
+#eta-label.hidden,
+#eta-value.hidden,
 #training-section.hidden,
 #splat-section.hidden,
 #split-section.hidden,
@@ -250,6 +253,10 @@ body {
     overflow: hidden;
 
     flex-shrink: 0;
+    cursor: default;
+}
+
+#progress-container.interactive {
     cursor: pointer;
 }
 
@@ -368,15 +375,6 @@ body {
     height: 14dp;
     margin-right: 4dp;
     cursor: pointer;
-    image-color: rgba(255, 255, 255, 150);
-}
-
-#gpu-icon:hover {
-    image-color: rgba(255, 255, 255, 215);
-}
-
-#gpu-icon.active {
-    image-color: rgba(255, 255, 255, 255);
 }
 
 #gpu-model {
@@ -478,6 +476,60 @@ body.fit-1 #wasd-section > .separator:first-child,
 body.fit-1 #zoom-section > .separator:first-child,
 body.fit-1 #status-message-section > .separator:first-child {
     margin-left: 10dp;
+}
+
+#preparation-status {
+    display: flex;
+    flex-shrink: 0;
+    flex-direction: row;
+    align-items: center;
+    max-width: 55%;
+    min-width: 0;
+    overflow: hidden;
+    margin-right: 6dp;
+}
+
+#preparation-status.hidden {
+    display: none;
+}
+
+#preparation-status-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preparation-track {
+    position: relative;
+    flex-shrink: 0;
+    align-self: center;
+    width: 44dp;
+    height: 5dp;
+    margin-right: 6dp;
+    overflow: hidden;
+}
+
+.preparation-track.is-active {
+    display: inline-block;
+    vertical-align: middle;
+}
+
+.preparation-fill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    height: 100%;
+    width: 15dp;
+}
+
+.preparation-track.is-active .preparation-fill {
+    animation: gpu-preparation-sweep 0.9s quadratic-in-out infinite alternate;
+}
+
+@keyframes gpu-preparation-sweep {
+    from { transform: translateX(0dp); }
+    to { transform: translateX(29dp); }
 }
 
 body.fit-2 #gpu-model {
@@ -621,8 +673,6 @@ body.fit-9.gpu-restart-pending .fps-separator { display: none; }
 
 /* Tessle eats leaf snacks along the training track. */
 #progress-container.tessle {
-    background-color: #1d1f22;
-
     decorator: none;
 
     box-sizing: border-box;
@@ -653,8 +703,6 @@ body.fit-9.gpu-restart-pending .fps-separator { display: none; }
     width: auto;
     padding: 0 3dp;
     line-height: 14dp;
-    color: #e4e6e9;
-    background-color: #1d1f22;
     text-align: left;
 }
 

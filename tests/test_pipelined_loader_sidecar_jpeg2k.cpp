@@ -126,6 +126,18 @@ TEST_F(PipelinedImageLoaderSidecarJpeg2k, DepthFirstTouchTranscodesThenHotDecode
     const auto stats_after_first = loader.get_stats();
     EXPECT_GE(stats_after_first.jpeg_cache_entries, size_t{2});
     EXPECT_GT(stats_after_first.jpeg_cache_bytes, size_t{0});
+    {
+        lfs::io::PipelinedImageLoader uncached(config);
+        auto input = first;
+        input.params.skip_blob_cache = true;
+        uncached.prefetch({input});
+        const auto ready = wait_for_ready(uncached);
+        ASSERT_TRUE(ready.error.empty()) << ready.error;
+        ASSERT_TRUE(ready.tensor.is_valid());
+        ASSERT_TRUE(ready.depth.has_value());
+        EXPECT_EQ(uncached.get_stats().jpeg_cache_entries, 0u);
+        EXPECT_EQ(uncached.get_stats().spill_cache_entries, 0u);
+    }
     std::error_code remove_ec;
     fs::remove(depth_path, remove_ec);
     ASSERT_FALSE(fs::exists(depth_path));
@@ -138,6 +150,16 @@ TEST_F(PipelinedImageLoaderSidecarJpeg2k, DepthFirstTouchTranscodesThenHotDecode
 
     const auto stats_after_second = loader.get_stats();
     EXPECT_GT(stats_after_second.hot_path_hits, stats_after_first.hot_path_hits);
+
+    // With cache bypass, a missing source yields no depth prior.
+    auto bypassed = second;
+    bypassed.sequence_id = 3;
+    bypassed.params.skip_blob_cache = true;
+    loader.prefetch({bypassed});
+    const auto bypassed_ready = wait_for_ready(loader);
+    ASSERT_TRUE(bypassed_ready.error.empty()) << bypassed_ready.error;
+    ASSERT_TRUE(bypassed_ready.tensor.is_valid());
+    EXPECT_FALSE(bypassed_ready.depth.has_value());
 
     const std::vector<float> first_values = first_ready.depth->cpu().to_vector();
     const std::vector<float> second_values = second_ready.depth->cpu().to_vector();
@@ -466,3 +488,242 @@ INSTANTIATE_TEST_SUITE_P(Formats, PipelinedDepthDecode,
                                                               DepthEncoding::Tiff8, DepthEncoding::Tiff16,
                                                               DepthEncoding::TiffFloat),
                                             ::testing::Bool(), ::testing::Bool()));
+
+TEST_F(PipelinedImageLoaderSidecarJpeg2k, MultiViewNormalCachePreservesEverySample) {
+    int device_count = 0;
+    ASSERT_EQ(cudaGetDeviceCount(&device_count), cudaSuccess);
+    ASSERT_GT(device_count, 0);
+    ASSERT_TRUE(lfs::io::NvCodecImageLoader::is_available());
+
+    const auto temp_dir = fs::temp_directory_path() /
+                          ("lfs_view_normal_" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(temp_dir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{temp_dir};
+
+    constexpr int W = 256;
+    constexpr int H = 256;
+    std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3, 128u);
+    std::vector<uint16_t> normal_u16(static_cast<size_t>(W) * H * 3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const float u = (static_cast<float>(x) / static_cast<float>(W - 1)) * 2.0f - 1.0f;
+            const float v = (static_cast<float>(y) / static_cast<float>(H - 1)) * 2.0f - 1.0f;
+            const float nx = 0.4f * u;
+            const float ny = 0.4f * v;
+            const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+            const size_t idx = (static_cast<size_t>(y) * W + x) * 3;
+            normal_u16[idx + 0] = static_cast<uint16_t>(std::lround((nx * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[idx + 1] = static_cast<uint16_t>(std::lround((ny * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[idx + 2] = static_cast<uint16_t>(std::lround((nz * 0.5f + 0.5f) * 65535.0f));
+        }
+    }
+    const auto rgb_path = temp_dir / "img.png";
+    const auto normal_path = temp_dir / "normal.png";
+    ASSERT_TRUE(lfs::core::save_png(rgb_path, rgb.data(), W, H, 3, 8, 1));
+    ASSERT_TRUE(lfs::core::save_png(normal_path, normal_u16.data(), W, H, 3, 16, 1));
+
+    lfs::core::UndistortParams view{};
+    view.src_fx = view.src_fy = 128.0f;
+    view.src_cx = view.src_cy = 128.0f;
+    view.dst_fx = view.dst_fy = 128.0f;
+    view.dst_cx = view.dst_cy = 128.0f;
+    view.src_width = view.dst_width = W;
+    view.src_height = view.dst_height = H;
+    view.model_type = lfs::core::CameraModelType::FISHEYE;
+    view.view = true;
+    view.view_rotation[0] = 1.0f;
+    view.view_rotation[4] = 1.0f;
+    view.view_rotation[8] = 1.0f;
+    ASSERT_TRUE(lfs::core::is_view(view));
+
+    lfs::io::PipelinedLoaderConfig config;
+    config.io_threads = 1;
+    config.cold_process_threads = 1;
+    config.decoder_pool_size = 1;
+    config.output_queue_size = 2;
+    config.prefetch_count = 2;
+    config.max_cache_bytes = 64ULL << 20;
+    config.min_spill_free_bytes = 0;
+
+    lfs::io::PipelinedImageLoader loader(config);
+    lfs::io::ImageRequest req;
+    req.sequence_id = 1;
+    req.path = rgb_path;
+    req.normal_path = normal_path;
+    req.undistort = &view;
+    req.params.undistort = &view;
+    req.aux_target_width = W;
+    req.aux_target_height = H;
+
+    const auto fetch = [&](const size_t seq) {
+        req.sequence_id = seq;
+        loader.prefetch({req});
+        auto ready = loader.try_get_for(std::chrono::seconds(20));
+        EXPECT_TRUE(ready.has_value());
+        EXPECT_TRUE(ready && ready->normal.has_value());
+        if (ready && ready->normal_ready)
+            ready->normal_ready->wait();
+        return ready->normal->cpu().to_vector();
+    };
+
+    const auto cold = fetch(1);
+    const auto stats_after_cold = loader.get_stats();
+    const size_t raw_normal_bytes = static_cast<size_t>(W) * H * 3 * sizeof(float);
+    EXPECT_LT(stats_after_cold.jpeg_cache_bytes, raw_normal_bytes);
+    ASSERT_TRUE(fs::remove(normal_path));
+    const auto hot = fetch(2);
+    ASSERT_EQ(cold.size(), hot.size());
+    for (size_t i = 0; i < cold.size(); ++i) {
+        EXPECT_NEAR(cold[i], hot[i], 2e-4f);
+    }
+    const size_t plane = static_cast<size_t>(W) * H;
+    size_t valid = 0;
+    for (size_t i = 0; i < plane; ++i) {
+        const float length = std::hypot(hot[i], hot[plane + i], hot[2 * plane + i]);
+        if (length > .5f) {
+            EXPECT_NEAR(length, 1.0f, 1e-4f);
+            ++valid;
+        }
+    }
+    EXPECT_GT(valid, plane / 2);
+
+    // Verify compressed RGB + 16-bit J2K view normals survive spill & re-promotion.
+    const size_t released = loader.release_host_cache(stats_after_cold.jpeg_cache_bytes);
+    ASSERT_GT(released, 0u);
+    EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 0u);
+    EXPECT_GT(loader.get_stats().spill_cache_entries, 0u);
+    const auto after_spill = fetch(3);
+    ASSERT_EQ(after_spill.size(), hot.size());
+    for (size_t i = 0; i < hot.size(); ++i) {
+        EXPECT_NEAR(after_spill[i], hot[i], 1e-5f);
+    }
+}
+
+TEST_F(PipelinedImageLoaderSidecarJpeg2k, UndistortedRgbDepthAndNormalsStayCompressedThroughSpillRecovery) {
+    if (!lfs::io::NvCodecImageLoader::is_available()) {
+        GTEST_SKIP() << "nvImageCodec unavailable";
+    }
+    const auto temp_dir = fs::temp_directory_path() / "lfs_test_undistort_rgb_depth_normal_spill";
+    fs::remove_all(temp_dir);
+    fs::create_directories(temp_dir);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{temp_dir};
+
+    constexpr int W = 256;
+    constexpr int H = 256;
+    std::vector<uint8_t> rgb(static_cast<size_t>(W) * H * 3);
+    std::vector<uint16_t> depth_u16(static_cast<size_t>(W) * H);
+    std::vector<uint16_t> normal_u16(static_cast<size_t>(W) * H * 3);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t px = static_cast<size_t>(y) * W + x;
+            rgb[px * 3 + 0] = static_cast<uint8_t>((x * 255) / (W - 1));
+            rgb[px * 3 + 1] = static_cast<uint8_t>((y * 255) / (H - 1));
+            rgb[px * 3 + 2] = static_cast<uint8_t>(((x + y) * 127) / (W + H - 2));
+            depth_u16[px] = static_cast<uint16_t>(1000 + ((x + y) * 40000) / (W + H));
+            const float u = (static_cast<float>(x) / static_cast<float>(W - 1)) * 2.0f - 1.0f;
+            const float v = (static_cast<float>(y) / static_cast<float>(H - 1)) * 2.0f - 1.0f;
+            const float nx = 0.3f * u;
+            const float ny = 0.3f * v;
+            const float nz = std::sqrt(std::max(0.0f, 1.0f - nx * nx - ny * ny));
+            normal_u16[px * 3 + 0] = static_cast<uint16_t>(std::lround((nx * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[px * 3 + 1] = static_cast<uint16_t>(std::lround((ny * 0.5f + 0.5f) * 65535.0f));
+            normal_u16[px * 3 + 2] = static_cast<uint16_t>(std::lround((nz * 0.5f + 0.5f) * 65535.0f));
+        }
+    }
+    const auto rgb_path = temp_dir / "img.png";
+    const auto depth_path = temp_dir / "depth.png";
+    const auto normal_path = temp_dir / "normal.png";
+    ASSERT_TRUE(lfs::core::save_png(rgb_path, rgb.data(), W, H, 3, 8, 1));
+    ASSERT_TRUE(lfs::core::save_png(depth_path, depth_u16.data(), W, H, 1, 16, 1));
+    ASSERT_TRUE(lfs::core::save_png(normal_path, normal_u16.data(), W, H, 3, 16, 1));
+
+    lfs::core::UndistortParams view{};
+    view.src_fx = view.src_fy = 128.0f;
+    view.src_cx = view.src_cy = 128.0f;
+    view.dst_fx = view.dst_fy = 128.0f;
+    view.dst_cx = view.dst_cy = 128.0f;
+    view.src_width = view.dst_width = W;
+    view.src_height = view.dst_height = H;
+    view.model_type = lfs::core::CameraModelType::FISHEYE;
+    view.view = true;
+    view.view_rotation[0] = view.view_rotation[4] = view.view_rotation[8] = 1.0f;
+
+    lfs::io::PipelinedLoaderConfig config;
+    config.io_threads = 1;
+    config.cold_process_threads = 1;
+    config.decoder_pool_size = 1;
+    config.output_queue_size = 2;
+    config.prefetch_count = 2;
+    config.max_cache_bytes = 64ULL << 20;
+    config.min_spill_free_bytes = 0;
+
+    lfs::io::PipelinedImageLoader loader(config);
+    lfs::io::ImageRequest req;
+    req.path = rgb_path;
+    req.depth_path = depth_path;
+    req.normal_path = normal_path;
+    req.undistort = &view;
+    req.params.undistort = &view;
+    req.params.output_uint8 = true;
+    req.aux_target_width = W;
+    req.aux_target_height = H;
+
+    struct FrameData {
+        std::vector<float> depth;
+        std::vector<float> normal;
+    };
+    const auto fetch = [&](const size_t seq) {
+        req.sequence_id = seq;
+        loader.prefetch({req});
+        auto ready = loader.try_get_for(std::chrono::seconds(20));
+        EXPECT_TRUE(ready.has_value());
+        EXPECT_TRUE(ready && ready->depth.has_value() && ready->normal.has_value());
+        if (ready && ready->depth_ready)
+            ready->depth_ready->wait();
+        if (ready && ready->normal_ready)
+            ready->normal_ready->wait();
+        return FrameData{ready->depth->cpu().to_vector(), ready->normal->cpu().to_vector()};
+    };
+
+    const auto cold = fetch(1);
+    const auto cold_stats = loader.get_stats();
+    ASSERT_EQ(cold_stats.jpeg_cache_entries, 3u);
+    const size_t raw_combined = static_cast<size_t>(W) * H * (3 + sizeof(float) + 3 * sizeof(float));
+    EXPECT_LT(cold_stats.jpeg_cache_bytes, raw_combined / 2);
+
+    ASSERT_TRUE(fs::remove(depth_path));
+    ASSERT_TRUE(fs::remove(normal_path));
+    const auto hot = fetch(2);
+    ASSERT_EQ(cold.depth.size(), hot.depth.size());
+    for (size_t i = 0; i < cold.depth.size(); ++i)
+        EXPECT_NEAR(cold.depth[i], hot.depth[i], 2e-4f);
+    ASSERT_EQ(cold.normal.size(), hot.normal.size());
+    for (size_t i = 0; i < cold.normal.size(); ++i)
+        EXPECT_NEAR(cold.normal[i], hot.normal[i], 2e-4f);
+
+    const size_t released = loader.release_host_cache(cold_stats.jpeg_cache_bytes);
+    ASSERT_GT(released, 0u);
+    EXPECT_EQ(loader.get_stats().jpeg_cache_entries, 0u);
+    EXPECT_EQ(loader.get_stats().spill_cache_entries, 3u);
+
+    const auto recovered = fetch(3);
+    ASSERT_EQ(recovered.depth.size(), hot.depth.size());
+    for (size_t i = 0; i < hot.depth.size(); ++i)
+        EXPECT_NEAR(recovered.depth[i], hot.depth[i], 1e-4f);
+    ASSERT_EQ(recovered.normal.size(), hot.normal.size());
+    for (size_t i = 0; i < hot.normal.size(); ++i)
+        EXPECT_NEAR(recovered.normal[i], hot.normal[i], 1e-4f);
+}

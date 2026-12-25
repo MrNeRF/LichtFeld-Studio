@@ -34,7 +34,6 @@ tests/data/param_json_golden/*
 !tests/data/param_json_golden/*.json
 !tests/data/nn/
 tests/data/nn/*
-!tests/data/nn/moge2_ref_fixture.json
 !tests/data/nn/romav1_ref_fixture.json
 !tests/data/nn/bert_text_ref_fixture.json
 !tests/data/nn/swin_tiny_ref_fixture.json
@@ -72,6 +71,8 @@ tests/data/nn/*
 !tools/*.py
 !tools/nn_export/export_lpips_weights.py
 !tools/nn_export/export_llmdet_weights.py
+!tools/nn_export/export_da3_weights.py
+!tools/nn_export/export_anycalib_weights.py
 !tools/nn_export/lfw.py
 .venv/
 *.png

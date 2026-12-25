@@ -9,6 +9,7 @@
 #include "render_target_id.hpp"
 #include "rendering/rendering.hpp"
 #include "scene_output.hpp"
+#include <algorithm>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -45,6 +46,8 @@ namespace lfs::vis {
             // built-in programs while no published program set holds it.
             bool custom_active = false;
             bool custom_pending = false;
+            // Every covered pixel of the depth image holds the exact depth.
+            bool full_exact_depth = false;
             rendering::ViewerBackend viewer_backend = rendering::ViewerBackend::Vulkan;
         };
         enum class SelectionMaskShape : std::uint32_t {
@@ -64,6 +67,13 @@ namespace lfs::vis {
             bool mip_filter = false;
             float ring_width = 0.01f;
             std::uint32_t* picked_ring_id_out = nullptr;
+            // Optional one-byte-per-splat mask. When present, ineligible rows are
+            // rejected before projection and exact-ring reduction.
+            const core::Tensor* eligibility_mask = nullptr;
+            // World -> box volume a center must lie in to be selectable (the depth filter).
+            // Applied before the nearest-ring reduction, so a ring pick passes through
+            // excluded rings to an eligible one behind them.
+            std::optional<lfs::rendering::BoundingBox> view_volume;
         };
         struct DepthSampleRequest {
             glm::ivec2 pixel{0, 0};
@@ -140,7 +150,9 @@ namespace lfs::vis {
         virtual std::expected<std::shared_ptr<core::Tensor>, std::string> readPreviewDepth(RenderTargetId) const = 0;
         virtual void setDepthCaptureMode(bool, bool expected = false) = 0;
         virtual std::expected<void, std::string> readOutputImageIntoCpuHwc(RenderTargetId, core::Tensor&, int, int) const = 0;
-        virtual std::expected<float, std::string> sampleDepthAtPixel(const DepthSampleRequest&) const = 0;
+        // Depth along the view direction, linearized at the pixel. Background
+        // and unavailable pixels are values of the sample, not errors.
+        virtual std::expected<rendering::DepthSample, std::string> sampleDepth(const DepthSampleRequest&) const = 0;
         virtual std::expected<uint64_t, std::string> submitReadbackTicket(const ReadbackRequest&) const = 0;
         std::expected<uint64_t, std::string> submitReadOutputImageIntoCpuHwcTicket(RenderTargetId target, core::Tensor& destination, int x, int y,
                                                                                    int source_y = 0, int source_height = 0) const {
@@ -180,11 +192,11 @@ namespace lfs::vis {
     };
     class LFS_VIS_API PointSceneRenderer {
     public:
-        static constexpr float kDepthSamplePending = -2.0f;
         struct DepthSampleRequest {
             glm::ivec2 pixel{0, 0};
             glm::ivec2 source_size{0, 0};
             RenderTargetId target;
+            // Returns a pending sample instead of waiting for the GPU.
             bool nonblocking = false;
         };
         struct RenderResult {
@@ -228,6 +240,19 @@ namespace lfs::vis {
             bool desaturate = false;
         };
 
+        // Camera-relative depth filter, independent of the crop volumes, so both
+        // compose. Points outside are dimmed, or dropped when cull_outside is
+        // set. With a window the sides follow the screen and only the box's z
+        // range is used (camera space, so the view depth runs from -max.z to
+        // -min.z); otherwise the volume is an oriented box.
+        struct ViewVolume {
+            std::optional<lfs::rendering::SelectionScreenWindow> window;
+            glm::mat4 to_local{1.0f}; // world -> box
+            glm::vec3 min{0.0f};
+            glm::vec3 max{0.0f};
+            bool cull_outside = false;
+        };
+
         struct RenderRequest {
             // Positions/colors are float [N, 3] tensors in resident GPU or CPU
             // storage. Uploads cache ownership and caller-provided content
@@ -236,6 +261,9 @@ namespace lfs::vis {
             const lfs::core::Tensor* colors = nullptr;
             std::uint64_t positions_revision = 0;
             std::uint64_t colors_revision = 0;
+            // Rows [first, first + second) that changed since the last revision.
+            const std::vector<std::pair<std::size_t, std::size_t>>* dirty_ranges = nullptr;
+            bool force_full_upload = false;
 
             // Optional model_transforms[K, 16] + per-point transform_indices[N];
             // empty/null disables the transform path.
@@ -264,9 +292,14 @@ namespace lfs::vis {
             std::optional<CropEllipsoid> crop_ellipsoid;
             std::optional<CropPolygon> crop_polygon;
 
+            // Optional depth filter, applied after the model transforms and on
+            // top of any crop. Disabled when empty.
+            std::optional<ViewVolume> view_volume;
+
             glm::mat4 view{1.0f};
             glm::mat4 view_projection{1.0f};
             glm::ivec2 size{0, 0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::vec3 background_color{0.0f};
             bool transparent_background = false;
             // Import readiness requires a completed output; interactive frames
@@ -274,7 +307,7 @@ namespace lfs::vis {
             bool synchronize_output = false;
             bool orthographic = false;
             bool equirectangular = false;
-            float ortho_scale = 1.0f;
+            float ortho_scale = 1.0f; // pixels per world unit
             float focal_y = 1.0f;
             float voxel_size = 0.01f;
             float scaling_modifier = 1.0f;
@@ -283,10 +316,12 @@ namespace lfs::vis {
             float depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
+            // Disables screen-space LOD subsampling (keeps frustum/visibility culling).
+            bool disable_lod = false;
         };
 
         virtual ~PointSceneRenderer() = default;
-        virtual lfs::Result<float> sampleDepthAtPixel(const DepthSampleRequest&) = 0;
+        virtual lfs::Result<lfs::rendering::DepthSample> sampleDepthAtPixel(const DepthSampleRequest&) = 0;
         virtual bool takeRefinementRequest() { return false; }
         virtual std::expected<RenderResult, std::string> render(const RenderRequest&, RenderTargetId) = 0;
         // rgba8 reads CPU UInt8 HWC, including a transparent clear. The default stays float RGB.
@@ -296,4 +331,13 @@ namespace lfs::vis {
         virtual bool releaseRenderTarget(RenderTargetId) = 0;
         virtual void reset() = 0;
     };
+    // A per-splat node index is needed once the nodes of a scene differ in transform or visibility.
+    [[nodiscard]] inline bool selectionRequiresTransformIndices(const lfs::rendering::GaussianSceneState& scene) {
+        const auto differs = [](const auto& values) {
+            return std::any_of(values.begin(), values.end(),
+                               [&](const auto& value) { return value != values.front(); });
+        };
+        return (scene.model_transforms && differs(*scene.model_transforms)) || differs(scene.node_visibility_mask);
+    }
+
 } // namespace lfs::vis

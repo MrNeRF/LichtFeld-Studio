@@ -307,7 +307,9 @@ namespace lfs::training {
         void upload_slice(Out host, Out device, size_t host_offset, size_t device_offset, size_t elements) { copy_slice(host, device, host_offset, device_offset, elements); }
         void download_slice(Out host, Out device, size_t host_offset, size_t device_offset, size_t elements) { copy_slice(device, host, device_offset, host_offset, elements); }
 
-        const BilateralOps kVulkanBilateralOps{.slice_forward = slice_forward, .slice_backward = slice_backward, .tv_forward = tv_forward, .tv_backward = tv_backward, .project_mean = project_mean, .update_offset = update_offset, .adam = adam, .scale_moments = scale_moments, .upload_slice = upload_slice, .download_slice = download_slice};
+        // The grid's gradient reads the whole image before the pass that writes grad_rgb, and that pass loads a pixel
+        // before it stores it, so both slices may write over their input.
+        const BilateralOps kVulkanBilateralOps{.slice_forward = slice_forward, .slice_backward = slice_backward, .tv_forward = tv_forward, .tv_backward = tv_backward, .project_mean = project_mean, .update_offset = update_offset, .adam = adam, .scale_moments = scale_moments, .upload_slice = upload_slice, .download_slice = download_slice, .in_place = true};
     } // namespace
     const gpu_ops::BilateralOps& vulkan_bilateral_ops() { return kVulkanBilateralOps; }
 } // namespace lfs::training

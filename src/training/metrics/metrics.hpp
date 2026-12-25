@@ -30,6 +30,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace lfs::io {
@@ -45,7 +47,7 @@ namespace lfs::training {
         }
 
         float compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                      const lfs::core::Tensor& mask = {}) const;
+                      const lfs::core::Tensor& mask = {}, float* mean_squared_error = nullptr) const;
 
     private:
         const float data_range_;
@@ -67,13 +69,53 @@ namespace lfs::training {
                                  const lfs::core::Tensor& mask, bool complete_windows_only,
                                  std::string_view camera_name, lfs::core::Tensor* shared_map = nullptr);
 
+        // Per-pixel SSIM [N, C, H, W] with partial windows at the border. The next call overwrites it.
+        [[nodiscard]] lfs::core::Tensor map(const lfs::core::Tensor& pred, const lfs::core::Tensor& target);
+
     private:
+        const lfs::gpu_ops::PhotometricOps& ops();
         float compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
                            const lfs::core::Tensor& mask, bool normalize_windows,
                            lfs::core::Tensor* shared_map = nullptr);
         bool apply_valid_padding_;
         const lfs::gpu_ops::PhotometricOps* ops_ = nullptr;
         lfs::gpu_ops::PhotoSaved saved_{};
+    };
+
+    // How solid a render is over its scored pixels. The transmittance is the light that passes through the whole model.
+    struct RenderCoverage {
+        float mean_alpha = 0.0f;
+        float mean_transmittance = 0.0f;
+        float frac_alpha_lt_99 = 0.0f;
+        float frac_alpha_lt_90 = 0.0f;
+
+        static constexpr std::string_view kCsvColumns = "mean_alpha,mean_transmittance,frac_alpha_lt_99,frac_alpha_lt_90";
+        [[nodiscard]] std::array<float, 4> csv_values() const {
+            return {mean_alpha, mean_transmittance, frac_alpha_lt_99, frac_alpha_lt_90};
+        }
+        [[nodiscard]] std::string to_string() const {
+            return std::format("alpha: mean {:.4f}, light through {:.3f}%, <0.99: {:.2f}%, <0.90: {:.2f}%",
+                               mean_alpha, 100.0f * mean_transmittance, 100.0f * frac_alpha_lt_99,
+                               100.0f * frac_alpha_lt_90);
+        }
+    };
+
+    // Opacity of the live splats of the evaluated model, without deleted rows and noise infill.
+    struct SplatOpacityStats {
+        float mean_opacity = 0.0f;
+        float frac_gt_90 = 0.0f;
+        float frac_gt_99 = 0.0f;
+        float frac_lt_30 = 0.0f;
+
+        static constexpr std::string_view kCsvColumns =
+            "splat_mean_opacity,splat_frac_gt_90,splat_frac_gt_99,splat_frac_lt_30";
+        [[nodiscard]] std::array<float, 4> csv_values() const {
+            return {mean_opacity, frac_gt_90, frac_gt_99, frac_lt_30};
+        }
+        [[nodiscard]] std::string to_string() const {
+            return std::format("splat opacity: mean {:.4f}, >0.90: {:.2f}%, >0.99: {:.2f}%, <0.30: {:.2f}%",
+                               mean_opacity, 100.0f * frac_gt_90, 100.0f * frac_gt_99, 100.0f * frac_lt_30);
+        }
     };
 
     // Scores of one pixel set listed in eval_mask_report.
@@ -88,6 +130,7 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<RenderCoverage> coverage; // Headline set only
     };
 
     // The scores of every scored pixel set, the headline set's included.
@@ -141,6 +184,7 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<RenderCoverage> coverage; // Of the headline pixels; empty for renders without alpha
     };
 
     struct EvalMetrics {
@@ -171,6 +215,8 @@ namespace lfs::training {
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
         std::string alignment_summary;
+        std::optional<RenderCoverage> coverage; // Mean over the views
+        std::optional<SplatOpacityStats> splat_opacity;
 
         [[nodiscard]] std::string to_string() const {
             if (cancelled) {
@@ -201,6 +247,10 @@ namespace lfs::training {
             if (depth_absrel && std::isfinite(*depth_absrel)) {
                 ss << ", depth_absrel: " << *depth_absrel;
             }
+            if (coverage)
+                ss << ", " << coverage->to_string();
+            if (splat_opacity)
+                ss << ", " << splat_opacity->to_string();
             return ss.str();
         }
 
@@ -231,13 +281,15 @@ namespace lfs::training {
             return lines;
         }
 
-        // The aligned scores are appended last, so the columns before them keep their positions.
-        static std::string to_csv_header(const bool aligned = false) {
+        // The aligned scores and then the opacity columns are appended last, so the columns before them keep their
+        // positions.
+        static std::string to_csv_header(const bool aligned = false, const bool opacity = false) {
             return std::string("iteration,psnr,ssim,lpips,time_per_image,num_gaussians,normal_angle_deg,depth_absrel,bias_r,bias_g,bias_b,bias_corr_r,bias_corr_g,bias_corr_b,flip") +
-                   (aligned ? ",psnr_aligned,ssim_aligned,lpips_aligned" : "");
+                   (aligned ? ",psnr_aligned,ssim_aligned,lpips_aligned" : "") +
+                   (opacity ? std::format(",{},{}", RenderCoverage::kCsvColumns, SplatOpacityStats::kCsvColumns) : "");
         }
 
-        [[nodiscard]] std::string to_csv_row(const bool aligned = false) const {
+        [[nodiscard]] std::string to_csv_row(const bool aligned = false, const bool opacity = false) const {
             std::stringstream ss;
             ss << iteration << ","
                << std::fixed << std::setprecision(6)
@@ -267,6 +319,19 @@ namespace lfs::training {
                     if (score && std::isfinite(*score))
                         ss << *score;
                 }
+            }
+            if (opacity) {
+                const auto append = [&ss](const auto& stats) {
+                    using Stats = typename std::remove_cvref_t<decltype(stats)>::value_type;
+                    const auto values = stats.value_or(Stats{}).csv_values();
+                    for (const float value : values) {
+                        ss << ",";
+                        if (stats)
+                            ss << value;
+                    }
+                };
+                append(coverage);
+                append(splat_opacity);
             }
             return ss.str();
         }
@@ -371,11 +436,14 @@ namespace lfs::training {
     struct EvaluationViewSource {
         EvaluationViewRenderFn render;
         int num_gaussians = 0;
+        // Accumulated depth must be divided by alpha after matched resampling.
+        bool depth_is_alpha_accumulated = false;
         // Images that exist at one size, like files, are warped at that size.
         int warp_supersample = kEvaluationWarpSupersample;
         std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
         std::array<std::string, 2> image_labels{"Ground Truth", "Render"}; // Captions in saved images, left first
         bool report_scores = true;                                         // False: only the caller sees the scores, not the report or the GUI
+        std::optional<SplatOpacityStats> splat_opacity;                    // Of the rendered model, for the report
     };
 
     [[nodiscard]] lfs::Error evaluation_error(std::string detail, lfs::core::SourceSite site);
@@ -392,7 +460,8 @@ namespace lfs::training {
         lfs::io::PipelinedImageLoader* image_loader = nullptr,
         const EvaluationMaskSources& mask_sources = {},
         const lfs::core::Tensor& background = {},
-        int warp_supersample = kEvaluationWarpSupersample);
+        int warp_supersample = kEvaluationWarpSupersample,
+        const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut = nullptr);
 
     // A loader sized for decoding one evaluation image at a time.
     [[nodiscard]] std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(
@@ -404,10 +473,17 @@ namespace lfs::training {
         const std::filesystem::path& path, const lfs::core::Camera& camera,
         const lfs::core::param::TrainingParameters& params, bool undistort);
 
+    // Alpha statistics over `pixels` ([H,W], empty = the whole image). Empty without an alpha plane of that size.
+    [[nodiscard]] std::optional<RenderCoverage> render_coverage(const core::Tensor& rendered_alpha,
+                                                                const core::Tensor& pixels, int height, int width);
+
+    // Opacity statistics of the live splats from row `first_row` on.
+    [[nodiscard]] std::optional<SplatOpacityStats> splat_opacity_stats(const core::SplatData& model, size_t first_row);
+
     [[nodiscard]] std::optional<float> mean_normal_angle_deg(
         const lfs::core::Tensor& rendered_normal,
         const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha);
+        const lfs::core::Tensor& rendered_alpha, const float* prior_to_render = nullptr);
 
     struct DepthAbsRelSample {
         float u = 0.0f;
@@ -415,9 +491,14 @@ namespace lfs::training {
         float true_depth = 0.0f;
     };
 
+    // Depth of a camera-space point as the renderer writes it. Radial depth (GUT on native lenses) also covers
+    // points behind the image plane, which a fisheye wider than 180 degrees sees.
+    [[nodiscard]] std::optional<float> rendered_point_depth(float x, float y, float z, bool radial_depth);
+
     [[nodiscard]] std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
-        const std::vector<DepthAbsRelSample>& samples);
+        const std::vector<DepthAbsRelSample>& samples,
+        const lfs::core::Tensor& rendered_alpha = {});
 
     // Configured evaluation steps a run with this last iteration never reaches.
     [[nodiscard]] std::vector<size_t> unreachable_eval_steps(const std::vector<size_t>& eval_steps,
@@ -433,7 +514,7 @@ namespace lfs::training {
     // Metrics reporter class
     class MetricsReporter {
     public:
-        // `aligned_scores` adds the aligned score columns to a new metrics.csv; an existing file keeps its columns.
+        // `aligned_scores` adds the aligned score columns to a new metrics.csv; a file with rows keeps its columns.
         explicit MetricsReporter(const std::filesystem::path& output_dir, bool aligned_scores = false);
 
         void add_metrics(const EvalMetrics& metrics);
@@ -454,12 +535,14 @@ namespace lfs::training {
         const std::filesystem::path txt_path_;
         const std::filesystem::path per_image_path_;
         bool aligned_columns_ = false;
+        bool opacity_columns_ = false;
+        bool csv_has_rows_ = true;
     };
 
     // Main evaluator class that handles all metrics computation and visualization
     class MetricsEvaluator {
     public:
-        explicit MetricsEvaluator(const lfs::core::param::TrainingParameters& params);
+        explicit MetricsEvaluator(const lfs::core::param::TrainingParameters& params, bool defer_reporter = false);
 
         using AppearanceFn =
             std::function<lfs::core::Tensor(const lfs::core::Tensor& rgb_chw, const lfs::core::Camera& cam)>;
@@ -483,6 +566,12 @@ namespace lfs::training {
 
         void set_appearance(AppearanceFn fn) { appearance_ = std::move(fn); }
         [[nodiscard]] bool has_appearance() const { return static_cast<bool>(appearance_); }
+
+        // Per-pixel background [3, H, W] of a render of `render_camera` for the view of `reference`; an empty tensor
+        // keeps the solid background.
+        using BackgroundImageFn = std::function<lfs::core::Tensor(const lfs::core::Camera& reference,
+                                                                  const lfs::core::Camera& render_camera)>;
+        void set_background_image(BackgroundImageFn fn) { background_image_ = std::move(fn); }
 
         void set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
             _lpips_weights_preparer = std::move(preparer);
@@ -520,7 +609,7 @@ namespace lfs::training {
         bool should_evaluate(int iteration, int final_iteration) const;
 
         // Records the configuration the run trains with next to the per-image results
-        void write_training_config(const lfs::core::param::TrainingParameters& params) const;
+        void write_training_config(const lfs::core::param::TrainingParameters& params);
 
         // Main evaluation method
         EvalMetrics evaluate(const int iteration,
@@ -542,7 +631,8 @@ namespace lfs::training {
                                    std::function<bool()> on_view_boundary = {});
 
         // Save final report
-        void save_report() const {
+        void save_report() {
+            ensure_reporter();
             if (_reporter)
                 _reporter->save_report();
         }
@@ -569,6 +659,7 @@ namespace lfs::training {
         std::optional<lfs::core::nn::models::Lpips> _lpips_metric;
         std::function<std::optional<core::nn::WeightFile>()> _lpips_weights_preparer;
         bool _lpips_load_attempted = false;
+        void ensure_reporter();
         std::unique_ptr<MetricsReporter> _reporter;
         AppearanceFn appearance_;
         const lfs::gpu_ops::FastRasterOps* _fast_ops = nullptr;
@@ -577,6 +668,7 @@ namespace lfs::training {
         const lfs::gpu_ops::GsplatRasterOps* _gsplat_ops = nullptr;
         lfs::gpu_ops::GsplatSaved* _gsplat_saved = nullptr;
         lfs::gpu_ops::GsplatSaved _gsplat_owned{};
+        BackgroundImageFn background_image_;
         std::optional<EvaluationMesh> _eval_mesh;
         std::shared_ptr<const lfs::io::MaskDirCache> _eval_mask_folder;
         std::optional<EvaluationPoints> _eval_points;

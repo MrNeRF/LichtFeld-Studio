@@ -1561,7 +1561,7 @@ namespace lfs::core {
             // we submitted, and a full cudaDeviceSynchronize was draining
             // unrelated GPU work (Vulkan compute, other CUDA streams), turning
             // sub-KB uploads into multi-ms calls during concurrent rendering.
-            if (!stream) {
+            if (!stream && internal::backend_ops_for(t).uploads_read_source_later()) {
                 internal::backend_ops_for(t).synchronize_stream(
                     internal::ExecContext{transfer_stream});
             }
@@ -1924,7 +1924,6 @@ namespace lfs::core {
         CONVERT_DTYPE_CUDA(float, int64_t, DataType::Float32, DataType::Int64)
         CONVERT_DTYPE_CUDA(int, int64_t, DataType::Int32, DataType::Int64)
 
-        // Keep the synchronous Int64 conversion ordered with its producer.
         if (dtype_ == DataType::Int64 && dtype == DataType::Int32) {
             auto result = internal::allocate_like(*this, shape_, DataType::Int32);
             if (numel() == 0)
@@ -1936,7 +1935,6 @@ namespace lfs::core {
                 internal::backend_ops_for(*this).convert_type(
                     internal::storage_ref(*this), internal::storage_ref(result),
                     numel(), internal::ExecContext{execution_stream});
-                internal::backend_ops_for(result).synchronize_stream(internal::ExecContext{execution_stream});
             } else {
                 const int64_t* src = ptr<int64_t>();
                 int* dst = result.ptr<int>();

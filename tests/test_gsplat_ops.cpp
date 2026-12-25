@@ -84,11 +84,11 @@ TEST_F(GsplatOpsTest, ForwardBackwardAndReleaseMatchDirectLaunchers) {
                                                          }};
                 (through_table ? ops.backward : training::gsplat_backward)(saved, image_grad, alpha_grad,
                                                                            gradients, densification, errors, edges, scores, share);
-                std::vector<gpu_ops::AdamSlot> expected{gpu_ops::AdamSlot::Means, gpu_ops::AdamSlot::Scaling,
-                                                        gpu_ops::AdamSlot::Rotation, gpu_ops::AdamSlot::Opacity};
+                std::vector<gpu_ops::AdamSlot> expected{gpu_ops::AdamSlot::Means, gpu_ops::AdamSlot::Rotation,
+                                                        gpu_ops::AdamSlot::Scaling, gpu_ops::AdamSlot::Opacity,
+                                                        gpu_ops::AdamSlot::Sh0};
                 if (bases > 1)
                     expected.push_back(gpu_ops::AdamSlot::ShN);
-                expected.push_back(gpu_ops::AdamSlot::Sh0);
                 EXPECT_EQ(gradient_tensors.requested, expected);
                 std::vector<Tensor> actual{image, alpha, gm, gs, gr, go, g0, gn, densification, scores, share};
                 if (depth.is_valid())
@@ -111,7 +111,7 @@ TEST_F(GsplatOpsTest, ForwardBackwardAndReleaseMatchDirectLaunchers) {
                   .code,
               gpu_ops::RasterResult::Code::Success);
     const auto before = image.clone();
-    const auto* first_intersections = training::cuda_gsplat_frame(table).isect_ids_ptr;
+    const auto* first_intersections = training::cuda_gsplat_frame(table).flatten_ids_ptr;
     ops.release(table);
     Tensor second_image, second_alpha, second_depth, second_normal;
     const auto other_background = Tensor::full({3}, .8f, Device::GPU);
@@ -121,7 +121,7 @@ TEST_F(GsplatOpsTest, ForwardBackwardAndReleaseMatchDirectLaunchers) {
               gpu_ops::RasterResult::Code::Success);
     EXPECT_NE(image.data_ptr(), second_image.data_ptr());
     EXPECT_NE(first_intersections,
-              training::cuda_gsplat_frame(direct).isect_ids_ptr);
+              training::cuda_gsplat_frame(direct).flatten_ids_ptr);
     expect_bytes(image, before);
     training::gsplat_release(direct);
     ops.release(table);

@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/image_io.hpp"
+#include "core/mask_sampling.hpp"
 #include "core/tensor_backend.hpp"
 #include "masked_image_fill.hpp"
 
@@ -32,7 +33,7 @@ namespace lfs::io {
 
         constexpr int radius = 16;
         constexpr std::int8_t no_row = INT8_MAX;
-        constexpr float high_band_cutoff = 250.5f / 255.0f;
+        constexpr float high_band_cutoff = lfs::core::kMaskSegmentKeepThreshold;
 
         struct KeepRule {
             bool invert = false;

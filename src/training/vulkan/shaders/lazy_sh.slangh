@@ -1,0 +1,270 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_LAZY_SH_SLANGH
+#define LFS_LAZY_SH_SLANGH
+// Lazy steps of the SH-rest coefficients: 8-bit moments in float4 slots, and values in one of three storages.
+#include "lazy_adam.slangh"
+#include "read_only.slangh"
+#include "sh_basis.slangh"
+
+// sqrt(g2) of each of the 256 codes of log s under the block's bounds, one computed by each lane.
+groupshared float rootOf[256];
+groupshared float2 shStored, shBounds; // bounds the Q16 values have, bounds in force
+groupshared uint valueOverflow[2];     // a flag, and the largest value that did not fit as float bits
+static const uint kRestMask = 1u << kRestSlot;
+
+// Q16 bounds around 0, whose centre code decodes to exactly 0.
+float2 valueBounds(float halfWidth) { return float2(-halfWidth, halfWidth * (32767.0f / 32768.0f)); }
+float valueHalfWidth(float2 bounds) { return max(abs(bounds.x), abs(bounds.y) * (32768.0f / 32767.0f)); }
+static const float kMinValueHalf = 0.25f;
+
+struct ShLayout {
+    uint format, rest, activeBases; // the storage as in shReadCell, stored and trained bands
+    uint slots() { return (rest * 3 + 3) / 4; }
+    uint active() { return (activeBases - 1) * 3; }
+};
+uint64_t momentRow(ShLayout sh, uint row) {
+    return adamGroup(kRestSlot).packed + shSlotStart(row, sh.slots()) * 8;
+}
+void requantizeShMoments(uint64_t moments, uint slots, float4 from, float4 to) {
+    for (uint k = 0; k < slots; ++k) {
+        Ptr<uint2, Access.ReadWrite> cells = (Ptr<uint2, Access.ReadWrite>)(moments + k * 256);
+        const uint2 words = cells[0];
+        cells[0] = uint2(requantized(words.x & 0xffff, from, to, 8) | (requantized(words.x >> 16, from, to, 8) << 16),
+                         requantized(words.y & 0xffff, from, to, 8) | (requantized(words.y >> 16, from, to, 8) << 16));
+    }
+}
+void requantizeShValues(ShLayout sh, uint row, float2 from, float2 to) {
+    const ShRow values = {shRowAddress(adamGroup(kRestSlot).parameter, sh.format, sh.rest, row), sh.format, from};
+    for (uint a = 0; a < adamGroup(kRestSlot).valueCells; ++a)
+        values.store(a, values.load(a), to);
+}
+void fillRoots(uint lane, float4 mm) { rootOf[lane] = inverseSqrtG2(mm.z + float(lane) * ((mm.w - mm.z) * (1.0f / 255.0f))); }
+// Bounds and roots of a block before its rows step; every lane calls this and finishSh.
+void prepareSh(ShLayout sh, uint block, uint row, bool valid, uint lane) {
+    if (lane == 0) {
+        valueOverflow[0] = valueOverflow[1] = 0;
+        shStored = shBounds = float2(0);
+        if (sh.format == 3) {
+            Ptr<float2, Access.ReadWrite> at = elementAt<float2>(adamGroup(kRestSlot).valueBounds, block);
+            shStored = shBounds = at[0];
+            if (shStored.y <= shStored.x + 1e-6f) {
+                shBounds = valueBounds(max(valueHalfWidth(shStored), kMinValueHalf));
+                at[0] = shBounds;
+            }
+        }
+    }
+    prepareBounds(kRestMask, block, lane);
+    if (valid && any(lazyStored[kRestSlot] != lazyBounds[kRestSlot]))
+        requantizeShMoments(momentRow(sh, row), sh.slots(), lazyStored[kRestSlot], lazyBounds[kRestSlot]);
+    if (valid && any(shStored != shBounds))
+        requantizeShValues(sh, row, shStored, shBounds);
+    fillRoots(lane, lazyBounds[kRestSlot]);
+    GroupMemoryBarrierWithGroupSync();
+}
+void finishSh(ShLayout sh, uint block, uint row, bool valid, uint lane) {
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0 && valueOverflow[0] != 0) {
+        shStored = valueBounds(max(valueHalfWidth(shBounds), max(roundedMul(roundedMul(asfloat(valueOverflow[1]), 32768.0f / 32767.0f), 1.25f), kMinValueHalf)));
+        elementAt<float2>(adamGroup(kRestSlot).valueBounds, block)[0] = shStored;
+    }
+    widenBounds(kRestMask, block, lane);
+    if (valid && momentOverflow[kRestSlot * 3] != 0)
+        requantizeShMoments(momentRow(sh, row), sh.slots(), lazyBounds[kRestSlot], lazyStored[kRestSlot]);
+    if (valid && valueOverflow[0] != 0)
+        requantizeShValues(sh, row, shBounds, shStored);
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Where a row's SH-rest gradient comes from. A step asks for every cell that trains, in order, and tells the value the
+// image was drawn with.
+interface IShGradient {
+    [mutating] float at(uint cell, uint channel, float value);
+};
+struct StoredShGradient : IShGradient {
+    uint64_t address; // the row's first cell
+    float load(uint cell) { return ((Ptr<float, Access.Read>)address)[shRowIndex(1, cell)]; }
+    [mutating] float at(uint cell, uint channel, float value) { return load(cell); }
+};
+// Rebuilt from the gradient of the colour and the unit viewing direction, one coefficient at a time. On the way it adds
+// up the gradient by that direction, so the values are read only once.
+struct ColourShGradient : IShGradient {
+    float3 colour, view, byView;
+    float4 term; // the current basis function and its derivative
+    [mutating] float at(uint cell, uint channel, float value) {
+        if (channel == 0)
+            term = shBasisSlope(cell / 3, view);
+        const float byColour = channel == 0 ? colour.x : channel == 1 ? colour.y : colour.z;
+        byView += term.yzw * (value * byColour);
+        return term.x * byColour;
+    }
+};
+ColourShGradient colourShGradient(float3 colour, float3 view) {
+    const ColourShGradient source = {colour, view, float3(0), float4(0)};
+    return source;
+}
+
+// One row of SH-rest under the block's bounds.
+struct LazyShRow {
+    uint64_t moments;
+    ShRow values;
+    float4 mm;
+    float step, bc2;
+    AdamHyper hyper;
+    uint active, stored; // cells that train, cells the value store has
+
+    // What the bounds make of a code and of a value: the span per code and the codes per span.
+    float uStep, valueStep, valueScale;
+    float2 codeScale;
+
+    float2 decode(uint pair, out float root) {
+        root = rootOf[pair >> 8];
+        const float g2 = root * root;
+        return float2(g2 == 0 ? 0 : fma(codeValue(pair & 0xff), uStep, mm.x) * (root + kMomentEps), g2);
+    }
+    uint encode(float2 us) {
+        const float2 at = clamp((us - mm.xz) * codeScale, 0.0f, 255.0f);
+        return nearestCode(at.x) | (nearestCode(at.y) << 8);
+    }
+    // The four cells of a float4 slot as the store holds them: Q16 or f16 codes, or the floats themselves.
+    uint4 slotCodes(uint slot) {
+        uint4 codes = uint4(0);
+        [unroll] for (uint c = 0; c < 4; ++c) {
+            const uint cell = slot * 4 + c, index = shRowIndex(values.format, cell);
+            if (cell < min(active, stored))
+                codes[c] = values.format == 1 ? ((Ptr<uint, Access.ReadWrite>)values.address)[index]
+                                              : uint(((Ptr<uint16_t, Access.ReadWrite>)values.address)[index]);
+        }
+        return codes;
+    }
+    float codedValue(uint code) {
+        return values.format == 3   ? fma(codeValue(code), valueStep, values.bounds.x)
+               : values.format == 2 ? f16tof32(code)
+                                    : asfloat(code);
+    }
+    // Stores a cell unless its code stays the same.
+    void storeCell(uint cell, float value, uint before) {
+        if (cell >= stored)
+            return;
+        if (values.format != 3) {
+            if (values.format == 1 ? asuint(value) != before : f32tof16(value) != before)
+                values.store(cell, value, values.bounds);
+            return;
+        }
+        const float at = (value - values.bounds.x) * valueScale;
+        if (at < 0 || at > 65535) {
+            uint previous;
+            InterlockedOr(valueOverflow[0], 1u, previous);
+            if (lazyFinite(value))
+                InterlockedMax(valueOverflow[1], asuint(abs(value)), previous);
+        }
+        const uint code = nearestCode(clamp(at, 0.0f, 65535.0f));
+        if (code != before)
+            ((Ptr<uint16_t, Access.ReadWrite>)values.address)[shRowIndex(3, cell)] = uint16_t(code);
+    }
+    // The step of a row that contributes, after `lazy` caught it up. `pull` is the gradient per value that draws a
+    // channel to 0. Returns the sum of the squared values the pull sees. The codes of the next slot are loaded before
+    // the step of this one, which hides most of the time that memory takes.
+    float contribute<G : IShGradient>(inout G source, float3 pull, LazyFactors lazy) {
+        float squares = 0;
+        uint2 nextWords = alignedLoad<uint2>(moments);
+        uint4 nextCodes = slotCodes(0);
+        uint channel = 0;
+        for (uint k = 0; k * 4 < active; ++k) {
+            const uint2 before = nextWords;
+            const uint4 codes = nextCodes;
+            if (k * 4 + 4 < active) {
+                nextWords = alignedLoad<uint2>(moments + (k + 1) * 256);
+                nextCodes = slotCodes(k + 1);
+            }
+            uint2 after = before;
+            [loop] for (uint c = 0; c < 4; ++c) {
+                const uint cell = k * 4 + c, shift = (c & 1) * 16;
+                if (cell >= active)
+                    break;
+                const float scale = channel == 0 ? pull.x : channel == 1 ? pull.y : pull.z;
+                const float from = cell < stored ? codedValue(codes[c]) : 0;
+                float g = source.at(cell, channel, from), value = from;
+                channel = channel == 2 ? 0 : channel + 1;
+                const uint pair = ((c < 2 ? before.x : before.y) >> shift) & 0xffff;
+                float root;
+                float2 mv = decode(pair, root);
+                if (mv.y == 0 && g == 0 && scale == 0)
+                    continue;
+                if (lazy.decay1 < 1 && (mv.y > 0 || scale * value != 0))
+                    coast(value, mv.x, mv.y, root, scale * value, value, lazy, step, bc2, hyper.eps, false);
+                squares += value * value;
+                g += scale * value;
+                const float m = fma(hyper.beta1, mv.x, (1 - hyper.beta1) * g);
+                const float v = fma(hyper.beta2, mv.y, roundedMul(roundedMul(1 - hyper.beta2, g), g));
+                const float newRoot = sqrt(max(v, 0.0f));
+                value = fma(-roundedMul(step, m), rcp(fma(newRoot, bc2, hyper.eps)), value);
+                const float2 us = float2(m * rcp(newRoot + kMomentEps), forwardSqrtG2(newRoot));
+                const float2 at = (us - mm.xz) * codeScale;
+                if (any(at < 0) || any(at > 255))
+                    noteOverflow(kRestSlot, us);
+                const uint coded = encode(us);
+                if (coded != pair) {
+                    const uint kept = 0xffff0000u >> shift;
+                    if (c < 2)
+                        after.x = (after.x & kept) | (coded << shift);
+                    else
+                        after.y = (after.y & kept) | (coded << shift);
+                }
+                storeCell(cell, value, codes[c]);
+            }
+            if (any(after != before))
+                alignedStore<uint2>(moments + k * 256, after);
+        }
+        return squares;
+    }
+    // Brings the row up to date after steps without a gradient. Bounds stay as they are.
+    void catchUp(float pull, LazyFactors lazy) {
+        for (uint k = 0; k * 4 < active; ++k) {
+            Ptr<uint2, Access.ReadWrite> cells = (Ptr<uint2, Access.ReadWrite>)(moments + k * 256);
+            const uint2 before = cells[0];
+            if (all((before & 0xff00ff00u) == 0) && pull <= 0)
+                continue;
+            uint2 after = before;
+            [unroll] for (uint c = 0; c < 4; ++c) {
+                const uint cell = k * 4 + c, shift = (c & 1) * 16;
+                if (cell >= active)
+                    break;
+                const uint pair = (before[c / 2] >> shift) & 0xffff;
+                if ((pair >> 8) == 0 && pull <= 0)
+                    continue;
+                float root;
+                float2 mv = decode(pair, root);
+                const float from = cell < stored ? values.load(cell) : 0;
+                float value = from;
+                if (mv.y == 0 && pull * value == 0)
+                    continue;
+                coast(value, mv.x, mv.y, root, pull * value, value, lazy, step, bc2, hyper.eps, false);
+                after[c / 2] = (after[c / 2] & ~(0xffffu << shift)) | (encode(encodeLazy(mv.x, mv.y)) << shift);
+                if (cell < stored && value != from)
+                    values.store(cell, value, values.bounds);
+            }
+            if (any(after != before))
+                cells[0] = after;
+        }
+    }
+};
+// The SH-rest row, or false when its masks keep it from stepping.
+bool lazyShRow(ShLayout sh, uint row, AdamHyper hyper, out LazyShRow result) {
+    const AdamGroup g = adamGroup(kRestSlot);
+    result.moments = momentRow(sh, row);
+    result.values.address = shRowAddress(g.parameter, sh.format, sh.rest, row);
+    result.values.format = sh.format;
+    result.values.bounds = shBounds;
+    result.mm = lazyBounds[kRestSlot];
+    result.uStep = (result.mm.y - result.mm.x) * (1.0f / 255.0f);
+    result.codeScale = 255.0f / max(float2(result.mm.y - result.mm.x, result.mm.w - result.mm.z), kMomentEps);
+    result.valueStep = (shBounds.y - shBounds.x) * (1.0f / 65535.0f);
+    result.valueScale = 65535.0f / max(shBounds.y - shBounds.x, 1e-15f);
+    result.bc2 = g.bc2;
+    result.hyper = hyper;
+    result.active = sh.active();
+    result.stored = sh.format == 3 ? g.valueCells : sh.slots() * 4;
+    return rowStep(g, row, result.step);
+}
+#endif

@@ -3,11 +3,9 @@ struct Parameters {
     uint64_t start, rotations, offsets, m, v, steps, poses, centre, grad_pose, grad_centre;
     int row, draw, first_draw, draw_count;
     float lr_rotation, lr_translation;
+    int centres; // rows of centre, one per draw or a single one for all
 };
-struct Push {
-    uint64_t parameters;
-};
-[[vk::push_constant]] Push push;
+[[vk::binding(0, 0)]] ConstantBuffer<Parameters, Std430DataLayout> parameters;
 float readAt(uint64_t p, int i) { return ((Ptr<float, Access.Read>)p)[i]; }
 void writeAt(uint64_t p, int i, float v) { ((Ptr<float, Access.ReadWrite>)p)[i] = v; }
 // Rotate the top three rows of a homogeneous pose or its gradient. The stored matrix maps draw to owner.
@@ -120,7 +118,7 @@ void offset_grad(float w2c0[16], float off[6], float g_w2c[16], float g_c[3], ou
 
 [numthreads(1, 1, 1)]
 void main() {
-    let p = ((Ptr<Parameters, Access.Read>)push.parameters)[0];
+    const Parameters p = parameters;
     float start[16], off[6], rot[9], matrix[16], centre_grad[3], owner_grad[16], gradient[6];
     for (int i = 0; i < 16; i++) {
         start[i] = readAt(p.start, 16 * p.row + i);
@@ -153,8 +151,9 @@ void main() {
     }
     float pose[16], centre[3];
     compose(start, off, pose, centre);
-    for (int i = 0; i < 3; i++)
-        writeAt(p.centre, i, centre[i]);
+    for (int row = 0; row < min(p.centres, max(p.draw_count, 1)); row++)
+        for (int i = 0; i < 3; i++)
+            writeAt(p.centre, 3 * row + i, centre[i]);
     for (int draw = 0; draw < p.draw_count; draw++) {
         for (int i = 0; i < 9; i++)
             rot[i] = readAt(p.rotations, 9 * (p.first_draw + draw) + i);

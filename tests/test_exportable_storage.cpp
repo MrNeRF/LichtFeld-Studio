@@ -409,7 +409,7 @@ TEST_F(SplatExportableStorageTest, TensorViewsValidAfterGrowViaRebind) {
 }
 
 TEST_F(SplatExportableStorageTest, GrowthCapacityHelper) {
-    EXPECT_EQ(SplatExportableStorage::growthCapacity(100), 150u);
+    EXPECT_EQ(SplatExportableStorage::growthCapacity(100), 125u);
     EXPECT_EQ(SplatExportableStorage::growthCapacity(100, 120), 120u);
     EXPECT_EQ(SplatExportableStorage::growthCapacity(100, 50), 50u);
     EXPECT_EQ(SplatExportableStorage::growthCapacity(0, 5'000'000), 1u);

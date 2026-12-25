@@ -301,7 +301,8 @@ namespace {
         // Full-image score accumulation uses float atomics; individual ops above
         // compare bytes with a single reduction block.
         EXPECT_NEAR(*actual, *reference, 1e-6f);
-        EXPECT_EQ(calls, (std::array<int, 4>{kernels::conv3x3_mma_available() ? 12 : 0, 6, 72, 15}));
+        // The target and the prediction go through the five stages one after the other.
+        EXPECT_EQ(calls, (std::array<int, 4>{kernels::conv3x3_mma_available() ? 12 : 0, 6, 72, 30}));
         auto tiled = nn::models::Lpips::load(path, Device::GPU, DataType::Float16,
                                              nn::models::InputScaling::Identity, 1);
         ASSERT_TRUE(tiled);

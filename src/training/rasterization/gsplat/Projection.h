@@ -11,6 +11,7 @@
 namespace gsplat_lfs {
 
     void launch_projection_ut_3dgs_fused_kernel(
+        Workspace& saved,
         // inputs
         const float* means,     // [N, 3]
         const float* quats,     // [N, 4]

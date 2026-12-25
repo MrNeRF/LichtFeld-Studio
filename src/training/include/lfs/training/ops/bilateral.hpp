@@ -33,6 +33,9 @@ namespace lfs::gpu_ops {
         void (*scale_moments)(Out moment1, Out moment2, float scale1, float scale2);
         void (*upload_slice)(Out host, Out device, size_t host_offset, size_t device_offset, size_t elements);
         void (*download_slice)(Out host, Out device, size_t host_offset, size_t device_offset, size_t elements);
+        // download_slice returns before the copy has finished, so the caller fences it. Otherwise it waits for the GPU,
+        // and a caller with other work reads back through core::TensorReadback instead.
+        bool async_download = false;
         // slice_forward may write output over rgb, and slice_backward grad_rgb over grad_output.
         bool in_place = false;
     };

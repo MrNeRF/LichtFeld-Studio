@@ -19,6 +19,10 @@ struct PointParameters {
     float4 cropMax;
     float4 voxelFocalOrtho;
     uint4 counts;
+    // Depth filter window, read only with flag 65536: NDC half extent (xy) and
+    // center (zw, y down), then the nearest and farthest view depth inside.
+    float4 viewWindow;
+    float4 viewDepthRange;
 };
 
 struct Parameters {
@@ -44,6 +48,10 @@ struct Parameters {
     float4 cropMax;
     float4 voxelFocalOrtho;
     uint4 counts;
+    // Depth filter window, read only with flag 65536: NDC half extent (xy) and
+    // center (zw, y down), then the nearest and farthest view depth inside.
+    float4 viewWindow;
+    float4 viewDepthRange;
 #endif
     uint2 extent;
     uint2 padding;
@@ -137,28 +145,42 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if (abs(clip.w) <= 1.0e-6 || ((flags & 8u) == 0u && -viewPosition.z < 1.0e-4))
         return rejectedPoint();
 
+    // The depth filter composes with the crop: outside points dim, or drop when culling.
+    bool dim = false;
+    if ((flags & 65536u) != 0u) {
+        const float viewDepth = -viewPosition.z;
+        const bool inside = all(abs(clip.xy / clip.w - POINT.viewWindow.zw) <= POINT.viewWindow.xy) &&
+                            viewDepth >= POINT.viewDepthRange.x && viewDepth <= POINT.viewDepthRange.y;
+        if (!inside && (flags & 131072u) != 0u)
+            return rejectedPoint();
+        dim = !inside;
+    }
+
     const float voxel = max(POINT.voxelFocalOrtho.x, 1.0e-5);
-    const float radiusPixels = max(1.0, ceil((flags & 8u) != 0u
+    const float radiusPixels = max(0.75, (flags & 8u) != 0u
         ? voxel * max(POINT.voxelFocalOrtho.z, 1.0e-5) * 0.5
-        : voxel * max(POINT.voxelFocalOrtho.y, 1.0) / max(-viewPosition.z, 1.0e-4)));
+        : voxel * max(POINT.voxelFocalOrtho.y, 1.0) / max(-viewPosition.z, 1.0e-4));
     const float maxSize = float(POINT.counts.w);
-    float diameter = clamp(2.0 * radiusPixels, 1.0, maxSize);
+    // At 1.5 px a disc covers a pixel center wherever it lands, so points never drop out.
+    float diameter = clamp(2.0 * radiusPixels, 1.5, maxSize);
 
     float3 color = saturate(loadFloat3(p.colors, source));
     if (desaturate) {
         const float gray = dot(color, float3(0.299, 0.587, 0.114));
         color = lerp(color, float3(gray), 0.75);
     }
-    const uint group = (flags & 32u) != 0u ? uint(p.selection[source]) : 0u;
-    const bool inPreview = (flags & 64u) != 0u && p.preview[source] != 0u;
+    if (dim)
+        color = float3(dot(color, float3(0.2126, 0.7152, 0.0722)) * 0.25);
+    const uint group = !dim && (flags & 32u) != 0u ? uint(p.selection[source]) : 0u;
+    const bool inPreview = !dim && (flags & 64u) != 0u && p.preview[source] != 0u;
     const bool highlight = (inPreview && group == 0u && (flags & 128u) != 0u) ||
                            (inPreview && group != 0u && (flags & 128u) == 0u);
     if (highlight) {
         color = lerp(color, p.palette[256].xyz, 0.9);
-        diameter = clamp(max(diameter + 2.0, diameter * 1.6), 1.0, maxSize);
+        diameter = clamp(max(diameter + 2.0, diameter * 1.6), 1.5, maxSize);
     } else if (group != 0u) {
         color = lerp(color, p.palette[group].xyz, 0.75);
-        diameter = clamp(max(diameter + 2.0, diameter * 1.35), 1.0, maxSize);
+        diameter = clamp(max(diameter + 2.0, diameter * 1.35), 1.5, maxSize);
     }
 
     // Requests use Vulkan Y-down clip and OpenGL depth. GpuKernelModule uses
@@ -175,7 +197,9 @@ PointVertex pointVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     return result;
 }
 
-float normalizedDepth(float depth, float lo, float hi) {
+float normalizedDepth(float depth, float lo, float hi, bool orthographic) {
+    if (orthographic)
+        return smoothstep(0.0, 1.0, saturate((depth - lo) / max(hi - lo, 1.0e-4)));
     lo = max(lo, 1.0e-4);
     hi = max(hi, lo + 1.0e-4);
     depth = clamp(depth, lo, hi);
@@ -209,7 +233,7 @@ float4 pointColorFragment(PointVertex input) : SV_Target0 {
         const float hi = POINT.cropMax.w <= POINT.cropMin.w + 1.0e-5
                              ? POINT.cropMin.w + 1.0
                              : POINT.cropMax.w;
-        const float t = 1.0 - normalizedDepth(input.viewDepth, POINT.cropMin.w, hi);
+        const float t = 1.0 - normalizedDepth(input.viewDepth, POINT.cropMin.w, hi, (POINT.counts.z & 8u) != 0u);
         color = (POINT.counts.z & 256u) != 0u ? float3(t) : depthPalette(t);
     }
     return float4(color, 1.0);

@@ -77,10 +77,10 @@ TEST(ViewportTest, DefaultCameraStartsAboveWorldYAxis) {
     EXPECT_GT(viewport.camera.t.y, 0.0f);
 }
 
-TEST(ViewportTest, PlyComparisonPanelLayoutKeepsMarginWithinCachedRects) {
+TEST(ViewportTest, NodeComparisonPanelLayoutKeepsMarginWithinCachedRects) {
     constexpr int width = 1000;
     constexpr float cached_split = 0.5f;
-    const auto layouts = lfs::vis::makePlyComparisonPanelLayouts(width, cached_split);
+    const auto layouts = lfs::vis::makeNodeComparisonPanelLayouts(width, cached_split);
 
     EXPECT_EQ(layouts[0].panel.x, 0);
     EXPECT_EQ(layouts[0].panel.width, 625);
@@ -92,9 +92,9 @@ TEST(ViewportTest, PlyComparisonPanelLayoutKeepsMarginWithinCachedRects) {
     EXPECT_NEAR(0.5f * layouts[0].texcoord_scale.x + layouts[0].texcoord_offset.x, 0.8f, 1e-6f);
     EXPECT_NEAR(0.5f * layouts[1].texcoord_scale.x + layouts[1].texcoord_offset.x, 0.2f, 1e-6f);
 
-    EXPECT_TRUE(lfs::vis::plyComparisonSplitterWithinMargin(width, cached_split, 0.6f));
-    EXPECT_TRUE(lfs::vis::plyComparisonSplitterWithinMargin(width, cached_split, 0.4f));
-    EXPECT_FALSE(lfs::vis::plyComparisonSplitterWithinMargin(width, cached_split, 0.7f));
+    EXPECT_TRUE(lfs::vis::nodeComparisonSplitterWithinMargin(width, cached_split, 0.6f));
+    EXPECT_TRUE(lfs::vis::nodeComparisonSplitterWithinMargin(width, cached_split, 0.4f));
+    EXPECT_FALSE(lfs::vis::nodeComparisonSplitterWithinMargin(width, cached_split, 0.7f));
     EXPECT_EQ(layouts[0].panel.width, 625);
     EXPECT_EQ(layouts[1].panel.width, 625);
 }
@@ -107,7 +107,7 @@ TEST(ViewportTest, SplitViewPixelCentersDoNotStretchWithPanelWidth) {
     constexpr int full_width = 1000;
     constexpr int screen_pixel = 550;
     for (const float cached_split : {0.5f, 0.7f}) {
-        const auto layouts = lfs::vis::makePlyComparisonPanelLayouts(full_width, cached_split);
+        const auto layouts = lfs::vis::makeNodeComparisonPanelLayouts(full_width, cached_split);
         for (const auto& layout : layouts) {
             if (screen_pixel < layout.panel.x ||
                 screen_pixel >= layout.panel.x + layout.panel.width)
@@ -125,7 +125,21 @@ TEST(ViewportTest, SplitViewPixelCentersDoNotStretchWithPanelWidth) {
     }
 }
 
-TEST(ViewportTest, PlyComparisonClippedRequestKeepsFullViewportCamera) {
+TEST(ViewportTest, OffAxisIntrinsicsReachTheSplatRequest) {
+    constexpr glm::ivec2 size{1000, 600};
+    Viewport viewport(size.x, size.y);
+    const lfs::rendering::CameraIntrinsics off_axis{900.0f, 900.0f, 512.0f, 291.0f};
+    lfs::vis::FrameContext ctx{.viewport = viewport, .settings = {}, .render_size = size};
+    EXPECT_FALSE(lfs::vis::buildViewportRenderRequest(ctx, size).frame_view.intrinsics_override);
+    ctx.intrinsics_override = off_axis;
+    const auto intrinsics = lfs::vis::buildViewportRenderRequest(ctx, size).frame_view.getCameraIntrinsics();
+    EXPECT_EQ(intrinsics.focal_x, off_axis.focal_x);
+    EXPECT_EQ(intrinsics.focal_y, off_axis.focal_y);
+    EXPECT_EQ(intrinsics.center_x, off_axis.center_x);
+    EXPECT_EQ(intrinsics.center_y, off_axis.center_y);
+}
+
+TEST(ViewportTest, NodeComparisonClippedRequestKeepsFullViewportCamera) {
     constexpr glm::ivec2 full_size{1000, 600};
     constexpr float split_position = 0.5f;
     Viewport viewport(full_size.x, full_size.y);
@@ -138,7 +152,7 @@ TEST(ViewportTest, PlyComparisonClippedRequestKeepsFullViewportCamera) {
     };
 
     const auto full_request = lfs::vis::buildViewportRenderRequest(ctx, full_size);
-    const auto layouts = lfs::vis::makePlyComparisonPanelLayouts(full_size.x, split_position);
+    const auto layouts = lfs::vis::makeNodeComparisonPanelLayouts(full_size.x, split_position);
     const auto& left_layout = layouts[0].panel;
     const auto clipped_request = lfs::vis::buildViewportRenderRequest(
         ctx,
@@ -417,8 +431,8 @@ TEST(ViewportTest, PanDraggingMovesProjectedContentWithCursorInVisualizerSpace) 
         lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
     ASSERT_TRUE(after.has_value());
 
-    EXPECT_GT(after->x, before->x);
-    EXPECT_LT(after->y, before->y);
+    EXPECT_NEAR(after->x - before->x, 12.0f, 1e-3f);
+    EXPECT_NEAR(after->y - before->y, -18.0f, 1e-3f);
 }
 
 TEST(ViewportTest, ClipSpaceMatrixProjectionMatchesVisualizerProjectionWhenYawed) {
@@ -746,4 +760,31 @@ TEST(ViewportTest, OrdinaryZoomMatchesPreviousMovementIncludingPivotCarry) {
             }
         }
     }
+}
+
+TEST(ViewportTest, PointerPanUsesSurfaceOrPivotPlaneIndependentOfSceneRadius) {
+    using lfs::rendering::DepthSample;
+    for (int height : {200, 1080, 2160})
+        for (float lens : {10.0f, 35.0f, 200.0f})
+            for (float radius : {0.0f, 0.05f, 50000.0f})
+                for (float depth : {0.1f, 5.0f, 5000.0f, lfs::rendering::DEFAULT_FAR_PLANE})
+                    for (const auto sample : {DepthSample::makeHit(depth), DepthSample::background(),
+                                              DepthSample::pendingSample(), DepthSample::unavailable()}) {
+                        Viewport view(2 * height, height);
+                        auto& c = view.camera;
+                        c.R = glm::mat3(1);
+                        c.t = glm::vec3(0);
+                        c.pivot = {1, 0, sample.hit() ? -0.5f : -depth};
+                        const auto pivot = c.pivot;
+                        c.setSceneExtent(radius);
+                        c.setPanProjection(height, lens);
+                        c.startPan({100, 80}, 0, sample);
+                        c.panDrag({120, 50}, 0.01f);
+                        const auto p = lfs::rendering::projectWorldPoint(
+                            c.R, c.t, view.windowSize, {0, 0, -depth}, lens);
+                        ASSERT_TRUE(p);
+                        EXPECT_NEAR(p->x - height, 12.0f, 1e-3f);
+                        EXPECT_NEAR(p->y - height * 0.5f, -18.0f, 1e-3f);
+                        EXPECT_LT(glm::length(c.pivot - c.t - pivot), 1e-4f);
+                    }
 }

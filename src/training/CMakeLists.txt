@@ -28,6 +28,7 @@ add_subdirectory(rasterization/gsplat)
 set(LFS_TRAINING_KERNEL_SOURCES
     kernels/loss_tensor_contract.cpp
     kernels/camera_loss_heatmap.cu
+    kernels/coarse_downsample.cu
     kernels/thin_structure.cu
     kernels/blob_seeding.cu
     kernels/gradient_residual.cu
@@ -59,7 +60,12 @@ set(LFS_TRAINING_KERNEL_SOURCES
     kernels/mask_preprocess.cu
     kernels/camera_pose.cu
     kernels/calibration_correction.cu
+    kernels/multiview.cu
+    kernels/background_sh.cu
+    kernels/camera_ray_cache.cu
+    kernels/temporal_motion.cu
 )
+include(kernels/lidar/sources.cmake)
 
 # Create CUDA kernels library
 add_library(lfs_training_kernels STATIC ${LFS_TRAINING_KERNEL_SOURCES})
@@ -68,6 +74,11 @@ target_include_directories(lfs_training_kernels
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/rasterization/include  # native_projection.cuh
+        ${CMAKE_CURRENT_SOURCE_DIR}/rasterization/fastgs/utils
 )
 
 target_link_libraries(lfs_training_kernels
@@ -120,11 +131,13 @@ set(TRAINING_NEW_SOURCES
     ops/mrnf_portable.cpp
     ops/structure.cpp
     ops/registry.cpp
+    ops/extensions.cpp
     ops/table_hip.cpp
     $<$<BOOL:${LFS_TENSOR_HIP}>:ops/extra_loss_hip.cpp>
     $<$<BOOL:${LFS_TENSOR_VULKAN}>:ops/table_vulkan.cpp>
     $<$<NOT:$<BOOL:${LFS_TENSOR_VULKAN}>>:ops/table_backend_unavailable.cpp>
     ops/requirements.cpp
+    rasterization/lens_domain.cpp
     ops/fast_services.cpp
     ops/gsplat_services.cpp
     losses/effective_rank_regularization.cpp
@@ -139,6 +152,7 @@ set(TRAINING_NEW_SOURCES
     strategies/mrnf.cpp
     strategies/mrnf_growth.cpp
     strategies/mrnf_retire.cpp
+    strategies/support_envelope.cpp
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
     strategies/improved_gs_plus.cpp
@@ -147,6 +161,11 @@ set(TRAINING_NEW_SOURCES
     components/ppisp.cpp
     components/ppisp_controller_pool.cpp
     components/calibration_correction.cpp
+    components/corner_wedges.cpp
+    components/lidar_priors.cpp
+    components/splat_shape.cpp
+    components/background_sh.cpp
+    components/capture_sessions.cpp
     components/camera_pose_refinement.cpp
     components/ppisp_file.cpp
     components/popspa_controller.cpp
@@ -162,12 +181,15 @@ set(TRAINING_NEW_SOURCES
         training_snapshot_service.cpp
         progress.cpp
         training_cropbox_mask.cpp
+        camera_outlier_detector.cpp
         trainer.cpp
         trainer_popspa.cpp
+        mask_images.cpp
         noise_infill.cpp
         normal_auto_generate.cpp
         vram_ledger.cpp
         perf_bench.cpp
+    session_colors.cpp
     training_setup.cpp
 )
 if(LFS_HAS_CUDA)
@@ -184,6 +206,7 @@ if(LFS_HAS_CUDA)
         ops/bilateral_cuda.cpp
         ops/training_image_cuda.cpp
         ops/ppisp_cuda.cpp
+        ops/appearance_cuda.cpp
         ops/mcmc_cuda.cpp
         ops/mrnf_cuda.cpp
         ops/morton_cuda.cpp
@@ -191,6 +214,10 @@ if(LFS_HAS_CUDA)
         ops/extra_loss_cuda.cpp
         ops/sh_cuda.cpp
         ops/refine_cuda.cpp
+        ops/extensions_cuda.cpp
+        ops/background_cuda.cpp
+        ops/lidar_cuda.cpp
+        ops/temporal_cuda.cpp
         rasterization/fast_rasterizer_cuda.cpp
         rasterization/gsplat_rasterizer_cuda.cpp
         rasterization/pop_scores_cuda.cpp
@@ -295,6 +322,7 @@ foreach(_blur_radius RANGE 1 5)
         DEFINES LFS_BLUR_RADIUS=${_blur_radius} RELAXED_MATH)
 endforeach()
 lfs_add_gpu_program(lfs_training mrnf_growth_program SOURCE ops/mrnf_growth.slang COMPUTE fold_view mean_view fold_need blend_peak covered_factor retire_key)
+include(ops/portable_programs.cmake)
 
 target_include_directories(lfs_training
     PUBLIC
@@ -324,7 +352,8 @@ target_link_libraries(lfs_training
         lfs_event_bridge        # Shared event bridge for cross-module singletons
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
     PRIVATE
-        lfs_preprocessing       # MoGe-2 normal auto-generate
+        lfs_video               # Input LUT of the dataset images
+        lfs_preprocessing       # DA3 depth and normal auto-generate
         lfs_python_utils
         lfs_rendering           # Mesh2Splat for mesh initialization
 )

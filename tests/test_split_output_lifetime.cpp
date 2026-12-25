@@ -1,7 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "rendering/passes/vulkan_viewport_pass.hpp"
+#include "rendering/point_cloud_vulkan_renderer.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "rendering/viewport_interop_service.hpp"
 #include "rendering/vksplat_viewport_renderer.hpp"
 #include "rendering/vulkan_view_render_state.hpp"
 #include "screen/screen_service.hpp"
@@ -102,6 +105,49 @@ namespace lfs::vis {
             renderer.ring_.reset();
         }
 
+        static void checkReleasedModelLeavesNoViewportImage() {
+            screen::ScreenService views;
+            RenderingManager manager{views};
+            const glm::ivec2 size{64, 48};
+            const auto tensor = std::make_shared<lfs::core::Tensor>(
+                lfs::core::Tensor::zeros({3, 48, 64}, lfs::core::Device::CPU));
+
+            // The state a presented model frame leaves behind, in a shown and in a hidden view.
+            const std::vector<ViewId> ids{manager.activeViewId(), manager.activeViewId() + 1};
+            for (const auto id : ids) {
+                auto& view = manager.viewState(id);
+                view.vulkan_viewport_image_ = tensor;
+                view.viewport_depth_image_ = tensor;
+                view.cached_split_right_image_ = tensor;
+                view.vulkan_viewport_image_generation_ = 7;
+                view.vulkan_viewport_image_size_ = size;
+                view.vulkan_viewport_image_alloc_size_ = size;
+                view.vulkan_viewport_coordinate_size_ = size;
+                view.viewport_artifact_service_.setLazyCapture([tensor] { return tensor; }, {}, size);
+                view.dirty_mask_.store(0);
+            }
+            const auto lifetime = manager.view_lifetime_epoch_;
+
+            manager.releaseSceneModelResources();
+
+            EXPECT_GT(manager.view_lifetime_epoch_, lifetime);
+            for (const auto id : ids) {
+                SCOPED_TRACE(id);
+                EXPECT_FALSE(manager.hasViewState(id));
+                // A cached frame returns these.
+                const auto& view = manager.viewState(id);
+                EXPECT_EQ(view.vulkan_viewport_image_, nullptr);
+                EXPECT_EQ(view.viewport_depth_image_, nullptr);
+                EXPECT_EQ(view.cached_split_right_image_, nullptr);
+                EXPECT_EQ(view.reference_state_, nullptr);
+                EXPECT_EQ(view.vulkan_viewport_image_size_, glm::ivec2(0));
+                EXPECT_EQ(view.vulkan_viewport_coordinate_size_, glm::ivec2(0));
+                EXPECT_FALSE(view.viewport_artifact_service_.hasLazyCapture());
+                EXPECT_EQ(view.viewport_artifact_service_.renderedSize(), glm::ivec2(0));
+                EXPECT_EQ(view.dirty_mask_.load(), DirtyFlag::ALL);
+            }
+        }
+
         // Catches GT compare showing another camera's ground truth beside the selected camera's render
         // while its own image loads, which reads as a misaligned frame.
         static void checkGTStandInIsSameCamera() {
@@ -131,6 +177,10 @@ TEST(SplitOutputLifetimeTest, RetainsLeftImageWhenRightPanelDefers) {
 
 TEST(SplitOutputLifetimeTest, RetainsRightImageWhenLeftPanelDefers) {
     lfs::vis::SplitOutputLifetimeTestAccess::checkRetainedPair(false);
+}
+
+TEST(SplitOutputLifetimeTest, ReleasingTheModelDropsEveryReferenceToItsViewportImage) {
+    lfs::vis::SplitOutputLifetimeTestAccess::checkReleasedModelLeavesNoViewportImage();
 }
 
 TEST(SplitOutputLifetimeTest, GTStandInWhileLoadingIsTheSameCamera) {

@@ -225,6 +225,7 @@ namespace {
 
     struct Reference {
         std::vector<double> image, alpha, dens_w, dens_e, edge, share;
+        std::vector<std::array<int, 4>> reach; // first and one past the last pixel that sees a splat, x then y
     };
 
     struct Maps {
@@ -248,6 +249,7 @@ namespace {
         std::vector<Proj> proj(n);
         Reference out;
         out.share.assign(n, 0);
+        out.reach.assign(n, {W, 0, H, 0});
         const auto& R = cam.R;
         const D3 origin{-(R[0] * cam.t[0] + R[3] * cam.t[1] + R[6] * cam.t[2]),
                         -(R[1] * cam.t[0] + R[4] * cam.t[1] + R[7] * cam.t[2]),
@@ -368,6 +370,8 @@ namespace {
                         const double alpha = std::min(0.999, sigmoid(s.opacities[g]) * std::exp(-0.5 * dot(gcrod, gcrod)));
                         if (alpha < 1.0 / 255)
                             continue;
+                        auto& reach = out.reach[g];
+                        reach = {std::min(reach[0], px), std::max(reach[1], px + 1), std::min(reach[2], py), std::max(reach[3], py + 1)};
                         const double next_T = T * (1 - alpha);
                         if (next_T <= 1e-4)
                             break;
@@ -714,15 +718,20 @@ namespace {
         const auto dens = host(densification);
         expect_near({dens.begin(), dens.begin() + n}, reference.dens_w, 2e-4, "densification weight");
         expect_near({dens.begin() + n, dens.end()}, reference.dens_e, 2e-4, "densification error");
-        // CUDA's RGB dual-pixel path sums each warp's edge score twice
-        // (reduce_field, then warpSum), which Vulkan keeps. Metal reports the
-        // single sum; MRNF normalizes the scores by their median either way.
-        const double edge_factor = GetParam() == GpuBackend::Vulkan ? 32.0 : 1.0;
-        std::vector<double> edge = reference.edge;
-        for (double& value : edge)
-            value *= edge_factor;
-        expect_near(host(edge_scores), edge, 2e-4 * edge_factor, "edge scores");
-        expect_near(host(share), reference.share, 2e-6, "screen share");
+        expect_near(host(edge_scores), reference.edge, 2e-4, "edge scores");
+        if (GetParam() == GpuBackend::Vulkan) {
+            // The boxes hold the centre of every pixel that sees a splat, with a few pixels to spare.
+            const auto shares = host(share);
+            for (size_t g = 0; g < n; ++g) {
+                const auto& r = reference.reach[g];
+                if (r[1] <= r[0])
+                    continue;
+                const double w = r[1] - r[0], h = r[3] - r[2];
+                EXPECT_GE(shares[g] + 1e-6, (w - 1) / kW * ((h - 1) / kH)) << "splat " << g;
+                EXPECT_LE(shares[g] - 1e-6, std::min<double>(kW, w + 4) / kW * (std::min<double>(kH, h + 4) / kH)) << "splat " << g;
+            }
+        } else
+            expect_near(host(share), reference.share, 2e-6, "screen share");
 
         // Central differences at the gaussians with the most blending weight.
         std::vector<size_t> ranked(n);

@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -28,6 +29,7 @@
 #include "py_animation.hpp"
 #include "py_apriltag.hpp"
 #include "py_cameras.hpp"
+#include "py_capture.hpp"
 #include "py_command.hpp"
 #include "py_diagnostics.hpp"
 #include "py_error.hpp"
@@ -51,6 +53,7 @@
 #include "py_selection.hpp"
 #include "py_shaders.hpp"
 #include "py_signals.hpp"
+#include "py_slam.hpp"
 #include "py_splat_data.hpp"
 #include "py_splat_simplify.hpp"
 #include "py_store.hpp"
@@ -93,11 +96,15 @@
 
 #include "config.h"
 #include "core/checkpoint_format.hpp"
+#include "core/file_extensions.hpp"
 #include "git_version.h"
 #include "input/input_controller.hpp"
 #include "python/runner.hpp"
+#include "rendering/coordinate_conventions.hpp"
+#include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "theme/theme.hpp"
+#include "training/components/temporal_capture.hpp"
 #if LFS_BUILD_TRAINER
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/strategies/istrategy.hpp"
@@ -114,6 +121,7 @@
 #include "visualizer/gui/async_task_manager.hpp"
 #include "visualizer/gui/gui_manager.hpp"
 #include "visualizer/gui/panel_registry.hpp"
+#include "visualizer/gui/sequencer_ui_manager.hpp"
 #include "visualizer/gui_capabilities.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operator/operator_registry.hpp"
@@ -121,6 +129,7 @@
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 #include "visualizer/window/graphics_context.hpp"
 #include "visualizer/window/window_manager.hpp"
 
@@ -595,17 +604,67 @@ namespace {
         std::optional<TrainingSnapshot> prev_snapshot_;
     };
 
-    nb::dict build_python_hook_payload(const HookContext& ctx) {
+    nb::dict build_python_hook_payload(const HookContext& ctx, [[maybe_unused]] const ControlHook hook) {
         nb::dict d;
+        bool paused = false;
+        int iterations = 0;
+#if LFS_BUILD_TRAINER
+        if (ctx.trainer) {
+            paused = ctx.trainer->is_paused();
+            iterations = ctx.trainer->get_total_iterations();
+            if (hook == ControlHook::PostStep) {
+                if (const auto sample = ctx.trainer->currentTemporalSample()) {
+                    nb::dict temporal;
+                    temporal["frame_index"] = sample->frame_index;
+                    temporal["frame_count"] = sample->frame_count;
+                    temporal["capture_seconds"] = sample->capture_seconds;
+                    d["temporal"] = std::move(temporal);
+                }
+            }
+        }
+#endif
         d["iter"] = ctx.iteration;
         d["iteration"] = ctx.iteration;
         d["loss"] = ctx.loss;
         d["num_splats"] = ctx.num_gaussians;
         d["num_gaussians"] = ctx.num_gaussians;
         d["is_refining"] = ctx.is_refining;
-        d["is_paused"] = ctx.trainer && ctx.trainer->is_paused();
-        d["iterations"] = ctx.trainer ? ctx.trainer->get_total_iterations() : 0;
+        d["is_paused"] = paused;
+        d["iterations"] = iterations;
         return d;
+    }
+
+    const char* save_type_name(const lfs::training::SaveType type) {
+        switch (type) {
+        case lfs::training::SaveType::Save: return "save";
+        case lfs::training::SaveType::Autosave: return "autosave";
+        case lfs::training::SaveType::Standalone: return "standalone";
+        case lfs::training::SaveType::Final: return "final";
+        case lfs::training::SaveType::Stopped: return "stopped";
+        case lfs::training::SaveType::Emergency: return "emergency";
+        }
+        return "save";
+    }
+
+    // The save hooks' own fields: which save, and on its end how the write went.
+    // `iteration`, `loss` and `num_splats` are those of the trained state the save holds.
+    void add_save_fields(nb::dict& payload, const ControlHook hook, const HookContext& ctx) {
+        const auto& save = *ctx.save;
+        payload["snapshot_id"] = save.snapshot_id;
+        payload["path"] = save.path;
+        payload["type"] = save_type_name(save.type);
+        if (hook != ControlHook::SaveEnd) {
+            return;
+        }
+        payload["ok"] = save.ok;
+        if (save.ok) {
+            payload["error"] = nb::none();
+        } else {
+            payload["error"] = save.error;
+        }
+        payload["generation"] = save.generation;
+        payload["bytes"] = save.bytes;
+        payload["seconds"] = save.seconds;
     }
 
     void invoke_python_dict_hook(const nb::object& callback, const ControlHook hook, const HookContext& ctx) {
@@ -613,7 +672,7 @@ namespace {
         HookInvocationGuard hook_guard(ctx);
         LOG_DEBUG("Python hook invoke hook={} iter={}", static_cast<int>(hook), ctx.iteration);
         try {
-            auto payload = build_python_hook_payload(ctx);
+            auto payload = build_python_hook_payload(ctx, hook);
             if (hook == ControlHook::TrainingEnd) {
                 switch (ctx.terminal_outcome) {
                 case lfs::training::TrainingOutcome::Completed: payload["terminal_state"] = "completed"; break;
@@ -622,10 +681,28 @@ namespace {
                 default: payload["terminal_state"] = "unknown"; break;
                 }
             }
+            if (hook == ControlHook::SaveStart || hook == ControlHook::SaveEnd) {
+                add_save_fields(payload, hook, ctx);
+            }
             callback(payload);
         } catch (const std::exception& e) {
             LOG_ERROR("Python hook threw: {}", e.what());
         }
+    }
+
+    // Registers `callback` for `hook`; it is called with the hook's payload dict.
+    std::size_t register_dict_hook(ControlHook hook, const SafePyCallback& callback) {
+        return ControlBoundary::instance().register_callback(hook, [callback, hook](const HookContext& ctx) {
+            invoke_python_dict_hook(*callback, hook, ctx);
+        });
+    }
+
+    // Hook registration helper
+    std::size_t register_hook(ControlHook hook, nb::callable cb) {
+        if (!cb)
+            return 0;
+        LOG_INFO("Python hook registered for hook {}", static_cast<int>(hook));
+        return register_dict_hook(hook, make_safe_py_callback(nb::cast<nb::object>(cb)));
     }
 
     class PyControlSession {
@@ -646,6 +723,10 @@ namespace {
         void on_pre_optimizer_step(nb::callable fn) { add(ControlHook::PreOptimizerStep, std::move(fn)); }
         void on_post_step(nb::callable fn) { add(ControlHook::PostStep, std::move(fn)); }
         void on_training_end(nb::callable fn) { add(ControlHook::TrainingEnd, std::move(fn)); }
+        // The save hooks take the payload dict, as their decorators do: positional values
+        // cannot say which save.
+        void on_save_start(nb::callable fn) { add_dict(ControlHook::SaveStart, std::move(fn)); }
+        void on_save_end(nb::callable fn) { add_dict(ControlHook::SaveEnd, std::move(fn)); }
 
     private:
         struct RegistrationHandle {
@@ -664,6 +745,14 @@ namespace {
 
             const auto id = ControlBoundary::instance().register_callback(hook, std::move(cb));
             registrations_.push_back({hook, id});
+            owned_callbacks_.push_back(std::move(callback));
+        }
+
+        // Holds its own reference, as add() does: unregistering drops the boundary's copy
+        // under its lock, which must not be the last one.
+        void add_dict(ControlHook hook, nb::callable fn) {
+            auto callback = make_safe_py_callback(std::move(fn));
+            registrations_.push_back({hook, register_dict_hook(hook, callback)});
             owned_callbacks_.push_back(std::move(callback));
         }
 
@@ -686,6 +775,8 @@ namespace {
         void on_pre_optimizer_step(nb::callable cb) { add_hook(ControlHook::PreOptimizerStep, cb); }
         void on_post_step(nb::callable cb) { add_hook(ControlHook::PostStep, cb); }
         void on_training_end(nb::callable cb) { add_hook(ControlHook::TrainingEnd, cb); }
+        void on_save_start(nb::callable cb) { add_hook(ControlHook::SaveStart, cb); }
+        void on_save_end(nb::callable cb) { add_hook(ControlHook::SaveEnd, cb); }
 
         void clear() {
             handler_ = lfs::event::ScopedHandler();
@@ -917,17 +1008,6 @@ namespace {
         }
     };
 
-    // Hook registration helper
-    std::size_t register_hook(ControlHook hook, nb::callable cb) {
-        if (!cb)
-            return 0;
-        const auto callback = make_safe_py_callback(nb::cast<nb::object>(cb));
-        LOG_INFO("Python hook registered for hook {}", static_cast<int>(hook));
-        return ControlBoundary::instance().register_callback(hook, [callback, hook](const HookContext& ctx) {
-            invoke_python_dict_hook(*callback, hook, ctx);
-        });
-    }
-
     // Get Scene from application context, trainer, or operation context
     lfs::core::Scene* get_scene_internal() {
         // Priority 1: Application scene (persistent, works from background threads)
@@ -1034,7 +1114,9 @@ NB_MODULE(lichtfeld, m) {
         .value("iteration_start", ControlHook::IterationStart)
         .value("pre_optimizer_step", ControlHook::PreOptimizerStep)
         .value("post_step", ControlHook::PostStep)
-        .value("training_end", ControlHook::TrainingEnd);
+        .value("training_end", ControlHook::TrainingEnd)
+        .value("save_start", ControlHook::SaveStart)
+        .value("save_end", ControlHook::SaveEnd);
 
     nb::class_<PyControlSession>(m, "ControlSession")
         .def(nb::init<>())
@@ -1043,6 +1125,10 @@ NB_MODULE(lichtfeld, m) {
         .def("on_pre_optimizer_step", &PyControlSession::on_pre_optimizer_step, "Register pre-optimizer callback")
         .def("on_post_step", &PyControlSession::on_post_step, "Register post-step callback")
         .def("on_training_end", &PyControlSession::on_training_end, "Register training end callback")
+        .def("on_save_start", &PyControlSession::on_save_start,
+             "Register a callback called for each project file the trainer saves, before that save's on_save_end; it receives the save's dict")
+        .def("on_save_end", &PyControlSession::on_save_end,
+             "Register a callback called once a project file is written, or failed; it receives the save's dict")
         .def("clear", &PyControlSession::clear, "Unregister all callbacks");
 
     nb::class_<PyScopedHandler>(m, "ScopedHandler")
@@ -1057,6 +1143,10 @@ NB_MODULE(lichtfeld, m) {
              "Register post-step callback")
         .def("on_training_end", &PyScopedHandler::on_training_end, nb::arg("callback"),
              "Register training end callback")
+        .def("on_save_start", &PyScopedHandler::on_save_start, nb::arg("callback"),
+             "Register save start callback")
+        .def("on_save_end", &PyScopedHandler::on_save_end, nb::arg("callback"),
+             "Register save end callback")
         .def("clear", &PyScopedHandler::clear, "Unregister all callbacks");
 
     // Context view class (caches snapshot on creation, call refresh() to update)
@@ -1849,7 +1939,7 @@ NB_MODULE(lichtfeld, m) {
             }
             auto info = viewer->projectGetInfo();
             return info && info->path.has_value() &&
-                   info->dataset_external_available &&
+                   info->dataset_external_available && info->dataset_embedding_supported &&
                    !info->embedded_dataset_complete;
         },
         "Return whether the active project can embed its external dataset");
@@ -2084,6 +2174,10 @@ NB_MODULE(lichtfeld, m) {
             lfs::python::unwrap(lfs::python::clear_application_scene());
         },
         "Remove all nodes from the scene");
+    m.def("_can_detach_training_motion", []() {
+        const auto* scene = lfs::python::get_scene_manager();
+        return !scene || scene->canDetachTrainingMotion();
+    });
     m.def(
         "switch_to_edit_mode", []() {
             nb::gil_scoped_release release;
@@ -2092,6 +2186,15 @@ NB_MODULE(lichtfeld, m) {
                 [] { lfs::core::events::cmd::SwitchToEditMode{}.emit(); });
         },
         "Switch from training to edit mode");
+
+    m.def("_can_open_capture_frame_as_dataset", [] {
+        const auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().canOpenCaptureFrameAsDataset();
+    });
+    m.def("_open_capture_frame_as_dataset", [] {
+        auto* gui = lfs::python::get_gui_manager();
+        return gui && gui->sequencerUI().openCaptureFrameAsDataset();
+    });
 
     m.def(
         "apple_reframe_available", [] {
@@ -2124,7 +2227,7 @@ NB_MODULE(lichtfeld, m) {
            bool stop_training,
            bool discard_changes,
            bool replace,
-           const std::string& images_folder) {
+           const std::string& images_folder, bool temporal_capture, bool preserve_view) {
             nb::gil_scoped_release release;
             lfs::core::events::cmd::LoadFile command{
                 .path = python_utf8_path(path),
@@ -2138,7 +2241,9 @@ NB_MODULE(lichtfeld, m) {
                 .stop_training = stop_training,
                 .discard_changes = discard_changes,
                 .replace = replace,
-                .images_folder = images_folder};
+                .images_folder = images_folder,
+                .temporal_capture = temporal_capture,
+                .preserve_view = preserve_view};
             emit_project_cmd_marshaled(
                 "python.load_file",
                 [command = std::move(command)] { command.emit(); });
@@ -2152,8 +2257,9 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("stop_training") = false,
         nb::arg("discard_changes") = false,
         nb::arg("replace") = false,
-        nb::arg("images_folder") = "",
-        "Load a file (PLY, checkpoint) or dataset into the scene.");
+        nb::arg("images_folder") = "", nb::arg("temporal_capture") = false, nb::arg("preserve_view") = false,
+        "Load a file (PLY, checkpoint) or dataset into the scene. "
+        "preserve_view applies to dataset imports.");
 
     m.def(
         "load_files",
@@ -2364,11 +2470,12 @@ NB_MODULE(lichtfeld, m) {
         "export_scene",
         [](int format, const std::string& path, const std::vector<std::string>& node_names, int sh_degree,
            bool rad_flip_y, bool rad_streamable, int spz_version, bool include_provenance,
-           bool apply_modifiers, int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+           bool apply_modifiers, int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
+           std::optional<double> output_fps, std::optional<double> motion_tolerance, std::optional<double> opacity_tolerance) {
             if (format >= 9 && format <= 12)
                 throw std::runtime_error("Use prepare_gallery_scene() to prepare a gallery upload.");
             lfs::python::invoke_export(format, path, node_names, sh_degree, rad_flip_y, rad_streamable,
-                                       spz_version, include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                                       spz_version, include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, {output_fps, motion_tolerance, opacity_tolerance});
         },
         nb::arg("format"), nb::arg("path"), nb::arg("node_names"), nb::arg("sh_degree"),
         nb::arg("rad_flip_y") = false,
@@ -2383,12 +2490,18 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("chunk_extent") = 16.0f,
         nb::arg("chunk_min_k") = 8,
         nb::arg("kmeans_iterations") = 10,
-        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB. "
+        nb::arg("output_fps") = nb::none(),
+        nb::arg("motion_tolerance") = nb::none(),
+        nb::arg("opacity_tolerance") = nb::none(),
+        "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG, 16=Voxel Schematic. "
         "For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. "
         "spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. "
         "include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. "
         "apply_modifiers (default true) exports the evaluated Node Editor result; false exports the stored payload. "
-        "Ignored for COLMAP and SPZ v3.");
+        "Ignored for COLMAP and SPZ v3. "
+        "output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. "
+        "motion_tolerance sets the maximum sampled position error in scene units. "
+        "opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.");
 
     m.def(
         "save_config_file",
@@ -2624,32 +2737,124 @@ NB_MODULE(lichtfeld, m) {
 
     m.def(
         "set_camera_training_enabled", [](const std::string& name, bool enabled) {
-            auto* scene = get_scene_internal();
-            if (!scene)
-                return;
-            if (auto* sm = lfs::python::get_scene_manager()) {
-                const auto* node = scene->getNode(name);
-                if (!node || node->training_enabled == enabled)
-                    return;
-
-                const auto before = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                scene->setCameraTrainingEnabled(name, enabled);
-                std::vector<lfs::vis::op::SceneGraphNodeMetadataDiff> diffs;
-                const auto after = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                if (!before.empty() && !after.empty()) {
-                    diffs.push_back(lfs::vis::op::SceneGraphNodeMetadataDiff{
-                        .before = before.front(),
-                        .after = after.front(),
-                    });
-                    lfs::vis::op::undoHistory().push(
-                        std::make_unique<lfs::vis::op::SceneGraphMetadataEntry>(
-                            *sm, "Set Camera Training", std::move(diffs)));
+            auto* const viewer = lfs::python::get_visualizer();
+            const auto apply = [name, enabled]() -> lfs::Status {
+                if (auto* const scene_manager = lfs::python::get_scene_manager()) {
+                    const auto camera_id = scene_manager->getScene().getNodeIdByName(name);
+                    auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                    if (!result)
+                        return lfs::Status::failure(std::move(result).error());
+                    return {};
                 }
-                return;
+                if (auto* const scene = get_scene_internal()) {
+                    scene->setCameraTrainingEnabled(name, enabled);
+                    return {};
+                }
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_selection_no_scene"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+
+            lfs::Status result;
+            if (!viewer || viewer->isOnViewerThread()) {
+                result = apply();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{
+                    .name = "python.set_camera_training_enabled",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                result = lfs::vis::post_guarded_and_wait<void>(
+                    *viewer, context, apply, python_viewer_shutdown_error());
             }
-            scene->setCameraTrainingEnabled(name, enabled);
+            lfs::python::unwrap(std::move(result));
         },
         nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name");
+
+    m.def(
+        "set_camera_training_flags", [](const std::vector<std::pair<std::string, bool>>& flags) {
+            if (flags.empty())
+                return;
+            auto* const viewer = lfs::python::get_visualizer();
+            const auto apply = [flags]() -> lfs::Status {
+                auto resolve_flags = [&flags](const lfs::core::Scene& scene) {
+                    std::vector<lfs::core::Scene::CameraTrainingFlag> resolved;
+                    resolved.reserve(flags.size());
+                    for (const auto& [name, enabled] : flags) {
+                        resolved.push_back({
+                            .camera_id = scene.getNodeIdByName(name),
+                            .enabled = enabled,
+                        });
+                    }
+                    return resolved;
+                };
+                if (auto* const scene_manager = lfs::python::get_scene_manager()) {
+                    const auto resolved = resolve_flags(scene_manager->getScene());
+                    auto result = scene_manager->setCameraTrainingFlagsWithHistory(resolved);
+                    if (!result)
+                        return lfs::Status::failure(std::move(result).error());
+                    return {};
+                }
+                if (auto* const scene = get_scene_internal()) {
+                    const auto resolved = resolve_flags(*scene);
+                    lfs::core::Scene::Transaction transaction(*scene);
+                    auto result = scene->setCameraTrainingFlags(resolved);
+                    if (!result) {
+                        auto code = lfs::ErrorCode::InvalidArgument;
+                        std::string message = LOC("scene.camera_training_invalid_camera");
+                        switch (result.error()) {
+                        case lfs::core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                            code = lfs::ErrorCode::InvalidArgument;
+                            message = LOC("scene.camera_training_duplicate_camera");
+                            break;
+                        case lfs::core::Scene::CameraTrainingMaskError::InvalidCamera:
+                            code = lfs::ErrorCode::NotFound;
+                            message = LOC("scene.camera_training_invalid_camera");
+                            break;
+                        case lfs::core::Scene::CameraTrainingMaskError::ExternalPreview:
+                            code = lfs::ErrorCode::FailedPrecondition;
+                            message = LOC("scene.camera_training_external_camera");
+                            break;
+                        }
+                        return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                            .code = code,
+                            .domain = lfs::ErrorDomain::Python,
+                            .user_message = std::move(message),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                    }
+                    return {};
+                }
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_selection_no_scene"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+
+            lfs::Status result;
+            if (!viewer || viewer->isOnViewerThread()) {
+                result = apply();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{
+                    .name = "python.set_camera_training_flags",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                result = lfs::vis::post_guarded_and_wait<void>(
+                    *viewer, context, apply, python_viewer_shutdown_error());
+            }
+            lfs::python::unwrap(std::move(result));
+        },
+        nb::arg("flags"), "Enable or disable multiple cameras for training in a single batch");
 
     m.def(
         "remove_disabled_cameras", [](const int camera_group_id) -> size_t {
@@ -2734,7 +2939,7 @@ NB_MODULE(lichtfeld, m) {
                 handle = *result;
             }
             if (!*handle)
-                throw std::runtime_error(lfs::format_for_developer(handle->error()));
+                throw lfs::Exception(std::move(handle->error()));
             nb::dict result;
             result["job_id"] = "camera.selection";
             result["handle"] = handle->value().id;
@@ -2808,14 +3013,19 @@ NB_MODULE(lichtfeld, m) {
         "Request cancellation. Returns true only when a running job accepted the request.");
 
     m.def(
-        "remove_node", [](const std::string& name, bool keep_children) {
-            if (auto* scene = get_scene_internal()) {
-                if (const auto* node = scene->getNode(name)) {
-                    lfs::core::events::cmd::RemoveNodeById{.node_id = node->id, .keep_children = keep_children}.emit();
-                    return;
+        "remove_node", [](std::string name, bool keep_children) {
+            if (lfs::event::DetachedScope::active())
+                return;
+            nb::gil_scoped_release release;
+            emit_project_cmd_marshaled("python.remove_node", [name = std::move(name), keep_children] {
+                if (auto* scene = get_scene_internal()) {
+                    if (const auto* node = scene->getNode(name)) {
+                        lfs::core::events::cmd::RemoveNodeById{.node_id = node->id, .keep_children = keep_children}.emit();
+                        return;
+                    }
                 }
-            }
-            lfs::core::events::cmd::RemovePLY{.name = name, .keep_children = keep_children}.emit();
+                lfs::core::events::cmd::RemovePLY{.name = name, .keep_children = keep_children}.emit();
+            });
         },
         nb::arg("name"), nb::arg("keep_children") = false, "Remove a scene node by name");
 
@@ -3053,6 +3263,15 @@ NB_MODULE(lichtfeld, m) {
             return std::nullopt;
         },
         nb::arg("name"), "Get original source path for a node if available");
+
+    m.def(
+        "get_colmap_export_info", []() -> std::optional<std::tuple<std::string, std::string>> {
+            const auto* sm = lfs::python::get_scene_manager();
+            if (const auto source = sm ? sm->getColmapExportSource() : std::nullopt)
+                return std::make_tuple(source->from_scene ? std::string{} : lfs::core::path_to_utf8(source->folder), source->binary ? "bin" : "txt");
+            return std::nullopt;
+        },
+        "Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.");
 
     m.def(
         "get_colmap_sparse_source_path", []() -> std::optional<std::string> {
@@ -3705,15 +3924,6 @@ NB_MODULE(lichtfeld, m) {
             if (!rm)
                 return;
 
-            float viewport_height = 0.0f;
-            float distance_to_pivot = 0.0f;
-            if (const auto view = lfs::vis::get_current_view_info(); view.has_value()) {
-                viewport_height = static_cast<float>(view->height);
-                const glm::vec3 eye(view->translation[0], view->translation[1], view->translation[2]);
-                const glm::vec3 pivot(view->pivot[0], view->pivot[1], view->pivot[2]);
-                distance_to_pivot = glm::length(pivot - eye);
-            }
-
             const auto orthographic_state = [rm] {
                 const auto& settings = rm->getSettings();
                 return std::tuple{settings.orthographic, settings.equirectangular,
@@ -3721,8 +3931,10 @@ NB_MODULE(lichtfeld, m) {
             };
             const auto before = orthographic_state();
             if (extent_world) {
-                const float scale = static_cast<float>(viewport_height / *extent_world);
-                if (!std::isfinite(scale) || scale <= 0.0f)
+                const auto view = lfs::vis::get_current_view_info();
+                // The same validity every projection consumer applies to a stored scale.
+                const float scale = view ? static_cast<float>(view->height / *extent_world) : 0.0f;
+                if (!lfs::rendering::isValidOrthoScale(scale))
                     throw nb::value_error("Open a viewport with a representable orthographic extent");
                 auto settings = rm->getSettings();
                 settings.orthographic = true;
@@ -3730,9 +3942,10 @@ NB_MODULE(lichtfeld, m) {
                 settings.ortho_scale = scale;
                 rm->updateSettings(settings, lfs::vis::DirtyFlag::ALL);
                 lfs::vis::apply_set_ortho_scale(std::nullopt);
-            } else {
-                rm->setOrthographic(ortho, viewport_height, distance_to_pivot);
-                lfs::vis::apply_set_ortho_scale(std::nullopt);
+            } else if (auto* const viewer = dynamic_cast<lfs::vis::VisualizerImpl*>(lfs::python::get_visualizer())) {
+                // The GUI toggle's path: the switch keeps the framing of the pivot plane in
+                // both directions, per panel.
+                rm->setOrthographic(ortho, viewer->getViewport());
             }
             markViewSettingIfChanged(before, orthographic_state());
         },
@@ -3774,6 +3987,20 @@ NB_MODULE(lichtfeld, m) {
         },
         nb::arg("callback"), "Decorator for training end handler");
 
+    m.def(
+        "on_save_start", [](nb::callable cb) {
+            register_hook(ControlHook::SaveStart, cb);
+            return cb;
+        },
+        nb::arg("callback"), "Decorator for a handler called for each project file the trainer saves, before that save's on_save_end");
+
+    m.def(
+        "on_save_end", [](nb::callable cb) {
+            register_hook(ControlHook::SaveEnd, cb);
+            return cb;
+        },
+        nb::arg("callback"), "Decorator for a handler called once a project file is written, or failed");
+
     m.def("_clear_training_hooks", []() { ControlBoundary::instance().clear_all(); });
     nb::module_::import_("atexit").attr("register")(m.attr("_clear_training_hooks"));
 
@@ -3813,6 +4040,12 @@ NB_MODULE(lichtfeld, m) {
 
     auto mesh_module = m.def_submodule("mesh", "Mesh operations and OpenMesh bindings");
     lfs::python::register_mesh(mesh_module);
+
+    auto slam_module = m.def_submodule("slam", "Native calibrated camera tracking");
+    lfs::python::register_slam(slam_module);
+
+    auto capture_module = m.def_submodule("capture", "Unified capture source, range, and SAM 2 range masking");
+    lfs::python::register_capture(capture_module);
 
     // Scene submodule
     auto scene_module = m.def_submodule("scene", "Scene graph API");
@@ -4009,6 +4242,26 @@ NB_MODULE(lichtfeld, m) {
         },
         nb::arg("path"),
         "Open a dataset or file in the application");
+
+    m.def(
+        "sample_training_preview_pose", []() -> std::tuple<lfs::python::PyTensor, lfs::python::PyTensor, lfs::python::PyTensor> {
+#if LFS_BUILD_TRAINER
+            auto* trainer = g_active_hook_snapshot.has_value() ? g_current_trainer : nullptr;
+            const auto frame = trainer ? trainer->currentTemporalSample() : std::nullopt;
+            if (!frame)
+                throw std::runtime_error("A temporal training hook is required to sample the preview pose");
+            auto& strategy = trainer->get_strategy_mutable();
+            auto* temporal = dynamic_cast<lfs::training::ITemporalTrainingStrategy*>(&strategy);
+            if (!temporal || !temporal->temporal_motion())
+                throw std::runtime_error("The trainer has no temporal motion");
+            auto pose = temporal->temporal_motion()->preview_pose(strategy.get_model(), frame->capture_seconds);
+            return std::make_tuple(lfs::python::PyTensor(std::move(pose.means)), lfs::python::PyTensor(std::move(pose.rotations)),
+                                   lfs::python::PyTensor(std::move(pose.logits)));
+#else
+            throw std::runtime_error("Training is not included in this build");
+#endif
+        },
+        "Sample positions, rotations and opacity logits for the current temporal training hook.");
 
     // Get scene function - works in both headless (during hooks) and GUI mode
     m.def(
@@ -4431,6 +4684,50 @@ Example:
         nb::arg("path"), nb::arg("images_path") = nb::none(),
         "Detect dataset information from a directory path; images_path replaces the detected images folder");
     m.def(
+        "_probe_temporal_capture",
+        [](const std::string& path) -> std::optional<nb::dict> {
+            using Capture = lfs::Result<std::vector<lfs::training::TemporalCaptureFrame>>;
+            auto manifest = python_utf8_path(path);
+            const auto frames = [&]() -> std::optional<Capture> {
+                nb::gil_scoped_release release;
+                if (lfs::io::safe_is_directory(manifest)) {
+                    auto source = lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(manifest);
+                    if (!source)
+                        return std::nullopt;
+                    manifest = std::move(*source);
+                } else if (!lfs::core::has_extension(manifest, ".json") ||
+                           !lfs::io::safe_is_regular_file(manifest)) {
+                    return std::nullopt;
+                }
+                return lfs::training::read_temporal_capture(manifest, manifest.parent_path());
+            }();
+            if (!frames)
+                return std::nullopt;
+            if (!*frames) {
+                if (lfs::training::is_synchronized_colmap_capture_manifest(manifest))
+                    throw nb::value_error(lfs::format_for_developer(frames->error()).c_str());
+                return std::nullopt;
+            }
+
+            nb::dict summary;
+            summary["manifest"] = lfs::core::path_to_utf8(manifest);
+            summary["frame_count"] = (*frames)->size();
+            summary["first_seconds"] = (*frames)->front().seconds;
+            summary["last_seconds"] = (*frames)->back().seconds;
+            return summary;
+        },
+        nb::arg("path"));
+
+    m.def(
+        "_has_temporal_capture_manifest",
+        [](const std::string& path) {
+            const auto directory = python_utf8_path(path);
+            nb::gil_scoped_release release;
+            return lfs::vis::gui::SequencerUIManager::datasetCaptureManifest(directory).has_value();
+        },
+        nb::arg("path"));
+
+    m.def(
         "is_dataset_path",
         [](const std::string& path) {
             const auto native_path = python_utf8_path(path);
@@ -4506,6 +4803,7 @@ Example:
         // Hook decorators
         "on_training_start", "on_iteration_start",
         "on_post_step", "on_pre_optimizer_step", "on_training_end",
+        "on_save_start", "on_save_end",
         // Mesh-to-splat conversion
         "mesh_to_splat", "is_mesh2splat_active",
         "get_mesh2splat_progress", "get_mesh2splat_stage", "get_mesh2splat_error",

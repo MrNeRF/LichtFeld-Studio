@@ -3,11 +3,15 @@
 
 set(LFS_NN_CUDA_SOURCES
     gemm.cu
+    gemm_fp16_aligned_128x128.cu
+    gemm_fp16_aligned_128x64.cu
+    gemm_fp16_wmma.cu
     attention.cu
     conv.cu
     conv3x3_mma.cu
     lpips_kernels.cu
     dense_match_kernels.cu
+    llmdet_kernels.cu
     elementwise.cu
 )
 

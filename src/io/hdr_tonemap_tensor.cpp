@@ -976,8 +976,9 @@ namespace lfs::io {
     bool HdrTensorRenderer::tonemapToSdrRgba(const media::DecodedVideoFrame* frame,
                                              const HdrFormat format, const int width, const int height,
                                              const int rotation, std::vector<unsigned char>& output,
-                                             std::string& error) {
-        return impl_->tonemap(frame, format, width, height, rotation, output, error, nullptr, true, true);
+                                             std::string& error, const HdrPreviewMode mode) {
+        return impl_->tonemap(frame, format, width, height, rotation, output, error, nullptr, true,
+                              mode != HdrPreviewMode::Scrub);
     }
 
     void HdrTensorRenderer::reset() { impl_->reset(); }

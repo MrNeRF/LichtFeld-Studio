@@ -7,13 +7,15 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "helper_math.h"
+#include "lfs/training/fastgs_phase_memory.hpp"
 #include "rasterization_config.h"
 #include "utils.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
-#include <cub/cub.cuh>
 #include <cuda_fp16.h>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -48,6 +50,7 @@ namespace fast_lfs::rasterization {
         std::uint64_t value;
     };
 
+#ifdef __CUDACC__
     __device__ __forceinline__ void report_fastgs_status(
         FastGSForwardStatus* __restrict__ status,
         const unsigned int flag,
@@ -73,6 +76,7 @@ namespace fast_lfs::rasterization {
             status->value = value;
         }
     }
+#endif
 
     inline std::string describe_fastgs_status_flags(unsigned int flags) {
         std::string result;
@@ -273,40 +277,64 @@ namespace fast_lfs::rasterization {
         void begin_phase(Phase phase, size_t minimum_bytes) {
             LFS_ASSERT_MSG(phase != Phase::Forward || !started_,
                            "FastGS forward phase may only be begun once");
-            if (started_ && minimum_bytes > std::numeric_limits<size_t>::max() - retained_bytes_)
-                throw std::overflow_error("FastGS phase slice size overflow");
-            const size_t requested = align_size(
-                started_ ? retained_bytes_ + minimum_bytes : minimum_bytes);
+            const size_t min_aligned = align_size(minimum_bytes);
             if (!started_) {
-                base_ = requested > 0 ? backing_(requested) : nullptr;
-                if (requested > 0 && !base_)
+                base_ = min_aligned > 0 ? backing_(min_aligned) : nullptr;
+                if (min_aligned > 0 && !base_)
                     throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate FastGS phase slice");
-                capacity_ = requested;
-                retained_bytes_ = 0;
+                capacity_ = min_aligned;
+                retained_begin_ = 0;
+                retained_end_ = 0;
+                front_cursor_ = 0;
+                tail_cursor_ = 0;
                 started_ = true;
+                observe(phase, capacity_);
             } else {
-                if (requested > capacity_) {
-                    char* extension = backing_(requested - capacity_);
-                    if (!extension)
-                        throw std::runtime_error("OUT_OF_MEMORY: FastGS phase slice extension was not contiguous");
-                    if (base_ == nullptr) {
-                        base_ = extension;
-                    } else if (extension != base_ + capacity_) {
-                        throw std::runtime_error("OUT_OF_MEMORY: FastGS phase slice extension was not contiguous");
-                    }
-                    capacity_ = requested;
+                const size_t front_cap = retained_begin_;
+                const size_t tail_cap = capacity_ > retained_end_ ? capacity_ - retained_end_ : 0;
+                if (min_aligned > front_cap && min_aligned > tail_cap) {
+                    if (min_aligned > std::numeric_limits<size_t>::max() - retained_end_)
+                        throw std::overflow_error("FastGS phase slice size overflow");
+                    const size_t requested = align_size(retained_end_ + min_aligned);
+                    extend_capacity(requested);
                 }
-                if (poison_ && capacity_ > retained_bytes_) {
-                    // 0xff is a quiet NaN for IEEE float/float2/float3/float4
-                    // storage and is cheap to enqueue on the frame stream.
-                    LFS_CUDA_CHECK_MSG(
-                        cudaMemsetAsync(base_ + retained_bytes_, 0xff,
-                                        capacity_ - retained_bytes_, stream_),
-                        "cudaMemsetAsync(FastGS phase poison)");
-                }
+                poison_free_regions();
+                observe(phase, min_aligned);
+                front_cursor_ = 0;
+                tail_cursor_ = retained_end_;
             }
             phase_ = phase;
-            cursor_ = retained_bytes_;
+        }
+
+        void begin_phase_for_allocations(Phase phase, std::initializer_list<size_t> sizes) {
+            LFS_ASSERT_MSG(started_ && phase != Phase::Forward,
+                           "FastGS multi-allocation phase requires a started non-forward phase");
+            size_t sim_front = 0;
+            size_t sim_tail = retained_end_;
+            size_t total_scratch = 0;
+            for (const size_t raw_size : sizes) {
+                if (raw_size == 0)
+                    continue;
+                const size_t aligned = align_allocation_size(raw_size);
+                if (aligned <= retained_begin_ - sim_front) {
+                    sim_front += aligned;
+                } else {
+                    if (sim_tail > std::numeric_limits<size_t>::max() - aligned)
+                        throw std::overflow_error("FastGS phase slice size overflow");
+                    sim_tail += aligned;
+                }
+                if (total_scratch > std::numeric_limits<size_t>::max() - aligned)
+                    throw std::overflow_error("FastGS phase slice size overflow");
+                total_scratch += aligned;
+            }
+            if (sim_tail > capacity_) {
+                extend_capacity(align_size(sim_tail));
+            }
+            poison_free_regions();
+            observe(phase, total_scratch);
+            phase_ = phase;
+            front_cursor_ = 0;
+            tail_cursor_ = retained_end_;
         }
 
         std::function<char*(size_t)> allocator(Phase expected_phase) {
@@ -315,27 +343,88 @@ namespace fast_lfs::rasterization {
             };
         }
 
+        [[nodiscard]] size_t available_phase_bytes() const noexcept {
+            const size_t tail_free = capacity_ > tail_cursor_ ? capacity_ - tail_cursor_ : 0;
+            if (phase_ == Phase::Forward) {
+                return tail_free;
+            }
+            const size_t front_free = retained_begin_ > front_cursor_ ? retained_begin_ - front_cursor_ : 0;
+            return std::max(front_free, tail_free);
+        }
+
+        void account_primitive(size_t bytes) {
+            const auto aligned = align_size(bytes);
+            if (aligned > std::numeric_limits<size_t>::max() - memory_.persistent_primitive_bytes)
+                throw std::overflow_error("FastGS persistent storage overflow");
+            memory_.persistent_primitive_bytes += aligned;
+        }
+
+        [[nodiscard]] auto memory() const noexcept { return memory_; }
+
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
                                  "FastGS retained prefix requires the forward phase");
+            if (size == 0) {
+                retained_begin_ = 0;
+                retained_end_ = 0;
+                front_cursor_ = 0;
+                tail_cursor_ = 0;
+                memory_.retained_prefix_bytes = 0;
+                return base_;
+            }
             const size_t aligned = align_allocation_size(size);
-            LFS_ASSERT_MSG(aligned <= cursor_, "FastGS retained prefix exceeds the phase high-water");
-            if (size > 0 && source != base_) {
+            LFS_ASSERT_MSG(aligned <= tail_cursor_, "FastGS retained prefix exceeds the phase high-water");
+            if (source != base_) {
+                const auto base_address = reinterpret_cast<std::uintptr_t>(base_);
                 const auto source_address = reinterpret_cast<std::uintptr_t>(source);
-                const auto destination_address = reinterpret_cast<std::uintptr_t>(base_);
-                LFS_ASSERT_MSG(source_address >= destination_address &&
-                                   source_address - destination_address >= size,
+                LFS_ASSERT_MSG(source_address >= base_address &&
+                                   source_address - base_address >= size,
                                "FastGS retained prefix overlaps its source");
                 LFS_CUDA_CHECK_MSG(
                     cudaMemcpyAsync(base_, source, size, cudaMemcpyDeviceToDevice, stream_),
                     "cudaMemcpyAsync(FastGS retained sorted indices)");
             }
-            retained_bytes_ = aligned;
-            cursor_ = aligned;
+            retained_begin_ = 0;
+            retained_end_ = aligned;
+            front_cursor_ = 0;
+            tail_cursor_ = aligned;
+            memory_.retained_prefix_bytes = aligned;
             return base_;
         }
 
     private:
+        void extend_capacity(const size_t requested) {
+            if (requested <= capacity_)
+                return;
+            char* extension = backing_(requested - capacity_);
+            if (!extension)
+                throw std::runtime_error("OUT_OF_MEMORY: FastGS phase slice extension was not contiguous");
+            if (base_ == nullptr) {
+                base_ = extension;
+            } else if (extension != base_ + capacity_) {
+                throw std::runtime_error("OUT_OF_MEMORY: FastGS phase slice extension was not contiguous");
+            }
+            capacity_ = requested;
+        }
+
+        void poison_free_regions() {
+            if (!poison_ || base_ == nullptr)
+                return;
+            // 0xff is a quiet NaN for IEEE float/float2/float3/float4
+            // storage and is cheap to enqueue on the frame stream.
+            if (retained_begin_ > 0) {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(base_, 0xff, retained_begin_, stream_),
+                    "cudaMemsetAsync(FastGS phase poison front)");
+            }
+            if (capacity_ > retained_end_) {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(base_ + retained_end_, 0xff,
+                                    capacity_ - retained_end_, stream_),
+                    "cudaMemsetAsync(FastGS phase poison tail)");
+            }
+        }
+
         static size_t align_size(size_t size) {
             constexpr size_t alignment = 256;
             if (size > std::numeric_limits<size_t>::max() - alignment + 1)
@@ -349,10 +438,16 @@ namespace fast_lfs::rasterization {
             if (size == 0)
                 return nullptr;
             const size_t aligned = align_allocation_size(size);
-            if (cursor_ > capacity_ || aligned > capacity_ - cursor_) {
-                if (cursor_ > std::numeric_limits<size_t>::max() - aligned)
+            if (expected_phase != Phase::Forward && aligned <= retained_begin_ - front_cursor_) {
+                char* result = base_ + front_cursor_;
+                front_cursor_ += aligned;
+                observe(expected_phase, front_cursor_ + (tail_cursor_ - retained_end_));
+                return result;
+            }
+            if (tail_cursor_ > capacity_ || aligned > capacity_ - tail_cursor_) {
+                if (tail_cursor_ > std::numeric_limits<size_t>::max() - aligned)
                     throw std::overflow_error("FastGS phase allocation size overflow");
-                const size_t required_capacity = align_size(cursor_ + aligned);
+                const size_t required_capacity = align_size(tail_cursor_ + aligned);
                 const size_t extension_bytes = required_capacity > capacity_
                                                    ? required_capacity - capacity_
                                                    : 0;
@@ -368,8 +463,11 @@ namespace fast_lfs::rasterization {
                 }
                 capacity_ = required_capacity;
             }
-            char* result = base_ + cursor_;
-            cursor_ += aligned;
+            char* result = base_ + tail_cursor_;
+            tail_cursor_ += aligned;
+            observe(expected_phase, expected_phase == Phase::Forward
+                                        ? tail_cursor_
+                                        : front_cursor_ + (tail_cursor_ - retained_end_));
             return result;
         }
 
@@ -389,45 +487,20 @@ namespace fast_lfs::rasterization {
         cudaStream_t stream_ = nullptr;
         char* base_ = nullptr;
         size_t capacity_ = 0;
-        size_t cursor_ = 0;
-        size_t retained_bytes_ = 0;
+        size_t retained_begin_ = 0;
+        size_t retained_end_ = 0;
+        size_t front_cursor_ = 0;
+        size_t tail_cursor_ = 0;
+        lfs::training::FastGSPhaseMemory memory_;
+        void observe(Phase phase, size_t bytes) {
+            auto& peak = phase == Phase::Forward ? memory_.forward_scratch_bytes
+                         : phase == Phase::Loss  ? memory_.loss_scratch_bytes
+                                                 : memory_.backward_scratch_bytes;
+            peak = std::max(peak, bytes);
+        }
         Phase phase_ = Phase::Forward;
         bool started_ = false;
         bool poison_ = false;
-    };
-
-    // The visibility mask and its block scan are forward-only.  The original
-    // order map remains persistent because backward consumes it.  Keeping the
-    // map avoids a rank/popcount walk in the full-N backward preprocess.  The
-    // compact IDs are sized to the visible count once the scan knows it.
-    struct VisibilityBuffers {
-        uint* visibility_mask;
-        uint* block_counts;
-        uint* block_offsets;
-        uint* primitive_work_indices;
-        uint* visible_indices = nullptr;
-        char* cub_workspace;
-        size_t cub_workspace_size;
-
-        static VisibilityBuffers from_blob(char*& blob, int n_primitives) {
-            VisibilityBuffers buffers{};
-            const size_t mask_words = (static_cast<size_t>(n_primitives) + 31u) / 32u;
-            const size_t n_blocks = (static_cast<size_t>(n_primitives) +
-                                     config::visibility_block_size - 1) /
-                                    config::visibility_block_size;
-            obtain(blob, buffers.visibility_mask, mask_words, 128);
-            obtain(blob, buffers.block_counts, n_blocks, 128);
-            obtain(blob, buffers.block_offsets, n_blocks, 128);
-            obtain(blob, buffers.primitive_work_indices, n_primitives, 128);
-            LFS_CUDA_CHECK_MSG(
-                cub::DeviceScan::InclusiveSum(
-                    nullptr, buffers.cub_workspace_size,
-                    buffers.block_counts, buffers.block_offsets,
-                    static_cast<int>(n_blocks)),
-                "FastGS visibility workspace query (n_primitives={})", n_primitives);
-            obtain(blob, buffers.cub_workspace, buffers.cub_workspace_size, 128);
-            return buffers;
-        }
     };
 
     /// 128-bit packed screen position + pixel-space AABB for warp sub-tile culling.
@@ -440,92 +513,133 @@ namespace fast_lfs::rasterization {
     };
     static_assert(sizeof(PackedMeanBBox) == 16, "PackedMeanBBox must be 128-bit");
 
-    // Projected attributes consumed together by blend and scoring kernels.
-    // Each field is one aligned 128-bit load; optional depth and normals stay separate.
-    struct alignas(16) ProjectedRecord {
-        PackedMeanBBox geometry;
+    // Cold attributes paired with PackedMeanBBox[V]:
+    // conic_opacity (16B) + color_depth (16B: RGB in .xyz, view depth in .w).
+    // Blend tests PackedMeanBBox (16B) for sub-tile overlap before fetching this 32B sector.
+    struct alignas(16) ProjectedAttrs {
         float4 conic_opacity;
-        float4 color;
+        float4 color_depth;
     };
-    static_assert(sizeof(ProjectedRecord) == 48);
-    static_assert(alignof(ProjectedRecord) == 16);
+    static_assert(sizeof(ProjectedAttrs) == 32);
+    static_assert(alignof(ProjectedAttrs) == 16);
+
+    // Compact backward geometry gradients and per-step weights per visible primitive (1 L2 sector = 32B).
+    struct alignas(32) GradGeom {
+        float mean2d_x;
+        float mean2d_y;
+        float conic_x;
+        float conic_y;
+        float conic_z;
+        float opacity;
+        float dens_weight;
+        float blend_peak;
+    };
+    static_assert(sizeof(GradGeom) == 32);
+    static_assert(alignof(GradGeom) == 32);
+
+    // Compact backward color gradients and per-step error per visible primitive (16B = 1 float4).
+    struct alignas(16) GradColor {
+        float color_r;
+        float color_g;
+        float color_b;
+        float dens_error;
+    };
+    static_assert(sizeof(GradColor) == 16);
+    static_assert(alignof(GradColor) == 16);
+
+    // Single-pass decoupled-lookback header and packed 64-bit per-block visibility scan state.
+    // Packed tile word: bits [63:62] = status (0=invalid, 1=aggregate, 2=inclusive), bits [31:0] = vis count.
+    struct alignas(16) ScanHeader {
+        std::uint32_t next_block;
+        std::uint32_t n_visible;
+        std::uint32_t n_active_blocks;
+        std::uint32_t pad;
+        std::uint64_t n_instances;
+        std::uint64_t pad_tail;
+    };
+    static_assert(sizeof(ScanHeader) == 32);
 
     struct PerPrimitiveBuffers {
-        size_t cub_workspace_size;
-        char* cub_workspace;
+        ScanHeader* scan_header;
+        std::uint64_t* scan_tiles;
         uint* depth_keys;
-        float* depths;
-        std::uint64_t* n_touched_tiles;
-        std::uint64_t* offset;
+        float3* depth_planes;
+        // Per-visible tile counts and their inclusive scan. The instance total is
+        // checked against INT_MAX before the scan, so 32 bits cannot overflow.
+        uint* n_touched_tiles;
+        uint* offset;
         ushort4* screen_bounds;
-        ProjectedRecord* projected;
+        PackedMeanBBox* projected_geometry;
+        ProjectedAttrs* projected_attrs;
         FastGSForwardStatus* forward_status;
 
-        static PerPrimitiveBuffers from_persistent_blob(char*& blob, int n_visible) {
+        static PerPrimitiveBuffers from_persistent_blob(char*& blob, int visible_cap) {
             PerPrimitiveBuffers buffers{};
-            obtain(blob, buffers.depths, n_visible, 128);
-            obtain(blob, buffers.projected, n_visible, 128);
+            obtain(blob, buffers.projected_geometry, visible_cap, 128);
+            obtain(blob, buffers.projected_attrs, visible_cap, 128);
             obtain(blob, buffers.forward_status, 1, 128);
             return buffers;
         }
 
-        static PerPrimitiveBuffers from_phase_allocator(
-            const std::function<char*(size_t)>& allocator, int n_visible) {
+        static PerPrimitiveBuffers from_phase_allocator_single_pass(
+            const std::function<char*(size_t)>& allocator, int n_primitives, int visible_cap) {
             PerPrimitiveBuffers buffers{};
-            buffers.depth_keys = reinterpret_cast<uint*>(allocator(static_cast<size_t>(n_visible) * sizeof(uint)));
-            buffers.n_touched_tiles = reinterpret_cast<std::uint64_t*>(
-                allocator(static_cast<size_t>(n_visible) * sizeof(std::uint64_t)));
-            buffers.offset = reinterpret_cast<std::uint64_t*>(
-                allocator(static_cast<size_t>(n_visible) * sizeof(std::uint64_t)));
+            const size_t n_blocks =
+                (static_cast<size_t>(n_primitives) + static_cast<size_t>(config::block_size_preprocess) - 1u) /
+                static_cast<size_t>(config::block_size_preprocess);
+            const size_t scan_bytes = sizeof(ScanHeader) + n_blocks * sizeof(std::uint64_t);
+            char* scan_mem = allocator(scan_bytes);
+            buffers.scan_header = reinterpret_cast<ScanHeader*>(scan_mem);
+            buffers.scan_tiles = reinterpret_cast<std::uint64_t*>(scan_mem + sizeof(ScanHeader));
+            buffers.depth_keys = reinterpret_cast<uint*>(allocator(static_cast<size_t>(visible_cap) * sizeof(uint)));
+            buffers.n_touched_tiles = reinterpret_cast<uint*>(
+                allocator(static_cast<size_t>(visible_cap) * sizeof(uint)));
+            buffers.offset = reinterpret_cast<uint*>(
+                allocator(static_cast<size_t>(visible_cap) * sizeof(uint)));
             buffers.screen_bounds = reinterpret_cast<ushort4*>(
-                allocator(static_cast<size_t>(n_visible) * sizeof(ushort4)));
-            if (n_visible > 0) {
-                LFS_CUDA_CHECK_MSG(
-                    cub::DeviceScan::InclusiveSum(
-                        nullptr, buffers.cub_workspace_size,
-                        buffers.n_touched_tiles, buffers.offset,
-                        n_visible),
-                    "FastGS workspace query (n_visible={})", n_visible);
-                LFS_ASSERT_MSG(
-                    buffers.cub_workspace_size > 0,
-                    "FastGS CUB scan returned an empty workspace for nonempty primitive input");
-                buffers.cub_workspace = allocator(buffers.cub_workspace_size);
-            }
+                allocator(static_cast<size_t>(visible_cap) * sizeof(ushort4)));
             return buffers;
         }
 
-        static size_t required_persistent(int n_visible) {
+        static size_t required_persistent(int visible_cap) {
             char* size = nullptr;
-            from_persistent_blob(size, n_visible);
+            from_persistent_blob(size, visible_cap);
             return reinterpret_cast<size_t>(size) + 128;
         }
 
-        static size_t required_phase(int n_visible) {
-            char* size = nullptr;
-            PerPrimitiveBuffers buffers{};
-            obtain(size, buffers.depth_keys, n_visible, 128);
-            obtain(size, buffers.n_touched_tiles,
-                   static_cast<size_t>(n_visible) * sizeof(std::uint64_t) / sizeof(std::uint64_t), 128);
-            obtain(size, buffers.offset,
-                   static_cast<size_t>(n_visible) * sizeof(std::uint64_t) / sizeof(std::uint64_t), 128);
-            obtain(size, buffers.screen_bounds, n_visible, 128);
-            if (n_visible > 0) {
-                LFS_CUDA_CHECK_MSG(
-                    cub::DeviceScan::InclusiveSum(
-                        nullptr, buffers.cub_workspace_size,
-                        buffers.n_touched_tiles, buffers.offset,
-                        n_visible),
-                    "FastGS workspace query (n_visible={})", n_visible);
-                obtain(size, buffers.cub_workspace, buffers.cub_workspace_size, 128);
-            }
-            return reinterpret_cast<size_t>(size) + 128;
+        static size_t required_phase_single_pass(int n_primitives, int visible_cap) {
+            const auto align256 = [](size_t b) { return (b + 255u) & ~size_t{255u}; };
+            const size_t n_blocks =
+                (static_cast<size_t>(n_primitives) + static_cast<size_t>(config::block_size_preprocess) - 1u) /
+                static_cast<size_t>(config::block_size_preprocess);
+            return align256(sizeof(ScanHeader) + n_blocks * sizeof(std::uint64_t)) +
+                   align256(static_cast<size_t>(visible_cap) * sizeof(uint)) +
+                   align256(static_cast<size_t>(visible_cap) * sizeof(uint)) +
+                   align256(static_cast<size_t>(visible_cap) * sizeof(uint)) +
+                   align256(static_cast<size_t>(visible_cap) * sizeof(ushort4));
         }
     };
+
+    // 2-kernel 8-bit log-bucket descending tile LPT sort scratch:
+    // [0..255] histogram, [256..511] descending scatter cursors, [512] last-block counter.
+    // Frames with <= 256 tiles fit in a single GPU wave and keep deterministic identity tile order.
+    inline constexpr int kTileLptBins = 256;
+    inline constexpr int kTileLptScratchUints = kTileLptBins * 2 + 1;
+    inline constexpr int kMinTileLptTiles = 257;
+
+    void launch_tile_lpt_sort(
+        const uint2* instance_ranges,
+        uint* tile_order,
+        uint* tile_lpt_scratch,
+        int n_tiles,
+        cudaStream_t stream);
 
     struct PerTileBuffers {
         uint2* instance_ranges;
         uint* n_contributions;
         float* final_transmittance;
+        uint* tile_order;
+        uint* tile_lpt_scratch;
 
         static PerTileBuffers from_blob(char*& blob, int n_tiles) {
             PerTileBuffers buffers{};
@@ -534,6 +648,8 @@ namespace fast_lfs::rasterization {
                    static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(config::block_size_blend), 128);
             obtain(blob, buffers.final_transmittance,
                    static_cast<std::size_t>(n_tiles) * static_cast<std::size_t>(config::block_size_blend), 128);
+            obtain(blob, buffers.tile_order, n_tiles, 128);
+            obtain(blob, buffers.tile_lpt_scratch, kTileLptScratchUints, 128);
             return buffers;
         }
     };

@@ -392,7 +392,7 @@ namespace {
                 keys[i] = -1e30f;
                 continue;
             }
-            const float u = std::min(std::max(curand_uniform(curand_block(seed, i)[0]), 1e-10f), 1.0f - 1e-7f);
+            const float u = std::min(std::max(curand_uniform(curand_block(seed, static_cast<uint64_t>(sources[i]))[0]), 1e-10f), 1.0f - 1e-7f);
             keys[i] = -std::log(-std::log(u)) + std::log(w);
         }
         std::vector<size_t> order(keys.size());
@@ -573,9 +573,10 @@ namespace {
         for (size_t i = 0; i < n; ++i) {
             const float r = expected_renders[i] >= 30.0f ? row_reach(expected_peak[i], logits[i]) : 1.0f;
             const float largest = std::max({scales[3 * i], scales[3 * i + 1], scales[3 * i + 2]});
-            expected_factor[i] = r < 0.16f && largest >= -2.0f ? r : 1.0f;
+            const float opacity = 1.0f / (1.0f + std::exp(-logits[i])); // solid from 0.35 on, as in mrnf_retire_kernels.cu
+            expected_factor[i] = opacity >= 0.35f && r < 0.16f && largest >= -2.0f ? r : 1.0f;
             const float p = expected_peak[i];
-            expected_key[i] = p < 0.01f ? p - 1.0f : row_reach(p, logits[i]);
+            expected_key[i] = p < 0.01f ? p - 1.0f : std::clamp(p / std::max(opacity, 0.35f), 0.0f, 1.0f);
         }
         auto logits_gpu = gpu(logits);
         const auto scales_gpu = gpu_rows(scales, 3);

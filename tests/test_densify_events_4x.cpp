@@ -274,83 +274,19 @@ TEST_F(DensifyEvents4x, PositiveMedianNormalizeZerosWhenNoPositives) {
     }
 }
 
-TEST_F(DensifyEvents4x, GumbelScratchMatchesAllocatingPath) {
-    constexpr size_t n = 64;
-    constexpr size_t k = 7;
-    std::vector<float> weights(n, 0.f);
-    size_t nnz = 0;
-    for (size_t i = 0; i < n; ++i) {
-        if (i % 3 != 0) {
-            weights[i] = static_cast<float>(i + 1);
-            ++nnz;
-        }
-    }
-    auto w = Tensor::from_vector(weights, TensorShape({n}), Device::GPU);
-    auto allocating = Tensor::empty({k}, Device::GPU, DataType::Int64);
-    auto persisted = Tensor::empty({k}, Device::GPU, DataType::Int64);
-    constexpr uint64_t seed = 0xC0FFEEULL;
-
-    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), n, k, seed, allocating.ptr<int64_t>());
-    GumbelTopKScratch scratch;
-    scratch.ensure_n(n, Device::GPU);
-    mrnf_strategy::launch_gumbel_topk(
-        w.ptr<float>(), n, k, seed, persisted.ptr<int64_t>(), nullptr, true, &scratch, nnz);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-    const auto a = allocating.cpu().to_vector_int64();
-    const auto b = persisted.cpu().to_vector_int64();
-    ASSERT_EQ(a.size(), b.size());
-    for (size_t i = 0; i < a.size(); ++i) {
-        EXPECT_EQ(a[i], b[i]) << "i=" << i;
-    }
-}
-
-TEST_F(DensifyEvents4x, GumbelScratchUsesSelectableCount) {
-    constexpr size_t n = 1024;
-    constexpr size_t nnz = 31;
-    constexpr size_t k = 7;
-    std::vector<float> weights(n, 0.0f);
-    for (size_t i = 0; i < nnz; ++i)
-        weights[(i * 31) % n] = static_cast<float>(i + 1);
-    auto w = Tensor::from_vector(weights, TensorShape({n}), Device::CUDA);
-    auto expected = Tensor::empty({k}, Device::CUDA, DataType::Int64);
-    auto actual = Tensor::empty({k}, Device::CUDA, DataType::Int64);
-    constexpr uint64_t seed = 0x4c4653ULL;
-    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), n, k, seed, expected.ptr<int64_t>());
-    GumbelTopKScratch scratch;
-    mrnf_strategy::launch_gumbel_topk(
-        w.ptr<float>(), n, k, seed, actual.ptr<int64_t>(), nullptr, true, &scratch, nnz);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    EXPECT_EQ(scratch.n_capacity, nnz);
-    EXPECT_EQ(actual.cpu().to_vector_int64(), expected.cpu().to_vector_int64());
-}
-
-TEST_F(DensifyEvents4x, GumbelScratchDenseMatchesAllocatingPath) {
-    constexpr size_t n = 32;
-    constexpr size_t k = 5;
+TEST_F(DensifyEvents4x, GumbelIsDeterministicPerSeed) {
+    constexpr size_t n = 4096;
+    constexpr size_t k = 300;
     std::vector<float> weights(n);
-    for (size_t i = 0; i < n; ++i) {
-        weights[i] = 0.25f + static_cast<float>(i);
-    }
-    auto w = Tensor::from_vector(weights, TensorShape({n}), Device::GPU);
-    auto allocating = Tensor::empty({k}, Device::GPU, DataType::Int64);
-    auto persisted = Tensor::empty({k}, Device::GPU, DataType::Int64);
-    constexpr uint64_t seed = 42;
-
-    mrnf_strategy::launch_gumbel_topk(
-        w.ptr<float>(), n, k, seed, allocating.ptr<int64_t>(), nullptr, false);
-    GumbelTopKScratch scratch;
-    scratch.ensure_n(n, Device::GPU);
-    mrnf_strategy::launch_gumbel_topk(
-        w.ptr<float>(), n, k, seed, persisted.ptr<int64_t>(), nullptr, false, &scratch, n);
+    for (size_t i = 0; i < n; ++i)
+        weights[i] = i % 3 == 0 ? 0.0f : 0.5f + static_cast<float>(i % 17);
+    const auto w = Tensor::from_vector(weights, TensorShape({n}), Device::GPU);
+    auto first = Tensor::empty({k}, Device::GPU, DataType::Int64);
+    auto second = Tensor::empty({k}, Device::GPU, DataType::Int64);
+    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), n, k, 0xC0FFEEULL, first.ptr<int64_t>());
+    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), n, k, 0xC0FFEEULL, second.ptr<int64_t>());
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-
-    const auto a = allocating.cpu().to_vector_int64();
-    const auto b = persisted.cpu().to_vector_int64();
-    ASSERT_EQ(a.size(), b.size());
-    for (size_t i = 0; i < a.size(); ++i) {
-        EXPECT_EQ(a[i], b[i]) << "i=" << i;
-    }
+    EXPECT_EQ(first.cpu().to_vector_int64(), second.cpu().to_vector_int64());
 }
 
 // Output is in descending key order: rows whose weight no Gumbel noise can
@@ -378,13 +314,8 @@ TEST_F(DensifyEvents4x, GumbelUInt32PayloadsAreBoundedAndUnique) {
     weights.back() = 1.0e30f;
     auto w = Tensor::from_vector(weights, TensorShape({n}), Device::GPU);
     auto selected = Tensor::empty({k}, Device::GPU, DataType::Int64);
-    GumbelTopKScratch scratch;
-    scratch.ensure_n(n, Device::GPU);
-    ASSERT_EQ(scratch.indices.dtype(), DataType::UInt32);
-    ASSERT_EQ(scratch.indices_sorted.dtype(), DataType::UInt32);
 
-    mrnf_strategy::launch_gumbel_topk(
-        w.ptr<float>(), n, k, 0x12345678ULL, selected.ptr<int64_t>(), nullptr, false, &scratch, n);
+    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), n, k, 0x12345678ULL, selected.ptr<int64_t>());
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto values = selected.cpu().to_vector_int64();
     ASSERT_EQ(values.size(), k);
@@ -398,23 +329,35 @@ TEST_F(DensifyEvents4x, GumbelUInt32PayloadsAreBoundedAndUnique) {
     }
 }
 
-// Catches a NaN weight getting a NaN key, which the descending sort puts before every real candidate.
+// Catches a NaN weight getting a NaN key, which a descending order puts before every real candidate.
 TEST_F(DensifyEvents4x, GumbelNeverPicksNanOrNonPositiveWeights) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const std::vector<float> weights{nan, 1.0f, 0.0f, -2.0f, 3.0f, nan, 4.0f, 0.5f};
     const std::vector<int64_t> positive{1, 4, 6, 7};
     const auto w = Tensor::from_vector(weights, TensorShape({weights.size()}), Device::GPU);
-    for (const bool compact : {false, true}) {
-        SCOPED_TRACE(compact ? "compact" : "dense");
-        auto picks = Tensor::empty({positive.size()}, Device::GPU, DataType::Int64);
-        GumbelTopKScratch scratch;
-        mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), weights.size(), positive.size(), 0x5eedULL,
-                                          picks.ptr<int64_t>(), nullptr, compact, &scratch);
-        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        auto values = picks.cpu().to_vector_int64();
-        std::sort(values.begin(), values.end());
-        EXPECT_EQ(values, positive);
-    }
+    auto picks = Tensor::empty({positive.size()}, Device::GPU, DataType::Int64);
+    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), weights.size(), positive.size(), 0x5eedULL,
+                                      picks.ptr<int64_t>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto values = picks.cpu().to_vector_int64();
+    std::sort(values.begin(), values.end());
+    EXPECT_EQ(values, positive);
+}
+
+// More picks than positive weights: the rest tie at the lowest key and go
+// to the lowest rows, after every positive row.
+TEST_F(DensifyEvents4x, GumbelTiesAtTheThresholdTakeTheLowestRows) {
+    const std::vector<float> weights{0.0f, 2.0f, 0.0f, 0.0f, 5.0f, 0.0f, 1.0f, 0.0f};
+    const auto w = Tensor::from_vector(weights, TensorShape({weights.size()}), Device::GPU);
+    auto picks = Tensor::empty({5}, Device::GPU, DataType::Int64);
+    mrnf_strategy::launch_gumbel_topk(w.ptr<float>(), weights.size(), 5, 11, picks.ptr<int64_t>());
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto values = picks.cpu().to_vector_int64();
+    std::vector<int64_t> positive(values.begin(), values.begin() + 3);
+    std::sort(positive.begin(), positive.end());
+    EXPECT_EQ(positive, (std::vector<int64_t>{1, 4, 6}));
+    EXPECT_EQ(values[3], 0);
+    EXPECT_EQ(values[4], 2);
 }
 
 TEST_F(DensifyEvents4x, TopologyScratchReleaseDropsAllResidentBytes) {

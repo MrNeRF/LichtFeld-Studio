@@ -26,10 +26,10 @@ namespace lfs::io {
     }
     bool HdrLibplaceboRenderer::tonemapToSdrRgba(const media::DecodedVideoFrame* frame,
                                                  HdrFormat format, int width, int height, int rotation, std::vector<unsigned char>& output,
-                                                 std::string& error) {
+                                                 std::string& error, const HdrPreviewMode mode) {
         if (!impl_->renderer)
             return isAvailable(error);
-        return impl_->renderer->tonemapToSdrRgba(frame, format, width, height, rotation, output, error);
+        return impl_->renderer->tonemapToSdrRgba(frame, format, width, height, rotation, output, error, mode);
     }
     void HdrLibplaceboRenderer::reset() {
         if (impl_->renderer)

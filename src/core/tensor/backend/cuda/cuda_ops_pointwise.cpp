@@ -8,6 +8,7 @@
 
 #include "../../internal/tensor_impl.hpp"
 #include "core/assert.hpp"
+#include "core/cuda_error.hpp"
 #include "core/tensor/backend/cuda/kernels/tensor_ops.hpp"
 
 #include <cstdint>
@@ -749,7 +750,11 @@ namespace lfs::core::internal {
             switch (output.dtype) {
             case DataType::Float32: launch_conversion<int64_t, float>(input, output, count, context); return;
             case DataType::Float16: launch_conversion<int64_t, __half>(input, output, count, context); return;
-            case DataType::Int32: launch_conversion<int64_t, int>(input, output, count, context); return;
+            case DataType::Int32:
+                launch_conversion<int64_t, int>(input, output, count, context);
+                // Callers hand the narrowed indices to kernels on other streams.
+                LFS_CUDA_CHECK(cudaStreamSynchronize(context.cuda_stream));
+                return;
             case DataType::UInt8: launch_conversion<int64_t, uint8_t>(input, output, count, context); return;
             default: break;
             }

@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import pytest
 
 from runtime_test_app import isolated_app
+from test_api_camera_project_runtime import _editor
 from test_render_capture_camera import _capture
 from test_render_capture_environment import _splat_fixture
 from test_render_on_demand_idle import _initialize, _tool
@@ -17,11 +18,7 @@ pytestmark = [pytest.mark.gpu, pytest.mark.integration]
 
 
 def _python(endpoint, code):
-    result = _tool(endpoint, "editor_run", {
-        "code": "import lichtfeld as lf\n" + code, "show_console": False,
-        "wait_for_completion": True, "timeout_ms": 20000,
-    })
-    assert result.get("success", True), result
+    return _editor(endpoint, "import lichtfeld as lf\n" + code)
 
 
 def _image(endpoint):
@@ -91,6 +88,128 @@ def comparison(tmp_path_factory):
         yield endpoint
 
 
+def test_depth_of_field_leaves_ground_truth_comparison_unchanged(comparison, tmp_path):
+    from PIL import ImageChops
+
+    from viewer_mesh_test_support import MESH_CODE, viewport_image
+    endpoint = comparison
+    _python(endpoint, "lf.get_render_settings().depth_of_field = False")
+    before = _image(endpoint)
+    try:
+        _python(endpoint, """lf.get_render_settings().depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        assert ImageChops.difference(before, _image(endpoint)).getbbox() is None
+
+        extra = tmp_path / "extra-splat.ply"
+        _splat_fixture(extra)
+        _python(endpoint, f"""lf.ui.toggle_gt_comparison()
+assert not lf.ui.is_gt_comparison_active()
+s = lf.get_render_settings()
+s.point_cloud_mode = False
+lf.set_node_visibility('synthetic', True)
+# With one imported splat and no training model, the dataset still draws its point cloud.
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+geometry = lf.io.load({str(extra)!r}).splat_data
+lf.get_scene().add_splat('dof-extra', geometry.means_raw, geometry.sh0_raw, geometry.shN_raw,
+                         geometry.scaling_raw, geometry.rotation_raw, geometry.opacity_raw,
+                         geometry.active_sh_degree, geometry.scene_scale)
+original_optics = (s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend)
+original_frustums = s.show_camera_frustums
+s.raster_backend = "3dgut"
+lf.set_node_visibility('synthetic', True)
+lf.select_node('synthetic')
+lf.set_node_visualizer_world_transform('synthetic', [1.,0.,0.,0., 0.,1.,0.,0., 0.,0.,1.,0., 0.,0.,0.,1.], record_history=False)
+assert lf.viewport_depth_of_field_eligible()
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
+s.aperture_fstop = 1.4
+s.focus_distance = 0.6
+s.lens_scene_units_per_meter = 5.0
+s.depth_of_field = False
+""")
+        sharp = viewport_image(endpoint, tmp_path, "dataset-sharp", require_green=False)
+        _python(endpoint, "s.depth_of_field = True")
+        blurred = viewport_image(endpoint, tmp_path, "dataset-blur", require_green=False)
+        assert ImageChops.difference(sharp, blurred).getbbox() is not None
+
+        # 3DGS also needs full exact depth when the frustum overlay requests
+        # exact depth only at its sample pixels.
+        _python(endpoint, """s.raster_backend = "3dgs"
+s.show_camera_frustums = True
+lf.set_camera((0.23, -0.17, 6), (0.23, -0.17, 0))
+s.focus_distance = 6.0
+""")
+        focused_frustums = viewport_image(endpoint, tmp_path, "frustums-focused", require_green=False)
+        _python(endpoint, "s.focus_distance = 0.6")
+        blurred_frustums = viewport_image(endpoint, tmp_path, "frustums-blurred", require_green=False)
+        assert ImageChops.difference(focused_frustums, blurred_frustums).getbbox() is not None
+        _python(endpoint, """s.show_camera_frustums = original_frustums
+s.raster_backend = "3dgut"
+lf.set_camera((0.23, -0.17, 2), (0.23, -0.17, 0))
+""")
+
+        _python(endpoint, """s.point_cloud_mode = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+s.point_cloud_mode = False
+lf.get_scene().remove_node('dof-extra')
+lf.set_node_visibility('synthetic', False)
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        points = _image(endpoint)
+        _python(endpoint, "s.depth_of_field = False")
+        assert ImageChops.difference(points, _image(endpoint)).getbbox() is None
+
+        _python(endpoint, MESH_CODE)
+        _python(endpoint, """s.depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+lf.set_node_visibility('PointCloud', False)
+assert lf.viewport_depth_of_field_eligible()
+assert lf.begin_viewport_focus_pick()
+lf.set_node_visibility('QA_mesh', False)
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+    finally:
+        _python(endpoint, """lf.get_render_settings().depth_of_field = False
+lf.get_render_settings().point_cloud_mode = False
+if any(node.name == 'dof-extra' for node in lf.get_scene().get_nodes()):
+    lf.get_scene().remove_node('dof-extra')
+if any(node.name == 'QA_mesh' for node in lf.get_scene().get_nodes()):
+    lf.get_scene().remove_node('QA_mesh')
+lf.set_node_visibility('PointCloud', True)
+lf.set_node_visibility('synthetic', True)
+if "original_optics" in globals():
+    s.aperture_fstop, s.focus_distance, s.lens_scene_units_per_meter, s.raster_backend = original_optics
+    s.show_camera_frustums = original_frustums
+lf.ui.go_to_camera_view(0)
+if not lf.ui.is_gt_comparison_active():
+    lf.ui.toggle_gt_comparison()
+""")
+
+
+def test_gt_divider_spans_letterbox_bars(comparison, tmp_path):
+    from viewer_mesh_test_support import viewport_image
+
+    # Move clear of the GT toolbar. Use the actual window, since the divider
+    # is an overlay and must stay out of the reference pixels.
+    try:
+        _settings(comparison, split_position=0.7)
+        view = viewport_image(comparison, tmp_path, "gt-divider", require_green=False)
+        margin = (view.height - view.width * 410 / 618) / 2
+        if margin < 8:
+            pytest.skip("This window has no horizontal letterbox bars")
+        x = round(view.width * 0.7)
+        for y in (round(margin / 2), view.height - 5):
+            assert view.getpixel((x, y)) != view.getpixel((x - 16, y))
+    finally:
+        _settings(comparison, split_position=0.5)
+
+
 @pytest.mark.parametrize("scale", [1.0, 0.5, 0.25])
 @pytest.mark.parametrize("preset", ["quality", "balanced", "performance"])
 def test_reconstruction_preserves_reference(comparison, tmp_path, scale, preset):
@@ -127,3 +246,22 @@ def test_camera_navigation_and_reference_restoration(comparison):
     restored = _image(endpoint)
     assert ImageChops.difference(_reference(first), _reference(second)).getbbox() is not None
     assert ImageChops.difference(first, restored).getbbox() is None
+
+
+def test_viewport_dof_waits_until_training_has_finished(tmp_path):
+    from crop_role_runtime import finish_training, pause_training, training_app
+
+    with training_app(tmp_path) as endpoint:
+        _python(endpoint, """
+lf.get_render_settings().raster_backend = "3dgut"
+lf.get_render_settings().depth_of_field = True
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        pause_training(endpoint)
+        _python(endpoint, """
+assert not lf.viewport_depth_of_field_eligible()
+assert not lf.begin_viewport_focus_pick()
+""")
+        finish_training(endpoint)
+        _python(endpoint, "assert lf.viewport_depth_of_field_eligible()")

@@ -3,8 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_splat_row.hpp"
 #include "io/dataset_scene_import.hpp"
 
+#include "components/temporal_capture.hpp"
+#include "components/temporal_motion.hpp"
 #include "core/error.hpp"
 #include "core/parameters.hpp"
 #include "core/point_cloud.hpp"
@@ -15,21 +18,45 @@
 #include "io/project_recovery.hpp"
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
 namespace lfs::io::project {
     class ProjectDocument;
-}
+    struct ReferenceRecord;
+} // namespace lfs::io::project
 
 namespace lfs::training {
+
     class Trainer;
 
     /// Returns Gaussian splat init file path
     [[nodiscard]] std::optional<std::filesystem::path> gaussianSplatInitPath(
         const lfs::core::param::TrainingParameters& params);
+
+    struct PreservedRoiIdentity {
+        lfs::core::Uuid uuid;
+        std::string name;
+        bool visible = true;
+        bool locked = false;
+    };
+
+    struct TemporalTrainingFrame {
+        std::int64_t frame;
+        double seconds;
+        lfs::io::LoadedScene capture;
+        bool images_have_alpha;
+    };
+
+    struct TemporalTrainingInput {
+        std::unique_ptr<core::Scene> scene;
+        std::vector<TemporalMotion> motion;
+    };
 
     /// Scene-graph payload produced by prepareTrainingModel(). Heavy tensor work
     /// is finished; the owner thread still has to replace the POINTCLOUD node.
@@ -40,6 +67,7 @@ namespace lfs::training {
         glm::mat4 node_transform{1.0f};
         // Removing the point cloud node drops the scene's initial point cloud; the points eval mask still needs it.
         bool keep_initial_point_cloud = false;
+        std::optional<PreservedRoiIdentity> roi_identity;
         bool has_preserved_cropbox = false;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
@@ -55,6 +83,7 @@ namespace lfs::training {
         lfs::core::NodeId parent_id = lfs::core::NULL_NODE;
         glm::mat4 node_transform{1.0f};
         std::optional<lfs::core::PointCloud> point_cloud;
+        std::optional<PreservedRoiIdentity> roi_identity;
         lfs::core::CropBoxData preserved_cropbox_data{};
         glm::mat4 preserved_cropbox_transform{1.0f};
         bool has_preserved_cropbox = false;
@@ -90,6 +119,13 @@ namespace lfs::training {
     [[nodiscard]] lfs::Result<std::optional<lfs::core::SplatData>> exclude_frozen_rows(
         const lfs::core::SplatData& model);
 
+    /// Calls `use` with the rows the final export writes: the trained model without frozen --add-splat rows or
+    /// noise infill, inside the training crop box when --crop was given.
+    [[nodiscard]] lfs::Status with_final_export_model(
+        const Trainer& trainer,
+        const lfs::core::param::TrainingParameters& params,
+        const std::function<lfs::Status(const lfs::core::SplatData&)>& use);
+
     /// Write `--export` formats next to project.licht after a terminal project
     /// save. No-op when `params.export_formats` is empty. Frozen --add-splat rows
     /// are left out when --exclude-export was given or restored from the checkpoint.
@@ -114,6 +150,36 @@ namespace lfs::training {
         const std::optional<lfs::io::project::RecoverySession>&
             recovery_session = std::nullopt,
         lfs::core::SplatTensorAllocator tensor_allocator = {});
+
+    [[nodiscard]] lfs::io::Result<lfs::io::LoadResult> loadTemporalDatasetPreview(
+        const lfs::core::param::TrainingParameters& params, std::stop_token stop = {});
+
+    // Keep each camera in the shared capture world and retain its observation time.
+    [[nodiscard]] std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadTemporalTrainingCapture(
+        const lfs::core::param::TrainingParameters& params,
+        std::span<const TemporalCaptureFrame> frames,
+        std::stop_token stop = {});
+
+    [[nodiscard]] std::expected<std::vector<TemporalTrainingFrame>, lfs::Error> loadSelectedTemporalTrainingCapture(
+        const core::param::TrainingParameters& params,
+        const std::vector<std::shared_ptr<core::Camera>>& active,
+        bool load_seed_points,
+        std::stop_token stop = {});
+
+    [[nodiscard]] std::expected<TemporalTrainingInput, lfs::Error> prepareTemporalTrainingInput(
+        const core::param::TrainingParameters& params,
+        std::vector<TemporalTrainingFrame>&& captures,
+        std::stop_token stop = {});
+
+    [[nodiscard]] lfs::Result<std::vector<core::TemporalSplatRow>> captureTemporalSplatRows(const Trainer& trainer);
+    [[nodiscard]] lfs::Status exportTemporalTrainingModel(
+        const Trainer& trainer, const std::filesystem::path& path);
+
+    /// loadTrainingDataIntoScene for every kind of input: a temporal capture adds its observations as training
+    /// cameras and no point cloud.
+    std::expected<void, std::string> loadTrainingInputIntoScene(
+        const lfs::core::param::TrainingParameters& params,
+        lfs::core::Scene& scene);
 
     /**
      * @brief Initialize training model from point cloud
@@ -156,4 +222,16 @@ namespace lfs::training {
         lfs::core::Scene& scene,
         TrainingModelGraphInstall&& install);
 
+    /**
+     * @brief Find static camera masks that belong to a newly opened dataset
+     *
+     * A COLMAP dataset exported by Capture keeps them in camera_masks/. Assign the result to
+     * params.dataset.camera_masks before loading; it then loads like --camera-mask. Empty when
+     * `params` already has masks, comes from a project, or `overrides` chose camera masks or
+     * --mask-mode none. A resumed or reset run must not call this: its mask list is final.
+     */
+    std::vector<lfs::core::param::CameraMaskSpec> discoverCameraMasks(
+        const lfs::core::param::TrainingParameters& params,
+        const lfs::core::param::ExplicitTrainingOverrides& overrides,
+        std::stop_token stop = {});
 } // namespace lfs::training

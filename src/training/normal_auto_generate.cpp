@@ -39,13 +39,6 @@ namespace lfs::training {
             }
         }
 
-        [[nodiscard]] std::filesystem::path resolve_dataset_root(const std::filesystem::path& data_path) {
-            auto root = lfs::io::normalize_absolute_dir_path(data_path);
-            if (lfs::io::safe_is_regular_file(root))
-                root = lfs::io::normalize_dir_path(root.parent_path());
-            return root;
-        }
-
         [[nodiscard]] std::string training_images_folder(
             const lfs::core::param::TrainingParameters& params) {
             return params.dataset.images.empty()
@@ -172,7 +165,7 @@ namespace lfs::training {
 
         // One preprocess run per output combination so a camera that already has
         // one map never gets it overwritten while the other is generated.
-        std::expected<void, lfs::Error> run_moge_estimator(
+        std::expected<void, lfs::Error> run_depth_prior_estimator(
             const lfs::core::param::TrainingParameters& params,
             const std::filesystem::path& dataset_root,
             const std::string& images_folder,
@@ -290,7 +283,13 @@ namespace lfs::training {
             return outcome;
 
         count_prior_maps(cameras, outcome);
-        const bool generate_depth = depth_enabled && opt.depth_auto_generate && outcome.depth.missing > 0;
+        const bool depth_auto_allowed = training_depth_auto_generate_enabled(opt);
+        if (depth_enabled && opt.depth_auto_generate && !depth_auto_allowed && outcome.depth.missing > 0) {
+            LOG_WARN("Depth auto-generate skipped in metric depth mode without LiDAR priors: "
+                     "auto-generated depth PNGs are normalized to [0.02, 1.0] rather than meters. "
+                     "Supply float metric depth maps or switch to depth_loss_mode='ssi'.");
+        }
+        const bool generate_depth = depth_enabled && depth_auto_allowed && outcome.depth.missing > 0;
         const bool generate_normal = normal_enabled && opt.normal_auto_generate && outcome.normal.missing > 0;
 
         const auto log_skip = [](const std::string_view kind, const bool enabled, const bool auto_generate,
@@ -307,7 +306,7 @@ namespace lfs::training {
                          kind, counts.existing);
             }
         };
-        log_skip("Depth", depth_enabled, opt.depth_auto_generate, outcome.depth);
+        log_skip("Depth", depth_enabled, depth_auto_allowed, outcome.depth);
         log_skip("Normal", normal_enabled, opt.normal_auto_generate, outcome.normal);
 
         if (!generate_depth && !generate_normal)
@@ -329,7 +328,7 @@ namespace lfs::training {
             return outcome;
         }
 
-        const auto dataset_root = resolve_dataset_root(params.dataset.data_path);
+        const auto dataset_root = lfs::io::resolve_dataset_root(params.dataset.data_path);
         const auto training_folder = training_images_folder(params);
         const auto source_folder = resolve_generation_images_folder(dataset_root, training_folder);
         const auto source_images_dir = lfs::io::normalize_dir_path(
@@ -403,9 +402,9 @@ namespace lfs::training {
 
         const auto generated = estimator
                                    ? estimator(jobs, progress)
-                                   : run_moge_estimator(params, dataset_root, source_folder,
-                                                        lfs::core::path_to_utf8(depth_dir.filename()),
-                                                        lfs::core::path_to_utf8(normal_dir.filename()), jobs, progress);
+                                   : run_depth_prior_estimator(params, dataset_root, source_folder,
+                                                               lfs::core::path_to_utf8(depth_dir.filename()),
+                                                               lfs::core::path_to_utf8(normal_dir.filename()), jobs, progress);
         if (generate_depth)
             associate_depth_maps(cameras, dataset_root, source_images_dir);
         if (generate_normal)

@@ -218,25 +218,28 @@ namespace {
         initialized = true;
     }
 
-    struct BicyclePixels {
+    struct SourcePixels {
         int width = 0;
         int height = 0;
         std::vector<unsigned char> rgb;
     };
 
-    BicyclePixels read_bicycle_pixels() {
-        const fs::path source = fs::path(PROJECT_ROOT_PATH) / "data/bicycle/images_4/_DSC8679.JPG";
-        auto [data, width, height, channels] = lfs::core::load_image(source);
-        if (!data || width <= 0 || height <= 0 || channels != 3)
-            throw std::runtime_error("Failed to read bicycle source image");
-        BicyclePixels pixels{width, height,
-                             std::vector<unsigned char>(data, data + static_cast<size_t>(width) * height * 3)};
-        lfs::core::free_image(data);
+    // A colour image whose size does not divide evenly, as in downscaled photo datasets.
+    SourcePixels make_source_pixels() {
+        SourcePixels pixels{1237, 822, std::vector<unsigned char>(1237u * 822u * 3u)};
+        for (int y = 0; y < pixels.height; ++y) {
+            for (int x = 0; x < pixels.width; ++x) {
+                unsigned char* const rgb = &pixels.rgb[(static_cast<size_t>(y) * pixels.width + x) * 3];
+                rgb[0] = static_cast<unsigned char>(x * 255 / (pixels.width - 1));
+                rgb[1] = static_cast<unsigned char>(y * 255 / (pixels.height - 1));
+                rgb[2] = static_cast<unsigned char>(64 + 96 * ((x / 40 + y / 40) % 2) + (x * 7 + y * 13) % 32);
+            }
+        }
         return pixels;
     }
 
     void write_derived_image(const fs::path& path,
-                             const BicyclePixels& source,
+                             const SourcePixels& source,
                              const int width,
                              const int height) {
         fs::create_directories(path.parent_path());
@@ -257,7 +260,7 @@ namespace {
     }
 
     void write_derived_depth(const fs::path& path,
-                             const BicyclePixels& source,
+                             const SourcePixels& source,
                              const int width,
                              const int height) {
         fs::create_directories(path.parent_path());
@@ -398,6 +401,178 @@ TEST_F(ColmapImageLayoutTest, FiltersTextPointCloudByMinimumTrackLength) {
     EXPECT_EQ(result->value.point_cloud.size(), 1u);
 }
 
+TEST_F(ColmapImageLayoutTest, SkipsMinTrackLengthFilterForTracklessExportsWhilePreservingSfMGuard) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend())) {
+        GTEST_SKIP() << "Selected GPU backend unavailable";
+    }
+
+    auto write_points3d_bin = [&](const fs::path& path, const std::vector<uint64_t>& track_lengths) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        const uint64_t count = track_lengths.size();
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (size_t i = 0; i < track_lengths.size(); ++i) {
+            const uint64_t pid = static_cast<uint64_t>(i + 1);
+            const double xyz[3] = {static_cast<double>(i), 0.5, 1.0};
+            const uint8_t rgb[3] = {100, 150, 200};
+            const double err = 0.0;
+            const uint64_t tlen = track_lengths[i];
+            out.write(reinterpret_cast<const char*>(&pid), sizeof(pid));
+            out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb), sizeof(rgb));
+            out.write(reinterpret_cast<const char*>(&err), sizeof(err));
+            out.write(reinterpret_cast<const char*>(&tlen), sizeof(tlen));
+            for (uint64_t t = 0; t < tlen; ++t) {
+                const uint32_t img_id = static_cast<uint32_t>(t + 1);
+                const uint32_t pt2d_idx = static_cast<uint32_t>(i);
+                out.write(reinterpret_cast<const char*>(&img_id), sizeof(img_id));
+                out.write(reinterpret_cast<const char*>(&pt2d_idx), sizeof(pt2d_idx));
+            }
+        }
+        out.close();
+        ASSERT_TRUE(out.good());
+    };
+
+    // 1. Trackless text points3D.txt (SLAM/LiDAR export): keep all points even when min_track_length > 0.
+    const fs::path trackless_txt_dir = temp_dir_ / "trackless_txt";
+    write_text_file(trackless_txt_dir / "points3D.txt",
+                    "1 0 0 0 255 0 0 0.0\n"
+                    "2 1 0 0 0 255 0 0.0\n"
+                    "3 2 0 0 0 0 255 0.0\n");
+    const auto txt_trackless = lfs::io::read_colmap_point_cloud_text_with_stats(
+        trackless_txt_dir, lfs::io::LoadOptions{.min_track_length = 3});
+    ASSERT_TRUE(txt_trackless.has_value()) << txt_trackless.error().format();
+    EXPECT_FALSE(txt_trackless->value.track_filter_applied);
+    EXPECT_EQ(txt_trackless->value.total_points, 3u);
+    EXPECT_EQ(txt_trackless->value.points_after_filtering, 3u);
+    EXPECT_EQ(txt_trackless->value.point_cloud.size(), 3u);
+
+    // 2. Trackless binary points3D.bin: keep all points even when min_track_length > 0.
+    const fs::path trackless_bin_dir = temp_dir_ / "trackless_bin";
+    write_points3d_bin(trackless_bin_dir / "points3D.bin", {0, 0, 0});
+    const auto bin_trackless = lfs::io::read_colmap_point_cloud_with_stats(
+        trackless_bin_dir, lfs::io::LoadOptions{.min_track_length = 3});
+    ASSERT_TRUE(bin_trackless.has_value()) << bin_trackless.error().format();
+    EXPECT_FALSE(bin_trackless->value.track_filter_applied);
+    EXPECT_EQ(bin_trackless->value.total_points, 3u);
+    EXPECT_EQ(bin_trackless->value.points_after_filtering, 3u);
+    EXPECT_EQ(bin_trackless->value.point_cloud.size(), 3u);
+
+    // 3. Track-bearing SfM text and binary datasets: filter strictly even when all points fall below threshold.
+    const fs::path sfm_txt_dir = temp_dir_ / "sfm_txt_high_min";
+    write_text_file(sfm_txt_dir / "points3D.txt",
+                    "1 0 0 0 255 0 0 0.1 1 0 2 0\n"
+                    "2 1 0 0 0 255 0 0.2 1 1 2 1\n");
+    const auto txt_sfm = lfs::io::read_colmap_point_cloud_text_with_stats(
+        sfm_txt_dir, lfs::io::LoadOptions{.min_track_length = 5});
+    ASSERT_TRUE(txt_sfm.has_value()) << txt_sfm.error().format();
+    EXPECT_TRUE(txt_sfm->value.track_filter_applied);
+    EXPECT_EQ(txt_sfm->value.total_points, 2u);
+    EXPECT_EQ(txt_sfm->value.points_after_filtering, 0u);
+    EXPECT_EQ(txt_sfm->value.point_cloud.size(), 0u);
+
+    const fs::path sfm_bin_dir = temp_dir_ / "sfm_bin_high_min";
+    write_points3d_bin(sfm_bin_dir / "points3D.bin", {2, 2, 1});
+    const auto bin_sfm = lfs::io::read_colmap_point_cloud_with_stats(
+        sfm_bin_dir, lfs::io::LoadOptions{.min_track_length = 5});
+    ASSERT_TRUE(bin_sfm.has_value()) << bin_sfm.error().format();
+    EXPECT_TRUE(bin_sfm->value.track_filter_applied);
+    EXPECT_EQ(bin_sfm->value.total_points, 3u);
+    EXPECT_EQ(bin_sfm->value.points_after_filtering, 0u);
+    EXPECT_EQ(bin_sfm->value.point_cloud.size(), 0u);
+}
+
+TEST_F(ColmapImageLayoutTest, ColmapLoaderPreservesTracklessPointsAndPlyNormalsUnderMinTrackLength) {
+    if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend())) {
+        GTEST_SKIP() << "Selected GPU backend unavailable";
+    }
+
+    const fs::path dataset = temp_dir_ / "slam_colmap_export";
+    write_text_file(dataset / "sparse" / "0" / "cameras.txt", "1 PINHOLE 1 1 100 100 0.5 0.5\n");
+    write_text_file(dataset / "sparse" / "0" / "images.txt", "1 1 0 0 0 0 0 0 1 a.png\n\n");
+    write_png(dataset / "images" / "a.png");
+
+    // Trackless binary points3D.bin (all track_length == 0).
+    {
+        std::ofstream out(dataset / "sparse" / "0" / "points3D.bin", std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        const uint64_t count = 3;
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t pid = i + 1;
+            const double xyz[3] = {static_cast<double>(i), 1.0, 2.0};
+            const uint8_t rgb[3] = {10, 20, 30};
+            const double err = 0.0;
+            const uint64_t tlen = 0;
+            out.write(reinterpret_cast<const char*>(&pid), sizeof(pid));
+            out.write(reinterpret_cast<const char*>(xyz), sizeof(xyz));
+            out.write(reinterpret_cast<const char*>(rgb), sizeof(rgb));
+            out.write(reinterpret_cast<const char*>(&err), sizeof(err));
+            out.write(reinterpret_cast<const char*>(&tlen), sizeof(tlen));
+        }
+        out.close();
+        ASSERT_TRUE(out.good());
+    }
+
+    // Companion points3D.ply carrying surface normals (like LiDAR SLAM exports).
+    write_text_file(dataset / "sparse" / "0" / "points3D.ply",
+                    "ply\n"
+                    "format ascii 1.0\n"
+                    "element vertex 3\n"
+                    "property float x\n"
+                    "property float y\n"
+                    "property float z\n"
+                    "property float nx\n"
+                    "property float ny\n"
+                    "property float nz\n"
+                    "property uchar red\n"
+                    "property uchar green\n"
+                    "property uchar blue\n"
+                    "end_header\n"
+                    "0 1 2 0 0 1 10 20 30\n"
+                    "1 1 2 0 0 1 10 20 30\n"
+                    "2 1 2 0 0 1 10 20 30\n");
+
+    lfs::io::ColmapLoader loader;
+    const lfs::io::LoadOptions opts{
+        .min_track_length = 3,
+        .allow_random_seed = true,
+    };
+
+    // With companion points3D.ply: skips track filter, reloads points3D.ply with normals, no random fallback.
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 3u);
+        EXPECT_TRUE(scene.point_cloud->normals.is_valid());
+        EXPECT_TRUE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("min track length filter skipped") != std::string::npos;
+        }));
+        EXPECT_FALSE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("random initialization") != std::string::npos;
+        }));
+    }
+
+    // Without points3D.ply (only trackless points3D.bin): keeps all 3 points, no random fallback.
+    fs::remove(dataset / "sparse" / "0" / "points3D.ply");
+    {
+        const auto loaded = loader.load(dataset, opts);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        const auto& scene = std::get<lfs::io::LoadedScene>(loaded->data);
+        ASSERT_NE(scene.point_cloud, nullptr);
+        EXPECT_EQ(scene.point_cloud->size(), 3u);
+        EXPECT_TRUE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("min track length filter skipped") != std::string::npos;
+        }));
+        EXPECT_FALSE(std::ranges::any_of(loaded->warnings, [](const std::string& w) {
+            return w.find("random initialization") != std::string::npos;
+        }));
+    }
+}
+
 // Catches a wrong parallax limit or ray centre, resolved points that move, a far point clamped off its ray, depths
 // along the baseline (no resolvable parallax) treated as resolvable, and viewer imports without camera views that
 // clamp. Two cameras 1 apart with a 100 px focal resolve 0.25 px of parallax straight ahead out to 400.
@@ -474,6 +649,37 @@ TEST_F(ColmapImageLayoutTest, BrokenDepthIsIgnoredUnlessDepthLoadingIsEnabled) {
         lfs::io::read_colmap_cameras_and_images_text(dataset_dir, "images", {.load_depths = true});
     ASSERT_FALSE(with_depth.has_value());
     EXPECT_EQ(with_depth.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+
+    const auto with_auto_depth = lfs::io::read_colmap_cameras_and_images_text(
+        dataset_dir, "images", {.load_depths = true, .depth_auto_generate = true});
+    ASSERT_TRUE(with_auto_depth.has_value()) << with_auto_depth.error().format();
+    ASSERT_EQ(std::get<0>(with_auto_depth->value).size(), 1u);
+    EXPECT_FALSE(std::get<0>(with_auto_depth->value)[0]->has_depth());
+}
+
+TEST_F(ColmapImageLayoutTest, CorruptNormalFailsWithoutAutoGenerateAndClearsWithAutoGenerate) {
+    const fs::path dataset_dir = temp_dir_ / "broken_normal_dataset";
+    write_minimal_colmap_text_dataset(dataset_dir, "frame_0000.png");
+    write_png(dataset_dir / "images" / "frame_0000.png");
+    const fs::path normal_path = dataset_dir / "normals" / "frame_0000.png";
+    fs::create_directories(normal_path.parent_path());
+    std::array<uint16_t, 8 * 8 * 3> pixels{};
+    pixels.fill(32768);
+    ASSERT_TRUE(lfs::core::save_png(normal_path, pixels.data(), 8, 8, 3, 16, 1));
+    const auto full_size = fs::file_size(normal_path);
+    ASSERT_GT(full_size, 40u);
+    fs::resize_file(normal_path, full_size / 2);
+
+    const auto without_auto =
+        lfs::io::read_colmap_cameras_and_images_text(dataset_dir, "images", {.load_normals = true});
+    ASSERT_FALSE(without_auto.has_value());
+    EXPECT_EQ(without_auto.error().code, lfs::io::ErrorCode::CORRUPTED_DATA);
+
+    const auto with_auto = lfs::io::read_colmap_cameras_and_images_text(
+        dataset_dir, "images", {.load_normals = true, .normal_auto_generate = true});
+    ASSERT_TRUE(with_auto.has_value()) << with_auto.error().format();
+    ASSERT_EQ(std::get<0>(with_auto->value).size(), 1u);
+    EXPECT_FALSE(std::get<0>(with_auto->value)[0]->has_normal());
 }
 
 TEST_F(ColmapImageLayoutTest, AmbiguousMaskOnlyFailsWhenMaskLoadingEnabled) {
@@ -526,7 +732,7 @@ TEST_F(ColmapImageLayoutTest, AcceptsIntegerRatioDepthForScaledImages) {
     const fs::path dataset_dir = temp_dir_ / "scaled_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path depth_path = dataset_dir / "depth" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +
@@ -548,7 +754,7 @@ TEST_F(ColmapImageLayoutTest, RejectsAspectMismatchedDepthForScaledImages) {
     const fs::path dataset_dir = temp_dir_ / "mismatched_scaled_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path depth_path = dataset_dir / "depth" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +
@@ -611,7 +817,7 @@ TEST_F(ColmapImageLayoutTest, SkipsAspectMismatchedDepthWhenAutoGenerate) {
     const fs::path dataset_dir = temp_dir_ / "regen_depth_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path depth_path = dataset_dir / "depth" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +
@@ -643,7 +849,7 @@ TEST(SidecarDimensionsContract, OriginalSizePassesForSmallerTrainingImage) {
 TEST_F(ColmapImageLayoutTest, HalfResolutionDepthAndNormalReachTrainingSize) {
     LFS_CUDA_BACKEND_OR_RETURN();
     ensure_image_loader();
-    const auto source = read_bicycle_pixels();
+    const auto source = make_source_pixels();
     for (const bool blender : {false, true}) {
         for (const int bits : {8, 16}) {
             const auto dataset = temp_dir_ / (std::to_string(blender) + "_" + std::to_string(bits));
@@ -763,7 +969,7 @@ TEST_F(ColmapImageLayoutTest, TrainingRequestsResizePriorsLargerThanTheTrainingI
     if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend()))
         GTEST_SKIP() << "CUDA device required";
     ensure_image_loader();
-    const auto source = read_bicycle_pixels();
+    const auto source = make_source_pixels();
     for (const bool larger : {true, false}) {
         SCOPED_TRACE(larger ? "prior at the photo's 154 x 102" : "prior at 77 x 51");
         const int prior_w = larger ? 154 : 77;
@@ -827,7 +1033,7 @@ TEST_F(ColmapImageLayoutTest, AcceptsOriginalSizeNormalForScaledImages) {
     const fs::path dataset_dir = temp_dir_ / "original_normal_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path normal_path = dataset_dir / "normals" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +
@@ -847,7 +1053,7 @@ TEST_F(ColmapImageLayoutTest, RejectsMismatchedNormalWithoutAutoGenerate) {
     const fs::path dataset_dir = temp_dir_ / "mismatched_normal_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path normal_path = dataset_dir / "normals" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +
@@ -867,7 +1073,7 @@ TEST_F(ColmapImageLayoutTest, SkipsMismatchedNormalWhenAutoGenerate) {
     const fs::path dataset_dir = temp_dir_ / "regen_normal_dataset";
     const fs::path image_path = dataset_dir / "images_2" / "frame.png";
     const fs::path normal_path = dataset_dir / "normals" / "frame.png";
-    const BicyclePixels source = read_bicycle_pixels();
+    const SourcePixels source = make_source_pixels();
 
     write_text_file(dataset_dir / "cameras.txt",
                     "1 PINHOLE " + std::to_string(source.width) + " " + std::to_string(source.height) +

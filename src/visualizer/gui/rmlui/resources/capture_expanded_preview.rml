@@ -1,0 +1,41 @@
+<rml>
+<head>
+  <link type="text/template" href="floating_window.rml"/>
+  <link type="text/rcss" href="capture_expanded_preview.rcss"/>
+  <link type="text/rcss" href="capture_preview_badges.rcss"/>
+  <link type="text/rcss" href="capture_mask_tools.rcss"/>
+  <link type="text/template" href="capture_mask_tools.rml"/>
+</head>
+<body template="floating-window" data-model="capture_preview">
+  <div class="capture-expanded-body">
+    <div class="capture-expanded-media">
+      <panorama-preview id="capture-expanded-panorama" class="capture-expanded-panorama" data-if="panoramic"/>
+      <div class="capture-expanded-lenses" data-if="!panoramic">
+        <div id="capture-expanded-lens-0" class="capture-expanded-lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge" data-if="second_lens">@tr:capture.lane_lens1_short</span><div id="capture-expanded-lens-0-cursor" class="capture-brush-cursor"></div></div>
+        <div id="capture-expanded-lens-1" class="capture-expanded-lens" data-if="second_lens" data-pointer-drag="0"><span class="capture-expanded-lens-badge">@tr:capture.lane_lens2_short</span><div id="capture-expanded-lens-1-cursor" class="capture-brush-cursor"></div></div>
+      </div>
+    </div>
+    <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
+    <div class="capture-expanded-toolbar">
+      <button id="capture-expanded-close" class="btn btn--secondary capture-expanded-button"
+              data-event-click="close" data-attr-title="close_label"
+              data-attr-aria-label="close_label"><img src="../icon/arrows-minimize.png"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="back"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="back_label" data-attr-aria-label="back_label"><img src="../icon/sequencer/skip-back.png"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="play"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="play_label" data-attr-aria-label="play_label"><img data-attr-src="play_icon"/></button>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="forward"
+              data-attrif-disabled="!can_transport"
+              data-attr-title="forward_label" data-attr-aria-label="forward_label"><img src="../icon/sequencer/skip-forward.png"/></button>
+      <span class="capture-expanded-time">{{frame_time}}</span>
+      <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
+      <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
+      <button class="btn btn--secondary capture-expanded-button" data-event-click="panorama" data-if="can_panorama"
+              data-class-active="panoramic" data-attr-aria-pressed="panoramic ? 'true' : 'false'"
+              data-attr-title="panorama_label" data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+    </div>
+  </div>
+</body>
+</rml>

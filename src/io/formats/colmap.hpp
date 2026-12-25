@@ -51,6 +51,9 @@ namespace lfs::io {
         std::vector<float> qvec = {1.0f, 0.0f, 0.0f, 0.0f};
         std::vector<float> tvec = {0.0f, 0.0f, 0.0f};
         std::vector<ImagePoint2D> points2D;
+        std::optional<double> capture_seconds = {};
+        std::string capture_camera_name = {};
+        int capture_camera_id = 0;
     };
 
     struct Point3DTrackElement {
@@ -175,6 +178,28 @@ namespace lfs::io {
         const LoadOptions& options = {});
 
     /**
+     * @brief Find the images folder of a COLMAP dataset
+     * @param base Base directory containing COLMAP data
+     * @param images_folder Requested folder, inside the dataset or relative to the working directory
+     * @return The folder to load: `images_folder`, its absolute path outside the dataset, or "."
+     *         when the images sit next to the metadata.
+     */
+    Result<std::string> resolve_colmap_images_folder(
+        const std::filesystem::path& base,
+        const std::string& images_folder);
+
+    /**
+     * @brief Find the masks in <base>/camera_masks that fit the dataset's cameras
+     *
+     * Empty without that folder or when the dataset cannot be read; loading it
+     * reports the error. See discover_dataset_camera_masks().
+     */
+    std::vector<lfs::core::param::CameraMaskSpec> discover_colmap_camera_masks(
+        const std::filesystem::path& base,
+        const std::string& images_folder = "images",
+        const LoadOptions& options = {});
+
+    /**
      * @brief Read COLMAP point cloud from text file
      * @param filepath Base directory containing points3D.txt
      * @return PointCloud
@@ -220,6 +245,8 @@ namespace lfs::io {
 
     struct ColmapWriteOptions {
         ColmapWriteFormat format = ColmapWriteFormat::Auto;
+        // An in-memory SLAM dataset has no source sparse records or observation tracks.
+        bool from_scene = false;
     };
 
     /**
@@ -230,7 +257,7 @@ namespace lfs::io {
      * Binary sparse metadata is preferred when both binary and text files exist.
      */
     Result<std::filesystem::path> find_colmap_sparse_model_path(
-        const std::filesystem::path& source_base);
+        const std::filesystem::path& source_base, bool* binary = nullptr);
 
     /**
      * @brief Write transformed cameras and point cloud back to COLMAP sparse files

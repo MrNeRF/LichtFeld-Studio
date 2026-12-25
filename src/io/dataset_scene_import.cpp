@@ -1,10 +1,78 @@
+#include "core/camera_training.hpp"
 #include "core/native_fs.hpp"
 #include "core/tensor_backend.hpp"
 #include "dataset_scene_import_internal.hpp"
 #include <cassert>
+#include <map>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 namespace lfs::training {
+    std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
+        size_t count, const std::function<std::string_view(size_t)>& image_name) {
+        struct Slots {
+            std::optional<size_t> first, second;
+        };
+        std::unordered_map<std::string_view, Slots> frames;
+        for (size_t i = 0; i < count; ++i) {
+            auto stem = image_name(i);
+            const auto start = stem.find_last_of("/\\") + 1;
+            const auto dot = stem.find_last_of('.');
+            if (dot > start)
+                stem = stem.substr(0, dot);
+            constexpr size_t suffix = std::string_view("_lens1").size();
+            if (stem.size() <= start + suffix || !(stem.ends_with("_lens1") || stem.ends_with("_lens2")))
+                continue;
+            auto& frame = frames[stem.substr(0, stem.size() - suffix)];
+            auto& slot = stem.back() == '1' ? frame.first : frame.second;
+            if (!slot)
+                slot = i;
+        }
+        std::vector<std::pair<size_t, size_t>> pairs;
+        for (const auto& [name, frame] : frames)
+            if (frame.first && frame.second)
+                pairs.emplace_back(*frame.first, *frame.second);
+        return pairs;
+    }
+
+    int effectiveEvaluationStride(const core::param::TrainingParameters& params, const size_t camera_count) {
+        const int requested = std::max(1, params.dataset.test_every);
+        if (!params.optimization.holds_out_eval_images() || params.overrides.has_dataset_key("test_every") ||
+            camera_count <= 512)
+            return requested;
+
+        constexpr size_t max_auto_eval_images = 64;
+        const int stride = static_cast<int>((camera_count + max_auto_eval_images - 1) / max_auto_eval_images);
+        if (stride <= requested)
+            return requested;
+        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
+                 camera_count, requested, stride, (camera_count + static_cast<size_t>(stride) - 1) / static_cast<size_t>(stride));
+        return stride;
+    }
+
+    void assignEvaluationSplit(const core::param::TrainingParameters& params,
+                               std::span<const std::shared_ptr<core::Camera>> cameras,
+                               const std::optional<int> explicit_stride) {
+        const bool hold_out = params.optimization.holds_out_eval_images();
+        // A pair takes the position of its first photograph in the existing sort order.
+        std::vector<size_t> partner(cameras.size(), cameras.size());
+        if (hold_out) {
+            for (auto [a, b] : dual_lens_pairs(cameras.size(), [&](size_t i) -> std::string_view {
+                     return cameras[i]->image_name();
+                 }))
+                partner[std::max(a, b)] = std::min(a, b);
+        }
+        const size_t stride = explicit_stride ? static_cast<size_t>(std::max(1, *explicit_stride))
+                                              : static_cast<size_t>(effectiveEvaluationStride(params, cameras.size()));
+        size_t frame = 0;
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            if (partner[i] < i)
+                cameras[i]->set_split(cameras[partner[i]]->split());
+            else
+                cameras[i]->set_split(hold_out && frame++ % stride == 0 ? core::CameraSplit::Eval : core::CameraSplit::Train);
+        }
+    }
+
     namespace {
         int effectiveMinTrackLengthForLoad(const lfs::core::param::TrainingParameters& params) {
             if (params.dataset.min_track_length > 0 &&
@@ -163,6 +231,8 @@ namespace lfs::training {
                 return initFileError(std::format("'{}': invalid SplatData", path_utf8));
             }
 
+            if ((*splat_ptr)->playback_timeline)
+                return initFileError("A splat with a clip schedule cannot initialize training");
             auto preview = pointCloudPreviewFromSplat(**splat_ptr);
             if (!preview || preview->size() <= 0) {
                 return initFileError(std::format("'{}' contains no points", path_utf8));
@@ -233,7 +303,8 @@ namespace lfs::training {
             const lfs::core::param::TrainingParameters& params,
             lfs::core::Scene& scene,
             lfs::io::LoadResult& load_result,
-            const bool direct_load) {
+            const bool direct_load,
+            const lfs::core::CameraSplitByIdentity* const split = nullptr) {
             return std::visit([&](auto&& data) -> std::expected<void, std::string> {
                 using T = std::decay_t<decltype(data)>;
 
@@ -251,19 +322,45 @@ namespace lfs::training {
                     return {};
 
                 } else if constexpr (std::is_same_v<T, lfs::io::LoadedScene>) {
+                    if (params.temporal_training) {
+                        for (const auto& camera : data.cameras) {
+                            if (auto time = lfs::core::temporalObservationTime(camera.get()); !time)
+                                return std::unexpected(std::string(time.error().user_message()));
+                        }
+                    }
                     scene.setSceneCenter(load_result.scene_center);
                     scene.setTrainingDataOrigin(centralizedDatasetOrigin(load_result.georeference));
                     scene.setImagesHaveAlpha(load_result.images_have_alpha);
 
-                    std::string dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.filename());
+                    const auto& source = params.dataset.data_path;
+                    const auto dataset_folder = params.temporal_training ? source.parent_path() : source;
+                    std::string dataset_name = lfs::core::path_to_utf8(dataset_folder.filename());
                     if (dataset_name.empty()) {
-                        dataset_name = lfs::core::path_to_utf8(params.dataset.data_path.parent_path().filename());
+                        dataset_name = lfs::core::path_to_utf8(dataset_folder.parent_path().filename());
                     }
                     if (dataset_name.empty()) {
                         dataset_name = "Dataset";
                     }
 
                     const auto dataset_id = scene.addDataset(dataset_name);
+
+                    if (params.temporal_training) {
+                        std::map<double, std::size_t> frame_numbers;
+                        std::map<std::string, std::vector<std::shared_ptr<lfs::core::Camera>>> views;
+                        for (auto& camera : data.cameras) {
+                            frame_numbers.try_emplace(camera->capture_seconds().value(), frame_numbers.size() + 1);
+                            views[camera->image_name()].push_back(std::move(camera));
+                        }
+                        for (auto& [name, observations] : views) {
+                            const auto group = scene.addCameraGroup(name, dataset_id, observations.size());
+                            for (auto& observation : observations) {
+                                const auto frame = frame_numbers.at(observation->capture_seconds().value());
+                                scene.addCamera(std::format("{} [{:04}]", name, frame), group, std::move(observation));
+                            }
+                        }
+                        return {};
+                    }
+
                     if (auto attached = attachDatasetPointCloud(params, scene, dataset_id, data, direct_load);
                         !attached) {
                         return std::unexpected(std::string(attached.error().user_message()));
@@ -271,28 +368,36 @@ namespace lfs::training {
 
                     auto cameras = data.cameras;
                     const bool hold_out = params.optimization.holds_out_eval_images();
-                    const int test_every = params.dataset.test_every;
-                    if (hold_out && !params.resume_checkpoint) {
-                        std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
-                            if (lhs->image_name() != rhs->image_name())
-                                return lhs->image_name() < rhs->image_name();
-                            return lhs->uid() < rhs->uid();
+                    if (hold_out && (!params.resume_checkpoint || split)) {
+                        std::stable_sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
+                            return lfs::core::CameraReloadIdentities::less(*lhs, *rhs);
                         });
+                    }
+                    std::vector<lfs::core::CameraSplit> kept_split;
+                    if (hold_out && split && split->size() == cameras.size()) {
+                        lfs::core::CameraReloadIdentities identities;
+                        for (const auto& camera : cameras) {
+                            const auto found = split->find(identities.next(*camera, camera->image_path()));
+                            if (found == split->end()) {
+                                kept_split.clear();
+                                break;
+                            }
+                            kept_split.push_back(found->second);
+                        }
+                    }
+                    if (kept_split.empty()) {
+                        assignEvaluationSplit(params, cameras);
+                    } else {
+                        for (size_t i = 0; i < cameras.size(); ++i)
+                            cameras[i]->set_split(kept_split[i]);
                     }
                     size_t train_count = 0;
                     size_t val_count = 0;
                     size_t mask_count = 0;
-                    for (size_t i = 0; i < cameras.size(); ++i) {
-                        const bool is_eval = hold_out && (i % test_every) == 0;
-                        cameras[i]->set_split(is_eval ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
-                        if (is_eval) {
-                            ++val_count;
-                        } else {
-                            ++train_count;
-                        }
-                        if (cameras[i]->has_mask()) {
+                    for (const auto& camera : cameras) {
+                        camera->split() == lfs::core::CameraSplit::Eval ? ++val_count : ++train_count;
+                        if (camera->has_mask())
                             ++mask_count;
-                        }
                     }
 
                     const std::unordered_set<int> disabled(params.disabled_camera_uids.begin(), params.disabled_camera_uids.end());
@@ -304,18 +409,16 @@ namespace lfs::training {
                     const auto cameras_group_id = scene.addGroup("Cameras", dataset_id);
                     const auto train_cameras_id = scene.addCameraGroup(
                         "Training", cameras_group_id, train_count);
-                    for (size_t i = 0; i < cameras.size(); ++i) {
-                        if (!hold_out || (i % test_every) != 0) {
-                            add_camera(cameras[i], train_cameras_id);
-                        }
+                    for (const auto& camera : cameras) {
+                        if (camera->split() == lfs::core::CameraSplit::Train)
+                            add_camera(camera, train_cameras_id);
                     }
-                    if (hold_out && val_count > 0) {
+                    if (val_count > 0) {
                         const auto val_cameras_id = scene.addCameraGroup(
                             "Validation", cameras_group_id, val_count);
-                        for (size_t i = 0; i < cameras.size(); ++i) {
-                            if ((i % test_every) == 0) {
-                                add_camera(cameras[i], val_cameras_id);
-                            }
+                        for (const auto& camera : cameras) {
+                            if (camera->split() == lfs::core::CameraSplit::Eval)
+                                add_camera(camera, val_cameras_id);
                         }
                     }
 
@@ -426,6 +529,7 @@ namespace lfs::training {
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
+            const bool antialiased = model.is_antialiased();
             auto frozen_ranges = model.frozen_ranges();
             lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
             lfs::core::Tensor densification_info = model._densification_info;
@@ -555,6 +659,7 @@ namespace lfs::training {
                                           scene_scale,
                                           lfs::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+            migrated.set_antialiased(antialiased);
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
                 migrated.refresh_deleted_count();
@@ -566,6 +671,9 @@ namespace lfs::training {
                 migrated._max_screen_share = std::move(max_screen_share);
             }
             migrated.set_frozen_ranges(std::move(frozen_ranges));
+            migrated.temporal_rows = std::move(model.temporal_rows);
+            migrated.temporal_time_range = model.temporal_time_range;
+            migrated.playback_timeline = std::move(model.playback_timeline);
             std::swap(model, migrated);
             model.set_tensor_allocator(tensor_allocator);
             if (capacity_ensure) {
@@ -588,7 +696,9 @@ namespace lfs::training {
     }
 
     lfs::io::Result<lfs::io::LoadResult> loadTrainingData(
-        const lfs::core::param::TrainingParameters& params) {
+        const lfs::core::param::TrainingParameters& params,
+        const std::stop_token stop,
+        const DatasetSeedPolicy& seeds) {
 
         auto data_loader = lfs::io::Loader::create();
 
@@ -604,7 +714,7 @@ namespace lfs::training {
             .load_normals = training_normal_priors_enabled(params.optimization) ||
                             params.optimization.enable_eval,
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate,
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization),
             .centralize = parse_centralize(params.dataset.centralize_dataset),
             .progress = [&data_path](float percentage, const std::string& message) {
                 LOG_DEBUG("[{:5.1f}%] {}", percentage, message);
@@ -613,7 +723,13 @@ namespace lfs::training {
                     .progress = percentage,
                     .step = message}
                     .emit();
-            }};
+            },
+            .allow_random_seed = seeds.allow_random_seed,
+            .load_seed_points = seeds.load_seed_points,
+            .colmap_timed_observations = {seeds.colmap_observations.begin(), seeds.colmap_observations.end()},
+            .camera_masks = params.dataset.camera_masks};
+        if (stop.stop_possible())
+            load_options.cancel_requested = [stop] { return stop.stop_requested(); };
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(params.dataset.data_path));
         return data_loader->load(params.dataset.data_path, load_options);
@@ -632,6 +748,11 @@ namespace lfs::training {
     std::expected<void, std::string> validateDatasetPath(
         const lfs::core::param::TrainingParameters& params) {
 
+        if (params.temporal_training) {
+            if (!lfs::core::native_fs::is_regular_file(params.dataset.data_path))
+                return std::unexpected("Temporal training requires a readable capture manifest");
+            return {};
+        }
         auto data_loader = lfs::io::Loader::create();
 
         lfs::io::LoadOptions load_options{
@@ -644,7 +765,8 @@ namespace lfs::training {
             .load_depths = training_depth_priors_enabled(params.optimization),
             .load_normals = training_normal_priors_enabled(params.optimization),
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = params.optimization.depth_auto_generate};
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization),
+            .camera_masks = params.dataset.camera_masks};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
         if (!result) {
@@ -656,9 +778,10 @@ namespace lfs::training {
     std::expected<void, std::string> applyLoadResultToScene(
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene,
-        lfs::io::LoadResult&& load_result) {
+        lfs::io::LoadResult&& load_result,
+        const lfs::core::CameraSplitByIdentity* const split) {
 
-        return installLoadedDataset(params, scene, load_result, false);
+        return installLoadedDataset(params, scene, load_result, false, split);
     }
 
     void preloadInitMesh(const lfs::core::param::TrainingParameters& params) {

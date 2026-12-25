@@ -3,6 +3,7 @@
 
 #include "metal_families.hpp"
 #include "metal_kernels.hpp"
+#include "training_image_portable.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -184,6 +185,7 @@ namespace lfs::training {
             .flip_error_map = metal_flip_error_map,
             .flip_error_image = metal_flip_error_image,
             .roi_polygon = true,
+            .downsample = portable_downsample,
         };
         return ops;
     }

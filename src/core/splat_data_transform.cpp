@@ -5,12 +5,14 @@
 #include "core/splat_data_transform.hpp"
 #include "core/assert.hpp"
 #include "core/cuda/sh_layout.cuh"
+#include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor_backend.hpp"
+#include "core/tensor_cuda_interop.hpp"
 #include "core/tensor_fused.hpp"
 #include "core/tensor_sh.hpp"
 #include "core/tensor_splat.hpp"
@@ -34,40 +36,169 @@ namespace lfs::core {
 
     namespace {
 
-        // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions. Host positions use selection
-        // instead of a full sort: the same order statistics without the seconds a sort of millions of points takes.
-        void percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding) {
+        constexpr bool kDefaultHostPercentileBounds =
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+            true;
+#else
+            false;
+#endif
+
+        constexpr bool use_host_percentile(const BoundsBackend backend) {
+            return backend == BoundsBackend::Host ||
+                   (backend == BoundsBackend::Auto && kDefaultHostPercentileBounds);
+        }
+
+        // Every step-th row of GPU positions in pageable host memory.
+        Tensor download_percentile_sample(const Tensor& means, const size_t step, const size_t samples) {
+#if LFS_HAS_CUDA
+            const bool dense_rows = step == 1 && means.is_contiguous() && samples == means.size(0);
+            if (!dense_rows && gpu_backend_of(means) == GpuBackend::CUDA) {
+                // Copy the rows directly: a device gather would build its kernels first.
+                constexpr size_t row_bytes = 3 * sizeof(float);
+                const auto* source = means.ptr<float>();
+                const auto stream = prepare_inputs_for_stream({&means}, nullptr);
+                const auto rows_to_copy = means.stride(0) == 0 ? 1 : samples;
+                auto host = Tensor::empty_pageable_host({rows_to_copy, 3}, DataType::Float32);
+                auto* destination = host.ptr<float>();
+                if (means.stride(1) == 1 && means.stride(0) >= 3) {
+                    LFS_CUDA_CHECK(cudaMemcpy2DAsync(destination, row_bytes, source,
+                                                     step * means.stride(0) * sizeof(float), row_bytes, rows_to_copy,
+                                                     cudaMemcpyDeviceToHost, stream));
+                } else {
+                    // Views can have strided columns or a broadcast row.
+                    const auto pitch = std::max<size_t>(1, step * means.stride(0)) * sizeof(float);
+                    for (size_t axis = 0; axis < 3; ++axis) {
+                        LFS_CUDA_CHECK(cudaMemcpy2DAsync(destination + axis, row_bytes,
+                                                         source + axis * means.stride(1), pitch,
+                                                         sizeof(float), rows_to_copy, cudaMemcpyDeviceToHost, stream));
+                    }
+                }
+                means.record_stream(stream);
+                LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (rows_to_copy != samples) {
+                    auto expanded = Tensor::empty_pageable_host({samples, 3}, DataType::Float32);
+                    auto* out = expanded.ptr<float>();
+                    for (size_t row = 0; row < samples; ++row)
+                        std::copy_n(destination, 3, out + row * 3);
+                    return expanded;
+                }
+                return host;
+            }
+#endif
+            return (step == 1 ? means : means.slice(0, 0, means.size(0), step)).to_pageable_host();
+        }
+
+        // Exact bounds of the finite rows of [N, 3] positions, without the rows `deleted` marks. Reduces in bounded
+        // row chunks: an index list plus a gathered copy cost 20 bytes per row, which a viewport pick cannot take
+        // from a training run at the VRAM limit.
+        bool finite_bounds(const Tensor& means, const Tensor* deleted, glm::vec3& min_bounds, glm::vec3& max_bounds,
+                           const float padding) {
+            constexpr std::size_t kChunkRows = std::size_t{1} << 20;
+            constexpr float kInf = std::numeric_limits<float>::infinity();
+            const auto rows = static_cast<std::size_t>(means.size(0));
+            std::vector<Tensor> lows;
+            std::vector<Tensor> highs;
+            for (std::size_t start = 0; start < rows; start += kChunkRows) {
+                const std::size_t end = std::min(rows, start + kChunkRows);
+                const Tensor part = means.slice(0, start, end);
+                Tensor drop = part.isfinite().all(1, true).logical_not();
+                if (deleted)
+                    drop = drop.logical_or(deleted->slice(0, start, end).to(DataType::Bool).unsqueeze(1));
+                drop = drop.logical_or(part.isfinite().logical_not());
+                lows.push_back(part.masked_fill(drop, kInf).min(0));
+                highs.push_back(part.masked_fill(drop, -kInf).max(0));
+            }
+            const auto lo = Tensor::stack(lows).min(0).cpu();
+            const auto hi = Tensor::stack(highs).max(0).cpu();
+            const float* low = lo.ptr<float>();
+            const float* high = hi.ptr<float>();
+            if (!(low[0] <= high[0]) || !(low[1] <= high[1]) || !(low[2] <= high[2]))
+                return false;
+            for (int i = 0; i < 3; ++i) {
+                min_bounds[i] = low[i] - padding;
+                max_bounds[i] = high[i] + padding;
+            }
+            return true;
+        }
+
+        // Bounds between the 1st and 99th percentile of every axis of [N, 3] positions.
+        // Clouds up to 512K points use exact order statistics; larger clouds use a
+        // uniform stride sample to bound transfer size and selection cost.
+        bool percentile_bounds(const Tensor& means, glm::vec3& min_bounds, glm::vec3& max_bounds, const float padding,
+                               const bool prefer_host, const Tensor* deleted_mask = nullptr) {
             LFS_ASSERT(means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32);
-            const int64_t n = means.size(0);
-            const int64_t lo = n / 100;
-            const int64_t hi = n - 1 - lo;
-            if (means.device() == Device::CUDA) {
+            constexpr int64_t kExactPercentileLimit = 524288;
+            constexpr int64_t kTargetPercentileSamples = 262144;
+            const int64_t rows = means.size(0);
+            const auto* const deleted = deleted_mask ? deleted_mask->ptr<uint8_t>() : nullptr;
+            const int64_t n = deleted ? std::count(deleted, deleted + rows, uint8_t{0}) : rows;
+            if (n == 0)
+                return false;
+            const int64_t step = (n > kExactPercentileLimit) ? (n / kTargetPercentileSamples) : 1;
+
+            const int64_t sn = (n + step - 1) / step;
+            const bool on_gpu = means.device() == Device::GPU;
+            if (on_gpu && !prefer_host) {
+                const Tensor sampled =
+                    step > 1 ? means.slice(0, 0, static_cast<size_t>(n), static_cast<size_t>(step)).contiguous()
+                             : means;
+                const int64_t lo = sn / 100;
+                const int64_t hi = sn - 1 - lo;
                 for (int i = 0; i < 3; ++i) {
-                    const auto sorted = means.slice(1, i, i + 1).squeeze(1).sort(0, false).first;
+                    const auto sorted = sampled.slice(1, i, i + 1).squeeze(1).sort(0, false).first;
                     min_bounds[i] = sorted[lo].item() - padding;
                     max_bounds[i] = sorted[hi].item() + padding;
                 }
-                return;
+                return true;
             }
-            const auto host = means.contiguous();
+            // Bound the transfer and avoid a first-use GPU sort when host selection is active.
+            const Tensor host = on_gpu ? download_percentile_sample(means, step, sn)
+                                       : (means.is_contiguous() ? means : means.contiguous());
+            const int64_t host_step = on_gpu ? 1 : step;
             const float* const data = host.ptr<float>();
-            // NaN orders last so the comparison stays a strict weak ordering.
-            const auto less = [](const float a, const float b) { return a < b || (!std::isnan(a) && std::isnan(b)); };
             std::array<std::vector<float>, 3> columns;
             for (auto& column : columns)
-                column.resize(static_cast<size_t>(n));
-#pragma omp parallel for num_threads(3) if (n > 100000)
+                column.reserve(static_cast<size_t>(sn));
+            const auto append_finite = [&](const float* xyz) {
+                if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+                    return;
+                for (size_t axis = 0; axis < 3; ++axis)
+                    columns[axis].push_back(xyz[axis]);
+            };
+            if (deleted) {
+                // Sample by visible row index, preserving the order of the
+                // original gather without allocating a dense copy of the scene.
+                int64_t until_sample = 0;
+                for (int64_t row = 0; row < rows; ++row) {
+                    if (deleted[row])
+                        continue;
+                    if (until_sample == 0) {
+                        append_finite(data + row * 3);
+                        until_sample = step;
+                    }
+                    --until_sample;
+                }
+            } else {
+                for (int64_t sample = 0; sample < sn; ++sample)
+                    append_finite(data + sample * host_step * 3);
+            }
+            const auto count = columns.front().size();
+            if (count == 0)
+                return false;
+            const auto lo = n > 100 ? count / 100 : 0;
+            const auto hi = count - 1 - lo;
+#pragma omp parallel for num_threads(3) if (sn > 50000)
             for (int axis = 0; axis < 3; ++axis) {
                 auto& column = columns[static_cast<size_t>(axis)];
-                for (int64_t row = 0; row < n; ++row)
-                    column[static_cast<size_t>(row)] = data[row * 3 + axis];
                 const auto lower = column.begin() + lo;
                 const auto upper = column.begin() + hi;
-                std::nth_element(column.begin(), lower, column.end(), less);
-                std::nth_element(lower + 1, upper, column.end(), less);
+                std::nth_element(column.begin(), lower, column.end());
+                if (upper != lower)
+                    std::nth_element(lower + 1, upper, column.end());
                 min_bounds[axis] = *lower - padding;
                 max_bounds[axis] = *upper + padding;
             }
+            return true;
         }
 
         constexpr double SH_C1 = 0.48860251190291987;
@@ -449,10 +580,77 @@ namespace lfs::core {
             bool changes_sh = false;
         };
 
+        // Parent and child transforms are composed in float32. Allow the resulting
+        // rounding error for temporal motion while keeping the static affine cutoff.
+        constexpr float STATIC_SIMILARITY_TOLERANCE = 1e-6f;
+        constexpr float TEMPORAL_SIMILARITY_TOLERANCE = 1e-5f;
+
+        // Splits the 3x3 part into unit axes and their lengths. A uniform reflection counts as a similarity.
+        LinearPart decompose_linear(const glm::mat4& transform_matrix, const float tolerance) {
+            LinearPart part;
+            glm::mat3& rot_mat = part.rotation;
+            rot_mat = glm::mat3(transform_matrix);
+            glm::vec3& scale = part.scale;
+            for (int i = 0; i < 3; ++i) {
+                scale[i] = glm::length(rot_mat[i]);
+                if (scale[i] > 0.0f) {
+                    rot_mat[i] /= scale[i];
+                }
+            }
+            const float largest_scale = std::max({scale.x, scale.y, scale.z});
+            part.similarity = largest_scale > 0.0f &&
+                              std::abs(scale.x - scale.y) <= tolerance * largest_scale &&
+                              std::abs(scale.x - scale.z) <= tolerance * largest_scale &&
+                              std::abs(glm::dot(rot_mat[0], rot_mat[1])) <= tolerance &&
+                              std::abs(glm::dot(rot_mat[0], rot_mat[2])) <= tolerance &&
+                              std::abs(glm::dot(rot_mat[1], rot_mat[2])) <= tolerance;
+            return part;
+        }
+
+        // Rigid motion rows cannot express a stretched or mirrored trajectory.
+        bool moves_temporal_rows(const LinearPart& part) {
+            return part.similarity && glm::determinant(part.rotation) > 0.0f;
+        }
+
+        // The motion rows after `transform_matrix`; the source rows may be shared and stay untouched.
+        std::shared_ptr<std::vector<TemporalSplatRow>> transform_temporal_rows(
+            const std::vector<TemporalSplatRow>& source, const glm::mat4& transform_matrix) {
+            const auto part = decompose_linear(transform_matrix, TEMPORAL_SIMILARITY_TOLERANCE);
+            if (!moves_temporal_rows(part))
+                throw std::invalid_argument("Applying a non-uniform or reflected transform to temporal splats is unsupported");
+            const glm::dmat3 rotation(part.rotation);
+            const glm::dmat3 linear(transform_matrix);
+            const glm::dvec3 translation(transform_matrix[3]);
+            const double scale = glm::length(linear[0]);
+            auto transformed = std::make_shared<std::vector<TemporalSplatRow>>(source);
+            for (auto& row : *transformed) {
+                const auto vector = [&row](const size_t offset) {
+                    return glm::dvec3(row[offset], row[offset + 1], row[offset + 2]);
+                };
+                const auto set_vector = [&row](const size_t offset, const glm::dvec3& value) {
+                    row[offset] = value.x;
+                    row[offset + 1] = value.y;
+                    row[offset + 2] = value.z;
+                };
+                const bool quartic = row[temporal_row::motion_tag] == axial_quartic_motion_tag;
+                set_vector(temporal_row::anchor, linear * vector(temporal_row::anchor) + translation);
+                for (size_t twist = temporal_row::base_twist; twist < row.size(); twist += temporal_row::twist_width) {
+                    set_vector(twist, rotation * vector(twist));
+                    if (!quartic)
+                        set_vector(twist + temporal_row::linear_offset, linear * vector(twist + temporal_row::linear_offset));
+                }
+                if (quartic)
+                    for (const auto slot : axial_quartic_slots)
+                        row[slot] *= scale;
+            }
+            return transformed;
+        }
+
         // Steps shared by transform() and transform_canonical(): positions, orientation and
         // scale. Returns the decomposition the SH step needs.
         LinearPart transform_geometry_tensors(Tensor& means, Tensor& rotation, Tensor& scaling,
-                                              const glm::mat4& transform_matrix) {
+                                              const glm::mat4& transform_matrix,
+                                              const float similarity_tolerance = STATIC_SIMILARITY_TOLERANCE) {
             const int num_points = means.size(0);
             const auto device = means.device();
 
@@ -473,16 +671,9 @@ namespace lfs::core {
             means = transformed_means.slice(1, 0, 3).contiguous();
 
             // 2. Extract rotation from transform matrix
-            LinearPart part;
-            glm::mat3& rot_mat = part.rotation;
-            rot_mat = glm::mat3(transform_matrix);
-            glm::vec3& scale = part.scale;
-            for (int i = 0; i < 3; ++i) {
-                scale[i] = glm::length(rot_mat[i]);
-                if (scale[i] > 0.0f) {
-                    rot_mat[i] /= scale[i];
-                }
-            }
+            LinearPart part = decompose_linear(transform_matrix, similarity_tolerance);
+            const glm::mat3& rot_mat = part.rotation;
+            const glm::vec3& scale = part.scale;
 
             // A uniform reflection A=-sR has the same covariance action as sR.
             // Preserve the original splat axes instead of using an SVD whose basis
@@ -491,14 +682,7 @@ namespace lfs::core {
             glm::quat rotation_quat = glm::quat_cast(covariance_rotation);
 
             const bool has_rotation = has_significant_rotation(rotation_quat);
-            const float largest_scale = std::max({scale.x, scale.y, scale.z});
-            const bool similarity = largest_scale > 0.0f &&
-                                    std::abs(scale.x - scale.y) <= 1e-6f * largest_scale &&
-                                    std::abs(scale.x - scale.z) <= 1e-6f * largest_scale &&
-                                    std::abs(glm::dot(rot_mat[0], rot_mat[1])) <= 1e-6f &&
-                                    std::abs(glm::dot(rot_mat[0], rot_mat[2])) <= 1e-6f &&
-                                    std::abs(glm::dot(rot_mat[1], rot_mat[2])) <= 1e-6f;
-            part.similarity = similarity;
+            const bool similarity = part.similarity;
 
             if (!similarity) {
                 // Preserve the full affine covariance instead of averaging node
@@ -567,6 +751,10 @@ namespace lfs::core {
         }
 
     } // namespace
+
+    bool supports_temporal_splat_transform(const glm::mat4& transform_matrix) {
+        return moves_temporal_rows(decompose_linear(transform_matrix, TEMPORAL_SIMILARITY_TOLERANCE));
+    }
 
     SplatData& transform(SplatData& data, const Tensor& matrices) {
         const size_t count = data.means().size(0);
@@ -714,6 +902,8 @@ namespace lfs::core {
     SplatData& transform(SplatData& data, const Tensor& matrices, const Tensor& matrix_index) {
         if (!data.means().size(0))
             return data;
+        if (data.has_temporal_motion())
+            throw std::invalid_argument("Per-splat transforms of temporal splats are unsupported");
         const int degree = data.get_max_sh_degree();
         auto means = data.means(), rotation = data.rotation_raw(), scaling = data.scaling_raw();
         auto shN = degree ? data.shN_canonical().to(means.device()) : Tensor{};
@@ -736,14 +926,23 @@ namespace lfs::core {
 
         const GpuBackendScope backend_scope(gpu_backend_of(splat_data._means).value_or(default_gpu_backend()));
         const int num_points = splat_data._means.size(0);
+        const bool temporal = splat_data.has_temporal_motion();
+        // Rejects an unsupported transform before any tensor changes.
+        const auto transformed_motion = temporal && transform_matrix != glm::mat4(1.0f)
+                                            ? transform_temporal_rows(*splat_data.temporal_rows, transform_matrix)
+                                            : nullptr;
         const auto part = transform_geometry_tensors(splat_data._means, splat_data._rotation, splat_data._scaling,
-                                                     transform_matrix);
+                                                     transform_matrix,
+                                                     temporal ? TEMPORAL_SIMILARITY_TOLERANCE : STATIC_SIMILARITY_TOLERANCE);
         if (part.changes_sh && !rotate_sh_coefficients(splat_data, part.rotation)) {
             throw std::runtime_error("SH transformation is only supported up to degree 3.");
         }
 
         splat_data._scene_scale = transformed_scene_scale(splat_data._means, splat_data._scene_scale);
 
+        if (transformed_motion) {
+            splat_data.temporal_rows = transformed_motion;
+        }
         LOG_DEBUG("Transformed {} gaussians", num_points);
         return splat_data;
     }
@@ -1189,7 +1388,8 @@ namespace lfs::core {
                         glm::vec3& min_bounds,
                         glm::vec3& max_bounds,
                         const float padding,
-                        const bool use_percentile) {
+                        const bool use_percentile,
+                        const BoundsBackend backend) {
         const auto& means = splat_data.means();
         if (!means.is_valid() || means.size(0) == 0) {
             return false;
@@ -1199,45 +1399,30 @@ namespace lfs::core {
         const bool masked = splat_data.has_deleted_mask();
         if (!use_percentile && means.device() != Device::CPU && means.dtype() == DataType::Float32 &&
             means.ndim() == 2 && means.size(1) == 3 && (!masked || deleted.numel() >= means.size(0))) {
-            // Reduce in bounded row chunks: an index list plus a gathered copy cost
-            // 20 bytes per Gaussian, which a viewport pick cannot take from a
-            // training run at the VRAM limit. Rows with a non-finite coordinate are
-            // skipped like deleted ones.
-            constexpr std::size_t kChunkRows = std::size_t{1} << 20;
-            constexpr float kInf = std::numeric_limits<float>::infinity();
-            const auto rows = static_cast<std::size_t>(means.size(0));
-            std::vector<Tensor> lows;
-            std::vector<Tensor> highs;
-            for (std::size_t start = 0; start < rows; start += kChunkRows) {
-                const std::size_t end = std::min(rows, start + kChunkRows);
-                const Tensor part = means.slice(0, start, end);
-                Tensor drop = part.isfinite().all(1, true).logical_not();
-                if (masked)
-                    drop = drop.logical_or(deleted.slice(0, start, end).to(DataType::Bool).unsqueeze(1));
-                drop = drop.logical_or(part.isfinite().logical_not());
-                lows.push_back(part.masked_fill(drop, kInf).min(0));
-                highs.push_back(part.masked_fill(drop, -kInf).max(0));
-            }
-            const auto lo = Tensor::stack(lows).min(0).cpu();
-            const auto hi = Tensor::stack(highs).max(0).cpu();
-            const float* low = lo.ptr<float>();
-            const float* high = hi.ptr<float>();
-            if (!(low[0] <= high[0]) || !(low[1] <= high[1]) || !(low[2] <= high[2]))
-                return false;
-            for (int i = 0; i < 3; ++i) {
-                min_bounds[i] = low[i] - padding;
-                max_bounds[i] = high[i] + padding;
-            }
-            return true;
+            return finite_bounds(means, masked ? &deleted : nullptr, min_bounds, max_bounds, padding);
         }
 
-        // Filter deleted gaussians (index_select preserves [N,3] shape)
         Tensor visible_means = means;
-        if (splat_data.has_deleted_mask()) {
-            const auto visible_indices = splat_data.deleted().logical_not().nonzero().squeeze(1);
+        Tensor deleted_mask = deleted;
+        const bool prefer_host = use_host_percentile(backend);
+        if (use_percentile && masked && (means.device() == Device::CPU || prefer_host)) {
+            if (means.device() == Device::GPU)
+                visible_means = download_percentile_sample(means, 1, means.size(0));
+            if (deleted_mask.device() == Device::GPU)
+                deleted_mask = deleted_mask.to_pageable_host();
+            if (deleted_mask.ndim() == 1 && deleted_mask.numel() == static_cast<size_t>(means.size(0)) &&
+                (deleted_mask.dtype() == DataType::Bool || deleted_mask.dtype() == DataType::UInt8)) {
+                if (!deleted_mask.is_contiguous())
+                    deleted_mask = deleted_mask.contiguous();
+                return percentile_bounds(visible_means, min_bounds, max_bounds, padding, prefer_host,
+                                         &deleted_mask);
+            }
+        }
+        if (masked) {
+            const auto visible_indices = deleted_mask.logical_not().nonzero().squeeze(1);
             if (visible_indices.size(0) == 0)
                 return false;
-            visible_means = means.index_select(0, visible_indices);
+            visible_means = visible_means.index_select(0, visible_indices);
         }
 
         if (visible_means.size(0) == 0) {
@@ -1246,8 +1431,8 @@ namespace lfs::core {
 
         const int64_t n = visible_means.size(0);
 
-        if (use_percentile && n > 100) {
-            percentile_bounds(visible_means, min_bounds, max_bounds, padding);
+        if (use_percentile && (n > 100 || (prefer_host && (visible_means.device() == Device::GPU || masked)))) {
+            return percentile_bounds(visible_means, min_bounds, max_bounds, padding, prefer_host);
         } else {
             for (int i = 0; i < 3; ++i) {
                 const auto col = visible_means.slice(1, i, i + 1).squeeze(1);
@@ -1259,28 +1444,103 @@ namespace lfs::core {
         return true;
     }
 
+    bool compute_bounds(const SplatData& splat_data,
+                        glm::vec3& min_bounds,
+                        glm::vec3& max_bounds,
+                        const float padding,
+                        const bool use_percentile) {
+        return compute_bounds(splat_data, min_bounds, max_bounds, padding, use_percentile, BoundsBackend::Auto);
+    }
+
     bool compute_bounds(const PointCloud& point_cloud,
                         glm::vec3& min_bounds,
                         glm::vec3& max_bounds,
                         const float padding,
                         const bool use_percentile) {
+        return compute_bounds(point_cloud, min_bounds, max_bounds, padding, use_percentile, BoundsBackend::Auto);
+    }
+
+    bool compute_bounds(const PointCloud& point_cloud,
+                        glm::vec3& min_bounds,
+                        glm::vec3& max_bounds,
+                        const float padding,
+                        const bool use_percentile,
+                        const BoundsBackend backend) {
         const auto& means = point_cloud.means;
         if (!means.is_valid() || means.size(0) == 0) {
             return false;
         }
 
         const int64_t n = means.size(0);
+        const bool prefer_host = use_host_percentile(backend);
 
-        if (use_percentile && n > 100) {
-            percentile_bounds(means, min_bounds, max_bounds, padding);
-        } else {
-            for (int i = 0; i < 3; ++i) {
-                const auto col = means.slice(1, i, i + 1).squeeze(1);
-                min_bounds[i] = col.min().item() - padding;
-                max_bounds[i] = col.max().item() + padding;
+        if (use_percentile && (n > 100 || (prefer_host && means.device() == Device::GPU))) {
+            return percentile_bounds(means, min_bounds, max_bounds, padding, prefer_host);
+        }
+
+        if (means.ndim() == 2 && means.size(1) == 3 && means.dtype() == DataType::Float32) {
+            if (means.device() == Device::GPU)
+                return finite_bounds(means, nullptr, min_bounds, max_bounds, padding);
+            if (means.device() == Device::CPU) {
+                const Tensor contig = means.is_contiguous() ? means : means.contiguous();
+                const float* const data = contig.ptr<float>();
+                float lo_x = std::numeric_limits<float>::max();
+                float lo_y = std::numeric_limits<float>::max();
+                float lo_z = std::numeric_limits<float>::max();
+                float hi_x = std::numeric_limits<float>::lowest();
+                float hi_y = std::numeric_limits<float>::lowest();
+                float hi_z = std::numeric_limits<float>::lowest();
+#pragma omp parallel if (n >= 65536)
+                {
+                    float local_lo_x = std::numeric_limits<float>::max();
+                    float local_lo_y = std::numeric_limits<float>::max();
+                    float local_lo_z = std::numeric_limits<float>::max();
+                    float local_hi_x = std::numeric_limits<float>::lowest();
+                    float local_hi_y = std::numeric_limits<float>::lowest();
+                    float local_hi_z = std::numeric_limits<float>::lowest();
+#pragma omp for schedule(static)
+                    for (int64_t i = 0; i < n; ++i) {
+                        const float x = data[static_cast<size_t>(i) * 3 + 0];
+                        const float y = data[static_cast<size_t>(i) * 3 + 1];
+                        const float z = data[static_cast<size_t>(i) * 3 + 2];
+                        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                            if (x < local_lo_x)
+                                local_lo_x = x;
+                            if (y < local_lo_y)
+                                local_lo_y = y;
+                            if (z < local_lo_z)
+                                local_lo_z = z;
+                            if (x > local_hi_x)
+                                local_hi_x = x;
+                            if (y > local_hi_y)
+                                local_hi_y = y;
+                            if (z > local_hi_z)
+                                local_hi_z = z;
+                        }
+                    }
+#pragma omp critical(lfs_point_cloud_bounds)
+                    {
+                        lo_x = std::min(lo_x, local_lo_x);
+                        lo_y = std::min(lo_y, local_lo_y);
+                        lo_z = std::min(lo_z, local_lo_z);
+                        hi_x = std::max(hi_x, local_hi_x);
+                        hi_y = std::max(hi_y, local_hi_y);
+                        hi_z = std::max(hi_z, local_hi_z);
+                    }
+                }
+                if (lo_x > hi_x)
+                    return false;
+                min_bounds = {lo_x - padding, lo_y - padding, lo_z - padding};
+                max_bounds = {hi_x + padding, hi_y + padding, hi_z + padding};
+                return true;
             }
         }
 
+        for (int i = 0; i < 3; ++i) {
+            const auto col = means.slice(1, i, i + 1).squeeze(1);
+            min_bounds[i] = col.min().item() - padding;
+            max_bounds[i] = col.max().item() + padding;
+        }
         return true;
     }
 
@@ -1354,6 +1614,11 @@ namespace lfs::core {
             splat_data._opacity.index_select(0, indices).contiguous(),
             splat_data._scene_scale, resident_output ? SplatData::ShNLayout::Swizzled : SplatData::ShNLayout::Canonical);
         result.set_active_sh_degree(splat_data._active_sh_degree, std::move(selected_bounds));
+        result.set_antialiased(splat_data._antialiased);
+        if (splat_data.has_temporal_motion())
+            result.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
+        else if (splat_data.temporal_time_range)
+            result.temporal_time_range = splat_data.temporal_time_range;
 
         // If the mask keeps every gaussian, preserve the LOD tree unchanged.
         if (count == static_cast<size_t>(splat_data.size()) && splat_data.lod_tree) {
@@ -1417,6 +1682,7 @@ namespace lfs::core {
             splat_data.shN_value_quantized() && splat_data.shN_value_bounds().is_valid()
                 ? splat_data.shN_value_bounds()
                 : Tensor{});
+        view->set_antialiased(splat_data.is_antialiased());
 
         std::vector<bool> interior(rows);
         for (size_t i = 0; i < rows; ++i) {

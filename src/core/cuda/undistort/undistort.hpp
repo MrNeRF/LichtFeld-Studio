@@ -16,7 +16,8 @@ namespace lfs::core::cuda {
     LFS_CORE_API Tensor distort_image_to_source(const Tensor& src, const UndistortParams& params,
                                                 Tensor& validity_mask, cudaStream_t stream);
 
-    LFS_CORE_API Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, cudaStream_t stream);
+    LFS_CORE_API Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, cudaStream_t stream,
+                                            MaskSampling sampling = MaskSampling::Continuous);
 
     LFS_CORE_API Tensor undistort_depth_area(const Tensor& src, const UndistortParams& params, cudaStream_t stream);
 

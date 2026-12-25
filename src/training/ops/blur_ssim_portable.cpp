@@ -27,16 +27,17 @@ namespace lfs::training {
         constexpr uint32_t kMaxGroups = 1024; // blur_ssim.slang's kMaxGroups
         constexpr int kMaxRadius = 5;
 
-        // Parameters in blur_ssim.slang: 16 tensor pointers, then the scalars.
+        // Parameters in blur_ssim.slang: 18 tensor pointers, then the scalars.
         struct Parameters {
-            uint64_t pointers[16]{};
+            uint64_t pointers[18]{};
             int32_t width = 0, height = 0, channels = 0, batches = 0;
             uint32_t tiles_x = 0, tiles_y = 0, groups = 0, count = 0;
             float ssim_weight = 0.0f, chain = 0.0f, divisor = 0.0f, denominator = 0.0f;
             std::array<float, kMaxRadius + 1> taps{};
+            int32_t error_contrast = 0, error_square = 0;
         };
-        static_assert(sizeof(Parameters) == 200 && offsetof(Parameters, width) == 128 &&
-                      offsetof(Parameters, taps) == 176);
+        static_assert(sizeof(Parameters) == 224 && offsetof(Parameters, width) == 144 &&
+                      offsetof(Parameters, taps) == 192);
         enum Slot : uint32_t { Corrected,
                                Raw,
                                Photo,
@@ -53,6 +54,8 @@ namespace lfs::training {
                                MaskSum,
                                Grad,
                                GradRaw,
+                               ErrorMap,
+                               GpuDenominator,
                                SlotCount };
 
         // The tensors one pass reads and writes.
@@ -95,7 +98,7 @@ namespace lfs::training {
     }
 
     void blur_tolerant_ssim(BlurSsimPrograms& programs, const BlurSsimImages& images, const BlurSsimWorkspace& workspace,
-                            const float sigma, const float ssim_weight, const float denominator) {
+                            const float sigma, const float ssim_weight, const float denominator, const BlurSsimError& error) {
         const auto& shape = images.corrected.shape();
         LFS_ASSERT_MSG(shape.rank() == 4, std::format("Blur-tolerant SSIM images must be [N,C,H,W] (shape={})", shape.str()));
         const BlurSsimTaps taps = blur_ssim_taps(sigma);
@@ -133,6 +136,8 @@ namespace lfs::training {
         p.divisor = static_cast<float>(cropped);
         p.denominator = masked ? denominator : 0.0f;
         p.taps = taps.weight;
+        p.error_contrast = error.contrast;
+        p.error_square = error.square;
 
         const bool photo_bytes = images.photo.dtype() != DataType::Float32;
         const bool mask_bytes = masked && images.mask.dtype() != DataType::Float32;
@@ -162,6 +167,7 @@ namespace lfs::training {
         read_images(forward);
         forward.write(SsimMap, workspace.ssim_map);
         forward.write(CsMap, workspace.cs_map);
+        forward.write(ErrorMap, workspace.error_map);
         forward.write(Sharp, workspace.sharp);
         forward.write(Blurred, workspace.blurred);
         forward.write(Partials, workspace.partials);
@@ -170,8 +176,10 @@ namespace lfs::training {
         Pass reduce;
         reduce.read(Partials, workspace.partials);
         reduce.write(Loss, workspace.loss);
-        if (masked)
+        if (masked) {
             reduce.write(MaskSum, workspace.mask_sum);
+            reduce.read(GpuDenominator, images.gpu_denominator);
+        }
         run("blur_reduce", reduce, {1, 1, 1}, {256, 1, 1});
 
         const std::array<uint32_t, 3> grid{tiles_x, tiles_y * n, 1};

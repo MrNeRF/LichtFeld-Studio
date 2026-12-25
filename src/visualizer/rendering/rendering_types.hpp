@@ -6,6 +6,7 @@
 
 #include "core/camera_metrics.hpp"
 #include "geometry/euclidean_transform.hpp"
+#include "rendering/camera_optics.hpp"
 #include "rendering/frame_contract.hpp"
 #include "rendering/rasterizer/vulkan/src/gt_loss_heatmap.h"
 #include "rendering/render_constants.hpp"
@@ -16,9 +17,11 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace lfs::vis {
 
@@ -35,10 +38,96 @@ namespace lfs::vis {
     inline constexpr float DEFAULT_LOD_POOL_VRAM_FRACTION = 0.15f; // out-of-core page pool share of free VRAM
     inline constexpr int DEFAULT_LOD_FADE_FRAMES = 12;             // fade-in of newly streamed pages (0 = off)
 
+    // The selection depth filter keeps a depth range inside a screen window. Its bounds are in
+    // a frame that looks down -Z like a camera: Z runs from -far to -near, X and Y carry this extent.
+    inline constexpr float kDepthFilterUnboundedExtent = 1.0e9f;
+    inline constexpr float kDefaultDepthFilterFar = 6.0f;
+    // Smallest depth range and largest distance the filter accepts.
+    inline constexpr float kDepthFilterMinRange = 0.01f;
+    inline constexpr float kDepthFilterMaxDistance = 1000.0f;
+
+    struct DepthFilterRange {
+        float depth_near = 0.0f;
+        float depth_far = kDefaultDepthFilterFar;
+    };
+
+    // Optional per-panel node visibility and visualizer-world transform overrides
+    // applied during ray picking so split/comparison panels only pick geometry
+    // drawn in that panel at its effective transform.
+    struct RayPickScope {
+        bool restrict_nodes = false;
+        std::vector<int32_t> allowed_nodes;
+        std::vector<std::pair<int32_t, glm::mat4>> transform_overrides{};
+
+        [[nodiscard]] static RayPickScope onlyNode(const int32_t node_id) {
+            return RayPickScope{.restrict_nodes = true, .allowed_nodes = {node_id}};
+        }
+
+        [[nodiscard]] bool allows(const int32_t node_id) const {
+            if (!restrict_nodes) {
+                return true;
+            }
+            return std::find(allowed_nodes.begin(), allowed_nodes.end(), node_id) != allowed_nodes.end();
+        }
+
+        [[nodiscard]] glm::mat4 applyTransformOverride(const int32_t node_id,
+                                                       const glm::mat4& local_to_world) const {
+            glm::mat4 effective = local_to_world;
+            for (const auto& [override_id, delta] : transform_overrides) {
+                if (override_id == node_id) {
+                    effective = delta * effective;
+                }
+            }
+            return effective;
+        }
+    };
+
+    // Valid depth range closest to the requested one. Perspective depth starts at the eye.
+    // An orthographic view also shows what lies behind the camera position, so there
+    // (signed_near) the near distance may be negative.
+    [[nodiscard]] inline DepthFilterRange clampDepthFilterRange(const float depth_near, const float depth_far,
+                                                                const bool signed_near) {
+        const float near_floor = signed_near ? -kDepthFilterMaxDistance : 0.0f;
+        DepthFilterRange range;
+        range.depth_near = std::clamp(std::isfinite(depth_near) ? depth_near : 0.0f,
+                                      near_floor, kDepthFilterMaxDistance - kDepthFilterMinRange);
+        range.depth_far = std::clamp(std::isfinite(depth_far) ? depth_far : kDefaultDepthFilterFar,
+                                     range.depth_near + kDepthFilterMinRange, kDepthFilterMaxDistance);
+        return range;
+    }
+
+    // Invertible signed zoom step for depth-filter bounds (including zero and negative
+    // orthographic depths). Stepping by `scale` then `1 / scale` returns to the exact start.
+    [[nodiscard]] inline float stepSignedDepth(const float depth, const float scale) {
+        if (!std::isfinite(depth) || !std::isfinite(scale) || scale <= 0.0f) {
+            return depth;
+        }
+        constexpr double kZeroTransitionScale = 0.1;
+        const double u = std::asinh(static_cast<double>(depth) / kZeroTransitionScale) +
+                         std::log(static_cast<double>(scale));
+        return static_cast<float>(kZeroTransitionScale * std::sinh(u));
+    }
+
+    // Sane initial Far distance for a fresh depth filter given a camera/scene focus distance.
+    // Places the far plane just behind the subject (~1.25x focus distance), rounded to two
+    // clean significant digits within [0.05, kDepthFilterMaxDistance].
+    [[nodiscard]] inline float defaultDepthFilterFar(const float focus_distance) {
+        if (!std::isfinite(focus_distance) || focus_distance <= 1.0e-4f) {
+            return kDefaultDepthFilterFar;
+        }
+        const float raw = std::clamp(focus_distance * 1.25f, 0.05f, kDepthFilterMaxDistance);
+        const double exponent = std::floor(std::log10(static_cast<double>(raw)));
+        const double step = std::pow(10.0, exponent - 1.0);
+        const float rounded = static_cast<float>(std::round(static_cast<double>(raw) / step) * step);
+        return std::clamp(rounded, 0.05f, kDepthFilterMaxDistance);
+    }
+
     enum class SplitViewMode {
         Disabled,
-        PLYComparison,
-        GTComparison
+        NodeComparison,
+        GTComparison,
+        // Two cameras in one view. Only Align Models enters it; it is never saved.
+        IndependentDual
     };
 
     enum class GTComparisonMode {
@@ -109,6 +198,7 @@ namespace lfs::vis {
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
         Equirectangular = 1,
+        Skysphere = 2,
     };
 
     inline constexpr std::string_view kDefaultEnvironmentMapPath =
@@ -119,17 +209,17 @@ namespace lfs::vis {
     }
 
     [[nodiscard]] inline bool splitViewUsesComparisonPanels(const SplitViewMode mode) {
-        return mode == SplitViewMode::PLYComparison || mode == SplitViewMode::GTComparison;
+        return mode == SplitViewMode::NodeComparison || mode == SplitViewMode::GTComparison;
     }
 
-    [[nodiscard]] inline bool splitViewUsesPLYComparison(const SplitViewMode mode) {
-        return mode == SplitViewMode::PLYComparison;
+    [[nodiscard]] inline bool splitViewUsesNodeComparison(const SplitViewMode mode) {
+        return mode == SplitViewMode::NodeComparison;
     }
 
-    // Ordered pair of visible splat-node indices for a PLY-comparison offset.
+    // Ordered pair of comparable node indices for a node-comparison offset.
     // The sequence walks unique unordered pairs (0,1), (0,2), ..., (n-2,n-1).
     [[nodiscard]] inline std::optional<std::pair<size_t, size_t>>
-    plyComparisonPairForOffset(const size_t node_count, const size_t offset) {
+    nodeComparisonPairForOffset(const size_t node_count, const size_t offset) {
         if (node_count < 2) {
             return std::nullopt;
         }
@@ -148,13 +238,17 @@ namespace lfs::vis {
 
     // Select a validation pair containing the provisional node without changing
     // the stored comparison offset. Keep the displayed left model when possible.
-    [[nodiscard]] inline size_t plyComparisonImportOffset(size_t count, size_t offset, size_t provisional) {
-        const auto displayed = plyComparisonPairForOffset(count, offset);
+    [[nodiscard]] inline size_t nodeComparisonImportOffset(size_t count, size_t offset, size_t provisional) {
+        const auto displayed = nodeComparisonPairForOffset(count, offset);
         if (!displayed || provisional >= count || displayed->first == provisional || displayed->second == provisional)
             return offset;
         const size_t left = std::min(displayed->first, provisional);
         const size_t right = std::max(displayed->first, provisional);
         return left * (2 * count - left - 1) / 2 + right - left - 1;
+    }
+
+    [[nodiscard]] inline bool splitViewUsesIndependentPanels(const SplitViewMode mode) {
+        return mode == SplitViewMode::IndependentDual;
     }
 
     [[nodiscard]] inline bool splitViewUsesGTComparison(const SplitViewMode mode) {
@@ -197,7 +291,25 @@ namespace lfs::vis {
             total_width - 1);
     }
 
-    struct PlyComparisonPanelLayout {
+    [[nodiscard]] inline std::array<SplitViewPanelLayout, 2> makeSplitViewPanelLayouts(
+        const int total_width,
+        const float split_position) {
+        const int divider_x = splitViewDividerPixel(total_width, split_position);
+        return {{
+            {.panel = SplitViewPanelId::Left,
+             .x = 0,
+             .width = divider_x,
+             .start_position = 0.0f,
+             .end_position = split_position},
+            {.panel = SplitViewPanelId::Right,
+             .x = divider_x,
+             .width = std::max(total_width - divider_x, 0),
+             .start_position = split_position,
+             .end_position = 1.0f},
+        }};
+    }
+
+    struct NodeComparisonPanelLayout {
         SplitViewPanelLayout panel;
         // Maps full-viewport UVs into the panel render target. The render target
         // includes a margin around the cached splitter position.
@@ -205,14 +317,14 @@ namespace lfs::vis {
         glm::vec2 texcoord_offset{0.0f, 0.0f};
     };
 
-    inline constexpr float PLY_COMPARISON_SPLITTER_MARGIN_FRACTION = 0.125f;
+    inline constexpr float NODE_COMPARISON_SPLITTER_MARGIN_FRACTION = 0.125f;
 
-    [[nodiscard]] inline std::array<PlyComparisonPanelLayout, 2>
-    makePlyComparisonPanelLayouts(const int total_width, const float split_position) {
+    [[nodiscard]] inline std::array<NodeComparisonPanelLayout, 2>
+    makeNodeComparisonPanelLayouts(const int total_width, const float split_position) {
         const int divider_x = splitViewDividerPixel(total_width, split_position);
         const int margin = std::clamp(
             static_cast<int>(std::lround(static_cast<float>(std::max(total_width, 0)) *
-                                         PLY_COMPARISON_SPLITTER_MARGIN_FRACTION)),
+                                         NODE_COMPARISON_SPLITTER_MARGIN_FRACTION)),
             0,
             std::max(total_width, 0));
         const int left_render_width = std::min(total_width, divider_x + margin);
@@ -242,13 +354,13 @@ namespace lfs::vis {
         }};
     }
 
-    [[nodiscard]] inline bool plyComparisonSplitterWithinMargin(
+    [[nodiscard]] inline bool nodeComparisonSplitterWithinMargin(
         const int total_width, const float cached_split_position, const float current_split_position) {
         if (total_width <= 0) {
             return false;
         }
         const int margin = static_cast<int>(std::lround(
-            static_cast<float>(total_width) * PLY_COMPARISON_SPLITTER_MARGIN_FRACTION));
+            static_cast<float>(total_width) * NODE_COMPARISON_SPLITTER_MARGIN_FRACTION));
         return std::abs(static_cast<float>(splitViewDividerPixel(total_width, cached_split_position) -
                                            splitViewDividerPixel(total_width, current_split_position))) <= margin;
     }
@@ -275,6 +387,23 @@ namespace lfs::vis {
 
     using PPISPOverrides = lfs::training::PPISPViewportOverrides;
 
+    inline constexpr float default_chromatic_shift = 0.05f;
+    inline constexpr float max_chromatic_shift = 0.8f;
+    inline constexpr float default_chromatic_edge_bias = 75.0f;
+    inline constexpr glm::vec3 default_haze_color{0.78f, 0.80f, 0.82f};
+
+    constexpr bool hasCameraAtmosphere(const auto& settings) {
+        return settings.haze_enabled && settings.haze_strength > 0.0f;
+    }
+
+    constexpr bool cameraEffectsNeedDepth(const auto& settings) {
+        return settings.depth_of_field || hasCameraAtmosphere(settings);
+    }
+
+    constexpr bool hasChromaticAberration(const auto& settings) {
+        return settings.chromatic_aberration_enabled && settings.chromatic_shift > 0.0f;
+    }
+
     // Settings that belong to one 3D view: lens, projection, overlays, display
     // mode, comparison mode and selection depth filter. Every 3D view owns one.
     struct ViewSettings {
@@ -282,6 +411,52 @@ namespace lfs::vis {
         bool equirectangular = false;
         bool orthographic = false;
         float ortho_scale = 100.0f; // Pixels per world unit (larger = more zoomed in)
+
+        // Camera effects
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
+        float haze_speed = 0.0f;
+        // Wind displacement in units of atmosphere range, including a paused view.
+        double haze_offset_x = 0.0;
+        double haze_offset_z = 0.0;
+        glm::vec3 haze_color = default_haze_color;
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
+        bool depth_of_field = false;
+        float focus_distance = 5.0f;
+        float aperture_fstop = 4.0f;
+        float lens_scene_units_per_meter = 1.0f;
+        bool focus_point_locked = false;
+        bool show_focus_point = true;
+        glm::vec3 focus_point{0.0f};
+
+        [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
+            if (focus_point_locked) {
+                const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;
+                if (std::isfinite(depth) && (orthographic || depth > 0.0f))
+                    return depth;
+            }
+            return focus_distance;
+        }
+        [[nodiscard]] float depthOfFieldPupilRadius() const { // Scene units, 0 = off.
+            return depth_of_field
+                       ? lfs::vis::depthOfFieldPupilRadius(focal_length_mm, aperture_fstop, lens_scene_units_per_meter)
+                       : 0.0f;
+        }
+        [[nodiscard]] float depthOfFieldOrthoSlope(const float vertical_world_extent) const {
+            return depth_of_field
+                       ? lfs::vis::depthOfFieldOrthoSlope(aperture_fstop, lens_scene_units_per_meter, vertical_world_extent)
+                       : 0.0f;
+        }
 
         // Coordinate axes
         bool show_coord_axes = false;
@@ -317,6 +492,8 @@ namespace lfs::vis {
         bool gt_comparison_actual_size = false;
         float split_position = 0.5f;
         size_t split_view_offset = 0;
+        std::optional<int32_t> split_view_left_node_id;
+        std::optional<int32_t> split_view_right_node_id;
 
         bool depth_view = false;
         bool normal_view = false;
@@ -336,11 +513,35 @@ namespace lfs::vis {
         float depth_filter_offset_x = 0.0f;
         float depth_filter_offset_y = 0.0f;
         int depth_filter_viz_mode = 1;
+        // Leaves out the wind displacement: it moves every frame and only the composition
+        // reads it, so it must not count as a change that renders the scene again.
         [[nodiscard]] bool operator==(const ViewSettings& other) const {
             return focal_length_mm == other.focal_length_mm &&
                    equirectangular == other.equirectangular &&
                    orthographic == other.orthographic &&
                    ortho_scale == other.ortho_scale &&
+                   haze_enabled == other.haze_enabled &&
+                   haze_mode == other.haze_mode &&
+                   haze_strength == other.haze_strength &&
+                   haze_visibility == other.haze_visibility &&
+                   haze_start == other.haze_start &&
+                   haze_variation == other.haze_variation &&
+                   haze_scale == other.haze_scale &&
+                   haze_turbulence == other.haze_turbulence &&
+                   haze_direction == other.haze_direction &&
+                   haze_speed == other.haze_speed &&
+                   haze_color == other.haze_color &&
+                   chromatic_aberration_enabled == other.chromatic_aberration_enabled &&
+                   chromatic_shift == other.chromatic_shift &&
+                   chromatic_edge_bias == other.chromatic_edge_bias &&
+                   chromatic_reverse == other.chromatic_reverse &&
+                   depth_of_field == other.depth_of_field &&
+                   focus_distance == other.focus_distance &&
+                   aperture_fstop == other.aperture_fstop &&
+                   lens_scene_units_per_meter == other.lens_scene_units_per_meter &&
+                   focus_point_locked == other.focus_point_locked &&
+                   show_focus_point == other.show_focus_point &&
+                   focus_point == other.focus_point &&
                    show_coord_axes == other.show_coord_axes &&
                    axes_size == other.axes_size &&
                    axes_visibility == other.axes_visibility &&
@@ -362,6 +563,8 @@ namespace lfs::vis {
                    gt_comparison_actual_size == other.gt_comparison_actual_size &&
                    split_position == other.split_position &&
                    split_view_offset == other.split_view_offset &&
+                   split_view_left_node_id == other.split_view_left_node_id &&
+                   split_view_right_node_id == other.split_view_right_node_id &&
                    depth_view == other.depth_view &&
                    normal_view == other.normal_view &&
                    render_mode_controls_open == other.render_mode_controls_open &&
@@ -411,9 +614,10 @@ namespace lfs::vis {
         float selection_outline_threshold = 0.5f;
         bool selection_outline_holes = true;
         glm::vec3 selection_outline_color{0.0f, 0.604f, 0.733f};
-        bool desaturate_unselected = false;     // Desaturate unselected PLYs when one is selected
-        bool desaturate_cropping = false;       // Desaturate outside crop box/ellipsoid instead of hiding
-        bool crop_filter_for_selection = false; // Use crop box/ellipsoid as selection filter
+        bool isolate_selected_gaussians = false; // Viewport preview only.
+        bool desaturate_unselected = false;      // Desaturate unselected PLYs when one is selected
+        bool desaturate_cropping = false;        // Desaturate outside crop box/ellipsoid instead of hiding
+        bool crop_filter_for_selection = false;  // Use crop box/ellipsoid as selection filter
 
         // Appearance correction (PPISP)
         bool apply_appearance_correction = false;
@@ -501,9 +705,11 @@ namespace lfs::vis {
         if (!std::isfinite(settings.depth_view_max)) {
             settings.depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
         }
+        const float min_floor =
+            settings.orthographic ? -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE : 0.0f;
         settings.depth_view_min = std::clamp(
             settings.depth_view_min,
-            0.0f,
+            min_floor,
             lfs::rendering::MAX_DEPTH_VIEW_DISTANCE - kMinGap);
         settings.depth_view_max = std::clamp(
             settings.depth_view_max,
@@ -568,14 +774,22 @@ namespace lfs::vis {
                !splitViewUsesGTComparison(settings.split_view_mode);
     }
 
-    [[nodiscard]] inline bool environmentBackgroundEnabled(const RenderSettings& settings) {
-        return settings.environment_mode == EnvironmentBackgroundMode::Equirectangular &&
-               !settings.environment_map_path.empty();
+    [[nodiscard]] inline bool environmentBackgroundEnabled(
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        if (settings.environment_mode == EnvironmentBackgroundMode::Equirectangular) {
+            return !settings.environment_map_path.empty();
+        }
+        if (settings.environment_mode == EnvironmentBackgroundMode::Skysphere) {
+            return has_learned_skybox;
+        }
+        return false;
     }
 
     [[nodiscard]] inline bool environmentBackgroundUsesTransparentViewerCompositing(
-        const RenderSettings& settings) {
-        return environmentBackgroundEnabled(settings) && !normalViewEnabled(settings) &&
+        const RenderSettings& settings,
+        const bool has_learned_skybox = false) {
+        return environmentBackgroundEnabled(settings, has_learned_skybox) && !normalViewEnabled(settings) &&
                !splitViewUsesGTComparison(settings.split_view_mode);
     }
 

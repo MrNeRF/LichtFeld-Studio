@@ -145,7 +145,9 @@ namespace lfs::vis {
         // True when the trainer can wait for this viewport's render completion.
         [[nodiscard]] bool hasLiveTrainerReleaseFence() const;
         [[nodiscard]] void* renderCompleteTimeline() const { return render_complete_timeline_; }
-        [[nodiscard]] std::uint64_t renderCompleteValue() const { return last_submitted_render_value_; }
+        [[nodiscard]] std::uint64_t renderCompleteValue() const {
+            return last_submitted_render_value_.load(std::memory_order_acquire);
+        }
 
         [[nodiscard]] std::expected<void, std::string> ensureHandshakeReady(VulkanContext& context);
         [[nodiscard]] std::expected<void, std::string> ensureTrainingSharedScratchReady(
@@ -156,6 +158,9 @@ namespace lfs::vis {
         // Release viewer-owned scratch after an idle boundary. Shared training
         // scratch is released only when the caller explicitly permits it.
         void releaseScratchOnIdle(bool release_shared, bool allow_shared_reclaim = false);
+        // Lets the trainer reclaim the viewer's shared prefix again without
+        // releasing private scratch. The next viewer render clears it.
+        void markSharedScratchReclaimEligible() noexcept;
         // Retain the next idle arena window after a bounded contention timeout.
         // The arena also expires the request, so an abandoned retry cannot stall
         // training indefinitely.
@@ -164,6 +169,38 @@ namespace lfs::vis {
         // Keeps a pending reservation alive and reports whether the next render
         // could claim the arena without waiting.
         [[nodiscard]] bool pollArenaHandoff();
+        // Non-blocking admission preflight for both passive training previews
+        // and explicit navigation/edit requests. Harvests completed GPU
+        // timestamps, reserves/renews the handoff token, withdraws obsolete
+        // owed turns when training is paused or idle past grace, and reports
+        // whether the arena can be claimed immediately.
+        [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
+                                                       bool trainer_actively_running = true);
+        // Smoothed time a passive training preview waits for the arena, during
+        // which training starts no new step.
+        [[nodiscard]] double passiveHandoffWaitMs() const noexcept { return passive_handoff_wait_ms_; }
+        // Coordinates a multi-panel split-view render during live training as a
+        // single shared-scratch arena turn so the left panel cannot starve the
+        // right panel behind its own GPU release event.
+        class ScopedSharedScratchGroup {
+        public:
+            ScopedSharedScratchGroup() = default;
+            explicit ScopedSharedScratchGroup(VksplatViewportRenderer* owner) noexcept;
+            ~ScopedSharedScratchGroup();
+            ScopedSharedScratchGroup(const ScopedSharedScratchGroup&) = delete;
+            ScopedSharedScratchGroup& operator=(const ScopedSharedScratchGroup&) = delete;
+            ScopedSharedScratchGroup(ScopedSharedScratchGroup&& other) noexcept;
+            ScopedSharedScratchGroup& operator=(ScopedSharedScratchGroup&&) = delete;
+
+        private:
+            VksplatViewportRenderer* owner_ = nullptr;
+        };
+        [[nodiscard]] ScopedSharedScratchGroup scopedSharedScratchGroup() noexcept {
+            return ScopedSharedScratchGroup(this);
+        }
+        // Opportunistically collects completed Vulkan GPU timestamp slots so
+        // viewer GPU turn cost updates without waiting for the 13-slot ring wrap.
+        void harvestCompletedGpuTimings();
         // Reserves the arena and waits, holding no lock, until the next render can
         // claim it or the timeout passes.
         [[nodiscard]] bool waitForArenaHandoff(std::chrono::milliseconds timeout);
@@ -221,7 +258,9 @@ namespace lfs::vis {
             lfs::core::Tensor& destination,
             int destination_x,
             int destination_y) const;
-        [[nodiscard]] LFS_VIS_API std::expected<float, std::string> sampleDepthAtPixel(
+        // Status-carrying depth query: a signed orthographic depth (including -2, -1 and 0)
+        // stays distinct from an empty pixel, a pending exact-depth image or no depth at all.
+        [[nodiscard]] LFS_VIS_API std::expected<lfs::rendering::DepthSample, std::string> sampleDepth(
             VulkanContext& context,
             const DepthSampleRequest& request) const;
 
@@ -255,6 +294,11 @@ namespace lfs::vis {
             const lfs::core::SplatData& splat_data,
             const SelectionMaskRequest& request,
             bool force_input_upload);
+        [[nodiscard]] LFS_VIS_API static bool publishesFullExactDepth(
+            const lfs::rendering::ViewportRenderRequest& request,
+            bool depth_capture_mode);
+        [[nodiscard]] LFS_VIS_API static bool requiresTransformIndices(
+            const lfs::rendering::GaussianSceneState& scene);
 
         [[nodiscard]] bool hasRenderTarget(RenderTargetId target) const {
             std::lock_guard lock(target_mutex_);
@@ -464,10 +508,15 @@ namespace lfs::vis {
         void retireStochasticBuffer(_VulkanBuffer& buffer, bool destroy_now);
         LFS_VIS_API void releaseUnusedStochasticBuffers(RenderTargetId slot, std::uint32_t mode);
         void releaseStochasticBuffers();
+        // Records an accepted compute submission: its timeline value and the graphics frame that
+        // will sample the cell.
+        void publishSubmittedCell(std::size_t ring_slot, std::uint64_t completion_value);
+        void publishLatestCell(RenderTargetId target, std::size_t ring_slot);
         [[nodiscard]] lfs::Status waitForRingSlot(
             std::size_t ring_slot,
             std::string_view reason);
-        [[nodiscard]] std::size_t acquireRingSlot(RenderTargetId target = {});
+        // Training renders rotate through two cells instead of three to save memory.
+        [[nodiscard]] std::size_t acquireRingSlot(RenderTargetId target = {}, bool training = false);
 
         static constexpr std::size_t kInputRegionCount = 7;
         static constexpr std::size_t kOverlayRegionCount = 7;
@@ -530,6 +579,7 @@ namespace lfs::vis {
             std::array<std::size_t, kSelectionQueryRegionCount> region_bytes{};
             std::array<std::size_t, kSelectionQueryRegionCount> region_capacity_bytes{};
             lfs::core::Tensor transform_indices_source;
+            lfs::core::Tensor eligibility_source;
             std::vector<std::uint8_t> node_mask_upload_cpu;
             std::vector<float> model_transforms_upload_cpu;
             std::vector<float> primitive_upload_cpu;
@@ -538,6 +588,9 @@ namespace lfs::vis {
             const void* cached_transform_indices_ptr = nullptr;
             std::size_t cached_transform_indices_bytes = 0;
             bool transform_indices_uploaded = false;
+            const void* cached_eligibility_ptr = nullptr;
+            std::size_t cached_eligibility_bytes = 0;
+            bool eligibility_uploaded = false;
             std::vector<bool> cached_node_visibility_mask;
             bool node_mask_uploaded = false;
             std::vector<float> cached_model_transforms_cpu;
@@ -564,21 +617,24 @@ namespace lfs::vis {
                                                              std::size_t sort_capacity,
                                                              std::size_t image_width,
                                                              std::size_t image_height) const;
-        void bindSharedScratchBuffers(std::size_t num_splats,
-                                      std::size_t visible_capacity,
-                                      bool macro_chain,
-                                      std::size_t sort_capacity,
-                                      std::size_t image_width,
-                                      std::size_t image_height);
+        [[nodiscard]] bool bindSharedScratchBuffers(std::size_t num_splats,
+                                                    std::size_t visible_capacity,
+                                                    bool macro_chain,
+                                                    std::size_t sort_capacity,
+                                                    std::size_t image_width,
+                                                    std::size_t image_height);
         LFS_VIS_API void releasePrivateScratchBuffers();
+        void releaseLegacyWarmupBuffers(std::uint64_t retire_value);
+        void releaseIdleReadbackStagingBuffersLocked();
         void releaseGpuLodTreeStorage();
         void renewArenaHandoff();
         void detachSharedScratchBuffers();
         void releaseSharedScratchImportOnly();
         void releaseSharedScratchArena();
         // Called by the training arena after its CUDA/Vulkan release timeline
-        // has drained, before exportable VMM chunks are unmapped.
-        bool prepareSharedScratchForArenaShrink(
+        // has drained, before exportable VMM chunks are unmapped. Caller holds
+        // shared_scratch_.mutex.
+        bool prepareSharedScratchForArenaShrinkLocked(
             const std::shared_ptr<lfs::core::ExportableBlock>& block);
         // evict=true: pool entries destroy on drain instead of free-list reuse.
 
@@ -661,6 +717,41 @@ namespace lfs::vis {
         mutable std::array<ReadbackSlotResources, ReadbackTicketRing::kRingSize> readback_slots_{};
         mutable VkSemaphore readback_timeline_ = VK_NULL_HANDLE;
         mutable std::uint64_t next_readback_ticket_ = 0;
+        struct PendingSharedScratchTiming {
+            VkSemaphore signal_semaphore = VK_NULL_HANDLE;
+            std::uint64_t completion_value = 0;
+            std::uint64_t arena_generation = 0;
+            std::uint64_t turn_id = 0;
+            bool is_turn_final = true;
+        };
+        static constexpr std::size_t kPendingTimingCapacity = 32;
+        // Allocation-free fixed ring declared before renderer_ so timer
+        // callbacks fired during teardown see live storage and post-submit
+        // recording is strictly noexcept.
+        std::array<PendingSharedScratchTiming, kPendingTimingCapacity> pending_shared_scratch_timings_{};
+        std::size_t pending_timing_head_ = 0;
+        std::size_t pending_timing_count_ = 0;
+        std::uint64_t shared_scratch_turn_serial_ = 0;
+        std::uint64_t active_timing_turn_id_ = 0;
+        double active_timing_turn_ms_ = 0.0;
+        void recordSharedScratchTiming(VkSemaphore signal_semaphore,
+                                       std::uint64_t completion_value,
+                                       std::uint64_t arena_generation,
+                                       std::uint64_t turn_id,
+                                       bool is_turn_final) noexcept;
+        void clearPendingSharedScratchTimings() noexcept {
+            pending_timing_head_ = 0;
+            pending_timing_count_ = 0;
+            active_timing_turn_id_ = 0;
+            active_timing_turn_ms_ = 0.0;
+        }
+        std::size_t pending_group_scratch_bytes_ = 0;
+        struct SharedScratchGroupState;
+        std::unique_ptr<SharedScratchGroupState> shared_scratch_group_;
+        void beginSharedScratchGroup() noexcept;
+        void endSharedScratchGroup() noexcept;
+        // Releases the group's arena turn behind the batches it submitted.
+        void closeSharedScratchGroup() noexcept;
         VulkanGSRenderer renderer_;
         VulkanGSPipelineBuffers buffers_;
         struct LodUploadSignature {
@@ -771,7 +862,7 @@ namespace lfs::vis {
         // Last value whose signal operation was accepted by vkQueueSubmit.
         // Failed recording leaves it unchanged, so no consumer waits on an
         // unsignaled candidate.
-        std::uint64_t last_submitted_render_value_ = 0;
+        std::atomic<std::uint64_t> last_submitted_render_value_{0};
         // When set, render() takes the legacy per-pixel chain so the depth
         // readback captures per-pixel depth (see setDepthCaptureMode).
         bool depth_capture_mode_ = false;
@@ -785,6 +876,7 @@ namespace lfs::vis {
         // selection-overlay re-render reuses its sorted buffers and must match.
         bool last_render_used_macro_chain_ = false;
         std::size_t resident_depth_wave_armed_ = 0;
+        std::size_t resident_depth_wave_capacity_ = HIGS_DEPTH_WAVE_INSTANCES;
         int resident_sort_bits_ = 0;
         bool resident_projection_custom_ = false;
         // Program sets of linked shader programs, reused while those programs live.
@@ -821,16 +913,18 @@ namespace lfs::vis {
                                                    bool content_changed);
 
         struct SharedScratchArena {
+            mutable std::mutex mutex;
             std::shared_ptr<lfs::core::ExportableBlock> block;
             VulkanContext::ExternalBuffer imported_buffer{};
-            std::size_t bytes = 0;
+            std::atomic<std::size_t> bytes{0};
             // Viewer high-water is measured from offset zero. The trainer arena
             // deliberately reuses that same prefix during its exclusive epoch.
             std::atomic<std::size_t> viewer_high_water_bytes{0};
             // Set by the existing idle-release boundary. While set, the trainer
             // may reclaim the viewer-only prefix; the next viewer ensure clears it.
             std::atomic<bool> viewer_idle_reclaim_eligible{false};
-            std::uint64_t generation = 0;
+            std::atomic<bool> bound{false};
+            std::atomic<std::uint64_t> generation{0};
             bool installed_in_training_arena = false;
         };
         SharedScratchArena shared_scratch_{};
@@ -843,10 +937,21 @@ namespace lfs::vis {
         // render-complete timeline value at which they become safe to free.
         std::vector<std::pair<std::uint64_t, VulkanContext::ExternalBuffer>>
             retired_scratch_buffers_;
+        // Shared-scratch blocks whose Vulkan drain failed (timeout/quarantine),
+        // retained until process exit so orphaned GPU DMA never hits freed pages.
+        std::vector<std::pair<std::shared_ptr<lfs::core::ExportableBlock>, VulkanContext::ExternalBuffer>>
+            quarantined_scratch_buffers_;
         // Private VMA scratch buffers awaiting the same timeline retirement.
         std::vector<std::pair<std::uint64_t, _VulkanBuffer>> retired_private_scratch_buffers_;
 
         std::uint64_t arena_handoff_token_ = 0;
+        std::chrono::steady_clock::time_point handoff_wait_started_at_{};
+        std::chrono::steady_clock::time_point passive_handoff_wait_started_at_{};
+        double passive_handoff_wait_ms_ = 0.0;
+        // The parked preview's wait is recorded; its render polls the arena once more.
+        bool passive_handoff_wait_recorded_ = false;
+        void resetPassiveHandoffWait() noexcept;
+        void recordPassiveHandoffPoll(bool ready, std::chrono::steady_clock::time_point now) noexcept;
         bool camera_navigating_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;
@@ -870,6 +975,10 @@ namespace lfs::vis {
             retired_input_storages_;
         // Async RAD page streaming: decoded pages are packed and copied on the
         // engine's own thread/stream; render frames only publish completions.
+        // Latest page upload no submitted frame has waited for yet. Attached to
+        // every batch until one is really submitted, so an aborted frame never drops it.
+        std::uint64_t pending_lod_wait_value_ = 0;
+        void clearPendingLodWait() noexcept;
         LodUploadEngine lod_upload_engine_;
         std::vector<std::pair<lfs::core::TensorCompletion, lfs::core::RadPageSources>> resident_page_uploads_;
         // Last completion value whose frame read the LOD pool; pool reuse waits on it GPU-side.

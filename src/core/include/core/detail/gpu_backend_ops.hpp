@@ -243,9 +243,18 @@ namespace lfs::core {
             virtual Tensor image_warp_region(const Tensor& source, const UndistortParams& params, int x, int y,
                                              int width, int height, ExecContext execution);
             virtual Tensor image_warp(const Tensor& input, const UndistortParams& params, int mode, bool inverse, Tensor* validity, ExecContext context);
+            // Area-warps an HW mask of ignore, segment and keep labels. The default composes the continuous warp.
+            virtual Tensor image_warp_three_class(const Tensor& mask, const UndistortParams& params, ExecContext context);
             virtual Tensor image_undistort(const Tensor& input, const UndistortParams& params, bool mask, ExecContext context) = 0;
             virtual Tensor image_resize_prior(const Tensor& input, int height, int width, bool normal, ExecContext context) = 0;
             virtual void affine_splat_geometry(StorageRef, StorageRef, StorageRef, StorageRef, const splat_transform::LinearTransform&, size_t, std::optional<StorageRef>, ExecContext) = 0;
+            // Runs splat_transform::contract_splat over the rows; false when the backend has no kernel for it.
+            virtual bool contract_splats(StorageRef /*means*/, StorageRef /*scales*/, StorageRef /*rotations*/,
+                                         std::optional<StorageRef> /*deleted*/, StorageRef /*moved*/,
+                                         const splat_transform::SkyboxContraction& /*contraction*/,
+                                         size_t /*count*/, ExecContext /*context*/) {
+                return false;
+            }
             virtual void sh_codec(StorageRef, StorageRef, const ShCodecProgram&, ExecContext) = 0;
             virtual Tensor morton_sort(const Tensor& positions, Tensor* sorted_keys, ExecContext context) = 0;
             virtual std::tuple<Tensor, Tensor> kmeans_sh(const Tensor& shN, int n_points, int sh_coeffs, int k,
@@ -432,6 +441,9 @@ namespace lfs::core {
                                                   size_t bytes) = 0;
 
             virtual void copy_host_to_device(const CopyRequest& request) = 0;
+            // Whether the source of an upload may be read after copy_host_to_device returned, until its stream is
+            // synchronized.
+            [[nodiscard]] virtual bool uploads_read_source_later() const { return true; }
             virtual void copy_device_to_host(const CopyRequest& request) = 0;
             virtual void copy_device_to_device(const CopyRequest& request) = 0;
             virtual void memset(const FillRequest& request) = 0;
@@ -633,9 +645,13 @@ namespace lfs::core {
                                      int width, int height, ExecContext execution) override;
             Tensor image_warp(const Tensor& input, const UndistortParams& params, int mode, bool inverse,
                               Tensor* validity, ExecContext execution) override;
+            Tensor image_warp_three_class(const Tensor& mask, const UndistortParams& params, ExecContext context) override;
             Tensor image_undistort(const Tensor& input, const UndistortParams& params, bool mask, ExecContext context) override;
             Tensor image_resize_prior(const Tensor& input, int height, int width, bool normal, ExecContext context) override;
             void affine_splat_geometry(StorageRef, StorageRef, StorageRef, StorageRef, const splat_transform::LinearTransform&, size_t, std::optional<StorageRef>, ExecContext) override;
+            bool contract_splats(StorageRef means, StorageRef scales, StorageRef rotations, std::optional<StorageRef> deleted,
+                                 StorageRef moved, const splat_transform::SkyboxContraction& contraction,
+                                 size_t count, ExecContext context) override;
             void sh_codec(StorageRef, StorageRef, const ShCodecProgram&, ExecContext) override;
             Tensor morton_sort(const Tensor& positions, Tensor* sorted_keys, ExecContext context) override;
             std::tuple<Tensor, Tensor> kmeans_sh(const Tensor& shN, int n_points, int sh_coeffs, int k,

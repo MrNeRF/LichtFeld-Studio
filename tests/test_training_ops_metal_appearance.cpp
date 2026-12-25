@@ -1165,7 +1165,30 @@ namespace {
         // RGB undistortion integrates the pixel footprint with Lanczos-3, unlike
         // mask/prior resampling. Keep this double-precision oracle independent
         // of the GPU kernels, including normalization over in-bounds border taps.
-        constexpr int quadrature = 8;
+        // The nodes follow the span of source pixels one output pixel covers.
+        using Node = std::pair<double, double>; // offset in the pixel, weight
+        const auto quadrature = [](const double span) -> std::vector<Node> {
+            if (span <= 1.15)
+                return {{0.5 - 0.5 / std::sqrt(3.0), 0.5}, {0.5 + 0.5 / std::sqrt(3.0), 0.5}};
+            if (span <= 2.25)
+                return {{0.5 - 0.5 * std::sqrt(0.6), 5.0 / 18}, {0.5, 8.0 / 18}, {0.5 + 0.5 * std::sqrt(0.6), 5.0 / 18}};
+            const int count = std::clamp(static_cast<int>(std::ceil(span)), 4, 64);
+            std::vector<Node> nodes;
+            for (int i = 0; i < count; ++i)
+                nodes.emplace_back((i + 0.5) / count, 1.0 / count);
+            return nodes;
+        };
+        const auto source_position = [&](const double px, const double py) {
+            const double x = (px - p.dst_cx) / p.dst_fx, y = (py - p.dst_cy) / p.dst_fy;
+            const double r2 = x * x + y * y;
+            const double radial = 1 + p.distortion[0] * r2 + p.distortion[1] * r2 * r2 + p.distortion[2] * r2 * r2 * r2;
+            const double p1 = p.distortion[3]; // Packed as k1, k2, k3, p1; p2 is absent.
+            const double dx = x * radial + 2 * p1 * x * y, dy = y * radial + p1 * (r2 + 2 * y * y);
+            return std::pair{dx * p.src_fx + p.src_cx - 0.5, dy * p.src_fy + p.src_cy - 0.5};
+        };
+        const auto distance = [](const std::pair<double, double> a, const std::pair<double, double> b) {
+            return std::hypot(b.first - a.first, b.second - a.second);
+        };
         const auto lanczos3 = [](const double x) {
             if (std::abs(x) >= 3.0)
                 return 0.0;
@@ -1177,15 +1200,11 @@ namespace {
         Doubles expected(3 * 15 * 11);
         for (int oy = 0; oy < p.dst_height; ++oy) {
             for (int ox = 0; ox < p.dst_width; ++ox) {
-                for (int qy = 0; qy < quadrature; ++qy) {
-                    for (int qx = 0; qx < quadrature; ++qx) {
-                        const double x = (ox + (qx + 0.5) / quadrature - p.dst_cx) / p.dst_fx;
-                        const double y = (oy + (qy + 0.5) / quadrature - p.dst_cy) / p.dst_fy;
-                        const double r2 = x * x + y * y;
-                        const double radial = 1 + p.distortion[0] * r2 + p.distortion[1] * r2 * r2 + p.distortion[2] * r2 * r2 * r2;
-                        const double p1 = p.distortion[3]; // Packed as k1, k2, k3, p1; p2 is absent.
-                        const double dx = x * radial + 2 * p1 * x * y, dy = y * radial + p1 * (r2 + 2 * y * y);
-                        const double sx = dx * p.src_fx + p.src_cx - 0.5, sy = dy * p.src_fy + p.src_cy - 0.5;
+                const auto nodes_x = quadrature(distance(source_position(ox, oy + 0.5), source_position(ox + 1, oy + 0.5)));
+                const auto nodes_y = quadrature(distance(source_position(ox + 0.5, oy), source_position(ox + 0.5, oy + 1)));
+                for (const auto [offset_y, weight_y] : nodes_y) {
+                    for (const auto [offset_x, weight_x] : nodes_x) {
+                        const auto [sx, sy] = source_position(ox + offset_x, oy + offset_y);
                         const int x0 = static_cast<int>(std::floor(sx)), y0 = static_cast<int>(std::floor(sy));
                         std::array<double, 3> value{};
                         double weight_sum = 0, absolute_weight_sum = 0;
@@ -1204,7 +1223,7 @@ namespace {
                         // ill-conditioned-weight bilinear/nearest fallback.
                         ASSERT_GT(std::abs(weight_sum), 1e-4 * absolute_weight_sum);
                         for (int c = 0; c < 3; ++c)
-                            expected[(c * p.dst_height + oy) * p.dst_width + ox] += value[c] / weight_sum / (quadrature * quadrature);
+                            expected[(c * p.dst_height + oy) * p.dst_width + ox] += value[c] / weight_sum * weight_x * weight_y;
                     }
                 }
             }

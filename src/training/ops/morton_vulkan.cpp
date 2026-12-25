@@ -12,6 +12,7 @@
 #include "core/assert.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/sh_layout.hpp"
+#include "core/sh_value_quant.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor_completion.hpp"
 
@@ -23,7 +24,9 @@
 #include "core/vulkan_helpers.hpp"
 #include "training_shader_table.hpp"
 
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -260,9 +263,56 @@ namespace lfs::training {
                 (void)sh_value::commit_shN_after_mutation(splat);
         }
 
+        struct Q16Push {
+            uint64_t codes, bounds, permutation, new_bounds, scratch;
+            uint32_t rows, cells, first, last;
+        };
+        static_assert(sizeof(Q16Push) == 56);
+
+        // Re-encodes the codes in the new order a group of cells at a time, through the scratch or up to 64 MiB of its
+        // own. Unpacking them to floats would take five times the memory of the codes on top of them.
         void permute_sh_q16(core::SplatData& splat, const Tensor& indices,
-                            core::TensorExecutionTarget target, const IdleArenaScratch& scratch) {
-            permute_sh_fp32(splat, indices, target, scratch);
+                            core::TensorExecutionTarget, const IdleArenaScratch& scratch) {
+            namespace quant = core::sh_value_quant;
+            auto& live = splat.shN();
+            auto& bounds = splat.shN_value_bounds();
+            const auto rest = static_cast<uint32_t>(splat.max_sh_coeffs_rest());
+            const auto rows = static_cast<size_t>(splat.size());
+            const size_t bound_floats = quant::n_bounds_for_prims(rows) * 2;
+            if (live.numel() < quant::sh_value_u16_count(rows, rest))
+                throw std::runtime_error("Morton reorder: q16 shN storage smaller than its logical size");
+            if (!bounds.is_valid() || bounds.numel() < bound_floats)
+                throw std::runtime_error("Morton reorder: shN_value_bounds short/missing — refusing silent SH wipe");
+            if (rows == 0 || rest == 0)
+                return;
+
+            constexpr size_t kOwnScratch = 64ull << 20;
+            const uint32_t cells = quant::n_value_cells_per_prim(rest);
+            const size_t cell_bytes = core::sh_swizzled_padded_n(rows) * sizeof(uint16_t);
+            const bool lent = scratch.capacity() >= cell_bytes;
+            const auto group_cells = static_cast<uint32_t>(
+                std::clamp<size_t>((lent ? scratch.capacity() : kOwnScratch) / cell_bytes, 1, cells));
+            Tensor group = lent ? scratch.view(group_cells * cell_bytes)
+                                : Tensor::empty({group_cells * cell_bytes}, Device::GPU, DataType::UInt8);
+            Tensor new_bounds = scratch.take_bounds({bound_floats});
+
+            const auto context = acquire_vulkan_context();
+            Q16Push push{vk::address(storage_ref(live)), vk::address(storage_ref(bounds)), vk::address(storage_ref(indices)),
+                         vk::address(storage_ref(new_bounds)), vk::address(storage_ref(group)), static_cast<uint32_t>(rows), cells, 0, cells};
+            const auto launch = [&](const uint32_t phase, const size_t items, const std::initializer_list<StorageRef> reads,
+                                    const StorageRef& write) {
+                dispatch(context, training_pipeline(context, "morton_q16", sizeof(push), phase), push,
+                         std::span(reads.begin(), reads.size()), std::array{write}, vk::dispatch_groups(*context, items));
+            };
+            launch(0, bound_floats / 2 * quant::kBlockSize, {storage_ref(live), storage_ref(bounds), storage_ref(indices)},
+                   storage_ref(new_bounds));
+            for (push.first = 0; push.first < cells; push.first += group_cells) {
+                push.last = std::min(push.first + group_cells, cells);
+                launch(1, core::sh_swizzled_padded_n(rows),
+                       {storage_ref(live), storage_ref(bounds), storage_ref(indices), storage_ref(new_bounds)}, storage_ref(group));
+                launch(2, (push.last - push.first) * cell_bytes / sizeof(uint32_t), {storage_ref(group)}, storage_ref(live));
+            }
+            bounds.flatten().slice(0, 0, bound_floats).copy_(new_bounds);
         }
 
         void copy_back(Tensor& live, const void* source, const size_t bytes,

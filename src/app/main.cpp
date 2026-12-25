@@ -8,6 +8,7 @@
 #include "app/converter.hpp"
 #include "app/gpu_preflight.hpp"
 #include "app/licht_command.hpp"
+#include "app/ptx_precompile.hpp"
 #include "core/abi.hpp"
 #include "core/crash_handler.hpp"
 #include "core/cuda_error.hpp"
@@ -16,14 +17,15 @@
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/session_breadcrumb.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/user_paths.hpp"
-#include "diagnostics/vram_profiler.hpp"
 #include "git_version.h"
 #include "io/argument_parser.hpp"
 #include "io/media_studio_backends.hpp"
+#include "io/video/video_color.hpp"
 #include "lfs_core_abi_stamp.h"
 #include "preferences.hpp"
 #include "preprocessing/preprocess.hpp"
@@ -33,9 +35,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#if LFS_HAS_CUDA
-#include <cuda_runtime.h>
-#endif
 #include <filesystem>
 #include <print>
 #include <string>
@@ -127,68 +126,6 @@ namespace {
         }
     }
 
-#if LFS_HAS_CUDA
-    // Probe what the CUDA driver allocates during context creation, *attributed to this
-    // process* (NVML per-PID, not device-wide cudaMemGetInfo). Each phase is the delta
-    // against the previous probe so the sum reconstructs the total context cost.
-    void analyzeCudaContextDistribution() {
-        lfs::core::activate_selected_cuda_device();
-        auto& p = lfs::diagnostics::VramProfiler::instance();
-
-        // Phase 1: primary context creation. cudaFree(nullptr) is a documented idiom that
-        // forces the primary context to exist on device 0.
-        cudaFree(nullptr);
-
-        // Shrink the per-thread stack reserve from the 1 KiB default. Our kernels do not
-        // recurse and have small frames; 256 B is comfortable. Default reservation is
-        // per_thread_stack × num_SMs × max_threads_per_SM = ~192 MiB on a 4090. Driver
-        // accepts the request post-context but applies it on the *next* launch — well
-        // before any real kernel runs.
-        cudaDeviceSetLimit(cudaLimitStackSize, 256);
-
-        // Phase 2: default cudaMallocAsync pool. Query its initial backing reservation.
-        std::size_t pool_reserved = 0;
-        int device = 0;
-        if (cudaGetDevice(&device) == cudaSuccess) {
-#if CUDART_VERSION >= 12080
-            cudaMemPool_t pool = nullptr;
-            if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess) {
-                std::uint64_t reserved = 0;
-                if (cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &reserved) ==
-                    cudaSuccess) {
-                    pool_reserved = static_cast<std::size_t>(reserved);
-                }
-            }
-#endif
-        }
-        p.recordCudaPhaseBytes("default_pool", pool_reserved);
-
-        // Phase 3: driver limits the user can query exactly.
-        std::size_t printf_fifo = 0;
-        std::size_t per_thread_stack = 0;
-        std::size_t malloc_heap = 0;
-        cudaDeviceGetLimit(&printf_fifo, cudaLimitPrintfFifoSize);
-        cudaDeviceGetLimit(&per_thread_stack, cudaLimitStackSize);
-        cudaDeviceGetLimit(&malloc_heap, cudaLimitMallocHeapSize);
-
-        // Stack is per-thread; total reservation = stack * max_threads_per_sm * num_sms.
-        cudaDeviceProp prop{};
-        std::size_t stack_total = 0;
-        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
-            stack_total = per_thread_stack *
-                          static_cast<std::size_t>(prop.multiProcessorCount) *
-                          static_cast<std::size_t>(prop.maxThreadsPerMultiProcessor);
-        }
-        p.recordCudaPhaseBytes("printf_fifo", printf_fifo);
-        p.recordCudaPhaseBytes("stack_reserve", stack_total);
-        p.recordCudaPhaseBytes("malloc_heap", malloc_heap);
-
-        // Device-wide baseline is cheap and does not load NVML. The per-process
-        // measurements and libcurand probe are completed by the warmup worker.
-        p.captureCudaDeviceBaseline();
-    }
-#endif
-
     int run_mode(lfs::io::args::ParsedArgs args) {
         return std::visit([](auto&& mode) -> int {
             using T = std::decay_t<decltype(mode)>;
@@ -205,11 +142,22 @@ namespace {
                 }
 #endif
                 preflightGpuOrExit(false);
-#if LFS_HAS_CUDA
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+                // Fill the kernel cache before this process creates a context, so
+                // even CUDA_MODULE_LOADING=EAGER starts from cached modules.
                 if (lfs::core::default_gpu_backend() == lfs::core::GpuBackend::CUDA) {
-                    analyzeCudaContextDistribution();
+                    if (const int code = lfs::app::ptx::run_warmup_command(); code != 0) {
+                        lfs::core::mark_clean_exit();
+                        return code;
+                    }
                 }
 #endif
+#if LFS_HAS_CUDA
+                if (lfs::core::default_gpu_backend() == lfs::core::GpuBackend::CUDA) {
+                    lfs::app::analyzeCudaContextDistribution();
+                }
+#endif
+                lfs::core::mark_clean_exit();
                 return 0;
             } else if constexpr (std::is_same_v<T, lfs::io::args::TensorBackendSelftestMode>) {
                 const char* name = mode.backend == lfs::core::GpuBackend::Vulkan  ? "vulkan"
@@ -335,13 +283,12 @@ namespace {
                 LOG_INFO("Tensor GPU backend selected: {}",
                          lfs::core::gpu_backend_name(lfs::core::configured_gpu_backend()));
 
-                // Probe and decompose the CUDA driver's context-creation cost only for the
-                // GPU app path. CLI-only modes such as --help, convert, preprocess,
-                // plugin, and mesh2splat must not create a CUDA primary context just
-                // for HUD metrics.
 #if LFS_HAS_CUDA
-                if (warm_cuda_context && lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA) {
-                    analyzeCudaContextDistribution();
+                // Normal interactive startup defers CUDA warmup until the first GUI presentation.
+                // Headless operations prepare CUDA before running their requested work.
+                if (!interactive && warm_cuda_context &&
+                    lfs::core::configured_gpu_backend() == lfs::core::GpuBackend::CUDA) {
+                    lfs::app::analyzeCudaContextDistribution();
                 }
 #endif
                 if (mode.params->optimization.debug_python) {
@@ -358,6 +305,13 @@ namespace {
 } // namespace
 
 #ifdef _WIN32
+// Hint hybrid GPU drivers (NVIDIA Optimus / AMD Switchable Graphics) to route
+// LichtFeld-Studio.exe to the discrete GPU so Vulkan and CUDA select the same adapter.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 int wmain(int argc, wchar_t* wide_argv[]) {
     // The parser expects UTF-8. Narrow CRT argv uses the Windows ANSI code page,
     // which can lose characters in paths opened from Explorer or the command line.
@@ -385,6 +339,13 @@ int main(int argc, char* argv[]) {
         return 2;
     }
 
+#if defined(LFS_BUILD_CUDA_PTX_ONLY)
+    // PTX precompiler children skip crash handlers, the session breadcrumb, GUI,
+    // Python and MCP: they only talk to the CUDA driver and their parent.
+    if (argc > 1 && lfs::app::ptx::is_worker_invocation(argv[1]))
+        return lfs::app::ptx::run_worker(argc, argv);
+#endif
+
 #ifdef LFS_MACOS_PORTABLE_APP
     // Keep the signed app immutable, including for bundled Python child processes.
     (void)lfs::core::environment::set_value("PYTHONDONTWRITEBYTECODE", "1");
@@ -400,11 +361,17 @@ int main(int argc, char* argv[]) {
     lfs::core::initialize_cuda_diagnostics();
 #endif
 
+    lfs::core::param::set_input_lut_check(&lfs::io::video::inputLutProblem);
     auto result = lfs::io::args::parse_args(argc, argv);
     if (!result) {
         std::println(stderr, "Error: {}", result.error());
         return 1;
     }
+
+    publishResolvedUserPaths();
+    // Before anything loads the CUDA driver, which reads the cache settings once. The
+    // preferences below already look for CUDA devices.
+    lfs::app::configure_cuda_jit_cache();
 
     bool use_default_preferences = false;
     if (const auto* training = std::get_if<lfs::io::args::TrainingMode>(&*result)) {
@@ -425,8 +392,6 @@ int main(int argc, char* argv[]) {
         std::println(stderr, "Could not apply tensor backend preferences before startup");
         return 1;
     }
-
-    publishResolvedUserPaths();
 
     const bool cpu_only_licht_mode =
         std::holds_alternative<lfs::io::args::LichtMode>(*result) ||

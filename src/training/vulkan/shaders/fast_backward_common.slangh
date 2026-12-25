@@ -1,0 +1,56 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_FAST_BACKWARD_COMMON_SLANGH
+#define LFS_FAST_BACKWARD_COMMON_SLANGH
+// What the raster, the dense and the fused half of the FastGS backward share.
+#include "fast_common.slangh"
+[SpecializationConstant] const uint fastStage = 0;
+struct BackPush {
+    FastPush forward;
+    uint64_t imageGradient, alphaGradient, depthGradient, normalGradient, screenGradient, sideGradient;
+    uint64_t densification, error, edge, scores;
+    uint64_t meanGradient, scaleGradient, rotationGradient, opacityGradient, dcGradient, shGradient;
+    uint densify, stage, slots;
+    float scaleWeight, flattenWeight, opacityWeight;
+    uint scaleElements, opacityElements;
+    uint64_t renderedCount, erankLoss, dcLoss, shLoss, scaleLoss;
+    uint logScale;
+    float scaleNormalizer, erankWeight, dcWeight, shWeight;
+    uint64_t impactSum, impactPeak, gradW2c, gradPosition;
+    uint regRenderedOnly;
+    uint64_t blendPeak;
+};
+void atomicFloat(uint64_t address, uint index, float value) {
+#if FAST_NATIVE_ATOMIC
+    float previous;
+    InterlockedAdd(((Ptr<float, Access.ReadWrite>)address)[index], value, previous);
+#else
+    Ptr<uint, Access.ReadWrite> words = (Ptr<uint, Access.ReadWrite>)address;
+    uint observed = words[index];
+    for (;;) {
+        uint assumed = observed;
+        InterlockedCompareExchange(words[index], assumed, asuint(asfloat(assumed) + value), observed);
+        if (observed == assumed)
+            break;
+    }
+#endif
+}
+float3 image3(uint64_t address, uint pixel, uint pixels) {
+    return address == 0 ? float3(0) : float3(loadFloat(address, pixel), loadFloat(address, pixels + pixel), loadFloat(address, 2 * pixels + pixel));
+}
+// Gradients of a visible row: 12 floats of centre, conic, opacity and colour, the last 3 for the fused step, and 4 of
+// depth and normal in a buffer of their own that exists only when the loss has any.
+uint64_t screenRow(BackPush b, uint work) { return b.screenGradient + uint64_t(work) * 48; }
+float screen(BackPush b, uint work, uint field) { return ((Ptr<float, Access.Read>)screenRow(b, work))[field]; }
+float3 screen3(BackPush b, uint work, uint field) { return float3(screen(b, work, field), screen(b, work, field + 1), screen(b, work, field + 2)); }
+float4 sideGradient(BackPush b, uint work) {
+    return b.sideGradient == 0 ? float4(0) : elementAt<float4>(b.sideGradient, work)[0];
+}
+// Fields 0-8 as above, 9 the depth and 10-12 the normal.
+void addScreen(BackPush b, uint work, uint field, float value) {
+    if (field < 9)
+        atomicFloat(screenRow(b, work), field, clampGradient(value));
+    else if (b.sideGradient != 0)
+        atomicFloat(b.sideGradient + uint64_t(work) * 16, field - 9, clampGradient(value));
+}
+#endif

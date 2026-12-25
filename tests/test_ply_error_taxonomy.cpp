@@ -6,9 +6,12 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
+#include "core/splat_data_transform.hpp"
 #include "io/formats/ply.hpp"
 #include "io/formats/transforms.hpp"
 #include "io/loaders/ply_loader.hpp"
+#include "io/temporal_ply.hpp"
+#include "io/temporal_splat_payload.hpp"
 
 #include <gtest/gtest.h>
 
@@ -235,6 +238,63 @@ namespace {
         ASSERT_FALSE(legacy_result.has_value());
         EXPECT_EQ(legacy_result.error().code, lfs::io::ErrorCode::PATH_NOT_FOUND);
         EXPECT_EQ(failure_logs.load(std::memory_order_relaxed), 0u);
+    }
+
+    TEST_F(PlyErrorTaxonomyTest, TemporalImportRejectsPartialMotionAndInvalidObservationRange) {
+        std::string properties = gaussian_properties_with_dc();
+        for (const auto name : lfs::io::temporal_ply_property_names)
+            properties += std::format("property float {}\n", name);
+        const std::string range = "comment lichtfeld_time_range 0 1\n";
+        std::string body;
+        append_gaussian_row(body, 0, 0, 0, 1);
+        append_row(body, std::array<float, 30>{});
+        const auto file = path("motion.ply");
+        lfs::io::project::TemporalSplatPlayback playback;
+        const auto load = [&](std::string header, const std::string& data) {
+            write_binary_file(file, make_binary_header(1, header), data);
+            return lfs::io::load_ply(file, cpu_splat_load_options(), &playback);
+        };
+        ASSERT_TRUE(load(range + properties, body));
+        ASSERT_EQ(playback.rows.size(), 1u);
+        lfs::io::PLYLoader loader;
+        auto imported = loader.load(file, cpu_splat_load_options());
+        ASSERT_TRUE(imported) << imported.error().format();
+        const auto model = std::get<std::shared_ptr<lfs::core::SplatData>>(imported->data);
+        ASSERT_TRUE(model->has_temporal_motion());
+        const auto static_path = path("temporal-export.spz");
+        const auto static_result = lfs::io::save_spz(*model, {.output_path = static_path});
+        ASSERT_FALSE(static_result);
+        EXPECT_EQ(static_result.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_FALSE(lfs::core::native_fs::exists(static_path));
+
+        const auto exported = path("motion-export.ply");
+        const auto saved = lfs::io::save_ply(*model, {.output_path = exported});
+        ASSERT_TRUE(saved) << saved.error().format();
+        lfs::io::project::TemporalSplatPlayback reloaded;
+        ASSERT_TRUE(lfs::io::load_ply(exported, cpu_splat_load_options(), &reloaded));
+        EXPECT_EQ(reloaded.rows, playback.rows);
+        model->temporal_rows.reset();
+        const auto live_path = path("live-model.ply");
+        auto filtered = lfs::core::extract_by_mask(*model, lfs::core::Tensor::ones({1}, model->means_raw().device()));
+        ASSERT_EQ(filtered.size(), 1u);
+        ASSERT_TRUE(filtered.temporal_time_range.has_value());
+        EXPECT_FALSE(lfs::io::save_ply(filtered, {.output_path = live_path}));
+        EXPECT_FALSE(lfs::io::save_ply(*model, {.output_path = live_path}));
+        EXPECT_FALSE(lfs::io::save_spz(*model, {.output_path = static_path}));
+        EXPECT_FALSE(lfs::core::native_fs::exists(live_path));
+        EXPECT_FALSE(lfs::core::native_fs::exists(static_path));
+        EXPECT_EQ(reloaded.first_seconds, playback.first_seconds);
+        EXPECT_EQ(reloaded.last_seconds, playback.last_seconds);
+        EXPECT_FALSE(load(range + range + properties, body));
+        EXPECT_FALSE(load("comment lichtfeld_time_range 2 1\n" + properties, body));
+        EXPECT_FALSE(load(range + gaussian_properties_with_dc(), body));
+        EXPECT_FALSE(load(range + properties.substr(0, properties.rfind("property")), body));
+        auto wrong_type = properties;
+        wrong_type.replace(wrong_type.rfind("float"), 5, "int");
+        EXPECT_FALSE(load(range + wrong_type, body));
+        const float invalid_flag = 2;
+        std::memcpy(body.data() + (14 + 2) * sizeof(float), &invalid_flag, sizeof(float));
+        EXPECT_FALSE(load(range + properties, body));
     }
 
     TEST_F(PlyErrorTaxonomyTest, InvalidHeaderReturnsInvalidArgument) {
@@ -1050,4 +1110,114 @@ namespace {
     INSTANTIATE_TEST_SUITE_P(EncodingsAndTypes, PlyPropertyOrderTest,
                              ::testing::Combine(::testing::Range(0, 3), ::testing::Range(0, 4),
                                                 ::testing::Range(0, 4), ::testing::Range(0, 5)));
+
+    TEST(PlyAntialiasedMetadataTest, ExportAndImportRenderModeComments) {
+        static std::atomic_uint64_t seq = 0;
+        const fs::path dir = fs::temp_directory_path() /
+                             std::format("lfs_ply_aa_test_{}_{}",
+                                         std::chrono::steady_clock::now().time_since_epoch().count(),
+                                         seq++);
+        fs::create_directories(dir);
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        } cleanup{dir};
+
+        auto make_splat = [](const bool antialiased) {
+            using namespace lfs::core;
+            auto means = Tensor::zeros({2, 3}, Device::CUDA, DataType::Float32);
+            auto sh0 = Tensor::zeros({2, 1, 3}, Device::CUDA, DataType::Float32);
+            auto shN = Tensor::zeros({2, 0, 3}, Device::CUDA, DataType::Float32);
+            auto scaling = Tensor::zeros({2, 3}, Device::CUDA, DataType::Float32);
+            auto rotation = Tensor::from_vector(
+                std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0}, {2, 4}, Device::CUDA);
+            auto opacity = Tensor::zeros({2, 1}, Device::CUDA, DataType::Float32);
+            SplatData splat(0, means, sh0, shN, scaling, rotation, opacity, 1.0f);
+            splat.set_antialiased(antialiased);
+            return splat;
+        };
+
+        auto read_header = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            std::string line, hdr;
+            while (std::getline(in, line)) {
+                hdr += line;
+                hdr += '\n';
+                if (line == "end_header" || line == "end_header\r")
+                    break;
+            }
+            return hdr;
+        };
+
+        // 1. Binary export of mip-trained splat writes `comment SplatRenderMode: mip` and round-trips.
+        const fs::path mip_bin = dir / "mip_bin.ply";
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(true), {.output_path = mip_bin, .binary = true}).has_value());
+        const std::string mip_hdr = read_header(mip_bin);
+        EXPECT_NE(mip_hdr.find("comment SplatRenderMode: mip\n"), std::string::npos) << mip_hdr;
+        auto loaded_mip = lfs::io::load_ply(mip_bin);
+        ASSERT_TRUE(loaded_mip.has_value()) << loaded_mip.error().detail();
+        EXPECT_TRUE(loaded_mip->value.is_antialiased());
+
+        // 2. Binary export of non-mip splat omits SplatRenderMode comment and loads as false.
+        const fs::path def_bin = dir / "default_bin.ply";
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(false), {.output_path = def_bin, .binary = true}).has_value());
+        const std::string def_hdr = read_header(def_bin);
+        EXPECT_EQ(def_hdr.find("SplatRenderMode"), std::string::npos) << def_hdr;
+        auto loaded_def = lfs::io::load_ply(def_bin);
+        ASSERT_TRUE(loaded_def.has_value()) << loaded_def.error().detail();
+        EXPECT_FALSE(loaded_def->value.is_antialiased());
+
+        // 3. ASCII export writes `comment SplatRenderMode: mip` iff antialiased.
+        const fs::path mip_ascii = dir / "mip_ascii.ply";
+        const fs::path def_ascii = dir / "def_ascii.ply";
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(true), {.output_path = mip_ascii, .binary = false}).has_value());
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(false), {.output_path = def_ascii, .binary = false}).has_value());
+        EXPECT_NE(read_header(mip_ascii).find("comment SplatRenderMode: mip\n"), std::string::npos);
+        EXPECT_EQ(read_header(def_ascii).find("SplatRenderMode"), std::string::npos);
+
+        // 4. Explicit PlySaveOptions::antialiased override takes precedence over SplatData flag.
+        const fs::path override_on = dir / "override_on.ply";
+        const fs::path override_off = dir / "override_off.ply";
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(false), {.output_path = override_on, .antialiased = true}).has_value());
+        ASSERT_TRUE(lfs::io::save_ply(make_splat(true), {.output_path = override_off, .antialiased = false}).has_value());
+        EXPECT_NE(read_header(override_on).find("comment SplatRenderMode: mip\n"), std::string::npos);
+        EXPECT_EQ(read_header(override_off).find("SplatRenderMode"), std::string::npos);
+
+        // 5. Standard SplatRenderMode comment parsing (case-insensitive, last-comment-wins, unknown ignored).
+        auto write_comment_ply = [&](const std::string& name, const std::string& comments) {
+            const fs::path path = dir / name;
+            std::string bytes = std::format(
+                "ply\n"
+                "format binary_little_endian 1.0\n"
+                "{}"
+                "element vertex 1\n"
+                "{}"
+                "end_header\n",
+                comments, kGaussianProperties);
+            append_row<11>(bytes, {0, 0, 0, -2, -2, -2, 0, 1, 0, 0, 0});
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            return path;
+        };
+
+        const std::array<std::pair<std::string, bool>, 7> cases = {{
+            {"comment SplatRenderMode: mip\n", true},
+            {"comment splatrendermode : MIP\n", true},
+            {"comment SplatRenderMode: default\n", false},
+            {"comment SplatRenderMode: 2dgs\n", false},
+            {"comment SplatRenderMode: mip\ncomment SplatRenderMode: default\n", false},
+            {"comment SplatRenderMode: default\ncomment SplatRenderMode: mip\n", true},
+            {"comment SplatRenderMode: mip\ncomment SplatRenderMode: unknown\n", true},
+        }};
+        for (size_t i = 0; i < cases.size(); ++i) {
+            SCOPED_TRACE(cases[i].first);
+            const auto path = write_comment_ply(std::format("case_{}.ply", i), cases[i].first);
+            auto loaded = lfs::io::load_ply(path);
+            ASSERT_TRUE(loaded.has_value()) << loaded.error().detail();
+            EXPECT_EQ(loaded->value.is_antialiased(), cases[i].second);
+        }
+    }
 } // namespace

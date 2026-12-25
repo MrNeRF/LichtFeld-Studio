@@ -7,7 +7,9 @@
 add_library(lfs_tensor_rasterizer STATIC splat_projector.cpp splat_tile_binner.cpp splat_rasterizer.cpp splat_lod_selector.cpp splat_selection_query.cpp point_cloud_renderer.cpp tensor_scene_temporal.cpp tensor_scene_texture.cpp)
 target_compile_features(lfs_tensor_rasterizer PUBLIC cxx_std_23)
 set_target_properties(lfs_tensor_rasterizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(lfs_tensor_rasterizer PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(lfs_tensor_rasterizer
+    PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+    PRIVATE "${CMAKE_SOURCE_DIR}/src/rendering/include")
 target_link_libraries(lfs_tensor_rasterizer PUBLIC lfs_core)
 # The viewer's near clip is the Vulkan reference's, read from the shared config.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../slang/config.slang" _viewer_config)

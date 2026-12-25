@@ -82,6 +82,7 @@ protected:
         if (stream_) {
             EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             guard_.reset();
+            lfs::core::release_cuda_stream(stream_);
             EXPECT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
         }
     }
@@ -92,22 +93,48 @@ private:
 };
 
 TEST_F(TrainingImageOpsBytes, Heatmap) {
-    auto loss = Tensor::full({1}, 0.375f, Device::GPU);
+    constexpr float alpha = 0.2f;
+    const auto loss = [](const float value) { return Tensor::full({1}, value, Device::GPU); };
     auto latest = Tensor::full({7}, -1.f, Device::GPU);
     auto ema = latest.clone();
-    auto direct_latest = latest.clone();
-    auto direct_ema = ema.clone();
-    const auto before = bytes(latest);
-    for (int slot : {0, 6, 0}) {
-        image_ops().heatmap(loss, latest, ema, slot, 0.2f);
-        kernels::launch_update_camera_loss_heatmap(loss.ptr<float>(), slot, 0.2f,
-                                                   direct_latest.ptr<float>(), direct_ema.ptr<float>(), 7,
-                                                   lfs::core::getCurrentCUDAStream());
-        loss.mul_(1.5f);
+    image_ops().heatmap(loss(0.375f), latest, ema, 0, alpha);
+    image_ops().heatmap(loss(0.5f), latest, ema, 6, alpha);
+    image_ops().heatmap(loss(0.875f), latest, ema, 0, alpha);
+    EXPECT_EQ(latest.cpu().to_vector(), (std::vector<float>{0.875f, -1.f, -1.f, -1.f, -1.f, -1.f, 0.5f}));
+    const auto average = ema.cpu().to_vector();
+    EXPECT_FLOAT_EQ(average[0], 0.375f + (0.875f - 0.375f) * alpha);
+    EXPECT_EQ(average[1], -1.f);
+    EXPECT_EQ(average[6], 0.5f) << "the first visit sets the average";
+}
+
+TEST_F(TrainingImageOpsBytes, CameraLoss) {
+    using Record = kernels::CameraLossRecord;
+    constexpr size_t views = 5;
+    constexpr int slot = 3;
+    const std::vector<Record> fresh(views);
+    auto records = Tensor::empty({views * sizeof(Record)}, Device::GPU, DataType::UInt8);
+    ASSERT_EQ(cudaMemcpy(records.data_ptr(), fresh.data(), records.bytes(), cudaMemcpyHostToDevice), cudaSuccess);
+    auto direct = records.clone();
+    const auto before = bytes(records);
+    const lfs::gpu_ops::CameraLossUpdate update{.slot = slot, .ema = 0.3f, .fast = 0.5f, .slow = 0.1f};
+    const auto total = Tensor::full({1}, 0.75f, Device::GPU);
+    const auto image = Tensor::full({1}, 0.5f, Device::GPU);
+    const auto penalty = Tensor::full({1}, 0.125f, Device::GPU);
+    for (const bool with_image : {true, false}) {
+        for (const bool with_penalty : {true, false}) {
+            image_ops().camera_loss(total, with_image ? image : Tensor{}, with_penalty ? penalty : Tensor{}, records, update);
+            kernels::launch_update_camera_loss(
+                total.ptr<float>(), with_image ? image.ptr<float>() : nullptr, with_penalty ? penalty.ptr<float>() : nullptr,
+                reinterpret_cast<Record*>(direct.data_ptr()) + slot, lfs::core::getCurrentCUDAStream(),
+                {.ema = update.ema, .fast = update.fast, .slow = update.slow});
+        }
     }
-    expect_same(latest, direct_latest);
-    expect_same(ema, direct_ema);
-    EXPECT_NE(bytes(latest), before);
+    expect_same(records, direct);
+    EXPECT_NE(bytes(records), before);
+
+    image_ops().reset_camera_loss_trends(records);
+    kernels::reset_camera_loss_trends(reinterpret_cast<Record*>(direct.data_ptr()), views, lfs::core::getCurrentCUDAStream());
+    expect_same(records, direct);
 }
 
 TEST_F(TrainingImageOpsBytes, Roi) {
@@ -199,35 +226,39 @@ TEST_F(TrainingImageOpsBytes, NormalizeScalarAndSkip) {
     }
 }
 
+// Edges of the mask itself are not edges of the photograph, so pixels whose filters reach a dropped one count for nothing.
 TEST(TrainingImageEdgeMask, ExcludesPixelsBeforeNormalizingOnSelectedBackend) {
-    constexpr size_t h = 35, w = 37;
+    constexpr int h = 35, w = 57, reach = 4;
     const auto image = pattern({3, h, w});
     const auto& ops = lfs::training::training_ops(lfs::core::default_gpu_backend());
+    std::vector<float> mask_values(h * w);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            mask_values[y * w + x] = x < 10 || (x == 47 && y == 9) ? 0.f : (x < 27 ? 128.f : 255.f);
     for (const auto dtype : {DataType::Float32, DataType::UInt8}) {
         for (const bool band : {false, true}) {
-            std::vector<float> mask_values(h * w);
-            for (size_t i = 0; i < mask_values.size(); ++i)
-                mask_values[i] = i % 3 == 0 ? 0.f : (i % 3 == 1 ? 128.f : 255.f);
+            SCOPED_TRACE(testing::Message() << "type " << int(dtype) << " band " << band);
             auto mask = Tensor::from_vector(mask_values, {h, w}, Device::GPU);
             mask = dtype == DataType::UInt8 ? mask.to(dtype) : mask / 255.f;
-            auto masked_input = image.cpu().to_vector();
-            for (size_t i = 0; i < mask_values.size(); ++i) {
-                if (mask_values[i] == 0.f || (band && mask_values[i] <= 250.f))
-                    for (size_t c = 0; c < 3; ++c)
-                        masked_input[c * h * w + i] = 0.f;
-            }
-            const auto expected_input = Tensor::from_vector(masked_input, {3, h, w}, Device::GPU);
+            const auto kept = [&](const int y, const int x) {
+                const float value = mask_values[std::clamp(y, 0, h - 1) * w + std::clamp(x, 0, w - 1)];
+                return band ? value > 250.f : value > 0.f;
+            };
             auto raw = Tensor::zeros({h, w}, Device::GPU);
-            ops.training_image->canny(expected_input, {}, raw);
+            ops.training_image->canny(image, {}, raw);
             auto expected = raw.cpu().to_vector();
             std::vector<float> positive;
-            for (size_t i = 0; i < expected.size(); ++i) {
-                if (mask_values[i] == 0.f || (band && mask_values[i] <= 250.f))
-                    expected[i] = 0.f;
-                if (expected[i] > 0.f)
-                    positive.push_back(expected[i]);
-            }
-            ASSERT_FALSE(positive.empty());
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float& value = expected[y * w + x];
+                    for (int dy = -reach; dy <= reach; ++dy)
+                        for (int dx = -reach; dx <= reach; ++dx)
+                            if (!kept(y + dy, x + dx))
+                                value = 0.f;
+                    if (value > 0.f)
+                        positive.push_back(value);
+                }
+            ASSERT_GT(positive.size(), 20u);
             std::sort(positive.begin(), positive.end());
             const float median = positive[positive.size() / 2];
             auto actual = Tensor::zeros({h, w}, Device::GPU);

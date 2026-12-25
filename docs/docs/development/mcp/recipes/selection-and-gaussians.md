@@ -44,6 +44,21 @@ Other supported selection entry points:
 - `selection_ring`
 - `selection_by_description`
 
+## Animated splats
+
+Pause playback and select in the displayed pose. In a temporal PLY, TRiGS or Animated SOG
+asset, a selected row follows its trajectory. Deleting the selection removes those rows
+for their duration. In a PLY frame sequence, each frame owns its Gaussian rows.
+A selection made on one frame does not identify corresponding rows in another file.
+
+Use **Select > Isolate Selected Gaussians** to inspect selected rows in the main
+editing viewport. The preview follows committed selection changes and scrubbing.
+Clearing the selection turns isolation off and restores the full viewport.
+Select All and Invert Selection operate within the usual selection scope, including
+rows hidden by isolation. To toggle this preview through MCP, call
+`render.settings.set` with `isolate_selected_gaussians`. The preview does not edit
+the project or affect asset export.
+
 ## Confirm The Result
 
 ```json

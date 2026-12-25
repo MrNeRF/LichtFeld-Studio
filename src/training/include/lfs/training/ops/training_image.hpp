@@ -6,6 +6,7 @@
 #include "lfs/training/ops/types.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
@@ -25,6 +26,27 @@ namespace lfs::gpu_ops {
         // them there.
         std::span<const float> polygon{};
         Tensor polygon_device{};
+    };
+
+    // How a footprint of source pixels becomes one destination pixel.
+    enum class DownsampleKind {
+        Color,  // Float32 or UInt8, mean
+        Mask,   // Float32, UInt8 or Bool, smallest value; negative and non-finite floats count as 0
+        Depth,  // Float32, mean of the finite positive depths, 0 without any
+        Normal, // Float32 with three planes, mean scaled back to unit length
+    };
+
+    // One visit of a training view. `records` holds one 20-byte record per view, UInt8 [views * 20]:
+    //   float latest, ema;            total loss, for the camera heatmap; negative before the first visit
+    //   float trend_fast, trend_slow; image loss without mask penalty, for the outlier detector
+    //   uint32 visits;                visits that updated the trends
+    // A new record is {-1, -1, -1, -1, 0}.
+    struct CameraLossUpdate {
+        static constexpr size_t kRecordBytes = 20;
+        int slot = 0;
+        float ema = 0.2f;
+        float fast = 0.35f;
+        float slow = 0.08f;
     };
 
     struct TrainingImageOps {
@@ -48,6 +70,15 @@ namespace lfs::gpu_ops {
         Tensor (*flip_error_image)(In error_map) = nullptr;
         // Whether roi takes RoiParams::polygon. Callers must not pass a polygon otherwise.
         bool roi_polygon = false;
+        // Box-averages the last two dimensions to the destination's size; every leading dimension is a plane.
+        // Source and destination have the same type and differ in size.
+        void (*downsample)(In source, Out destination, DownsampleKind) = nullptr;
+        // Replaces heatmap where it is set. All losses are GPU scalars. An invalid image_loss updates only latest
+        // and ema; mask_penalty, the share of image_loss that is no photometric loss, may be invalid. The first
+        // visit sets an average, and a trend input that is negative or not finite is skipped.
+        void (*camera_loss)(In total_loss, In image_loss, In mask_penalty, Out records, const CameraLossUpdate&) = nullptr;
+        // Zeroes the trends and visits of every record and keeps latest and ema.
+        void (*reset_camera_loss_trends)(Out records) = nullptr;
     };
 
 } // namespace lfs::gpu_ops

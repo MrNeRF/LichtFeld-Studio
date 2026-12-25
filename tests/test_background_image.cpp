@@ -194,9 +194,9 @@ TEST_F(BackgroundImageTest, Checkpoint_OldCheckpointLoadsWithDefaults) {
 }
 
 TEST_F(BackgroundImageTest, Checkpoint_AllBackgroundModesSerialize) {
-    static constexpr const char* EXPECTED_NAMES[] = {"solid_color", "modulation", "image", "random"};
+    static constexpr const char* EXPECTED_NAMES[] = {"solid_color", "modulation", "image", "random", "skysphere"};
 
-    for (int mode_int = 0; mode_int < 4; ++mode_int) {
+    for (int mode_int = 0; mode_int < 5; ++mode_int) {
         OptimizationParameters params;
         params.bg_mode = static_cast<BackgroundMode>(mode_int);
 
@@ -266,6 +266,37 @@ TEST_F(BackgroundImageTest, MultiSize_ResizeToMultipleDifferentSizes) {
         EXPECT_EQ(resized.shape()[1], h);
         EXPECT_EQ(resized.shape()[2], w);
         EXPECT_NEAR(resized.mean().item<float>(), 0.5f, 0.02f);
+        EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    }
+}
+
+TEST_F(BackgroundImageTest, MultiSize_InterleavedSizeChanges) {
+    constexpr int BASE_C = 3, BASE_H = 32, BASE_W = 48;
+    const auto base_image = createTestImage(BASE_C, BASE_H, BASE_W, 0.42f);
+
+    const std::vector<std::pair<int, int>> size_sequence = {
+        {16, 24},
+        {32, 48},
+        {20, 36},
+        {16, 24},
+        {12, 18},
+        {32, 48},
+        {20, 36},
+        {16, 24},
+        {32, 48},
+        {12, 18}};
+
+    for (size_t iter = 0; iter < size_sequence.size(); ++iter) {
+        const auto [h, w] = size_sequence[iter];
+
+        auto bg_resized = Tensor::empty({static_cast<size_t>(BASE_C), static_cast<size_t>(h), static_cast<size_t>(w)}, Device::GPU, DataType::Float32);
+        lfs::training::kernels::launch_bilinear_resize_chw(
+            base_image.ptr<float>(), bg_resized.ptr<float>(),
+            BASE_C, BASE_H, BASE_W, h, w, nullptr);
+
+        cudaDeviceSynchronize();
+
+        EXPECT_NEAR(bg_resized.mean().item<float>(), 0.42f, 0.02f);
         EXPECT_EQ(cudaGetLastError(), cudaSuccess);
     }
 }

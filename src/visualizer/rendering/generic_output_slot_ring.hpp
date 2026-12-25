@@ -3,8 +3,11 @@
 #pragma once
 
 #include "core/error.hpp"
+#include "core/export.hpp"
 #include "render_target_id.hpp"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -16,6 +19,11 @@
 #include <vector>
 
 namespace lfs::vis {
+    // Process-wide strictly monotonic generation counter shared by every output
+    // renderer. Never resets on ring clear/reset, so recycled image view handles
+    // cannot alias stale descriptor caches in the blit and viewport passes.
+    [[nodiscard]] LFS_VIS_API std::uint64_t nextOutputImageGeneration() noexcept;
+
     // Each target owns three images. Submission indices remain unique even after
     // release, so a late readback cannot pin another target's transient storage.
     template <typename Payload>
@@ -33,12 +41,17 @@ namespace lfs::vis {
             std::uint64_t generation = 0;
         };
         using Table = std::unordered_map<RenderTargetId, Column, RenderTargetIdHash>;
-        [[nodiscard]] std::size_t acquire(RenderTargetId target);
+        // Rotates through the first `cells` cells of the target.
+        [[nodiscard]] std::size_t acquire(RenderTargetId target, std::size_t cells = kFrameRingSize);
         [[nodiscard]] std::size_t acquireTransient(const TimelineCompleteFn& complete);
         [[nodiscard]] lfs::Status waitUntilReusable(std::size_t cell, std::string_view reason,
                                                     const TimelineCompleteFn& complete,
                                                     const TimelineWaitFn& wait);
         void publishCompletion(std::size_t cell, std::uint64_t value) noexcept;
+        // Serial of the last graphics frame that may sample a cell. Compute on its own queue has to
+        // wait for that frame as well before it writes the cell again.
+        void noteGraphicsConsumer(std::size_t cell, std::uint64_t frame_serial) noexcept;
+        [[nodiscard]] std::uint64_t graphicsConsumer(std::size_t cell) const noexcept;
         void clearSlotCompletion(RenderTargetId target, std::size_t cell);
         void markLatest(RenderTargetId target, std::size_t cell);
         [[nodiscard]] std::uint64_t bumpGeneration(RenderTargetId target);
@@ -61,11 +74,12 @@ namespace lfs::vis {
         Table slots_;
         std::unordered_set<RenderTargetId, RenderTargetIdHash> released_;
         std::vector<std::uint64_t> completions_;
+        std::vector<std::uint64_t> graphics_consumers_; // one per completion
         std::vector<std::size_t> transient_cells_;
     };
 
     template <typename Payload>
-    std::size_t BasicOutputSlotRing<Payload>::acquire(RenderTargetId target) {
+    std::size_t BasicOutputSlotRing<Payload>::acquire(RenderTargetId target, const std::size_t cells) {
         if (!target.valid() || released(target))
             throw std::invalid_argument("Invalid or released render target");
         auto [it, inserted] = slots_.try_emplace(target);
@@ -74,10 +88,11 @@ namespace lfs::vis {
             column.base = completions_.size();
             column.latest = column.base;
             completions_.resize(column.base + kFrameRingSize);
+            graphics_consumers_.resize(completions_.size());
         }
-        const auto cell = column.base + column.cursor;
-        column.cursor = (column.cursor + 1) % kFrameRingSize;
-        return cell;
+        const auto index = column.cursor % cells;
+        column.cursor = (index + 1) % cells;
+        return column.base + index;
     }
     template <typename Payload>
     std::size_t BasicOutputSlotRing<Payload>::acquireTransient(const TimelineCompleteFn& complete) {
@@ -87,6 +102,7 @@ namespace lfs::vis {
         }
         const auto cell = completions_.size();
         completions_.push_back(0);
+        graphics_consumers_.push_back(0);
         transient_cells_.push_back(cell);
         return cell;
     }
@@ -158,6 +174,15 @@ namespace lfs::vis {
             completions_[cell] = value;
     }
     template <typename Payload>
+    void BasicOutputSlotRing<Payload>::noteGraphicsConsumer(std::size_t cell, std::uint64_t frame_serial) noexcept {
+        if (cell < graphics_consumers_.size())
+            graphics_consumers_[cell] = std::max(graphics_consumers_[cell], frame_serial);
+    }
+    template <typename Payload>
+    std::uint64_t BasicOutputSlotRing<Payload>::graphicsConsumer(std::size_t cell) const noexcept {
+        return cell < graphics_consumers_.size() ? graphics_consumers_[cell] : 0;
+    }
+    template <typename Payload>
     void BasicOutputSlotRing<Payload>::clearSlotCompletion(RenderTargetId target, std::size_t cell) {
         slotAt(target, cell).completion_value = 0;
     }
@@ -172,7 +197,7 @@ namespace lfs::vis {
     std::uint64_t BasicOutputSlotRing<Payload>::bumpGeneration(RenderTargetId target) {
         if (released(target))
             return 0;
-        return ++slots_.at(target).generation;
+        return slots_.at(target).generation = nextOutputImageGeneration();
     }
     template <typename Payload>
     Payload& BasicOutputSlotRing<Payload>::slotAt(RenderTargetId target, std::size_t cell) {
@@ -207,6 +232,8 @@ namespace lfs::vis {
                 release(slot);
             slot = {};
         }
+        it->second.latest = it->second.base;
+        it->second.generation = 0;
     }
     template <typename Payload>
     bool BasicOutputSlotRing<Payload>::releaseRenderTarget(RenderTargetId target, const PerSlotFn& release) {
@@ -221,6 +248,7 @@ namespace lfs::vis {
     void BasicOutputSlotRing<Payload>::reset() noexcept {
         slots_.clear();
         completions_.clear();
+        graphics_consumers_.clear();
         transient_cells_.clear();
     }
     template <typename Payload>

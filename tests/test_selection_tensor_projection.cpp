@@ -104,7 +104,9 @@ namespace {
                 continue;
             }
             const bool equirect = model == lfs::core::PointProjectionModel::Equirectangular;
-            if (!equirect && view_z >= -1.0e-6f) {
+            // A parallel projection also shows what lies behind the eye.
+            const bool orthographic = model == lfs::core::PointProjectionModel::Orthographic;
+            if (!equirect && !orthographic && view_z >= -1.0e-6f) {
                 continue;
             }
             if (equirect) {
@@ -118,22 +120,22 @@ namespace {
                 const float dir_x = eq_x / len;
                 const float dir_y = eq_y / len;
                 const float dir_z = eq_z / len;
-                out_xy[i * 2] = (std::atan2(dir_x, dir_z) / (2.0f * kPi) + 0.5f) * static_cast<float>(width);
+                out_xy[i * 2] = (std::atan2(dir_x, dir_z) / (2.0f * kPi) + 0.5f) * static_cast<float>(width) - 0.5f;
                 out_xy[i * 2 + 1] =
-                    (std::asin(std::clamp(dir_y, -1.0f, 1.0f)) / kPi + 0.5f) * static_cast<float>(height);
+                    (std::asin(std::clamp(dir_y, -1.0f, 1.0f)) / kPi + 0.5f) * static_cast<float>(height) - 0.5f;
                 continue;
             }
-            if (model == lfs::core::PointProjectionModel::Orthographic) {
+            if (orthographic) {
                 if (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                     continue;
                 }
-                out_xy[i * 2] = cx + view_x * ortho_scale;
-                out_xy[i * 2 + 1] = cy - view_y * ortho_scale;
+                out_xy[i * 2] = cx + view_x * ortho_scale - 0.5f;
+                out_xy[i * 2 + 1] = cy - view_y * ortho_scale - 0.5f;
                 continue;
             }
             const float depth = -view_z;
-            out_xy[i * 2] = cx + view_x * fx / depth;
-            out_xy[i * 2 + 1] = cy - view_y * fy / depth;
+            out_xy[i * 2] = cx + view_x * fx / depth - 0.5f;
+            out_xy[i * 2 + 1] = cy - view_y * fy / depth - 0.5f;
         }
     }
 
@@ -475,8 +477,8 @@ TEST(SelectionTensorProjection, EquirectViewZZeroMatchesAtan2Seam) {
     cpuProject(means, width, 128, identity, origin, 1.0f, 1.0f, 128.0f, 64.0f,
                lfs::core::PointProjectionModel::Equirectangular, 1.0f, nullptr, nullptr, {}, expected);
     ASSERT_FALSE(isInvalid(expected[0], expected[1]));
-    // A direction along +X maps to three quarters of the panorama width.
-    EXPECT_NEAR(expected[0], static_cast<float>(width) * 0.75f, 1.0e-3f);
+    // A direction along +X maps to three quarters of the panorama width, counted from the first pixel's centre.
+    EXPECT_NEAR(expected[0], static_cast<float>(width) * 0.75f - 0.5f, 1.0e-3f);
     for (const GpuBackend backend : backends_under_test()) {
         SCOPED_TRACE(label(backend));
         const Tensor gpu_means = upload(means, TensorShape{1, 3}, backend);

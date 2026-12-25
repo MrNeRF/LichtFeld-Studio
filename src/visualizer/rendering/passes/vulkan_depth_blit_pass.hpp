@@ -15,6 +15,12 @@
 namespace lfs::vis {
 
     class VulkanContext;
+    struct VulkanSurfaceHover {
+        glm::vec2 center;
+        glm::vec2 radius;
+        float view_depth;
+        glm::vec4 color;
+    };
 
     struct VulkanDepthBlitParams {
         std::shared_ptr<const lfs::core::Tensor> depth; // [1, H, W] CUDA float
@@ -24,6 +30,9 @@ namespace lfs::vis {
         bool flip_y = false;
         float near_plane = 0.1f;
         float far_plane = 1000.0f;
+        // View depth comes from an orthographic camera: it maps linearly to NDC
+        // between the planes and may be zero or negative (eye setback).
+        bool orthographic = false;
         // When set, the pass binds this VkImageView (a CUDA/Vulkan interop depth view
         // published by the viewport interop path) and skips the staging upload path.
         VkImage external_image = VK_NULL_HANDLE;
@@ -53,8 +62,11 @@ namespace lfs::vis {
         [[nodiscard]] bool init(VulkanContext& context, VkFormat color_format,
                                 VkFormat depth_format, VkBuffer screen_quad_buffer);
         void prepare(const VulkanDepthBlitParams& params, std::size_t frame_slot);
+        void clearFrameBinding(std::size_t frame_slot);
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
                     std::size_t frame_slot);
+        void recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
+                                std::size_t frame_slot, const VulkanSurfaceHover& hover);
         void shutdown();
 
         [[nodiscard]] bool hasDepth(std::size_t frame_slot) const;

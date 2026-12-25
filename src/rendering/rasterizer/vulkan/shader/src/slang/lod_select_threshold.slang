@@ -86,6 +86,7 @@ float node_pixel_scale(uint32_t physical, Uniforms uniforms) {
     const float3 view_center = view_position_for_center(center, uniforms);
     const float distance = max(length(view_center), 1.0e-6f);
     const float forward_dot = -view_center.z;
+    const bool orthographic = uniforms.orthographic != 0u;
     float distance_for_scale = distance;
 
     const float behind_camera_penalty =
@@ -93,7 +94,11 @@ float node_pixel_scale(uint32_t physical, Uniforms uniforms) {
             ? min(uniforms.behind_camera_penalty, uniforms.outside_view_foveation)
             : uniforms.behind_camera_penalty;
     float foveate = behind_camera_penalty;
-    if (forward_dot > 0.0f) {
+    if (orthographic) {
+        // Parallel rays have no view cone and no eye to be behind: every node
+        // is seen along the view axis.
+        foveate = 1.0f;
+    } else if (forward_dot > 0.0f) {
         const float view_dot = forward_dot / distance;
         if (view_dot >= uniforms.cone_dot0) {
             foveate = 1.0f;
@@ -114,7 +119,7 @@ float node_pixel_scale(uint32_t physical, Uniforms uniforms) {
     if (uniforms.viewport_foveation != 0u) {
         const float outside_floor = saturate(uniforms.outside_view_foveation);
         float viewport_foveate = 1.0f;
-        if (uniforms.orthographic != 0u) {
+        if (orthographic) {
             const float half_width = uniforms.ortho_half_width;
             const float half_height = uniforms.ortho_half_height;
             if (half_width > 0.0f && half_height > 0.0f) {
@@ -151,6 +156,11 @@ float node_pixel_scale(uint32_t physical, Uniforms uniforms) {
         foveate = min(foveate, viewport_foveate);
     }
 
+    // An orthographic footprint does not shrink with distance. The scale is the
+    // world radius, and pixel_scale_limit is world units per pixel there
+    // (1 / (ortho_scale * lod_render_scale)), so both sides stay comparable.
+    if (orthographic)
+        return radius * foveate;
     return (radius / max(distance_for_scale, 1.0e-6f)) * foveate;
 }
 

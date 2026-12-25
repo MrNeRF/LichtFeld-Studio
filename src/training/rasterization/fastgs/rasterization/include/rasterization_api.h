@@ -5,6 +5,8 @@
 #pragma once
 
 #include "fused_adam_types.h"
+#include "lfs/training/fastgs_phase_memory.hpp"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include <cstddef> // Added for size_t
 #include <cstdint>
@@ -42,23 +44,33 @@ namespace fast_lfs::rasterization {
         size_t sorted_primitive_indices_size = 0;
         unsigned char* contributor_masks = nullptr;
         uint* contributor_positions = nullptr;
-        uint* primitive_touched = nullptr;
+        std::uint8_t* primitive_touched = nullptr;
         size_t contributor_storage_size = 0;
         size_t per_instance_sort_scratch_size = 0;
         size_t per_instance_sort_total_size = 0;
         size_t visible_sort_scratch_size = 0;
         unsigned tile_sort_key_bytes = 0;
+        bool sorted_indices_are_work_indices = false;
         int n_instances = 0;
         int n_visible = 0;
+        int visible_capacity = 0;
         int sh_layout_bases = 1;
         // The forward's dilation factor; the backward differentiates the same kernel.
         float dilation_scale = 1.0f;
+        bool surface_depth = false;
+        // The forward's lens; the backward replays its projection.
+        NativeLens lens{};
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
         cudaStream_t stream = nullptr;
+        void* depth_planes = nullptr;
         void* primitive_normals = nullptr;
         const uint* primitive_work_indices = nullptr;
+        const uint* visible_indices = nullptr;
+        const std::uint8_t* active_block_flag = nullptr;
+        const uint* active_block_ids = nullptr;
+        int n_active_blocks = 0;
         // Backward-phase allocator for the gradient helpers, which backward_raw
         // takes from the room the forward reserved for them.
         std::function<char*(size_t)> phase_allocator;
@@ -104,7 +116,14 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_n_cells = 0,
         unsigned int sh_value_bits = 0, // 0=fp32, 16=q16(+bounds) or IEEE f16
         float* max_screen_share_ptr = nullptr,
-        float dilation_scale = 1.0f);
+        float dilation_scale = 1.0f,
+        bool surface_depth = false,
+        bool radial_sort = false, // Order by squared distance to the camera centre (split views).
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {},
+        // Backward helpers to reserve beyond the usual ones, so that a shortage fails this forward, which callers
+        // can retry, and not the backward: the SH color mean of sky-nullspace regularization and the edge scores.
+        bool reserve_color_mean = false,
+        bool reserve_edge = false);
 
     void release_forward_context(const ForwardContext& forward_ctx, cudaStream_t completion_stream);
 
@@ -114,6 +133,8 @@ namespace fast_lfs::rasterization {
     // context. Its memory is reused by backward_raw, so nothing allocated from it
     // may be read after that begins.
     std::function<char*(size_t)> begin_loss_phase(const ForwardContext& forward_ctx);
+    lfs::training::FastGSPhaseMemory phase_memory(const ForwardContext& forward_ctx);
+    size_t loss_phase_available_bytes(const ForwardContext& forward_ctx);
 
     // Read-only device buffers for correctness captures. Their lifetime is the
     // context lifetime; callers synchronize its stream before reading them.
@@ -126,6 +147,16 @@ namespace fast_lfs::rasterization {
     struct BackwardOutputs {
         bool success;
         const char* error_message;
+        bool used_sparse_backward = false;
+    };
+
+    // Optional callback fired on the backward stream right after backward kernels
+    // complete and before release_forward_context() returns the arena frame,
+    // giving callers zero-copy access to visible_indices[0..n_visible).
+    struct PostBackwardVisibleHook {
+        void (*fn)(void* user, const uint* visible_indices, size_t n_visible,
+                   bool used_sparse_backward, cudaStream_t stream) = nullptr;
+        void* user = nullptr;
     };
 
     BackwardOutputs backward_raw(
@@ -171,10 +202,19 @@ namespace fast_lfs::rasterization {
         unsigned shN_value_bits = 0u,
         const float* edge_weight_map = nullptr,
         float* edge_score_out = nullptr,
-        const ColorVarianceLoss& color_variance = {});
+        const ColorVarianceLoss& color_variance = {},
+        PostBackwardVisibleHook post_backward_hook = {},
+        const DepthCoherenceLoss& depth_coherence = {});
 
     // Pre-compile all CUDA kernels to avoid JIT delays during rendering
     void warmup_kernels();
+
+    void flush_lazy_adam_raw(
+        const FusedAdamSettings& fused_adam,
+        int n_primitives,
+        int active_sh_bases,
+        int sh_layout_bases,
+        cudaStream_t stream);
 
     /// cudaPointerGetAttributes preflight call count (0 in Release/NDEBUG).
     [[nodiscard]] std::uint64_t preflight_pointer_attr_call_count() noexcept;

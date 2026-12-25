@@ -38,7 +38,8 @@ namespace lfs::training {
             uint32_t width, height, blocks, has_weight, samples, stride, capacity;
             int32_t anchor_model;
             uint32_t prior;
-            float fx, fy, cx, cy, loss_weight, lambda_grad, quant_step, floor_override;
+            float fx, fy, cx, cy, loss_weight, lambda_grad, quant_step;
+            uint32_t metric;
             float anchor_scale, anchor_shift, anchor_floor, min_count, min_weight, near_plane;
             uint64_t rays;
             uint32_t wrap_horizontal;
@@ -163,8 +164,12 @@ namespace lfs::training {
 
         void depth(In depth_map, In alpha, In target, In pixel_weight, Out grad_depth, Out grad_alpha, Out loss,
                    Out partials, const DepthParams& params) {
+            LFS_ASSERT_MSG(!params.confidence.is_valid(),
+                           "Vulkan Geometry depth does not support confidence maps");
+            LFS_ASSERT_MSG(!params.wrap_horizontal,
+                           "Vulkan Geometry depth does not support horizontal wrapping");
             const uint32_t width = count32(depth_map.shape()[1]), height = count32(depth_map.shape()[0]);
-            Push p = base(alpha, pixel_weight, loss, partials, width, height, k::depth_loss_slots::kSlotCount,
+            Push p = base(alpha, pixel_weight, loss, partials, width, height, k::depth_loss_slots::kScratchSlotCount,
                           k::depth_loss_partial_count(static_cast<size_t>(width) * height), "depth");
             p.depth = vk::address(ref(depth_map));
             p.target = vk::address(ref(target));
@@ -178,7 +183,7 @@ namespace lfs::training {
             p.anchor_scale = anchor ? params.anchor->scale : 0.0f;
             p.anchor_shift = anchor ? params.anchor->shift : 0.0f;
             p.anchor_floor = anchor ? params.anchor->floor : 0.0f;
-            p.floor_override = p.anchor_floor;
+            p.metric = anchor && params.anchor->metric;
             const auto context = acquire_vulkan_context();
             std::vector<StorageRef> reads{ref(depth_map), ref(alpha), ref(target), ref(partials)};
             if (pixel_weight.is_valid())

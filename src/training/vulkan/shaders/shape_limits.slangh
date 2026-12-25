@@ -1,0 +1,38 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_SHAPE_LIMITS_SLANGH
+#define LFS_SHAPE_LIMITS_SLANGH
+// Limits of a splat's longest and shortest axis against the middle one, for the fused step of the FastGS backward and
+// for splat_shape.slang, the pass on its own.
+#include "adam_codec.slangh"
+
+// The axis cut to `cap` and the one raised to `floor`, as one bit each, or 0.
+struct ShapeLimits {
+    uint upper, lower;
+    float cap, floor;
+};
+// The limits are log ratios, off at 0. `s` must be finite.
+ShapeLimits shapeLimits(float3 s, float logElongation, float logThickness, bool keepThin) {
+    uint longest = s[1] > s[0] ? 1 : 0, shortest = s[1] < s[0] ? 1 : 0;
+    if (s[2] > s[longest])
+        longest = 2;
+    if (s[2] < s[shortest])
+        shortest = 2;
+    const float middle = longest != shortest ? s[3 - longest - shortest] : s[longest];
+    ShapeLimits limits = {0, 0, middle + logElongation, middle + logThickness};
+    if (logElongation > 0 && s[longest] > limits.cap)
+        limits.upper = 1u << longest;
+    if (logThickness < 0 && !keepThin && s[shortest] < limits.floor)
+        limits.lower = 1u << shortest;
+    return limits;
+}
+// The 16-bit code nearest to zero that does not decode to a push past the limit, for bounds with zero between them.
+uint stoppedCode(float2 bounds, bool upper) {
+    const float span = bounds.y - bounds.x;
+    const uint zero = uint(clamp(qRound(65535.0f * (-bounds.x) * (1.0f / span)), 0.0f, 65535.0f));
+    const float decoded = bounds.x + span * (float(zero) * (1.0f / 65535.0f));
+    if (upper)
+        return decoded < 0 && zero < 65535 ? zero + 1 : zero;
+    return decoded > 0 && zero > 0 ? zero - 1 : zero;
+}
+#endif

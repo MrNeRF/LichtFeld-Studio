@@ -23,14 +23,23 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <exception>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <mutex>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using lfs::core::Camera;
@@ -80,23 +89,21 @@ namespace {
         std::filesystem::path path_;
     };
 
-    void ensure_image_loader() {
-        static bool initialized = false;
-        if (initialized) {
-            return;
-        }
+    void install_cache_image_loader() {
         lfs::io::CacheLoader::getInstance(false);
         lfs::core::set_image_loader([](const lfs::core::ImageLoadParams& p) {
             return lfs::io::CacheLoader::getInstance().load_cached_image(
-                p.path,
-                {.resize_factor = p.resize_factor,
-                 .max_width = p.max_width,
-                 .cuda_stream = p.stream,
-                 .output_uint8 = p.output_uint8,
-                 .mask_grayscale = p.mask_grayscale});
+                p.path, {.resize_factor = p.resize_factor, .max_width = p.max_width, .cuda_stream = p.stream, .output_uint8 = p.output_uint8, .mask_grayscale = p.mask_grayscale});
         });
-        initialized = true;
     }
+    void ensure_image_loader() {
+        static bool initialized = false;
+        if (!initialized)
+            install_cache_image_loader(), initialized = true;
+    }
+    struct RestoreCacheImageLoader {
+        ~RestoreCacheImageLoader() { install_cache_image_loader(); }
+    };
 
     MetricsMaskLoadConfig sai_config() {
         MetricsMaskLoadConfig cfg;
@@ -112,7 +119,9 @@ namespace {
                                         const std::filesystem::path& mask_path,
                                         const int width,
                                         const int height,
-                                        const Tensor& radial = Tensor()) {
+                                        const Tensor& radial = Tensor(),
+                                        const std::filesystem::path& depth_path = {},
+                                        const std::filesystem::path& normal_path = {}) {
         auto R = Tensor::eye(3, Device::CPU);
         auto T = Tensor::from_vector({0.0f, 0.0f, 1.0f}, {3}, Device::CPU);
         const float fx = static_cast<float>(width);
@@ -123,7 +132,7 @@ namespace {
             R, T, fx, fy, cx, cy,
             radial, Tensor(), CameraModelType::PINHOLE,
             image_path.filename().string(), image_path, mask_path,
-            width, height, 0);
+            width, height, 0, 0, depth_path, normal_path);
     }
 
     void write_gray_png(const std::filesystem::path& path,
@@ -165,6 +174,14 @@ namespace {
         return cpu.to_vector_uint8();
     }
 
+    std::vector<uint8_t> normalized_bytes(const Tensor& mask) {
+        const auto v = mask.to(DataType::Float32).cpu().to_vector();
+        std::vector<uint8_t> out(v.size());
+        for (size_t i = 0; i < v.size(); ++i)
+            out[i] = static_cast<uint8_t>(std::lround(std::clamp(v[i], 0.0f, 1.0f) * 255.0f));
+        return out;
+    }
+
     void expect_keep(const Tensor& mask, const std::vector<uint8_t>& expected, const char* where) {
         const auto got = mask_bytes(mask);
         ASSERT_EQ(got.size(), expected.size()) << where;
@@ -182,9 +199,177 @@ namespace {
         return t;
     }
 
+    Tensor constant_normal_cpu(std::array<float, 3> rgb) {
+        std::vector<float> v(3 * 96);
+        for (size_t c = 0; c < 3; ++c)
+            std::fill_n(v.begin() + c * 96, 96, rgb[c]);
+        return Tensor::from_vector(v, {3, 8, 12}, Device::CPU);
+    }
+    std::array<float, 3> first_normal(const Tensor& n) {
+        const auto v = n.cpu().to_vector();
+        const size_t p = n.shape()[1] * n.shape()[2];
+        return {v[0], v[p], v[2 * p]};
+    }
 } // namespace
 
+class CameraPriorCache : public lfs::test::CudaBackendTest {};
 class MetricsEvalMask : public lfs::test::CudaBackendTest {};
+
+TEST_F(CameraPriorCache, KeyIdentityAndDepthNormalReloadContract) {
+    using S = lfs::core::TensorShape;
+    const lfs::core::PriorCacheKey base{2, 640, true};
+    EXPECT_TRUE(base == (lfs::core::PriorCacheKey{2, 640, true}) && base != (lfs::core::PriorCacheKey{1, 640, true}) && base != (lfs::core::PriorCacheKey{2, 320, true}) && base != (lfs::core::PriorCacheKey{2, 640, false}));
+    const Camera::NormalPriorDecode decode{};
+    for (auto fn : {+[](Camera::NormalPriorDecode& d) { d.srgb = true; }, +[](Camera::NormalPriorDecode& d) { d.flip_yz = true; },
+                    +[](Camera::NormalPriorDecode& d) { d.world_space = true; }, +[](Camera::NormalPriorDecode& d) { d.world_rotation[1] = 0.25f; }}) {
+        auto c = decode;
+        fn(c);
+        EXPECT_NE(decode, c);
+    }
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_prior_cache_contract");
+    const auto img_p = tmp.path() / "i.png", d_p = tmp.path() / "d.bin", d_alt = tmp.path() / "d2.bin", n_p = tmp.path() / "n.bin", n_alt = tmp.path() / "n2.bin";
+    write_rgb_png(img_p, 8, 12);
+    for (const auto& p : {d_p, d_alt, n_p, n_alt})
+        std::ofstream(p, std::ios::binary).put('\0');
+
+    int d_calls = 0, n_calls = 0;
+    bool fail_depth = false, invalid_normal = false;
+    RestoreCacheImageLoader reset_loader;
+    lfs::core::set_image_loader([&](const lfs::core::ImageLoadParams& p) {
+        if (p.path == d_p || p.path == d_alt) {
+            if (++d_calls, fail_depth)
+                throw std::runtime_error("requested depth failure");
+            return Tensor::full({1, 8, 12}, p.path == d_alt ? 0.75f : 0.25f, Device::CPU);
+        }
+        return ++n_calls, invalid_normal ? Tensor{} : constant_normal_cpu(p.path == n_alt ? std::array{0.6f, 0.8f, 0.9f} : std::array{0.8f, 0.6f, 0.9f});
+    });
+    const UndistortParams u{.src_fx = 10, .src_fy = 10, .src_cx = 6, .src_cy = 4, .dst_fx = 8, .dst_fy = 8, .dst_cx = 5, .dst_cy = 3, .src_width = 12, .src_height = 8, .dst_width = 10, .dst_height = 6, .model_type = CameraModelType::PINHOLE};
+    const auto check_lifecycle = [](Camera& cam, auto load, auto preview, S main_s, S prev_s, int& calls, int after_move) {
+        Camera moved(std::move(cam)), assigned;
+        assigned = std::move(moved);
+        EXPECT_TRUE(load(assigned).shape() == main_s && calls == after_move);
+        Camera xform(assigned, assigned.world_view_transform());
+        EXPECT_TRUE(load(xform).shape() == main_s && preview(xform).shape() == prev_s && load(xform).shape() == main_s && calls == after_move + 2);
+    };
+
+    auto dcam = make_camera(img_p, {}, 12, 8, Tensor(), d_p);
+    const auto img_state = std::tuple{dcam->image_width(), dcam->image_height(), dcam->image_size_loaded()};
+    EXPECT_TRUE(dcam->load_and_get_depth(-1, 0).cpu().to_vector().front() == 0.25f && dcam->load_and_get_depth(-1, 0).shape() == (S{8, 12}) && d_calls == 1);
+    EXPECT_TRUE(dcam->load_and_get_depth(2, 0).shape() == (S{4, 6}) && (std::tuple{dcam->image_width(), dcam->image_height(), dcam->image_size_loaded()} == img_state) && dcam->load_and_get_depth(-1, 5).shape() == (S{3, 5}));
+    dcam->set_depth_path(d_alt);
+    EXPECT_FLOAT_EQ(dcam->load_and_get_depth(-1, 5).cpu().to_vector().front(), 0.75f);
+    fail_depth = true;
+    EXPECT_THROW(dcam->load_and_get_depth(4, 0), std::runtime_error);
+    fail_depth = false;
+    EXPECT_EQ(dcam->load_and_get_depth(4, 0).shape(), (S{2, 3}));
+    dcam->adopt_undistortion(u), dcam->prepare_undistortion();
+    EXPECT_EQ(dcam->load_and_get_depth(-1, 0).shape(), (S{6, 10}));
+    check_lifecycle(*dcam, [](Camera& c) { return c.load_and_get_depth(-1, 0); }, [](Camera& c) { return c.read_depth_prior(-1, 5); }, {6, 10}, {3, 5}, d_calls, 7);
+
+    auto ncam = make_camera(img_p, {}, 12, 8, Tensor(), {}, n_p);
+    const auto ln = [&](int rf, int mw, Camera::NormalPriorDecode d, bool und) { return ncam->load_and_get_normal(rf, mw, d, und); };
+    const auto v0 = first_normal(ln(-1, 0, decode, false));
+    EXPECT_TRUE(ln(-1, 0, decode, false).shape() == (S{3, 8, 12}) && n_calls == 1);
+    EXPECT_TRUE(ln(2, 0, decode, false).shape() == (S{3, 4, 6}) && (std::tuple{ncam->image_width(), ncam->image_height(), ncam->image_size_loaded()} == img_state));
+    EXPECT_TRUE(ln(-1, 5, decode, false).shape() == (S{3, 3, 5}) && ln(-1, 0, decode, false).shape() == (S{3, 8, 12}) && ln(-1, 0, decode, true).shape() == (S{3, 8, 12}));
+    auto srgb = decode, flip = decode, world = decode, wrot = decode;
+    srgb.srgb = flip.flip_yz = world.world_space = wrot.world_space = true, wrot.world_rotation = {0, -1, 0, 1, 0, 0, 0, 0, 1};
+    const auto vf = first_normal(ln(-1, 0, flip, false)), vw = first_normal(ln(-1, 0, world, false));
+    EXPECT_TRUE(first_normal(ln(-1, 0, srgb, false)) != v0 && std::abs(vf[1] + v0[1]) < 1e-5f && std::abs(vf[2] + v0[2]) < 1e-5f);
+    EXPECT_NEAR(first_normal(ln(-1, 0, wrot, false))[0], -vw[1], 1e-5f);
+    (void)ln(-1, 0, world, false);
+    ncam->set_pose(Tensor::from_vector({0.f, -1.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU), Tensor::zeros({3}, Device::CPU), nullptr);
+    EXPECT_TRUE(std::abs(first_normal(ln(-1, 0, world, false))[0] + vw[1]) < 1e-5f && n_calls == 11);
+    ncam->set_normal_path(n_alt);
+    EXPECT_NE(first_normal(ln(-1, 0, decode, false)), v0);
+    invalid_normal = true;
+    EXPECT_FALSE(ln(4, 0, decode, false).is_valid());
+    invalid_normal = false;
+    EXPECT_EQ(ln(4, 0, decode, false).shape(), (S{3, 2, 3}));
+    ncam->adopt_undistortion(u), ncam->prepare_undistortion();
+    EXPECT_TRUE(ln(-1, 0, decode, true).shape() == (S{3, 6, 10}) && ln(-1, 0, decode, true).shape() == (S{3, 6, 10}) && ln(-1, 0, decode, false).shape() == (S{3, 8, 12}));
+    check_lifecycle(*ncam, [&](Camera& c) { return c.load_and_get_normal(-1, 0, decode, false); }, [&](Camera& c) { return c.read_normal_prior(-1, 5, decode, false); }, {3, 8, 12}, {3, 3, 5}, n_calls, 16);
+}
+
+TEST_F(CameraPriorCache, SourceSwapReentrancyInvalidationAndConcurrency) {
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_prior_safety");
+    const auto img1 = tmp.path() / "i1.png", img2 = tmp.path() / "i2.png", mask_p = tmp.path() / "m.bin", d1 = tmp.path() / "d1.bin", d2 = tmp.path() / "d2.bin", n_p = tmp.path() / "n.bin";
+    write_rgb_png(img1, 8, 12), write_rgb_png(img2, 8, 12);
+    for (const auto& p : {mask_p, d1, d2, n_p})
+        std::ofstream(p, std::ios::binary).put('\0');
+    RestoreCacheImageLoader reset_loader;
+
+    auto dcam = make_camera(img1, {}, 12, 8, Tensor(), d1), ncam = make_camera(img1, {}, 12, 8, Tensor(), {}, n_p);
+    int d_calls = 0, n_calls = 0;
+    bool swap_on_d1 = false;
+    lfs::core::set_image_loader([&](const lfs::core::ImageLoadParams& p) {
+        if (p.path == d1) {
+            ++d_calls;
+            EXPECT_NO_THROW({ (void)dcam->depth_prior_quantization_step(); dcam->release_normal_cache(); });
+            if (swap_on_d1)
+                dcam->set_depth_path(d2);
+            return Tensor::full({1, 8, 12}, 0.25f, Device::CPU);
+        }
+        if (p.path == d2)
+            return ++d_calls, Tensor::full({1, 8, 12}, 0.75f, Device::CPU);
+        if (++n_calls == 1)
+            ncam->set_pose(Tensor::from_vector({0.f, -1.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU), Tensor::zeros({3}, Device::CPU));
+        return constant_normal_cpu({1.0f, 0.5f, 0.5f});
+    });
+    const auto gen0 = dcam->source_state().generation;
+    EXPECT_TRUE(dcam->load_and_get_depth(-1, 0).is_valid());
+    dcam->set_image_source(img1, true);
+    EXPECT_TRUE(dcam->source_state().generation == gen0 && dcam->load_and_get_depth(-1, 0).is_valid() && d_calls == 1);
+    dcam->set_image_source(img2, true);
+    EXPECT_TRUE(dcam->source_state().generation > gen0 && dcam->load_and_get_depth(-1, 0).is_valid());
+    dcam->set_has_image(false), swap_on_d1 = true;
+    EXPECT_TRUE(!dcam->has_image() && dcam->load_and_get_depth(-1, 0).cpu().to_vector().front() == 0.25f && dcam->load_and_get_depth(-1, 0).cpu().to_vector().front() == 0.75f && dcam->load_and_get_depth(-1, 0).cpu().to_vector().front() == 0.75f && d_calls == 4);
+    Camera::NormalPriorDecode wdec{.world_space = true};
+    EXPECT_TRUE(std::abs(first_normal(ncam->load_and_get_normal(-1, 0, wdec, false))[0] - 1.0f) < 1e-5f && std::abs(first_normal(ncam->load_and_get_normal(-1, 0, wdec, false))[1] - 1.0f) < 1e-5f && ncam->load_and_get_normal(-1, 0, wdec, false).is_valid() && n_calls == 2);
+
+    dcam->set_image_source({}, false);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> torn{0};
+    std::thread reader([&] { while (!stop.load(std::memory_order_acquire)) if (const auto s = dcam->source_state(); s.has_image == s.image_path.empty()) ++torn; });
+    for (int i = 0; i < 2000; ++i)
+        dcam->set_image_source(i % 2 ? img2 : std::filesystem::path{}, i % 2 == 1);
+    stop.store(true, std::memory_order_release), reader.join();
+    EXPECT_EQ(torn.load(), 0u);
+
+    auto ccam = make_camera(img1, mask_p, 12, 8, Tensor(), d1);
+    std::mutex smux;
+    std::set<cudaStream_t> streams;
+    lfs::core::set_image_loader([&](const lfs::core::ImageLoadParams& p) {
+        std::lock_guard lock(smux);
+        return streams.insert(static_cast<cudaStream_t>(p.stream)), Tensor::full(p.path == img1 ? lfs::core::TensorShape{3, 8, 12} : lfs::core::TensorShape{1, 8, 12}, 0.5f, Device::CPU);
+    });
+    std::barrier<> start(4);
+    std::array<std::exception_ptr, 3> errs{};
+    std::array<Tensor, 3> out;
+    auto spawn = [&](size_t i, auto fn) { return std::thread([&, i, fn] { start.arrive_and_wait(); try { out[i] = fn(); } catch (...) { errs[i] = std::current_exception(); } }); };
+    std::array ts{spawn(0, [&] { return ccam->load_and_get_image(-1, 0, false, false); }), spawn(1, [&] { return ccam->load_and_get_mask(-1, 0, false, 0.0f, false, false); }), spawn(2, [&] { return ccam->load_and_get_depth(-1, 0); })};
+    start.arrive_and_wait();
+    for (size_t i = 0; i < 3; ++i) {
+        ts[i].join();
+        EXPECT_TRUE(!errs[i] && out[i].is_valid());
+    }
+    EXPECT_TRUE(streams.size() == 1u && *streams.begin() != nullptr);
+}
+
+TEST_F(CameraPriorCache, ExtremeWidthAndResizeFactorBounds) {
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_prior_bounds");
+    const auto narrow_p = tmp.path() / "n.png", img_p = tmp.path() / "i.png", depth_p = tmp.path() / "d.bin";
+    write_rgb_png(narrow_p, 100, 1), write_rgb_png(img_p, 8, 12), std::ofstream(depth_p, std::ios::binary).put('\0');
+    RestoreCacheImageLoader reset_loader;
+    lfs::core::set_image_loader([&](const lfs::core::ImageLoadParams& p) { EXPECT_EQ(p.path, depth_p); return Tensor::full({1, 8, 12}, 0.5f, Device::CPU); });
+    EXPECT_EQ(make_camera(narrow_p, {}, 1, 100, Tensor(), depth_p)->load_and_get_depth(-1, 1).shape(), (lfs::core::TensorShape{1, 1}));
+    auto cam = make_camera(img_p, {}, 12, 8);
+    cam->load_image_size(3, 0);
+    EXPECT_TRUE(lfs::core::resized_image_dimensions(12, 8, 3, 0) == std::make_pair(12, 8) && cam->image_width() == 12 && cam->image_height() == 8);
+}
 
 TEST_F(MetricsEvalMask, ClassifyKeepBandMatchesTrainingContract) {
     auto u8 = uint8_hw({kBandBytes.begin(), kBandBytes.end()}, kBandH, kBandW).to(Device::CUDA);
@@ -335,6 +520,48 @@ TEST_F(MetricsEvalMask, InvertHappensBeforeKeepClassification) {
     auto alpha = load_alpha_masked_metrics_inputs(*alpha_cam, cfg);
     ASSERT_TRUE(alpha.has_value()) << alpha.error();
     expect_keep(alpha->mask, {0, 0, 0, 0, 0, 0}, "inverted alpha");
+}
+
+TEST_F(MetricsEvalMask, ThreeClassAndContinuousMaskInversionContracts) {
+    using S = lfs::core::MaskSampling;
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_mask_invert_contracts");
+    constexpr std::array<uint8_t, 8> authored{0, 4, 5, 127, 128, 250, 251, 255};
+    std::vector<uint8_t> expected(8);
+    for (size_t i = 0; i < 8; ++i)
+        expected[i] = std::array<uint8_t, 3>{0, 128, 255}[static_cast<size_t>(lfs::core::classify_three_class(static_cast<uint8_t>(255 - authored[i])))];
+    for (const int scale : {1, 2}) {
+        const int w = 8 * scale, h = scale;
+        std::vector<uint8_t> src(static_cast<size_t>(w) * h);
+        for (int i = 0; i < w * h; ++i)
+            src[static_cast<size_t>(i)] = authored[static_cast<size_t>((i % w) / scale)];
+        const auto img_p = tmp.path() / std::format("i{}.png", scale), m_p = tmp.path() / std::format("m{}.png", scale), a_p = tmp.path() / std::format("a{}.png", scale);
+        write_rgb_png(img_p, h, w), write_gray_png(m_p, src, h, w), write_rgba_png(a_p, src, h, w);
+        auto in_mem = make_camera(img_p, {}, w, h);
+        in_mem->set_mask_tensor(uint8_hw(src, h, w));
+        EXPECT_EQ(normalized_bytes(make_camera(img_p, m_p, w, h)->load_and_get_mask(scale, 0, true, 0.0f, false, false, S::ThreeClass)), expected);
+        EXPECT_EQ(normalized_bytes(in_mem->load_and_get_mask(scale, 0, true, 0.0f, false, false, S::ThreeClass)), expected);
+        const auto rgba = lfs::io::load_rgba_image_cpu_decoded(a_p, scale, 0, nullptr, false, true, nullptr, S::ThreeClass, true);
+        const auto rgba_plain = lfs::io::load_rgba_image_cpu_decoded(a_p, scale, 0, nullptr, false, true, nullptr, S::ThreeClass, false);
+        EXPECT_EQ(normalized_bytes(rgba.slice(0, 3, 4).squeeze(0).contiguous()), expected);
+        EXPECT_EQ(rgba.slice(0, 0, 3).contiguous().cpu().to_vector(), rgba_plain.slice(0, 0, 3).contiguous().cpu().to_vector());
+    }
+    const auto c_img = tmp.path() / "ci.png", c_m = tmp.path() / "cm.png";
+    write_rgb_png(c_img, 1, 4), write_gray_png(c_m, {0, 64, 192, 255}, 1, 4);
+    auto ccam = make_camera(c_img, c_m, 4, 1);
+    const auto plain = ccam->load_and_get_mask(2, 0, false, 0.0f, false, false, S::Continuous).cpu().to_vector();
+    const auto inv = ccam->load_and_get_mask(2, 0, true, 0.0f, false, false, S::Continuous).cpu().to_vector();
+    ASSERT_EQ(inv.size(), plain.size());
+    for (size_t i = 0; i < plain.size(); ++i)
+        EXPECT_EQ(std::bit_cast<uint32_t>(inv[i]), std::bit_cast<uint32_t>(1.0f - plain[i]));
+    const std::vector<uint8_t> zeros(4, 0);
+    for (const bool inv_first : {false, true}) {
+        auto cam = make_camera({}, {}, 2, 2);
+        cam->set_mask_tensor(uint8_hw(zeros, 2, 2));
+        EXPECT_EQ(normalized_bytes(cam->load_and_get_mask(1, 0, inv_first, 0.0f, false, false, S::ThreeClass)).front(), inv_first ? 255 : 0);
+        EXPECT_EQ(normalized_bytes(cam->load_and_get_mask(1, 0, !inv_first, 0.0f, false, false, S::ThreeClass)).front(), inv_first ? 0 : 255);
+        EXPECT_EQ(cam->raw_mask_tensor().to_vector_uint8(), zeros);
+    }
 }
 
 TEST_F(MetricsEvalMask, SidecarWinsOverAlpha) {
@@ -571,6 +798,74 @@ TEST_F(MetricsEvalMask, BatchEvaluatorIgnoresPhotometricErrorInSegmentBand) {
                 EXPECT_LT(metrics.psnr, 20.0f);
         }
     }
+}
+
+TEST_F(MetricsEvalMask, EvalMaskLoadKeepsNoMaskItCachedAndADroppedMaskLoadsAgain) {
+    ensure_image_loader();
+    UniqueTempDir tmp("lfs_eval_mask_release");
+    constexpr size_t size = 32;
+    std::vector<uint8_t> keep_all(size * size, 255);
+    std::vector<uint8_t> keep_right(size * size, 255);
+    for (size_t y = 0; y < size; ++y)
+        for (size_t x = 0; x < size / 2; ++x)
+            keep_right[y * size + x] = 0;
+    const auto image_path = tmp.path() / "gt.png";
+    const auto mask_path = tmp.path() / "mask.png";
+    write_rgba_png(image_path, keep_all, size, size);
+    write_gray_png(mask_path, keep_right, size, size);
+    std::vector<float> prediction(3 * size * size);
+    constexpr std::array<float, 3> color{64.0f / 255, 96.0f / 255, 160.0f / 255};
+    for (size_t c = 0; c < 3; ++c)
+        std::fill_n(prediction.begin() + c * size * size, size * size, color[c]);
+    auto predicted = Tensor::from_vector(prediction, {3, size, size}, Device::GPU);
+    lfs::core::SplatData splat(
+        0, Tensor::zeros({1, 3}, Device::GPU),
+        Tensor::zeros({1, 1, 3}, Device::GPU), Tensor::zeros({1, 0, 3}, Device::GPU),
+        Tensor::full({1, 3}, -2.0f, Device::GPU),
+        Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::GPU),
+        Tensor::full({1, 1}, 2.0f, Device::GPU), 1.0f);
+    auto background = Tensor::zeros({3}, Device::GPU);
+
+    lfs::core::param::TrainingParameters params;
+    params.optimization.enable_eval = true;
+    params.optimization.headless = true;
+    params.optimization.mask_mode = MaskMode::Ignore;
+    params.optimization.mask_threshold = 0.5f;
+    params.dataset.resize_factor = -1;
+    params.dataset.max_width = 0;
+    params.dataset.output_path = tmp.path();
+    const auto config = lfs::training::metrics_mask_config_from(params);
+    Tensor gt;
+
+    auto evaluated = make_camera(image_path, mask_path, size, size);
+    auto loaded_directly = make_camera(image_path, mask_path, size, size);
+    auto cached_before = make_camera(image_path, mask_path, size, size);
+    const auto right_half = mask_bytes(load_eval_mask(loaded_directly.get(), gt, false, config));
+    ASSERT_TRUE(cached_before
+                    ->load_and_get_mask(config.resize_factor, config.max_width, config.invert_masks,
+                                        config.mask_threshold, true, config.apply_undistortion)
+                    .is_valid());
+    auto dataset = std::make_shared<lfs::training::CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{evaluated, cached_before}, lfs::training::DatasetConfig{},
+        lfs::training::CameraDataset::Split::ALL);
+    MetricsEvaluator evaluator(params);
+    evaluator.set_appearance([&](const Tensor&, const Camera&) { return predicted; });
+    ASSERT_TRUE(evaluator.evaluate(1, splat, dataset, background).valid);
+    EXPECT_FALSE(evaluated->has_cached_mask());
+    EXPECT_FALSE(loaded_directly->has_cached_mask());
+    EXPECT_TRUE(cached_before->has_cached_mask()) << "a mask cached before the evaluation stays";
+
+    write_gray_png(mask_path, keep_all, size, size);
+    lfs::io::CacheLoader::getInstance().clear_cpu_cache();
+    const auto everything = mask_bytes(load_eval_mask(make_camera(image_path, mask_path, size, size).get(), gt, false,
+                                                      config));
+    ASSERT_NE(everything, right_half);
+    EXPECT_EQ(mask_bytes(load_eval_mask(evaluated.get(), gt, false, config)), everything)
+        << "the evaluation kept the mask it loaded instead of loading the file again";
+    EXPECT_EQ(mask_bytes(load_eval_mask(loaded_directly.get(), gt, false, config)), everything)
+        << "load_eval_mask kept the mask it loaded instead of loading the file again";
+    EXPECT_EQ(mask_bytes(load_eval_mask(cached_before.get(), gt, false, config)), everything)
+        << "a cached mask is loaded again once its file changed";
 }
 
 TEST_F(MetricsEvalMask, MovedCameraPreservesMaskCacheProcessingKey) {

@@ -39,6 +39,9 @@ std::vector<uint32_t> loadSpirv(std::string spirv_path);
 
 // Error for compute program setup; `detail` names the program.
 [[nodiscard]] lfs::Error vksplatProgramError(lfs::ErrorCode code, std::string detail, lfs::core::SourceSite site);
+[[nodiscard]] lfs::Status validateVksplatPushConstantLimit(std::uint32_t required_bytes,
+                                                           std::uint32_t device_limit_bytes,
+                                                           std::string_view device_name);
 
 class VulkanGSPipeline {
 public:
@@ -113,7 +116,27 @@ public:
     // vkQueueSubmit succeeds, before any post-submit bookkeeping can throw.
     [[nodiscard]] bool wasTimelineSignalSubmitted(VkSemaphore semaphore,
                                                   std::uint64_t value) const noexcept;
+    [[nodiscard]] std::uint64_t lastSubmittedTimelineSignalValue(VkSemaphore semaphore) const noexcept;
+    [[nodiscard]] std::uint64_t lastSubmittedTimelineWaitValue(VkSemaphore semaphore) const noexcept;
+    [[nodiscard]] VkSemaphore bufferRetireTimeline() const noexcept {
+        return buffer_retire_timeline_;
+    }
     void addTimelineWait(VkSemaphore semaphore, std::uint64_t value, VkPipelineStageFlags stage_mask);
+    // Removes only pending waits targeting `semaphore` so an aborted render
+    // preparation never drops unrelated waits (such as resident LOD page uploads).
+    void discardPendingTimelineWaitsFor(VkSemaphore semaphore) noexcept {
+        std::erase_if(pending_timeline_waits_, [semaphore](const PendingTimelineWait& wait) {
+            return wait.semaphore == semaphore;
+        });
+    }
+    // Opportunistically collects GPU timestamps from any completed command-batch
+    // slot without waiting on the GPU or waiting for the 13-slot ring to wrap.
+    void harvestCompletedTimestamps();
+    // Valid inside TimerCallback invocations: identifies the completed batch's
+    // primary timeline signal (VK_NULL_HANDLE / 0 for synchronous fence batches).
+    [[nodiscard]] std::pair<VkSemaphore, std::uint64_t> activeTimerCallbackSignal() const noexcept {
+        return {active_timer_callback_signal_, active_timer_callback_value_};
+    }
     bool isCommandBatchInProgress() const {
         return commandBatchInProgress;
     }
@@ -204,6 +227,7 @@ protected:
         VkPipelineStageFlags stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     };
     std::vector<PendingTimelineWait> pending_timeline_waits_;
+    std::unordered_map<VkSemaphore, std::uint64_t> last_timeline_wait_values_; // submitted, never queued
     std::unordered_map<VkSemaphore, std::uint64_t> last_timeline_signal_values_;
 
     // Keep one measured split-view frame's thirteen submissions in flight.
@@ -213,6 +237,7 @@ protected:
         VkQueryPool timestamp_query_pool = VK_NULL_HANDLE;
         VkSemaphore pending_signal = VK_NULL_HANDLE;
         std::uint64_t pending_signal_value = 0;
+        std::uint64_t pending_submit_serial = 0;
         std::uint32_t pending_timestamp_count = 0;
         std::vector<std::pair<int, int>> pending_timestamp_marks;
     };
@@ -221,6 +246,9 @@ protected:
     void appendCommandBatchSlot();
     std::uint32_t next_command_batch_slot_ = 0;
     std::uint32_t active_command_batch_slot_ = 0;
+    std::uint64_t next_submit_serial_ = 0;
+    VkSemaphore active_timer_callback_signal_ = VK_NULL_HANDLE;
+    std::uint64_t active_timer_callback_value_ = 0;
 
     // #1576: pipeline-internal timeline for growth batch-splits (not the viewport render timeline).
     VkSemaphore buffer_retire_timeline_ = VK_NULL_HANDLE;

@@ -21,6 +21,8 @@
 namespace lfs::core::internal {
     namespace {
         constexpr uint32_t kCommandLimit = 64;
+        // Recorded commands a device without work is given instead of waiting for a full batch.
+        constexpr uint32_t kIdleCommandLimit = 8;
 
         struct ThreadRecorderToken {
             uint64_t context_id = 0;
@@ -254,7 +256,8 @@ namespace lfs::core::internal {
         const VkPipelineStageFlags2 stage, const VkDeviceSize bytes,
         std::shared_ptr<void> lifetime) {
         std::lock_guard lock(mutex_);
-        collect_completed_locked(context_.completed_timeline());
+        const uint64_t completed = context_.completed_timeline();
+        collect_completed_locked(completed);
         Recorder& recorder = current_locked();
         const uint64_t foreign = context_.memory().foreign_use(reads, writes, recorder.reserved_value);
         if (foreign != 0) {
@@ -271,7 +274,8 @@ namespace lfs::core::internal {
             stamp(storage, recorder.id, recorder.reserved_value);
         }
         const uint64_t value = recorder.reserved_value;
-        if (recorder.command_count >= kCommandLimit) {
+        if (recorder.command_count >= kCommandLimit ||
+            (recorder.command_count >= kIdleCommandLimit && recorder.submitted_value <= completed)) {
             flush_through_locked(value);
         }
         return value;
@@ -417,6 +421,11 @@ namespace lfs::core::internal {
         return recorder.command == VK_NULL_HANDLE
                    ? recorder.submitted_value
                    : flush_through_locked(recorder.reserved_value);
+    }
+
+    void VulkanRecorderRegistry::flush_through(const uint64_t value) {
+        std::lock_guard lock(mutex_);
+        flush_through_locked(value);
     }
 
     uint64_t VulkanRecorderRegistry::flush_all() {

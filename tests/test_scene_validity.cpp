@@ -763,6 +763,25 @@ namespace lfs::python {
                 core::Tensor::from_vector(colors, {count, size_t{3}}, core::Device::CPU));
         }
 
+        // A capture time keeps the camera out of non-temporal training, so no trainer is built.
+        lfs::io::LoadResult make_masked_dataset_load_result(const bool capture_time = true) {
+            auto camera = make_test_camera();
+            if (capture_time)
+                camera->set_capture_seconds(0.0);
+            camera->set_mask_path("mask.png", core::generate_uuid_v4());
+            return {
+                .data = lfs::io::LoadedScene{
+                    .cameras = {std::move(camera)},
+                    .point_cloud = make_test_point_cloud(1),
+                },
+                .scene_center = core::Tensor::zeros({3}, core::Device::CPU),
+                .images_have_alpha = false,
+                .loader_used = "test",
+                .load_time = std::chrono::milliseconds{0},
+                .warnings = {},
+            };
+        }
+
         core::MeshData make_test_mesh_data(const float x_offset = 0.0f) {
             return core::MeshData(
                 core::Tensor::from_vector(
@@ -1004,6 +1023,14 @@ namespace lfs::python {
         scene.setTrainingModelNode(model_id);
         const auto cameras = scene.addGroup("Cameras");
         ASSERT_NE(scene.addCamera("camera.png", cameras, make_test_camera()), core::NULL_NODE);
+        auto second_camera = std::make_shared<core::Camera>(
+            core::Tensor::eye(3, core::Device::CPU),
+            core::Tensor::zeros({3}, core::Device::CPU),
+            100.0f, 100.0f, 32.0f, 32.0f,
+            core::Tensor(), core::Tensor(), core::CameraModelType::PINHOLE,
+            "camera_2.png", std::filesystem::path{}, std::filesystem::path{},
+            64, 64, 1);
+        ASSERT_NE(scene.addCamera("camera_2.png", cameras, std::move(second_camera)), core::NULL_NODE);
 
         auto trainer = std::make_unique<training::Trainer>(scene);
         auto params = trainer->getParams();
@@ -1160,7 +1187,7 @@ namespace lfs::python {
         EXPECT_EQ(scene_manager.getPlyPath("Renamed Model"), source_path);
     }
 
-    TEST_F(SceneValidityTest, PlyStateEventsCarryUuidWithoutChangingExistingFields) {
+    TEST_F(SceneValidityTest, NodeStateEventsCarryUuidWithoutChangingExistingFields) {
         lfs::vis::SceneManager scene_manager;
         std::optional<core::events::state::PLYAdded> added_event;
         std::optional<core::events::state::PLYRemoved> removed_event;
@@ -1944,6 +1971,29 @@ namespace lfs::python {
                   (lfs::io::project::ProjectLicense{"LicenseRef-Previewterms", notice}));
     }
 
+    TEST_F(SceneValidityTest, ImportedEnvironmentIsAHiddenNodeBesideItsScan) {
+        lfs::vis::SceneManager manager;
+        lfs::io::LoadResult loaded;
+        loaded.data = std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(3).release());
+        lfs::core::Uuid scan;
+        ASSERT_FALSE(manager.attachLoadedSplatFile("scan.lcc2", "scan", true, std::move(loaded), true, false, &scan).empty());
+        manager.addEnvironmentNode(scan, std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(2).release()));
+
+        const auto& scene = manager.getScene();
+        const auto* const environment = scene.getNode("scan_env");
+        ASSERT_NE(environment, nullptr);
+        EXPECT_FALSE(environment->visible.get());
+        EXPECT_EQ(environment->parent_id, scene.getNode("scan")->parent_id);
+        EXPECT_EQ(scene.getVisibleGaussianCount(), 3u); // the skybox stays out until it is shown
+        EXPECT_EQ(manager.getSelectedNodeNames(), std::vector<std::string>{"scan"});
+        EXPECT_EQ(manager.getSceneInfo().source_path, "scan.lcc2");
+
+        // No skybox, or a scan that is gone, adds nothing.
+        manager.addEnvironmentNode(scan, nullptr);
+        manager.addEnvironmentNode(lfs::core::generate_uuid_v4(), std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(1).release()));
+        EXPECT_EQ(scene.getNodeCount(), 2u);
+    }
+
     TEST_F(SceneValidityTest, ColmapSparsePathTracksSuccessfulLoadAndClearsOnReset) {
         const ScopedTestDirectory sparse_dir("lfs_scene_manager_colmap_path");
         {
@@ -2067,6 +2117,50 @@ namespace lfs::python {
         const auto* node = scene_manager.getScene().getNode("standalone-mesh");
         ASSERT_NE(node, nullptr);
         EXPECT_EQ(node->type, core::NodeType::MESH);
+
+        (void)mode_handler;
+    }
+
+    TEST_F(SceneValidityTest, StandalonePointCloudPlyEnablesPointCloudModeWithScaleAwareVoxelSize) {
+        const ScopedTestDirectory temp_dir("lfs_scene_manager_point_cloud_render_mode");
+        const auto pc_path = temp_dir.path() / "standalone-cloud.ply";
+        {
+            std::ofstream pc_file(pc_path);
+            pc_file << "ply\n"
+                       "format ascii 1.0\n"
+                       "element vertex 8\n"
+                       "property float x\n"
+                       "property float y\n"
+                       "property float z\n"
+                       "property uchar red\n"
+                       "property uchar green\n"
+                       "property uchar blue\n"
+                       "end_header\n"
+                       "0 0 0 200 100 50\n"
+                       "2 0 0 200 100 50\n"
+                       "0 2 0 200 100 50\n"
+                       "0 0 2 200 100 50\n"
+                       "2 2 0 200 100 50\n"
+                       "2 0 2 200 100 50\n"
+                       "0 2 2 200 100 50\n"
+                       "2 2 2 200 100 50\n";
+            ASSERT_TRUE(pc_file.good());
+        }
+
+        std::vector<core::events::ui::PointCloudModeChanged> mode_events;
+        auto mode_handler = core::events::ui::PointCloudModeChanged::when(
+            [&](const auto& event) { mode_events.push_back(event); });
+
+        lfs::vis::SceneManager scene_manager;
+        scene_manager.loadSplatFile(pc_path);
+
+        ASSERT_FALSE(mode_events.empty());
+        EXPECT_TRUE(mode_events.back().enabled);
+        EXPECT_GT(mode_events.back().voxel_size, 0.0f);
+        EXPECT_LT(mode_events.back().voxel_size, 0.01f);
+        const auto* node = scene_manager.getScene().getNode("standalone-cloud");
+        ASSERT_NE(node, nullptr);
+        EXPECT_TRUE(node->point_cloud_source);
 
         (void)mode_handler;
     }
@@ -2467,6 +2561,169 @@ namespace lfs::python {
         EXPECT_EQ(non_camera_group_counts.total, 0u);
     }
 
+    TEST_F(SceneValidityTest, TrainingImageEligibilityExcludesUnavailableCameraRecords) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);
+        const auto available = scene.addCamera("Available", group, make_test_camera());
+        auto missing_camera = make_test_camera();
+        missing_camera->set_has_image(false);
+        const auto missing = scene.addCamera("Missing", group, std::move(missing_camera));
+        const auto also_available = scene.addCamera("Also available", group, make_test_camera());
+        ASSERT_TRUE(scene.getNodeById(available)->camera->has_image());
+        ASSERT_TRUE(scene.getNodeById(also_available)->camera->has_image());
+        ASSERT_FALSE(scene.getNodeById(missing)->camera->has_image());
+
+        const auto record_counts = scene.getCameraTrainingCounts(group);
+        EXPECT_EQ(record_counts.enabled, 3u);
+        EXPECT_EQ(record_counts.total, 3u);
+        EXPECT_EQ(scene.getActiveCameraCount(), 3u);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 2u);
+
+        const std::array overrides{
+            core::Scene::CameraTrainingFlag{.camera_id = available, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = missing, .enabled = true},
+        };
+        EXPECT_EQ(scene.getProspectiveTrainingViewCount(false, overrides), 1u);
+        EXPECT_TRUE(core::Scene::contributesTrainingImage(*scene.getNodeById(also_available)));
+        EXPECT_FALSE(core::Scene::contributesTrainingImage(*scene.getNodeById(missing)));
+    }
+
+    TEST_F(SceneValidityTest, CameraImageAvailabilityIsOneTransientTrainingMutation) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("Camera", group, make_test_camera());
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        std::vector<core::events::state::SceneChanged> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event); });
+        (void)handler;
+
+        EXPECT_TRUE(scene.setCameraImageAvailable(camera, false));
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.front().mutation_flags,
+                  static_cast<std::uint32_t>(
+                      core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED));
+        EXPECT_FALSE(changes.front().document_changed);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 0u);
+        EXPECT_FALSE(scene.setCameraImageAvailable(camera, false));
+        EXPECT_EQ(changes.size(), 1u);
+    }
+
+    TEST_F(SceneValidityTest, CameraImageSourceMovesPathAndAvailabilityTogether) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("Camera", group, make_test_camera());
+        const auto* const node = scene.getNodeById(camera);
+        ASSERT_NE(node, nullptr);
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        std::vector<core::events::state::SceneChanged> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event); });
+        (void)handler;
+
+        scene.setCameraImageSource(camera, "frames/000001.png");
+        auto source = node->camera->source_state();
+        EXPECT_EQ(source.image_path, std::filesystem::path("frames/000001.png"));
+        EXPECT_TRUE(source.has_image);
+        EXPECT_EQ(node->image_path, "frames/000001.png");
+        EXPECT_TRUE(changes.empty()) << "the camera had an image before";
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation);
+
+        scene.setCameraImageSource(camera, {});
+        source = node->camera->source_state();
+        EXPECT_TRUE(source.image_path.empty());
+        EXPECT_FALSE(source.has_image);
+        EXPECT_TRUE(node->image_path.empty());
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.front().mutation_flags,
+                  static_cast<std::uint32_t>(
+                      core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED));
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 0u);
+
+        scene.setCameraImageSource(camera, "frames/000002.png");
+        EXPECT_TRUE(node->camera->has_image());
+        EXPECT_EQ(changes.size(), 2u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 2);
+    }
+
+    TEST_F(SceneValidityTest, ExactCameraTrainingFlagsValidateBeforeOneMutation) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);
+        const auto first = scene.addCamera("First", group, make_test_camera());
+        const auto second = scene.addCamera("Second", group, make_test_camera());
+        const auto third = scene.addCamera("Third", group, make_test_camera());
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        size_t change_count = 0;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto&) { ++change_count; });
+        (void)handler;
+
+        const std::array duplicate{
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = true},
+        };
+        const auto rejected = scene.setCameraTrainingFlags(duplicate);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), core::Scene::CameraTrainingMaskError::DuplicateCamera);
+        EXPECT_EQ(change_count, 0u);
+
+        const std::array flags{
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = second, .enabled = true},
+            core::Scene::CameraTrainingFlag{.camera_id = third, .enabled = false},
+        };
+        const auto changed = scene.setCameraTrainingFlags(flags);
+        ASSERT_TRUE(changed);
+        EXPECT_TRUE(*changed);
+        EXPECT_EQ(change_count, 1u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_FALSE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(third)->training_enabled);
+    }
+
+    TEST_F(SceneValidityTest, TemporalViewTrainingSelectionAndViewportTimeAreIndependent) {
+        core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto left = scene.addCameraGroup("Left", dataset, 2);
+        const auto right = scene.addCameraGroup("Right", dataset, 2);
+        const auto add_observation = [&](const auto group, const char* name, const double seconds) {
+            auto camera = make_test_camera();
+            camera->set_capture_seconds(seconds);
+            return scene.addCamera(name, group, std::move(camera));
+        };
+        const auto left_first = add_observation(left, "Left 1", 1.0);
+        add_observation(left, "Left 2", 2.0);
+        add_observation(right, "Right 1", 1.0);
+        add_observation(right, "Right 2", 2.0);
+
+        scene.setCameraTrainingEnabled(left_first, false);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 0u);
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        EXPECT_EQ(scene.getActiveCameraCount(), 2u);
+        EXPECT_EQ(scene.getActiveCameras().size(), 2u);
+        EXPECT_TRUE(scene.hasTrainingData());
+        EXPECT_FALSE(scene.hasTrainingData(false));
+
+        scene.setTemporalCameraFrame(1.0);
+        const auto first = scene.getVisibleCamerasCached();
+        ASSERT_EQ(first->size(), 2u);
+        EXPECT_EQ(first->front()->capture_seconds(), 1.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), first->size());
+
+        scene.setNodeVisibility(left, false);
+        scene.setTemporalCameraFrame(2.0);
+        const auto second = scene.getVisibleCamerasCached();
+        ASSERT_EQ(second->size(), 1u);
+        EXPECT_EQ(second->front()->capture_seconds(), 2.0);
+        EXPECT_EQ(scene.getVisibleCameraSceneTransforms().size(), second->size());
+        EXPECT_EQ(scene.getCameraTrainingCounts(right).enabled, 2u);
+        scene.setCameraTrainingEnabled(left_first, true);
+        EXPECT_EQ(scene.getCameraTrainingCounts(left).enabled, 2u);
+    }
+
     TEST_F(SceneValidityTest, CameraTrainingToggleIdentifiesEffectiveChanges) {
         lfs::vis::SceneManager sm;
         auto& scene = sm.getScene();
@@ -2645,6 +2902,111 @@ namespace lfs::python {
         ASSERT_TRUE(manager.clearTrainer());
         EXPECT_TRUE(manager.isDatasetEditable());
         EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, true));
+    }
+
+    TEST(TrainerManagerTest, MaskPreprocessingPropertiesRequireRestart) {
+        lfs::core::param::ensure_optimization_properties_registered();
+        for (const char* const id : {
+                 "mask_mode",
+                 "invert_masks",
+                 "mask_threshold",
+                 "use_alpha_as_mask",
+             }) {
+            const auto property =
+                lfs::core::prop::PropertyRegistry::instance().get_property("optimization", id);
+            ASSERT_TRUE(property.has_value()) << id;
+            EXPECT_TRUE(property->needs_restart()) << id;
+        }
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultPublishesEffectiveCallerParameters) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+
+        auto params = parameters.createForDataset({}, {});
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        params.dataset.data_path = "caller_dataset";
+
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Ignore);
+        EXPECT_EQ(params.dataset.data_path, std::filesystem::path("caller_dataset"));
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::Ignore);
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultKeepsNonDefaultCallerMode) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+
+        auto params = parameters.createForDataset({}, {});
+        params.optimization.mask_mode = MaskMode::Segment;
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Segment);
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(parameters.isDirty());
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultWorksWithoutParameterManager) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&scene_manager);
+
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Ignore);
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultValidatesCallerBeforeManagerAndTrainer) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        ASSERT_EQ(parameters.copyActiveParams().color_variance_weight, 0.0f);
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::TrainerManager trainer_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+        lfs::vis::services().set(&trainer_manager);
+
+        // Color variance trains only without masks; the default manager alone would accept Ignore.
+        auto params = parameters.createForDataset({}, {});
+        params.optimization.color_variance_weight = 1.0f;
+        params.optimization.color_variance_warmup_iters = 0;
+        params.optimization.gut = false;
+        params.optimization.mip_filter = false;
+        params.optimization.enable_sparsity = false;
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        ASSERT_TRUE(params.optimization.validate().empty());
+
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result(false));
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::None);
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(parameters.isDirty());
+        const auto* const trainer = trainer_manager.getTrainer();
+        ASSERT_NE(trainer, nullptr);
+        const auto trained = trainer->getParams().optimization;
+        EXPECT_EQ(trained.mask_mode, MaskMode::None);
+        EXPECT_EQ(trained.color_variance_weight, 1.0f);
     }
 
 } // namespace lfs::python

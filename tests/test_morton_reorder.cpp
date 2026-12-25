@@ -915,6 +915,17 @@ namespace {
                              cudaMemcpyHostToDevice),
                   cudaSuccess);
     }
+
+    struct HeldArenaFrame {
+        RasterizerMemoryArena& arena;
+        cudaStream_t stream;
+        uint64_t frame;
+        HeldArenaFrame(RasterizerMemoryArena& a, cudaStream_t s)
+            : arena(a),
+              stream(s),
+              frame(a.begin_frame(s)) {}
+        ~HeldArenaFrame() { arena.end_frame(frame, stream); }
+    };
 } // namespace
 
 // The SH destinations borrow the idle rasterizer arena. Fails if the borrowed
@@ -992,6 +1003,91 @@ TEST_F(MortonReorderCudaTest, ArenaScratchMatchesAllocationFallbackBytewise) {
         EXPECT_EQ(device_bytes(a->exp_avg), device_bytes(f->exp_avg)) << static_cast<int>(type);
         EXPECT_EQ(device_bytes(a->joint_bounds), device_bytes(f->joint_bounds)) << static_cast<int>(type);
     }
+}
+
+// The reorder only improves locality: with too little free VRAM for its
+// copies it must leave the model untouched instead of failing halfway.
+TEST_F(MortonReorderCudaTest, SkipsInsteadOfRunningOutOfVram) {
+    constexpr size_t n = 70000;
+    const cudaStream_t stream = getCurrentCUDAStream();
+    auto splat = make_mixed_splat(n, 3);
+    AdamConfig cfg;
+    cfg.initial_capacity = n;
+    AdamOptimizer opt(splat, cfg);
+    ASSERT_TRUE(morton::apply_morton_reorder(splat, &opt, TensorExecutionTarget::current()).applied);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const auto means = device_bytes(splat.means());
+    const auto shN = device_bytes(splat.shN());
+
+    auto& arena = GlobalArenaManager::instance().get_arena();
+    auto& pressure = MemoryPressureCoordinator::instance();
+    morton::ReorderResult skipped;
+    {
+        const HeldArenaFrame held(arena, stream);
+        // No room for the 13 MiB SH copy.
+        pressure.set_allocation_probe(
+            [](const MemoryDomain domain, const size_t bytes) {
+                return domain == MemoryDomain::CudaDevice && bytes >= (size_t{8} << 20);
+            });
+        EXPECT_NO_THROW(skipped = morton::apply_morton_reorder(splat, &opt, TensorExecutionTarget::current()));
+        pressure.set_allocation_probe(nullptr);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+    EXPECT_FALSE(skipped.applied);
+    EXPECT_FALSE(skipped.permutation.is_valid());
+    EXPECT_EQ(device_bytes(splat.means()), means);
+    EXPECT_EQ(device_bytes(splat.shN()), shN);
+
+    EXPECT_TRUE(morton::apply_morton_reorder(splat, &opt, TensorExecutionTarget::current()).applied);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+}
+
+// Running out of VRAM at any allocation of a reorder must leave the model as it
+// was or finish the reorder, never move only some of its rows.
+TEST_F(MortonReorderCudaTest, RunningOutOfVramNeverLeavesAPartialReorder) {
+    constexpr size_t n = 70000;
+    const cudaStream_t stream = getCurrentCUDAStream();
+    AdamConfig cfg;
+    cfg.initial_capacity = n;
+    auto reference = make_mixed_splat(n, 3);
+    AdamOptimizer reference_opt(reference, cfg);
+    ASSERT_TRUE(morton::apply_morton_reorder(reference, &reference_opt, TensorExecutionTarget::current()).applied);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    auto& arena = GlobalArenaManager::instance().get_arena();
+    auto& pressure = MemoryPressureCoordinator::instance();
+    bool completed = false;
+    for (int allowed = 0; !completed && allowed < 64; ++allowed) {
+        SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
+        auto splat = make_mixed_splat(n, 3);
+        AdamOptimizer opt(splat, cfg);
+        const auto means = device_bytes(splat.means());
+        const auto rotation = device_bytes(splat.rotation_raw());
+        const auto shN = device_bytes(splat.shN());
+        int calls = 0;
+        morton::ReorderResult result;
+        {
+            // Without the arena every copy needs VRAM of its own.
+            const HeldArenaFrame held(arena, stream);
+            pressure.set_allocation_probe([&](const MemoryDomain domain, size_t) {
+                return domain == MemoryDomain::CudaDevice && ++calls > allowed;
+            });
+            EXPECT_NO_THROW(result = morton::apply_morton_reorder(splat, &opt, TensorExecutionTarget::current()));
+            pressure.set_allocation_probe(nullptr);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        if (!result.applied) {
+            EXPECT_EQ(device_bytes(splat.means()), means);
+            EXPECT_EQ(device_bytes(splat.rotation_raw()), rotation);
+            EXPECT_EQ(device_bytes(splat.shN()), shN);
+            continue;
+        }
+        completed = true;
+        EXPECT_EQ(device_bytes(splat.means()), device_bytes(reference.means()));
+        EXPECT_EQ(device_bytes(splat.rotation_raw()), device_bytes(reference.rotation_raw()));
+        EXPECT_EQ(device_bytes(splat.shN()), device_bytes(reference.shN()));
+    }
+    EXPECT_TRUE(completed);
 }
 
 // Fails if a cell or slot group lands at the wrong offset, a group is skipped
@@ -1079,4 +1175,71 @@ TEST_F(MortonReorderCudaTest, GroupedShPermutationMatchesOneShotBytewise) {
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
     EXPECT_EQ(device_bytes(grouped_packed), device_bytes(one_packed));
     EXPECT_EQ(device_bytes(grouped_moment_bounds), device_bytes(one_moment_bounds));
+}
+
+TEST_F(MortonReorderCudaTest, GroupedArenaBorrowAvoidsFullShPrivateAllocation) {
+    const ShValueQuantGuard quant_guard{true};
+    constexpr size_t n = 200000;
+    const cudaStream_t stream = getCurrentCUDAStream();
+    auto& arena = GlobalArenaManager::instance().get_arena();
+
+    auto reference = make_mixed_splat(n, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(reference));
+    auto splat = reference.clone();
+
+    AdamConfig cfg;
+    cfg.initial_capacity = n;
+    AdamOptimizer reference_opt(reference, cfg);
+    AdamOptimizer opt(splat, cfg);
+    reference_opt.allocate_gradients(n);
+    opt.allocate_gradients(n);
+    for (const auto type : AdamOptimizer::all_param_types()) {
+        auto* r = reference_opt.get_state_mutable(type);
+        auto* s = opt.get_state_mutable(type);
+        if (r == nullptr || !r->is_joint() || !r->exp_avg.is_valid())
+            continue;
+        // Mirror fused FastGS where gradients stay unallocated while joint moments are live.
+        r->grad = {};
+        s->grad = {};
+        std::mt19937 rng_r(3000 + static_cast<unsigned>(type));
+        std::mt19937 rng_s(3000 + static_cast<unsigned>(type));
+        fill_random_bytes(r->exp_avg, rng_r);
+        fill_random_bytes(s->exp_avg, rng_s);
+        fill_joint_bounds(r->joint_bounds, rng_r);
+        fill_joint_bounds(s->joint_bounds, rng_s);
+    }
+
+    const auto* shN_state = opt.get_state(ParamType::ShN);
+    ASSERT_NE(shN_state, nullptr);
+    ASSERT_TRUE(shN_state->is_joint());
+    const size_t full_sh_bytes =
+        std::max(splat.shN().bytes(), shN_state->exp_avg.bytes());
+    ASSERT_GT(full_sh_bytes, size_t{16} << 20);
+
+    // Hold the arena so Morton falls back to a private allocation; reject any
+    // private allocation approaching the full SH size so only the grouped-SH
+    // scratch path can succeed.
+    auto& pressure = MemoryPressureCoordinator::instance();
+    const auto reference_result = morton::apply_morton_reorder(reference, &reference_opt, TensorExecutionTarget::current());
+    ASSERT_TRUE(reference_result.applied);
+
+    morton::ReorderResult grouped_result;
+    {
+        const HeldArenaFrame held(arena, stream);
+        pressure.set_allocation_probe(
+            [limit = full_sh_bytes / 2](const MemoryDomain domain, const size_t bytes) {
+                return domain == MemoryDomain::CudaDevice && bytes >= limit;
+            });
+        EXPECT_NO_THROW(grouped_result = morton::apply_morton_reorder(splat, &opt, TensorExecutionTarget::current()));
+        pressure.set_allocation_probe(nullptr);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    ASSERT_TRUE(grouped_result.applied);
+    EXPECT_EQ(device_bytes(grouped_result.permutation), device_bytes(reference_result.permutation));
+    EXPECT_EQ(device_bytes(splat.shN()), device_bytes(reference.shN()));
+    EXPECT_EQ(device_bytes(splat.shN_value_bounds()), device_bytes(reference.shN_value_bounds()));
+    EXPECT_EQ(device_bytes(opt.get_state(ParamType::ShN)->exp_avg),
+              device_bytes(reference_opt.get_state(ParamType::ShN)->exp_avg));
+    EXPECT_EQ(device_bytes(opt.get_state(ParamType::ShN)->joint_bounds),
+              device_bytes(reference_opt.get_state(ParamType::ShN)->joint_bounds));
 }

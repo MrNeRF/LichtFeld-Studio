@@ -2,7 +2,7 @@
 layout(set = 0, binding = 0) uniform sampler2D overlayTexture;
 layout(set = 1, binding = 0) uniform sampler2D u_splat_depth;
 layout(location = 0) in vec2 TexCoord;
-layout(location = 1) in float ViewDepth;
+layout(location = 1) in vec2 ViewDepth; // x = view_depth, y = depth_test (> 0.5 enables occlusion)
 layout(location = 0) out vec4 FragColor;
 layout(push_constant) uniform TexturedOverlayPush {
     vec4 tint_opacity;
@@ -12,7 +12,8 @@ layout(push_constant) uniform TexturedOverlayPush {
     vec4 viewport_rect;
     // x: depth_available (1.0 = sample splat depth, 0.0 = skip occlusion),
     // y: flip-y for depth UV (1.0 = flip),
-    // z,w: unused.
+    // z: unused,
+    // w: projection mode (1.0 = orthographic: view depth is signed).
     vec4 depth_params;
     // Valid-region UV for padded splat depth: xy = scale, zw = clamp max.
     vec4 uv_region;
@@ -24,11 +25,21 @@ layout(push_constant) uniform TexturedOverlayPush {
 const float kMaxValidDepth = 1.0e9;
 const float kBackgroundDepth = kMaxValidDepth;
 
+// Orthographic view depth is signed: the eye setback renders geometry at and
+// behind the eye plane. Perspective depth is positive.
+bool validSurfaceDepth(float depth, bool orthographic) {
+    return depth < kMaxValidDepth && (orthographic ? depth > -kMaxValidDepth : depth > 0.0);
+}
+
 void main() {
     // Hard depth occlusion against the splat surface so the frustum thumbnail
     // hides behind dense splats. (The wireframe in shape_overlay soft-fades
-    // instead, to keep the outline readable through the scene.)
-    if (u.depth_params.x > 0.5 && ViewDepth > 0.0) {
+    // instead, to keep the outline readable through the scene.) ViewDepth.y
+    // explicitly enables depth testing so UI overlays skip occlusion while
+    // world-space quads at genuine orthographic ViewDepth.x == 0.0 are tested.
+    bool orthographic = abs(u.depth_params.w - 1.0) < 0.5;
+    bool has_view_depth = ViewDepth.y > 0.5 && (orthographic || ViewDepth.x > 0.0);
+    if (u.depth_params.x > 0.5 && has_view_depth) {
         vec2 vp = max(u.viewport_rect.zw, vec2(1.0));
         vec2 uv = (gl_FragCoord.xy - u.viewport_rect.xy) / vp;
         if (u.depth_params.y > 0.5) {
@@ -45,7 +56,7 @@ void main() {
                 splat_depth = (p.y - splat_depth * p.w) / (p.x - splat_depth * p.z);
             }
         }
-        if (splat_depth > 0.0 && splat_depth < kMaxValidDepth && ViewDepth > splat_depth + 0.01) {
+        if (validSurfaceDepth(splat_depth, orthographic) && ViewDepth.x > splat_depth + 0.01) {
             discard;
         }
     }

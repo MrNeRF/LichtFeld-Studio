@@ -34,8 +34,9 @@ namespace lfs::media::detail {
                (frame->color_range == AVCOL_RANGE_UNSPECIFIED || frame->color_range == AVCOL_RANGE_MPEG || frame->color_range == AVCOL_RANGE_JPEG);
     }
     // Only the provider interprets the decoder's native frame/device structures.
-    inline Result<CudaVideoFrame> cudaFrameView(const AVFrame* frame, const bool source_full_range = false, const AVColorSpace fallback_matrix = AVCOL_SPC_UNSPECIFIED) {
-        auto unavailable = [](std::string text) -> Result<CudaVideoFrame> {
+    // The decoder context and stream a CUDA frame was decoded with.
+    inline Result<CudaDecodeContext> cudaDecodeContext(const AVFrame* frame) {
+        auto unavailable = [](std::string text) -> Result<CudaDecodeContext> {
             return make_error({.code = ErrorCode::FailedPrecondition, .domain = ErrorDomain::IO, .detail = std::move(text), .detection = LFS_SOURCE_SITE_CURRENT()});
         };
 #if LFS_HAS_CUDA
@@ -44,22 +45,40 @@ namespace lfs::media::detail {
         const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
         if (!frames || !frames->device_ctx || !frames->device_ctx->hwctx)
             return unavailable(std::format("CUDA video frame requires a decoder device context (frames_present={}, device_present={}, hwctx_present={})", frames != nullptr, frames && frames->device_ctx, frames && frames->device_ctx && frames->device_ctx->hwctx));
+        if (frames->device_ctx->type != AV_HWDEVICE_TYPE_CUDA)
+            return unavailable(std::format("CUDA video frame comes from another decoder device (device_type={})", static_cast<int>(frames->device_ctx->type)));
+        const auto* decoder = reinterpret_cast<const AVCUDADeviceContext*>(frames->device_ctx->hwctx);
+        if (!decoder->cuda_ctx)
+            return unavailable("CUDA video frame has no decoder context");
+        return CudaDecodeContext{decoder->cuda_ctx, decoder->stream};
+#else
+        return unavailable("CUDA video frames are unavailable in this build");
+#endif
+    }
+    inline Result<CudaVideoFrame> cudaFrameView(const AVFrame* frame, const bool source_full_range = false, const AVColorSpace fallback_matrix = AVCOL_SPC_UNSPECIFIED) {
+        auto unavailable = [](std::string text) -> Result<CudaVideoFrame> {
+            return make_error({.code = ErrorCode::FailedPrecondition, .domain = ErrorDomain::IO, .detail = std::move(text), .detection = LFS_SOURCE_SITE_CURRENT()});
+        };
+#if LFS_HAS_CUDA
+        const auto device = cudaDecodeContext(frame);
+        if (!device)
+            return device.error();
+        const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
         if (frames->format != AV_PIX_FMT_CUDA || (frames->sw_format != AV_PIX_FMT_NV12 && frames->sw_format != AV_PIX_FMT_P010LE) ||
             frames->device_ctx->type != AV_HWDEVICE_TYPE_CUDA)
             return unavailable(std::format("CUDA JPEG handoff requires a decoded NV12/P010 CUDA frame (format={}, sw_format={}, device_type={})", static_cast<int>(frames->format), static_cast<int>(frames->sw_format), static_cast<int>(frames->device_ctx->type)));
         const bool p010 = frames->sw_format == AV_PIX_FMT_P010LE;
         const int bytes = p010 ? 2 : 1;
-        const auto* decoder = reinterpret_cast<const AVCUDADeviceContext*>(frames->device_ctx->hwctx);
-        if (!decoder->cuda_ctx || frame->width <= 0 || frame->height <= 0 ||
+        if (frame->width <= 0 || frame->height <= 0 ||
             !frame->data[0] || !frame->data[1] ||
             frame->linesize[0] < int64_t(frame->width) * bytes ||
             frame->linesize[1] < ((int64_t(frame->width) + 1) / 2) * 2 * bytes ||
             (p010 && ((frame->linesize[0] | frame->linesize[1]) & 1)))
-            return unavailable(std::format("CUDA video frame has invalid decoder plane storage (format={}, width={}, height={}, pitches=[{}, {}], planes_present=[{}, {}], context_present={})", frame->format, frame->width, frame->height, frame->linesize[0], frame->linesize[1], frame->data[0] != nullptr, frame->data[1] != nullptr, decoder->cuda_ctx != nullptr));
+            return unavailable(std::format("CUDA video frame has invalid decoder plane storage (format={}, width={}, height={}, pitches=[{}, {}], planes_present=[{}, {}])", frame->format, frame->width, frame->height, frame->linesize[0], frame->linesize[1], frame->data[0] != nullptr, frame->data[1] != nullptr));
         const auto resolved = cudaFrameColorMatrix(frame, fallback_matrix);
         if (!cudaFrameColorSupported(frame, fallback_matrix))
             return unavailable(std::format("CUDA JPEG color conversion does not support matrix/range [{}, {}]", static_cast<int>(frame->colorspace), static_cast<int>(frame->color_range)));
-        CudaVideoFrame view{{decoder->cuda_ctx, decoder->stream}, {frame->data[0], frame->data[1]}, {frame->linesize[0], frame->linesize[1]}, frame->color_range == AVCOL_RANGE_JPEG || (frame->color_range == AVCOL_RANGE_UNSPECIFIED && source_full_range)};
+        CudaVideoFrame view{*device, {frame->data[0], frame->data[1]}, {frame->linesize[0], frame->linesize[1]}, frame->color_range == AVCOL_RANGE_JPEG || (frame->color_range == AVCOL_RANGE_UNSPECIFIED && source_full_range)};
         // The host swscale path does not configure chroma position either.
         // Preserve its sampling policy regardless of the signalled location.
         const auto chroma = chromaMapping(ChromaLocation::Left, 1, 1);

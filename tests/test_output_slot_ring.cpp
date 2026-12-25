@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -281,6 +282,86 @@ TEST(SharedViewportGpuAssets, RemainAliveUntilLastPassReleasesOwnership) {
     EXPECT_TRUE(weak.expired());
 }
 
+TEST(OutputSlotRing, ClearLogicalInvokesPerSlotCallbackAndZerosColumn) {
+    OutputSlotRing ring;
+    const lfs::vis::RenderTargetId target{7}, other{8};
+    std::array<std::size_t, OutputSlotRing::kFrameRingSize> cells{};
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        cells[i] = ring.acquire(target);
+        ring.slotAt(target, cells[i]) = makeSlot(0x10 * (i + 1), i + 1);
+    }
+    ring.markLatest(target, cells.back());
+    const auto generation = ring.bumpGeneration(target);
+
+    // An unrelated target must survive.
+    const auto other_cell = ring.acquire(other);
+    ring.slotAt(other, other_cell) = makeSlot(0xAA);
+    ring.markLatest(other, other_cell);
+
+    std::vector<std::uint64_t> released_serials;
+    ring.clearLogical(target, [&](OutputImageSlot& slot) { released_serials.push_back(slot.color_pool_serial); });
+    EXPECT_EQ(released_serials, (std::vector<std::uint64_t>{0x10, 0x20, 0x30}));
+    for (const auto cell : cells) {
+        EXPECT_EQ(ring.slotAt(target, cell).image.image, VK_NULL_HANDLE);
+        EXPECT_EQ(ring.slotAt(target, cell).completion_value, 0u);
+        EXPECT_EQ(ring.slotAt(target, cell).color_pool_serial, 0u);
+    }
+    EXPECT_EQ(ring.latestRingSlot(target), cells.front());
+    EXPECT_EQ(ring.generation(target), 0u);
+    // Later generations stay above the ones before the clear, so a recycled VkImageView handle never
+    // matches a stale descriptor set.
+    EXPECT_GT(ring.bumpGeneration(target), generation);
+    EXPECT_EQ(ring.slotAt(other, other_cell).image.image, fakeImage(0xAA));
+    EXPECT_EQ(ring.latestRingSlot(other), other_cell);
+}
+
+TEST(OutputSlotRing, GenerationsRiseAcrossRingsAndResets) {
+    OutputSlotRing ring;
+    OutputSlotRing second_ring;
+    (void)ring.acquire({1});
+    (void)second_ring.acquire({1});
+    const auto before = ring.bumpGeneration({1});
+    const auto elsewhere = second_ring.bumpGeneration({1});
+    EXPECT_GT(elsewhere, before);
+    ring.reset();
+    EXPECT_EQ(ring.generation({1}), 0u);
+    (void)ring.acquire({1});
+    EXPECT_GT(ring.bumpGeneration({1}), elsewhere);
+}
+
+TEST(OutputSlotRing, GraphicsConsumersFollowEveryCell) {
+    OutputSlotRing ring;
+    // Every target has cells of its own, so the indices pass the three of the first target.
+    std::vector<std::size_t> cells;
+    for (std::uint32_t id = 1; id <= 4; ++id)
+        for (std::size_t i = 0; i < OutputSlotRing::kFrameRingSize; ++i)
+            cells.push_back(ring.acquire({id}));
+    cells.push_back(ring.acquireTransient([](auto) { return true; }));
+    for (const auto cell : cells) {
+        EXPECT_EQ(ring.graphicsConsumer(cell), 0u);
+        ring.noteGraphicsConsumer(cell, 100 + cell);
+    }
+    for (const auto cell : cells)
+        EXPECT_EQ(ring.graphicsConsumer(cell), 100 + cell);
+
+    // The newest frame counts, and the compute timeline of a cell is tracked apart from it.
+    ring.noteGraphicsConsumer(cells[5], 7);
+    EXPECT_EQ(ring.graphicsConsumer(cells[5]), 100 + cells[5]);
+    ring.publishCompletion(cells[5], 3);
+    ASSERT_TRUE(ring.waitUntilReusable(cells[5], "render", [](auto) { return true; }, [](auto) -> lfs::Status { return {}; }));
+    EXPECT_EQ(ring.ringCompletionValue(cells[5]), 0u);
+    EXPECT_EQ(ring.graphicsConsumer(cells[5]), 100 + cells[5]);
+
+    // A late frame may still sample the images of a released target.
+    EXPECT_TRUE(ring.releaseRenderTarget({2}, [](auto&) {}));
+    EXPECT_EQ(ring.graphicsConsumer(cells[4]), 100 + cells[4]);
+
+    ring.noteGraphicsConsumer(cells.size() + 10, 5); // no such cell
+    EXPECT_EQ(ring.graphicsConsumer(cells.size() + 10), 0u);
+    ring.reset();
+    EXPECT_EQ(ring.graphicsConsumer(cells[0]), 0u);
+}
+
 TEST(OutputSlotRing, LatestGenerationAndResetKeepTargetIdentity) {
     OutputSlotRing ring;
     const lfs::vis::RenderTargetId a{101}, b{99991};
@@ -290,10 +371,15 @@ TEST(OutputSlotRing, LatestGenerationAndResetKeepTargetIdentity) {
     ring.slotAt(b, other) = makeSlot(0x102);
     ring.markLatest(a, cell);
     EXPECT_EQ(ring.latestRingSlot(a), cell);
-    EXPECT_EQ(ring.bumpGeneration(a), 1u);
-    EXPECT_EQ(ring.bumpGeneration(a), 2u);
-    EXPECT_EQ(ring.bumpGeneration(b), 1u);
-    EXPECT_EQ(ring.generation(a), 2u);
+    EXPECT_EQ(ring.generation(a), 0u);
+    const auto first = ring.bumpGeneration(a);
+    const auto second = ring.bumpGeneration(a);
+    const auto neighbour = ring.bumpGeneration(b);
+    EXPECT_GT(first, 0u);
+    EXPECT_GT(second, first);
+    EXPECT_GT(neighbour, second);
+    EXPECT_EQ(ring.generation(a), second);
+    EXPECT_EQ(ring.generation(b), neighbour);
     EXPECT_EQ(ring.latestSlot(a).image.image, fakeImage(0x101));
     EXPECT_THROW((void)ring.slotAt(a, other), std::out_of_range);
     EXPECT_THROW((void)ring.acquire({}), std::invalid_argument);

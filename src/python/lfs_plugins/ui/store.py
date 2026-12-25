@@ -330,6 +330,7 @@ class RuntimeState:
         {"generation": 0, "view": 0, "scale_x": 0.35, "scale_y": 0.35},
     )
     viewport_toolbar_generation = StateSignal[int]("viewport_toolbar_generation", 0)
+    viewport_focus_generation = StateSignal[int]("viewport_focus_generation", 0)
 
     # Compatibility names from the old AppState surface.
     is_training = training_running

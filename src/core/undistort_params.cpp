@@ -15,6 +15,7 @@
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -28,6 +29,9 @@ namespace lfs::core {
         constexpr float PIXEL_CENTER_OFFSET = 0.5f;
         constexpr float COLMAP_MIN_SCALE = 0.2f;
         constexpr float COLMAP_MAX_SCALE = 2.0f;
+        // Keeps a compute grid of 16-pixel tiles within 65,535 groups per axis, tiled loop increments
+        // overflow-free, and crop scaling within int.
+        constexpr int MAX_UNDISTORT_EXTENT = 65535 * 16;
 
         // Host twin of the radial branch scan in undistort.cu. image_warp.slang takes the branch in
         // its camera block, and the crop gives border pixels without a ray the fold boundary.
@@ -164,12 +168,51 @@ namespace lfs::core {
             }
             if (scale[0] < COLMAP_MIN_SCALE || scale[1] < COLMAP_MIN_SCALE)
                 return false;
-            crop_width = std::max(1, static_cast<int>(params.src_width * scale[0]));
-            crop_height = std::max(1, static_cast<int>(params.src_height * scale[1]));
+            const double scaled_width = static_cast<double>(params.src_width) * static_cast<double>(scale[0]);
+            const double scaled_height = static_cast<double>(params.src_height) * static_cast<double>(scale[1]);
+            if (!std::isfinite(scaled_width) || !std::isfinite(scaled_height) ||
+                scaled_width > MAX_UNDISTORT_EXTENT || scaled_height > MAX_UNDISTORT_EXTENT)
+                return false;
+            crop_width = std::max(1, static_cast<int>(scaled_width));
+            crop_height = std::max(1, static_cast<int>(scaled_height));
             return true;
         }
 
     } // namespace
+
+    void detail::validate_undistort_lens(const UndistortParams& params) {
+        const auto finite_positive = [](const float value) { return value > 0.0f && std::isfinite(value); };
+        const auto usable_extent = [](const int value) { return value > 0 && value <= MAX_UNDISTORT_EXTENT; };
+        if (!finite_positive(params.src_fx) || !finite_positive(params.src_fy) ||
+            !finite_positive(params.dst_fx) || !finite_positive(params.dst_fy) ||
+            !std::isfinite(params.src_cx) || !std::isfinite(params.src_cy) ||
+            !std::isfinite(params.dst_cx) || !std::isfinite(params.dst_cy) ||
+            !usable_extent(params.src_width) || !usable_extent(params.src_height) ||
+            !usable_extent(params.dst_width) || !usable_extent(params.dst_height)) {
+            throw std::invalid_argument("Invalid undistortion lens calibration");
+        }
+    }
+
+    // Release builds drop the shape asserts, and the kernels hold at most four channels per pixel.
+    // Plane offsets are 64-bit; both grids must stay within a byte-addressable float allocation.
+    int detail::validated_undistort_channels(const Tensor& input, const UndistortParams& params,
+                                             const bool input_is_source) {
+        detail::validate_undistort_lens(params);
+        const size_t rank = input.is_valid() ? input.ndim() : 0;
+        const size_t channels = rank == 3 ? input.size(0) : 1;
+        const int width = input_is_source ? params.src_width : params.dst_width;
+        const int height = input_is_source ? params.src_height : params.dst_height;
+        constexpr size_t max_elements = static_cast<size_t>(PTRDIFF_MAX) / sizeof(float);
+        const auto fits = [&](const int w, const int h) {
+            return channels * static_cast<size_t>(w) <= max_elements / static_cast<size_t>(h);
+        };
+        if ((rank != 2 && rank != 3) || channels == 0 || channels > 4 ||
+            input.size(rank - 2) != static_cast<size_t>(height) ||
+            input.size(rank - 1) != static_cast<size_t>(width) ||
+            !fits(params.src_width, params.src_height) || !fits(params.dst_width, params.dst_height))
+            throw std::invalid_argument("Undistortion input does not match its calibration");
+        return static_cast<int>(channels);
+    }
 
     UndistortRadialBranch undistort_radial_branch(const UndistortParams& params) {
         return radial_branch(params);
@@ -204,47 +247,8 @@ namespace lfs::core {
         const auto rad_vec = coefficients(radial);
         const auto tan_vec = coefficients(tangential);
 
-        switch (model) {
-        case CameraModelType::PINHOLE: {
-            if (rad_vec.size() > 3 && rad_vec.size() != 6) {
-                throw std::invalid_argument(
-                    "Pinhole distortion requires at most three polynomial radial coefficients or six rational radial coefficients");
-            }
-            if (!tan_vec.empty() && tan_vec.size() != 2) {
-                throw std::invalid_argument(
-                    "Pinhole distortion supports exactly two tangential coefficients");
-            }
-            break;
-        }
-
-        case CameraModelType::FISHEYE:
-            if (rad_vec.size() > 4) {
-                throw std::invalid_argument(
-                    "Fisheye distortion supports at most four radial coefficients");
-            }
-            if (std::any_of(tan_vec.begin(), tan_vec.end(), [](const float value) {
-                    return value != 0.0f;
-                })) {
-                throw std::invalid_argument(
-                    "Fisheye distortion does not support tangential coefficients");
-            }
-            break;
-
-        case CameraModelType::THIN_PRISM_FISHEYE: {
-            if (rad_vec.size() > 4 || tan_vec.size() > 6) {
-                throw std::invalid_argument(
-                    "Thin prism fisheye distortion supports four radial and six tangential or prism coefficients");
-            }
-            break;
-        }
-
-        default:
-            if (!rad_vec.empty() || !tan_vec.empty()) {
-                throw std::invalid_argument(
-                    "Distortion coefficients are unsupported by this camera model");
-            }
-            break;
-        }
+        if (const char* error = undistortion_layout_error(model, rad_vec, tan_vec))
+            throw std::invalid_argument(error);
 
         params.num_distortion = packCameraDistortion(model, rad_vec, tan_vec, std::span(params.distortion));
 
@@ -267,6 +271,13 @@ namespace lfs::core {
         UndistortParams params = detail::initialize_undistort_params(
             fx, fy, cx, cy, width, height, radial, tangential, model);
 
+        if (width <= 0 || height <= 0 || width > MAX_UNDISTORT_EXTENT || height > MAX_UNDISTORT_EXTENT ||
+            !(fx > 0.0f && std::isfinite(fx)) || !(fy > 0.0f && std::isfinite(fy)) ||
+            !std::isfinite(cx) || !std::isfinite(cy)) {
+            params.crop_solve_failed = true;
+            return params;
+        }
+
         const bool distorted =
             model != CameraModelType::PINHOLE ||
             std::any_of(params.distortion, params.distortion + params.num_distortion,
@@ -277,8 +288,7 @@ namespace lfs::core {
 
         int crop_width = 0;
         int crop_height = 0;
-        if (width <= 0 || height <= 0 || fx <= 0.0f || fy <= 0.0f ||
-            !solve_undistort_crop(params, blank_pixels, crop_width, crop_height)) {
+        if (!solve_undistort_crop(params, blank_pixels, crop_width, crop_height)) {
             params.crop_solve_failed = true;
             return params;
         }
@@ -321,8 +331,10 @@ namespace lfs::core {
         const int actual_src_height,
         const int resize_factor,
         const int max_width) {
+        detail::validate_undistort_lens(params);
+        if (actual_src_width <= 0 || actual_src_height <= 0)
+            throw std::invalid_argument("Invalid undistortion source dimensions");
         const auto grid = compute_undistort_grid(params, resize_factor, max_width);
-        assert(actual_src_width > 0 && actual_src_height > 0);
         assert(grid.width > 0 && grid.height > 0);
         UndistortParams scaled = params;
         const float src_scale_x = static_cast<float>(actual_src_width) /

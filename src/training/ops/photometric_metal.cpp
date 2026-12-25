@@ -221,7 +221,6 @@ namespace lfs::training {
             // Outside the arena too: the CUDA arena leaves the raw-render gradient to add_raw_gradient.
             Tensor grad_raw;
             Tensor l1_grad, l1_loss, l1_partials;
-            Tensor error_ssim_map, error_cs_map;
             // Keeps the last allocating metric's tensors alive until the next call.
             std::vector<Tensor> metric_keep;
         };
@@ -653,20 +652,16 @@ namespace lfs::training {
 
         void photo_error_map(PhotoSaved& saved, const Tensor& predicted, const Tensor& target, Tensor& error,
                              const bool contrast_structure_only) {
-            auto& state = state_of(saved);
+            (void)state_of(saved);
             const Images images = prepare(predicted, {}, target, {});
             LFS_ASSERT_MSG(images.n == 1, std::format("SSIM error maps require a single-image batch (shape={})",
                                                       images.prediction.shape().str()));
-            if (!state.error_ssim_map.is_valid() || state.error_ssim_map.shape() != images.prediction.shape()) {
-                state.error_ssim_map = Tensor::empty(images.prediction.shape(), Device::GPU);
-                state.error_cs_map = Tensor::empty(images.prediction.shape(), Device::GPU);
-            }
             const size_t h = static_cast<size_t>(images.h), w = static_cast<size_t>(images.w);
             if (!error.is_valid() || error.device() != Device::GPU || error.dtype() != DataType::Float32 ||
                 !error.is_contiguous() || error.ndim() != 2 || error.shape()[0] != h || error.shape()[1] != w)
                 error = Tensor::empty({h, w}, Device::GPU);
-            ssim_forward(images, {.ssim_map = state.error_ssim_map, .cs_map = state.error_cs_map, .error = error},
-                         kLossNone, false, 1.f, false, contrast_structure_only);
+            // The kernel writes the error itself, so no per-channel map is kept.
+            ssim_forward(images, {.error = error}, kLossNone, false, 1.f, false, contrast_structure_only);
         }
 
         void photo_map_to_error(const Tensor& map, Tensor& error) {
@@ -687,24 +682,12 @@ namespace lfs::training {
             mk::launch_items("photo_map_to_error", params, {&map, &error}, h * w);
         }
 
-        size_t reserved_bytes(const Tensor& tensor) {
-            if (!tensor.is_valid())
-                return 0;
-            if (tensor.capacity() == 0 || tensor.ndim() == 0)
-                return tensor.bytes();
-            size_t row = 1;
-            for (size_t dim = 1; dim < tensor.ndim(); ++dim)
-                row *= tensor.shape()[dim];
-            return tensor.capacity() * row * core::dtype_size(tensor.dtype());
-        }
-
         lfs::gpu_ops::PhotoWorkspaceBytes photo_workspace_bytes(const PhotoSaved& saved) {
             const auto* state = static_cast<const MetalPhotoState*>(saved.backend.get());
             if (!state)
                 return {};
             return {.required = state->arena.required() + state->blur.required(),
-                    .allocated = state->arena.capacity + state->blur.capacity,
-                    .error_map = reserved_bytes(state->error_ssim_map)};
+                    .allocated = state->arena.capacity + state->blur.capacity};
         }
 
         void photo_shrink_to_required(PhotoSaved& saved) {

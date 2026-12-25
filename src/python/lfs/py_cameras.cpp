@@ -71,9 +71,11 @@ namespace {
                 {.resize_factor = params.resize_factor,
                  .max_width = params.max_width,
                  .cuda_stream = params.stream,
+                 .undistort = params.undistort,
                  .output_uint8 = params.output_uint8,
                  .skip_blob_cache = params.skip_blob_cache,
-                 .mask_grayscale = params.mask_grayscale});
+                 .mask_grayscale = params.mask_grayscale,
+                 .input_lut = params.input_lut});
         });
     }
 

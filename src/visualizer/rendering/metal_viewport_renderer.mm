@@ -13,6 +13,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "metal_frame_budget.hpp"
 #include "metal_rad_pager.hpp"
+#include "rendering/selection_ops.hpp"
 #include "point_cloud_renderer.hpp"
 #include "generic_readback_ticket_ring.hpp"
 #include "rendering/coordinate_conventions.hpp"
@@ -258,6 +259,8 @@ namespace lfs::vis {
             float lod_feedback = 1;
             uint32_t publication_count = 0;
             bool points = false;
+            // Depth is signed: only the empty-pixel value marks the background.
+            bool orthographic = false;
             // Host copies of the tensor results, read after completion: the
             // RasterStatus, and the LOD cut's counts (selected, overflow,
             // threshold) and chunk touches. Tensor storage may be device-only.
@@ -850,6 +853,44 @@ namespace lfs::vis {
             const core::GpuBackendScope scope(*backend);
             if (!frameFitsWorkingSet(i.reader.device().currentAllocatedSize, n, i.reader.device().recommendedMaxWorkingSetSize))
                 throw core::MemoryAllocationError({.domain = core::MemoryDomain::MetalDevice, .requested_bytes = n, .label = "viewer.selection.result", .operation = "viewer.buffer.allocate"});
+            // Rows the filters rule out join the deleted rows, so a ring pick passes
+            // through them to an eligible ring behind.
+            core::Tensor excluded;
+            if (request.eligibility_mask || request.view_volume) {
+                auto eligible = core::Tensor::ones({n}, core::Device::GPU, core::DataType::Bool);
+                if (const auto* const mask = request.eligibility_mask) {
+                    if (!mask->is_valid() || mask->numel() != n)
+                        throw std::invalid_argument(std::format("Selection eligibility mask has {} entries, expected {}", mask->is_valid() ? mask->numel() : 0, n));
+                    eligible = mask->to(core::Device::GPU).reshape({static_cast<int>(n)}).ne(0.0f);
+                }
+                if (request.view_volume) {
+                    const auto& volume = *request.view_volume;
+                    const float* const values = glm::value_ptr(volume.transform);
+                    const auto to_box = core::Tensor::from_vector(std::vector<float>(values, values + 16), {4, 4}, core::Device::GPU);
+                    const auto lower = core::Tensor::from_vector({volume.min.x, volume.min.y, volume.min.z}, {3}, core::Device::GPU);
+                    const auto upper = core::Tensor::from_vector({volume.max.x, volume.max.y, volume.max.z}, {3}, core::Device::GPU);
+                    core::Tensor object_rows;
+                    if (request.scene.model_transforms && !request.scene.model_transforms->empty()) {
+                        std::vector<float> rows;
+                        rows.reserve(request.scene.model_transforms->size() * 16);
+                        for (const auto& transform : *request.scene.model_transforms)
+                            for (int row = 0; row < 4; ++row)
+                                for (int column = 0; column < 4; ++column)
+                                    rows.push_back(transform[column][row]);
+                        object_rows = core::Tensor::from_vector(rows, {request.scene.model_transforms->size(), 4, 4}, core::Device::GPU);
+                    }
+                    const auto* const row_objects = request.scene.transform_indices.get();
+                    if (!rendering::filter_selection_by_crop(eligible, *tensors[0], &to_box, &lower, &upper, false,
+                                                             nullptr, nullptr, false,
+                                                             object_rows.is_valid() ? &object_rows : nullptr,
+                                                             row_objects && row_objects->is_valid() ? row_objects : nullptr))
+                        throw std::invalid_argument(std::format("Selection view volume does not match the splats (splats={}, centers={})", n, tensors[0]->size(0)));
+                }
+                excluded = eligible.logical_not();
+                if (const auto* const deleted = tensors[4]; deleted->is_valid() && deleted->numel() == n)
+                    excluded = excluded.logical_or(deleted->ne(0.0f));
+                tensors[4] = &excluded;
+            }
             auto output = core::Tensor::empty({n}, core::Device::GPU, core::DataType::Bool);
             rendering::SplatSelectionParameters parameters;
             auto view = glm::mat4(glm::transpose(rendering::dataCameraToWorldFromVisualizerRotation(request.frame_view.rotation)));
@@ -960,6 +1001,7 @@ namespace lfs::vis {
             rendering::ViewportRenderRequest request;
             request.frame_view.size = r.size;
             auto& f = i.acquire(slot, request, uint32_t(r.positions->size(0)), true);
+            f.orthographic = r.orthographic;
             const auto valid = [](const core::Tensor* t) { return t && t->is_valid(); };
             const size_t nodes = r.model_transforms ? r.model_transforms->size() : 0;
             if (nodes > std::numeric_limits<uint32_t>::max())
@@ -982,7 +1024,7 @@ namespace lfs::vis {
             store(p.view, r.view);
             store(p.crop_to_local, glm::mat4(1));
             p.voxel_focal_ortho = {r.voxel_size * r.scaling_modifier, r.focal_y,
-                                   float(r.size.y) / std::max(r.ortho_scale, 1e-5f), float(r.depth_view)};
+                                   std::max(r.ortho_scale, 1e-5f), float(r.depth_view)};
             p.counts = {uint32_t(nodes), 0, flags, 511};
 #ifdef LFS_GRAPHICS_VULKAN
             VkPhysicalDeviceProperties properties{};
@@ -1004,6 +1046,13 @@ namespace lfs::vis {
                 p.counts[2] |= 4097u | (r.crop_polygon->inverse ? 2u : 0u) | (r.crop_polygon->desaturate ? 4u : 0u);
                 store(p.crop_to_local, r.crop_polygon->to_local);
                 p.crop_min = {r.crop_polygon->half_depth, float(r.crop_polygon->vertices.size()), 0, 0};
+            }
+            if (r.view_volume && r.view_volume->window) {
+                const auto& volume = *r.view_volume;
+                const auto& window = *volume.window;
+                p.counts[2] |= 65536u | (volume.cull_outside ? 131072u : 0u);
+                p.view_window = {window.scale_x, window.scale_y, window.offset_x * (1.0f - window.scale_x), window.offset_y * (1.0f - window.scale_y)};
+                p.view_depth_range = {-volume.max.z, -volume.min.z, 0, 0};
             }
             p.crop_min[3] = r.depth_view_min;
             p.crop_max[3] = r.depth_view_max;
@@ -1216,6 +1265,7 @@ namespace lfs::vis {
                 i.projector_backend = *backend;
             }
             auto& f = i.acquire(slot, request, draw_count);
+            f.orthographic = request.frame_view.orthographic && !request.equirectangular;
             f.gpu_lod_active = gpu_lod;
             f.rad_bootstrap = pager && !gpu_lod;
             f.rad_signature = pager ? pager->signature() : 0;
@@ -1932,7 +1982,7 @@ namespace lfs::vis {
             return {};
         } catch (const std::exception& e) { return lfs::Status::failure(nativeError(e)); }
     }
-    lfs::Result<float> MetalViewportRenderer::readDepth(const SceneRenderer::DepthSampleRequest& r) const {
+    lfs::Result<rendering::DepthSample> MetalViewportRenderer::readDepth(const SceneRenderer::DepthSampleRequest& r) const {
         try {
             std::lock_guard lock(impl_->readback_mutex);
             auto f = impl_->latestFrame(r.target);
@@ -1942,10 +1992,9 @@ namespace lfs::vis {
             if (r.source_size.x > 0 && r.source_size.y > 0)
                 p = glm::clamp(glm::ivec2(glm::round((glm::vec2(p) + .5f) * glm::vec2(f->size) / glm::vec2(r.source_size) - .5f)), glm::ivec2(0), f->size - 1);
             if (p.x < 0 || p.y < 0 || p.x >= f->size.x || p.y >= f->size.y)
-                return -1.f;
+                return rendering::DepthSample::unavailable();
             auto buffer = impl_->readTexture(*f, f->depth, 4, p);
-            const float value = static_cast<const float*>(buffer.contents)[0];
-            return value > 0 && value < 1e9f ? value : -1.f;
+            return rendering::DepthSample::fromViewDepth(static_cast<const float*>(buffer.contents)[0], f->orthographic);
         } catch (const std::exception& e) { return nativeError(e); }
     }
 } // namespace lfs::vis

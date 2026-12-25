@@ -450,6 +450,8 @@ namespace {
                 expected[i].packed = Codes(16, host<uint8_t>(tensors[i][1]));
                 expected[i].bounds = host<float>(tensors[i][2]);
             }
+            for (size_t i = 0; i < attrs.size(); ++i)
+                tensors[i][3].copy_from(gpu_f(expected[i].gradient)); // the step may clear it
             adam->step_batch(steps, masks, hyper, modifiers);
             for (size_t i = 0; i < attrs.size(); ++i) {
                 HostStep& s = expected[i];
@@ -494,7 +496,6 @@ namespace {
         Tensor bounds = Tensor::zeros({joint::n_bounds_for_prims(n), 4}, Device::GPU);
         HostSh s;
         s.gradient = pattern(floats, 1e-3f, 41);
-        const Tensor gradient = gpu_f(s.gradient);
         for (int iteration = 0; iteration < 2; ++iteration) {
             s.bounds = host<float>(bounds);
             s.packed = Codes(8, host<uint8_t>(packed));
@@ -504,6 +505,7 @@ namespace {
             } else {
                 s.parameter = host<float>(parameter);
             }
+            const Tensor gradient = gpu_f(s.gradient); // the step may clear it
             adam.step_sh(parameter, packed, bounds, value_bounds, gradient, masks, hyper, modifiers, params);
             host_step_sh(s, hm, hyper, modifiers, params);
             const std::string name = "iteration " + std::to_string(iteration);

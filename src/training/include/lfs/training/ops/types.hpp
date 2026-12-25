@@ -5,6 +5,7 @@
 
 #include "core/tensor.hpp"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -43,5 +44,15 @@ namespace lfs::gpu_ops {
     enum class ShStorage { Float32,
                            IeeeFloat16,
                            Q16 };
+
+    // Lazy Adam: a row without a gradient is left alone and catches up in closed form when it next
+    // contributes, or when the caller settles all rows before the whole model is read.
+    // last_step is UInt8 [rows, 2], one 16-bit little-endian tag per row: the step the row was last brought up
+    // to, 0 for a row that never stepped and 1 + (step - 1) % 65535 for step >= 1. A row that waited more than
+    // 4096 steps counts as 4096. Invalid: dense step, every row on every step.
+    struct LazyRows {
+        Tensor last_step;
+        std::uint32_t current_step = 0;
+    };
 
 } // namespace lfs::gpu_ops

@@ -30,6 +30,8 @@ namespace lfs::core::nn::models {
         Tensor low_res_logits; // [num_masks, 256, 256] fp32; unclamped for RawLowResolution
         Tensor object_pointer; // video tracking only
         Tensor object_score_logits;
+        std::optional<float> iou_value;
+        std::optional<float> object_score_value;
     };
 
     struct Sam2PointPrompt {
@@ -129,35 +131,38 @@ namespace lfs::core::nn::models {
         Tensor lin(const Tensor& x, std::string_view weight, std::string_view bias,
                    Activation activation = Activation::None, const Tensor* residual = nullptr);
         Tensor pool_bhwc(const Tensor& x);
+        Tensor lin_conv1x1(const Tensor& bhwc, std::string_view weight, std::string_view bias);
         Tensor hiera_block(const Tensor& x, int index);
         Tensor hiera_pos_embed(int token_h, int token_w, cudaStream_t stream);
         Tensor two_way_attn(const Tensor& q, const Tensor& k, const Tensor& v,
-                            std::string_view prefix);
+                            std::string_view prefix, const Tensor* residual = nullptr);
         std::pair<Tensor, Tensor> two_way_block(const Tensor& queries, const Tensor& keys,
                                                 const Tensor& query_pe, const Tensor& key_pe,
                                                 int layer);
         std::pair<Tensor, Tensor> two_way_transformer(const Tensor& image, const Tensor& image_pe,
                                                       const Tensor& tokens);
         Tensor mlp(const Tensor& x, std::string_view prefix, int n_layers, Activation hidden_act,
-                   bool sigmoid_out);
+                   bool sigmoid_out, const Tensor* residual = nullptr);
         Tensor encode_points(const std::vector<Sam2PointPrompt>& points,
                              const std::optional<std::array<float, 4>>& box);
         Tensor ensure_workspace(std::size_t bytes, const Tensor& like);
         void capture_tap(Tensor& slot, const Tensor& src);
 
         struct VideoMemory {
-            Tensor features;
+            Tensor features; // [1, 4096, 64] sequence layout
             Tensor pointer;
             bool reliable = true;
         };
         std::vector<int> reliable_memories(int frame_index) const;
-        int choose_video_candidate(const Tensor& low_res, const std::vector<float>& iou);
+        int choose_video_candidate(const float* areas, const float* iou, int num_candidates);
         Tensor video_memory_attention(int frame_index);
         Tensor video_memory_encoder(const Tensor& high_res_mask, bool binary, bool object_present);
         Tensor video_attention(const Tensor& query, const Tensor& key, const Tensor& value,
-                               std::string_view prefix, int pointer_tokens);
+                               std::string_view prefix, int pointer_tokens,
+                               const Tensor* residual = nullptr);
         Sam2Prediction video_output(Tensor low_res, Tensor pointer, Tensor object_score,
-                                    Tensor iou);
+                                    Tensor iou, std::optional<float> iou_value = std::nullopt,
+                                    std::optional<float> object_score_value = std::nullopt);
         std::map<int, VideoMemory> video_bank_;
         int video_seed_ = -1, video_last_ = -1, video_frame_count_ = 0;
         bool video_reverse_ = false;
@@ -167,8 +172,9 @@ namespace lfs::core::nn::models {
         Tensor raw_image_embed_;
         Tensor video_image_position_;
         Tensor video_memory_position_;
+        Tensor video_layer_hold_;
         std::unordered_map<std::string, Tensor> weights_;
-        std::unordered_map<std::string, Tensor> encoder_weights_; // image_encoder.* in encoder_compute_, when it differs
+        std::unordered_map<std::string, Tensor> encoder_weights_; // encoder + conv_s0/s1 in encoder_compute_, when it differs
         bool encoding_ = false;
         Tensor workspace_;
         Tensor image_embed_hold_;
@@ -177,6 +183,13 @@ namespace lfs::core::nn::models {
         Tensor token_hold_;
         std::array<Tensor, 4> stage_hold_{};
         Tensor dense_pe_;
+        Tensor dense_pe_seq_;
+        Tensor video_sparse_;
+        Tensor base_tokens_;
+        Tensor no_mask_dense_;
+        Tensor host_scalars_;
+        Tensor dev_areas_;
+        Tensor dev_select_idx_;
         Tensor pos_embed_;
         int pos_embed_h_ = 0;
         int pos_embed_w_ = 0;
@@ -185,6 +198,7 @@ namespace lfs::core::nn::models {
         Sam2Taps encoder_taps_;
         bool encoder_taps_valid_ = false;
         ActivationArena arena_;
+        cudaStream_t image_stream_ = nullptr;
         bool weights_on_stream_ = false;
         bool mempool_trimmed_ = false;
         bool image_set_ = false;

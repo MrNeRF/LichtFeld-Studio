@@ -2,7 +2,10 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#define FASTLFS_BACKWARD_SPLIT_TU
+#define FASTLFS_DEFINE_ZCONC_KERNEL
 #include "backward.h"
+#include "backward_detail.h"
 #include "buffer_utils.h"
 #include "core/cuda_error.hpp"
 #include "forward.h"
@@ -10,11 +13,9 @@
 #include "kernels_backward.cuh"
 #include "rasterization_config.h"
 #include "utils.h"
+#include <algorithm>
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <functional>
+#include <mutex>
 
 namespace {
     std::atomic_bool g_force_generic_preprocess_for_testing{false};
@@ -28,7 +29,7 @@ bool fast_lfs::rasterization::force_generic_preprocess_for_testing() noexcept {
     return g_force_generic_preprocess_for_testing.load(std::memory_order_relaxed);
 }
 
-void fast_lfs::rasterization::backward(
+bool fast_lfs::rasterization::backward(
     const float* densification_error_map,
     const float* grad_image,
     const BackgroundAlphaGradient& background_grad,
@@ -43,19 +44,28 @@ void fast_lfs::rasterization::backward(
     const float4* sh_coefficients_rest,
     const float4* w2c,
     const float3* cam_position,
+    const float3* depth_planes,
     const float3* primitive_normals,
     char* per_primitive_buffers_blob,
     char* per_tile_buffers_blob,
     const uint* sorted_primitive_indices,
+    const bool sorted_indices_are_work_indices,
     const unsigned char* contributor_masks,
     const uint* contributor_positions,
-    uint* primitive_touched,
+    std::uint8_t* primitive_touched,
     const uint* primitive_work_indices,
-    float* grad_opacity_helper,
-    float3* grad_color_helper,
-    float2* grad_mean2d_helper,
-    float3* grad_conic_helper,
+    const uint* visible_indices,
+    const std::uint8_t* active_block_flag,
+    const uint* active_block_ids,
+    const int n_active_blocks,
+    char* sparse_rebound_blob,
+    const bool rebound_already_cleared,
+    GradGeom* grad_geom_helper,
+    GradColor* grad_color_helper,
     float* grad_depth_helper,
+    float* grad_edge_helper,
+    float3* grad_color_mean_helper,
+    float3* grad_depth_plane_helper,
     float3* grad_normal_helper,
     float4* grad_w2c,
     float3* grad_cam_position,
@@ -64,6 +74,7 @@ void fast_lfs::rasterization::backward(
     const int n_primitives,
     const int n_instances,
     const int n_visible,
+    const int visible_capacity,
     const int active_sh_bases,
     const int sh_layout_bases,
     const int width,
@@ -84,7 +95,10 @@ void fast_lfs::rasterization::backward(
     const float* edge_weight_map,
     float* edge_score_out,
     cudaStream_t stream,
-    const ColorVarianceLoss& color_variance) {
+    const ColorVarianceLoss& color_variance,
+    const DepthCoherenceLoss& depth_coherence,
+    const bool surface_depth,
+    const NativeLens& lens) {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
     const int n_tiles = checked_to_int(n_tiles_u64, "n_tiles exceeds int range");
@@ -92,186 +106,354 @@ void fast_lfs::rasterization::backward(
 
     // These blobs are from the arena and are guaranteed to be valid
     PerPrimitiveBuffers per_primitive_buffers =
-        PerPrimitiveBuffers::from_persistent_blob(per_primitive_buffers_blob, n_visible);
+        PerPrimitiveBuffers::from_persistent_blob(
+            per_primitive_buffers_blob,
+            visible_capacity > 0 ? visible_capacity : std::max(n_visible, 1));
+    per_primitive_buffers.depth_planes = const_cast<float3*>(depth_planes);
     PerTileBuffers per_tile_buffers = PerTileBuffers::from_blob(per_tile_buffers_blob, n_tiles);
     auto* fastgs_status = per_primitive_buffers.forward_status;
 
-    if (n_instances > 0) {
-        // The warp cull mode is a test hook (production: on), read at launch so
-        // tests can set it after forward returns.
-        const int warp_cull_mode = warp_cull_mode_for_testing();
+    const int warp_cull_mode = warp_cull_mode_for_testing();
+    const DensificationType effective_blend_dens_type =
+        (warp_cull_mode == 2) ? DensificationType::None
+        : (densification_weight != nullptr && densification_error != nullptr &&
+           (densification_type == DensificationType::MRNF || densification_error_map != nullptr))
+            ? DensificationType::MRNF
+        : (densification_error != nullptr && densification_error_map != nullptr)
+            ? DensificationType::MCMC
+            : DensificationType::None;
+    const bool record_blend_peak =
+        fused_adam.blend_peak != nullptr ||
+        (fused_adam.mrnf_fold.n_primitives != 0u &&
+         fused_adam.mrnf_fold.step_peak != nullptr &&
+         fused_adam.mrnf_fold.peak != nullptr &&
+         fused_adam.mrnf_fold.renders != nullptr);
+    const bool record_edge_score = (edge_weight_map != nullptr && edge_score_out != nullptr);
+    const bool depth_coherence_active =
+        ((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+         (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
+         (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
+         (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr));
 
-        auto launch_blend_backward_typed =
-            [&]<DensificationType DENS_TYPE, bool NORMAL_CHANNEL, bool BLEND_PEAK, int WARP_CULL_MODE, bool COLOR_VARIANCE, bool IMPACT_SCORE>() {
-                kernels::backward::blend_backward_cu<DENS_TYPE, NORMAL_CHANNEL, BLEND_PEAK, WARP_CULL_MODE, COLOR_VARIANCE, IMPACT_SCORE>
-                    <<<n_tiles, config::block_size_blend_backward, 0, stream>>>(
-                        per_tile_buffers.instance_ranges,
-                        sorted_primitive_indices,
-                        contributor_masks,
-                        contributor_positions,
-                        primitive_work_indices,
-                        per_primitive_buffers.projected,
-                        per_primitive_buffers.depths,
-                        primitive_normals,
-                        grad_image,
-                        background_grad,
-                        grad_depth,
-                        grad_normal,
-                        image,
-                        per_tile_buffers.n_contributions,
-                        per_tile_buffers.final_transmittance,
-                        grad_mean2d_helper,
-                        grad_conic_helper,
-                        grad_depth_helper,
-                        grad_normal_helper,
-                        grad_opacity_helper,
-                        grad_color_helper,
-                        densification_weight,
-                        densification_error,
-                        densification_error_map,
-                        edge_weight_map,
-                        edge_score_out,
-                        fused_adam.blend_peak,
-                        fused_adam.impact_sum,
-                        fused_adam.impact_peak,
-                        primitive_touched,
-                        fastgs_status,
-                        static_cast<uint>(n_instances),
-                        n_primitives,
-                        static_cast<uint>(n_visible),
-                        width,
-                        height,
-                        grid.x,
-                        color_variance);
-                LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.blend_backward");
-            };
-        // The peak blend weight is compiled in only for strategies that ask for it.
-        auto launch_features = [&]<DensificationType DENS_TYPE, bool NORMAL_CHANNEL, int WARP_CULL_MODE, bool IMPACT_SCORE>() {
-            const bool blend_peak = fused_adam.blend_peak != nullptr;
-            if (blend_peak && color_variance.weight > 0.0f)
-                launch_blend_backward_typed.template operator()<DENS_TYPE, NORMAL_CHANNEL, true, WARP_CULL_MODE, true, IMPACT_SCORE>();
-            else if (blend_peak)
-                launch_blend_backward_typed.template operator()<DENS_TYPE, NORMAL_CHANNEL, true, WARP_CULL_MODE, false, IMPACT_SCORE>();
-            else if (color_variance.weight > 0.0f)
-                launch_blend_backward_typed.template operator()<DENS_TYPE, NORMAL_CHANNEL, false, WARP_CULL_MODE, true, IMPACT_SCORE>();
-            else
-                launch_blend_backward_typed.template operator()<DENS_TYPE, NORMAL_CHANNEL, false, WARP_CULL_MODE, false, IMPACT_SCORE>();
-        };
-        auto launch_blend = [&]<DensificationType DENS_TYPE, bool NORMAL_CHANNEL, int WARP_CULL_MODE>() {
-            if (fused_adam.impact_sum)
-                launch_features.template operator()<DENS_TYPE, NORMAL_CHANNEL, WARP_CULL_MODE, true>();
-            else
-                launch_features.template operator()<DENS_TYPE, NORMAL_CHANNEL, WARP_CULL_MODE, false>();
-        };
-        auto launch_production = [&]<DensificationType DENS_TYPE>() {
-            if (grad_normal != nullptr && grad_normal_helper != nullptr)
-                launch_blend.template operator()<DENS_TYPE, true, 0>();
-            else
-                launch_blend.template operator()<DENS_TYPE, false, 0>();
-        };
-        if (warp_cull_mode == 1) {
-            launch_blend.template operator()<DensificationType::None, false, 1>();
-        } else if (warp_cull_mode == 2) {
-            launch_blend.template operator()<DensificationType::None, false, 2>();
-        } else if (densification_weight != nullptr && densification_error != nullptr &&
-                   (densification_type == DensificationType::MRNF || densification_error_map != nullptr)) {
-            // Both rows: the MRNF variant sums the weight and the (map-weighted) error.
-            launch_production.template operator()<DensificationType::MRNF>();
-        } else if (densification_error != nullptr && densification_error_map != nullptr) {
-            // The error row alone.
-            launch_production.template operator()<DensificationType::MCMC>();
-        } else {
-            launch_production.template operator()<DensificationType::None>();
-        }
+    if (n_instances > 0) {
+        const bool zconc_fused = detail::launch_blend_backward({
+            .per_primitive_buffers = per_primitive_buffers,
+            .per_tile_buffers = per_tile_buffers,
+            .sorted_primitive_indices = sorted_primitive_indices,
+            .sorted_indices_are_work_indices = sorted_indices_are_work_indices,
+            .contributor_masks = contributor_masks,
+            .contributor_positions = contributor_positions,
+            .primitive_work_indices = primitive_work_indices,
+            .visible_indices = visible_indices,
+            .primitive_normals = primitive_normals,
+            .grad_image = grad_image,
+            .background_grad = background_grad,
+            .grad_depth = grad_depth,
+            .grad_normal = grad_normal,
+            .image = image,
+            .alpha = alpha,
+            .grad_geom_helper = grad_geom_helper,
+            .grad_color_helper = grad_color_helper,
+            .grad_depth_helper = depth_coherence_active ? grad_depth_helper : nullptr,
+            .grad_edge_helper = grad_edge_helper,
+            .grad_depth_plane_helper = grad_depth_plane_helper,
+            .grad_normal_helper = grad_normal_helper,
+            .densification_error_map = densification_error_map,
+            .edge_weight_map = edge_weight_map,
+            .record_blend_peak = record_blend_peak,
+            .record_edge_score = record_edge_score,
+            .impact_sum = fused_adam.impact_sum,
+            .impact_peak = fused_adam.impact_peak,
+            .primitive_touched = primitive_touched,
+            .fastgs_status = fastgs_status,
+            .n_tiles = n_tiles,
+            .n_instances = n_instances,
+            .n_primitives = n_primitives,
+            .n_visible = n_visible,
+            .width = width,
+            .height = height,
+            .grid_x = grid.x,
+            .color_variance = color_variance,
+            .depth_coherence = depth_coherence,
+            .value_only_geometry_grad = fused_adam.value_only_geometry_grad,
+            .effective_densification_type = effective_blend_dens_type,
+            .warp_cull_mode = warp_cull_mode,
+            .stream = stream,
+        });
+
         check_cuda_with_fastgs_status(cudaGetLastError(), "blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
         sync_fastgs_phase_if_requested("blend_backward", fastgs_status, "blend_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
+
+        if (depth_coherence_active && !zconc_fused && grad_geom_helper != nullptr && alpha != nullptr) {
+            static std::once_flag zconc_carveout_once;
+            std::call_once(zconc_carveout_once, [] {
+                LFS_FASTGS_CUDA_CALL(
+                    cudaFuncSetAttribute(
+                        kernels::backward::zconc_backward_cu,
+                        cudaFuncAttributePreferredSharedMemoryCarveout,
+                        50),
+                    "cudaFuncSetAttribute(zconc_backward_cu)");
+            });
+            kernels::backward::zconc_backward_cu<<<static_cast<uint>(n_tiles) * 4u, 64u, 0, stream>>>(
+                per_tile_buffers.instance_ranges,
+                (n_tiles >= kMinTileLptTiles) ? per_tile_buffers.tile_order : nullptr,
+                sorted_primitive_indices,
+                contributor_masks,
+                sorted_indices_are_work_indices ? nullptr : primitive_work_indices,
+                visible_indices,
+                per_primitive_buffers.projected_geometry,
+                per_primitive_buffers.projected_attrs,
+                depth_coherence.depth_map,
+                alpha,
+                depth_coherence.lidar_depth_map,
+                depth_coherence.lidar_los_block_mask,
+                depth_coherence.lidar_solid_depth_map,
+                depth_coherence.lidar_band_depth_map,
+                depth_coherence.valid_pixel_mask,
+                depth_coherence.lidar_solid_band_mask,
+                depth_coherence.lidar_solid_band_mask_n,
+                means,
+                depth_coherence.sky_carve_cap_center,
+                depth_coherence.sky_carve_cap_radius,
+                depth_coherence.sfm_sky_vote_fg,
+                depth_coherence.sfm_sky_vote_sky,
+                depth_coherence.sfm_sky_vote_n,
+                grad_geom_helper,
+                grad_depth_helper,
+                primitive_touched,
+                depth_coherence.weight,
+                depth_coherence.lidar_los_weight,
+                depth_coherence.lidar_solid_weight,
+                depth_coherence.lidar_band_weight,
+                depth_coherence.lidar_band_conic_scale,
+                depth_coherence.lidar_depth_is_radial,
+                depth_coherence.lidar_ray_fx,
+                depth_coherence.lidar_ray_fy,
+                depth_coherence.lidar_ray_cx,
+                depth_coherence.lidar_ray_cy,
+                static_cast<uint>(width),
+                static_cast<uint>(height),
+                grid.x);
+            LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.zconc_backward");
+        }
     }
 
-    // Backward preprocess — runs UNCONDITIONALLY now (handles both visible primitives'
-    // backward + Adam, and invisible primitives' Adam-only momentum decay via the
-    // vksplat-style fold). Replaces the previous adam_step_invisible launches.
+    // Backward preprocess over all primitives: visible rows get their backward and
+    // Adam step, invisible rows the Adam-only momentum decay. The sparse path splits
+    // this into SH-rest, visible geometry and invisible geometry launches; otherwise
+    // one full-N preprocess_backward_cu handles both.
     const float w_f = static_cast<float>(width);
     const float h_f = static_cast<float>(height);
+    const float inv_hw = (w_f > 0.0f && h_f > 0.0f) ? (1.0f / (w_f * h_f)) : 0.0f;
+    const float* mrnf_vis_weight = (densification_type == DensificationType::MRNF) ? densification_weight : nullptr;
+    fused_adam.vis_weight = mrnf_vis_weight;
+    fused_adam.inv_hw = inv_hw;
     float clip_left, clip_right, clip_top, clip_bottom;
     ewa_clip_bounds(w_f, h_f, fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom);
     if (n_primitives > 0) {
-        auto launch_preprocess_backward = [&]<bool MIP_FILTER, int ACTIVE_SH_BASES, bool DISABLED_FEATURES, bool CAMERA_GRAD>() {
-            kernels::backward::preprocess_backward_cu<MIP_FILTER, ACTIVE_SH_BASES, DISABLED_FEATURES, CAMERA_GRAD><<<div_round_up(n_primitives, config::block_size_preprocess_backward), config::block_size_preprocess_backward, 0, stream>>>(
-                means,
-                scales_raw,
-                rotations_raw,
-                sh_coefficients_rest,
-                w2c,
-                cam_position,
-                raw_opacities,
-                primitive_work_indices,
-                primitive_touched,
-                per_primitive_buffers.projected,
-                grad_mean2d_helper,
-                grad_conic_helper,
-                grad_depth_helper,
-                (grad_normal != nullptr) ? grad_normal_helper : nullptr,
-                grad_opacity_helper,
-                grad_color_helper,
-                grad_w2c,
-                grad_cam_position,
-                (densification_error_map == nullptr && densification_type == DensificationType::None) ? densification_weight : nullptr,
-                (densification_error_map == nullptr && densification_type == DensificationType::None) ? densification_error : nullptr,
-                n_primitives,
-                w_f,
-                h_f,
-                fx,
-                fy,
-                cx,
-                cy,
-                clip_left,
-                clip_right,
-                clip_top,
-                clip_bottom,
-                dilation_scale,
-                sh_layout_slots,
-                fused_adam,
-                shN_value_bounds,
-                shN_value_n_cells,
-                shN_value_bits);
-            LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.preprocess_backward");
+        auto ok_geom16 = [](const FusedAdamParam& p) {
+            return !p.enabled || (p.joint_bits == 16 && p.joint_packed != nullptr && p.joint_bounds != nullptr);
+        };
+        const bool sky_null_active =
+            fused_adam.sky_nullspace_reg_weight > 0.0f &&
+            fused_adam.sky_sh_coeffs != nullptr;
+        // projected_geometry (16B/V) is dead after blend/zconc when sky nullspace reg is off,
+        // so reuse it as the float3 (12B/V) SH-to-mean3d scratch without allocating a separate buffer.
+        float3* const sparse_color_mean_helper =
+            (grad_color_mean_helper != nullptr)
+                ? grad_color_mean_helper
+                : ((!sky_null_active && active_sh_bases > 1 && per_primitive_buffers.projected_geometry != nullptr)
+                       ? reinterpret_cast<float3*>(per_primitive_buffers.projected_geometry)
+                       : nullptr);
+        const bool can_use_sparse =
+            visible_indices != nullptr &&
+            sparse_rebound_blob != nullptr &&
+            (sparse_color_mean_helper != nullptr || active_sh_bases <= 1) &&
+            n_visible > 0 &&
+            fused_adam.enabled &&
+            fused_adam.reg_rendered_only &&
+            fused_adam.opacity_reg_weight <= 0.0f &&
+            fused_adam.means.gradient_out == nullptr &&
+            fused_adam.scaling.gradient_out == nullptr &&
+            fused_adam.rotation.gradient_out == nullptr &&
+            fused_adam.opacity.gradient_out == nullptr &&
+            fused_adam.sh0.gradient_out == nullptr &&
+            fused_adam.shN.gradient_out == nullptr &&
+            ok_geom16(fused_adam.means) &&
+            ok_geom16(fused_adam.sh0) &&
+            ok_geom16(fused_adam.scaling) &&
+            ok_geom16(fused_adam.rotation) &&
+            ok_geom16(fused_adam.opacity) &&
+            grad_w2c == nullptr &&
+            !force_generic_preprocess_for_testing();
+
+        if (can_use_sparse) {
+            const SparseReboundState rebound = SparseReboundState::from_blob(sparse_rebound_blob, n_primitives);
+            if (!rebound_already_cleared) {
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(sparse_rebound_blob, 0, rebound.clear_bytes, stream),
+                                     "cudaMemsetAsync(sparse_rebound_header)");
+            }
+
+            detail::launch_sparse_backward({
+                .means = means,
+                .scales_raw = scales_raw,
+                .rotations_raw = rotations_raw,
+                .sh_coefficients_rest = sh_coefficients_rest,
+                .w2c = w2c,
+                .cam_position = cam_position,
+                .raw_opacities = raw_opacities,
+                .active_block_flag = active_block_flag,
+                .active_block_ids = active_block_ids,
+                .primitive_work_indices = primitive_work_indices,
+                .primitive_touched = primitive_touched,
+                .projected_geometry = sky_null_active ? per_primitive_buffers.projected_geometry : nullptr,
+                .projected_attrs = per_primitive_buffers.projected_attrs,
+                .grad_geom_helper = grad_geom_helper,
+                .grad_color_helper = grad_color_helper,
+                .grad_depth_helper = depth_coherence_active ? grad_depth_helper : nullptr,
+                .grad_edge_helper = record_edge_score ? grad_edge_helper : nullptr,
+                .grad_depth_plane_helper = grad_depth_plane_helper,
+                .grad_normal_helper = grad_normal_helper,
+                .grad_normal = grad_normal,
+                .grad_color_mean_helper = sparse_color_mean_helper,
+                .densification_weight = densification_weight,
+                .densification_error = densification_error,
+                .densification_error_map = densification_error_map,
+                .edge_score_out = edge_score_out,
+                .blend_peak_out = fused_adam.blend_peak,
+                .densification_type = densification_type,
+                .effective_blend_dens_type = effective_blend_dens_type,
+                .fused_adam = fused_adam,
+                .rebound = rebound,
+                .shN_value_bounds = shN_value_bounds,
+                .shN_value_n_cells = shN_value_n_cells,
+                .shN_value_bits = shN_value_bits,
+                .inv_hw = inv_hw,
+                .w_f = w_f,
+                .h_f = h_f,
+                .fx = fx,
+                .fy = fy,
+                .clip_left = clip_left,
+                .clip_right = clip_right,
+                .clip_top = clip_top,
+                .clip_bottom = clip_bottom,
+                .dilation_scale = dilation_scale,
+                .mip_filter = mip_filter,
+                .surface_depth = surface_depth,
+                .lens = lens,
+                .n_primitives = n_primitives,
+                .n_active_blocks = n_active_blocks,
+                .active_sh_bases = active_sh_bases,
+                .sh_layout_slots = sh_layout_slots,
+                .stream = stream,
+            });
+
+            check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess_backward_sparse", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
+            sync_fastgs_phase_if_requested("preprocess_backward_sparse", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
+            return true;
+        }
+
+        const detail::DensePreprocessBackwardArgs dense_args{
+            .means = means,
+            .scales_raw = scales_raw,
+            .rotations_raw = rotations_raw,
+            .sh_coefficients_rest = sh_coefficients_rest,
+            .w2c = w2c,
+            .cam_position = cam_position,
+            .raw_opacities = raw_opacities,
+            .active_block_flag = active_block_flag,
+            .primitive_work_indices = primitive_work_indices,
+            .primitive_touched = primitive_touched,
+            .projected_geometry = per_primitive_buffers.projected_geometry,
+            .projected_attrs = per_primitive_buffers.projected_attrs,
+            .grad_geom_helper = grad_geom_helper,
+            .grad_color_helper = grad_color_helper,
+            .grad_depth_helper = depth_coherence_active ? grad_depth_helper : nullptr,
+            .grad_edge_helper = record_edge_score ? grad_edge_helper : nullptr,
+            .grad_depth_plane_helper = grad_depth_plane_helper,
+            .grad_normal_helper = grad_normal_helper,
+            .grad_normal = grad_normal,
+            .grad_w2c = grad_w2c,
+            .grad_cam_position = grad_cam_position,
+            .densification_weight = densification_weight,
+            .densification_error = densification_error,
+            .densification_error_map = densification_error_map,
+            .edge_score_out = edge_score_out,
+            .blend_peak_out = fused_adam.blend_peak ? fused_adam.blend_peak : fused_adam.mrnf_fold.step_peak,
+            .densification_type = densification_type,
+            .effective_blend_dens_type = effective_blend_dens_type,
+            .n_primitives = n_primitives,
+            .active_sh_bases = active_sh_bases,
+            .w_f = w_f,
+            .h_f = h_f,
+            .fx = fx,
+            .fy = fy,
+            .cx = cx,
+            .cy = cy,
+            .clip_left = clip_left,
+            .clip_right = clip_right,
+            .clip_top = clip_top,
+            .clip_bottom = clip_bottom,
+            .dilation_scale = dilation_scale,
+            .sh_layout_slots = sh_layout_slots,
+            .mip_filter = mip_filter,
+            .surface_depth = surface_depth,
+            .lens = lens,
+            .fused_adam = fused_adam,
+            .shN_value_bounds = shN_value_bounds,
+            .shN_value_n_cells = shN_value_n_cells,
+            .shN_value_bits = shN_value_bits,
+            .stream = stream,
         };
         const bool disabled_features = fused_adam.erank_reg_weight <= 0.0f &&
                                        fused_adam.dc_reg_weight <= 0.0f &&
                                        fused_adam.sh_rest_reg_weight <= 0.0f &&
+                                       fused_adam.vis_opacity_entropy_reg_weight <= 0.0f &&
+                                       fused_adam.sky_nullspace_reg_weight <= 0.0f &&
+                                       fused_adam.splat_zone_flags == nullptr &&
+                                       fused_adam.sky_fg_render_mask == nullptr &&
                                        fused_adam.flatten_reg_weight <= 0.0f &&
                                        !fused_adam.scale_reg_log &&
                                        !fused_adam.per_splat_mean_step &&
                                        fused_adam.ray_depth_state == nullptr &&
                                        fused_adam.rendered_count == nullptr &&
-                                       !fused_adam.reg_rendered_only;
-        auto launch_preprocess_backward_for_mip = [&]<int ACTIVE_SH_BASES, bool DISABLED_FEATURES, bool CAMERA_GRAD>() {
-            if (mip_filter) {
-                launch_preprocess_backward.template operator()<true, ACTIVE_SH_BASES, DISABLED_FEATURES, CAMERA_GRAD>();
-            } else {
-                launch_preprocess_backward.template operator()<false, ACTIVE_SH_BASES, DISABLED_FEATURES, CAMERA_GRAD>();
-            }
-        };
-        auto launch_specialized = [&]<int ACTIVE_SH_BASES>() {
-            if (grad_w2c != nullptr) {
-                // The camera gradient is only instantiated in the runtime-generic kernel.
-                launch_preprocess_backward_for_mip.template operator()<ACTIVE_SH_BASES, false, true>();
-            } else if (disabled_features && !force_generic_preprocess_for_testing()) {
-                launch_preprocess_backward_for_mip.template operator()<ACTIVE_SH_BASES, true, false>();
-            } else {
-                launch_preprocess_backward_for_mip.template operator()<ACTIVE_SH_BASES, false, false>();
-            }
-        };
-        if (active_sh_bases <= 1) {
-            launch_specialized.template operator()<1>();
-        } else if (active_sh_bases <= 4) {
-            launch_specialized.template operator()<4>();
-        } else if (active_sh_bases <= 9) {
-            launch_specialized.template operator()<9>();
+                                       !fused_adam.reg_rendered_only &&
+                                       !fused_adam.elongation.enabled;
+        if (lens.kind != ProjectionKind::Pinhole) {
+            if (mip_filter)
+                detail::launch_dense_preprocess_native_mip(dense_args);
+            else
+                detail::launch_dense_preprocess_native_nomip(dense_args);
+        } else if (grad_w2c != nullptr) {
+            if (mip_filter)
+                detail::launch_dense_preprocess_camgrad_mip(dense_args);
+            else
+                detail::launch_dense_preprocess_camgrad_nomip(dense_args);
+        } else if (disabled_features && !force_generic_preprocess_for_testing()) {
+            if (mip_filter)
+                detail::launch_dense_preprocess_fast_mip(dense_args);
+            else
+                detail::launch_dense_preprocess_fast_nomip(dense_args);
+        } else if (mip_filter) {
+            detail::launch_dense_preprocess_generic_mip(dense_args);
         } else {
-            launch_specialized.template operator()<16>();
+            detail::launch_dense_preprocess_generic_nomip(dense_args);
         }
         check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess_backward", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
         sync_fastgs_phase_if_requested("preprocess_backward", fastgs_status, "preprocess_backward", static_cast<uint64_t>(n_primitives), n_tiles_u64);
     }
+    return false;
+}
+
+void fast_lfs::rasterization::flush_lazy_adam(
+    const FusedAdamSettings& fused_adam,
+    const int n_primitives,
+    const int active_sh_bases,
+    const int sh_layout_bases,
+    cudaStream_t stream) {
+    if (n_primitives <= 0 || !fused_adam.enabled || fused_adam.step_seed == 0u) {
+        return;
+    }
+    const uint sh_layout_slots = kernels::shSlotsForBases(static_cast<uint>(sh_layout_bases));
+    detail::launch_flush_lazy_adam_kernels(fused_adam, n_primitives, active_sh_bases, sh_layout_slots, stream);
 }

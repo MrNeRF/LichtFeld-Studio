@@ -1,0 +1,349 @@
+<rml>
+<head>
+  <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/rcss" href="capture_rail.rcss"/>
+</head>
+<body template="docked-panel" data-model="capture_rail">
+  <div class="cs-rail">
+
+    <div class="cs-rail-head">
+      <span class="cs-rail-title">@tr:capture.panel_title</span>
+      <span class="cs-spacer"></span>
+      <span class="cs-rail-flow">{{flow_text}}</span>
+      <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
+              data-event-click="show_timeline"
+              data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
+              data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
+    </div>
+
+    <!-- 1 · Source -->
+    <div class="cs-card" data-class-is-open="open1" data-class-is-done="done1" data-class-is-locked="locked1">
+      <div class="cs-card-head" data-event-click="stage1" data-attr-aria-disabled="locked1 ? 'true' : 'false'">
+        <span class="cs-num">1</span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_source</span>
+          <span class="cs-card-subline" data-if="!open1 &amp;&amp; has_capture" data-attr-title="source_path">{{sum1}}</span>
+        </div>
+        <span class="cs-dot" data-class-dot-done="done1" data-class-dot-busy="busy1" data-class-dot-error="error1"></span>
+      </div>
+      <div class="cs-card-body" data-if="open1">
+        <div data-if="!has_capture">
+          <div class="cs-drop">
+            <span class="cs-drop-title">@tr:capture.drop_title</span>
+            <span class="cs-drop-hint">@tr:capture.drop_hint</span>
+          </div>
+        </div>
+        <div data-if="has_capture">
+          <div class="cs-device">
+            <div id="cs-device-thumb" class="cs-device-thumb" data-if="has_device_thumb"></div>
+            <div class="cs-device-text">
+              <span class="cs-device-name" data-if="!single_video_clip" data-attr-title="source_path">{{dev_name}}</span>
+              <span class="cs-device-product">{{dev_product}}</span>
+              <span class="cs-device-serial" data-if="dev_serial != ''">{{dev_serial}}</span>
+            </div>
+          </div>
+          <div class="cs-pills">
+            <span class="cs-pill" data-if="has_lidar" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_lidar</span>{{pill_lidar}}</span>
+            <span class="cs-pill" data-if="has_imu" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">IMU</span>{{pill_imu}}</span>
+            <span class="cs-pill cs-pill-cameras" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_cameras</span>{{pill_cam}}</span>
+            <span class="cs-pill" data-if="has_calib" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_calibration</span>{{pill_calib}}</span>
+            <span class="cs-pill pill-neutral" data-if="has_lidar"><span class="cs-pill-k">@tr:capture.pill_imu_mount</span>{{pill_mount}}</span>
+            <span class="cs-pill pill-dim" data-if="has_lidar"><span class="cs-pill-k">RTK</span>{{pill_rtk}}</span>
+          </div>
+          <div class="cs-kv-row">
+            <div class="cs-kv"><span class="cs-k">@tr:capture.fact_duration</span><span class="cs-v">{{fact_dur}}</span></div>
+            <div class="cs-kv" data-if="has_odo"><span class="cs-k">@tr:capture.fact_path</span><span class="cs-v">{{fact_path}}</span></div>
+            <div class="cs-kv"><span class="cs-k">@tr:capture.fact_disk</span><span class="cs-v">{{fact_size}}</span></div>
+          </div>
+          <span class="cs-facts">{{facts}}</span>
+          <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
+          <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
+          <div data-if="input_color_available &amp;&amp; !loading">
+            <div class="cs-color-head">
+              <label for="cs-input-color" class="cs-section-label">{{input_color_label}}</label>
+              <span class="cs-spacer"></span>
+              <span class="cs-pill cs-clip-pill" data-if="color_detected != ''" data-attr-title="input_color_status"
+                    data-class-pill-ok="color_detected_style == 'pill-ok'" data-class-pill-warn="color_detected_style == 'pill-warn'"
+                    data-class-pill-dim="color_detected_style == 'pill-dim'">{{color_detected}}</span>
+              <span class="cs-pill cs-clip-pill is-override" data-if="color_override != ''" data-attr-title="input_color_status"
+                    data-class-pill-neutral="color_override_style == 'pill-neutral'"
+                    data-class-pill-warn="color_override_style == 'pill-warn'">{{color_override}}</span>
+            </div>
+            <select id="cs-input-color" class="control cs-full" data-value="input_color" data-attrif-disabled="input_color_locked">
+              <option value="auto">@tr:capture.input_color_auto</option>
+              <option value="original">@tr:capture.input_color_original</option>
+              <option value="hdr_to_sdr">@tr:capture.input_color_hdr</option>
+              <option data-for="profile : log_profiles" data-attr-value="profile.value">{{profile.name}}</option>
+              <option value="cube">@tr:capture.input_color_cube</option>
+            </select>
+            <span class="cs-note">{{input_color_status}}</span>
+            <button type="button" class="btn btn--secondary" data-if="input_color == 'cube'" data-event-click="choose_cube_lut" data-attrif-disabled="input_color_locked">@tr:capture.input_color_choose_cube</button>
+          </div>
+          <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
+          <button type="button" class="btn btn--secondary" data-if="packed_layout_available &amp;&amp; packed_layout == '' &amp;&amp; !manual_equirectangular"
+                  data-event-click="toggle_packed_options" data-attr-aria-expanded="packed_options_expanded"
+                  data-attrif-disabled="source_change_blocked">@tr:capture.packed_layout</button>
+          <div data-if="packed_layout_available &amp;&amp; packed_options_open">
+            <span class="cs-section-label" data-if="packed_layout != '' || manual_equirectangular">@tr:capture.packed_layout</span>
+            <div class="cs-btn-row">
+              <button type="button" class="btn btn--secondary cs-layout-option" data-event-click="packed_flat" data-class-is-on="packed_layout == '' &amp;&amp; !manual_equirectangular" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == '' &amp;&amp; !manual_equirectangular ? 'true' : 'false'">@tr:capture.packed_single</button>
+              <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout_choice == 'side_by_side'" data-event-click="packed_side_by_side" data-attr-title="packed_horizontal_tooltip" data-attr-aria-label="packed_horizontal_tooltip" data-class-is-on="packed_layout == 'side_by_side'" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == 'side_by_side' ? 'true' : 'false'">@tr:capture.packed_horizontal</button>
+              <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout_choice == 'top_bottom'" data-event-click="packed_top_bottom" data-attr-title="packed_vertical_tooltip" data-attr-aria-label="packed_vertical_tooltip" data-class-is-on="packed_layout == 'top_bottom'" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_layout == 'top_bottom' ? 'true' : 'false'">@tr:capture.packed_vertical</button>
+            </div>
+            <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout == 'top_bottom'" data-event-click="packed_swap" data-attr-title="packed_swap_tooltip" data-attr-aria-label="packed_swap_tooltip"
+                    data-class-is-on="packed_reversed" data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="packed_reversed ? 'true' : 'false'">@tr:capture.packed_swap</button>
+            <button type="button" class="btn btn--secondary cs-layout-option" data-if="packed_layout_choice == 'side_by_side'"
+                    data-event-click="layout_equirectangular" data-class-is-on="manual_equirectangular"
+                    data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="manual_equirectangular ? 'true' : 'false'">@tr:main_panel.equirectangular</button>
+          </div>
+        </div>
+        <div class="cs-source-calibration" data-if="calibration_file != '' || (!equirectangular_tracking &amp;&amp; (packed_layout != '' || calibration_mapping != '' || calibration_error != ''))">
+          <span class="cs-section-label">@tr:capture.pill_calibration</span>
+          <span class="cs-note" data-if="packed_layout != '' &amp;&amp; calibration_file == ''">@tr:capture.packed_calibrate_automatically</span>
+          <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
+          <span class="cs-note" data-if="calibration_file != '' &amp;&amp; (!has_capture || loading)">@tr:capture.calibration_waiting</span>
+          <span class="cs-note cs-calibration-mapping" data-if="calibration_mapping != '' &amp;&amp; !loading">{{calibration_mapping}}</span>
+          <span class="cs-note" data-if="calibration_error != '' &amp;&amp; !loading">{{calibration_error}}</span>
+          <div class="cs-btn-row" data-if="calibration_file != ''">
+            <button type="button" class="btn btn--secondary" data-if="calibration_file != ''" data-event-click="clear_calibration" data-attrif-disabled="locked1">@tr:common.remove</button>
+          </div>
+        </div>
+        <div class="cs-btn-row cs-source-actions">
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_folder" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_folder" title="@tr:capture.pick_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!equirectangular_tracking"
+                  data-event-click="choose_calibration" data-attrif-disabled="locked1" data-tooltip="capture.choose_calibration"
+                  title="@tr:capture.choose_calibration" data-attr-aria-label="choose_calibration_label"><img src="../icon/adjustments.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="has_capture"
+                  data-event-click="clear_source" data-attrif-disabled="source_change_blocked"
+                  data-attr-title="clear_source_label" data-attr-aria-label="clear_source_label"><img src="../icon/scene/x.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-tooltip="capture.recent_captures" title="@tr:capture.recent_captures"><img src="../icon/layout-list.png"/></button>
+        </div>
+        <div data-if="recent_open">
+          <span class="cs-section-label">@tr:capture.recent_captures</span>
+          <div id="cs-shelf" class="cs-shelf" data-if="has_recent"></div>
+          <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
+        </div>
+        <button class="btn btn--primary cs-primary" data-if="has_capture" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
+      </div>
+    </div>
+
+    <!-- 2 · Range -->
+    <div class="cs-card" data-class-is-open="open2" data-class-is-done="done2" data-class-is-locked="locked2">
+      <div class="cs-card-head" data-event-click="stage2" data-attr-aria-disabled="locked2 ? 'true' : 'false'">
+        <span class="cs-num">2</span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_range</span>
+          <span class="cs-card-subline" data-if="!open2 &amp;&amp; has_capture" data-attr-title="sum2">{{sum2}}</span>
+        </div>
+        <span class="cs-dot" data-class-dot-done="done2" data-class-dot-ready="ready2"></span>
+      </div>
+      <div class="cs-card-body" data-if="open2" data-class-source-loading="loading">
+        <div id="cs-range-clips" class="cs-clips" data-if="has_multi_video"></div>
+        <div class="cs-kv-row">
+          <div class="cs-kv"><span class="cs-k">@tr:status_bar.slam_frames</span><span class="cs-v">{{range_total}}</span></div>
+          <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
+          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" data-attr-title="range_reset_all_label" data-attr-aria-label="range_reset_all_label"><img src="../icon/reset.png" aria-hidden="true"/></button>
+        </div>
+        <div class="cs-suggest" data-if="suggestion_accepted">
+          <span class="cs-suggest-icon">&#x25CB;</span>
+          <span class="cs-suggest-text">{{suggestion_text}}</span>
+          <span class="cs-spacer"></span>
+          <button class="btn btn--secondary cs-chip-btn" data-event-click="restore_span">@tr:capture.btn_restore</button>
+        </div>
+        <div class="cs-suggest" data-if="suggestion_pending">
+          <span class="cs-suggest-icon">&#x25CF;</span>
+          <span class="cs-suggest-text">{{suggestion_hint}}</span>
+          <span class="cs-spacer"></span>
+          <button class="btn btn--primary cs-chip-btn" data-event-click="accept_suggestion">@tr:capture.suggestion_accept</button>
+        </div>
+        <div data-if="range_editor_ready">
+          <span class="cs-card-subline" data-attr-title="range_clip_name">{{range_clip_name}}</span>
+          <div class="cs-range-edges">
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_in" data-attr-title="range_in_label">@tr:capture.range_in</button>
+            <input id="cs-range-from" data-attr-aria-label="range_from_label" class="control" type="text" data-value="range_from" data-attr-title="range_from_label"/>
+            <span>–</span>
+            <input id="cs-range-to" data-attr-aria-label="range_to_label" class="control" type="text" data-value="range_to" data-attr-title="range_to_label"/>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_out" data-attr-title="range_out_label">@tr:capture.range_out</button>
+          </div>
+          <div class="cs-chips" data-if="range_has_draft">
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_add_interval" data-attrif-disabled="!range_can_add">@tr:common.add</button>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_apply_interval" data-attrif-disabled="!range_has_draft || !range_interval_selected">@tr:common.apply</button>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_cut_interval" data-attrif-disabled="!range_has_cut_bounds">@tr:video_extractor.cut_span</button>
+          </div>
+          <span class="cs-section-label" title="@tr:video_extractor.interval_timeline_hint">@tr:video_extractor.kept_ranges</span>
+          <div id="cs-range-intervals" class="cs-clips cs-range-intervals"></div>
+          <span class="cs-note">@tr:video_extractor.interval_timeline_hint</span>
+          <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_reset_intervals" data-attrif-disabled="!range_can_reset" data-attr-title="range_reset_label" data-attr-aria-label="range_reset_label">@tr:capture.btn_reset</button>
+        </div>
+        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
+        <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
+      </div>
+    </div>
+
+    <!-- 3 · Mask -->
+    <div class="cs-card" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
+      <div class="cs-card-head" data-event-click="stage3" data-attr-aria-disabled="locked3 ? 'true' : 'false'">
+        <span class="cs-num">3</span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_mask</span>
+          <span class="cs-card-subline" data-if="!open3 &amp;&amp; has_capture">{{sum3}}</span>
+        </div>
+        <span class="cs-dot" data-class-dot-done="done3" data-class-dot-busy="mask_busy" data-class-dot-ready="ready3"></span>
+      </div>
+      <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
+        <span class="cs-readout cs-mask-readout">{{cov0}}</span>
+        <span class="cs-readout cs-mask-readout" data-if="has_second_lens">{{cov1}}</span>
+        <div class="cs-visuals" data-if="has_capture">
+          <span class="cs-section-label" title="@tr:capture.static_camera_masks_hint">@tr:capture.static_camera_masks</span>
+          <div id="cs-camera-masks" class="cs-camera-masks"></div>
+        </div>
+        <progress class="cs-step-progress" max="1" data-attr-value="mask_busy_progress" data-if="mask_busy_has_progress"></progress>
+        <span class="cs-slam-msg" data-if="mask_busy_text != ''">{{mask_busy_text}}</span>
+        <button type="button" class="btn btn--secondary cs-full" data-if="operator_mask_running" data-event-click="cancel_operator_mask">@tr:capture.mask_operator_stop</button>
+        <span class="cs-truth">@tr:capture.mask_legend</span>
+        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
+        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
+      </div>
+    </div>
+
+    <!-- 4 · SLAM -->
+    <div class="cs-card" data-class-is-open="open4" data-class-is-done="done4" data-class-is-locked="locked4" data-class-is-running="running4">
+      <div class="cs-card-head" data-event-click="stage4">
+        <span class="cs-num">4</span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_slam</span>
+          <span class="cs-card-subline" data-if="!open4 &amp;&amp; sum4 != ''">{{sum4}}</span>
+        </div>
+        <span class="cs-dot" data-class-dot-done="done4" data-class-dot-busy="running4" data-class-dot-ready="ready4"></span>
+      </div>
+      <div class="cs-card-body" data-if="open4">
+        <span class="cs-engine" data-if="!slam_started">{{engine_text}}</span>
+        <div class="cs-steps" data-if="slam_started">
+          <div class="cs-step" data-class-step-done="step0_done" data-class-step-on="step0_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_tracking</span><span class="cs-spacer"></span><span class="cs-step-v">{{step0_v}}</span></div>
+          <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step0_on"></progress>
+          <div class="cs-step" data-class-step-done="step1_done" data-class-step-on="step1_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_loops</span><span class="cs-spacer"></span><span class="cs-step-v">{{step1_v}}</span></div>
+          <div class="cs-step" data-class-step-done="step2_done" data-class-step-on="step2_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_refine</span><span class="cs-spacer"></span><span class="cs-step-v">{{step2_v}}</span></div>
+          <div class="cs-step" data-class-step-done="step3_done" data-class-step-on="step3_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_colorize</span><span class="cs-spacer"></span><span class="cs-step-v">{{step3_v}}</span></div>
+          <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step3_has_progress"></progress>
+        </div>
+        <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
+        <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
+        <div class="cs-stage-slider" data-if="show_slam_fps" data-attr-title="slam_fps_hint">
+          <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
+          <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" data-attr-max="slam_fps_max" step="1" data-value="slam_fps"/>
+        </div>
+        <div class="cs-visuals" data-if="!slam_started">
+          <span class="cs-section-label">@tr:capture.slam_work_directory</span>
+          <span class="cs-readout" data-if="slam_work_directory != ''" data-attr-title="slam_work_directory">{{slam_work_directory}}</span>
+          <div class="cs-btn-row">
+            <button class="btn btn--secondary" data-event-click="browse_slam_work_directory" data-attrif-disabled="!can_start_slam">@tr:common.browse</button>
+            <button class="btn btn--secondary" data-if="slam_work_directory_overridden" data-event-click="reset_slam_work_directory" data-attrif-disabled="!can_start_slam">@tr:preferences.use_default</button>
+          </div>
+        </div>
+        <span class="cs-note" data-if="!slam_started &amp;&amp; calibration_error != ''">{{calibration_error}}</span>
+        <button class="btn btn--primary cs-primary" data-if="!slam_started" data-event-click="start_slam" data-attrif-disabled="!can_start_slam || calibration_error != ''">@tr:capture.start_slam</button>
+        <div class="cs-btn-row cs-slam-toolbar" data-if="slam_started">
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
+                  data-attrif-disabled="!can_pause_slam" data-event-click="pause_slam" data-attr-title="pause_label" data-attr-aria-label="pause_label"><img data-attr-src="pause_icon"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="slam_running"
+                  data-attrif-disabled="!can_stop_slam" data-event-click="stop_slam" data-attr-title="stop_slam_label" data-attr-aria-label="stop_slam_label"><img src="../icon/sequencer/stop.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action cs-slam-view-action" data-event-click="toggle_visuals"
+                  data-class-is-on="show_visuals" data-attr-aria-expanded="show_visuals ? 'true' : 'false'" aria-controls="cs-slam-visuals"
+                  data-attr-title="visuals_btn" data-attr-aria-label="visuals_btn"><img src="../icon/layout-grid.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" data-event-click="show_timeline"
+                  data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
+                  data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
+        </div>
+        <div class="cs-seg" data-if="slam_started">
+          <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb ? 'true' : 'false'" title="@tr:slam.color_live_rgb_hint"><span>@tr:slam.color_live_rgb</span></button>
+          <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb ? 'true' : 'false'" title="@tr:slam.color_rgb_hint"><span>@tr:slam.color_rgb</span></button>
+          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar ? 'true' : 'false'" title="@tr:slam.color_lidar_hint"><span>@tr:slam.color_lidar</span></button>
+        </div>
+        <div id="cs-slam-visuals" class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
+          <div class="cs-chips">
+            <span id="cs-vis-overlays" class="cs-chip" data-class-is-on="vis_overlays" data-event-click="toggle_vis_overlays" title="@tr:slam.vis_overlays_hint">@tr:slam.vis_overlays</span>
+            <span id="cs-vis-traj" class="cs-chip" data-class-is-on="vis_traj" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_traj" title="@tr:slam.vis_trajectory_hint">@tr:capture.vis_trajectory</span>
+            <span id="cs-vis-frustum" class="cs-chip" data-class-is-on="vis_frustum" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_frustum" title="@tr:slam.vis_frustum_hint">@tr:capture.vis_frustums</span>
+            <span id="cs-vis-beam" class="cs-chip" data-class-is-on="vis_beam" data-class-is-inactive="vis_overlay_child_inactive" data-event-click="toggle_vis_beam" title="@tr:slam.vis_scan_beam_hint">@tr:capture.vis_scan_beam</span>
+            <span id="cs-vis-wavefront" class="cs-chip" data-class-is-on="vis_wavefront" data-class-is-inactive="vis_wavefront_inactive" data-event-click="toggle_vis_wavefront" title="@tr:slam.vis_scan_wavefront_hint">@tr:slam.vis_scan_wavefront</span>
+            <span id="cs-vis-landmarks" class="cs-chip" data-class-is-on="vis_landmarks" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_landmarks" title="@tr:slam.vis_landmarks_hint">@tr:slam.vis_landmarks</span>
+            <span id="cs-vis-rays" class="cs-chip" data-class-is-on="vis_rays" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_rays" title="@tr:slam.vis_sighting_rays_hint">@tr:slam.vis_sighting_rays</span>
+            <span id="cs-vis-loops" class="cs-chip" data-class-is-on="vis_loops" data-class-is-inactive="vis_live_only_inactive" data-event-click="toggle_vis_loops" title="@tr:slam.vis_loop_rings_hint">@tr:capture.vis_loop_rings</span>
+            <span id="cs-vis-gap-fill" class="cs-chip" data-class-is-on="vis_gap_fill" data-class-is-inactive="vis_gap_fill_inactive" data-event-click="toggle_vis_gap_fill" title="@tr:slam.vis_sparse_gap_fill_hint">@tr:slam.vis_sparse_gap_fill</span>
+            <span id="cs-vis-cutaway" class="cs-chip" data-class-is-on="vis_cutaway" data-event-click="toggle_vis_cutaway" title="@tr:slam.vis_cutaway_hint">@tr:capture.vis_cutaway</span>
+            <span id="cs-vis-slam-mask" class="cs-chip" data-class-is-on="vis_slam_mask" data-class-is-inactive="vis_slam_mask_inactive" data-event-click="toggle_vis_slam_mask" title="@tr:slam.vis_mask_overlay_hint">@tr:capture.vis_mask_overlay</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5 · Dataset export and training handoff -->
+    <div class="cs-card" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
+      <div class="cs-card-head" data-event-click="stage5">
+        <span class="cs-num">5</span>
+        <div class="cs-card-caption">
+          <span class="cs-card-title">@tr:capture.stage_dataset_export</span>
+          <span class="cs-card-subline" data-if="!open5 &amp;&amp; sum5 != ''">{{sum5}}</span>
+        </div>
+        <span class="cs-dot" data-class-dot-done="done5" data-class-dot-busy="busy5" data-class-dot-ready="ready5"></span>
+      </div>
+      <div class="cs-card-body" data-if="open5">
+        <span class="cs-result">{{result_line}}</span>
+        <span class="cs-result">{{result_line2}}</span>
+        <span class="cs-result-dim">{{result_masks}}</span>
+        <span class="cs-result-dim">{{result_range}}</span>
+        <div class="cs-visuals" data-if="can_train">
+          <span class="cs-section-label">@tr:capture.dataset_frames_label</span>
+          <div class="cs-chips">
+            <span id="cs-fs-sharp" class="cs-chip" data-class-is-on="fs_sharp_only" data-event-click="toggle_fs_sharp">@tr:capture.fs_sharp_only</span>
+            <span id="cs-fs-spatial" class="cs-chip" data-class-is-on="fs_spatial" data-event-click="toggle_fs_spatial">@tr:capture.fs_spatial</span>
+          </div>
+          <div class="cs-stage-slider" data-if="fs_sharp_only">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-min-sharp">@tr:capture.fs_min_sharpness</label><span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span></div>
+            <input type="range" id="cs-fs-min-sharp" class="cs-alpha" min="0" max="100" step="1" data-value="fs_min_sharp_pct"/>
+          </div>
+          <div class="cs-stage-slider" data-if="fs_spatial">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-max-overlap">@tr:capture.fs_max_overlap</label><span class="cs-v cs-alpha-v">{{fs_max_overlap_text}}</span></div>
+            <input type="range" id="cs-fs-max-overlap" class="cs-alpha" min="20" max="100" step="1" data-value="fs_max_overlap_pct"/>
+          </div>
+          <div class="cs-stage-slider" data-if="fs_has_fps">
+            <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-export-fps">@tr:capture.fs_export_fps</label><span class="cs-v cs-alpha-v">{{fs_export_fps_text}}</span></div>
+            <input type="range" id="cs-fs-export-fps" class="cs-alpha" min="0" max="10" step="1" data-value="fs_export_fps_idx"/>
+          </div>
+          <span class="cs-readout" data-if="proposal_text != ''">{{proposal_text}}</span>
+        </div>
+        <div class="cs-dataset-export-progress" data-if="handoff_busy" role="status">
+          <div class="cs-dataset-export-activity">
+            <span class="cs-dataset-export-ring" data-class-is-exporting="handoff_busy" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+            <span class="cs-slam-msg cs-dataset-export-label" data-attr-title="handoff_text">{{handoff_text}}</span>
+            <span class="cs-step-v cs-dataset-export-pct">{{handoff_progress_pct}}</span>
+          </div>
+          <progress class="cs-step-progress cs-export-progress" max="1" data-attr-value="handoff_progress"></progress>
+        </div>
+        <span class="cs-slam-msg" data-if="!handoff_busy &amp;&amp; handoff_text != ''">{{handoff_text}}</span>
+        <div class="cs-visuals" data-if="can_train || handoff_busy">
+          <label for="cs-dataset-format" class="cs-section-label">@tr:capture.dataset_export_format</label>
+          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format" data-attrif-disabled="!can_train">
+            <option value="bin">@tr:capture.dataset_export_binary</option>
+            <option value="txt">@tr:capture.dataset_export_text</option>
+          </select>
+          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"/> <span>@tr:capture.dataset_export_undistort</span></label>
+        </div>
+        <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
+        <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>
+        <button class="btn btn--secondary cs-primary" data-if="handed_off" data-event-click="open_training_tab">@tr:capture.open_training_tab</button>
+        <span class="cs-note" data-if="export_note != ''">{{export_note}}</span>
+      </div>
+    </div>
+
+    <div class="cs-error" data-if="has_error">
+      <span class="cs-error-message">{{error_text}}</span>
+      <button class="btn btn--secondary cs-error-close" type="button" data-event-click="dismiss_error"
+              data-tooltip="common.close" title="@tr:common.close" data-attr-aria-label="close_label">&#215;</button>
+    </div>
+  </div>
+</body>
+</rml>

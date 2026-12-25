@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -82,15 +84,6 @@ namespace lfs::core {
             return "distorted";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalSpace> eval_space_from_string(
-            const std::string_view value) noexcept {
-            if (value == "distorted")
-                return EvalSpace::Distorted;
-            if (value == "undistorted")
-                return EvalSpace::Undistorted;
-            return std::nullopt;
-        }
-
         // Grid the render is quantized to before metrics; Auto follows each reference image's encoding.
         enum class EvalBitDepth {
             Auto,
@@ -137,43 +130,10 @@ namespace lfs::core {
             return "auto";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalBitDepth> eval_bit_depth_from_string(
-            const std::string_view value) noexcept {
-            if (value == "auto")
-                return EvalBitDepth::Auto;
-            if (value == "8")
-                return EvalBitDepth::Eight;
-            if (value == "16")
-                return EvalBitDepth::Sixteen;
-            if (value == "float")
-                return EvalBitDepth::Float;
-            return std::nullopt;
-        }
-
         enum class DensifyErrorMap {
             Ssim,   // full SSIM (luminance × contrast × structure)
             SsimCs, // contrast × structure only (luminance excluded)
         };
-
-        [[nodiscard]] inline constexpr std::string_view densify_error_map_name(
-            const DensifyErrorMap mode) noexcept {
-            switch (mode) {
-            case DensifyErrorMap::Ssim:
-                return "ssim";
-            case DensifyErrorMap::SsimCs:
-                return "ssim_cs";
-            }
-            return "ssim_cs";
-        }
-
-        [[nodiscard]] inline constexpr std::optional<DensifyErrorMap> densify_error_map_from_string(
-            const std::string_view value) noexcept {
-            if (value == "ssim")
-                return DensifyErrorMap::Ssim;
-            if (value == "ssim_cs")
-                return DensifyErrorMap::SsimCs;
-            return std::nullopt;
-        }
 
         enum class NormalLossSpace {
             Auto,
@@ -215,7 +175,8 @@ namespace lfs::core {
             SolidColor, // Use bg_color RGB values
             Modulation, // Sinusoidal background modulation
             Image,      // Use custom background image
-            Random      // Random per-pixel colors each iteration
+            Random,     // Random per-pixel colors each iteration
+            Skysphere   // Learned spherical-harmonics skysphere of the ray direction
         };
 
         inline constexpr std::string_view kStrategyMCMC = "mcmc";
@@ -223,6 +184,46 @@ namespace lfs::core {
         inline constexpr std::string_view kStrategyMNRFLegacy = "mnrf";
         inline constexpr std::string_view kStrategyLFSLegacy = "lfs";
         inline constexpr std::string_view kStrategyIGSPlus = "igs+";
+
+        inline constexpr std::string_view kTrainingProfileSfm = "sfm";
+        inline constexpr std::string_view kTrainingProfileDefault = kTrainingProfileSfm;
+        inline constexpr std::string_view kTrainingProfileLidar = "lidar";
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_profile_name(
+            const std::string_view profile) noexcept {
+            if (profile.empty() || profile == kTrainingProfileSfm || profile == "default" || profile == "standard")
+                return kTrainingProfileSfm;
+            if (profile == kTrainingProfileLidar || profile == "lidar-flat" || profile == "lidar_flat" ||
+                profile == "tersus")
+                return kTrainingProfileLidar;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_profile_name(
+            const std::string_view profile) noexcept {
+            return !canonical_training_profile_name(profile).empty();
+        }
+
+        inline constexpr std::string_view kTrainingScheduleFast = "fast";
+        inline constexpr std::string_view kTrainingScheduleLinear = "linear";
+
+        [[nodiscard]] inline constexpr std::string_view canonical_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            if (schedule.empty() || schedule == kTrainingScheduleFast || schedule == "default" || schedule == "auto")
+                return kTrainingScheduleFast;
+            if (schedule == kTrainingScheduleLinear || schedule == "classic")
+                return kTrainingScheduleLinear;
+            return {};
+        }
+
+        [[nodiscard]] inline constexpr bool is_valid_training_schedule_name(
+            const std::string_view schedule) noexcept {
+            return !canonical_training_schedule_name(schedule).empty();
+        }
+
+        [[nodiscard]] inline constexpr bool is_metric_depth_mode(const std::string_view mode) noexcept {
+            return mode == "metric";
+        }
 
         [[nodiscard]] inline std::filesystem::path default_dataset_output_path(
             const std::filesystem::path& dataset_path) {
@@ -265,6 +266,8 @@ namespace lfs::core {
             return lhs == rhs;
         }
 
+        struct ExplicitTrainingOverrides;
+
         struct LFS_CORE_API OptimizationParameters {
             size_t iterations = 30'000;
             size_t sh_degree_interval = 1'000;
@@ -306,6 +309,11 @@ namespace lfs::core {
             float erank_reg = 0.0f;
             float dc_reg = 0.0f;
             float sh_rest_reg = 0.0f;
+            float vis_opacity_entropy_reg = 0.0f;
+            float sky_nullspace_reg = 0.0f;
+            float depth_coherence_reg = 0.0f;
+            bool lidar_solid_field = false;
+            float lidar_solid_opacity = 0.0f;
             float thin_structure_weight = 0.0f;
             float gradient_loss_weight = 0.0f;
             bool opacity_decay_rendered_only = false;
@@ -344,25 +352,39 @@ namespace lfs::core {
             bool use_alpha_as_mask = true;            // Auto-use alpha channel from RGBA images as mask
 
             // Depth supervision
-            bool use_depth_loss = false;         // Use dataset depth maps when available
-            float depth_loss_weight = 2.0f;      // Depth supervision weight (decays over training)
-            std::string depth_loss_mode = "ssi"; // ssi (auto prior), ssi-disparity, or ssi-depth
-            bool depth_auto_generate = true;     // Generate missing/mismatched maps from images/ with MoGe-2
+            bool use_depth_loss = false;           // Use dataset depth maps when available
+            float depth_loss_weight = 2.0f;        // Depth supervision weight (decays over training)
+            std::string depth_loss_mode = "ssi";   // ssi (auto prior), ssi-disparity, ssi-depth, or metric
+            bool depth_auto_generate = true;       // Generate missing/mismatched maps from images/ with DA3
+            bool surface_consistent_depth = false; // Use exact ray-density (GUT) / conjugate-plane (FastGS) surface depth (enabled by lidar profile)
+            float lidar_depth_weight = 0.0f;       // Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure; 4e-4 in lidar profile)
+            float lidar_depth_late_floor = 0.0f;   // Late-stage C1 cosine anchor floor for LiDAR depth [0, 1] (0 disables post-45% anchors; 0.15 in lidar profile)
 
             // Normal supervision
             bool use_normal_loss = false;             // Use dataset normal maps when available
-            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with MoGe-2
+            bool normal_auto_generate = true;         // Generate missing/mismatched maps from images/ with DA3
             float normal_loss_weight = 0.005f;        // Prior normal supervision weight (sweep: free geometry; raise to ~0.1 when geometry is the product)
+            float normal_prior_depth_weight = -1.0f;  // Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)
             float normal_consistency_weight = 0.001f; // Depth-normal consistency weight
             float normal_flatten_weight = 0.0f;       // L1 on the smallest scale axis; off by default - it suppresses densification under the benchmark refine regime
             float normal_start_fraction = 0.08f;      // Start normal supervision at floor(fraction * total iterations)
             float normal_end_fraction = 1.0f;         // Active while iter < end_fraction * total; 1.0 means until the end
             NormalLossSpace normal_loss_space = NormalLossSpace::Auto;
 
+            // Training profile & LiDAR flat-Gaussian geometry guidance
+            std::string training_profile = std::string(kTrainingProfileSfm); // sfm or lidar
+            bool flat_init = false;                                          // Initialize Gaussians flat & aligned to point-cloud normals
+            float flat_init_ratio = 0.05f;                                   // Initial normal-to-tangent scale ratio (s_min / s_tan)
+            float flat_init_tangent_scale = 1.0f;                            // Multiplier on kNN tangent scale during flat init
+            float max_flatness_ratio = 0.0f;                                 // Upper cap on s_min / s_mid enforced during training (0 disables)
+            float max_elongation_ratio = 0.0f;                               // Upper cap on s_max / s_mid enforced during training (<= 1 disables, > 1 active; derives non-planar s_min / s_mid wafer floor: clamp(max_flatness_ratio, 0, 0.5) when planarity-gated, else 1 / (2.5 * max_elongation_ratio))
+            bool use_lidar_priors = false;                                   // Project seed LiDAR surfel cloud on GPU for metric depth & normal supervision
+
             // Mip filter (anti-aliasing)
             bool mip_filter = false;
 
             // Background settings for training
+            bool export_sky_shell = true;
             BackgroundMode bg_mode = BackgroundMode::SolidColor; // Which background mode to use
             std::array<float, 3> bg_color = {0.0f, 0.0f, 0.0f};  // RGB background color [0-1]
             std::filesystem::path bg_image_path = {};            // Custom background image path
@@ -390,10 +412,8 @@ namespace lfs::core {
             bool pose_opt = false;
 
             // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
-            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            // (training/components/calibration_correction.hpp), from SchedulePolicy::calibration_correction_start on.
             bool calibration_correction = true;
-            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
-            [[nodiscard]] int calibration_correction_start_iteration() const;
 
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
@@ -416,6 +436,11 @@ namespace lfs::core {
             bool undistort = false;
             float steps_scaler = 1.f;       // Scales training step counts; values <= 0 disable scaling
             float image_count_scaler = 1.f; // Share of steps_scaler applied by the GUI image-count auto-scale
+            // The schedule the user wants: fast or linear. MRNF with GUT, LiDAR or frozen geometry trains on the linear
+            // steps and keeps the choice for later.
+            std::string training_schedule = std::string(kTrainingScheduleFast);
+            // Records that apply_automatic_schedule() set the steps, so a resumed run trains on the same way. No option.
+            bool fast_schedule = false;
 
             // MRNF strategy specific parameters
             float grow_fraction = 0.07f;
@@ -444,6 +469,12 @@ namespace lfs::core {
 
             // Noise guided splatting: a closed mesh whose interior opaque noise fills, re-coloured every step; empty: off
             std::string noise_infill_mesh = "";
+
+            // The trainer applies freeze_all_but_colors() once its iteration count is final. Set by session colors.
+            bool colors_only = false;
+            // After a run over two or more capture days, each day's colors are refit on the final geometry. A day that
+            // beats the main model on its held-out photos at 97.5 % confidence is written as sessions/<day>.ply.
+            bool session_colors = false;
 
             // POPSpa post-training sparsification
             bool enable_sparsity = false;
@@ -477,6 +508,25 @@ namespace lfs::core {
             [[nodiscard]] OptimizationParameters scaled_to_iterations(size_t target) const;
             void apply_step_scaling();
             void remove_step_scaling();
+            // Whether the automatic schedule may train these parameters: MRNF without GUT, LiDAR and frozen geometry.
+            [[nodiscard]] bool supports_automatic_schedule() const;
+            // Sets every step of the automatic MRNF schedule for this many training views, except the keys in overrides.
+            // Starts from mrnf_defaults(), so repeated calls give the same steps. Does nothing for other strategies.
+            void apply_automatic_schedule(size_t num_train_views, const ExplicitTrainingOverrides* overrides = nullptr);
+            // Goes back to the steps of mrnf_defaults(), scaled by the step factor of the dataset. Keeps training_schedule.
+            void apply_classic_mrnf_schedule_defaults(float image_scaler = 1.0f);
+            // Selects the fast or linear schedule and sets its steps for the current step factor of the dataset.
+            // Ignores unknown names.
+            void apply_training_schedule(std::string_view schedule);
+            // Trains only the colors of an initial splat: positions, scales, rotations, opacities and the row order stay
+            // as loaded (no refinement, pruning, reset or decay), and the appearance model warms up over the first third
+            // of the run and fits its grid over the last third. Call once the iteration count is final.
+            void freeze_all_but_colors();
+            [[nodiscard]] bool geometry_frozen() const noexcept {
+                return means_lr <= 0.0f && means_lr_end <= 0.0f &&
+                       scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
+                       rotation_lr <= 0.0f && opacity_lr <= 0.0f;
+            }
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -484,7 +534,6 @@ namespace lfs::core {
             void resolve_mrnf_capacity_defaults();
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
-            [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
 
             nlohmann::json to_json() const;
             // Reads stored parameters: a key left out takes the strategy's default, except that calibration
@@ -511,6 +560,8 @@ namespace lfs::core {
             static OptimizationParameters mrnf_defaults();
             static OptimizationParameters igs_plus_defaults();
             static OptimizationParameters defaults_for_strategy(std::string_view strategy);
+            static OptimizationParameters lidar_defaults(std::string_view strategy = kStrategyMRNF);
+            void apply_training_profile(std::string_view profile);
         };
 
         // eval_mask is a mesh path, "bbox:x0,y0,z0,x1,y1,z1" (a world-space box), "cropbox"
@@ -543,6 +594,12 @@ namespace lfs::core {
         // The sets of an eval_mask_report list in order, the first being the headline set; empty for an empty list.
         [[nodiscard]] LFS_CORE_API lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(std::string_view list);
 
+        // Names what is wrong with a LoadingParams::input_lut value, or returns nothing. The LUT reader lives above
+        // lfs_core, so the application installs the check at startup; until then every value passes.
+        using InputLutCheck = std::function<std::optional<std::string>(const std::string&)>;
+        LFS_CORE_API void set_input_lut_check(InputLutCheck check);
+        [[nodiscard]] LFS_CORE_API std::optional<std::string> check_input_lut(const std::string& spec);
+
         struct LFS_CORE_API LoadingParams {
             bool use_cpu_memory = true;
             float min_cpu_free_memory_ratio = 0.1f; // make sure at least 10% RAM is free
@@ -552,9 +609,21 @@ namespace lfs::core {
             bool use_16bit_color = false;
             // Training images only; evaluation and the GT view load the photos unchanged.
             SharpenParams sharpen;
+            // Color conversion of every dataset photo, evaluation and the GT view included: builtin:<profile id>,
+            // the path of a .cube file, or empty for the colors as stored.
+            std::string input_lut;
             nlohmann::json to_json() const;
             static LoadingParams from_json(const nlohmann::json& j);
         };
+
+        struct CameraMaskSpec {
+            std::string camera;
+            std::filesystem::path file;
+            bool operator==(const CameraMaskSpec&) const = default;
+        };
+
+        // Parses --camera-mask=[CAMERA:]FILE. Leading Windows drive letters (e.g. C:\...) keep camera empty.
+        [[nodiscard]] LFS_CORE_API std::optional<CameraMaskSpec> parse_camera_mask_spec(std::string_view text);
 
         struct LFS_CORE_API DatasetConfig {
             std::filesystem::path data_path = "";
@@ -566,15 +635,23 @@ namespace lfs::core {
             std::string images = "images";
             int resize_factor = -1;
             int test_every = 8;
+            // Train and evaluate only the photos whose EXIF capture time falls on this local day. The held-out split
+            // is drawn over all photos first, so the day keeps the full run's held-out photos. Set by session colors.
+            std::optional<std::chrono::local_days> capture_day;
             std::vector<std::string> timelapse_images = {};
             int timelapse_every = 50;
             int max_width = 3840;
             int min_track_length = 0;
+            int dataloader_seed = 42;
+            // SLAM handoff cameras have no disk COLMAP model to write back.
+            bool colmap_from_scene = false;
             LoadingParams loading_params;
 
             // Mask loading parameters (copied from optimization params)
             bool invert_masks = false;
             float mask_threshold = 0.5f;
+            // Static per-camera outline masks applied additively (pixel-wise min) with per-frame masks.
+            std::vector<CameraMaskSpec> camera_masks = {};
 
             // Dataset import option; persisted in training configs and project PRMS.
             std::string centralize_dataset = "off";
@@ -631,6 +708,11 @@ namespace lfs::core {
         LFS_CORE_API void apply_explicit_training_overrides(
             TrainingParameters& target,
             const ExplicitTrainingOverrides& overrides);
+        // Centralizes mask-mode resolution after merging saved parameters and CLI overrides:
+        // rejects explicit --mask-mode none with active camera_masks, and promotes MaskMode::None -> Ignore
+        // when camera_masks is active and mask_mode was not explicitly set.
+        [[nodiscard]] LFS_CORE_API std::string resolve_camera_mask_mode(
+            TrainingParameters& params, bool mask_mode_explicitly_set);
 
         struct LFS_CORE_API TrainingParameters {
             DatasetConfig dataset;
@@ -642,6 +724,7 @@ namespace lfs::core {
             // must not make a later normal launch enter safe mode.
             bool safe_mode = false;
             bool no_download = false;
+            bool temporal_training = false;
             bool reset_preferences = false;
             bool reset_layout = false;
             bool reset_all_settings = false;
@@ -671,6 +754,9 @@ namespace lfs::core {
             bool exclude_frozen_add_splats_from_export = false;
             bool include_provenance = true; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
 
+            // Internal checkpoint metadata. Hash of the original depth-anchor geometry.
+            std::optional<std::uint64_t> depth_anchor_seed_v1;
+
             // Checkpoint to resume training from
             std::optional<std::filesystem::path> resume_checkpoint = std::nullopt;
 
@@ -685,6 +771,30 @@ namespace lfs::core {
             // Untrained .licht passed to --data-path. Its REFS dataset folder,
             // or the embedded dataset copy, becomes the training data source.
             std::optional<std::filesystem::path> dataset_project = std::nullopt;
+
+            // Raw SLAM capture passed to --data-path (.mp4, .mov, .insv, .osv, .mcap,
+            // Tersus capture directory, or mono/dual image-sequence directory).
+            std::optional<std::filesystem::path> slam_capture_path = std::nullopt;
+
+            // --slam mode: run headless SLAM pose estimation and export COLMAP to
+            // dataset.output_path without launching the GUI or starting 3DGS training.
+            bool slam_only = false;
+            double slam_fps = 30.0;
+            bool slam_no_dense = false;
+            std::string slam_packed_fisheye;
+            bool slam_reverse_packed_lenses = false;
+            bool slam_equirectangular = false;
+            std::string slam_color; // empty keeps the original colors
+            std::filesystem::path slam_calibration;
+            std::filesystem::path slam_floorplan;
+            double slam_floorplan_resolution = 0.01;
+            bool slam_frame_select = false;
+            bool slam_sharp_only = true;
+            float slam_min_sharpness_ratio = 0.80f;
+            bool slam_spatial_select = true;
+            float slam_max_overlap_pct = 70.0f;
+            size_t slam_max_frames = 0;
+            float slam_export_fps = 0.0f;
 
             // Headless/integration-test trigger for the production training
             // snapshot path, at each of these sorted iterations. Empty
@@ -727,6 +837,9 @@ namespace lfs::core {
 
             std::vector<int> disabled_camera_uids;
 
+            [[nodiscard]] std::optional<std::string> mrnf_iteration_warning() const;
+            void apply_temporal_defaults();
+            [[nodiscard]] std::string validate_temporal_options() const;
             [[nodiscard]] std::string validate() const;
         };
 
@@ -740,7 +853,10 @@ namespace lfs::core {
                                   USDC,
                                   RAD,
                                   SSOG,
-                                  GLB };
+                                  GLB,
+                                  LICHT,
+                                  TRIGSBIN,
+                                  ASOG };
 
         // Inline so that tools compiled without lfs_core, such as the standalone path tests, can use it.
         [[nodiscard]] constexpr std::string_view output_format_extension(
@@ -751,6 +867,9 @@ namespace lfs::core {
             case OutputFormat::SSOG: return ".ssog";
             case OutputFormat::SPZ: return ".spz";
             case OutputFormat::GLB: return ".glb";
+            case OutputFormat::LICHT: return ".licht";
+            case OutputFormat::TRIGSBIN: return ".trigsbin";
+            case OutputFormat::ASOG: return ".asog";
             case OutputFormat::HTML: return ".html";
             case OutputFormat::USD: return ".usd";
             case OutputFormat::USDA: return ".usda";
@@ -771,9 +890,17 @@ namespace lfs::core {
 
         // Parameters for the convert command
         struct LFS_CORE_API ConvertParameters {
+            std::optional<double> sequence_fps;
+            [[nodiscard]] bool valid_sequence_output() const {
+                return sequence_fps && *sequence_fps >= 1.0 && *sequence_fps <= 240.0 &&
+                       format == OutputFormat::PLY && !output_path.empty();
+            }
             std::filesystem::path input_path;
             std::filesystem::path output_path; // Empty = derive from input
             OutputFormat format = OutputFormat::PLY;
+            std::optional<double> output_fps;
+            std::optional<double> motion_tolerance;
+            std::optional<double> opacity_tolerance;
             int sh_degree = 3; // 0-3, -1 = keep original
             int sog_iterations = 10;
             int lod_levels = 4;
@@ -827,7 +954,7 @@ namespace lfs::core {
                                           Normals,
                                           Both };
 
-        // Native in-tree MoGe-2 is the only runtime. The CLI still accepts
+        // Native in-tree DA3METRIC-LARGE is the only runtime. The CLI still accepts
         // --inference-backend native (and auto as an alias).
         enum class InferenceBackend { Native };
 
@@ -838,7 +965,7 @@ namespace lfs::core {
             PreprocessOutputMode mode = PreprocessOutputMode::Both;
             InferenceBackend inference_backend = InferenceBackend::Native;
             int max_side = 518;
-            std::int64_t num_tokens = 1800;
+            std::int64_t num_tokens = 972;
             int threads = 0;
             int png_compression = 6;
             int bit_depth = 16;
@@ -887,6 +1014,8 @@ namespace lfs::core {
             bool recenter = false, require_operator = false;
             bool overwrite = false, no_download = false, download_only = false;
         };
+
+        [[nodiscard]] LFS_CORE_API lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path);
 
         // Modern C++23 functions returning expected values
         LFS_CORE_API std::expected<OptimizationParameters, std::string> read_optim_params_from_json(const std::filesystem::path& path);

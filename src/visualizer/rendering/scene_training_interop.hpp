@@ -16,10 +16,18 @@ namespace lfs::vis {
         virtual std::expected<void, std::string> ensureHandshakeReady() { return {}; }
         virtual std::expected<void, std::string> ensureTrainingSharedScratchReady(size_t, glm::ivec2) { return {}; }
         virtual void releaseScratchOnIdle(bool, bool = false) {}
+        virtual void markSharedScratchReclaimEligible() {}
         virtual void requestArenaHandoff() {}
         virtual void cancelArenaHandoff() {}
         virtual bool pollArenaHandoff() { return true; }
+        // Never blocks. True when the renderer may enter the shared arena now; otherwise
+        // the request keeps its place and the caller polls again.
+        virtual bool pollOrReserveArenaForRender(bool /*explicit_edit*/, bool /*trainer_running*/) { return true; }
+        virtual void harvestCompletedGpuTimings() {}
+        virtual double passiveHandoffWaitMs() const { return 0.0; }
         virtual bool waitForArenaHandoff(std::chrono::milliseconds) { return true; }
+        // Renders made while the returned guard lives share one scratch submission.
+        virtual std::shared_ptr<void> scopedSharedScratchGroup() { return {}; }
         virtual void setLiveSubmitCallback(std::function<void(uint64_t)>) {}
     };
     // Preserve the idle/no-trainer behavior without teaching the scene contract

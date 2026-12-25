@@ -86,4 +86,13 @@ namespace lfs::vis::screen {
         return true;
     }
 
+    bool ScreenService::animateViewSettings(const ViewId view, const std::function<void(ViewSettings&)>& edit) {
+        std::lock_guard lock(mutex_);
+        auto* const space = screen_.view(AreaId{view});
+        if (!space)
+            return false;
+        edit(space->settings);
+        return true;
+    }
+
 } // namespace lfs::vis::screen

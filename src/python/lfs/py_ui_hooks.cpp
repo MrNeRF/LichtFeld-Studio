@@ -271,6 +271,116 @@ namespace lfs::python {
         return points;
     }
 
+    PyTickCallbackRegistry& PyTickCallbackRegistry::instance() {
+        static PyTickCallbackRegistry registry;
+        return registry;
+    }
+
+    void PyTickCallbackRegistry::add(nb::object callback) {
+        std::lock_guard lock(mutex_);
+        const auto existing = std::find_if(
+            callbacks_.begin(), callbacks_.end(),
+            [&callback](const Entry& entry) { return entry.callback.is(callback); });
+        if (existing != callbacks_.end())
+            return;
+        const std::string name = callback_name(callback);
+        callbacks_.push_back({std::move(callback), name});
+    }
+
+    void PyTickCallbackRegistry::remove(nb::object callback) {
+        std::lock_guard lock(mutex_);
+        std::erase_if(callbacks_, [&callback](const Entry& entry) {
+            return entry.callback.is(callback);
+        });
+    }
+
+    void PyTickCallbackRegistry::clear_all() {
+        std::lock_guard lock(mutex_);
+        callbacks_.clear();
+    }
+
+    bool PyTickCallbackRegistry::has_callbacks() const {
+        std::lock_guard lock(mutex_);
+        return !callbacks_.empty();
+    }
+
+    void PyTickCallbackRegistry::invoke_all() {
+        if (!has_callbacks() || !can_acquire_gil())
+            return;
+
+        nb::gil_scoped_acquire gil;
+        std::vector<Entry> snapshot;
+        {
+            std::lock_guard lock(mutex_);
+            snapshot = callbacks_;
+        }
+        for (const auto& entry : snapshot) {
+            try {
+                entry.callback();
+            } catch (const std::exception& e) {
+                LOG_ERROR("UI tick callback {} error: {}", entry.name, e.what());
+            }
+        }
+    }
+
+    PyKeyHandlerRegistry& PyKeyHandlerRegistry::instance() {
+        static PyKeyHandlerRegistry registry;
+        return registry;
+    }
+
+    void PyKeyHandlerRegistry::add(nb::object callback) {
+        std::lock_guard lock(mutex_);
+        const auto existing = std::find_if(
+            handlers_.begin(), handlers_.end(),
+            [&callback](const Entry& entry) { return entry.callback.is(callback); });
+        if (existing != handlers_.end())
+            return;
+        const std::string name = callback_name(callback);
+        handlers_.push_back({std::move(callback), name});
+    }
+
+    void PyKeyHandlerRegistry::remove(nb::object callback) {
+        std::lock_guard lock(mutex_);
+        std::erase_if(handlers_, [&callback](const Entry& entry) {
+            return entry.callback.is(callback);
+        });
+    }
+
+    void PyKeyHandlerRegistry::clear_all() {
+        std::lock_guard lock(mutex_);
+        handlers_.clear();
+    }
+
+    bool PyKeyHandlerRegistry::dispatch(const int logical_key,
+                                        const int physical_key,
+                                        const int mods,
+                                        const bool repeat) {
+        {
+            std::lock_guard lock(mutex_);
+            if (handlers_.empty())
+                return false;
+        }
+        if (!can_acquire_gil())
+            return false;
+
+        nb::gil_scoped_acquire gil;
+        std::vector<Entry> snapshot;
+        {
+            std::lock_guard lock(mutex_);
+            snapshot = handlers_;
+        }
+        for (const auto& entry : snapshot) {
+            try {
+                nb::object res = entry.callback(logical_key, physical_key, mods, repeat);
+                if (res.is_valid() && !res.is_none() && nb::cast<bool>(res))
+                    return true;
+            } catch (const std::exception& e) {
+                LOG_ERROR("UI key handler {} error: {}", entry.name, e.what());
+            }
+        }
+        return false;
+    }
+
     void register_ui_hooks(nb::module_& m) {
         nb::enum_<PyHookPosition>(m, "HookPosition")
             .value("PREPEND", PyHookPosition::Prepend)
@@ -344,6 +454,47 @@ namespace lfs::python {
             },
             nb::arg("panel"), nb::arg("section"), nb::arg("position") = "append",
             "Decorator to register a UI hook for a panel section");
+
+        m.def(
+            "add_tick_callback",
+            [](nb::object callback) {
+                PyTickCallbackRegistry::instance().add(std::move(callback));
+            },
+            nb::arg("callback"),
+            "Register a callback invoked once per GUI frame on the UI thread.");
+
+        m.def(
+            "remove_tick_callback",
+            [](nb::object callback) {
+                PyTickCallbackRegistry::instance().remove(std::move(callback));
+            },
+            nb::arg("callback"),
+            "Unregister a per-frame UI tick callback.");
+
+        m.def(
+            "on_tick",
+            [](nb::object func) {
+                PyTickCallbackRegistry::instance().add(func);
+                return func;
+            },
+            nb::arg("callback"),
+            "Decorator to register a per-frame UI tick callback.");
+
+        m.def(
+            "add_key_handler",
+            [](nb::object callback) {
+                PyKeyHandlerRegistry::instance().add(std::move(callback));
+            },
+            nb::arg("callback"),
+            "Register a UI key press handler (logical_key, physical_key, mods, repeat) -> bool.");
+
+        m.def(
+            "remove_key_handler",
+            [](nb::object callback) {
+                PyKeyHandlerRegistry::instance().remove(std::move(callback));
+            },
+            nb::arg("callback"),
+            "Unregister a UI key press handler.");
     }
 
 } // namespace lfs::python

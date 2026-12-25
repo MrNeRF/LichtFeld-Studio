@@ -6,6 +6,12 @@
 #include "scene_upscaler_plugin.hpp"
 #include "vulkan_view_render_state.hpp"
 #include "window/vulkan_graphics_context.hpp"
+
+#include <algorithm>
+#include <format>
+#include <set>
+#include <utility>
+
 namespace lfs::vis {
     std::optional<std::uint64_t> referenceSceneOutputGeneration(const ViewRenderState& view) {
         const auto* state = vulkanViewRenderStateOrNull(view);
@@ -28,6 +34,52 @@ namespace lfs::vis {
         std::array<std::shared_ptr<void>, 2> split_output_lifetimes;
     };
     namespace {
+        // Camera effects read colour and depth of one render. Interop may still show an older colour.
+        void matchViewportOpticsDepth(VulkanViewportPassParams& params, const VulkanMeshFrame& mesh_frame) {
+            const bool has_scene_image = params.external_scene_image_view != VK_NULL_HANDLE ||
+                                         params.scene_image;
+            const bool matched_color = mesh_frame.dof_color_generation != 0 &&
+                                       (mesh_frame.dof_color_view != VK_NULL_HANDLE
+                                            ? params.external_scene_image_view == mesh_frame.dof_color_view &&
+                                                  params.external_scene_image_generation == mesh_frame.dof_color_generation
+                                            : params.scene_image &&
+                                                  params.scene_source_generation == mesh_frame.dof_color_generation);
+            const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+                                       !params.depth_blit.depth_is_ndc &&
+                                       params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
+                                       params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
+            // The scene capture still reads the composed frame if depth is missing.
+            params.camera_dof_depth_ready = has_scene_image
+                                                ? matched_color && matched_depth
+                                                : params.depth_blit.external_image_view == VK_NULL_HANDLE;
+        }
+
+        // Copies pending uploads into the frame and makes it wait for the scene
+        // renderer. Neither may happen inside dynamic rendering.
+        bool recordInterop(VulkanContext& context, const VulkanContext::Frame& frame, ViewportInteropService& interop) {
+            interop.recordFrameBarriers(frame.command_buffer, context);
+            bool ready = true;
+            for (const auto completion : interop.frameCompletions()) {
+                if (!context.addFrameTimelineWait(completion.semaphore, completion.value,
+                                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) {
+                    LOG_ERROR("Unable to wait on scene frame completion timeline: {}", context.lastError());
+                    ready = false;
+                }
+            }
+            return ready;
+        }
+
+        lfs::Error offscreenError(const lfs::ErrorCode code, std::string detail) {
+            return lfs::make_error({
+                .code = code,
+                .domain = lfs::ErrorDomain::Vulkan,
+                .user_message = "Offscreen viewport rendering failed",
+                .detail = std::move(detail),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
         VulkanViewportPassParams referenceParams(const ViewportFrameDesc& desc, ViewRenderState& view_state,
                                                  std::array<std::shared_ptr<void>, 2>& lifetimes) {
             VulkanViewportPassParams params;
@@ -40,7 +92,6 @@ namespace lfs::vis {
             params.scene_image_size = desc.scene_image_size;
             params.scene_image_alloc_size = desc.scene_image_alloc_size;
             params.scene_image_flip_y = desc.scene_image_flip_y;
-            params.preserve_scene_image_binding = desc.preserve_scene_image_binding;
             params.scene_upscaler = desc.scene_upscaler;
             params.scene_upscaler_mode_unsupported = desc.scene_upscaler_mode_unsupported;
             params.grid_enabled = desc.grid_enabled;
@@ -57,12 +108,14 @@ namespace lfs::vis {
             params.vignette_intensity = desc.vignette_intensity;
             params.vignette_radius = desc.vignette_radius;
             params.vignette_softness = desc.vignette_softness;
+            params.surface_hover = desc.surface_hover;
             params.overlay_triangles = desc.overlay_triangles;
             params.shape_overlay_triangles = desc.shape_overlay_triangles;
             params.ui_shape_overlay_triangles = desc.ui_shape_overlay_triangles;
             params.post_ui_overlay_vertex_count = desc.post_ui_overlay_vertex_count;
             params.pivot_overlays = desc.pivot_overlays;
             params.textured_overlays = desc.textured_overlays;
+            params.textured_mesh_vertices = desc.textured_mesh_vertices;
             params.ui_textured_overlays = desc.ui_textured_overlays;
             params.frustum_overlay_data = desc.frustum_overlay_data;
             params.frustum_instances = desc.frustum_instances;
@@ -70,6 +123,7 @@ namespace lfs::vis {
             params.mesh_view_projection = desc.mesh_view_projection;
             params.mesh_camera_position = desc.mesh_camera_position;
             params.mesh_camera_backward = desc.mesh_camera_backward;
+            params.mesh_orthographic = desc.mesh_orthographic;
             params.mesh_depth_view = desc.mesh_depth_view;
             params.mesh_depth_view_min = desc.mesh_depth_view_min;
             params.mesh_depth_view_max = desc.mesh_depth_view_max;
@@ -77,6 +131,8 @@ namespace lfs::vis {
             params.mesh_items = desc.mesh_items;
             params.mesh_panels = desc.mesh_panels;
             params.environment = desc.environment;
+            params.camera_effects_enabled = desc.camera_effects_enabled;
+            params.camera_dof = desc.camera_dof;
             const auto frame_slot = desc.frame_slot;
             const auto export_locked = desc.export_locked;
             // Pull GPU mesh / environment frame populated by renderVulkanFrame.
@@ -91,6 +147,7 @@ namespace lfs::vis {
             params.mesh_view_projection = mesh_frame.view_projection;
             params.mesh_camera_position = mesh_frame.camera_position;
             params.mesh_camera_backward = mesh_frame.camera_backward;
+            params.mesh_orthographic = mesh_frame.orthographic;
             params.mesh_depth_view = mesh_frame.depth_view;
             params.mesh_depth_view_min = mesh_frame.depth_view_min;
             params.mesh_depth_view_max = mesh_frame.depth_view_max;
@@ -98,12 +155,13 @@ namespace lfs::vis {
             params.mesh_items = std::move(mesh_frame.items);
             params.mesh_panels = std::move(mesh_frame.panels);
             params.environment = std::move(mesh_frame.environment);
-            params.depth_blit = std::move(mesh_frame.depth_blit);
+            params.depth_blit = mesh_frame.depth_blit;
             params.split_view = std::move(mesh_frame.split_view);
             // Late bind: interop-owned scene / depth-blit / split-view fields. Must
             // run after params.split_view is populated (split stitching is gated on
             // params.split_view.enabled).
             vulkanViewRenderState(view_state).viewport_interop_.bindViewportParams(params, frame_slot, export_locked, view_state.frame_lifecycle_service_.isResizeDeferring());
+            matchViewportOpticsDepth(params, mesh_frame);
 
             const glm::ivec2 output_extent = temporal_frame
                                                  ? temporal_frame->input.output_extent
@@ -342,10 +400,16 @@ namespace lfs::vis {
         const auto& frame = state->mesh_frame;
         desc.mesh_view_projection = frame.view_projection;
         desc.mesh_camera_position = frame.camera_position;
+        desc.mesh_camera_backward = frame.camera_backward;
+        desc.mesh_orthographic = frame.orthographic;
+        desc.mesh_depth_view = frame.depth_view;
+        desc.mesh_depth_view_min = frame.depth_view_min;
+        desc.mesh_depth_view_max = frame.depth_view_max;
+        desc.mesh_depth_grayscale = frame.depth_grayscale;
         desc.mesh_items = frame.items;
         desc.mesh_panels = frame.panels;
         desc.environment = frame.environment;
-        desc.depth_blit = {.depth = frame.depth_blit.depth, .depth_is_ndc = frame.depth_blit.depth_is_ndc, .flip_y = frame.depth_blit.flip_y, .near_plane = frame.depth_blit.near_plane, .far_plane = frame.depth_blit.far_plane, .uv_scale = frame.depth_blit.uv_scale, .uv_clamp_max = frame.depth_blit.uv_clamp_max};
+        desc.depth_blit = {.depth = frame.depth_blit.depth, .depth_is_ndc = frame.depth_blit.depth_is_ndc, .flip_y = frame.depth_blit.flip_y, .near_plane = frame.depth_blit.near_plane, .far_plane = frame.depth_blit.far_plane, .uv_scale = frame.depth_blit.uv_scale, .uv_clamp_max = frame.depth_blit.uv_clamp_max, .orthographic = frame.depth_blit.orthographic};
         desc.scene_outputs.front().depth = frame.depth_blit.depth;
         if (frame.temporal) {
             desc.temporal = ViewportTemporalRequest{view.main_render_target_, frame.temporal->input,
@@ -411,15 +475,7 @@ namespace lfs::vis {
         if (!closed)
             LOG_ERROR("Unable to close dynamic rendering before viewport pre-render work: {}", context->lastError());
         if (ready) {
-            auto& interop = vulkanViewRenderState(view).viewport_interop_;
-            interop.recordFrameBarriers(native->command_buffer, *context);
-            for (const auto completion : interop.frameCompletions()) {
-                const VkPipelineStageFlags stage = temporal ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-                if (!context->addFrameTimelineWait(completion.semaphore, completion.value, stage)) {
-                    LOG_ERROR("Unable to wait on scene frame completion timeline: {}", context->lastError());
-                    ready = false;
-                }
-            }
+            ready = recordInterop(*context, *native, vulkanViewRenderState(view).viewport_interop_);
         }
         if (ready && temporal)
             static_cast<void>(recordPreRenderWork(frame, desc));
@@ -431,8 +487,10 @@ namespace lfs::vis {
         }
         if (!ready)
             return;
-        if (!desc.capture_scene) {
+        impl_->params.camera_effects_frame = native;
+        if (!desc.capture_scene || !impl_->params.needsComposedSceneCapture()) {
             record(frame, desc);
+            impl_->params.camera_effects_frame = nullptr;
             return;
         }
         struct SceneCapture {
@@ -449,6 +507,7 @@ namespace lfs::vis {
             context->cancelSceneCaptureRequest();
             impl_->params.scene_capture_context = nullptr;
             impl_->params.record_scene_capture = nullptr;
+            impl_->params.camera_effects_frame = nullptr;
         };
         try {
             record(frame, desc);
@@ -468,12 +527,73 @@ namespace lfs::vis {
                 interop.prepareFrame(*context, resize_deferring);
         }
     }
+    void publishViewportReference(ViewRenderState& view, const ViewportFrameResult& frame, const bool crop_to_fill) {
+        auto& state = vulkanViewRenderState(view);
+        auto& interop = state.viewport_interop_;
+        // The mirrored eye has the headset's aspect ratio, not the viewport's.
+        interop.setSceneImageCropToFill(crop_to_fill);
+        const auto resources = std::exchange(state.pending_frame_resources, {});
+        const VkSemaphore completion = resources ? resources->completion_semaphore : VK_NULL_HANDLE;
+        const std::uint64_t completion_value = resources ? resources->completion_value : 0;
+        if (resources && resources->external_image != VK_NULL_HANDLE) {
+            interop.setExternalSceneImage(
+                resources->external_image, resources->external_image_view,
+                resources->external_image_layout, frame.size, frame.flip_y,
+                resources->external_image_generation, completion, completion_value,
+                frame.alloc_size);
+        } else {
+            interop.setSceneImage(
+                frame.image, frame.size, frame.flip_y,
+                frame.split_left_image_generation != 0
+                    ? frame.split_left_image_generation
+                    : frame.image_generation,
+                completion, completion_value);
+        }
+        if (resources)
+            interop.addFrameCompletions(resources->additional_completions);
+        if (frame.split_right_image) {
+            interop.setSplitRightImage(frame.split_right_image, frame.split_right_size,
+                                       frame.split_right_flip_y,
+                                       frame.split_right_image_generation);
+        } else {
+            interop.clearSplitRightImage();
+        }
+
+        std::shared_ptr<const lfs::core::Tensor> depth;
+        {
+            std::lock_guard lock(state.mesh_frame_mutex);
+            depth = state.mesh_frame.depth_blit.depth;
+        }
+        if (depth && depth->is_valid() && depth->ndim() == 3 && depth->size(0) == 1) {
+            const glm::ivec2 size{static_cast<int>(depth->size(2)), static_cast<int>(depth->size(1))};
+            interop.setDepthBlitImage(std::move(depth), size, frame.image_generation);
+        } else {
+            interop.clearDepthBlitImage();
+        }
+    }
     size_t viewportReferenceFramesInFlight(GraphicsContext& graphics) {
         auto* context = vulkanContextOrNull(&graphics);
         return context ? context->framesInFlight() : 0;
     }
     void clearViewportReference(ViewRenderState& view) {
         vulkanViewRenderState(view).viewport_interop_.setSceneImage(nullptr, {}, false, 0);
+    }
+    void retireViewportReference(ViewRenderState& view) {
+        auto* const state = view.reference_state_.get();
+        if (!state)
+            return;
+        state->clearSceneOutput();
+        state->pending_frame_resources.reset();
+        {
+            std::lock_guard lock(state->mesh_frame_mutex);
+            state->mesh_frame = {};
+        }
+        state->viewport_interop_.dropSources();
+    }
+    void trimViewportReference(ViewRenderState& view, GraphicsContext& graphics) {
+        auto* const context = vulkanContextOrNull(&graphics);
+        if (context && view.reference_state_)
+            view.reference_state_->viewport_interop_.trimIdle(*context);
     }
     void shutdownViewportReference(ViewRenderState& view, GraphicsContext* graphics) {
         vulkanViewRenderState(view).viewport_interop_.shutdown(vulkanContextOrNull(graphics));
@@ -490,6 +610,131 @@ namespace lfs::vis {
     }
     void ViewportReferenceRenderer::discardImportMesh(uint64_t mesh_id) { impl_->pass.discardImportMesh(mesh_id); }
     SceneUpscalerSelection ViewportReferenceRenderer::sceneUpscalerSelection() const { return impl_->pass.sceneUpscalerSelection(); }
+
+    struct OffscreenViewportRenderer::Impl {
+        explicit Impl(GraphicsContext& graphics) : context(vulkanContextOrNull(&graphics)) {}
+
+        VulkanContext* context = nullptr;
+        VulkanViewportPass pass;
+        std::unique_ptr<ViewRenderState> view;
+        std::set<std::size_t> frame_slots;
+
+        void dropView() {
+            if (!view)
+                return;
+            vulkanViewRenderState(*view).viewport_interop_.shutdown(context);
+            view.reset();
+        }
+    };
+
+    OffscreenViewportRenderer::OffscreenViewportRenderer(GraphicsContext& graphics)
+        : impl_(std::make_unique<Impl>(graphics)) {}
+
+    OffscreenViewportRenderer::~OffscreenViewportRenderer() {
+        release();
+        if (impl_->context)
+            impl_->pass.shutdown();
+    }
+
+    bool OffscreenViewportRenderer::supported(const bool require_depth) const {
+        return impl_->context && impl_->context->validateOffscreenCapture(require_depth);
+    }
+
+    lfs::Status OffscreenViewportRenderer::checkSize(const glm::ivec2 render_size, std::uint64_t effect_scratch_bytes,
+                                                     const bool several_renders) const {
+        auto* const context = impl_->context;
+        if (!context || render_size.x <= 0 || render_size.y <= 0)
+            return lfs::Status::failure(offscreenError(lfs::ErrorCode::InvalidArgument, "Offscreen viewport is unavailable or empty"));
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
+        const VkExtent2D extent{static_cast<std::uint32_t>(render_size.x), static_cast<std::uint32_t>(render_size.y)};
+        if (std::max(extent.width, extent.height) > properties.limits.maxImageDimension2D ||
+            extent.width > properties.limits.maxFramebufferWidth || extent.height > properties.limits.maxFramebufferHeight)
+            return lfs::Status::failure(offscreenError(lfs::ErrorCode::InvalidArgument, "Offscreen viewport dimensions exceed the Vulkan limits"));
+        if (several_renders) {
+            const std::uint64_t scene_copy_bytes = std::uint64_t{4} * extent.width * extent.height;
+            effect_scratch_bytes += (context->framesInFlight() - 1) * (effect_scratch_bytes + scene_copy_bytes);
+        }
+        if (!context->fitsOffscreenCaptureAttachments(extent, effect_scratch_bytes))
+            return lfs::Status::failure(offscreenError(
+                lfs::ErrorCode::ResourceExhausted,
+                std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget", extent.width, extent.height)));
+        return {};
+    }
+
+    lfs::Result<ViewRenderState*> OffscreenViewportRenderer::begin() {
+        auto* const context = impl_->context;
+        if (!context)
+            return offscreenError(lfs::ErrorCode::Unsupported, "Offscreen viewport rendering needs the Vulkan viewport");
+        if (context->hasActiveFrame())
+            return offscreenError(lfs::ErrorCode::FailedPrecondition, "Cannot export camera effects during an active Vulkan frame");
+        if (!context->waitForSubmittedFrames())
+            return offscreenError(lfs::ErrorCode::Internal, "Unable to retire Vulkan frames before the offscreen export");
+        impl_->dropView();
+        impl_->view = std::make_unique<ViewRenderState>();
+        return impl_->view.get();
+    }
+
+    lfs::Result<WindowCapture> OffscreenViewportRenderer::compose(const ViewportFrameResult& output,
+                                                                  const ViewportFrameDesc& scene, const bool keep_targets) {
+        if (!impl_->context || !impl_->view)
+            return offscreenError(lfs::ErrorCode::FailedPrecondition, "Offscreen viewport has no render to compose");
+        auto& context = *impl_->context;
+        auto& view = *impl_->view;
+        auto& interop = vulkanViewRenderState(view).viewport_interop_;
+        publishViewportReference(view, output, false);
+        interop.prepareFrame(context, false);
+        VkClearValue clear{};
+        clear.color.float32[3] = 1.0f;
+        VulkanContext::Frame frame{};
+        if (!context.beginOffscreenFrame({static_cast<std::uint32_t>(output.size.x), static_cast<std::uint32_t>(output.size.y)},
+                                         clear, frame))
+            return offscreenError(lfs::ErrorCode::Internal, context.lastError());
+        impl_->frame_slots.insert(frame.frame_slot);
+
+        const bool finished = context.finishActiveRendering(frame.command_buffer);
+        const bool synchronized = finished && recordInterop(context, frame, interop);
+        if (!finished || !context.restartActiveRendering(frame.command_buffer, frame) || !synchronized)
+            return offscreenError(lfs::ErrorCode::Internal, context.lastError());
+
+        ViewportFrameDesc desc = scene;
+        desc.frame_slot = frame.frame_slot;
+        desc.framebuffer_extent = {frame.extent.width, frame.extent.height};
+        desc.viewport_pos = {0.0f, 0.0f};
+        desc.viewport_size = {static_cast<float>(frame.extent.width), static_cast<float>(frame.extent.height)};
+        desc.framebuffer_scale = {1.0f, 1.0f};
+        std::array<std::shared_ptr<void>, 2> lifetimes;
+        auto params = referenceParams(desc, view, lifetimes);
+        params.camera_effects_frame = &frame;
+        if (params.camera_dof.needsDepth() && (!params.camera_dof_depth_ready || !context.sceneDepthSampleView(frame)))
+            return offscreenError(lfs::ErrorCode::Unsupported, "Camera effects have no depth for the offscreen viewport");
+        if (!impl_->pass.init(context))
+            return offscreenError(lfs::ErrorCode::Internal, "Unable to initialize the offscreen viewport pass");
+        bool recorded = false;
+        params.camera_effects_recorded = &recorded;
+        impl_->pass.prepare(context, params);
+        impl_->pass.record(frame.command_buffer, frame.extent, params);
+        if (!recorded)
+            return offscreenError(lfs::ErrorCode::Internal, "Unable to compose the offscreen viewport with camera effects");
+        auto capture = context.captureAndEndActiveFrameRgba(false, keep_targets);
+        if (!capture)
+            return offscreenError(lfs::ErrorCode::Internal, std::move(capture.error()));
+        return WindowCapture{capture->width, capture->height, std::move(capture->rgba)};
+    }
+
+    void OffscreenViewportRenderer::release() {
+        auto* const context = impl_->context;
+        if (!context)
+            return;
+        context->discardOffscreenFrame();
+        if (!context->waitForSubmittedFrames())
+            return;
+        for (const auto slot : impl_->frame_slots)
+            impl_->pass.releaseOffscreenResources(slot);
+        impl_->frame_slots.clear();
+        impl_->dropView();
+    }
+
     std::unique_ptr<ViewportReferenceRenderer> createViewportReferenceRenderer(
         GraphicsContext&, std::shared_ptr<ViewportReferenceResources>& resources) {
         if (!resources)

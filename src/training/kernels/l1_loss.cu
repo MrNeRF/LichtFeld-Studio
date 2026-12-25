@@ -28,7 +28,7 @@ namespace lfs::training::kernels {
     // OPTIMIZED: Uses warp-level reductions (5-10× faster than CUB BlockReduce!)
     template <typename TargetT>
     __global__ void fused_l1_kernel(
-        const float* __restrict__ img1,
+        FloatImageView img1,
         const TargetT* __restrict__ img2,
         float* __restrict__ grad_out,
         float* __restrict__ partial_sums,
@@ -43,7 +43,7 @@ namespace lfs::training::kernels {
              idx < N;
              idx += blockDim.x * gridDim.x) {
 
-            const float diff = img1[idx] - target_value(img2, idx);
+            const float diff = img1.load(idx) - target_value(img2, idx);
             local_sum += fabsf(diff);
 
             // Store gradient: sign(diff) * grad_scale
@@ -86,14 +86,14 @@ namespace lfs::training::kernels {
 
     template <typename TargetT>
     void launch_fused_l1_loss_impl(
-        const float* img1,
+        FloatImageView img1,
         const TargetT* img2,
         float* grad_out,
         float* loss_out,
         float* temp_buffer,
         size_t N,
         cudaStream_t stream) {
-        LFS_ASSERT_MSG(img1 != nullptr && img2 != nullptr && grad_out != nullptr &&
+        LFS_ASSERT_MSG(static_cast<bool>(img1) && img2 != nullptr && grad_out != nullptr &&
                            loss_out != nullptr && temp_buffer != nullptr,
                        "Fused L1 loss pointers must be non-null");
         LFS_ASSERT_MSG(N > 0, "Fused L1 loss requires at least one element");
@@ -117,7 +117,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_fused_l1_loss(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         float* grad_out,
         float* loss_out,
@@ -129,7 +129,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_fused_l1_loss(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         float* grad_out,
         float* loss_out,

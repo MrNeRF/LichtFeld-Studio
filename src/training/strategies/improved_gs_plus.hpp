@@ -25,11 +25,15 @@ class MRNFStrategyTest_FreeSlotCountIsExactPastFloat32Precision_Test;
 
 namespace lfs::training {
 
-    class ImprovedGSPlus : public IStrategy, public ICheckpointStateAdopter {
+    class ImprovedGSPlus : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         ImprovedGSPlus() = delete;
 
         explicit ImprovedGSPlus(lfs::core::SplatData& splat_data);
+        ~ImprovedGSPlus() override;
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         // Preventing Move & copy operators
         ImprovedGSPlus(const ImprovedGSPlus&) = delete;
@@ -81,6 +85,8 @@ namespace lfs::training {
 
         lfs::core::Tensor edge_score_scratch(int iter) override;
         void on_edge_score_accumulated(int iter) override;
+        void on_edge_score_accumulated_sparse(int iter, const lfs::core::Tensor& visible_rows) override;
+        bool fold_step_stats_sparse(int backward_iter, const lfs::core::Tensor& visible_rows) override;
 
         // Get count of active (non-free) Gaussians
         size_t active_count() const;
@@ -88,12 +94,9 @@ namespace lfs::training {
         // Get count of free slots available for reuse
         size_t free_count() const;
 
-        // Get indices of active (non-free) Gaussians for export
-        lfs::core::Tensor get_active_indices() const;
-
         // Test hook for densification with quantization.
         void densify_for_test(const lfs::core::Tensor& scores, const int64_t allocation_budget) {
-            LAS_densify(scores, allocation_budget);
+            LAS_densify(scores, allocation_budget, free_count());
         }
 
     private:
@@ -101,6 +104,7 @@ namespace lfs::training {
         const lfs::gpu_ops::McmcOps* mcmc_ops_ = nullptr;
         const lfs::gpu_ops::MrnfOps& mrnf_ops() const;
         const lfs::gpu_ops::MrnfOps* mrnf_ops_ = nullptr;
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
         friend class ::CropDampingStrategyTest_IgsPlusRejectedRowsAreNeverSampledAtZeroScale_Test;
         friend class ::MRNFStrategyTest_FreeSlotCountIsExactPastFloat32Precision_Test;
 
@@ -113,7 +117,7 @@ namespace lfs::training {
             const lfs::core::Tensor& scores) const;
         // Consumes both score buffers: they are normalized and combined in place.
         void densify_with_score(lfs::core::Tensor& edge_scores, lfs::core::Tensor& error_scores, const int64_t budget);
-        void LAS_densify(const lfs::core::Tensor& scores, const int64_t allocation_budget);
+        void LAS_densify(const lfs::core::Tensor& scores, const int64_t allocation_budget, size_t free_slots);
 
         void reset_opacity();
         void opacity_prune(const int iter);
@@ -128,7 +132,9 @@ namespace lfs::training {
             const lfs::core::Tensor& shN,
             const lfs::core::Tensor& opacities,
             int64_t count,
-            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr);
+            lfs::training::sh_value::ShNMutationBatch* shn_batch = nullptr,
+            const lfs::core::Tensor* precomputed_free_indices = nullptr,
+            size_t* precomputed_free_offset = nullptr);
 
         struct PendingFailureSnapshot {
             bool valid = false;
@@ -168,6 +174,8 @@ namespace lfs::training {
         lfs::core::Tensor _edge_score_sum;
         lfs::core::Tensor _edge_view_scores;
         int _edge_sample_count = 0;
+        bool _edge_view_scores_clean = false;
+        bool _step_stats_folded_sparse = false;
         lfs::core::Tensor _error_score_max;
         bool _precompute_valid = false;
 

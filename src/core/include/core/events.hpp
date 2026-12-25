@@ -7,10 +7,12 @@
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/extracted_frame.hpp"
 #include "core/side_dock.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/uuid.hpp"
 #include "geometry/bounding_box.hpp"
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <glm/glm.hpp>
 #include <optional>
 #include <string>
@@ -39,7 +41,10 @@ namespace lfs::core {
                               GALLERY_SSOG = 11,
                               GALLERY_SPZ = 12, // Internal local-node staging for gallery bundles.
                               GLB = 13,
-                              COUNT = 14 }; // Keep last; the scene exporter registry must cover every format.
+                              TRIGSBIN = 14,
+                              ASOG = 15,
+                              SCHEMATIC = 16,
+                              COUNT = 17 }; // Keep last; the scene exporter registry must cover every format.
 
 // Event macro using shared event bridge (solves singleton duplication between exe and Python module)
 #define EVENT(Name, ...)                                   \
@@ -68,7 +73,7 @@ namespace lfs::core {
             EVENT(ResetTraining, );
             // LoadFile::user_batch records a UI drop (one or more files), not
             // a file count. Confirmation continuations retain this provenance.
-            EVENT(LoadFile, std::filesystem::path path; bool is_dataset; std::filesystem::path output_path = {}; std::filesystem::path init_path = {}; std::vector<std::filesystem::path> add_splat_paths = {}; std::vector<bool> add_splat_freeze = {}; float freeze_lr_scale = 0.0f; bool exclude_frozen_add_splats_from_export = false; std::string centralize_dataset = {}; std::optional<int> max_width = {}; std::optional<int> min_track_length = {}; bool apply_auto_crop = false; bool stop_training = false; bool discard_changes = false; bool replace = false; std::vector<std::filesystem::path> paths = {}; bool user_batch = false; std::string images_folder = {};);
+            EVENT(LoadFile, std::filesystem::path path; bool is_dataset; std::filesystem::path output_path = {}; std::filesystem::path init_path = {}; std::vector<std::filesystem::path> add_splat_paths = {}; std::vector<bool> add_splat_freeze = {}; float freeze_lr_scale = 0.0f; bool exclude_frozen_add_splats_from_export = false; std::string centralize_dataset = {}; std::optional<int> max_width = {}; std::optional<int> min_track_length = {}; bool apply_auto_crop = false; bool stop_training = false; bool discard_changes = false; bool replace = false; std::vector<std::filesystem::path> paths = {}; bool user_batch = false; std::string images_folder = {}; bool temporal_capture = false; float ply_sequence_fps = 0.0f; std::vector<std::filesystem::path> ply_sequence_leftovers = {}; bool preserve_view = false;);
             EVENT(PrepareGalleryProject, std::filesystem::path source_path; std::filesystem::path destination; ExportFormat payload_format = ExportFormat::GALLERY_SOG; std::string expected_commit_uuid;);
             EVENT(CreateSplatFromPhoto, std::filesystem::path path;);
             EVENT(LoadGalleryScene, std::vector<std::filesystem::path> paths; std::vector<std::string> names; std::vector<glm::mat4> transforms; std::vector<int> sh_degrees; std::string group_name; bool hidden = false;);
@@ -76,7 +81,9 @@ namespace lfs::core {
             EVENT(ImportColmapCameras, std::filesystem::path sparse_path;);
             EVENT(LoadConfigFile, std::filesystem::path path;);
             EVENT(ShowNewProjectDialog, std::filesystem::path source_path;);
-            EVENT(ShowVideoExtractor, std::filesystem::path video_path;);
+            EVENT(ChooseVideoDropAction, std::filesystem::path path; std::vector<std::filesystem::path> paths = {};);
+            EVENT(ShowVideoExtractor, std::filesystem::path video_path; std::vector<std::filesystem::path> video_paths = {};);
+            EVENT(OpenSlamCapture, std::filesystem::path path; bool auto_start = false; std::vector<std::filesystem::path> paths = {}; std::filesystem::path calibration_path = {}; std::vector<std::filesystem::path> mask_paths = {};);
             EVENT(ShowResumeCheckpointPopup, std::filesystem::path checkpoint_path;);
             EVENT(NewProject, bool discard_changes = false; bool stop_training = false;);
             EVENT(ProjectSave, bool regenerate_preview = true;);
@@ -90,7 +97,7 @@ namespace lfs::core {
                   std::function<void(const std::string&)> on_started;);
             EVENT(ProjectEmbedDataset, );
             EVENT(ShowProjectSwitchConfirmation, bool new_project = false; std::filesystem::path path; bool keep_asset_manager_open = false; std::filesystem::path create_path = {}; bool allow_existing_destination_replacement = false; bool stop_training = false;);
-            EVENT(ShowLoadFileConfirmation, std::vector<std::filesystem::path> paths; bool is_dataset = false; bool replace = false; bool user_batch = false;);
+            EVENT(ShowLoadFileConfirmation, std::vector<std::filesystem::path> paths; bool is_dataset = false; bool replace = false; bool user_batch = false; std::function<void(bool)> continue_load = {};);
             EVENT(ShowStopTrainingConfirmation, bool new_project = false; std::filesystem::path path; bool discard_changes = false; bool keep_asset_manager_open = false; std::filesystem::path create_path = {}; bool allow_existing_destination_replacement = false;);
             EVENT(SetReopenLastProject, bool enabled;);
             EVENT(SetAutoSaveOnClose, bool enabled;);
@@ -113,8 +120,10 @@ namespace lfs::core {
             EVENT(SetVrPreferences, bool enabled; float resolution_scale; float scene_units_per_meter; float move_speed; bool show_hands; bool persist;);
             EVENT(ShowWindow, std::string window_name; bool show;);
             EVENT(ExecuteConsole, std::string command;);
-            EVENT(GoToCamView, int cam_id;);
-            EVENT(OpenCameraPreview, int cam_id;);
+            inline constexpr int kDefaultCameraViewIndex = -1;
+            inline constexpr int kRawCameraViewIndex = -2;
+            EVENT(GoToCamView, int cam_id; int view_index = kDefaultCameraViewIndex;);
+            EVENT(OpenCameraPreview, int cam_id; int view_index = kDefaultCameraViewIndex;);
             EVENT(OpenImagePreview, std::vector<std::filesystem::path> paths; std::filesystem::path weights;
                   std::vector<ExtractedFrame> frames{}; std::filesystem::path video{};
                   std::filesystem::path output{}; Uuid run{};);
@@ -211,11 +220,11 @@ namespace lfs::core {
         namespace state {
             // Training state
             EVENT(TrainingStarted, int total_iterations;);
-            EVENT(TrainingProgress, int iteration; float loss; int num_gaussians; bool is_refining = false;);
+            EVENT(TrainingProgress, int iteration; float loss; int num_gaussians; bool is_refining = false; std::optional<TemporalFrameSample> temporal = {};);
             EVENT(TrainingPaused, int iteration;);
             EVENT(TrainingResumed, int iteration;);
             EVENT(TrainingStartRejected, std::string error; std::optional<core::WireError> error_info;);
-            EVENT(TrainingCompleted, int iteration; float final_loss; float elapsed_seconds; bool success; bool user_stopped; std::optional<std::string> error; bool resource_exhausted = false; std::optional<core::WireError> error_info; bool suppress_notification = false; std::string error_message_key;);
+            EVENT(TrainingCompleted, int iteration; float final_loss; float elapsed_seconds; bool success; bool user_stopped; std::optional<std::string> error; bool resource_exhausted = false; std::optional<core::WireError> error_info; bool suppress_notification = false; std::string error_message_key{}; bool project_save_failed = false;);
             EVENT(TrainingStopped, int iteration; bool user_requested;);
 
             // Scene state
@@ -244,7 +253,8 @@ namespace lfs::core {
                   bool success;
                   std::optional<std::string> error;
                   size_t num_images;
-                  size_t num_points;);
+                  size_t num_points;
+                  bool preserve_view = false;);
             EVENT(ConfigLoadFailed, std::filesystem::path path; std::string error;);
             EVENT(FileDropFailed, std::vector<std::string> files; std::string error;);
             EVENT(SplatBatchLoadFailed, std::vector<std::pair<std::filesystem::path, std::string>> failures; size_t loaded_count;);
@@ -348,6 +358,7 @@ namespace lfs::core {
             EVENT(FocusTrainingPanel, );
             EVENT(ToggleUI, );
             EVENT(ToggleSideDock, SideDock side;);
+            EVENT(ToggleBottomDockCorner, SideDock side;);
             EVENT(RevealPanel, std::string id;);
             EVENT(ToggleFullscreen, );
             EVENT(ToggleVramHud, );

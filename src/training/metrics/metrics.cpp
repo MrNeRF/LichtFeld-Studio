@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "metrics.hpp"
+#include "../components/corner_wedges.hpp"
 #include "../noise_infill.hpp"
 #include "core/camera_views.hpp"
 #include "core/events.hpp"
+#include "core/filename_key.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -27,12 +29,14 @@
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "lfs/training/ops/extensions.hpp"
 #include "lfs/training/ops/fast_services.hpp"
 #include "lfs/training/ops/geometry_types.hpp"
 #include "lfs/training/ops/gsplat_services.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "mesh_mask.hpp"
 #include "training/components/calibration_correction.hpp"
+#include "training/rasterization/lens_domain.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -45,10 +49,12 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -126,16 +132,30 @@ namespace lfs::training {
         }
 
         // Saved evaluation images are named after their camera; a repeated stem keeps its view index.
-        std::vector<std::string> eval_image_stems(const CameraDataset& dataset) {
+        std::vector<std::string> eval_image_stems(const CameraDataset& dataset, const std::filesystem::path& directory) {
             std::vector<std::string> stems;
             stems.reserve(dataset.size());
-            std::unordered_set<std::string> used;
             for (size_t i = 0; i < dataset.size(); ++i) {
-                auto stem = lfs::core::path_to_utf8(
-                    lfs::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem());
-                if (stem.empty() || !used.insert(stem).second)
-                    stem = stem.empty() ? std::to_string(i) : std::format("{}_{}", stem, i);
-                stems.push_back(std::move(stem));
+                stems.push_back(lfs::core::path_to_utf8(
+                    lfs::core::utf8_to_path(dataset.get_camera(i)->image_name()).stem()));
+            }
+            // Preserve original stems even if a generated suffix would match a later image.
+            const bool case_sensitive = lfs::core::detail::artifact_directory_case_sensitive(directory);
+            const auto key = [case_sensitive](const std::string& stem) {
+                return lfs::core::detail::artifact_filename_key(lfs::core::utf8_to_path(stem + ".png"), case_sensitive);
+            };
+            std::unordered_set<std::filesystem::path> original;
+            for (const auto& stem : stems)
+                original.insert(key(stem));
+            std::unordered_set<std::filesystem::path> used;
+            for (size_t i = 0; i < stems.size(); ++i) {
+                auto& stem = stems[i];
+                if (!stem.empty() && used.insert(key(stem)).second)
+                    continue;
+                const auto base = stem.empty() ? std::to_string(i) : std::format("{}_{}", stem, i);
+                stem = base;
+                for (size_t suffix = 1; original.contains(key(stem)) || !used.insert(key(stem)).second; ++suffix)
+                    stem = std::format("{}_{}", base, suffix);
             }
             return stems;
         }
@@ -181,14 +201,31 @@ namespace lfs::training {
             }
         };
 
+        // The faces of a wide photograph are scored on its own sensor where the backend can put their renders back
+        // together, and each in its own pinhole grid elsewhere.
         bool score_distorted_grid(const lfs::core::Camera& camera,
                                   const lfs::core::param::TrainingParameters& params) {
-            return params.optimization.eval_space == lfs::core::param::EvalSpace::Distorted &&
-                   !is_view(camera.undistort_params());
+            if (params.optimization.eval_space != lfs::core::param::EvalSpace::Distorted)
+                return false;
+            if (!is_view(camera.undistort_params()))
+                return true;
+            const auto* const lens = training_op_extensions(lfs::core::default_gpu_backend()).lens;
+            return lens && lens->stitch_faces;
+        }
+
+        bool renders_with_gut(const lfs::core::param::TrainingParameters& params) {
+            return params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT;
+        }
+
+        // Whether FastGS projects the camera through its calibrated lens on this backend, not as a pinhole.
+        bool fast_projects_native_lens(const lfs::core::Camera& camera) {
+            const auto* const fast = training_ops(lfs::core::default_gpu_backend()).fast;
+            return fast && fast->native_lens && renders_through_calibrated_lens(camera);
         }
 
         lfs::io::LoadParams evaluation_load_params(const lfs::core::Camera& camera,
-                                                   const lfs::core::param::TrainingParameters& params) {
+                                                   const lfs::core::param::TrainingParameters& params,
+                                                   std::shared_ptr<const lfs::io::video::CubeLut> input_lut) {
             lfs::io::LoadParams load_params;
             load_params.resize_factor = params.dataset.resize_factor;
             load_params.max_width = params.dataset.max_width;
@@ -202,9 +239,9 @@ namespace lfs::training {
             load_params.decode_16bit = !exact_uint8;
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
-            if (params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(camera, params))
+            if (camera.is_undistort_prepared() && !score_distorted_grid(camera, params))
                 load_params.undistort = &camera.undistort_params();
+            load_params.input_lut = std::move(input_lut);
             return load_params;
         }
     } // namespace
@@ -228,7 +265,8 @@ namespace lfs::training {
                                                               const lfs::core::Camera& camera,
                                                               const lfs::core::param::TrainingParameters& params,
                                                               const bool undistort) {
-        auto load_params = evaluation_load_params(camera, params);
+        // The input LUT belongs to the dataset's photos; a test image already has the converted colors.
+        auto load_params = evaluation_load_params(camera, params, nullptr);
         if (!undistort)
             load_params.undistort = nullptr;
         if (load_params.output_uint8 &&
@@ -289,8 +327,12 @@ namespace lfs::training {
         return 32;
     }
 
+    static float psnr_from_mse(float mse, float range) {
+        return 20.0f * std::log10(range / std::sqrt(std::max(mse, 1.e-10f)));
+    }
+
     float PSNR::compute(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                        const lfs::core::Tensor& mask) const {
+                        const lfs::core::Tensor& mask, float* mean_squared_error) const {
         if (pred.shape() != target.shape()) {
             throw std::runtime_error("PSNR: prediction and target must have the same shape");
         }
@@ -319,10 +361,9 @@ namespace lfs::training {
             throw std::runtime_error("PSNR: produced non-finite MSE");
         }
 
-        if (mse < 1e-10f)
-            mse = 1e-10f;
-
-        return 20.0f * std::log10(data_range_ / std::sqrt(mse));
+        if (mean_squared_error)
+            *mean_squared_error = mse;
+        return psnr_from_mse(mse, data_range_);
     }
 
     // SSIM Implementation using LibTorch-free kernels
@@ -335,13 +376,7 @@ namespace lfs::training {
         return compute_impl(pred, target, mask, true);
     }
 
-    float SSIM::compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
-                             const lfs::core::Tensor& mask, const bool normalize_windows,
-                             lfs::core::Tensor* const shared_map) {
-        if (pred.shape() != target.shape()) {
-            throw std::runtime_error("SSIM: prediction and target must have the same shape");
-        }
-
+    const lfs::gpu_ops::PhotometricOps& SSIM::ops() {
         if (ops_ == nullptr) {
             const auto backend = lfs::core::default_gpu_backend();
             if (const auto reason = unavailable_training_family(backend, Family::Photometric)) {
@@ -355,6 +390,22 @@ namespace lfs::training {
         if (!saved_.backend) {
             saved_.backend = ops_->create();
         }
+        return *ops_;
+    }
+
+    lfs::core::Tensor SSIM::map(const lfs::core::Tensor& pred, const lfs::core::Tensor& target) {
+        (void)ops().metric(saved_, pred, target, true, false);
+        return saved_.ssim_map;
+    }
+
+    float SSIM::compute_impl(const lfs::core::Tensor& pred, const lfs::core::Tensor& target,
+                             const lfs::core::Tensor& mask, const bool normalize_windows,
+                             lfs::core::Tensor* const shared_map) {
+        if (pred.shape() != target.shape()) {
+            throw std::runtime_error("SSIM: prediction and target must have the same shape");
+        }
+
+        const auto& photometric = ops();
 
         if (mask.is_valid()) {
             // Ordinary masks exclude samples from each window as well as its center.
@@ -368,12 +419,11 @@ namespace lfs::training {
 
             lfs::core::Tensor ssim_map;
             if (normalize_windows) {
-                ssim_map = ops_->masked_metric_map(pred, target, mask);
+                ssim_map = photometric.masked_metric_map(pred, target, mask);
             } else if (shared_map && shared_map->is_valid()) {
                 ssim_map = *shared_map;
             } else {
-                (void)ops_->metric(saved_, pred, target, true, false);
-                ssim_map = saved_.ssim_map;
+                ssim_map = map(pred, target);
                 if (shared_map) {
                     // PhotoSaved::ssim_map is a reused workspace. Own the copy before another set scores.
                     ssim_map = ssim_map.clone();
@@ -395,7 +445,7 @@ namespace lfs::training {
             return masked_ssim;
         }
 
-        auto ssim_value = ops_->metric(saved_, pred, target, false, apply_valid_padding_);
+        auto ssim_value = photometric.metric(saved_, pred, target, false, apply_valid_padding_);
         const float value = ssim_value.mean().item<float>();
         if (!std::isfinite(value)) {
             throw std::runtime_error("SSIM: produced non-finite SSIM");
@@ -432,6 +482,53 @@ namespace lfs::training {
                    v10 * wx * (1.0f - wy) +
                    v01 * (1.0f - wx) * wy +
                    v11 * wx * wy;
+        }
+
+        float bilinear_sample_hw_allow_zero(const float* values, const int height, const int width,
+                                            const float x, const float y) {
+            const float px = std::clamp(x - 0.5f, 0.0f, static_cast<float>((std::max)(width - 1, 0)));
+            const float py = std::clamp(y - 0.5f, 0.0f, static_cast<float>((std::max)(height - 1, 0)));
+            const int x0 = static_cast<int>(px);
+            const int y0 = static_cast<int>(py);
+            const int x1 = (std::min)(x0 + 1, (std::max)(width - 1, 0));
+            const int y1 = (std::min)(y0 + 1, (std::max)(height - 1, 0));
+            const float wx = px - static_cast<float>(x0);
+            const float wy = py - static_cast<float>(y0);
+            const std::array<size_t, 4> indices{
+                static_cast<size_t>(y0) * static_cast<size_t>(width) + static_cast<size_t>(x0),
+                static_cast<size_t>(y0) * static_cast<size_t>(width) + static_cast<size_t>(x1),
+                static_cast<size_t>(y1) * static_cast<size_t>(width) + static_cast<size_t>(x0),
+                static_cast<size_t>(y1) * static_cast<size_t>(width) + static_cast<size_t>(x1)};
+            const std::array<float, 4> weights{
+                (1.0f - wx) * (1.0f - wy),
+                wx * (1.0f - wy),
+                (1.0f - wx) * wy,
+                wx * wy};
+            float result = 0.0f;
+            for (size_t i = 0; i < indices.size(); ++i) {
+                if (!(weights[i] > 0.0f))
+                    continue;
+                const float sample = values[indices[i]];
+                if (!std::isfinite(sample))
+                    return std::numeric_limits<float>::quiet_NaN();
+                result += sample * weights[i];
+            }
+            return result;
+        }
+
+        std::optional<RenderCoverage> mean_coverage(const std::vector<RenderCoverage>& views) {
+            if (views.empty())
+                return std::nullopt;
+            const auto mean = [&views](float RenderCoverage::*const member) {
+                double sum = 0.0;
+                for (const auto& view : views)
+                    sum += static_cast<double>(view.*member);
+                return static_cast<float>(sum / static_cast<double>(views.size()));
+            };
+            return RenderCoverage{.mean_alpha = mean(&RenderCoverage::mean_alpha),
+                                  .mean_transmittance = mean(&RenderCoverage::mean_transmittance),
+                                  .frac_alpha_lt_99 = mean(&RenderCoverage::frac_alpha_lt_99),
+                                  .frac_alpha_lt_90 = mean(&RenderCoverage::frac_alpha_lt_90)};
         }
 
         std::optional<float> mean_of_finite(const std::vector<float>& values) {
@@ -493,7 +590,7 @@ namespace lfs::training {
             nlohmann::json document{{"iteration", iteration}, {"psnr", green.psnr}, {"ssim", green.ssim}, {"lpips", json_metric(green.lpips)}};
             try {
                 // The surface opacity score renders with the pinhole rasterizer.
-                if (!params.optimization.gut) {
+                if (!renders_with_gut(params)) {
                     const auto scored = surface_see_through(model, rows, cameras, params.optimization.mip_filter, on_view_boundary);
                     if (!scored) {
                         LOG_WARN("Eval: surface opacity not scored: stopped, or no view sees the inside of the mesh");
@@ -678,7 +775,166 @@ namespace lfs::training {
             .invert = invert};
     }
 
-    lfs::Result<PreparedEvaluationView> prepare_evaluation_view(
+    namespace {
+        core::Tensor geometry_mask(const EvaluationMaskSources& sources, const core::Camera& camera,
+                                   const EvaluationRenderGeometry& geometry,
+                                   const core::UndistortParams* lens = nullptr,
+                                   const core::NativeLens* native_lens = nullptr) {
+            const auto R = camera.R().cpu().contiguous().to_vector();
+            const auto T = camera.T().cpu().contiguous().to_vector();
+            const MeshMaskCamera grid{
+                {R[0], R[1], R[2], T[0], R[3], R[4], R[5], T[1], R[6], R[7], R[8], T[2]},
+                lens ? lens->src_fx : geometry.fx,
+                lens ? lens->src_fy : geometry.fy,
+                lens ? lens->src_cx : geometry.cx,
+                lens ? lens->src_cy : geometry.cy,
+                lens ? lens->src_width : geometry.width,
+                lens ? lens->src_height : geometry.height};
+            if (const auto* mesh = sources.mesh) {
+                assert(native_lens == nullptr);
+                auto coverage = lens
+                                    ? rasterize_mesh_coverage(mesh->vertices, mesh->indices, grid,
+                                                              core::inverse_distortion_sample_map(*lens, nullptr), *lens, mesh->z_near)
+                                    : rasterize_mesh_coverage(mesh->vertices, mesh->indices, grid, mesh->z_near);
+                if (mesh->invert)
+                    coverage = coverage.eq(0).to(core::DataType::UInt8);
+                return coverage;
+            }
+            const auto& points = *sources.points;
+            if (native_lens)
+                return splat_point_coverage(points.means, grid, points.radius, points.close, *native_lens);
+            return splat_point_coverage(points.means, grid, points.radius, points.close, lens);
+        }
+
+        // Renders the splat mask apart from the scored image. The alpha is read before the renderer goes away.
+        class SplatMaskRenderer {
+        public:
+            core::Tensor alpha(const EvaluationSplat& mask, core::Camera& camera,
+                               const core::param::TrainingParameters& params,
+                               const core::Tensor& background, const float dilation) {
+                const auto backend = core::default_gpu_backend();
+                const auto& ops = training_ops(backend);
+                auto& model = const_cast<core::SplatData&>(mask.model);
+                auto bg = background.is_valid() ? background : core::Tensor::zeros({3}, core::Device::GPU);
+                core::Tensor alpha;
+                try {
+                    if (renders_with_gut(params)) {
+                        if (!ops.gsplat)
+                            throw std::runtime_error(*unavailable_training_family(backend, Family::Gsplat));
+                        if (!gsplat_.backend)
+                            gsplat_.backend = ops.gsplat->create();
+                        alpha = gsplat_infer(*ops.gsplat, gsplat_, camera, model, bg, 1.0f, params.optimization.mip_filter).alpha;
+                    } else {
+                        if (!ops.fast)
+                            throw std::runtime_error(*unavailable_training_family(backend, Family::Fast));
+                        if (!fast_.backend)
+                            fast_.backend = ops.fast->create();
+                        alpha = fast_infer(*ops.fast, fast_, camera, model, bg, params.optimization.mip_filter, {}, false,
+                                           dilation)
+                                    .alpha;
+                    }
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("splat mask render failed: ") + e.what());
+                }
+                if (!alpha.is_valid())
+                    throw std::runtime_error("splat mask render has no alpha");
+                alpha.set_stream(core::TensorExecutionTarget::current());
+                return alpha;
+            }
+
+        private:
+            gpu_ops::GsplatSaved gsplat_;
+            gpu_ops::FastSaved fast_;
+        };
+
+        struct ParentRender {
+            std::vector<core::Camera*> siblings;
+            const EvaluationViewSource* source;
+            SourceImage stitched;
+
+            lfs::Result<EvaluationRenderResult> render(const EvaluationViewInputs& inputs, const core::param::TrainingParameters& params, const EvaluationMaskSources& masks, const core::Tensor& background) {
+                std::vector<FaceImage> images;
+                SplatMaskRenderer mask_renderer;
+                const auto save = [](const core::Tensor& image) {
+                    if (!image.is_valid())
+                        return core::Tensor{};
+                    image.sync_to_stream(core::TensorExecutionTarget::current());
+                    return image.contiguous().clone();
+                };
+                for (auto* face : siblings) {
+                    auto p = core::prepare_undistort_params(face->undistort_params(), inputs.source_width, inputs.source_height,
+                                                            params.dataset.resize_factor, params.dataset.max_width);
+                    core::Camera camera(*face, face->world_view_transform());
+                    camera.set_image_dimensions(p.dst_width, p.dst_height);
+                    core::Tensor coverage;
+                    if (masks.mesh || masks.points) {
+                        coverage = geometry_mask(masks, camera, {p.dst_width, p.dst_height, p.dst_fx, p.dst_fy, p.dst_cx, p.dst_cy, true})
+                                       .to(core::DataType::Float32);
+                    } else if (masks.splat) {
+                        coverage = squeeze_to_hw(mask_renderer.alpha(*masks.splat, camera, params, background, 1.f))
+                                       .ge(masks.splat->opacity)
+                                       .to(core::DataType::Float32);
+                    }
+                    auto rendered = source->render(*face, camera, 1.f);
+                    if (!rendered)
+                        return std::move(rendered.error());
+                    const auto& out = rendered->output;
+                    const size_t h = static_cast<size_t>(p.dst_height);
+                    const size_t w = static_cast<size_t>(p.dst_width);
+                    const auto valid_3chw = [&](const core::Tensor& t) {
+                        return t.is_valid() && t.device() == core::Device::GPU &&
+                               t.dtype() == core::DataType::Float32 &&
+                               t.shape() == core::TensorShape({3, h, w});
+                    };
+                    const auto normalize_hw = [&](const core::Tensor& t) -> std::optional<core::Tensor> {
+                        if (!t.is_valid())
+                            return core::Tensor{};
+                        if (t.device() != core::Device::GPU || t.dtype() != core::DataType::Float32)
+                            return std::nullopt;
+                        auto hw = squeeze_to_hw(t);
+                        if (hw.ndim() != 2 || hw.shape()[0] != h || hw.shape()[1] != w)
+                            return std::nullopt;
+                        return save(hw);
+                    };
+                    if (!valid_3chw(out.image))
+                        return evaluation_error("Invalid pinhole render dimensions", LFS_SOURCE_SITE_CURRENT());
+                    if (rendered->raw_image.is_valid() && !valid_3chw(rendered->raw_image))
+                        return evaluation_error("Invalid pinhole raw image plane", LFS_SOURCE_SITE_CURRENT());
+                    if (out.normal.is_valid() && !valid_3chw(out.normal))
+                        return evaluation_error("Invalid pinhole normal plane", LFS_SOURCE_SITE_CURRENT());
+                    const auto alpha_hw = normalize_hw(out.alpha);
+                    const auto depth_hw = normalize_hw(out.depth);
+                    const auto cov_hw = normalize_hw(coverage);
+                    if (!alpha_hw || !depth_hw || !cov_hw)
+                        return evaluation_error("Invalid pinhole auxiliary render plane", LFS_SOURCE_SITE_CURRENT());
+                    images.push_back({p, save(out.image), save(rendered->raw_image), *alpha_hw, *depth_hw, save(out.normal), *cov_hw});
+                }
+                const auto consistent = [&](auto member) {
+                    const bool any = std::ranges::any_of(images, [&](const FaceImage& img) { return (img.*member).is_valid(); });
+                    const bool all = std::ranges::all_of(images, [&](const FaceImage& img) { return (img.*member).is_valid(); });
+                    return !any || all;
+                };
+                if (!consistent(&FaceImage::raw) || !consistent(&FaceImage::alpha) ||
+                    !consistent(&FaceImage::depth) || !consistent(&FaceImage::normal) ||
+                    !consistent(&FaceImage::coverage)) {
+                    return evaluation_error("Inconsistent optional render planes across sibling pinhole views",
+                                            LFS_SOURCE_SITE_CURRENT());
+                }
+                stitched = training_op_extensions(core::default_gpu_backend()).lens->stitch_faces(images, inputs.user_mask);
+                EvaluationRenderResult result;
+                result.output.image = stitched.rgb;
+                result.output.alpha = stitched.alpha;
+                result.output.normal = stitched.normal;
+                result.output.depth = stitched.depth;
+                result.output.width = inputs.source_width;
+                result.output.height = inputs.source_height;
+                result.raw_image = stitched.raw;
+                return result;
+            }
+        };
+    } // namespace
+
+    static lfs::Result<PreparedEvaluationView> prepare_view(
         lfs::core::Camera& camera,
         const lfs::core::param::TrainingParameters& params,
         const EvaluationRenderFn& render,
@@ -686,7 +942,8 @@ namespace lfs::training {
         lfs::io::PipelinedImageLoader* image_loader,
         const EvaluationMaskSources& mask_sources,
         const lfs::core::Tensor& background,
-        const int warp_supersample) {
+        const int warp_supersample, const bool depth_is_alpha_accumulated,
+        ParentRender* parent, const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut) {
         assert(warp_supersample >= 1);
         const auto* mesh = mask_sources.mesh;
         const auto* points = mask_sources.points;
@@ -699,9 +956,9 @@ namespace lfs::training {
         std::optional<lfs::core::UndistortParams> scaled_undistort;
         std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
         try {
-            const bool undistorted_reference =
-                params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(camera, params);
+            // A prepared camera trains and renders in its undistorted grid whatever --undistort says, so it is
+            // scored in that grid, or warped back into its source lens.
+            const bool undistorted_reference = camera.is_undistort_prepared() && !score_distorted_grid(camera, params);
             if (cached_inputs) {
                 inputs = *cached_inputs;
                 if (!inputs.gt_image.is_valid() || inputs.source_width <= 0 ||
@@ -714,7 +971,7 @@ namespace lfs::training {
                     image_loader = fallback_image_loader.get();
                 }
                 inputs.bit_depth = evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth);
-                const auto load_params = evaluation_load_params(camera, params);
+                const auto load_params = evaluation_load_params(camera, params, input_lut);
                 inputs.gt_image = image_loader->load_image_immediate(camera.image_path(), load_params);
                 if (!inputs.gt_image.is_valid() || inputs.gt_image.ndim() != 3 ||
                     inputs.gt_image.shape()[0] != 3)
@@ -735,7 +992,7 @@ namespace lfs::training {
                 }
             }
 
-            if (params.optimization.undistort && camera.is_undistort_prepared()) {
+            if (camera.is_undistort_prepared()) {
                 scaled_undistort = lfs::core::prepare_undistort_params(
                     camera.undistort_params(), inputs.source_width, inputs.source_height,
                     params.dataset.resize_factor, params.dataset.max_width);
@@ -803,15 +1060,16 @@ namespace lfs::training {
             int render_height = inputs.source_height;
             float dilation_scale = 1.0f;
             const bool distorted_evaluation =
-                scaled_undistort && !undistorted_reference;
-            const bool native_gut_evaluation = distorted_evaluation && params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT;
+                scaled_undistort && !undistorted_reference && !parent;
+            const bool native_gut_evaluation = distorted_evaluation && renders_with_gut(params);
             const bool warp_to_distorted = distorted_evaluation && !native_gut_evaluation;
             // Geometric masks follow the lens the scored image was taken with: the source lens when
-            // evaluating distorted images, and the camera's own lens when GUT renders it without --undistort.
+            // evaluating distorted images, and the camera's own lens when GUT renders it without
+            // --undistort. Native FastGS projects them through its own lens below.
             std::optional<lfs::core::UndistortParams> mask_lens;
             if (distorted_evaluation) {
                 mask_lens = scaled_undistort;
-            } else if (params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT && !camera.is_undistort_prepared() && camera.has_distortion()) {
+            } else if (renders_with_gut(params) && !camera.is_undistort_prepared() && camera.has_distortion()) {
                 camera.precompute_undistortion();
                 if (camera.is_undistort_precomputed())
                     mask_lens = lfs::core::prepare_undistort_params(
@@ -819,7 +1077,10 @@ namespace lfs::training {
                         params.dataset.resize_factor, params.dataset.max_width);
             }
 
-            if (native_gut_evaluation) {
+            if (parent) {
+                const auto& lens = *scaled_undistort;
+                geometry = {inputs.source_width, inputs.source_height, lens.src_fx, lens.src_fy, lens.src_cx, lens.src_cy, false};
+            } else if (native_gut_evaluation) {
                 const auto& native = camera.undistort_params();
                 const float source_scale_x = static_cast<float>(inputs.source_width) /
                                              static_cast<float>(native.src_width);
@@ -833,6 +1094,8 @@ namespace lfs::training {
                     camera.camera_model_type(), camera.image_name(), camera.image_path(),
                     camera.mask_path(), inputs.source_width, inputs.source_height,
                     camera.uid(), camera.camera_id(), camera.depth_path(), camera.normal_path());
+                if (auto extras = camera.extra_mask_paths(); !extras.empty())
+                    scoped_camera->set_extra_mask_paths(std::move(extras));
                 render_camera = &*scoped_camera;
                 const auto [fx, fy, cx, cy] = render_camera->get_intrinsics();
                 geometry = {
@@ -893,47 +1156,34 @@ namespace lfs::training {
                     .undistorted = false};
             }
 
+            // FastGS renders an unrectified fisheye or distorted pinhole through its native lens: pixels without a ray
+            // in its lens domain are not scored, and point masks project through the same lens.
+            std::optional<core::NativeLens> native_lens;
+            if (!renders_with_gut(params) && !parent && !scaled_undistort && fast_projects_native_lens(camera)) {
+                auto lens = resolve_fastgs_lens(camera);
+                if (!lens)
+                    return std::move(lens).error();
+                native_lens = *lens;
+                if (mesh)
+                    return evaluation_error("mesh evaluation masks need pinhole views; evaluate fisheye or distorted "
+                                            "cameras with them under --undistort or --gut",
+                                            LFS_SOURCE_SITE_CURRENT());
+            }
+
             const auto consumer = lfs::core::TensorExecutionTarget::current();
             // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
             // renders before the scored image and keeps only its coverage. Same camera and rasterizer as the scored
             // image, so it follows the same lens.
-            lfs::core::Tensor splat_coverage;
-            if (mask_splat) {
-                auto& model = const_cast<lfs::core::SplatData&>(mask_splat->model);
-                auto mask_background =
-                    background.is_valid() ? background : lfs::core::Tensor::zeros({3}, lfs::core::Device::GPU);
-                lfs::gpu_ops::GsplatSaved mask_gsplat;
-                lfs::gpu_ops::FastSaved mask_fast;
-                lfs::core::Tensor alpha;
-                try {
-                    const auto& ops = training_ops(lfs::core::default_gpu_backend());
-                    if (params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
-                        if (!ops.gsplat)
-                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Gsplat));
-                        mask_gsplat.backend = ops.gsplat->create();
-                        alpha = gsplat_infer(*ops.gsplat, mask_gsplat, *render_camera, model, mask_background).alpha;
-                    } else {
-                        if (!ops.fast)
-                            throw std::runtime_error(*unavailable_training_family(lfs::core::default_gpu_backend(), Family::Fast));
-                        mask_fast.backend = ops.fast->create();
-                        alpha = fast_infer(*ops.fast, mask_fast, *render_camera, model, mask_background,
-                                           params.optimization.mip_filter, {}, false, dilation_scale)
-                                    .alpha;
-                    }
-                } catch (const std::exception& e) {
-                    // LFS-CENSUS-OK(empty-catch): converted into a typed evaluation error
-                    return evaluation_error(std::string("splat mask render failed: ") + e.what(),
-                                            LFS_SOURCE_SITE_CURRENT());
-                }
-                if (!alpha.is_valid())
-                    return evaluation_error("splat mask render has no alpha", LFS_SOURCE_SITE_CURRENT());
-                alpha.set_stream(consumer);
+            core::Tensor coverage;
+            if (mask_splat && !parent) {
+                SplatMaskRenderer mask_renderer;
+                auto alpha = mask_renderer.alpha(*mask_splat, *render_camera, params, background, dilation_scale);
                 if (warp_to_distorted)
                     alpha = lfs::core::distort_mask_to_source_area(alpha, *inverse_warp, alpha.stream());
-                splat_coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(lfs::core::DataType::UInt8);
+                coverage = squeeze_to_hw(alpha).ge(mask_splat->opacity).to(lfs::core::DataType::UInt8);
             }
 
-            auto rendered = render(*render_camera, dilation_scale);
+            auto rendered = parent ? parent->render(inputs, params, mask_sources, background) : render(*render_camera, dilation_scale);
             if (!rendered)
                 return std::move(rendered.error());
             if (!rendered->output.image.is_valid())
@@ -976,15 +1226,25 @@ namespace lfs::training {
                         rendered->output.alpha.stream());
                 }
                 if (rendered->output.depth.is_valid()) {
-                    rendered->output.depth = lfs::core::distort_depth_to_source_area(
-                        rendered->output.depth, *inverse_warp,
-                        rendered->output.depth.stream());
+                    rendered->output.depth = depth_is_alpha_accumulated
+                                                 ? lfs::core::distort_mask_to_source_area(
+                                                       rendered->output.depth, *inverse_warp,
+                                                       rendered->output.depth.stream())
+                                                 : lfs::core::distort_depth_to_source_area(
+                                                       rendered->output.depth, *inverse_warp,
+                                                       rendered->output.depth.stream());
                 }
                 if (rendered->output.normal.is_valid()) {
                     rendered->output.normal = lfs::core::distort_normal_to_source_area(
                         rendered->output.normal, *inverse_warp,
                         rendered->output.normal.stream());
                 }
+            } else if (parent) {
+                validity_mask = parent->stitched.validity;
+            } else if (native_lens) {
+                validity_mask = native_lens_validity(camera, *native_lens);
+            }
+            if (validity_mask.is_valid()) {
                 const auto validity_float = validity_mask.to(lfs::core::DataType::Float32);
                 const auto apply_validity = [&validity_float](lfs::core::Tensor& value) {
                     if (!value.is_valid())
@@ -1016,6 +1276,21 @@ namespace lfs::training {
                 }
             }
 
+            const auto corner_wedges =
+                camera.has_alpha() ? std::optional<CornerWedges>{}
+                                   : find_corner_wedges(inputs.gt_image, kResampledPhotoReach);
+            if (corner_wedges) {
+                const auto outside_wedges = corner_wedge_weight(*corner_wedges, 0, 0, corner_wedges->width,
+                                                                corner_wedges->height);
+                const auto without_wedges = [&outside_wedges](const lfs::core::Tensor& mask) {
+                    const auto kept = mask.is_valid() ? mask.to(lfs::core::DataType::Float32) * outside_wedges
+                                                      : outside_wedges;
+                    return kept.gt(0.5f).to(lfs::core::DataType::UInt8).contiguous();
+                };
+                validity_mask = without_wedges(validity_mask);
+                metric_mask = without_wedges(metric_mask);
+            }
+
             if (const auto range = lfs::core::param::parse_eval_mask_depth(params.optimization.eval_mask)) {
                 if (!rendered->output.depth.is_valid() || !rendered->output.alpha.is_valid())
                     return evaluation_error("a depth evaluation mask needs rendered depth and alpha",
@@ -1038,95 +1313,23 @@ namespace lfs::training {
                     return evaluation_error("depth mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
             }
 
-            if (splat_coverage.is_valid()) {
+            if (parent && parent->stitched.coverage.is_valid())
+                coverage = parent->stitched.coverage.to(core::DataType::UInt8);
+            else if (!parent && (points || mesh))
+                coverage = geometry_mask(mask_sources, camera, geometry,
+                                         mask_lens ? &*mask_lens : nullptr, native_lens ? &*native_lens : nullptr);
+            if (coverage.is_valid()) {
                 metric_mask = validity_mask.is_valid()
-                                  ? (splat_coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
+                                  ? (coverage.to(core::DataType::Float32) * validity_mask.to(core::DataType::Float32))
                                         .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
+                                        .to(core::DataType::UInt8)
                                         .contiguous()
-                                  : splat_coverage.contiguous();
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("splat mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
-            }
-
-            if (points) {
-                const auto stream = rendered->output.image.stream();
-                const auto R = camera.R().cpu().contiguous().to_vector();
-                const auto T = camera.T().cpu().contiguous().to_vector();
-                MeshMaskCamera point_camera;
-                point_camera.world_to_camera = {R[0], R[1], R[2], T[0],
-                                                R[3], R[4], R[5], T[1],
-                                                R[6], R[7], R[8], T[2]};
-                if (mask_lens) {
-                    point_camera.fx = mask_lens->src_fx;
-                    point_camera.fy = mask_lens->src_fy;
-                    point_camera.cx = mask_lens->src_cx;
-                    point_camera.cy = mask_lens->src_cy;
-                    point_camera.width = inputs.source_width;
-                    point_camera.height = inputs.source_height;
-                } else {
-                    point_camera.fx = geometry.fx;
-                    point_camera.fy = geometry.fy;
-                    point_camera.cx = geometry.cx;
-                    point_camera.cy = geometry.cy;
-                    point_camera.width = geometry.width;
-                    point_camera.height = geometry.height;
-                }
-                auto coverage = splat_point_coverage(points->means, point_camera, points->radius, points->close,
-                                                     mask_lens ? &*mask_lens : nullptr, stream);
-                metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
-                                        .contiguous()
-                                  : coverage;
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("point mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
-            }
-
-            if (mesh) {
-                const auto stream = rendered->output.image.stream();
-                const auto R = camera.R().cpu().contiguous().to_vector();
-                const auto T = camera.T().cpu().contiguous().to_vector();
-                MeshMaskCamera mesh_camera;
-                mesh_camera.world_to_camera = {R[0], R[1], R[2], T[0],
-                                               R[3], R[4], R[5], T[1],
-                                               R[6], R[7], R[8], T[2]};
-                lfs::core::Tensor coverage;
-                if (mask_lens) {
-                    mesh_camera.fx = mask_lens->src_fx;
-                    mesh_camera.fy = mask_lens->src_fy;
-                    mesh_camera.cx = mask_lens->src_cx;
-                    mesh_camera.cy = mask_lens->src_cy;
-                    mesh_camera.width = inputs.source_width;
-                    mesh_camera.height = inputs.source_height;
-                    const auto samples = lfs::core::inverse_distortion_sample_map(*mask_lens, stream);
-                    coverage = rasterize_mesh_coverage(
-                        mesh->vertices, mesh->indices, mesh_camera, samples, *mask_lens,
-                        mesh->z_near, stream);
-                } else {
-                    mesh_camera.fx = geometry.fx;
-                    mesh_camera.fy = geometry.fy;
-                    mesh_camera.cx = geometry.cx;
-                    mesh_camera.cy = geometry.cy;
-                    mesh_camera.width = geometry.width;
-                    mesh_camera.height = geometry.height;
-                    coverage = rasterize_mesh_coverage(
-                        mesh->vertices, mesh->indices, mesh_camera, mesh->z_near, stream);
-                }
-                if (mesh->invert)
-                    coverage = coverage.eq(0).to(lfs::core::DataType::UInt8);
-                metric_mask = validity_mask.is_valid()
-                                  ? (coverage.to(lfs::core::DataType::Float32) *
-                                     validity_mask.to(lfs::core::DataType::Float32))
-                                        .gt(0.5f)
-                                        .to(lfs::core::DataType::UInt8)
-                                        .contiguous()
-                                  : coverage;
-                if (metric_mask.to(lfs::core::DataType::Float32).sum().item<float>() <= 0.0f)
-                    return evaluation_error("mesh mask covers no evaluated pixel", LFS_SOURCE_SITE_CURRENT());
+                                  : coverage.contiguous();
+                if (metric_mask.to(core::DataType::Float32).sum().item<float>() <= 0.0f)
+                    return evaluation_error(std::string(mesh ? "mesh" : points ? "point"
+                                                                               : "splat") +
+                                                " mask covers no evaluated pixel",
+                                            LFS_SOURCE_SITE_CURRENT());
             }
 
             if (rendered->raw_image.is_valid())
@@ -1159,9 +1362,9 @@ namespace lfs::training {
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = warp_to_distorted,
-                .erode_ssim_mask = warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
-                                   mask_splat != nullptr ||
+                .validity_mask_applied = parent || warp_to_distorted || native_lens || corner_wedges.has_value(),
+                .erode_ssim_mask = parent || warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
+                                   mask_splat != nullptr || corner_wedges.has_value() ||
                                    lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
                 .user_mask_applied = user_mask_applied};
         } catch (const std::exception& e) {
@@ -1170,10 +1373,27 @@ namespace lfs::training {
         }
     }
 
+    lfs::Result<PreparedEvaluationView> prepare_evaluation_view(
+        core::Camera& camera, const core::param::TrainingParameters& params,
+        const EvaluationRenderFn& render, const EvaluationViewInputs* cached_inputs,
+        lfs::io::PipelinedImageLoader* image_loader, const EvaluationMaskSources& mask_sources,
+        const core::Tensor& background, int warp_supersample,
+        const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut) {
+        // An individual live preview has only one chart available.
+        if (camera.is_undistort_prepared() && is_view(camera.undistort_params()) && score_distorted_grid(camera, params)) {
+            auto local = params;
+            local.optimization.eval_space = core::param::EvalSpace::Undistorted;
+            return prepare_view(camera, local, render, cached_inputs, image_loader, mask_sources, background,
+                                warp_supersample, false, nullptr, input_lut);
+        }
+        return prepare_view(camera, params, render, cached_inputs, image_loader, mask_sources, background,
+                            warp_supersample, false, nullptr, input_lut);
+    }
+
     std::optional<float> mean_normal_angle_deg(
         const lfs::core::Tensor& rendered_normal,
         const lfs::core::Tensor& prior_normal,
-        const lfs::core::Tensor& rendered_alpha) {
+        const lfs::core::Tensor& rendered_alpha, const float* prior_to_render) {
         if (!rendered_normal.is_valid() || !prior_normal.is_valid() || !rendered_alpha.is_valid()) {
             return std::nullopt;
         }
@@ -1220,9 +1440,13 @@ namespace lfs::training {
             if (!std::isfinite(a) || a <= kernels::kNormalLossMinAlpha) {
                 continue;
             }
-            const float tx = prior[i];
-            const float ty = prior[hw + i];
-            const float tz = prior[2 * hw + i];
+            const auto component = [&](int row) {
+                if (!prior_to_render)
+                    return prior[row * hw + i];
+                const float* r = prior_to_render + 3 * row;
+                return r[0] * prior[i] + r[1] * prior[hw + i] + r[2] * prior[2 * hw + i];
+            };
+            const float tx = component(0), ty = component(1), tz = component(2);
             const float nx = rendered[i];
             const float ny = rendered[hw + i];
             const float nz = rendered[2 * hw + i];
@@ -1247,9 +1471,17 @@ namespace lfs::training {
         return static_cast<float>(sum_deg / static_cast<double>(count));
     }
 
+    std::optional<float> rendered_point_depth(const float x, const float y, const float z, const bool radial_depth) {
+        const float depth = radial_depth ? std::sqrt(x * x + y * y + z * z) : z;
+        if (!std::isfinite(depth) || depth <= 1.0e-6f)
+            return std::nullopt;
+        return depth;
+    }
+
     std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
-        const std::vector<DepthAbsRelSample>& samples) {
+        const std::vector<DepthAbsRelSample>& samples,
+        const lfs::core::Tensor& rendered_alpha) {
         if (!rendered_depth.is_valid() || samples.empty()) {
             return std::nullopt;
         }
@@ -1268,6 +1500,19 @@ namespace lfs::training {
             return std::nullopt;
         }
         const float* const depth_ptr = depth_cpu.ptr<float>();
+        lfs::core::Tensor alpha_cpu;
+        const float* alpha_ptr = nullptr;
+        if (rendered_alpha.is_valid()) {
+            auto alpha = squeeze_to_hw(rendered_alpha);
+            if (alpha.ndim() != 2 || alpha.shape() != depth.shape()) {
+                return std::nullopt;
+            }
+            alpha_cpu = alpha.cpu().contiguous();
+            if (alpha_cpu.dtype() != lfs::core::DataType::Float32) {
+                return std::nullopt;
+            }
+            alpha_ptr = alpha_cpu.ptr<float>();
+        }
 
         std::vector<float> errors;
         errors.reserve(samples.size());
@@ -1281,7 +1526,18 @@ namespace lfs::training {
                 sample.v > static_cast<float>(height)) {
                 continue;
             }
-            const float rendered = bilinear_sample_hw(depth_ptr, height, width, sample.u, sample.v);
+            float rendered = 0.0f;
+            if (alpha_ptr) {
+                constexpr float kDepthAbsRelMinAlpha = 1.0e-4f;
+                rendered = bilinear_sample_hw_allow_zero(depth_ptr, height, width, sample.u, sample.v);
+                const float alpha = bilinear_sample_hw_allow_zero(alpha_ptr, height, width, sample.u, sample.v);
+                if (!std::isfinite(alpha) || alpha < kDepthAbsRelMinAlpha) {
+                    continue;
+                }
+                rendered /= alpha;
+            } else {
+                rendered = bilinear_sample_hw(depth_ptr, height, width, sample.u, sample.v);
+            }
             if (!std::isfinite(rendered) || rendered <= 0.0f) {
                 continue;
             }
@@ -1300,6 +1556,62 @@ namespace lfs::training {
         return errors[mid];
     }
 
+    std::optional<RenderCoverage> render_coverage(const lfs::core::Tensor& rendered_alpha,
+                                                  const lfs::core::Tensor& pixels,
+                                                  const int height, const int width) {
+        if (!rendered_alpha.is_valid())
+            return std::nullopt;
+        const auto alpha = squeeze_to_hw(rendered_alpha);
+        if (alpha.dtype() != lfs::core::DataType::Float32 ||
+            alpha.shape() != lfs::core::TensorShape({static_cast<size_t>(height), static_cast<size_t>(width)}))
+            return std::nullopt;
+        const auto weights = pixels.is_valid() ? mask_as_float01(pixels) : lfs::core::Tensor{};
+        const float count = weights.is_valid() ? weights.sum().item<float>()
+                                               : static_cast<float>(alpha.numel());
+        const auto mean = [&](const lfs::core::Tensor& values) {
+            return (weights.is_valid() ? values * weights : values).sum().item<float>() / count;
+        };
+        const auto fraction_below = [&](const float threshold) {
+            return mean(alpha.lt(threshold).to(lfs::core::DataType::Float32));
+        };
+        const float mean_alpha = mean(alpha);
+        if (!std::isfinite(mean_alpha))
+            return std::nullopt;
+        return RenderCoverage{.mean_alpha = mean_alpha,
+                              .mean_transmittance = std::max(1.0f - mean_alpha, 0.0f),
+                              .frac_alpha_lt_99 = fraction_below(0.99f),
+                              .frac_alpha_lt_90 = fraction_below(0.90f)};
+    }
+
+    // Reads the rows in chunks, so the scratch stays at a few megabytes for any model size.
+    std::optional<SplatOpacityStats> splat_opacity_stats(const lfs::core::SplatData& model, const size_t first_row) {
+        constexpr size_t kChunkRows = size_t{1} << 20;
+        const size_t rows = model.size();
+        const bool has_deleted = model.deleted_mask_matches_size();
+        double live = 0.0, opacity_sum = 0.0, gt_90 = 0.0, gt_99 = 0.0, lt_30 = 0.0;
+        for (size_t begin = first_row; begin < rows; begin += kChunkRows) {
+            const size_t end = std::min(begin + kChunkRows, rows);
+            const auto opacity = model.opacity_raw().slice(0, begin, end).flatten().sigmoid();
+            const auto kept = has_deleted
+                                  ? model.deleted().slice(0, begin, end).logical_not().to(lfs::core::DataType::Float32)
+                                  : lfs::core::Tensor{};
+            const auto total = [&kept](const lfs::core::Tensor& values) {
+                return static_cast<double>((kept.is_valid() ? values * kept : values).sum().item<float>());
+            };
+            live += kept.is_valid() ? static_cast<double>(kept.sum().item<float>()) : static_cast<double>(end - begin);
+            opacity_sum += total(opacity);
+            gt_90 += total(opacity.gt(0.90f).to(lfs::core::DataType::Float32));
+            gt_99 += total(opacity.gt(0.99f).to(lfs::core::DataType::Float32));
+            lt_30 += total(opacity.lt(0.30f).to(lfs::core::DataType::Float32));
+        }
+        if (!(live > 0.0) || !std::isfinite(opacity_sum))
+            return std::nullopt;
+        return SplatOpacityStats{.mean_opacity = static_cast<float>(opacity_sum / live),
+                                 .frac_gt_90 = static_cast<float>(gt_90 / live),
+                                 .frac_gt_99 = static_cast<float>(gt_99 / live),
+                                 .frac_lt_30 = static_cast<float>(lt_30 / live)};
+    }
+
     // MetricsReporter Implementation
     MetricsReporter::MetricsReporter(const std::filesystem::path& output_dir, const bool aligned_scores)
         : output_dir_(output_dir),
@@ -1314,6 +1626,7 @@ namespace lfs::training {
                 csv_file.close();
             }
             aligned_columns_ = aligned_scores;
+            csv_has_rows_ = false;
         } else {
             // Rows appended to an existing file follow its header.
             std::ifstream csv_file;
@@ -1322,7 +1635,15 @@ namespace lfs::training {
                 std::getline(csv_file, header)) {
                 if (header.ends_with('\r'))
                     header.pop_back();
-                aligned_columns_ = header == EvalMetrics::to_csv_header(true);
+                for (const bool aligned : {false, true}) {
+                    for (const bool opacity : {false, true}) {
+                        if (header != EvalMetrics::to_csv_header(aligned, opacity))
+                            continue;
+                        aligned_columns_ = aligned;
+                        opacity_columns_ = opacity;
+                        csv_has_rows_ = csv_file.peek() != std::ifstream::traits_type::eof();
+                    }
+                }
             }
         }
     }
@@ -1358,6 +1679,11 @@ namespace lfs::training {
                 scores["psnr_aligned"] = json_metric(set.psnr_aligned);
                 scores["ssim_aligned"] = json_metric(set.ssim_aligned);
                 scores["lpips_aligned"] = json_metric(set.lpips_aligned);
+            }
+            if (set.coverage) {
+                scores["mean_alpha"] = set.coverage->mean_alpha;
+                scores["light_through"] = set.coverage->mean_transmittance;
+                scores["frac_alpha_lt_99"] = set.coverage->frac_alpha_lt_99;
             }
             if (!set.skipped_reason.empty())
                 scores["skipped_reason"] = set.skipped_reason;
@@ -1405,10 +1731,20 @@ namespace lfs::training {
     void MetricsReporter::add_metrics(const EvalMetrics& metrics) {
         all_metrics_.push_back(metrics);
 
+        // Only the first scored render tells whether there is alpha to report, so its row still sets the header.
+        if (!csv_has_rows_ && !opacity_columns_ && (metrics.coverage || metrics.splat_opacity)) {
+            std::ofstream csv_file;
+            if (lfs::core::open_file_for_write(csv_path_, csv_file)) {
+                csv_file << EvalMetrics::to_csv_header(aligned_columns_, true) << std::endl;
+                opacity_columns_ = true;
+            }
+        }
+        csv_has_rows_ = true;
+
         // Append to CSV immediately
         std::ofstream csv_file;
         if (lfs::core::open_file_for_write(csv_path_, std::ios::app, csv_file)) {
-            csv_file << metrics.to_csv_row(aligned_columns_) << std::endl;
+            csv_file << metrics.to_csv_row(aligned_columns_, opacity_columns_) << std::endl;
             csv_file.close();
         }
     }
@@ -1501,6 +1837,10 @@ namespace lfs::training {
             if (final.depth_absrel && std::isfinite(*final.depth_absrel)) {
                 report_file << "Depth AbsRel: " << *final.depth_absrel << "\n";
             }
+            if (final.coverage)
+                report_file << final.coverage->to_string() << "\n";
+            if (final.splat_opacity)
+                report_file << final.splat_opacity->to_string() << "\n";
             for (const auto& line : final.mask_set_summaries())
                 report_file << line << "\n";
         }
@@ -1530,6 +1870,10 @@ namespace lfs::training {
                         << std::setw(15) << m.num_gaussians << "\n";
             if (!m.alignment_summary.empty())
                 report_file << m.alignment_summary << "\n";
+            if (m.coverage)
+                report_file << "  " << m.coverage->to_string() << "\n";
+            if (m.splat_opacity)
+                report_file << "  " << m.splat_opacity->to_string() << "\n";
         }
 
         report_file.close();
@@ -1540,7 +1884,7 @@ namespace lfs::training {
     }
 
     // MetricsEvaluator Implementation
-    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params)
+    MetricsEvaluator::MetricsEvaluator(const lfs::core::param::TrainingParameters& params, const bool defer_reporter)
         : _params(params) {
         if (!params.optimization.enable_eval) {
             return;
@@ -1550,13 +1894,19 @@ namespace lfs::training {
         _psnr_metric = std::make_unique<PSNR>(1.0f);
         _ssim_metric = std::make_unique<SSIM>(true); // apply_valid_padding = true
 
-        // Report files go to the output folder; without one, results are only returned.
-        if (!params.dataset.output_path.empty())
-            _reporter = std::make_unique<MetricsReporter>(params.dataset.output_path,
-                                                          params.optimization.calibration_correction);
+        if (!defer_reporter)
+            ensure_reporter();
     }
 
-    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) const {
+    void MetricsEvaluator::ensure_reporter() {
+        // Report files go to the output folder; without one, results are only returned.
+        if (!_reporter && is_enabled() && !_params.dataset.output_path.empty())
+            _reporter = std::make_unique<MetricsReporter>(_params.dataset.output_path,
+                                                          _params.optimization.calibration_correction);
+    }
+
+    void MetricsEvaluator::write_training_config(const lfs::core::param::TrainingParameters& params) {
+        ensure_reporter();
         if (_reporter)
             _reporter->write_training_config(params);
     }
@@ -1633,13 +1983,22 @@ namespace lfs::training {
         }
         auto& splatData_mutable = const_cast<lfs::core::SplatData&>(splatData);
         const size_t noise_rows = noise_infill_rows(splatData);
-        EvaluationViewSource source{.num_gaussians = static_cast<int>(splatData.size() - noise_rows)};
+        EvaluationViewSource source{
+            .num_gaussians = static_cast<int>(splatData.size() - noise_rows),
+            .depth_is_alpha_accumulated = true};
+        try {
+            source.splat_opacity = splat_opacity_stats(splatData, noise_rows);
+        } catch (const std::exception& e) {
+            LOG_WARN("Eval: splat opacity not summarized ({})", e.what());
+        }
         lfs::core::SplatData* rendered = &splatData_mutable;
-        source.render = [&](lfs::core::Camera&, lfs::core::Camera& render_camera, const float dilation_scale)
+        source.render = [&](lfs::core::Camera& reference, lfs::core::Camera& render_camera, const float dilation_scale)
             -> lfs::Result<EvaluationRenderResult> {
             try {
+                const lfs::core::Tensor bg_image =
+                    background_image_ ? background_image_(reference, render_camera) : lfs::core::Tensor{};
                 RenderOutput output;
-                if (_params.optimization.raster_backend() == lfs::core::param::RasterBackendId::ThreeDGUT) {
+                if (renders_with_gut(_params)) {
                     if (_gsplat_ops == nullptr) {
                         _gsplat_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).gsplat;
                     }
@@ -1651,7 +2010,8 @@ namespace lfs::training {
                     if (!saved.backend)
                         saved.backend = _gsplat_ops->create();
                     output = gsplat_infer(*_gsplat_ops, saved, render_camera, *rendered, background, 1.0f, _params.optimization.mip_filter,
-                                          render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D);
+                                          render_normal ? GsplatRenderMode::RGB_D_N : GsplatRenderMode::RGB_D, bg_image,
+                                          {.surface_depth = _params.optimization.surface_consistent_depth});
                 } else {
                     if (_fast_ops == nullptr) {
                         _fast_ops = lfs::training::training_ops(lfs::core::default_gpu_backend()).fast;
@@ -1666,7 +2026,8 @@ namespace lfs::training {
                     }
                     output = lfs::training::fast_infer(
                         *_fast_ops, saved, render_camera, *rendered, background,
-                        _params.optimization.mip_filter, {}, render_normal, dilation_scale);
+                        _params.optimization.mip_filter, bg_image, render_normal, dilation_scale,
+                        {.surface_depth = _params.optimization.surface_consistent_depth});
                 }
                 auto raw_image = output.image;
                 if (appearance_ && output.image.is_valid())
@@ -1755,6 +2116,7 @@ namespace lfs::training {
         }
         lfs::core::TensorLabelScope evaluation_label("eval.workspace");
 
+        const auto& input_lut = val_dataset->get_input_lut();
         std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
         if (!image_loader) {
             fallback_image_loader = make_eval_image_loader(_params);
@@ -1764,7 +2126,9 @@ namespace lfs::training {
         EvalMetrics result;
         result.num_gaussians = source.num_gaussians;
         result.iteration = iteration;
+        result.splat_opacity = source.splat_opacity;
 
+        std::vector<RenderCoverage> coverage_values;
         std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, depth_values;
         std::vector<float> bias_r_values, bias_g_values, bias_b_values;
         std::vector<float> bias_corr_r_values, bias_corr_g_values, bias_corr_b_values;
@@ -1780,7 +2144,7 @@ namespace lfs::training {
         }
 
         const size_t val_dataset_size = val_dataset->size();
-        const auto image_stems = _params.optimization.enable_save_eval_images ? eval_image_stems(*val_dataset)
+        const auto image_stems = _params.optimization.enable_save_eval_images ? eval_image_stems(*val_dataset, eval_dir)
                                                                               : std::vector<std::string>{};
         size_t skipped_images = 0;
         size_t evaluated_images = 0;
@@ -1790,8 +2154,23 @@ namespace lfs::training {
         size_t aligned_images = 0;
         std::vector<float> displacement_lengths;
         std::vector<float> psnr_aligned_values, ssim_aligned_values, lpips_aligned_values;
+        struct DiagnosticPool {
+            double mass = 0, sse = 0, ssim_sum = 0, lpips_mass = 0, lpips_sum = 0;
+            void add(double pixels, float mse, float ssim) {
+                mass += pixels;
+                sse += pixels * mse;
+                ssim_sum += pixels * ssim;
+            }
+            void add_lpips(double pixels, float value) {
+                lpips_mass += pixels;
+                lpips_sum += pixels * value;
+            }
+            float psnr() const { return psnr_from_mse(static_cast<float>(sse / mass), 1.f); }
+        };
+        DiagnosticPool diagnostic_pool;
         size_t saved_images = 0;
-        std::optional<std::pair<int, int>> lpips_preflight_size;
+        std::optional<std::tuple<int, int, bool>> lpips_preflight_key;
+        bool lpips_preflight_cached_ok = false;
         bool lpips_allocator_trimmed = false;
         double lpips_elapsed_ms = 0.0;
         std::size_t lpips_timed_images = 0;
@@ -1806,13 +2185,24 @@ namespace lfs::training {
         std::array<MaskSetScores, lfs::core::param::kEvalPixelSets.size()> set_scores;
         bool mask_sets_scored = false;
 
+        // Start decoding the first reference photograph while LPIPS weights/events initialize.
+        if (val_dataset_size > 0 && image_loader) {
+            const auto* const first = val_dataset->get_camera(0);
+            image_loader->decode_ahead(first->image_path(), evaluation_load_params(*first, _params, input_lut));
+        }
+
         if (!_lpips_load_attempted && _lpips_weights_preparer) {
             _lpips_load_attempted = true;
             try {
                 if (auto weights = _lpips_weights_preparer()) {
+                    constexpr std::size_t kMaxEvalLpipsActivationBudget = 1536ULL << 20;
+                    const std::size_t free_vram =
+                        lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend(), false).free_bytes;
+                    const std::size_t lpips_budget = std::clamp(
+                        free_vram / 4, kEvalLpipsActivationBudget, kMaxEvalLpipsActivationBudget);
                     auto loaded = lfs::core::nn::models::Lpips::load(
                         *weights, lfs::core::Device::GPU, lfs::core::DataType::Float16,
-                        lfs::core::nn::models::InputScaling::Identity, kEvalLpipsActivationBudget);
+                        lfs::core::nn::models::InputScaling::Identity, lpips_budget);
                     if (loaded) {
                         const auto backend = lfs::core::default_gpu_backend();
                         const auto* ops = training_ops(backend).lpips;
@@ -1828,6 +2218,19 @@ namespace lfs::training {
                 LOG_WARN("Eval: LPIPS unavailable ({})", e.what());
             }
         }
+        std::unordered_map<int, ParentRender> groups;
+        for (size_t i = 0; i < val_dataset_size; ++i) {
+            auto* cam = val_dataset->get_camera(i);
+            if (cam->is_undistort_prepared() && is_view(cam->undistort_params()) && score_distorted_grid(*cam, _params)) {
+                auto& group = groups[cam->photograph_uid()];
+                group.source = &source;
+                group.siblings.push_back(cam);
+            }
+        }
+        double omega = 0, spherical = 0, rejected = 0, spherical_ssim = 0, spherical_lpips = 0, spherical_lpips_mass = 0;
+        double raw_error = 0, corrected_error = 0, pairs = 0, valid_rays = 0, covered = 0;
+        double masked_pairs = 0;
+        std::array<double, 3> masked_raw_error{}, masked_corrected_error{};
         result.views.reserve(val_dataset_size);
         for (size_t image_idx = 0; image_idx < val_dataset_size; ++image_idx) {
             if (on_view_boundary && !on_view_boundary()) {
@@ -1835,10 +2238,14 @@ namespace lfs::training {
                 break;
             }
             lfs::core::Camera* cam = val_dataset->get_camera(image_idx);
+            auto group = groups.find(cam->photograph_uid());
+            auto* parent = group != groups.end() ? &group->second : nullptr;
+            if (parent && parent->siblings.front() != cam)
+                continue;
             auto& view = result.views.emplace_back();
             view.index = static_cast<int>(image_idx);
-            view.image_name = cam->image_name();
-            auto prepared = prepare_evaluation_view(
+            view.image_name = parent ? core::photograph_image_name(cam->image_name()) : cam->image_name();
+            auto prepared = prepare_view(
                 *cam, _params,
                 [&](lfs::core::Camera& render_camera, const float dilation_scale) {
                     return source.render(*cam, render_camera, dilation_scale);
@@ -1847,11 +2254,26 @@ namespace lfs::training {
                 image_loader,
                 mask_sources(),
                 background,
-                source.warp_supersample);
+                source.warp_supersample, source.depth_is_alpha_accumulated, parent, input_lut);
+            if (parent) {
+                const auto& diag = parent->stitched;
+                raw_error += diag.raw_error;
+                corrected_error += diag.corrected_error;
+                pairs += diag.pairs;
+                masked_pairs += diag.masked_pairs;
+                for (int c = 0; c < 3; ++c) {
+                    masked_raw_error[c] += diag.masked_raw_error[c];
+                    masked_corrected_error[c] += diag.masked_corrected_error[c];
+                }
+                valid_rays += diag.valid_rays;
+                covered += diag.covered;
+                rejected += diag.rejected_rays;
+                parent->stitched = {};
+            }
             // The next reference decodes on the host while this view is scored; its upload waits for its turn.
-            if (image_idx + 1 < val_dataset_size) {
+            if (!parent && image_idx + 1 < val_dataset_size) {
                 const auto* const next = val_dataset->get_camera(image_idx + 1);
-                image_loader->decode_ahead(next->image_path(), evaluation_load_params(*next, _params));
+                image_loader->decode_ahead(next->image_path(), evaluation_load_params(*next, _params, input_lut));
             }
             if (!prepared) {
                 LOG_WARN("Eval: skipping camera '{}' (view preparation failed: {})",
@@ -1870,9 +2292,7 @@ namespace lfs::training {
             const bool erode_ssim_mask = prepared->erode_ssim_mask;
             const bool user_mask_applied = prepared->user_mask_applied;
             const auto prepared_validity = prepared->validity_mask;
-            const bool distorted_coordinates =
-                _params.optimization.undistort && cam->is_undistort_prepared() &&
-                score_distorted_grid(*cam, _params);
+            const bool distorted_coordinates = cam->is_undistort_prepared() && score_distorted_grid(*cam, _params);
             view.height = static_cast<int>(gt_image.shape()[1]);
             view.width = static_cast<int>(gt_image.shape()[2]);
             view.validity_mask_applied = prepared->validity_mask_applied;
@@ -1897,18 +2317,23 @@ namespace lfs::training {
             const auto erodes_ssim_windows = [&](const EvalPixelSet set) {
                 return set == EvalPixelSet::Unmasked ? prepared_validity.is_valid() : erode_ssim_mask;
             };
-            const auto pixel_fraction = [](const lfs::core::Tensor& pixels) {
-                return pixels.is_valid() ? pixels.to(lfs::core::DataType::Float32).mean().item<float>() : 1.0f;
+            const auto pixel_fraction = [](const core::Tensor& m) {
+                return m.is_valid() ? mask_as_float01(m).mean().item<float>() : 1.0f;
+            };
+            const double grid_size = double(view.width) * view.height;
+            const auto pixel_count = [grid_size](const core::Tensor& m) {
+                return m.is_valid() ? double(mask_as_float01(m).sum().item<float>()) : grid_size;
             };
             const auto headline_pixels = score_mask_sets ? pixels_of(headline) : mask;
+            const double diagnostic_pixels = parent ? pixel_count(headline_pixels) : 0.0;
             view.evaluated_pixel_fraction = pixel_fraction(headline_pixels);
 
             lfs::core::Tensor ssim_map;
-            float psnr = 0.0f;
+            float mse = 0, psnr = 0.0f;
             float ssim = 0.0f;
             const bool headline_erodes = score_mask_sets ? erodes_ssim_windows(headline) : erode_ssim_mask;
             try {
-                psnr = _psnr_metric->compute(r_output.image, gt_image, headline_pixels);
+                psnr = _psnr_metric->compute(r_output.image, gt_image, headline_pixels, parent ? &mse : nullptr);
                 ssim = _ssim_metric->compute_evaluation(r_output.image, gt_image, headline_pixels, headline_erodes,
                                                         cam->image_name(), score_mask_sets ? &ssim_map : nullptr);
             } catch (const std::exception& e) {
@@ -1926,12 +2351,21 @@ namespace lfs::training {
                 continue;
             }
 
-            psnr_values.push_back(psnr);
-            ssim_values.push_back(ssim);
             view.psnr = psnr;
             view.ssim = ssim;
+            psnr_values.push_back(psnr);
+            ssim_values.push_back(ssim);
+            if (parent)
+                diagnostic_pool.add(diagnostic_pixels, mse, ssim);
             view.masked = headline_pixels.is_valid();
             evaluated_images++;
+            try {
+                view.coverage = render_coverage(r_output.alpha, headline_pixels, view.height, view.width);
+                if (view.coverage)
+                    coverage_values.push_back(*view.coverage);
+            } catch (const std::exception& e) {
+                LOG_WARN("Eval: alpha coverage of camera '{}' not scored ({})", cam->image_name(), e.what());
+            }
 
             struct MaskSet {
                 std::string_view name;
@@ -1996,28 +2430,34 @@ namespace lfs::training {
             // reference goes through LPIPS's network once for both.
             const auto score_lpips = [&](const lfs::core::Tensor& image, const lfs::core::Tensor& pixels,
                                          const bool timed, const lfs::core::Tensor* paired = nullptr,
-                                         std::optional<float>* paired_value = nullptr) -> std::optional<float> {
+                                         std::optional<float>* paired_value = nullptr,
+                                         const bool spherical_weights = false) -> std::optional<float> {
                 try {
-                    const auto pred_lpips = mask_image(image, pixels);
-                    const auto target_lpips = mask_image(gt_float.to(lfs::core::Device::GPU), pixels);
+                    const auto& support = spherical_weights ? headline_pixels : pixels;
+                    const auto pred_lpips = mask_image(image, support);
+                    const auto target_lpips = mask_image(gt_float.to(lfs::core::Device::GPU), support);
                     const int image_height = static_cast<int>(gt_image.shape()[1]);
                     const int image_width = static_cast<int>(gt_image.shape()[2]);
-                    const std::pair<int, int> image_size{image_height, image_width};
-                    const bool size_changed = !lpips_preflight_size || *lpips_preflight_size != image_size;
-                    lpips_preflight_size = image_size;
-                    const auto required =
-                        _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
-                    const std::size_t free_bytes =
-                        lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend()).free_bytes;
-                    const bool lpips_preflight_ok = free_bytes >= required && free_bytes != 0;
-                    if (!lpips_preflight_ok && size_changed) {
-                        const auto shortfall = required > free_bytes ? required - free_bytes : 0;
-                        LOG_WARN("Eval: LPIPS skipped for this image size; tile={} required={} free={} shortfall={} bytes",
-                                 _lpips_metric->tile_size_for(image_height, image_width), required,
-                                 free_bytes, shortfall);
-                    } else if (lpips_preflight_ok && size_changed) {
-                        LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
-                                  _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
+                    const std::tuple<int, int, bool> preflight_key{image_height, image_width, pixels.is_valid()};
+                    const bool size_changed = !lpips_preflight_key || *lpips_preflight_key != preflight_key;
+                    bool lpips_preflight_ok = lpips_preflight_cached_ok;
+                    if (size_changed || !lpips_preflight_ok) {
+                        lpips_preflight_key = preflight_key;
+                        const auto required =
+                            _lpips_metric->estimated_peak_bytes(image_height, image_width, pixels.is_valid());
+                        const std::size_t free_bytes =
+                            lfs::core::gpu_backend_memory_info(lfs::core::default_gpu_backend()).free_bytes;
+                        lpips_preflight_ok = free_bytes >= required && free_bytes != 0;
+                        lpips_preflight_cached_ok = lpips_preflight_ok;
+                        if (!lpips_preflight_ok && size_changed) {
+                            const auto shortfall = required > free_bytes ? required - free_bytes : 0;
+                            LOG_WARN("Eval: LPIPS skipped for this image size; tile={} required={} free={} shortfall={} bytes",
+                                     _lpips_metric->tile_size_for(image_height, image_width), required,
+                                     free_bytes, shortfall);
+                        } else if (lpips_preflight_ok && size_changed) {
+                            LOG_DEBUG("Eval: LPIPS preflight passed; tile={} required={} free={} bytes",
+                                      _lpips_metric->tile_size_for(image_height, image_width), required, free_bytes);
+                        }
                     }
                     if (!lpips_preflight_ok)
                         return std::nullopt;
@@ -2029,7 +2469,8 @@ namespace lfs::training {
                         lpips_allocator_trimmed = true;
                     }
                     auto evaluate_lpips = [this, pred_lpips, target_lpips, pixels, timed, &lpips, &lpips_elapsed_ms,
-                                           &lpips_timed_images, cam, paired, paired_value]() -> std::optional<float> {
+                                           &lpips_timed_images, &lpips_preflight_key, &lpips_preflight_cached_ok, cam,
+                                           paired, paired_value]() -> std::optional<float> {
                         lfs::core::TensorLabelScope lpips_label("eval.lpips");
                         const auto lpips_wall_start = std::chrono::steady_clock::now();
                         lfs::Result<float> value = 0.0f;
@@ -2071,6 +2512,8 @@ namespace lfs::training {
                             return *value;
                         }
                         if (!value) {
+                            lpips_preflight_key.reset();
+                            lpips_preflight_cached_ok = false;
                             LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(),
                                      value.error().detail());
                         } else {
@@ -2079,7 +2522,9 @@ namespace lfs::training {
                         }
                         return std::nullopt;
                     };
-                    if (timed && !paired && _lpips_metric->prefers_independent_queue() && cam->has_normal()) {
+                    // Scores that pool the LPIPS of a view need it right away.
+                    if (timed && !paired && !parent && !score_mask_sets &&
+                        _lpips_metric->prefers_independent_queue() && cam->has_normal()) {
                         // Materialize on the producer queue before sharing with the worker.
                         (void)pred_lpips.data_ptr();
                         (void)target_lpips.data_ptr();
@@ -2096,10 +2541,32 @@ namespace lfs::training {
                     }
                     return evaluate_lpips();
                 } catch (const std::exception& e) {
+                    lpips_preflight_key.reset();
+                    lpips_preflight_cached_ok = false;
                     LOG_WARN("Eval: LPIPS failed for camera '{}' ({})", cam->image_name(), e.what());
                 }
                 return std::nullopt;
             };
+            if (parent && cam->undistort_params().model_type == core::CameraModelType::EQUIRECTANGULAR) {
+                std::vector<float> rows(view.height);
+                for (int y = 0; y < view.height; ++y)
+                    rows[y] = std::sin(std::numbers::pi * (y + .5) / view.height);
+                auto weights = core::Tensor::from_vector(rows, {size_t(view.height), 1}, core::Device::GPU).expand({view.height, view.width});
+                if (headline_pixels.is_valid())
+                    weights = weights * mask_as_float01(headline_pixels);
+                weights = weights.contiguous();
+                const double area = weights.sum().item<float>();
+                omega += area;
+                spherical_ssim += (_ssim_metric->map(r_output.image, gt_image) * weights.unsqueeze(0).unsqueeze(0)).sum().item<float>() / 3.;
+                if (_lpips_metric) {
+                    const auto lp = score_lpips(r_output.image, weights, false, nullptr, nullptr, true);
+                    if (lp && std::isfinite(*lp)) {
+                        spherical_lpips += area * *lp;
+                        spherical_lpips_mass += area;
+                    }
+                }
+                spherical += ((r_output.image - image_as_float01(gt_image)).square().mean({0}) * weights).sum().item<float>();
+            }
             lfs::core::Tensor aligned, aligned_displacement;
             const auto align = [&] {
                 // Aligned from the render as rendered and rounded onto the reference's grid once, like the plain one.
@@ -2125,8 +2592,11 @@ namespace lfs::training {
                 view.lpips = aligned.is_valid()
                                  ? score_lpips(r_output.image, headline_pixels, true, &aligned, &paired_aligned_lpips)
                                  : score_lpips(r_output.image, headline_pixels, true);
-                if (view.lpips)
+                if (view.lpips) {
                     lpips_values.push_back(*view.lpips);
+                    if (parent)
+                        diagnostic_pool.add_lpips(diagnostic_pixels, *view.lpips);
+                }
                 for (auto& set : mask_sets) {
                     if (!set.metrics.skipped_reason.empty())
                         continue;
@@ -2203,7 +2673,8 @@ namespace lfs::training {
                                                      .evaluated_pixel_fraction = view.evaluated_pixel_fraction,
                                                      .psnr_aligned = view.psnr_aligned,
                                                      .ssim_aligned = view.ssim_aligned,
-                                                     .lpips_aligned = view.lpips_aligned};
+                                                     .lpips_aligned = view.lpips_aligned,
+                                                     .coverage = view.coverage};
                 auto& headline_scores = set_scores[static_cast<size_t>(headline)];
                 headline_scores.psnr.push_back(psnr);
                 headline_scores.ssim.push_back(ssim);
@@ -2241,18 +2712,11 @@ namespace lfs::training {
                         LOG_DEBUG("Eval: normal_angle_deg skipped for '{}': rendered normal is empty",
                                   cam->image_name());
                     } else {
-                        RestoreCameraImageDimensions restore_normal_dimensions{
-                            *cam, cam->image_width(), cam->image_height(),
-                            cam->image_size_loaded()};
-                        cam->release_normal_cache();
-                        if (distorted_coordinates)
-                            restore_normal_dimensions.set(view.width, view.height);
-                        lfs::core::Tensor prior = cam->load_and_get_normal(
+                        lfs::core::Tensor prior = cam->read_normal_prior(
                             _params.dataset.resize_factor,
                             _params.dataset.max_width,
                             _normal_prior_decode,
                             !distorted_coordinates);
-                        cam->release_normal_cache();
                         if (!prior.is_valid() || prior.ndim() != 3 || prior.shape()[0] != 3) {
                             LOG_DEBUG("Eval: normal_angle_deg skipped for '{}': prior normal is missing",
                                       cam->image_name());
@@ -2263,6 +2727,8 @@ namespace lfs::training {
                                 static_cast<int>(prior.shape()[2]) != render_w) {
                                 prior = lfs::training::training_ops(lfs::core::default_gpu_backend()).shared_image->resize(prior, render_h, render_w, lfs::gpu_ops::Resample::LanczosFloatCHW, 2);
                             }
+                            const float* const prior_to_render =
+                                parent ? cam->undistort_params().view_rotation : nullptr;
                             std::optional<float> angle;
                             if (deferred_lpips) {
                                 // Finish the normal readbacks before LPIPS occupies the GPU.
@@ -2271,9 +2737,9 @@ namespace lfs::training {
                                 const auto prior_cpu = prior.cpu().contiguous();
                                 const auto alpha_cpu = r_output.alpha.cpu().contiguous();
                                 launch_lpips();
-                                angle = mean_normal_angle_deg(rendered_cpu, prior_cpu, alpha_cpu);
+                                angle = mean_normal_angle_deg(rendered_cpu, prior_cpu, alpha_cpu, prior_to_render);
                             } else {
-                                angle = mean_normal_angle_deg(r_output.normal, prior, r_output.alpha);
+                                angle = mean_normal_angle_deg(r_output.normal, prior, r_output.alpha, prior_to_render);
                             }
                             if (angle)
                                 normal_values.push_back(*angle);
@@ -2324,23 +2790,28 @@ namespace lfs::training {
                         auto T_cpu = cam->T().cpu().contiguous();
                         const float* const R = R_cpu.ptr<float>();
                         const float* const T = T_cpu.ptr<float>();
-                        // GUT renders radial depth for non-pinhole lenses it rasterizes natively.
-                        const bool radial_depth = _params.optimization.gut && !render_geometry.undistorted &&
-                                                  cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE;
+                        // GUT renders radial depth for non-pinhole lenses it rasterizes natively, FastGS for
+                        // the fisheye lenses it projects natively; their rays may lie behind the image plane.
+                        // Pinholes render camera z, distorted or not.
+                        const bool radial_depth =
+                            parent ||
+                            (!render_geometry.undistorted &&
+                             cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE &&
+                             (renders_with_gut(_params) || fast_projects_native_lens(*cam)));
                         // Observed pixels live in the distorted source image; the undistorted
                         // render is sampled at the point's projection through its own camera.
                         std::vector<DepthAbsRelSample> samples;
                         samples.reserve(observations.size());
                         for (const auto& observation : observations) {
-                            const float z = R[6] * observation.x + R[7] * observation.y +
-                                            R[8] * observation.z + T[2];
-                            if (!std::isfinite(z) || z <= 1.0e-6f) {
-                                continue;
-                            }
                             const float x = R[0] * observation.x + R[1] * observation.y +
                                             R[2] * observation.z + T[0];
                             const float y = R[3] * observation.x + R[4] * observation.y +
                                             R[5] * observation.z + T[1];
+                            const float z = R[6] * observation.x + R[7] * observation.y +
+                                            R[8] * observation.z + T[2];
+                            const auto depth = rendered_point_depth(x, y, z, radial_depth);
+                            if (!depth)
+                                continue;
                             if (render_geometry.undistorted) {
                                 samples.push_back(DepthAbsRelSample{
                                     .u = render_geometry.fx * x / z + render_geometry.cx,
@@ -2351,9 +2822,15 @@ namespace lfs::training {
                             samples.push_back(DepthAbsRelSample{
                                 .u = observation.u * u_scale,
                                 .v = observation.v * v_scale,
-                                .true_depth = radial_depth ? std::sqrt(x * x + y * y + z * z) : z});
+                                .true_depth = *depth});
                         }
-                        if (const auto absrel = median_depth_absrel(depth, samples)) {
+                        const auto alpha = source.depth_is_alpha_accumulated
+                                               ? squeeze_to_hw(r_output.alpha)
+                                               : lfs::core::Tensor{};
+                        if (source.depth_is_alpha_accumulated && alpha.ndim() != 2) {
+                            LOG_DEBUG("Eval: depth_absrel skipped for '{}': accumulated depth has no alpha plane",
+                                      cam->image_name());
+                        } else if (const auto absrel = median_depth_absrel(depth, samples, alpha)) {
                             depth_values.push_back(*absrel);
                         }
                     }
@@ -2466,6 +2943,39 @@ namespace lfs::training {
             result.ssim = std::accumulate(ssim_values.begin(), ssim_values.end(), 0.0f) / ssim_values.size();
         }
         result.lpips = mean_of_finite(lpips_values);
+        if (!groups.empty() && diagnostic_pool.mass > 0) {
+            const double diag_lpips = diagnostic_pool.lpips_mass > 0
+                                          ? diagnostic_pool.lpips_sum / diagnostic_pool.lpips_mass
+                                          : -1.0;
+            std::array<std::string, 3> masked_raw_channels{"unavailable", "unavailable", "unavailable"};
+            std::array<std::string, 3> masked_corrected_channels{"unavailable", "unavailable", "unavailable"};
+            std::string masked_pair_count = "unavailable";
+            std::string masked_raw = "unavailable";
+            std::string masked_corrected = "unavailable";
+            if (masked_pairs > 0) {
+                masked_pair_count = std::format("{}", masked_pairs);
+                double raw_total = 0, corrected_total = 0;
+                for (int c = 0; c < 3; ++c) {
+                    raw_total += masked_raw_error[c];
+                    corrected_total += masked_corrected_error[c];
+                    masked_raw_channels[c] = std::format("{}", masked_raw_error[c] / masked_pairs);
+                    masked_corrected_channels[c] = std::format("{}", masked_corrected_error[c] / masked_pairs);
+                }
+                masked_raw = std::format("{}", raw_total / masked_pairs);
+                masked_corrected = std::format("{}", corrected_total / masked_pairs);
+            }
+            LOG_INFO("Source evaluation: pixels={} PSNR={} SSIM={} LPIPS={} coverage={}/{} rejected={} pairs={} E_seam_raw={} E_seam_corrected={} user_masked_pairs={} E_seam_user_masked_raw={} E_seam_user_masked_raw_rgb=[{},{},{}] E_seam_user_masked_corrected={} E_seam_user_masked_corrected_rgb=[{},{},{}]",
+                     diagnostic_pool.mass, diagnostic_pool.psnr(), diagnostic_pool.ssim_sum / diagnostic_pool.mass,
+                     diag_lpips, covered, valid_rays, rejected, pairs,
+                     raw_error / std::max(1., pairs), corrected_error / std::max(1., pairs),
+                     masked_pair_count, masked_raw, masked_raw_channels[0], masked_raw_channels[1],
+                     masked_raw_channels[2], masked_corrected, masked_corrected_channels[0],
+                     masked_corrected_channels[1], masked_corrected_channels[2]);
+        }
+        if (omega > 0)
+            LOG_INFO("Spherical evaluation: MSE_Omega={} PSNR_Omega={} SSIM_Omega={} LPIPS_Omega={}",
+                     spherical / omega, -10 * std::log10(std::max(1.e-10, spherical / omega)),
+                     spherical_ssim / omega, spherical_lpips_mass > 0 ? spherical_lpips / spherical_lpips_mass : -1.);
         result.flip = mean_of_finite(flip_values);
         if (!bias_r_values.empty()) {
             const auto n = static_cast<float>(bias_r_values.size());
@@ -2481,6 +2991,7 @@ namespace lfs::training {
         }
         result.normal_angle_deg = mean_of_finite(normal_values);
         result.depth_absrel = mean_of_finite(depth_values);
+        result.coverage = mean_coverage(coverage_values);
         const auto summarize = [](const MaskSetScores& scores) {
             MaskSetMetrics summary;
             if (!scores.psnr.empty()) {
@@ -2514,8 +3025,8 @@ namespace lfs::training {
                 result.ssim_aligned = std::accumulate(ssim_aligned_values.begin(), ssim_aligned_values.end(), 0.0f) / count;
             }
             result.lpips_aligned = mean_of_finite(lpips_aligned_values);
-            std::ranges::sort(displacement_lengths);
             const auto n = displacement_lengths.size();
+            std::sort(displacement_lengths.begin(), displacement_lengths.end());
             const float median = n ? .5f * (displacement_lengths[(n - 1) / 2] + displacement_lengths[n / 2]) : 0.f;
             const auto scores = result.aligned_scores();
             result.alignment_summary = std::format(
@@ -2525,8 +3036,11 @@ namespace lfs::training {
         }
         if (evaluated_images == 0) {
             LOG_WARN("Eval: no images were successfully evaluated at iteration {}", iteration);
-            if (_reporter && source.report_scores)
-                _reporter->write_view_evaluations(result, evaluated_split());
+            if (source.report_scores) {
+                ensure_reporter();
+                if (_reporter)
+                    _reporter->write_view_evaluations(result, evaluated_split());
+            }
             return result;
         }
 
@@ -2545,6 +3059,7 @@ namespace lfs::training {
             .num_gaussians = result.num_gaussians}
             .emit();
 
+        ensure_reporter();
         if (_reporter) {
             _reporter->add_metrics(result);
             _reporter->write_view_evaluations(result, evaluated_split());

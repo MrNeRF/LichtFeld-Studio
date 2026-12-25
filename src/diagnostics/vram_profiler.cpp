@@ -404,6 +404,9 @@ namespace lfs::diagnostics {
             impl_->pinned_host_used = 0;
             impl_->pinned_host_cached = 0;
             impl_->pinned_host_peak = 0;
+            impl_->process.pinned_host_used = 0;
+            impl_->process.pinned_host_cached = 0;
+            impl_->process.pinned_host_peak = 0;
             // Keep VMA process gauges: long-lived vulkan.* ownership rows and the
             // free-in-blocks sampler stay live when detailed profiling is off, so the
             // blockBytes / budget totals must remain coherent with those rows.
@@ -411,6 +414,9 @@ namespace lfs::diagnostics {
             impl_->exportable_splat_bytes = 0;
             impl_->shared_scratch_bytes = 0;
             impl_->cuda_slab_reserved_bytes = 0;
+            impl_->process.exportable_splat_bytes = 0;
+            impl_->process.shared_scratch_bytes = 0;
+            impl_->process.cuda_slab_reserved_bytes = 0;
             // cuda_context_baseline intentionally preserved: it captures the irreducible
             // runtime overhead once at process startup and is valid for the session.
             impl_->sequence.fetch_add(1, std::memory_order_relaxed);
@@ -1165,39 +1171,42 @@ namespace lfs::diagnostics {
             return;
         }
 
-        VramProcessSnapshot process;
-        {
-            std::lock_guard lock(impl_->mutex);
-            process = impl_->process;
-        }
+        VramProcessSnapshot sample;
 
-        if (const auto* backend = g_gpu_backend.load(std::memory_order_acquire)) {
-            backend->sample_process(process);
+        const auto* const backend = g_gpu_backend.load(std::memory_order_acquire);
+        if (backend) {
+            backend->sample_process(sample);
         }
 
         {
             std::lock_guard lock(impl_->mutex);
-            if (process.cuda_pool_valid) {
-                process.cuda_pool_fragmentation =
-                    process.cuda_pool_reserved > process.cuda_pool_used
-                        ? process.cuda_pool_reserved - process.cuda_pool_used
-                        : 0;
+            auto& process = impl_->process;
+            if (sample.cuda_memory_valid) {
+                process.cuda_used = sample.cuda_used;
+                process.cuda_total = sample.cuda_total;
+                process.cuda_memory_valid = true;
             }
-            process.pinned_host_used = impl_->pinned_host_used;
-            process.pinned_host_cached = impl_->pinned_host_cached;
-            process.pinned_host_peak = impl_->pinned_host_peak;
-            process.vulkan_vma_used = impl_->vulkan_vma_used;
-            process.vulkan_vma_block_bytes = impl_->vulkan_vma_block_bytes;
+            if (sample.cuda_pool_valid) {
+                process.cuda_pool_used = sample.cuda_pool_used;
+                process.cuda_pool_reserved = sample.cuda_pool_reserved;
+                process.cuda_pool_fragmentation =
+                    sample.cuda_pool_reserved > sample.cuda_pool_used
+                        ? sample.cuda_pool_reserved - sample.cuda_pool_used
+                        : 0;
+                process.cuda_pool_valid = true;
+            }
             process.cuda_pool_bucket_cache_bytes =
                 impl_->cuda_pool_bucket_cache_bytes.load(std::memory_order_relaxed);
             process.cuda_pool_bucket_live_waste_bytes =
                 impl_->cuda_pool_bucket_live_waste_bytes.load(std::memory_order_relaxed);
-            process.cuda_slab_reserved_bytes = impl_->cuda_slab_reserved_bytes;
-            process.exportable_splat_bytes = impl_->exportable_splat_bytes;
-            process.shared_scratch_bytes = impl_->shared_scratch_bytes;
-            process.cuda_context_baseline = impl_->cuda_context_baseline;
-            process.cuda_warmup_bytes = impl_->cuda_warmup_bytes;
-            impl_->process = std::move(process);
+#ifndef _WIN32
+            if (backend) {
+                process.process_used = sample.process_used;
+                process.total = sample.total ? sample.total : process.cuda_total;
+                process.total_used = std::min(sample.total ? sample.total_used : process.cuda_used, process.total);
+                process.process_memory_valid = sample.process_memory_valid;
+            }
+#endif
             impl_->sequence.fetch_add(1, std::memory_order_relaxed);
         }
         drainGpuEvents();

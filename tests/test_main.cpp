@@ -7,6 +7,9 @@
 #include "core/pinned_memory_allocator.hpp"
 #include "core/tensor_backend.hpp"
 #include "tensor_backend_trace_listener.hpp"
+#if defined(LFS_TENSOR_VULKAN) && LFS_TENSOR_VULKAN
+#include "vulkan_validation_listener.hpp"
+#endif
 #include <gtest/gtest.h>
 #include <iostream>
 #include <optional>
@@ -79,6 +82,12 @@ int main(int argc, char** argv) {
         ::testing::UnitTest::GetInstance()->listeners().Append(
             new lfs::testing::FacadeTraceListener(trace_path));
     }
+#if defined(LFS_TENSOR_VULKAN) && LFS_TENSOR_VULKAN
+    if (options.vulkan_validation > 0) {
+        ::testing::UnitTest::GetInstance()->listeners().Append(
+            new lfs::testing::VulkanValidationListener);
+    }
+#endif
 
     // Pre-warm pinned memory cache for fast CPU-GPU transfers
     // This eliminates cold-start penalties (e.g., 23.8ms for 4K allocations)

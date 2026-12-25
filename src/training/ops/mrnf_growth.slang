@@ -21,10 +21,13 @@ struct Parameters {
 static const float kViewErrorPower = 0.2f;
 
 // A row's reach: clamp(peak / max(sigmoid(raw opacity), 1e-6), 0, 1), exactly 1 at and above the opacity.
-float row_reach(float peak, float raw_opacity) {
-    const float opacity = max(1.0f / (1.0f + exp(-raw_opacity)), 1e-6f);
+float row_reach(float peak, float raw_opacity, float opacity_floor = 1e-6f) {
+    const float opacity = max(1.0f / (1.0f + exp(-raw_opacity)), opacity_floor);
     return peak >= opacity ? 1.0f : clamp(peak / opacity, 0.0f, 1.0f);
 }
+// Splats at least this opaque count as solid surface: they retire by their reach alone and may be kept while covered.
+// Fainter ones rank by peak / floor and are never kept, so haze and large veils do not stay.
+static const float kReachOpacityFloor = 0.35f;
 
 // Adds this view's compressed error sum (row 1) to the window's weights, counts the views with error (row 3) and,
 // when `views` is given, the views that covered the splat; adds the coverage (row 0) to row 2 and clears rows 0
@@ -82,8 +85,8 @@ void blend_peak(uint3 id : SV_DispatchThreadID) {
     p.step[i] = 0.0f;
 }
 
-// Keep covered: the reach of a splat rendered at least x times whose reach is below y and whose largest log scale
-// is at least z; 1 for every other splat (within the grace the reach is unknown and counts as visible).
+// Keep covered: the reach of a solid splat rendered at least x times whose reach is below y and whose largest log
+// scale is at least z; 1 for every other splat (within the grace the reach is unknown and counts as visible).
 [shader("compute")][numthreads(256, 1, 1)]
 void covered_factor(uint3 id : SV_DispatchThreadID) {
     const uint i = id.x;
@@ -92,7 +95,8 @@ void covered_factor(uint3 id : SV_DispatchThreadID) {
     const float reach = p.renders[i] >= p.x ? row_reach(p.peak[i], p.opacity[i]) : 1.0f;
     const uint64_t row = 3 * uint64_t(i);
     const float largest = max(max(p.scales[row], p.scales[row + 1]), p.scales[row + 2]);
-    p.result[i] = reach < p.y && largest >= p.z ? reach : 1.0f;
+    const bool solid = 1.0f / (1.0f + exp(-p.opacity[i])) >= kReachOpacityFloor;
+    p.result[i] = solid && reach < p.y && largest >= p.z ? reach : 1.0f;
 }
 
 // Retire key: dead rows (peak below x) land in [-1, -1 + x), below every reach in [0, 1].
@@ -102,5 +106,5 @@ void retire_key(uint3 id : SV_DispatchThreadID) {
     if (i >= p.count)
         return;
     const float peak = p.peak[i];
-    p.result[i] = peak < p.x ? peak - 1.0f : row_reach(peak, p.opacity[i]);
+    p.result[i] = peak < p.x ? peak - 1.0f : row_reach(peak, p.opacity[i], kReachOpacityFloor);
 }

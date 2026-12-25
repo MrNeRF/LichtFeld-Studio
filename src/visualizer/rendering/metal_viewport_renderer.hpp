@@ -68,7 +68,7 @@ namespace lfs::vis {
         SceneRenderer::GpuLodSelectionStatus gpuLodSelectionStatus(RenderTargetId) const;
         lfs::Status readColor(RenderTargetId,
                               core::Tensor&, int x, int y) const;
-        lfs::Result<float> readDepth(const SceneRenderer::DepthSampleRequest&) const;
+        lfs::Result<rendering::DepthSample> readDepth(const SceneRenderer::DepthSampleRequest&) const;
         // Ticket storage retains GPU staging, never a host destination after abandon.
         static bool nativeTicket(uint64_t ticket) { return (ticket >> 63) != 0; }
         // Color copies source rows [source_y, source_y + source_height) to (x, y);

@@ -438,3 +438,43 @@ TEST(ErrorReporterTest, ImmortalOomSeedReportsWithoutCrashing) {
     EXPECT_NO_THROW(core::ErrorReporter::get().report(seed, core::ReportChannel::OwnerLog));
     EXPECT_NO_THROW(core::ErrorReporter::get().report(seed, core::ReportChannel::ProcessBoundary));
 }
+
+// ---------------------------------------------------------------------------
+// Warning-severity errors must emit at LogLevel::Warn rather than LogLevel::Error.
+// ---------------------------------------------------------------------------
+
+TEST(ErrorReporterTest, WarningSeverityEmitsAtWarnLogLevel) {
+    core::reset_failure_report_dedup_for_testing();
+    const LogLevelGuard level_guard;
+    core::Logger::get().set_level(core::LogLevel::Info);
+
+    const std::string marker = next_marker("warning_severity");
+    const Error warning = make_error(ErrorInit{
+        .code = ErrorCode::DataLoss,
+        .domain = ErrorDomain::IO,
+        .severity = Severity::Warning,
+        .retryability = Retryability::NotRetryable,
+        .operation_id = OperationId::generate(),
+        .user_message = "optional sidecar degraded",
+        .detail = marker,
+        .detection = LFS_SOURCE_SITE_CURRENT(),
+    });
+
+    std::atomic<int> warn_hits{0};
+    std::atomic<int> error_hits{0};
+    LogHandlerGuard guard([&](const core::LogLevel level, const core::SourceSite&, const std::string_view message) {
+        if (message.find(marker) == std::string_view::npos) {
+            return;
+        }
+        if (level == core::LogLevel::Warn) {
+            warn_hits.fetch_add(1, std::memory_order_relaxed);
+        } else if (level >= core::LogLevel::Error) {
+            error_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    core::ErrorReporter::get().report(warning, core::ReportChannel::OwnerLog);
+
+    EXPECT_EQ(warn_hits.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(error_hits.load(std::memory_order_relaxed), 0);
+}

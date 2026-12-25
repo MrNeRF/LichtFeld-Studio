@@ -9,7 +9,8 @@
        "adjacent host .cpp."
 #endif
 
-#if defined(_MSC_VER)
+// clang-cl reports the selected language mode in __cplusplus.
+#if defined(_MSC_VER) && !defined(__clang__)
 #if defined(_MSVC_LANG) && _MSVC_LANG < 202302L
 #error "core/error.hpp requires /std:c++23."
 #endif

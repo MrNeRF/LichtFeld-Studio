@@ -30,7 +30,11 @@ def _install_recording_lf(monkeypatch):
         LEFT_DOCK="LEFT_DOCK",
     )
     panel_height_mode = SimpleNamespace(FILL="fill", CONTENT="content")
-    panel_option = SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED", HIDE_HEADER="HIDE_HEADER")
+    panel_option = SimpleNamespace(
+        DEFAULT_CLOSED="DEFAULT_CLOSED",
+        HIDE_HEADER="HIDE_HEADER",
+        FILL_VIEWPORT="FILL_VIEWPORT",
+    )
 
     class Panel:
         pass
@@ -64,6 +68,7 @@ def _install_recording_lf(monkeypatch):
         "VR",
         "EDITOR",
         "IMAGE_PREVIEW",
+        "CAPTURE",
     )
     action_names = (
         "NONE",
@@ -159,6 +164,11 @@ def _install_recording_lf(monkeypatch):
         "IMAGE_PREVIEW_DELETE",
         "IMAGE_PREVIEW_GENERATE",
         "IMAGE_PREVIEW_REMOVE_POINT",
+        "CAPTURE_TOGGLE_TIMELINE",
+        "CAPTURE_TOGGLE_MASK_OVERLAY",
+        "CAPTURE_MASK_BRUSH",
+        "CAPTURE_MASK_ERASE",
+        "CAPTURE_EXCLUDE_SPAN",
         "TOGGLE_LEFT_DOCK",
         "TOGGLE_RIGHT_DOCK",
     )

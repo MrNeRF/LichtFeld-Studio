@@ -195,7 +195,13 @@ namespace lfs::vis::op {
                 if (event->over_gui) {
                     return OperatorResult::PASS_THROUGH;
                 }
+                if (const auto* const rm = services().renderingOrNull(); rm && !picksInView(rm->activeViewId())) {
+                    press_active_ = false;
+                    press_point_index_.reset();
+                    return OperatorResult::PASS_THROUGH;
+                }
                 if (is_pick_button) {
+                    drag_edit_recorded_ = false;
                     press_active_ = true;
                     press_button_ = mb->button;
                     press_pos_ = mb->position;
@@ -211,6 +217,8 @@ namespace lfs::vis::op {
                         }
                     }
                 }
+                if (supportsPointEditing() && is_pick_button && press_point_index_)
+                    return OperatorResult::RUNNING_MODAL;
                 // Let camera navigation own press so orbit/pan can begin.
                 return OperatorResult::PASS_THROUGH;
             }
@@ -244,6 +252,7 @@ namespace lfs::vis::op {
                 // Click on existing marker: select only.
                 if (press_point_index_) {
                     selected_point_ = press_point_index_;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -255,6 +264,7 @@ namespace lfs::vis::op {
                 // Click near a marker (release may differ slightly): select.
                 if (const auto hit = hitTestPoint(press_pos_.x, press_pos_.y)) {
                     selected_point_ = hit;
+                    pointSelected(static_cast<size_t>(*selected_point_));
                     state_.setSelectedPoint(selected_point_);
                     if (services().renderingOrNull()) {
                         services().renderingOrNull()->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
@@ -284,11 +294,15 @@ namespace lfs::vis::op {
                 return OperatorResult::CANCELLED;
 
             case lfs::vis::input::Action::REMOVE_LAST_POINT:
+                if (supportsPointEditing() && pointEditingBlocked())
+                    return OperatorResult::RUNNING_MODAL;
                 beforePointEdit(ctx);
                 removeLastPoint();
                 return OperatorResult::RUNNING_MODAL;
 
             case lfs::vis::input::Action::DELETE_SELECTED:
+                if (supportsPointEditing() && pointEditingBlocked())
+                    return OperatorResult::RUNNING_MODAL;
                 beforePointEdit(ctx);
                 removeSelectedPoint();
                 return OperatorResult::RUNNING_MODAL;
@@ -313,7 +327,13 @@ namespace lfs::vis::op {
             break;
         case PointPickState::UiAction::Clear:
             beforePointEdit(ctx);
+            if (!picked_points_.empty())
+                pointsWillChange();
             clearAllPoints();
+            break;
+        case PointPickState::UiAction::DeleteSelected:
+            if (supportsPointEditing() && !pointEditingBlocked())
+                removeSelectedPoint();
             break;
         default:
             handleToolUiAction(ctx, action);
@@ -351,10 +371,12 @@ namespace lfs::vis::op {
         pending_pick_.reset();
         press_active_ = false;
         picked_points_.clear();
+        pointsCleared();
         selected_point_.reset();
         pick_panel_.reset();
         press_point_index_.reset();
         drag_active_ = false;
+        drag_edit_recorded_ = false;
         state_.clearPickedPoints();
         markOverlayDirty();
     }
@@ -367,11 +389,12 @@ namespace lfs::vis::op {
         if (picked_points_.empty()) {
             return;
         }
+        pointsWillChange();
         const int last = static_cast<int>(picked_points_.size()) - 1;
         if (selected_point_ && *selected_point_ >= last) {
             selected_point_.reset();
         }
-        picked_points_.pop_back();
+        erasePickedPoint(static_cast<size_t>(last), false);
         if (picked_points_.empty()) {
             pick_panel_.reset();
             selected_point_.reset();
@@ -393,12 +416,17 @@ namespace lfs::vis::op {
             state_.clearSelectedPoint();
             return;
         }
-        picked_points_.erase(picked_points_.begin() + idx);
+        pointsWillChange();
+        erasePickedPoint(static_cast<size_t>(idx), true);
         selected_point_.reset();
         if (picked_points_.empty()) {
             pick_panel_.reset();
         }
         syncPickedPointsToServices();
+    }
+
+    void PointPickOperator::erasePickedPoint(size_t index, bool) {
+        picked_points_.erase(picked_points_.begin() + index);
     }
 
     bool PointPickOperator::tryPlacePoint(const double x, const double y) {
@@ -415,30 +443,40 @@ namespace lfs::vis::op {
 
     bool PointPickOperator::requestPoint(const PendingPick& pick) {
         pending_pick_.reset();
-        const auto sample = sampleScreenPoint(pick.screen_position);
+        const auto sample = sampleScreenPoint(pick);
         if (sample.pending) {
             pending_pick_ = pick;
             return false;
         }
         if (!Viewport::isValidWorldPosition(sample.world)) {
-            setStatus(no_surface_key_);
+            if (acceptsPointSample(sample, pick.point_index))
+                setStatus(no_surface_key_);
             return false;
         }
         return applyPointSample(sample, pick.point_index);
     }
 
+    void PointPickOperator::appendPickedPoint(const PointSample& sample) {
+        picked_points_.push_back(sample.world);
+        selected_point_ = static_cast<int>(picked_points_.size()) - 1;
+    }
+
     bool PointPickOperator::applyPointSample(const PointSample& sample, std::optional<int> index) {
-        if (!Viewport::isValidWorldPosition(sample.world))
+        if (!Viewport::isValidWorldPosition(sample.world) || !acceptsPointSample(sample, index))
             return false;
         if (index) {
             if (*index < 0 || static_cast<size_t>(*index) >= picked_points_.size())
                 return false;
+            if (!drag_edit_recorded_ && picked_points_[*index] != sample.world) {
+                pointsWillChange();
+                drag_edit_recorded_ = true;
+            }
             picked_points_[*index] = sample.world;
         } else {
             if (picked_points_.size() >= max_points_)
                 return false;
-            picked_points_.push_back(sample.world);
-            selected_point_ = static_cast<int>(picked_points_.size()) - 1;
+            pointsWillChange();
+            appendPickedPoint(sample);
         }
         if (!pick_panel_)
             pick_panel_ = sample.panel;
@@ -465,11 +503,11 @@ namespace lfs::vis::op {
 
         const auto viewport_pos = gm->getViewportPos();
         const auto viewport_size = gm->getViewportSize();
-        const auto panel_info = rm->resolveViewerPanel(rm->activeViewId(),
-                                                       gm->getViewer()->getViewport(),
-                                                       viewport_pos,
-                                                       viewport_size,
-                                                       glm::vec2(static_cast<float>(x), static_cast<float>(y)));
+        const auto panel_info = std::as_const(*rm).resolveViewerPanel(rm->activeViewId(),
+                                                                      gm->getViewer()->getViewport(),
+                                                                      viewport_pos,
+                                                                      viewport_size,
+                                                                      glm::vec2(static_cast<float>(x), static_cast<float>(y)));
         if (!panel_info || !panel_info->valid()) {
             return std::nullopt;
         }
@@ -481,12 +519,17 @@ namespace lfs::vis::op {
         const float screen_scale_x = panel_info->width / static_cast<float>(std::max(panel_info->render_width, 1));
         const float screen_scale_y = panel_info->height / static_cast<float>(std::max(panel_info->render_height, 1));
         const glm::vec2 click_screen(static_cast<float>(x), static_cast<float>(y));
-        const float ortho_scale = pointPickPanelOrthoScale(*rm, rm->activeViewId());
+        // The markers are projected in the panel's render pixels.
+        const float ortho_scale = panel_info->renderOrthoScale(render_settings.ortho_scale);
 
         std::optional<int> best;
         float best_dist = std::numeric_limits<float>::max();
 
+        const auto panel = panel_info->panel;
         for (size_t i = 0; i < picked_points_.size(); ++i) {
+            if (supportsPointEditing() &&
+                !acceptsPointSample({.panel = panel}, static_cast<int>(i)))
+                continue;
             const auto projected = lfs::rendering::projectWorldPoint(
                 projection_viewport.camera.R,
                 projection_viewport.camera.t,
@@ -521,21 +564,33 @@ namespace lfs::vis::op {
         return best;
     }
 
-    PointPickOperator::PointSample PointPickOperator::sampleScreenPoint(const glm::dvec2 position) const {
+    std::optional<glm::vec3> PointPickOperator::previewPoint(const glm::vec2 screen_position) const {
+        if (pointEditingBlocked() || press_active_ || pending_pick_ || picked_points_.size() >= max_points_ ||
+            hitTestPoint(screen_position.x, screen_position.y))
+            return std::nullopt;
+        const auto sample = sampleScreenPoint({glm::dvec2(screen_position), std::nullopt}, /*hover=*/true);
+        if (!Viewport::isValidWorldPosition(sample.world))
+            return std::nullopt;
+        return sample.world;
+    }
+
+    PointPickOperator::PointSample PointPickOperator::sampleScreenPoint(const PendingPick& pick,
+                                                                        const bool hover) const {
         auto* rm = services().renderingOrNull();
         auto* gm = services().guiOrNull();
         if (!rm || !gm || !gm->getViewer()) {
             return {};
         }
 
+        const auto position = pick.screen_position;
         const auto viewport_pos = gm->getViewportPos();
         const auto viewport_size = gm->getViewportSize();
 
-        const auto panel_info = rm->resolveViewerPanel(rm->activeViewId(),
-                                                       gm->getViewer()->getViewport(),
-                                                       viewport_pos,
-                                                       viewport_size,
-                                                       glm::vec2(static_cast<float>(position.x), static_cast<float>(position.y)));
+        const auto panel_info = std::as_const(*rm).resolveViewerPanel(rm->activeViewId(),
+                                                                      gm->getViewer()->getViewport(),
+                                                                      viewport_pos,
+                                                                      viewport_size,
+                                                                      glm::vec2(static_cast<float>(position.x), static_cast<float>(position.y)));
         if (!panel_info || !panel_info->valid()) {
             return {};
         }
@@ -545,29 +600,77 @@ namespace lfs::vis::op {
         const float render_x = (static_cast<float>(position.x) - panel_info->x) * scale_x;
         const float render_y = (static_cast<float>(position.y) - panel_info->y) * scale_y;
 
-        Viewport projection_viewport = *panel_info->viewport;
-        projection_viewport.windowSize = {panel_info->render_width, panel_info->render_height};
-        const auto render_settings = rm->getSettings();
+        if (!panel_info->sampling_frame) {
+            return {};
+        }
+        const auto& sampling_frame = *panel_info->sampling_frame;
 
         const int depth_x = static_cast<int>(render_x);
         const int depth_y = static_cast<int>(render_y);
 
         // Hover, placement and marker dragging all follow the displayed surface.
-        const float depth = rm->getSurfaceDepthAtPixel(depth_x, depth_y, {panel_info->render_width, panel_info->render_height}, panel_info->panel);
-        if (depth == PointSceneRenderer::kDepthSamplePending)
-            return {.panel = panel_info->panel, .pending = true};
-        if (!std::isfinite(depth) || depth <= 0.0f || depth >= 1e9f) {
-            return {};
+        const auto panel = panel_info->panel;
+        if (!acceptsPointSample({.panel = panel}, pick.point_index))
+            return {.panel = panel};
+        // The sample carries its own validity: an orthographic surface at or behind the eye
+        // plane has a zero or negative depth and is still a hit.
+        const auto depth = rm->sampleSurfaceDepthAt(
+            rm->activeViewId(),
+            {depth_x, depth_y}, {panel_info->render_width, panel_info->render_height}, panel);
+        if (depth.pending())
+            return {.panel = panel, .pending = true};
+
+        glm::vec3 world(Viewport::INVALID_WORLD_POS);
+        if (depth.hit()) {
+            world = sampling_frame.unprojectRasterPixel(
+                glm::vec2(depth_x, depth_y), depth.view_depth);
         }
 
-        return {.world = projection_viewport.unprojectPixel(
-                    render_x,
-                    render_y,
-                    depth,
-                    render_settings.focal_length_mm,
-                    render_settings.orthographic,
-                    pointPickPanelOrthoScale(*rm, rm->activeViewId())),
-                .panel = panel_info->panel};
+        // Meshes are surfaces as well. The nearer candidate along the view axis is the one
+        // on screen, whichever projection draws it.
+        if (auto* const scene = services().sceneOrNull(); scene && rm->hasVulkanMeshItems()) {
+            const auto panel_scope = rm->resolvePanelRayPickScope(scene->getScene(), panel);
+            const glm::vec3 pixel_point = sampling_frame.unprojectRasterPixel(
+                glm::vec2(depth_x, depth_y), sampling_frame.orthographic ? 0.0f : 1.0f);
+            glm::vec3 origin = sampling_frame.orthographic
+                                   ? pixel_point
+                                   : sampling_frame.translation;
+            const glm::vec3 forward = lfs::rendering::cameraForward(sampling_frame.rotation);
+            const glm::vec3 direction = sampling_frame.orthographic
+                                            ? forward
+                                            : glm::normalize(pixel_point - sampling_frame.translation);
+            const float near_clip =
+                lfs::rendering::effectiveNearPlane(sampling_frame.orthographic, sampling_frame.near_plane);
+            const float far_clip = lfs::rendering::effectiveFarPlane(sampling_frame.far_plane);
+            if (sampling_frame.orthographic) {
+                glm::vec3 mesh_min(0.0f);
+                glm::vec3 mesh_max(0.0f);
+                if (scene->computeVisibleMeshWorldBounds(
+                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover, panel_scope)) {
+                    const float setback = lfs::rendering::orthographicEyeSetback(
+                        sampling_frame, mesh_min, mesh_max, nullptr);
+                    origin -= direction * setback;
+                }
+            }
+            const SceneManager::RayClipBounds clip_bounds{
+                .camera_position = sampling_frame.translation,
+                .camera_forward = forward,
+                .near_clip = near_clip,
+                .far_clip = far_clip,
+            };
+            if (const auto mesh = scene->pickMeshPointByRay(
+                    origin, direction, /*allow_uncached_download=*/!hover, panel_scope, clip_bounds)) {
+                const auto view_depth = [&](const glm::vec3& point) {
+                    return lfs::rendering::axialViewDepth(
+                        sampling_frame.rotation, sampling_frame.translation, point);
+                };
+                const float mesh_depth = view_depth(*mesh);
+                if (!Viewport::isValidWorldPosition(world) || mesh_depth < view_depth(world)) {
+                    world = *mesh;
+                }
+            }
+        }
+        return {.world = world, .panel = panel};
     }
 
     float pointPickMarkerScreenRadius(const glm::vec3& world_pos,
@@ -578,19 +681,20 @@ namespace lfs::vis::op {
                                       const float ortho_scale,
                                       const float screen_scale_x,
                                       const float screen_scale_y) {
-        const glm::vec4 view_pos = view * glm::vec4(world_pos, 1.0f);
-        const float depth = -view_pos.z;
-        if (depth <= 0.0f) {
-            return 0.0f;
-        }
-
         float radius_render = 0.0f;
         if (orthographic) {
+            // A parallel projection draws the marker at one size at any depth, also at and
+            // behind the eye plane.
             if (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f) {
                 return 0.0f;
             }
             radius_render = kPointPickMarkerWorldRadius * ortho_scale;
         } else {
+            const glm::vec4 view_pos = view * glm::vec4(world_pos, 1.0f);
+            const float depth = -view_pos.z;
+            if (depth <= 0.0f) {
+                return 0.0f;
+            }
             radius_render = (kPointPickMarkerWorldRadius * projection[1][1] * window_height) / (2.0f * depth);
         }
         return glm::clamp(radius_render * glm::min(screen_scale_x, screen_scale_y), 5.0f, 50.0f);

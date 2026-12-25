@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include "core/optimization_step_schedule.hpp"
+
 #include "core/path_utils.hpp"
 #include "io/project_chapters.hpp"
 #include "licht_test_support.hpp"
@@ -524,6 +526,123 @@ namespace {
         EXPECT_FALSE(parsed.checkpoint_retention("mcmc"));
     }
 
+    TEST(ProjectChapterTest, TemporalAutoMetadataRoundTripsAndClearsObsoleteState) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.temporal_auto[1].manual = true;
+        snapshot.temporal_auto[1].source = lfs::core::param::capture_step_schedule(
+            lfs::core::param::OptimizationParameters::mrnf_defaults());
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto restored = require_result(parsed.snapshot());
+        EXPECT_EQ(restored.temporal_auto, snapshot.temporal_auto);
+        EXPECT_TRUE(parsed.dom().get<bool>("temporal_auto.mrnf.manual").value());
+        EXPECT_EQ(parsed.dom().get_json("temporal_auto.mrnf.sources"),
+                  snapshot.temporal_auto[1].source);
+
+        snapshot.temporal_auto = {};
+        ASSERT_TRUE(parsed.dom().set_json(
+            "temporal_auto.future_strategy",
+            lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        const auto cleared = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(cleared.dom().get_json("temporal_auto.mrnf"));
+        EXPECT_EQ(cleared.dom().get_json("temporal_auto.future_strategy"),
+                  (lfs::io::JsonChapterDom::Json{{"opaque", 7}}));
+    }
+
+    TEST(ProjectChapterTest, TemporalAutoMetadataRejectsMalformedManualAndSources) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.manual", "yes"));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::array()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        ASSERT_TRUE(chapter.dom().set_json("temporal_auto.mrnf.sources", lfs::io::JsonChapterDom::Json::object()));
+        EXPECT_FALSE(ParametersChapter::from_bytes(chapter.to_bytes()));
+    }
+
+    TEST(ProjectChapterTest, SlamColmapSourceRoundTripsAndDefaultsToDisk) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.dataset.colmap_from_scene = true;
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto parsed = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        EXPECT_TRUE(require_result(parsed.snapshot()).dataset.colmap_from_scene);
+        EXPECT_TRUE(lfs::core::param::DatasetConfig::from_json(snapshot.dataset.to_json()).colmap_from_scene);
+
+        snapshot.dataset.colmap_from_scene = false;
+        ASSERT_TRUE(parsed.set_snapshot(snapshot));
+        EXPECT_FALSE(parsed.dom().get_json("dataset.colmap_from_scene").has_value());
+        EXPECT_FALSE(snapshot.dataset.to_json().contains("colmap_from_scene"));
+        auto legacy_chapter = require_result(ParametersChapter::from_bytes(parsed.to_bytes()));
+        EXPECT_FALSE(require_result(legacy_chapter.snapshot()).dataset.colmap_from_scene);
+    }
+
+    TEST(ProjectChapterTest, ClassicScheduleClearsTheStoredAutomaticMarker) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        for (auto* const preset : {&snapshot.mrnf_session, &snapshot.mrnf_current})
+            preset->apply_automatic_schedule(185);
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto saved = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        const auto automatic = require_result(saved.snapshot());
+        EXPECT_TRUE(automatic.mrnf_session.fast_schedule);
+        EXPECT_TRUE(automatic.mrnf_current.fast_schedule);
+        EXPECT_EQ(automatic.mrnf_current.iterations, lfs::core::param::kAutomaticMrnfBaseIterations);
+        EXPECT_FALSE(automatic.mcmc_current.fast_schedule);
+
+        for (auto* const preset : {&snapshot.mrnf_session, &snapshot.mrnf_current})
+            preset->apply_classic_mrnf_schedule_defaults();
+        ASSERT_TRUE(saved.set_snapshot(snapshot));
+        auto reopened_chapter = require_result(ParametersChapter::from_bytes(saved.to_bytes()));
+        for (const auto* const path : {"presets.mrnf.session.fast_schedule", "presets.mrnf.current.fast_schedule"})
+            EXPECT_FALSE(reopened_chapter.dom().get_json(path).has_value()) << path;
+        const auto reopened = require_result(reopened_chapter.snapshot());
+        EXPECT_FALSE(reopened.mrnf_session.fast_schedule);
+        EXPECT_FALSE(reopened.mrnf_current.fast_schedule);
+        EXPECT_EQ(reopened.mrnf_current.iterations, 30'000u);
+    }
+
+    TEST(ProjectChapterTest, TheScheduleChoiceRoundTripsAndOlderProjectsStayLinear) {
+        ParametersChapter chapter;
+        auto snapshot = parameter_snapshot();
+        snapshot.mrnf_session.apply_automatic_schedule(600);
+        snapshot.mrnf_current = snapshot.mrnf_session;
+        snapshot.mrnf_current.apply_training_schedule("linear");
+        ASSERT_TRUE(chapter.set_snapshot(snapshot));
+        auto saved = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto restored = require_result(saved.snapshot());
+        EXPECT_EQ(restored.mrnf_session.training_schedule, "fast");
+        EXPECT_EQ(restored.mrnf_session.iterations, 24'300u);
+        EXPECT_EQ(restored.mrnf_current.training_schedule, "linear");
+        EXPECT_FALSE(restored.mrnf_current.fast_schedule);
+        EXPECT_EQ(restored.mrnf_current.iterations, 60'000u);
+
+        // Projects saved by versions up to 0.5.5 hold neither the choice nor the marker.
+        snapshot.mrnf_session = snapshot.mrnf_current =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        ASSERT_EQ(snapshot.mrnf_current.training_schedule, "fast");
+        ASSERT_TRUE(saved.set_snapshot(snapshot));
+        for (const auto* const path : {"presets.mrnf.session", "presets.mrnf.current", "presets.mcmc.current"}) {
+            EXPECT_TRUE(require_result(saved.dom().remove(std::format("{}.training_schedule", path)))) << path;
+            EXPECT_FALSE(saved.dom().get_json(std::format("{}.fast_schedule", path)).has_value()) << path;
+        }
+        const auto older_chapter = require_result(ParametersChapter::from_bytes(saved.to_bytes()));
+        restored = require_result(older_chapter.snapshot());
+        for (const auto* const preset : {&restored.mrnf_session, &restored.mrnf_current, &restored.mcmc_current}) {
+            EXPECT_EQ(preset->training_schedule, "linear") << preset->strategy;
+            EXPECT_FALSE(preset->fast_schedule) << preset->strategy;
+            EXPECT_EQ(preset->iterations, 30'000u) << preset->strategy;
+        }
+    }
+
     TEST(ProjectChapterTest, ParametersMutationRetainsUnknownNestedObjects) {
         ParametersChapter chapter;
         auto snapshot = parameter_snapshot();
@@ -900,6 +1019,7 @@ namespace {
         records[2].camera->tangential_distortion = {123456.789f, -0.0f};
         records[3].camera->translation = {0.1f, 2.5e-9f, -7.123456f};
         records[3].camera->mask_path = "masks/cam_00001.png";
+        records[3].camera->extra_mask_paths = {"masks/cam0_outline.png", "masks/global_outline.png"};
         records[3].camera->has_alpha = true;
         records[3].camera->has_image = false;
         records[3].camera->split = "eval";
@@ -1523,14 +1643,15 @@ namespace {
         snapshot.mcmc_current.iterations = 1234;
         snapshot.dataset.images = "images_4";
         snapshot.dataset.test_every = 8;
+        snapshot.dataset.dataloader_seed = 123;
         snapshot.dataset.loading_params.use_cpu_memory = false;
 
-        // As parsed from: --headless -o out --images images --test-every 4
+        // As parsed from: --headless -o out --images images --test-every 4 --seed 999
         lfs::core::param::TrainingParameters params;
         params.optimization.headless = true;
         params.dataset.output_path = "out";
         params.dataset.output_path_explicit = true;
-        params.overrides.dataset_json = R"({"images":"images","test_every":4})";
+        params.overrides.dataset_json = R"({"images":"images","test_every":4,"dataloader_seed":999})";
 
         adopt_project_training_parameters(params, snapshot, "/data/scene", "images_4", {}, {});
 
@@ -1543,10 +1664,85 @@ namespace {
         // Explicit CLI dataset flags win over stored values.
         EXPECT_EQ(params.dataset.images, "images");
         EXPECT_EQ(params.dataset.test_every, 4);
+        EXPECT_EQ(params.dataset.dataloader_seed, 999);
         // Resolved dataset location and CLI output location are kept.
         EXPECT_EQ(params.dataset.data_path, std::filesystem::path("/data/scene"));
         EXPECT_EQ(params.dataset.output_path, std::filesystem::path("out"));
         EXPECT_TRUE(params.dataset.output_path_explicit);
+    }
+
+    TEST(ProjectChapterTest, CameraMasksRoundTripAndAdoptAutoEnablesMaskMode) {
+        using lfs::core::param::CameraMaskSpec;
+        using lfs::core::param::MaskMode;
+        using lfs::core::param::TrainingParameters;
+
+        ParametersChapter chapter;
+        auto snap = parameter_snapshot();
+        snap.dataset.camera_masks = {
+            CameraMaskSpec{.camera = "cam0", .file = "/masks/cam0.png"},
+            CameraMaskSpec{.camera = "", .file = "/masks/global.png"},
+        };
+        ASSERT_TRUE(chapter.set_snapshot(snap));
+        auto parsed_chapter = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto parsed = require_result(parsed_chapter.snapshot());
+        ASSERT_EQ(parsed.dataset.camera_masks.size(), 2u);
+        EXPECT_EQ(parsed.dataset.camera_masks[0].camera, "cam0");
+        EXPECT_EQ(parsed.dataset.camera_masks[0].file, std::filesystem::path("/masks/cam0.png"));
+        EXPECT_EQ(parsed.dataset.camera_masks[1].camera, "");
+        EXPECT_EQ(parsed.dataset.camera_masks[1].file, std::filesystem::path("/masks/global.png"));
+
+        // Empty camera_masks must omit the JSON key for v0.5.4 compatibility.
+        ParametersChapter empty_chapter;
+        auto empty_snap = parameter_snapshot();
+        empty_snap.dataset.camera_masks.clear();
+        ASSERT_TRUE(empty_chapter.set_snapshot(empty_snap));
+        const auto empty_bytes = empty_chapter.to_bytes();
+        const std::string empty_text(reinterpret_cast<const char*>(empty_bytes.data()), empty_bytes.size());
+        EXPECT_EQ(empty_text.find("camera_masks"), std::string::npos);
+
+        // Adopting a MaskMode::None project with a CLI --camera-mask override promotes to Ignore,
+        // while a saved non-None mode (Segment) is preserved.
+        TrainingParameters promoted;
+        promoted.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/masks/global.png"}]})";
+        adopt_project_training_parameters(promoted, empty_snap, "/data/scene", "images", {}, {});
+        EXPECT_EQ(promoted.optimization.mask_mode, MaskMode::Ignore);
+
+        auto seg_snap = empty_snap;
+        seg_snap.active_strategy = "mcmc";
+        seg_snap.mcmc_current.mask_mode = MaskMode::Segment;
+        TrainingParameters preserved;
+        preserved.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/masks/global.png"}]})";
+        adopt_project_training_parameters(preserved, seg_snap, "/data/scene", "images", {}, {});
+        EXPECT_EQ(preserved.optimization.mask_mode, MaskMode::Segment);
+
+        // Relocating a deserialized untrained project with a combined --images override must
+        // rebase dataset root first, then images folder, while leaving explicit CLI overrides untouched.
+        ParametersChapter reloc_chapter;
+        auto reloc_snap = empty_snap;
+        const auto old_root = std::filesystem::current_path() / "old" / "scene";
+        const auto new_root = std::filesystem::current_path() / "new" / "scene";
+        reloc_snap.dataset.images = "images";
+        reloc_snap.dataset.camera_masks = {
+            CameraMaskSpec{.camera = "cam0", .file = old_root / "images" / "cam0.png"},
+            CameraMaskSpec{.camera = "", .file = "/external/global.png"},
+        };
+        ASSERT_TRUE(reloc_chapter.set_snapshot(reloc_snap));
+        auto parsed_reloc = require_result(
+            require_result(ParametersChapter::from_bytes(reloc_chapter.to_bytes())).snapshot());
+        EXPECT_TRUE(parsed_reloc.dataset.data_path.empty());
+        parsed_reloc.dataset.data_path = old_root;
+        TrainingParameters rebased;
+        rebased.overrides.dataset_json = R"({"images":"images_2"})";
+        adopt_project_training_parameters(rebased, parsed_reloc, new_root, "images", {}, {});
+        ASSERT_EQ(rebased.dataset.camera_masks.size(), 2u);
+        EXPECT_EQ(rebased.dataset.camera_masks[0].file, new_root / "images_2" / "cam0.png");
+        EXPECT_EQ(rebased.dataset.camera_masks[1].file, std::filesystem::path("/external/global.png"));
+
+        TrainingParameters overridden;
+        overridden.overrides.dataset_json = R"({"camera_masks":[{"camera":"cam0","file":"/old/scene/masks/cli.png"}]})";
+        adopt_project_training_parameters(overridden, parsed_reloc, "/new/scene", "images", {}, {});
+        ASSERT_EQ(overridden.dataset.camera_masks.size(), 1u);
+        EXPECT_EQ(overridden.dataset.camera_masks[0].file, std::filesystem::path("/old/scene/masks/cli.png"));
     }
 
 } // namespace

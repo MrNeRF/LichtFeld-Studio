@@ -12,6 +12,12 @@ namespace lfs::preprocessing {
     void sample_lens_face(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face,
                           core::Tensor& face_rgb);
 
+    // The same for decoded 8-bit RGB and, optionally, its [height, width] validity mask: face_mask receives the
+    // nearest mask value (255 without valid_mask) and 0 where the lens holds no ray. Either mask may be null.
+    void sample_lens_face_u8(const core::Tensor& lens_rgb, const core::Tensor* valid_mask,
+                             const LensCamera& camera, const LensFace& face,
+                             core::Tensor& face_rgb, core::Tensor* face_mask);
+
     // For every lens pixel: the face's distance along the ray, its normal rotated into the camera frame and a
     // weight fading to 0 at the face border; distance is NaN where the face does not see the pixel or its
     // mask is off. face_points/face_normals are [size, size, 3] in the face frame, face_mask [size, size].

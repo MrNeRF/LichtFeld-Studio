@@ -299,6 +299,15 @@ namespace lfs::core::internal::spirv {
         }
     }
 
+    // Slang declares the types of an inline assembly block once but repeats their decorations for each use, which the
+    // validator refuses.
+    void drop_repeated_decorations(Module& module) {
+        std::set<std::pair<spv::Op, std::vector<uint32_t>>> seen;
+        std::erase_if(module.instructions, [&](const Instruction& i) {
+            return (i.opcode == spv::OpDecorate || i.opcode == spv::OpMemberDecorate) && !seen.emplace(i.opcode, i.operands).second;
+        });
+    }
+
     void validate(const std::vector<uint32_t>& words) {
 #ifdef LFS_SPIRV_FINALIZE_HAS_TOOLS
         spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
@@ -307,7 +316,10 @@ namespace lfs::core::internal::spirv {
                                      const char* message) {
             diagnostics += "word " + std::to_string(position.index) + ": " + message + "\n";
         });
-        if (!tools.Validate(words)) {
+        // Parameter blocks have the layout of their C++ struct; every device enables uniformBufferStandardLayout.
+        spvtools::ValidatorOptions options;
+        options.SetUniformBufferStandardLayout(true);
+        if (!tools.Validate(words.data(), words.size(), options)) {
             fail("finalized module fails validation:\n" + diagnostics);
         }
 #else
@@ -317,6 +329,7 @@ namespace lfs::core::internal::spirv {
 
     std::vector<uint32_t> finalize(const std::span<const uint32_t> input) {
         Module module = parse(std::vector<uint32_t>(input.begin(), input.end()));
+        drop_repeated_decorations(module);
         declare_float_controls(module, analyze(module));
         const std::vector<uint32_t> words = serialize(module);
         const Analysis finished = analyze(module);

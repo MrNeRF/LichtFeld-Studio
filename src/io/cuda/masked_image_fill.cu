@@ -4,6 +4,7 @@
 #include "core/cuda/mask_normalization.hpp"
 #include "core/cuda_error.hpp"
 #include "core/image_io.hpp"
+#include "core/mask_sampling.hpp"
 #include "core/nn/ops.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include "masked_image_fill.hpp"
@@ -35,7 +36,7 @@ namespace lfs::io {
                                            : mask[i];
                 if (invert)
                     value = __fsub_rn(1.f, value);
-                const bool retained = high_band         ? value > (250.5f / 255.0f)
+                const bool retained = high_band         ? value > lfs::core::kMaskSegmentKeepThreshold
                                       : threshold > 0.f ? lfs::core::cuda::mask_value_at_least(value, threshold)
                                                         : value > 0.f;
                 keep[i] = retained;

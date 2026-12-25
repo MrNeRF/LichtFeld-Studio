@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "mrnf.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/alloc_counter.hpp"
 #include "core/assert.hpp"
 #include "core/camera.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/logger.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_completion.hpp"
@@ -17,20 +19,24 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/morton_reorder.hpp"
+#include "lfs/training/ops/extensions.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/perf_bench.hpp"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
 #include "noise_infill.hpp"
+#include "rasterization/fast_rasterizer.hpp"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -43,8 +49,14 @@ namespace lfs::training {
         constexpr float MRNF_EDGE_SCORE_WEIGHT = 0.25f;
         constexpr int MRNF_BOUNDS_RECOMPUTE_INTERVAL_REFINES = 5;
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
-        constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f;     // log(1e-10)
+        constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
+        constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
+        constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
+
+        [[nodiscard]] const lfs::gpu_ops::RefineOps& refine_ops() {
+            return *training_ops(lfs::core::default_gpu_backend()).refine;
+        }
 
         // A split scales parent and child opacity by 0.6 and resets their Adam state.
         // Compressed schedules (--iter 600 refines every 3 steps) split them again
@@ -57,6 +69,21 @@ namespace lfs::training {
             if (params.steps_scaler > 0.0f && params.steps_scaler < 1.0f)
                 params.refine_every = std::max(params.refine_every, MRNF_MIN_SCALED_REFINE_EVERY);
             return params;
+        }
+
+        // Per-step image buffers go back to the pool, so a refine's scratch reuses them instead of growing it.
+        void release_frame_blocks() {
+            if (const auto release = training_op_extensions(lfs::core::default_gpu_backend()).release_frame_blocks)
+                release();
+        }
+
+        // The factor an EdgeGuidance stands for, for backends that take it as a tensor.
+        [[nodiscard]] lfs::core::Tensor edge_guidance_factor(const lfs::gpu_ops::EdgeGuidance& guidance) {
+            if (!guidance.scores.is_valid() || !(guidance.median > 0.0f))
+                return {};
+            auto factor = guidance.scores.div(std::max(guidance.median, 1e-9f));
+            factor.masked_fill_(factor.isnan(), 0.0f);
+            return factor.mul(guidance.weight).add(1.0f);
         }
 
         [[nodiscard]] lfs::core::Tensor compact_bool_indices(
@@ -239,63 +266,6 @@ namespace lfs::training {
             make_fresh();
         }
 
-        [[nodiscard]] bool has_zero_dimension(const lfs::core::TensorShape& shape) {
-            for (size_t i = 0; i < shape.rank(); ++i) {
-                if (shape[i] == 0) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        void reset_optimizer_state_at_indices(
-            AdamOptimizer& optimizer,
-            const ParamType param_type,
-            const lfs::core::Tensor& indices,
-            const uint32_t shN_layout_rest = 0) {
-            if (!indices.is_valid() || indices.numel() == 0) {
-                return;
-            }
-
-            auto* state = optimizer.get_state_mutable(param_type);
-            if (!state) {
-                return;
-            }
-
-            // Joint codec: zero packed moment rows via optimizer GPU path (uint8
-            // index_put_ is not supported). Grad zero still runs below for non-SH.
-            if (state->is_joint()) {
-                optimizer.reset_state_at_indices(param_type, indices);
-                if (param_type == ParamType::ShN) {
-                    const auto layout_rest = shN_layout_rest;
-                    if (layout_rest != 0 && state->grad.is_valid() && state->grad.numel() > 0) {
-                        auto idx_i32 = indices.dtype() == lfs::core::DataType::Int32
-                                           ? indices
-                                           : indices.to(lfs::core::DataType::Int32);
-                        const auto stream = lfs::core::TensorExecutionTarget::current();
-                        idx_i32.sync_to_stream(stream);
-                        state->grad.set_stream(stream);
-                        training_sh_ops().zero_rows(state->grad, idx_i32, layout_rest);
-                    }
-                    return;
-                }
-                // continue to grad zero for non-SH
-            }
-
-            if (state->grad.is_valid() && state->grad.numel() > 0) {
-                const auto& shape = state->grad.shape();
-                if (has_zero_dimension(shape)) {
-                    return;
-                }
-                std::vector<size_t> dims = {indices.numel()};
-                for (size_t i = 1; i < shape.rank(); ++i) {
-                    dims.push_back(shape[i]);
-                }
-                auto zeros = lfs::core::Tensor::zeros(lfs::core::TensorShape(dims), state->grad.device());
-                state->grad.index_put_(indices, zeros);
-            }
-        }
-
         [[nodiscard]] size_t deleted_mask_capacity(
             const lfs::core::SplatData& splat_data,
             const lfs::core::Tensor& free_mask) {
@@ -472,7 +442,7 @@ namespace lfs::training {
             if (tensor.device() == lfs::core::Device::GPU &&
                 tensor.dtype() == lfs::core::DataType::Float32 &&
                 tensor.is_valid() && tensor.numel() > 0) {
-                training_ops(lfs::core::default_gpu_backend()).refine->normalize_positive_median(tensor);
+                refine_ops().normalize_positive_median(tensor);
                 return;
             }
             // CPU fallback (tests / rare).
@@ -514,6 +484,8 @@ namespace lfs::training {
         mrnf_ops_ = training_ops(lfs::core::default_gpu_backend()).mrnf;
     }
 
+    MRNF::~MRNF() = default;
+
     const lfs::gpu_ops::MrnfOps& MRNF::mrnf_ops() const {
         if (mrnf_ops_ == nullptr) [[unlikely]] {
             throw std::runtime_error(
@@ -530,12 +502,27 @@ namespace lfs::training {
         return *ops;
     }
 
+    void MRNF::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
+        _temporal_motion = std::move(motion);
+        sync_ray_depth();
+    }
+
+    void MRNF::initialize_temporal_motion(const std::span<const TemporalMotion> motion) {
+        if (motion.empty() || motion.size() != _splat_data->size())
+            throw std::invalid_argument("Temporal motion must have one row per Gaussian");
+        _temporal_motion = std::make_unique<TemporalMotionState>(motion);
+        sync_ray_depth();
+        // Blob seeding has no timestamp or parent motion for the new rows.
+        cancel_blob_seeding();
+    }
+
     void MRNF::initialize(const lfs::core::param::OptimizationParameters& optimParams) {
         using namespace lfs::core;
 
         _strategy_required_peak_bytes = 0;
         _strategy_allocated_peak_bytes = 0;
         _topology_frozen = false;
+        _initial_active = _splat_data->size();
         reset_exchange_state();
         _densify_n_required_peak_bytes = 0;
         _densify_n_allocated_peak_bytes = 0;
@@ -548,6 +535,7 @@ namespace lfs::training {
         if (_params->refine_every != optimParams.refine_every)
             LOG_INFO("MRNF: refining every {} steps instead of {} on the shortened schedule",
                      _params->refine_every, optimParams.refine_every);
+        _schedule = lfs::core::param::SchedulePolicy(*_params);
 
         if (_params->max_cap > 0) {
             const size_t capacity = static_cast<size_t>(_params->max_cap);
@@ -629,11 +617,21 @@ namespace lfs::training {
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
         _scheduler = create_scheduler(*_params, *_optimizer);
         _mean_lr_unscaled = _params->means_lr;
-        _scale_lr_current = _params->scaling_lr;
+        const double lr_boost = fast_group_lr_boost(_schedule, ParamType::Scaling);
+        _scale_lr_current = _params->scaling_lr * lr_boost;
         _mean_lr_gamma = compute_decay_gamma(_params->means_lr, _params->means_lr_end, _params->iterations);
-        _scale_lr_gamma = compute_decay_gamma(_params->scaling_lr, _params->scaling_lr_end, _params->iterations);
+        _scale_lr_gamma = compute_decay_gamma(_params->scaling_lr * lr_boost, _params->scaling_lr_end * lr_boost,
+                                              _params->iterations);
+        if (_schedule.fast) {
+            LOG_INFO("MRNF fast schedule: learning rates x{:.3f} on opacity, scale, shN and rotation, "
+                     "opacity decay x{:.3f} on haze and x{:.3f} on solid splats, scale decay x{:.3f}, growth x{:.2f}",
+                     lr_boost, _schedule.opacity_decay.haze, _schedule.opacity_decay.solid, _schedule.refine_rate,
+                     _schedule.grow_boost);
+        }
 
-        ensure_densification_info_shape();
+        // A run that never refines (colors only) keeps no densification statistics.
+        if (_params->stop_refine > 0)
+            ensure_densification_info_shape();
 
         const size_t capacity = splat_reserved_capacity(*_splat_data);
         _free_mask = Tensor::zeros_direct(
@@ -650,18 +648,44 @@ namespace lfs::training {
 
         publish_vram_attribution();
         compute_bounds();
-        refresh_camera_hull();
+        _support_envelope_attempted = false;
+        _support_envelope_seed_synced = false;
+        _support_envelope.clear();
+        std::vector<SupportEnvelopeCameraSample> env_cameras;
+        const bool collect_env = should_build_support_envelope();
+        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        if (collect_env) {
+            build_support_envelope(env_cameras);
+        }
         sync_ray_depth();
 
         cancel_blob_seeding();
         // A point cloud that already fills the capacity leaves no room for seeds, so skip capturing views for them.
-        if (n > 0 && (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap}))
+        // Also disable DoG BlobSeeder in LiDAR surfel mode: multi-view DoG peaks on sky/clouds/distant vehicles
+        // produce floating bokeh blobs and puffballs when registered as Zone-B support; verified SLAM landmarks
+        // (points3D_visual.ply) and native MRNF growth handle Zone-B cleanly.
+        if (!_temporal_motion && !surfel_mode() && n > 0 &&
+            (_params->max_cap <= 0 || static_cast<int64_t>(n) < int64_t{_params->max_cap})) {
             _blob_seeder = std::make_unique<BlobSeeder>(_splat_data->means());
+        }
     }
 
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
+        const bool dataset_changed = (_views && _views != views);
+        if (dataset_changed) {
+            reset_exchange_state();
+            _support_envelope.clear();
+            const int64_t steps = _optimizer ? _optimizer->get_step_count(ParamType::Means) : 0;
+            _support_envelope_attempted = (steps > 0);
+            _support_envelope_seed_synced = (steps > 0);
+        }
         _views = std::move(views);
-        refresh_camera_hull();
+        std::vector<SupportEnvelopeCameraSample> env_cameras;
+        const bool collect_env = should_build_support_envelope();
+        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        if (collect_env) {
+            build_support_envelope(env_cameras);
+        }
     }
 
     lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
@@ -682,9 +706,10 @@ namespace lfs::training {
         if (!_edge_view_scores.is_valid() || _edge_view_scores.ndim() != 1 ||
             _edge_view_scores.numel() != n) {
             _edge_view_scores = zero_splat_vector(n, _splat_data->means().device());
-        } else {
+        } else if (!_edge_view_scores_clean) {
             _edge_view_scores.zero_();
         }
+        _edge_view_scores_clean = false;
         return _edge_view_scores;
     }
 
@@ -700,11 +725,228 @@ namespace lfs::training {
         // Match the old per-view estimator boundary: normalize each view's
         // splat vector independently, then apply the frozen mask in effect for
         // that sample before adding it to the persistent refine window.
-        normalize_by_positive_median_inplace(_edge_view_scores);
-        zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
-        _edge_score_sum.add_(_edge_view_scores);
+        const auto accumulate = refine_ops().normalize_and_accumulate_edge_scores;
+        if ((accumulate || (refine_ops().select_positive_median && mrnf_ops().normalize_accumulate_and_zero_edge_scores)) &&
+            _edge_view_scores.device() == lfs::core::Device::GPU &&
+            _edge_score_sum.device() == lfs::core::Device::GPU &&
+            _edge_view_scores.dtype() == lfs::core::DataType::Float32 &&
+            _edge_score_sum.dtype() == lfs::core::DataType::Float32 &&
+            _edge_view_scores.numel() > 0) {
+            const size_t n = static_cast<size_t>(_edge_view_scores.numel());
+            const auto frozen_mask = make_frozen_mask(*_splat_data, n, _edge_view_scores.device());
+            continue_on_current_queue(_edge_view_scores, _edge_score_sum, frozen_mask);
+            if (accumulate) {
+                accumulate(_edge_view_scores, _edge_score_sum, frozen_mask);
+            } else {
+                const float median = refine_ops().select_positive_median(_edge_view_scores);
+                const float denom =
+                    (median > 0.0f && std::isfinite(median)) ? std::max(median, 1e-9f) : 0.0f;
+                mrnf_ops().normalize_accumulate_and_zero_edge_scores(_edge_view_scores, _edge_score_sum, frozen_mask, denom);
+            }
+            _edge_view_scores_clean = true;
+        } else {
+            normalize_by_positive_median_inplace(_edge_view_scores);
+            zero_frozen_scores_inplace(*_splat_data, _edge_view_scores);
+            _edge_score_sum.add_(_edge_view_scores);
+            _edge_view_scores_clean = false;
+        }
         ++_edge_sample_count;
         publish_vram_attribution();
+    }
+
+    void MRNF::on_edge_score_accumulated_sparse(const int iter, const lfs::core::Tensor& visible_rows) {
+        if (!_params || !_params->use_edge_map ||
+            iter <= static_cast<int>(_params->start_refine) ||
+            iter >= static_cast<int>(_params->stop_refine) ||
+            !_edge_view_scores.is_valid() || !_edge_score_sum.is_valid() ||
+            _edge_view_scores.numel() != _edge_score_sum.numel()) {
+            return;
+        }
+        const auto accumulate = refine_ops().normalize_and_accumulate_edge_scores_sparse;
+        if (!visible_rows.is_valid() || !accumulate) {
+            on_edge_score_accumulated(iter);
+            return;
+        }
+        if (visible_rows.numel() > 0) {
+            const size_t n = static_cast<size_t>(_splat_data->size());
+            const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+            continue_on_current_queue(_edge_view_scores, _edge_score_sum, frozen_mask);
+            accumulate(visible_rows, _edge_view_scores, _edge_score_sum, frozen_mask);
+        }
+        _edge_view_scores_clean = true;
+        ++_edge_sample_count;
+        publish_vram_attribution();
+    }
+
+    bool MRNF::fold_step_stats_sparse(const int backward_iter, const lfs::core::Tensor& visible_rows) {
+        using namespace lfs::core;
+        const int fold_iter = backward_iter + 1;
+        if (_topology_frozen || !_params || !_splat_data || !visible_rows.is_valid() ||
+            fold_iter >= static_cast<int>(_params->stop_refine) || !growth_ops().fold_step_stats_sparse) {
+            return false;
+        }
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0) {
+            return false;
+        }
+        auto& info = _splat_data->_densification_info;
+        if (!_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
+            !info.is_valid() || info.ndim() != 2 ||
+            info.shape()[0] < densification_row_count() || info.shape()[1] != n) {
+            return false;
+        }
+        const bool do_peak = peak_rows_on();
+        if (do_peak && (!_blend_peak.is_valid() || _blend_peak.numel() != n ||
+                        !_step_blend_peak.is_valid() || _step_blend_peak.numel() != n ||
+                        !_renders.is_valid() || _renders.numel() != n)) {
+            return false;
+        }
+
+        Tensor coverage_views;
+        if (growth_exchange_active(fold_iter)) {
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n) {
+                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
+            }
+            coverage_views = _exchange_window_views;
+        }
+
+        float inv_peak_scale = 1.0f;
+        if (do_peak) {
+            const double half_life = peak_half_life_steps();
+            _blend_peak_scale *= std::pow(0.5, 1.0 / half_life);
+            if (_blend_peak_scale < 1e-3) {
+                flush_blend_peak_scale();
+            }
+            inv_peak_scale = static_cast<float>(1.0 / _blend_peak_scale);
+        }
+
+        if (visible_rows.numel() > 0) {
+            const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+            continue_on_current_queue(_refine_weight_max, info, coverage_views, frozen_mask);
+            Tensor off;
+            if (do_peak)
+                continue_on_current_queue(_step_blend_peak, _blend_peak, _renders);
+            growth_ops().fold_step_stats_sparse(visible_rows, _refine_weight_max, info, coverage_views, frozen_mask,
+                                                do_peak ? _step_blend_peak : off, do_peak ? _blend_peak : off,
+                                                do_peak ? _renders : off, inv_peak_scale);
+        }
+        _step_stats_folded_sparse = true;
+        return true;
+    }
+
+    bool MRNF::prepare_fastgs_fused_mrnf_hooks(const int backward_iter, const bool allow_noise,
+                                               FastGSFusedMrnfHooks& out) {
+        using namespace lfs::core;
+        out = FastGSFusedMrnfHooks{};
+        const int fold_iter = backward_iter + 1;
+        if (_topology_frozen || !_params || !_splat_data || fold_iter >= static_cast<int>(_params->stop_refine)) {
+            return false;
+        }
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0) {
+            return false;
+        }
+        auto& info = _splat_data->_densification_info;
+        if (!_refine_weight_max.is_valid() || _refine_weight_max.numel() != n ||
+            !info.is_valid() || info.ndim() != 2 ||
+            info.shape()[0] < densification_row_count() || info.shape()[1] != n) {
+            return false;
+        }
+        const bool do_peak = peak_rows_on();
+        if (do_peak && (!_blend_peak.is_valid() || _blend_peak.numel() != n ||
+                        !_step_blend_peak.is_valid() || _step_blend_peak.numel() != n ||
+                        !_renders.is_valid() || _renders.numel() != n)) {
+            return false;
+        }
+
+        auto& fold = out.fold;
+        if (growth_exchange_active(fold_iter)) {
+            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n) {
+                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
+            }
+            fold.coverage_views = _exchange_window_views;
+        }
+
+        // The decayed scale is only committed once the sparse backward consumed the fold.
+        // A flush keeps the represented peaks unchanged, so it may run ahead of the commit.
+        const double half_life = peak_half_life_steps();
+        double next_scale = _blend_peak_scale;
+        float inv_peak_scale = 1.0f;
+        if (do_peak) {
+            next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / half_life);
+            if (next_scale < 1e-3) {
+                flush_blend_peak_scale();
+                next_scale = _blend_peak_scale * std::pow(0.5, 1.0 / half_life);
+            }
+            inv_peak_scale = static_cast<float>(1.0 / next_scale);
+        }
+
+        fold.refine_weight = _refine_weight_max;
+        fold.densification_info = info;
+        fold.frozen = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+        if (do_peak) {
+            fold.step_peak = _step_blend_peak;
+            fold.peak = _blend_peak;
+            fold.renders = _renders;
+        }
+        const auto target = TensorExecutionTarget::current();
+        for (const auto* rows : {&fold.refine_weight, &fold.densification_info, &fold.coverage_views, &fold.frozen,
+                                 &fold.step_peak, &fold.peak, &fold.renders}) {
+            if (rows->is_valid())
+                rows->sync_to_stream(target);
+        }
+        fold.inverse_peak_scale = inv_peak_scale;
+        fold.hold_invisible_means = persistent_growth();
+        out.next_blend_peak_scale = next_scale;
+        out.fold_prepared = true;
+
+        // The next post_backward injects mean noise on these rows with the means rate that
+        // step(backward_iter) sets: apply it right after the rows' Adam update instead.
+        if (allow_noise && _bounds_valid && _optimizer && static_cast<size_t>(backward_iter) < _params->iterations) {
+            const double next_mean_lr =
+                (_mean_lr_unscaled * _mean_lr_gamma) * static_cast<double>(_bounds.median_size);
+            const float lr_mean = static_cast<float>(next_mean_lr);
+            const float noise_weight = _params->means_noise_weight;
+            auto& noise = out.noise;
+            const double scale = static_cast<double>(lr_mean) * static_cast<double>(noise_weight);
+            noise.enabled = !(std::isfinite(scale) && scale < 1e-12);
+            float max_logit = std::numeric_limits<float>::infinity();
+            if (std::isfinite(scale) && scale > 0.0) {
+                const double p_min = std::pow(1e-12 / scale, 1.0 / 150.0);
+                if (p_min > 0.0 && p_min < 1.0 - 1e-4) {
+                    max_logit = static_cast<float>(std::log((1.0 - p_min) / p_min)) + 1e-2f;
+                }
+            }
+            noise.max_logit = max_logit;
+            noise.lr_mean_noise_weight = lr_mean * noise_weight;
+            noise.median_scale = _bounds.median_size;
+            noise.visibility = visibility_accumulator();
+            noise.frozen = fold.frozen;
+            noise.seed = (uint64_t{1} << 32) + static_cast<uint64_t>(backward_iter + 1);
+            out.noise_prepared = true;
+        }
+        return true;
+    }
+
+    void MRNF::commit_fastgs_fused_mrnf_hooks(const FastGSFusedMrnfHooks& prepared) {
+        using namespace lfs::core;
+        if (!prepared.fold_prepared) {
+            return;
+        }
+        _blend_peak_scale = prepared.next_blend_peak_scale;
+        // The backward wrote these rows on the current queue.
+        const auto target = TensorExecutionTarget::current();
+        _refine_weight_max.set_stream(target);
+        _splat_data->_densification_info.set_stream(target);
+        if (prepared.fold.coverage_views.is_valid() && _exchange_window_views.is_valid()) {
+            _exchange_window_views.set_stream(target);
+        }
+        if (prepared.fold.peak.is_valid()) {
+            for (auto* rows : {&_step_blend_peak, &_blend_peak, &_renders})
+                rows->set_stream(target);
+        }
+        _step_stats_folded_sparse = true;
+        _noise_injected_fused = prepared.noise_prepared;
     }
 
     void MRNF::pre_step(int iter, RenderOutput& render_output) {
@@ -739,6 +981,8 @@ namespace lfs::training {
         const int completed_views = std::exchange(_edge_sample_count, 0);
         _precomputed_edge_scores = std::move(_edge_score_sum);
         _edge_view_scores = lfs::core::Tensor();
+        _edge_view_scores_clean = false;
+        continue_on_current_queue(_precomputed_edge_scores);
         _precomputed_edge_scores.div_(static_cast<float>(completed_views));
         zero_frozen_scores_inplace(*_splat_data, _precomputed_edge_scores);
         _edge_precompute_valid = true;
@@ -761,7 +1005,16 @@ namespace lfs::training {
         if (_params) {
             const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
             ensure_max_screen_share_shape(*_splat_data, n, cap);
-            publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            const float limit = _params->max_screen_share;
+            if (_optimizer && !_params->gut && persistent_growth() && _splat_data->_max_screen_share.is_valid() &&
+                screen_share_cap_active(limit) && _projection_limit < limit) {
+                // Use the midpoint in the hinge's log domain. Enforcing the
+                // linearization bound alone can strip useful depth coverage.
+                _optimizer->set_screen_share_cap(_splat_data->_max_screen_share.ptr<float>(), static_cast<int>(n),
+                                                 std::sqrt(_projection_limit * limit), _params->screen_share_penalty);
+            } else {
+                publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
+            }
             if (_optimizer) {
                 _optimizer->set_collect_projected_screen_share(
                     _params->gut && screen_share_cap_active(_params->max_screen_share));
@@ -773,6 +1026,7 @@ namespace lfs::training {
         _edge_score_sum = lfs::core::Tensor();
         _edge_view_scores = lfs::core::Tensor();
         _edge_sample_count = 0;
+        _edge_view_scores_clean = false;
     }
 
     void MRNF::publish_vram_attribution() noexcept {
@@ -842,17 +1096,34 @@ namespace lfs::training {
     }
 
     void MRNF::post_render(int iter, RenderOutput& render_output) {
+        if (iter == 1 && !_support_envelope_seed_synced && _params &&
+            _params->bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+            _support_envelope_seed_synced = true;
+            _support_envelope_attempted = false;
+            _support_envelope.clear();
+            std::vector<SupportEnvelopeCameraSample> env_cameras;
+            const bool collect_env = should_build_support_envelope();
+            if (collect_env) {
+                refresh_camera_hull(&env_cameras);
+                build_support_envelope(env_cameras);
+            }
+        }
         const auto& seed_image = render_output.stable_target_image.is_valid() ? render_output.stable_target_image
                                                                               : render_output.target_image;
-        if (_blob_seeder && render_output.camera && iter < static_cast<int>(_params->grow_until_iter) &&
+        if (_blob_seeder && _coarse_resolution_cap >= 1.0f && render_output.camera &&
+            iter < static_cast<int>(_params->grow_until_iter) &&
             is_gpu_image(seed_image)) {
             _blob_seeder->capture(*render_output.camera, squeeze_leading_ones(seed_image));
+            ++_full_res_blob_views_seen;
+            _full_res_blob_view_uids.insert(render_output.camera->uid());
         }
     }
 
     void MRNF::post_backward(int iter, RenderOutput& /*render_output*/) {
         LOG_TIMER("MRNF::post_backward");
         using namespace lfs::core;
+        const bool already_folded_sparse = std::exchange(_step_stats_folded_sparse, false);
+        const bool noise_injected_fused = std::exchange(_noise_injected_fused, false);
 
         // The only degree-bump site is post-commit when refining,
         // otherwise immediately. Same cadence as before — bump when
@@ -863,6 +1134,43 @@ namespace lfs::training {
         const bool degree_bump_due = (iter % _params->sh_degree_interval == 0);
 
         if (iter == static_cast<int>(_params->stop_refine)) {
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
+            release_frame_blocks();
+            flush_blend_peak_scale();
+            if (_optimizer) {
+                _optimizer->flush_lazy_adam();
+            }
+            continue_on_current_queue(_refine_weight_max, _splat_data->_densification_info, _exchange_window_views,
+                                      _renders);
+            order_after_step(_splat_data->_max_screen_share, _optimizer.get());
+            const size_t n_stop = static_cast<size_t>(_splat_data->size());
+            if (!already_folded_sparse && n_stop > 0) {
+                fold_step_stats_dense(iter);
+            }
+            const size_t pruned_at_stop = prune_at_step(iter, /*flush_peaks=*/true);
+            // Perform one final validated replacement-only refill before discarding
+            // peak and coverage evidence so reclaimed or preexisting free slots are
+            // refilled into high-need visible surfaces instead of staying empty in polish.
+            if (iter > static_cast<int>(_params->start_refine) &&
+                n_stop > 0 &&
+                _refine_weight_max.is_valid() && _refine_weight_max.numel() == n_stop &&
+                _splat_data->_densification_info.is_valid() &&
+                _splat_data->_densification_info.ndim() == 2 &&
+                _splat_data->_densification_info.shape()[0] >= densification_row_count() &&
+                _splat_data->_densification_info.shape()[1] == n_stop &&
+                (pruned_at_stop > 0 || trainable_free_count() > 0)) {
+                if (persistent_growth() && _opportunity_error.is_valid() &&
+                    _opportunity_error.numel() == n_stop) {
+                    update_exchange_importance();
+                } else {
+                    average_refine_error_over_views();
+                }
+                (void)grow_and_split(iter, static_cast<int>(pruned_at_stop), compute_refine_candidates(),
+                                     /*exchange_quota=*/0, /*replace_only=*/true);
+                enforce_max_cap();
+                ensure_mean_step_far_mask();
+                sync_ray_depth();
+            }
             _splat_data->_densification_info = Tensor::empty({0});
             _splat_data->_max_screen_share = Tensor::empty({0});
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
@@ -881,6 +1189,9 @@ namespace lfs::training {
             _refine_weight_max = Tensor();
             _densify_n_scratch.release();
             reset_exchange_state();
+            _blend_peak = Tensor();
+            _step_blend_peak = Tensor();
+            _renders = Tensor();
             _topology_frozen = true;
             assert(!_refine_weight_max.is_valid());
             assert(_densify_n_scratch.resident_bytes() == 0);
@@ -889,6 +1200,10 @@ namespace lfs::training {
         }
 
         if (iter >= static_cast<int>(_params->stop_refine)) {
+            if (iter == static_cast<int>(_params->iterations) &&
+                iter > static_cast<int>(_params->stop_refine)) {
+                prune_at_step(iter, /*flush_peaks=*/false);
+            }
             // Still honor a late degree schedule after topology freeze (no-op
             // once at max). Metadata-only on q16.
             if (degree_bump_due) {
@@ -908,20 +1223,21 @@ namespace lfs::training {
         assert(info.shape()[0] >= densification_row_count());
         assert(info.shape()[1] == n);
 
-        if (_refine_weight_max.numel() == n) {
-            fold_step_error(iter);
-            zero_frozen_scores_inplace(*_splat_data, _refine_weight_max);
-            auto vis = visibility_accumulator();
-            zero_frozen_scores_inplace(*_splat_data, vis);
-        } else if (info.is_valid() && info.numel() > 0) {
-            _splat_data->_densification_info.zero_();
+        if (!already_folded_sparse) {
+            if (_refine_weight_max.numel() == n) {
+                fold_step_stats_dense(iter);
+            } else {
+                if (info.is_valid() && info.numel() > 0) {
+                    _splat_data->_densification_info.zero_();
+                }
+                if (peak_rows_on()) {
+                    fold_blend_peak();
+                }
+            }
         }
 
-        if (_bounds_valid) {
+        if (_bounds_valid && !noise_injected_fused) {
             inject_noise(iter);
-        }
-        if (peak_rows_on()) {
-            fold_blend_peak();
         }
 
         if (refining_this_iter) {
@@ -936,17 +1252,21 @@ namespace lfs::training {
     }
 
     void MRNF::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
+        flush_blend_peak_scale();
         for (auto* rows : {&_refine_weight_max, &_rendered_count, &_precomputed_edge_scores, &_edge_score_sum,
-                           &_free_mask, &_exchange_importance_sum, &_exchange_birth,
+                           &_free_mask, &_opportunity_error, &_exchange_importance_sum, &_exchange_birth,
                            &_exchange_view_count, &_exchange_window_views, &_far_field_mask,
-                           &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
+                           &_planar_surfel_mask, &_ray_depth_state, &_blend_peak, &_step_blend_peak, &_renders}) {
             visit(*rows);
         }
+        if (_temporal_motion)
+            _temporal_motion->for_each_row_tensor(visit);
     }
 
     bool MRNF::is_refining(int iter) const {
         const int stop_refine = static_cast<int>(_params->stop_refine);
-        if (iter == stop_refine) {
+        if (iter == stop_refine ||
+            (iter == static_cast<int>(_params->iterations) && iter > stop_refine)) {
             return true;
         }
         return (iter < stop_refine &&
@@ -954,12 +1274,102 @@ namespace lfs::training {
                 iter % _params->refine_every == 0);
     }
 
+    size_t MRNF::prune_at_step(const int iter, const bool flush_peaks) {
+        if (!_splat_data || _splat_data->size() == 0 || !_optimizer)
+            return 0;
+        if (flush_peaks)
+            flush_blend_peak_scale();
+        const lfs::core::Tensor prune_mask = build_prune_mask(iter);
+        const size_t pruned_count = prune_mask.is_valid() ? prune_mask.count_nonzero() : 0;
+        if (pruned_count > 0) {
+            soft_delete_rows(compact_bool_indices(prune_mask, pruned_count));
+            LOG_INFO("MRNF prune at step {} removed {} rows, {} live", iter, pruned_count, active_count());
+            LFS_COUNTER_ADD("strategy.mrnf.pruned", static_cast<int64_t>(pruned_count));
+        }
+        return pruned_count;
+    }
+
+    lfs::core::Tensor MRNF::build_prune_mask(const int iter) {
+        using namespace lfs::core;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        auto raw_opacities = _splat_data->opacity_raw();
+        if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
+            raw_opacities = raw_opacities.squeeze(-1);
+        const auto& means = _splat_data->means();
+        const auto& log_scales = _splat_data->scaling_raw();
+        const auto& rotations = _splat_data->rotation_raw();
+        assert(raw_opacities.numel() == n);
+        assert(means.shape()[0] == n && means.shape()[1] == 3);
+        assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
+        assert(rotations.shape()[0] == n && rotations.shape()[1] == 4);
+
+        // Normal regularization intentionally flattens one axis. A thin
+        // surface still has useful extent; prune only if every axis collapses
+        // or the row is non-finite / degenerate / sub-raster.
+        Tensor prune_mask;
+        if (const auto hard_invalid = refine_ops().hard_invalid_mask) {
+            prune_mask = Tensor::empty({n}, means.device(), DataType::Bool);
+            hard_invalid(means, log_scales, rotations, raw_opacities, prune_mask, MRNF_RAW_OPACITY_PRUNE_THRESHOLD,
+                         MRNF_LOG_MIN_SCALE_THRESHOLD);
+        } else {
+            const auto finite = means.isfinite().all(1).logical_and(log_scales.isfinite().all(1)).logical_and(rotations.isfinite().all(1)).logical_and(raw_opacities.isfinite());
+            prune_mask = finite.logical_not() |
+                         (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
+                         compute_near_zero_rotation_mask(rotations) |
+                         (log_scales.max(1) < MRNF_LOG_MIN_SCALE_THRESHOLD);
+        }
+
+        // Recycle dead low-importance ghosts whose running peak blend weight stayed below
+        // MRNF_GHOST_PEAK_THRESHOLD after enough rendered views (sparing newborns, occluded
+        // backing with renders < grace, and real high-peak edges/twigs). Post-freeze final
+        // polish only removes hard-invalid rows above so low-opacity backing splats are never
+        // wiped after replacement is no longer possible.
+        if (iter >= _schedule.ghost_prune_start) {
+            if (peak_rows_on() &&
+                _blend_peak.is_valid() && _blend_peak.numel() == n &&
+                _renders.is_valid() && _renders.numel() == n) {
+                flush_blend_peak_scale();
+                const Tensor dead_ghost = (raw_opacities < MRNF_GHOST_RAW_OPACITY_THRESHOLD)
+                                              .logical_and(_blend_peak < MRNF_GHOST_PEAK_THRESHOLD)
+                                              .logical_and(_renders >= MRNF_GHOST_MIN_RENDERS);
+                prune_mask = prune_mask.logical_or(dead_ghost);
+                // In LiDAR surfel mode, NEVER prune LiDAR-supported / solid-band surfels via
+                // _renders <= 0 (on large multi-thousand-view captures, newly relocated surfels on
+                // rarely-sampled vaults, cornices, and poles start with _renders == 0). Only at the
+                // final refine (stop_refine), prune non-supported rows that were never rendered once.
+                if (surfel_mode() &&
+                    iter == static_cast<int>(_params->stop_refine) &&
+                    iter > static_cast<int>(_params->grow_until_iter) &&
+                    _raw_support_mask.is_valid() && _raw_support_mask.numel() == n) {
+                    const Tensor never_rendered_unsupported =
+                        (_renders <= 0.0f).logical_and(_raw_support_mask.logical_not());
+                    prune_mask = prune_mask.logical_or(never_rendered_unsupported);
+                }
+            }
+        }
+
+        Tensor active_mask;
+        if (_free_mask.is_valid() && n > 0) {
+            active_mask = _free_mask.slice(0, 0, n).logical_not();
+            prune_mask = prune_mask.logical_and(active_mask);
+        }
+        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
+        return prune_mask;
+    }
+
     void MRNF::refine(int iter) {
         lfs::core::alloc_counter::ScopedSite densify_site("densify");
         LOG_TIMER("MRNF::refine");
         LFS_VRAM_SCOPE("MRNF::refine");
-        const RefineVramWindow vram_window(*_splat_data);
+        const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
         using namespace lfs::core;
+        release_frame_blocks();
+        flush_blend_peak_scale();
+        if (_optimizer) {
+            _optimizer->flush_lazy_adam();
+        }
+        continue_on_current_queue(_refine_weight_max, _splat_data->_densification_info, _exchange_window_views,
+                                  _renders);
         // q16 stays authoritative for the refine window (gather/scatter/append
         // re-encode only touched 256-splat blocks). IEEE-f16 still expands.
 
@@ -972,64 +1382,56 @@ namespace lfs::training {
 
         if (_splat_data->_max_screen_share.is_valid() &&
             _splat_data->_max_screen_share.numel() > 0) {
-            core::gpu_device_barrier(core::gpu_backend_of(_splat_data->_max_screen_share)
-                                         .value_or(core::default_gpu_backend()));
+            order_after_step(_splat_data->_max_screen_share, _optimizer.get());
         }
 
-        auto raw_opacities = _splat_data->opacity_raw();
-        if (raw_opacities.ndim() == 2 && raw_opacities.shape()[1] == 1)
-            raw_opacities = raw_opacities.squeeze(-1);
-        const auto& log_scales = _splat_data->scaling_raw();
         const auto& means = _splat_data->means();
-        assert(raw_opacities.numel() == n);
-        assert(log_scales.shape()[0] == n && log_scales.shape()[1] == 3);
         assert(means.shape()[0] == n && means.shape()[1] == 3);
 
-        auto scale_max = log_scales.max(1);
-
-        // Normal regularization intentionally flattens one axis. A thin
-        // surface still has useful extent; prune only if every axis collapses.
-        auto prune_mask = (raw_opacities < MRNF_RAW_OPACITY_PRUNE_THRESHOLD) |
-                          compute_near_zero_rotation_mask(_splat_data->rotation_raw()) |
-                          (scale_max < MRNF_LOG_MIN_SCALE_THRESHOLD);
-
-        if (_free_mask.is_valid() && n > 0) {
-            auto active_mask = _free_mask.slice(0, 0, n).logical_not();
-            prune_mask = prune_mask.logical_and(active_mask);
-        }
-        prune_mask = exclude_frozen_from_mask(*_splat_data, prune_mask);
+        auto prune_mask = build_prune_mask(iter);
         // Retirees join the pruned rows: freed now, refilled by this refine.
         retire_lowest_reach(iter, prune_mask);
 
         if (!_refine_counts_dev.is_valid() || _refine_counts_dev.numel() < 4) {
             _refine_counts_dev = Tensor::zeros({4}, Device::GPU, DataType::Int64);
         }
-        training_ops(lfs::core::default_gpu_backend()).refine->counts(prune_mask, {}, {}, {}, _refine_counts_dev);
+        refine_ops().counts(prune_mask, {}, {}, {}, _refine_counts_dev);
         const auto host_counts = _refine_counts_dev.to_vector_int64();
         const int pruned_count = static_cast<int>(host_counts[0]);
 
         if (pruned_count > 0) {
             soft_delete_rows(compact_bool_indices(prune_mask, static_cast<size_t>(pruned_count)));
 
-            LOG_DEBUG("MRNF: soft-pruned {} splats at iter {} (active: {}, total slots: {})",
-                      pruned_count, iter, active_count(), _splat_data->size());
+            // The active count costs a device sync: read it only when the line is emitted.
+            if (lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug)) {
+                LOG_DEBUG("MRNF: soft-pruned {} splats at iter {} (active: {}, total slots: {})",
+                          pruned_count, iter, active_count(), _splat_data->size());
+            }
             LFS_COUNTER_ADD("strategy.mrnf.pruned", pruned_count);
         }
+        // Release prune_mask before grow_and_split allocates candidate/child buffers.
+        prune_mask = Tensor();
 
-        // Every reader below (candidates, growth draw, NEED, refill) sees the window mean.
-        average_refine_error_over_views();
-        const Tensor refine_candidates = compute_refine_candidates();
         const bool exchanging = growth_exchange_active(iter);
+        if (!exchanging || !persistent_growth())
+            average_refine_error_over_views();
         bool exchange_ready = false;
         size_t quota = 0;
         if (exchanging) {
             update_exchange_importance();
             const size_t active = active_count();
-            // Retirees count as present: their slots are refilled by this refine.
-            exchange_ready = _exchange_windows > exchange_warmup_windows() && at_cap(active + _last_retired);
+            // Compare the pre-prune live count to the previous release.
+            // Newly released slots are spent before exchanging any donors.
+            const bool full = persistent_growth()
+                                  ? active + pruned_count >= static_cast<size_t>(growth_capacity(iter - static_cast<int>(_params->refine_every)))
+                                  : at_cap(active + _last_retired);
+            exchange_ready = _exchange_windows > exchange_warmup_windows() && full;
             if (exchange_ready) {
-                // The rows this refine freed already (pruned and retired) count against the quota.
-                quota = exchange_quota(iter, active, static_cast<size_t>(pruned_count));
+                // Both rows freed on this refine and preexisting trainable free holes
+                // being refilled now count against the voluntary exchange quota.
+                const size_t freed_for_quota = std::max<size_t>(
+                    static_cast<size_t>(pruned_count), trainable_free_count());
+                quota = exchange_quota(iter, active, freed_for_quota);
             }
         } else if (_exchange_importance_sum.is_valid() ||
                    _exchange_birth.is_valid() || _exchange_view_count.is_valid() ||
@@ -1038,31 +1440,35 @@ namespace lfs::training {
         }
 
         auto growth = grow_and_split(
-            iter, pruned_count, refine_candidates,
+            iter, pruned_count, compute_refine_candidates(),
             exchanging && exchange_ready ? quota : 0);
         const size_t victims_deleted = growth.exchange_victims;
+        bool blob_seeds_appended = false;
         if (iter >= static_cast<int>(_params->grow_until_iter)) {
             cancel_blob_seeding();
         } else if (_blob_seeds.valid()) {
             if (_blob_seeds.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 _blob_seed_worker.join();
-                append_blob_seeds(_blob_seeds.get());
+                blob_seeds_appended = (append_blob_seeds(_blob_seeds.get()) > 0);
             }
-        } else if (_blob_seeder && (_blob_seeder->budget_exhausted() ||
-                                    iter > static_cast<int>(_views ? _views->size() : 0))) {
+        } else if (_blob_seeder && _coarse_resolution_cap >= 1.0f &&
+                   (_blob_seeder->budget_exhausted() || blob_views_complete())) {
             start_blob_seeding();
         }
         if (exchanging) {
             record_exchange_births(growth.split_indices);
         }
 
-        LOG_DEBUG("MRNF refine {}: active {} / cap {}, pruned {}, retired {}, exchanged {}, refilled {}, grown {}", iter,
-                  active_count(), _params->max_cap, pruned_count, _last_retired, growth.exchange_victims,
-                  growth.replacement_count, growth.growth_count);
+        const bool debug_log = lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
+        if (debug_log) {
+            LOG_DEBUG("MRNF refine {}: active {} / cap {}, pruned {}, retired {}, exchanged {}, refilled {}, grown {}", iter,
+                      active_count(), _params->max_cap, pruned_count, _last_retired, growth.exchange_victims,
+                      growth.replacement_count, growth.growth_count);
+        }
         enforce_max_cap();
         if (exchanging) {
             reset_exchange_window_outputs();
-            if (exchange_ready) {
+            if (exchange_ready && debug_log) {
                 LOG_DEBUG("MRNF growth exchange: quota={}, victims={}, replacements={}, growth={}, active_after={}",
                           quota, victims_deleted, growth.replacement_count,
                           growth.growth_count, active_count());
@@ -1103,8 +1509,19 @@ namespace lfs::training {
         const bool morton_next = reorder_interval > 0 &&
                                  static_cast<size_t>(iter) % reorder_interval == 0 &&
                                  !_splat_data->has_frozen_ranges();
-        if (!morton_next) {
+        const bool just_reached_cap = _params && _params->max_cap > 0 &&
+                                      n < static_cast<size_t>(_params->max_cap) &&
+                                      new_n >= static_cast<size_t>(_params->max_cap);
+        const bool first_exchange_refine =
+            exchange_ready && _exchange_windows == exchange_warmup_windows() + 1;
+        if (blob_seeds_appended || just_reached_cap || first_exchange_refine) {
+            // One-shot trims right after background blob-seed ingestion, when
+            // growth first hits max_cap, and on the first growth-exchange refine
+            // so transient startup/growth OS chunks do not stay pinned through
+            // steady state.
             lfs::core::Tensor::trim_memory_pool();
+        } else if (!morton_next) {
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());
         }
     }
 
@@ -1113,6 +1530,8 @@ namespace lfs::training {
         if (!indices.is_valid() || indices.numel() == 0) {
             return;
         }
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(indices);
         mark_as_free(indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, indices, true);
 
@@ -1127,12 +1546,8 @@ namespace lfs::training {
         _splat_data->rotation_raw().index_put_(indices, zero_rotation);
 
         const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, indices, layout_rest);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, indices);
+        _optimizer->reset_rows_all_groups(indices);
+        zero_adam_grads_at_indices(*_optimizer, indices, layout_rest);
     }
 
     lfs::core::Tensor MRNF::visibility_accumulator() const {
@@ -1144,28 +1559,38 @@ namespace lfs::training {
         return _splat_data->_densification_info.slice(0, 2, 3).squeeze(0);
     }
 
-    void MRNF::refresh_camera_hull() {
+    void MRNF::refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* const out_samples) {
         _camera_hull_valid = false;
         _far_field_mask = {};
         // Invalidate the borrowed pointer before any early return.
         publish_mean_step_far_mask();
+        _projection_limit = 1.0f;
         _cam_centroid[0] = 0.0f;
         _cam_centroid[1] = 0.0f;
         _cam_centroid[2] = 0.0f;
         _orbit_radius = 0.0f;
 
         const size_t n_cam = _views ? _views->size() : 0;
+        if (out_samples) {
+            out_samples->clear();
+            out_samples->reserve(n_cam);
+        }
         float sum_x = 0.0f;
         float sum_y = 0.0f;
         float sum_z = 0.0f;
         std::vector<float> positions;
         positions.reserve(n_cam * 3);
+        std::vector<float> focals;
+        focals.reserve(n_cam);
         size_t counted = 0;
         for (size_t i = 0; i < n_cam; ++i) {
             lfs::core::Camera* cam = _views->get_camera(i);
             if (!cam) {
                 continue;
             }
+            const float f = std::sqrt(cam->focal_x() * cam->focal_y());
+            if (std::isfinite(f) && f > 0.0f)
+                focals.push_back(f);
             auto pos = cam->cam_position().cpu().contiguous();
             if (!pos.is_valid() || pos.numel() < 3) {
                 continue;
@@ -1180,7 +1605,28 @@ namespace lfs::training {
             positions.push_back(p[0]);
             positions.push_back(p[1]);
             positions.push_back(p[2]);
+            if (out_samples) {
+                SupportEnvelopeCameraSample sample;
+                sample.position = {p[0], p[1], p[2]};
+                const auto r_cpu = cam->R().cpu().contiguous();
+                if (r_cpu.is_valid() && r_cpu.numel() >= 9) {
+                    const float* r = r_cpu.ptr<float>();
+                    sample.right = {r[0], r[1], r[2]};
+                    sample.up = {-r[3], -r[4], -r[5]};
+                    sample.has_orientation = true;
+                }
+                out_samples->push_back(sample);
+            }
             ++counted;
+        }
+        if (!focals.empty()) {
+            // Approximate one pixel of perspective linearization error by
+            // f * (sigma / distance)^2 = 1. Convert the corresponding support
+            // radius at the alpha cutoff to the screen-share convention.
+            auto mid = focals.begin() + focals.size() / 2;
+            std::nth_element(focals.begin(), mid, focals.end());
+            const float r = std::min(1.0f, std::sqrt(2.0f * std::log(255.0f) / *mid));
+            _projection_limit = r / (1.0f + std::sqrt(1.0f - r * r));
         }
         if (counted < 2) {
             return;
@@ -1293,7 +1739,8 @@ namespace lfs::training {
         int iter,
         int pruned_count,
         lfs::core::Tensor refine_candidates,
-        const size_t exchange_quota) {
+        const size_t exchange_quota,
+        const bool replace_only) {
         LOG_TIMER("MRNF::grow_and_split");
         LFS_VRAM_SCOPE("MRNF::grow_and_split");
         using namespace lfs::core;
@@ -1323,26 +1770,45 @@ namespace lfs::training {
         }
         fold_need_into_refine_weights();
 
-        // Free slots are reused in place; only rows appended past N need VRAM.
-        const size_t vram_budget = std::min<size_t>(
-            INT_MAX, (n - current_active) +
-                         vram_growth_limit(*_splat_data, _optimizer.get()));
+        // Compute cap_budget first; when at cap (cap_budget <= free_slots), free slots cover
+        // the full physical budget and vram_growth_limit() can be skipped completely.
         const int cap_budget = (_params->max_cap > 0)
-                                   ? std::max(0, _params->max_cap - static_cast<int>(current_active))
+                                   ? std::max(0, growth_capacity(iter) - static_cast<int>(current_active))
                                    : INT_MAX;
+        const size_t free_slots = n - current_active;
+        const size_t vram_budget =
+            (static_cast<size_t>(cap_budget) <= free_slots)
+                ? free_slots
+                : std::min<size_t>(
+                      INT_MAX, free_slots +
+                                   vram_growth_limit(*_splat_data, _optimizer.get(),
+                                                     _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                                     _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0));
         const int physical_budget = std::min(cap_budget, static_cast<int>(vram_budget));
-        const int exchange_extra = static_cast<int>(std::min(
-            exchange_quota,
-            static_cast<size_t>(INT_MAX - physical_budget)));
+        const int exchange_extra = replace_only
+                                       ? 0
+                                       : static_cast<int>(std::min(
+                                             exchange_quota,
+                                             static_cast<size_t>(INT_MAX - physical_budget)));
         const int budget = physical_budget + exchange_extra;
-        const int requested_replace = std::min(pruned_count, budget);
+        // Persistent refill debt: carry preexisting trainable free slots alongside newly pruned
+        // rows so dead or suppressed holes are refilled before any append or voluntary exchange.
+        // In replace_only mode, strictly bound replacement to trainable free slots so in-place
+        // refill never appends past N or triggers compaction.
+        const size_t fillable_free = trainable_free_count();
+        const size_t raw_debt = replace_only
+                                    ? fillable_free
+                                    : std::max<size_t>(static_cast<size_t>(std::max(0, pruned_count)), fillable_free);
+        const int refill_debt = static_cast<int>(std::min<size_t>(static_cast<size_t>(INT_MAX), raw_debt));
+        const int requested_replace = std::min(refill_debt, physical_budget);
         int n_grow = 0;
         lfs::core::Tensor above_threshold;
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        // Two independent draws per barrier. Noise and cap trimming use
+        // separate seed ranges so their order cannot change the draws.
+        const auto seed = static_cast<uint64_t>(iter) << 1;
 
-        const auto edge_guidance = edge_guidance_factor();
+        const auto edge_guidance = this->edge_guidance();
 
         Tensor split_indices;
         Tensor replace_inds;
@@ -1361,10 +1827,14 @@ namespace lfs::training {
         if (!_refine_counts_dev.is_valid() || _refine_counts_dev.numel() < 4) {
             _refine_counts_dev = Tensor::zeros({4}, Device::GPU, DataType::Int64);
         }
-        training_ops(lfs::core::default_gpu_backend()).refine->counts(refine_candidates, {}, replace_weights, {}, _refine_counts_dev);
+        refine_ops().counts(refine_candidates, {}, replace_weights, {}, _refine_counts_dev);
         auto host_counts = _refine_counts_dev.to_vector_int64();
-        int desired_total = static_cast<int>(
-            std::round(static_cast<float>(host_counts[0]) * _params->grow_fraction));
+        float effective_grow_fraction = _params->grow_fraction;
+        if (_coarse_resolution_cap >= 1.0f && iter <= _schedule.early_grow_end)
+            effective_grow_fraction = std::max(effective_grow_fraction, _schedule.early_grow_fraction);
+        effective_grow_fraction *= _schedule.grow_boost;
+        const int desired_total = static_cast<int>(
+            std::round(static_cast<float>(host_counts[0]) * effective_grow_fraction));
         const int selectable_replace = static_cast<int>(host_counts[2]);
 
         if (requested_replace > 0) {
@@ -1383,7 +1853,7 @@ namespace lfs::training {
             }
         }
 
-        if (iter < static_cast<int>(_params->grow_until_iter)) {
+        if (!replace_only && iter < static_cast<int>(_params->grow_until_iter)) {
             above_threshold = refine_candidates;
             n_grow = std::max(0, desired_total - actual_replace);
             // Every exchanged slot goes to growth, also when the error-driven demand is smaller.
@@ -1398,8 +1868,10 @@ namespace lfs::training {
 
         if (n_grow > 0) {
             Tensor growth_weights = above_threshold * _refine_weight_max;
-            if (edge_guidance.is_valid()) {
-                growth_weights.mul_(edge_guidance);
+            if (mrnf_ops().apply_edge_guidance) {
+                mrnf_ops().apply_edge_guidance(growth_weights, edge_guidance);
+            } else if (const auto factor = edge_guidance_factor(edge_guidance); factor.is_valid()) {
+                growth_weights.mul_(factor);
             }
 
             if (replace_mask.is_valid()) {
@@ -1409,7 +1881,7 @@ namespace lfs::training {
             }
 
             // Growth nnz is data-dependent on replace_mask — second packed slot.
-            training_ops(lfs::core::default_gpu_backend()).refine->counts({}, {}, growth_weights, {}, _refine_counts_dev);
+            refine_ops().counts({}, {}, growth_weights, {}, _refine_counts_dev);
             host_counts = _refine_counts_dev.to_vector_int64();
             const int selectable_growth = static_cast<int>(host_counts[2]);
             if (selectable_growth > 0) {
@@ -1434,6 +1906,16 @@ namespace lfs::training {
             return Tensor{};
         };
         split_indices = assemble_split_indices();
+
+        // Release per-splat sampling intermediates before exchange ranking and child staging.
+        active_mask = Tensor();
+        trainable_mask = Tensor();
+        refine_candidates = Tensor();
+        above_threshold = Tensor();
+        replace_weights = Tensor();
+        replace_mask = Tensor();
+        _precomputed_edge_scores = Tensor();
+        _edge_precompute_valid = false;
 
         if (exchange_quota > 0 && split_indices.is_valid() && split_indices.numel() > 0) {
             const size_t sampled = split_indices.numel();
@@ -1465,6 +1947,8 @@ namespace lfs::training {
                 }
             }
         }
+        replace_inds = Tensor();
+        growth_inds = Tensor();
 
         if (_exchange_importance_sum.is_valid() && _exchange_importance_sum.numel() == n) {
             _exchange_free_before_growth = _free_mask.is_valid()
@@ -1481,6 +1965,17 @@ namespace lfs::training {
                current_active - result.exchange_victims + split_indices.numel() <=
                    static_cast<size_t>(_params->max_cap));
 
+        // Keep split parents in ascending (Morton) row order so free-slot refills
+        // match parent and destination quantiles and preserve spatial locality.
+        if (split_indices.numel() > 1) {
+            // The parents are distinct, so listing their mask sorts them.
+            const size_t k = split_indices.numel();
+            auto parents = _densify_n_scratch.bool_a_view(n);
+            parents.zero_();
+            parents.index_put_(split_indices, Tensor::ones_bool({k}, split_indices.device()));
+            split_indices = compact_bool_indices(parents, k);
+        }
+
         result.split_indices = split_indices;
 
         const size_t K = split_indices.numel();
@@ -1490,31 +1985,36 @@ namespace lfs::training {
                              _splat_data->shN().is_valid() &&
                              _splat_data->shN().numel() > 0;
 
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Means, split_indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Sh0, split_indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::ShN, split_indices, layout_rest);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, split_indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, split_indices);
-        reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, split_indices);
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(split_indices);
+        _optimizer->reset_rows_all_groups(split_indices);
+        zero_adam_grads_at_indices(*_optimizer, split_indices, layout_rest);
 
         // Children are staged in canonical fp32 (the SH rest dominates). Large
         // growth events are split into chunks so the staging rows and the SH
         // re-encode batch stay bounded instead of scaling with every new child.
         // A q16 SH block touched by several chunks is re-encoded once per chunk,
         // so its values may differ from a single pass by one quantization step.
-        constexpr std::size_t CHILD_CHUNK_BYTES = 256ull << 20;
-        const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float);
-        // One rule per refine: refills and growth alike split at the cap. Retirees freed by
-        // this refine count as present: their slots are refilled now.
-        const bool split_at_cap = at_cap(current_active + _last_retired);
+        constexpr std::size_t CHILD_CHUNK_BYTES = 16ull << 20;
+        const std::size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? sh_rest * 3 : 0)) * sizeof(float) +
+                                            (_temporal_motion ? 2 * sizeof(TemporalMotion) : 0);
+        // One rule per refine: refills and growth alike split at the cap. Free and retired slots
+        // count as present because they are being refilled back into the live budget now.
+        const bool split_at_cap = at_cap(current_active + std::max(_last_retired, fillable_free));
         const auto [reused, n_append] = split_parents_into_children(
             split_indices, std::max<std::size_t>(1, CHILD_CHUNK_BYTES / child_row_bytes), split_at_cap);
 
+        // One active count for the log and the gauge, read only when either is on.
+        const bool debug_log = lfs::core::Logger::get().is_enabled(lfs::core::LogLevel::Debug);
+        const bool gauges_on = lfs::diagnostics::VramProfiler::instance().enabled();
+        const size_t live_after = debug_log || gauges_on ? active_count() : 0;
         LOG_DEBUG("MRNF: split {} splats at iter {} (reused: {}, appended: {}, active: {}, total slots: {})",
-                  K, iter, reused, n_append, active_count(), _splat_data->size());
+                  K, iter, reused, n_append, live_after, _splat_data->size());
         LFS_COUNTER_ADD("strategy.mrnf.split", K);
         LFS_COUNTER_ADD("strategy.mrnf.appended", n_append);
-        LFS_GAUGE("model.gaussians.live", active_count());
+        if (gauges_on) {
+            LFS_GAUGE("model.gaussians.live", live_after);
+        }
         LFS_GAUGE("model.gaussians.capacity", static_cast<double>(_splat_data->size()));
         publish_vram_attribution();
         return result;
@@ -1543,6 +2043,27 @@ namespace lfs::training {
             _densify_child_allocated_peak_bytes, densify_ws.resident_bytes());
         publish_vram_attribution();
 
+        // Hoist trainable free-slot compaction once outside the chunk loop so multi-chunk
+        // splits consume a single cursor instead of scanning _free_mask every chunk.
+        Tensor precomputed_free_indices;
+        size_t free_cursor = 0;
+        if (_free_mask.is_valid()) {
+            const size_t current_size = static_cast<size_t>(_splat_data->size());
+            if (current_size > 0) {
+                auto active_region = _free_mask.slice(0, 0, current_size);
+                const size_t n_free = active_region.count_nonzero();
+                if (n_free > 0) {
+                    precomputed_free_indices = compact_bool_indices(active_region, n_free);
+                    if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, precomputed_free_indices.device());
+                        frozen_mask.is_valid() && precomputed_free_indices.numel() > 0) {
+                        auto trainable = frozen_mask.index_select(0, precomputed_free_indices).logical_not();
+                        precomputed_free_indices =
+                            precomputed_free_indices.index_select(0, trainable.nonzero().squeeze(-1));
+                    }
+                }
+            }
+        }
+
         size_t reused = 0;
         size_t n_append = 0;
         for (size_t first = 0; first < K; first += chunk_rows) {
@@ -1558,10 +2079,20 @@ namespace lfs::training {
             // The LAS kernel only needs linear shN to copy child rows. shN itself is unchanged
             // for the parent rows, so keep the resident swizzled buffer in place and gather the
             // selected child rows below.
-            const auto& ops = *training_ops(lfs::core::default_gpu_backend()).refine;
+            const auto& ops = refine_ops();
             const lfs::gpu_ops::RefineOutputs parent{_splat_data->means(), _splat_data->rotation_raw(), _splat_data->scaling_raw(), _splat_data->sh0(), _splat_data->opacity_raw()};
             const lfs::gpu_ops::RefineOutputs child{child_means, child_rotations, child_log_scales, child_sh0, child_raw_opacities};
-            if (conserve_axis_scale > 0.f) {
+            if (ops.shaped_split) {
+                const bool has_flat_mask =
+                    surfel_mode() && _flat_class_mask.is_valid() &&
+                    _flat_class_mask.device() == Device::GPU &&
+                    _flat_class_mask.dtype() == DataType::Bool &&
+                    _flat_class_mask.numel() == static_cast<size_t>(_splat_data->size());
+                ops.shaped_split(parent, child, chunk_indices,
+                                 {.conserve_scale = conserve_axis_scale,
+                                  .preserve_opacity = surfel_mode(),
+                                  .surfels = has_flat_mask ? _flat_class_mask : Tensor{}});
+            } else if (conserve_axis_scale > 0.f) {
                 if (!ops.conserving_split)
                     throw std::runtime_error("Conserving split is unavailable on this device");
                 ops.conserving_split(parent, child, chunk_indices, conserve_axis_scale);
@@ -1574,10 +2105,16 @@ namespace lfs::training {
                     *_splat_data, chunk_indices, child_shN);
             }
 
+            Tensor inherited_motion;
+            Tensor reset_motion;
+            if (_temporal_motion) {
+                inherited_motion = _temporal_motion->gather_motion(chunk_indices);
+                reset_motion = TemporalMotionState::zero_rows(count);
+            }
             size_t append_start = 0;
             Tensor filled;
             lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
-            if (free_count() > 0) {
+            if (precomputed_free_indices.is_valid() && free_cursor < precomputed_free_indices.numel()) {
                 auto [filled_indices, remaining_after_fill] = fill_free_slots_with_data(
                     child_means,
                     child_rotations,
@@ -1586,11 +2123,17 @@ namespace lfs::training {
                     child_shN,
                     child_raw_opacities,
                     static_cast<int64_t>(count),
-                    &shn_batch);
+                    &shn_batch,
+                    &precomputed_free_indices,
+                    &free_cursor);
                 append_start = count - static_cast<size_t>(remaining_after_fill);
                 filled = std::move(filled_indices);
             }
 
+            if (_temporal_motion && append_start > 0) {
+                _temporal_motion->replace_rows(filled, inherited_motion.slice(0, 0, append_start),
+                                               reset_motion.slice(0, 0, append_start));
+            }
             const size_t rows_before_append = static_cast<size_t>(_splat_data->size());
             const size_t appended = append_child_rows(
                 child_means,
@@ -1602,6 +2145,8 @@ namespace lfs::training {
                 append_start,
                 count,
                 &shn_batch);
+            if (_temporal_motion && appended > 0)
+                _temporal_motion->append_copies(inherited_motion.slice(0, append_start, append_start + appended));
             n_append += appended;
             if (_ray_depth_state.is_valid() && append_start + appended > 0) {
                 const Tensor child_rows = split_child_rows(filled, rows_before_append, appended);
@@ -1630,20 +2175,25 @@ namespace lfs::training {
         const size_t n,
         const lfs::core::Tensor& active_mask,
         const lfs::core::Tensor& trainable_mask,
-        const lfs::core::Tensor& edge_guidance,
+        const lfs::gpu_ops::EdgeGuidance& edge_guidance,
         const lfs::core::Tensor& need) const {
         using namespace lfs::core;
 
         auto opacities = _splat_data->get_opacity();
         if (opacities.ndim() == 2 && opacities.shape()[1] == 1)
             opacities = opacities.squeeze(-1);
-        const auto visibility = visibility_accumulator();
+        const auto visibility = growth_visibility();
         assert(opacities.ndim() == 1 && opacities.numel() == n);
         assert(visibility.ndim() == 1 && visibility.numel() == n);
         assert(!active_mask.is_valid() || (active_mask.ndim() == 1 && active_mask.numel() == n));
         assert(!trainable_mask.is_valid() || (trainable_mask.ndim() == 1 && trainable_mask.numel() == n));
         auto w_view = _densify_n_scratch.f32_a_view(n);
-        training_ops(default_gpu_backend()).mrnf->replace_parent_weights(opacities, visibility, active_mask, trainable_mask, edge_guidance, w_view);
+        if (mrnf_ops().replace_parent_weights_guided) {
+            mrnf_ops().replace_parent_weights_guided(opacities, visibility, active_mask, trainable_mask, edge_guidance, w_view);
+        } else {
+            mrnf_ops().replace_parent_weights(opacities, visibility, active_mask, trainable_mask,
+                                              edge_guidance_factor(edge_guidance), w_view);
+        }
         if (need.is_valid()) {
             assert(need.ndim() == 1 && need.numel() == n);
             w_view.mul_(need);
@@ -1656,17 +2206,24 @@ namespace lfs::training {
         auto candidate_weights = apply_crop_damping_to_scores(*_optimizer, _refine_weight_max);
         // Growth draws in proportion to the compressed score, so every splat with any score is a
         // candidate and zero-score splats never grow.
-        return (candidate_weights > 0.0f) &&
-               (visibility_accumulator() > 0.0f);
+        const auto visibility = growth_visibility();
+        return (candidate_weights > 0.0f) && (visibility > 0.0f);
     }
 
     void MRNF::compact_splats(const lfs::core::Tensor& keep_mask) {
         LOG_TIMER("MRNF::compact_splats");
         using namespace lfs::core;
+        if (_optimizer) {
+            _optimizer->flush_lazy_adam();
+        }
 
         const size_t old_size = static_cast<size_t>(_splat_data->size());
         Tensor valid_indices = keep_mask.nonzero().squeeze(-1);
         const size_t new_size = valid_indices.numel();
+        // Stage allocations before changing the model's row layout.
+        std::optional<TemporalMotionState> compacted_motion;
+        if (_temporal_motion)
+            compacted_motion.emplace(_temporal_motion->select_rows(valid_indices));
         const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
 
         // Gather kept rows into one max-capacity destination so compaction keeps
@@ -1890,12 +2447,33 @@ namespace lfs::training {
         }
         if (_refine_weight_max.is_valid() && _refine_weight_max.numel() > new_size)
             compact(_refine_weight_max);
+        if (compacted_motion)
+            *_temporal_motion = std::move(*compacted_motion);
         if (_ray_depth_state.is_valid() && _ray_depth_state.shape()[0] == old_size)
             compact(_ray_depth_state);
         else
             _ray_depth_state = Tensor();
         if (_rendered_count.is_valid() && _rendered_count.numel() > new_size)
             compact(_rendered_count);
+        if (_planar_surfel_mask.is_valid() && _planar_surfel_mask.numel() == old_size)
+            compact(_planar_surfel_mask);
+        else if (_planar_surfel_mask.is_valid())
+            _planar_surfel_mask = Tensor();
+        auto& lazy_step = _optimizer->lazy_last_step_mutable();
+        if (lazy_step.is_valid() && lazy_step.ndim() == 2 &&
+            lazy_step.shape()[0] == old_size && lazy_step.shape()[1] == 2) {
+            compact(lazy_step);
+        } else if (lazy_step.is_valid()) {
+            lazy_step = Tensor();
+        }
+        auto& geom_step = _optimizer->geom_last_step_mutable();
+        if (geom_step.is_valid() && geom_step.ndim() == 2 &&
+            geom_step.shape()[0] == old_size && geom_step.shape()[1] == 2) {
+            compact(geom_step);
+        } else if (geom_step.is_valid()) {
+            geom_step = Tensor();
+        }
+        flush_blend_peak_scale();
         for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
             if (rows->is_valid() && rows->numel() == old_size)
                 compact(*rows);
@@ -1917,6 +2495,8 @@ namespace lfs::training {
         if (!exchange_state_aligned) {
             reset_exchange_state();
         } else if (has_exchange_state) {
+            if (_opportunity_error.is_valid())
+                compact(_opportunity_error);
             compact(_exchange_importance_sum);
             if (_exchange_view_count.is_valid())
                 compact(_exchange_view_count);
@@ -1936,6 +2516,7 @@ namespace lfs::training {
             _exchange_window_views = Tensor();
         }
         _edge_view_scores = Tensor();
+        _edge_view_scores_clean = false;
 
         remap_frozen_ranges_after_compaction(*_splat_data, valid_indices, old_size);
         apply_frozen_ranges_to_optimizer(*_splat_data, *_optimizer);
@@ -1950,14 +2531,17 @@ namespace lfs::training {
 
         const float lr_mean = static_cast<float>(_optimizer->get_param_lr(ParamType::Means));
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto seed = (uint64_t{1} << 32) + static_cast<uint64_t>(iter);
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, _splat_data->means().device());
+        auto vis = visibility_accumulator();
+        if (vis.is_valid()) {
+            vis.sync_to_stream(lfs::core::TensorExecutionTarget::current());
+        }
 
         mrnf_ops().noise(
             _splat_data->means(),
             _splat_data->opacity_raw(),
-            visibility_accumulator(),
+            vis,
             frozen_mask,
             {.seed = seed,
              .lr_mean = lr_mean,
@@ -1965,9 +2549,29 @@ namespace lfs::training {
              .median_scale = _bounds.median_size});
     }
 
+    void MRNF::set_planar_surfel_mask(lfs::core::Tensor mask) {
+        if (!mask.is_valid() || mask.numel() == 0 ||
+            mask.device() != lfs::core::Device::GPU ||
+            mask.dtype() != lfs::core::DataType::Bool) {
+            _planar_surfel_mask = {};
+            return;
+        }
+        continue_on_current_queue(mask);
+        _planar_surfel_mask = mask.is_contiguous() ? mask.clone() : mask.contiguous();
+    }
+
     void MRNF::clear_rendered_support(const lfs::core::Tensor& indices) {
         if (_rendered_count.is_valid() && indices.numel() > 0)
             _rendered_count.index_put_(indices, lfs::core::Tensor::zeros({indices.numel()}, _splat_data->means().device()));
+    }
+
+    void MRNF::clear_planar_surfel_mask(const lfs::core::Tensor& indices) {
+        if (_planar_surfel_mask.is_valid() && indices.numel() > 0 &&
+            _planar_surfel_mask.dtype() == lfs::core::DataType::Bool &&
+            _planar_surfel_mask.numel() == static_cast<size_t>(_splat_data->size())) {
+            _planar_surfel_mask.index_put_(
+                indices, lfs::core::Tensor::zeros_bool({indices.numel()}, _planar_surfel_mask.device()));
+        }
     }
 
     void MRNF::apply_decay(int iter) {
@@ -1981,18 +2585,48 @@ namespace lfs::training {
         assert(!_params->opacity_decay_rendered_only || _params->gut || _rendered_count.numel() == n);
         lfs::core::Tensor reach;
         if (peak_rows_on()) {
+            flush_blend_peak_scale();
             ensure_peak_rows(); // rows appended by this refine start within the grace: factor 1
             reach = covered_factor();
         }
-        mrnf_ops().decay(
-            _splat_data->opacity_raw(),
-            _splat_data->scaling_raw(),
-            frozen_mask,
-            {.opacity_decay = _params->opacity_decay,
-             .scale_decay = _params->scale_decay,
-             .train_t = train_t,
-             .rendered_count = _params->opacity_decay_rendered_only && !_params->gut ? _rendered_count : lfs::core::Tensor{},
-             .reach = reach});
+        const bool flat_ratio_set =
+            _params && (_params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f);
+        const bool scale_decay_rendered_only =
+            surfel_mode() && _params->opacity_decay_rendered_only && !_params->gut;
+        // In LiDAR surfel mode, keep scale_decay_rendered_only (never shrink unrendered walls into
+        // pinholes) and grant verified planar wall surfels (_planar_surfel_mask) opaque/scale decay
+        // relief while keeping non-planar/floater decay full so stale floaters recycle cleanly.
+        // A supported foreground competes with an explicit environment.
+        // Taper the opacity prior at solid coverage while keeping its full
+        // recycling pressure on translucent particles.
+        const bool environment = _params->bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+                                 !_params->use_lidar_priors && !_params->random;
+        const bool opaque_preserving_decay = (flat_ratio_set || environment) && !surfel_mode();
+        const bool use_planar_decay_mask =
+            surfel_mode() && _planar_surfel_mask.is_valid() &&
+            _planar_surfel_mask.device() == lfs::core::Device::GPU &&
+            _planar_surfel_mask.dtype() == lfs::core::DataType::Bool &&
+            _planar_surfel_mask.is_contiguous() &&
+            _planar_surfel_mask.numel() == n;
+        const float rate_scale = static_cast<float>(_schedule.refine_rate);
+        const auto opacity_scales = _schedule.opacity_decay;
+        lfs::gpu_ops::DecayParams decay{
+            .opacity_decay = _params->opacity_decay * opacity_scales.haze,
+            .scale_decay = _params->scale_decay * rate_scale,
+            .train_t = train_t,
+            .rendered_count = _params->opacity_decay_rendered_only && !_params->gut ? _rendered_count : lfs::core::Tensor{},
+            .reach = reach};
+        if (mrnf_ops().shaped_decay) {
+            decay.opacity_decay_solid = _params->opacity_decay * opacity_scales.solid;
+            decay.opaque_preserving = opaque_preserving_decay;
+            decay.scale_decay_rendered_only = scale_decay_rendered_only;
+            decay.max_elongation = _params->max_elongation_ratio;
+            if (use_planar_decay_mask) {
+                _planar_surfel_mask.sync_to_stream(lfs::core::TensorExecutionTarget::current());
+                decay.planar_surfels = _planar_surfel_mask;
+            }
+        }
+        mrnf_ops().decay(_splat_data->opacity_raw(), _splat_data->scaling_raw(), frozen_mask, decay);
     }
 
     void MRNF::enforce_max_cap() {
@@ -2013,8 +2647,7 @@ namespace lfs::training {
             opacities = opacities.squeeze(-1);
         opacities = apply_crop_damping_to_scores(*_optimizer, opacities);
 
-        auto seed = static_cast<uint64_t>(
-            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto seed = (uint64_t{2} << 32) + n;
 
         auto keep_mask = Tensor::zeros_bool({n}, opacities.device());
         const auto frozen_mask = make_frozen_mask(*_splat_data, n, opacities.device());
@@ -2034,7 +2667,7 @@ namespace lfs::training {
             if (!_refine_counts_dev.is_valid() || _refine_counts_dev.numel() < 4) {
                 _refine_counts_dev = Tensor::zeros({4}, Device::GPU, DataType::Int64);
             }
-            training_ops(lfs::core::default_gpu_backend()).refine->counts({}, {}, opacities, {}, _refine_counts_dev);
+            refine_ops().counts({}, {}, opacities, {}, _refine_counts_dev);
             const auto host_counts = _refine_counts_dev.to_vector_int64();
             auto keep_indices = Tensor::empty({keep_budget}, Device::GPU, DataType::Int64);
             mrnf_ops().gumbel(
@@ -2077,20 +2710,21 @@ namespace lfs::training {
         return active_region.count_nonzero();
     }
 
-    lfs::core::Tensor MRNF::get_active_indices() const {
+    size_t MRNF::trainable_free_count() const {
+        if (!_free_mask.is_valid()) {
+            return 0;
+        }
+
         const size_t current_size = static_cast<size_t>(_splat_data->size());
-        if (current_size == 0) {
-            return {};
-        }
+        if (current_size == 0)
+            return 0;
 
-        if (!_free_mask.is_valid() || free_count() == 0) {
-            auto all_active = lfs::core::Tensor::ones_bool({current_size}, _splat_data->means().device());
-            return all_active.nonzero().squeeze(-1);
+        auto free_region = _free_mask.slice(0, 0, current_size);
+        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_region.device());
+            frozen_mask.is_valid()) {
+            return free_region.logical_and(frozen_mask.logical_not()).count_nonzero();
         }
-
-        auto active_region = _free_mask.slice(0, 0, current_size);
-        auto is_active = active_region.logical_not();
-        return is_active.nonzero().squeeze(-1);
+        return free_region.count_nonzero();
     }
 
     void MRNF::mark_as_free(const lfs::core::Tensor& indices) {
@@ -2120,7 +2754,9 @@ namespace lfs::training {
         const lfs::core::Tensor& shN,
         const lfs::core::Tensor& opacities,
         int64_t count,
-        lfs::training::sh_value::ShNMutationBatch* shn_batch) {
+        lfs::training::sh_value::ShNMutationBatch* shn_batch,
+        const lfs::core::Tensor* precomputed_free_indices,
+        size_t* precomputed_free_offset) {
 
         using namespace lfs::core;
 
@@ -2129,22 +2765,38 @@ namespace lfs::training {
         }
 
         const size_t current_size = static_cast<size_t>(_splat_data->size());
-        auto active_region = _free_mask.slice(0, 0, current_size);
-        auto free_indices = compact_bool_indices(active_region,
-                                                 active_region.count_nonzero());
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_indices.device());
-            frozen_mask.is_valid() && free_indices.numel() > 0) {
-            auto trainable = frozen_mask.index_select(0, free_indices).logical_not();
-            free_indices = free_indices.index_select(0, trainable.nonzero().squeeze(-1));
+        Tensor target_indices;
+        int64_t slots_to_fill = 0;
+        if (precomputed_free_indices != nullptr && precomputed_free_offset != nullptr) {
+            const size_t total_free = precomputed_free_indices->is_valid()
+                                          ? static_cast<size_t>(precomputed_free_indices->numel())
+                                          : 0;
+            const size_t avail = total_free > *precomputed_free_offset
+                                     ? (total_free - *precomputed_free_offset)
+                                     : 0;
+            if (avail == 0) {
+                return {Tensor(), count};
+            }
+            slots_to_fill = std::min(count, static_cast<int64_t>(avail));
+            target_indices = precomputed_free_indices->slice(
+                0, *precomputed_free_offset, *precomputed_free_offset + static_cast<size_t>(slots_to_fill));
+            *precomputed_free_offset += static_cast<size_t>(slots_to_fill);
+        } else {
+            auto active_region = _free_mask.slice(0, 0, current_size);
+            auto free_indices = compact_bool_indices(active_region,
+                                                     active_region.count_nonzero());
+            if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, free_indices.device());
+                frozen_mask.is_valid() && free_indices.numel() > 0) {
+                auto trainable = frozen_mask.index_select(0, free_indices).logical_not();
+                free_indices = free_indices.index_select(0, trainable.nonzero().squeeze(-1));
+            }
+            const int64_t num_free = free_indices.numel();
+            if (num_free == 0) {
+                return {Tensor(), count};
+            }
+            slots_to_fill = std::min(count, num_free);
+            target_indices = free_indices.slice(0, 0, slots_to_fill);
         }
-        const int64_t num_free = free_indices.numel();
-
-        if (num_free == 0) {
-            return {Tensor(), count};
-        }
-
-        const int64_t slots_to_fill = std::min(count, num_free);
-        auto target_indices = free_indices.slice(0, 0, slots_to_fill);
 
         auto pos_slice = positions.slice(0, 0, slots_to_fill);
         auto rot_slice = rotations.slice(0, 0, slots_to_fill);
@@ -2152,7 +2804,7 @@ namespace lfs::training {
         auto sh0_slice = sh0.slice(0, 0, slots_to_fill);
         auto opac_slice = opacities.slice(0, 0, slots_to_fill);
 
-        training_ops(lfs::core::default_gpu_backend()).refine->fill_slots(target_indices, {pos_slice, rot_slice, scale_slice, sh0_slice, opac_slice}, {_splat_data->means(), _splat_data->rotation_raw(), _splat_data->scaling_raw(), _splat_data->sh0(), _splat_data->opacity_raw()}, _free_mask);
+        refine_ops().fill_slots(target_indices, {pos_slice, rot_slice, scale_slice, sh0_slice, opac_slice}, {_splat_data->means(), _splat_data->rotation_raw(), _splat_data->scaling_raw(), _splat_data->sh0(), _splat_data->opacity_raw()}, _free_mask);
 
         const auto layout_rest = static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest());
         if (layout_rest > 0 && shN.is_valid() && shN.numel() > 0 &&
@@ -2166,9 +2818,17 @@ namespace lfs::training {
             }
         }
 
-        // Zero residual grads so the post-densify Adam step does not use
-        // previous-occupant / pre-split gradients on rewritten rows.
+        // Reset all six packed joint Adam groups in one batched pass and zero residual grads
+        // so reused slots never inherit stale moments or pre-split gradients.
+        _optimizer->reset_rows_all_groups(target_indices);
         zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
+        for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
+            if (rows->is_valid() && rows->numel() == current_size) {
+                rows->index_put_(
+                    target_indices,
+                    Tensor::zeros({static_cast<size_t>(slots_to_fill)}, rows->device()));
+            }
+        }
         if (_ray_depth_state.is_valid())
             _ray_depth_state.index_put_(
                 target_indices,
@@ -2176,6 +2836,7 @@ namespace lfs::training {
                              ray_depth::kUnobserved, Device::GPU));
 
         clear_rendered_support(target_indices);
+        clear_planar_surfel_mask(target_indices);
         set_deleted_mask_rows(*_splat_data, _free_mask, target_indices, false);
 
         return {target_indices, count - slots_to_fill};
@@ -2219,6 +2880,8 @@ namespace lfs::training {
         // Grow bookkeeping first, then params (size()), then the deleted mask
         // — never leave deleted.numel() != size() mid-grow (the viewer packer
         // rejects stale masks and freezes the viewport).
+        if (_temporal_motion)
+            _temporal_motion->reserve_for_append(n_append);
         ensure_auxiliary_capacity_for_growth(old_size + n_append);
 
         auto append_means = child_means.slice(0, append_start, K);
@@ -2290,6 +2953,8 @@ namespace lfs::training {
             ensure(_rendered_count, DataType::Float32);
         ensure(_free_mask, DataType::Bool);
         ensure(_refine_weight_max, DataType::Float32);
+        if (_planar_surfel_mask.is_valid())
+            ensure(_planar_surfel_mask, DataType::Bool);
         if (_ray_depth_state.is_valid())
             ensure_ray_depth_rows(target_size);
     }
@@ -2318,18 +2983,230 @@ namespace lfs::training {
         _blob_seeder.reset();
         _blob_seed_worker = {};
         _blob_seeds = {};
+        _full_res_blob_views_seen = 0;
+        _full_res_blob_view_uids.clear();
     }
 
-    void MRNF::append_blob_seeds(BlobSeeds seeds) {
+    bool MRNF::blob_views_complete() const noexcept {
+        const size_t views = _views ? _views->size() : 0;
+        const size_t draws = static_cast<size_t>(_full_res_blob_views_seen);
+        if (draws <= views)
+            return false;
+        // Capture from the first step on: the first epoch showed every view. After a coarse stage it starts inside an
+        // epoch, so wait for the missing views. Two epochs of draws hold a complete epoch; a view still missing then is
+        // one the sampler leaves out, and waiting longer would drop all seeds.
+        return !_schedule.fast || _full_res_blob_view_uids.size() >= views || draws >= 2 * views;
+    }
+
+    size_t MRNF::append_external_zone_b_seeds(const std::vector<float>& means,
+                                              const std::vector<float>& colors,
+                                              const std::vector<float>& log_scales) {
+        BlobSeeds seeds;
+        seeds.means = means;
+        seeds.colors = colors;
+        seeds.log_scales = log_scales;
+        const size_t added = append_blob_seeds(std::move(seeds));
+        if (added > 0)
+            ensure_mean_step_far_mask();
+        return added;
+    }
+
+    size_t MRNF::replace_lowest_opacity_with_seeds(const std::vector<float>& means,
+                                                   const std::vector<float>& colors,
+                                                   const std::vector<float>& log_scales,
+                                                   const float opacity) {
+        using namespace lfs::core;
+        const size_t req = log_scales.size();
+        if (req == 0 || means.size() < req * 3 || colors.size() < req * 3 || !_splat_data || !_optimizer)
+            return 0;
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0)
+            return 0;
+        _optimizer->flush_lazy_adam();
+
+        std::vector<float> pos_v(means.begin(), means.begin() + static_cast<std::ptrdiff_t>(req * 3));
+        std::vector<float> sh0_v(req * 3);
+        std::vector<float> scl_v(req * 3);
+        std::vector<float> rot_v(req * 4, 0.0f);
+        for (size_t i = 0; i < req; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                sh0_v[i * 3 + c] = (colors[i * 3 + c] - 0.5f) / MRNF_SH_C0;
+                scl_v[i * 3 + c] = log_scales[i];
+            }
+            rot_v[i * 4] = 1.0f;
+        }
+        const float op_logit = logit_clamped(std::clamp(opacity, 0.05f, 0.90f));
+        const auto dev = _splat_data->means().device();
+        auto pos_all = Tensor::from_vector(pos_v, TensorShape({req, 3}), dev);
+        auto rot_all = Tensor::from_vector(rot_v, TensorShape({req, 4}), dev);
+        auto scl_all = Tensor::from_vector(scl_v, TensorShape({req, 3}), dev);
+        auto sh0_all = Tensor::from_vector(sh0_v, TensorShape({req, 1, 3}), dev);
+        auto opa_flat_all = Tensor::full({req}, op_logit, dev);
+        const size_t sh_rest = _splat_data->max_sh_coeffs_rest();
+        const bool has_shn = sh_rest > 0 && _splat_data->shN().is_valid() && _splat_data->shN().numel() > 0;
+        Tensor shN_all;
+        if (has_shn) {
+            shN_all = Tensor::zeros({req, sh_rest, 3}, dev);
+        }
+
+        auto reset_seed_row_state = [&](const Tensor& idx) {
+            if (!idx.is_valid() || idx.numel() == 0)
+                return;
+            const size_t cnt = static_cast<size_t>(idx.numel());
+            if (_refine_weight_max.is_valid() && static_cast<size_t>(_refine_weight_max.numel()) == n) {
+                _refine_weight_max.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_blend_peak.is_valid() && static_cast<size_t>(_blend_peak.numel()) == n) {
+                flush_blend_peak_scale();
+                _blend_peak.index_put_(idx, Tensor::ones({cnt}, dev));
+            }
+            if (_renders.is_valid() && static_cast<size_t>(_renders.numel()) == n) {
+                _renders.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_raw_support_mask.is_valid() && static_cast<size_t>(_raw_support_mask.numel()) == n &&
+                _raw_support_mask.dtype() == DataType::Bool) {
+                _raw_support_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
+            if (_flat_class_mask.is_valid() && static_cast<size_t>(_flat_class_mask.numel()) == n &&
+                _flat_class_mask.dtype() == DataType::Bool) {
+                _flat_class_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
+            if (_planar_surfel_mask.is_valid() && static_cast<size_t>(_planar_surfel_mask.numel()) == n &&
+                _planar_surfel_mask.dtype() == DataType::Bool) {
+                _planar_surfel_mask.index_put_(idx, Tensor::zeros_bool({cnt}, dev));
+            }
+            if (_opportunity_error.is_valid() && _opportunity_error.numel() == n)
+                _opportunity_error.index_put_(idx, Tensor::zeros({cnt}, dev));
+            if (_exchange_birth.is_valid() && static_cast<size_t>(_exchange_birth.numel()) == n) {
+                _exchange_birth.index_put_(
+                    idx, Tensor::full({cnt}, static_cast<float>(_exchange_windows), dev));
+            }
+            if (_exchange_importance_sum.is_valid() && static_cast<size_t>(_exchange_importance_sum.numel()) == n) {
+                _exchange_importance_sum.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+            if (_exchange_view_count.is_valid() && static_cast<size_t>(_exchange_view_count.numel()) == n) {
+                _exchange_view_count.index_put_(idx, Tensor::zeros({cnt}, dev));
+            }
+        };
+
+        // First reuse any already-free slots in _free_mask so we avoid overwriting live splats when possible.
+        size_t total_inserted = 0;
+        if (_free_mask.is_valid() && free_count() > 0) {
+            lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+            auto [filled_idx, rem] = fill_free_slots_with_data(
+                pos_all, rot_all, scl_all, sh0_all, shN_all, opa_flat_all, static_cast<int64_t>(req), &shn_batch);
+            shn_batch.flush();
+            total_inserted = req - static_cast<size_t>(rem);
+            reset_seed_row_state(filled_idx);
+        }
+
+        const size_t remaining = req - total_inserted;
+        if (remaining > 0) {
+            auto op_flat = _splat_data->opacity_raw();
+            if (op_flat.ndim() == 2 && op_flat.shape()[1] == 1)
+                op_flat = op_flat.squeeze(-1);
+            auto cand_mask = op_flat < -2.9444f; // opacity < 0.05
+            if (_free_mask.is_valid() && static_cast<size_t>(_free_mask.numel()) == n) {
+                cand_mask = cand_mask.logical_and(_free_mask.logical_not());
+            }
+            if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid()) {
+                cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
+            }
+            auto cand_idx = cand_mask.nonzero().squeeze(-1);
+            if (!cand_idx.is_valid() || cand_idx.numel() == 0) {
+                // Fallback to slightly higher threshold if everything is already >= 0.05.
+                cand_mask = op_flat < -1.7346f; // opacity < 0.15
+                if (_free_mask.is_valid() && static_cast<size_t>(_free_mask.numel()) == n)
+                    cand_mask = cand_mask.logical_and(_free_mask.logical_not());
+                if (const auto frozen_mask = make_frozen_mask(*_splat_data, n, op_flat.device()); frozen_mask.is_valid())
+                    cand_mask = cand_mask.logical_and(frozen_mask.logical_not());
+                cand_idx = cand_mask.nonzero().squeeze(-1);
+            }
+            if (cand_idx.is_valid() && cand_idx.numel() > 0) {
+                const size_t count = std::min<size_t>(remaining, static_cast<size_t>(cand_idx.numel()));
+                auto target_idx = cand_idx.slice(0, 0, count).contiguous();
+                const int64_t s0 = static_cast<int64_t>(total_inserted);
+                const int64_t s1 = static_cast<int64_t>(total_inserted + count);
+                auto pos = pos_all.slice(0, s0, s1).contiguous();
+                auto rot = rot_all.slice(0, s0, s1).contiguous();
+                auto scl = scl_all.slice(0, s0, s1).contiguous();
+                auto sh0_t = sh0_all.slice(0, s0, s1).contiguous();
+                auto opa_t = _splat_data->opacity_raw().ndim() == 2
+                                 ? Tensor::full({count, 1}, op_logit, dev)
+                                 : Tensor::full({count}, op_logit, dev);
+
+                _splat_data->means().index_put_(target_idx, pos);
+                _splat_data->rotation_raw().index_put_(target_idx, rot);
+                _splat_data->scaling_raw().index_put_(target_idx, scl);
+                _splat_data->sh0().index_put_(target_idx, sh0_t);
+                _splat_data->opacity_raw().index_put_(target_idx, opa_t);
+
+                if (shN_all.is_valid() && shN_all.numel() > 0) {
+                    lfs::training::sh_value::ShNMutationBatch shn_batch(*_splat_data);
+                    auto shN_zero = shN_all.slice(0, s0, s1).contiguous();
+                    shn_batch.scatter(target_idx, shN_zero);
+                    shn_batch.flush();
+                }
+                if (_splat_data->has_deleted_mask() && static_cast<size_t>(_splat_data->deleted().numel()) == n) {
+                    set_deleted_mask_rows(*_splat_data, _free_mask, target_idx, false);
+                }
+
+                _optimizer->reset_rows_all_groups(target_idx);
+                zero_adam_grads_at_indices(*_optimizer, target_idx, has_shn ? static_cast<uint32_t>(sh_rest) : 0u);
+                if (_ray_depth_state.is_valid() && static_cast<size_t>(_ray_depth_state.shape()[0]) >= n) {
+                    _ray_depth_state.index_put_(
+                        target_idx,
+                        Tensor::full({count, static_cast<size_t>(ray_depth::kStateStride)},
+                                     ray_depth::kUnobserved, dev));
+                }
+                clear_rendered_support(target_idx);
+                clear_planar_surfel_mask(target_idx);
+                reset_seed_row_state(target_idx);
+                total_inserted += count;
+            }
+        }
+        if (total_inserted > 0) {
+            ensure_mean_step_far_mask();
+            LOG_INFO("MRNF: injected {} sealed-foreground void seeds", total_inserted);
+        }
+        return total_inserted;
+    }
+
+    size_t MRNF::append_blob_seeds(BlobSeeds seeds) {
         using namespace lfs::core;
         LOG_TIMER("MRNF::append_blob_seeds");
-        const size_t budget = _params->max_cap > 0
-                                  ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
-                                             static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
-                                  : seeds.size();
-        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get());
+        if (_blob_seed_reject_fn && !seeds.log_scales.empty()) {
+            const size_t total_in = seeds.size();
+            if (seeds.means.size() < total_in * 3 || seeds.colors.size() < total_in * 3) {
+                return 0;
+            }
+            BlobSeeds kept;
+            kept.means.reserve(seeds.means.size());
+            kept.colors.reserve(seeds.colors.size());
+            kept.log_scales.reserve(seeds.log_scales.size());
+            size_t rejected = 0;
+            for (size_t i = 0; i < total_in; ++i) {
+                if (_blob_seed_reject_fn(&seeds.means[i * 3], &seeds.colors[i * 3])) {
+                    ++rejected;
+                    continue;
+                }
+                kept.means.insert(kept.means.end(), &seeds.means[i * 3], &seeds.means[i * 3 + 3]);
+                kept.colors.insert(kept.colors.end(), &seeds.colors[i * 3], &seeds.colors[i * 3 + 3]);
+                kept.log_scales.push_back(seeds.log_scales[i]);
+            }
+            if (rejected > 0) {
+                LOG_INFO("MRNF: filtered {} / {} sky-triangulated blob seeds before injection", rejected, total_in);
+            }
+            seeds = std::move(kept);
+        }
+        size_t budget = _params->max_cap > 0
+                            ? std::min(static_cast<size_t>(std::max<int64_t>(0, int64_t{_params->max_cap} - static_cast<int64_t>(active_count()))),
+                                       static_cast<size_t>(kBlobSeedCapacityFraction * _params->max_cap))
+                            : seeds.size();
+        const size_t count = clamp_growth_to_vram(std::min(seeds.size(), budget), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+                                                  _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
         if (count == 0) {
-            return;
+            return 0;
         }
 
         std::vector<float> means(seeds.means.begin(), seeds.means.begin() + static_cast<std::ptrdiff_t>(count * 3));
@@ -2359,34 +3236,30 @@ namespace lfs::training {
         const size_t append_start = count - static_cast<size_t>(remaining_after_fill);
         append_child_rows(pos, rot, scl, sh0_t, shN, opa, append_start, count, &shn_batch);
         shn_batch.flush();
-        LOG_INFO("MRNF: added {} blob seeds", count);
+        LOG_INFO("MRNF: added {} blob seeds{}", count, surfel_mode() ? " (Zone-B visual)" : "");
         LFS_COUNTER_ADD("strategy.mrnf.blob_seed", count);
+        return count;
     }
 
     void MRNF::compute_bounds() {
         const size_t current_size = static_cast<size_t>(_splat_data->size());
-        lfs::core::Tensor active_indices;
-        lfs::core::Tensor active_means = _splat_data->means();
-        size_t n = active_count();
+        lfs::core::Tensor include_mask;
+        size_t n = current_size;
 
-        if (_free_mask.is_valid() && free_count() > 0) {
-            active_indices = get_active_indices();
-        }
-        if (auto frozen_mask = make_frozen_mask(*_splat_data, current_size, _splat_data->means().device());
-            frozen_mask.is_valid()) {
-            if (!active_indices.is_valid()) {
-                active_indices = get_active_indices();
-            }
-            if (active_indices.numel() > 0) {
-                auto trainable = frozen_mask.index_select(0, active_indices).logical_not();
-                active_indices = active_indices.index_select(0, trainable.nonzero().squeeze(-1));
-            }
-        }
-        if (active_indices.is_valid()) {
-            n = active_indices.numel();
-            if (n > 0) {
-                active_means = _splat_data->means().index_select(0, active_indices).contiguous();
-            }
+        const bool has_free = (_free_mask.is_valid() && current_size > 0 && free_count() > 0);
+        auto frozen_mask = make_frozen_mask(*_splat_data, current_size, _splat_data->means().device());
+        if (has_free && frozen_mask.is_valid()) {
+            include_mask = _free_mask.slice(0, 0, current_size)
+                               .logical_not()
+                               .logical_and(frozen_mask.logical_not())
+                               .contiguous();
+            n = static_cast<size_t>(include_mask.count_nonzero());
+        } else if (has_free) {
+            include_mask = _free_mask.slice(0, 0, current_size).logical_not().contiguous();
+            n = current_size - free_count();
+        } else if (frozen_mask.is_valid()) {
+            include_mask = frozen_mask.logical_not().contiguous();
+            n = static_cast<size_t>(include_mask.count_nonzero());
         }
 
         if (n == 0) {
@@ -2399,7 +3272,15 @@ namespace lfs::training {
             return;
         }
 
-        const auto sampled_bounds = mrnf_ops().percentile_bounds(active_means, _params->bounds_percentile);
+        const auto& means = _splat_data->means();
+        lfs::gpu_ops::Bounds sampled_bounds;
+        if (mrnf_ops().included_percentile_bounds) {
+            sampled_bounds = mrnf_ops().included_percentile_bounds(means, include_mask, _params->bounds_percentile);
+        } else {
+            sampled_bounds = mrnf_ops().percentile_bounds(
+                include_mask.is_valid() ? means.index_select(0, include_mask.nonzero().squeeze(-1)).contiguous() : means,
+                _params->bounds_percentile);
+        }
         mrnf_strategy::MRNFBounds candidate{};
         for (int axis = 0; axis < 3; ++axis) {
             candidate.center[axis] = sampled_bounds.center[axis];
@@ -2441,19 +3322,17 @@ namespace lfs::training {
         _bounds_valid = true;
         _refine_windows_since_bounds = 0;
 
-        lfs::core::Tensor active_scales = _splat_data->scaling_raw();
-        if (active_indices.is_valid()) {
-            active_scales = active_scales.index_select(0, active_indices).contiguous();
-        }
         float median_extent = 0.0f;
         bool median_ok = false;
-        if (active_scales.is_valid() &&
-            active_scales.numel() >= n * 3) {
-            const auto extents = (active_scales.sum(1) * (1.0f / 3.0f)).exp();
-            const auto usable = extents.masked_select(extents.isfinite().logical_and(extents > 0.0f));
-            if (usable.numel() > 0) {
-                const auto [sorted, indices] = usable.sort();
-                median_extent = sorted[usable.numel() / 2].item_as<float>();
+        const auto& scales = _splat_data->scaling_raw();
+        if (scales.is_valid() && scales.numel() >= current_size * 3) {
+            const auto extents = (scales.sum(1) * (1.0f / 3.0f)).exp();
+            auto usable = extents.isfinite().logical_and(extents > 0.0f);
+            if (include_mask.is_valid())
+                usable = usable.logical_and(include_mask);
+            usable = usable.contiguous();
+            if (const size_t count = usable.count_nonzero(); count > 0) {
+                median_extent = mrnf_ops().kth_largest(extents, usable, count - count / 2);
                 median_ok = std::isfinite(median_extent) && median_extent > 0.0f;
             }
         }
@@ -2467,7 +3346,9 @@ namespace lfs::training {
     void MRNF::sync_ray_depth() {
         if (!_optimizer || !_splat_data)
             return;
-        const bool on = _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
+        // Ray-depth moves canonical means along a single camera's ray, which is
+        // ill-posed for synchronized multi-view temporal batches.
+        const bool on = !_temporal_motion && _params && _params->ray_depth_lr > 0.0f && _params->means_lr > 0.0f;
         if (!on) {
             _ray_depth_state = lfs::core::Tensor();
             _optimizer->set_ray_depth({}, 0.0f);
@@ -2526,12 +3407,17 @@ namespace lfs::training {
 
     void MRNF::step(int iter) {
         LOG_TIMER("MRNF::step");
-        if (iter < _params->iterations) {
+        if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
             if (_params->gut) {
                 publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params,
                                          screen_share_shrink_active(iter) ? 1.f : 0.f);
             }
             _optimizer->step(iter);
+            if (_temporal_motion) {
+                _temporal_motion->step(
+                    {.step = static_cast<std::uint64_t>(iter),
+                     .scene_extent = _splat_data->get_scene_scale()});
+            }
             _optimizer->zero_grad(iter);
 
             _mean_lr_unscaled *= _mean_lr_gamma;
@@ -2542,8 +3428,8 @@ namespace lfs::training {
         }
     }
 
-    // Opacity and color keep fitting per-view detail after growth ends; decaying
-    // their rates from there to the last iteration stops that memorization.
+    // After growth ends, smoothly cosine-anneal scaling, rotation, opacity, and color
+    // rates to late_lr_anneal so splats settle cleanly without per-view memorization.
     void MRNF::apply_late_lr_anneal(const int iter) {
         const int start = static_cast<int>(_params->grow_until_iter);
         const int end = static_cast<int>(_params->iterations);
@@ -2551,10 +3437,18 @@ namespace lfs::training {
             return;
         assert(_params->shs_lr > 0.0f && _params->late_lr_anneal > 0.0f && _params->late_lr_anneal <= 1.0f);
         const double progress = std::min(1.0, static_cast<double>(iter - start) / static_cast<double>(end - start));
-        const double factor = std::pow(static_cast<double>(_params->late_lr_anneal), progress);
-        _optimizer->set_param_lr(ParamType::Opacity, static_cast<double>(_params->opacity_lr) * factor);
+        constexpr double pi = 3.14159265358979323846;
+        const double min_factor = static_cast<double>(_params->late_lr_anneal);
+        const double factor = min_factor + (1.0 - min_factor) * 0.5 * (1.0 + std::cos(pi * progress));
+        // _scale_lr_current already holds its boost.
+        _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current * factor);
+        _optimizer->set_param_lr(ParamType::Rotation,
+                                 _params->rotation_lr * fast_group_lr_boost(_schedule, ParamType::Rotation) * factor);
+        _optimizer->set_param_lr(ParamType::Opacity,
+                                 _params->opacity_lr * fast_group_lr_boost(_schedule, ParamType::Opacity) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
-        _optimizer->set_param_lr(ParamType::ShN, static_cast<double>(_params->shs_lr / 20.0f) * factor);
+        _optimizer->set_param_lr(ParamType::ShN,
+                                 _params->shs_lr / 20.0f * fast_group_lr_boost(_schedule, ParamType::ShN) * factor);
     }
 
     void MRNF::remove_gaussians(const lfs::core::Tensor& mask) {
@@ -2586,7 +3480,7 @@ namespace lfs::training {
         }
     }
 
-    lfs::core::Tensor MRNF::edge_guidance_factor() {
+    lfs::gpu_ops::EdgeGuidance MRNF::edge_guidance() {
         if (_topology_frozen || !_params || !_params->use_edge_map || !_edge_precompute_valid) {
             return {};
         }
@@ -2598,13 +3492,25 @@ namespace lfs::training {
             return {};
         }
 
-        auto normalized_edge = normalized_by_positive_median(_precomputed_edge_scores);
-        return normalized_edge.mul(MRNF_EDGE_SCORE_WEIGHT).add(1.0f);
+        if (const auto median = refine_ops().select_positive_median)
+            return {.scores = _precomputed_edge_scores,
+                    .median = median(_precomputed_edge_scores),
+                    .weight = MRNF_EDGE_SCORE_WEIGHT};
+        return {.scores = normalized_by_positive_median(_precomputed_edge_scores),
+                .median = 1.0f,
+                .weight = MRNF_EDGE_SCORE_WEIGHT};
     }
 
     namespace {
         constexpr uint32_t LFS_MAGIC = 0x4C464252; // "LFBR"
+        // Sections are written at version 3, the newest layout that builds without the trailing state read.
+        // Version 4 sections end with the retire start and the peak rows; checkpoints that have them still load.
         constexpr uint32_t LFS_VERSION = 3;
+        constexpr uint32_t LFS_MAX_VERSION = 4;
+        // Later versions may append fields; a reader takes the ones it knows.
+        constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
+        // Optional append-only tag written after the v1/v2 trailing payload so older readers ignore it.
+        constexpr uint32_t SUPPORT_ENVELOPE_TRAILER_TAG = 0x53454E56u; // "SENV"
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -2639,10 +3545,136 @@ namespace lfs::training {
         os.write(reinterpret_cast<const char*>(&_scale_lr_current), sizeof(_scale_lr_current));
     }
 
+    void MRNF::serialize_trailing_state(std::ostream& os) const {
+        const uint32_t version = _opportunity_error.is_valid() ? OPPORTUNITY_STATE_VERSION : 1u;
+        os.write(reinterpret_cast<const char*>(&version), sizeof(version));
+        write_peak_state(os);
+        if (version >= OPPORTUNITY_STATE_VERSION) {
+            const uint64_t initial = _initial_active;
+            os.write(reinterpret_cast<const char*>(&initial), sizeof(initial));
+            os.write(reinterpret_cast<const char*>(&_exchange_windows), sizeof(_exchange_windows));
+            os << _opportunity_error << _exchange_importance_sum << _exchange_view_count << _exchange_birth;
+        }
+        if (_support_envelope.valid()) {
+            const uint32_t tag = SUPPORT_ENVELOPE_TRAILER_TAG;
+            os.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            _support_envelope.write(os);
+        }
+    }
+
+    void MRNF::deserialize_trailing_state(std::istream& is) {
+        uint32_t version = 0;
+        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "MRNF trailing state version");
+        if (version == 0)
+            throw std::runtime_error("Invalid MRNF trailing state: version 0");
+        read_peak_state(is);
+        if (version >= OPPORTUNITY_STATE_VERSION) {
+            using namespace lfs::core;
+            uint64_t initial = 0;
+            serialization_detail::read_exact(is, &initial, sizeof(initial), "MRNF initial population");
+            serialization_detail::read_exact(is, &_exchange_windows, sizeof(_exchange_windows), "MRNF window count");
+            if (_exchange_windows <= 0 || _exchange_windows > INT_MAX / 2 || initial > INT_MAX)
+                throw std::runtime_error("Invalid MRNF growth counters");
+            _initial_active = initial;
+            for (auto* rows : {&_opportunity_error, &_exchange_importance_sum, &_exchange_view_count, &_exchange_birth}) {
+                is >> *rows;
+                if (!rows->is_valid() || rows->ndim() != 1 || rows->numel() != _splat_data->size() ||
+                    rows->dtype() != DataType::Float32)
+                    throw std::runtime_error("Invalid MRNF growth evidence");
+                if (rows->device() != Device::GPU)
+                    *rows = rows->gpu();
+            }
+        }
+        _support_envelope.clear();
+        _support_envelope_attempted = true;
+        _support_envelope_seed_synced = true;
+        uint32_t trailer_tag = 0u;
+        is.read(reinterpret_cast<char*>(&trailer_tag), sizeof(trailer_tag));
+        if (is.gcount() == static_cast<std::streamsize>(sizeof(trailer_tag)) &&
+            trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
+            _support_envelope.read(is);
+        } else if (is.gcount() == 0 && is.eof()) {
+            is.clear();
+        }
+    }
+
+    void MRNF::write_peak_state(std::ostream& os) const {
+        const int32_t retire_first_iter = static_cast<int32_t>(_retire_first_iter);
+        os.write(reinterpret_cast<const char*>(&retire_first_iter), sizeof(retire_first_iter));
+
+        const size_t model_size = _splat_data ? static_cast<size_t>(_splat_data->size()) : 0;
+        const uint8_t has_peak_rows = (_blend_peak.is_valid() && _renders.is_valid() &&
+                                       _blend_peak.ndim() == 1 && _renders.ndim() == 1 &&
+                                       _blend_peak.numel() == model_size &&
+                                       _renders.numel() == model_size)
+                                          ? 1
+                                          : 0;
+        os.write(reinterpret_cast<const char*>(&has_peak_rows), sizeof(has_peak_rows));
+        if (has_peak_rows) {
+            if (_blend_peak_scale != 1.0) {
+                // Flush the deferred scale in-place so the represented peaks stay
+                // identical without allocating a transient tensor whose address
+                // changes between snapshot prepare and capture.
+                const_cast<MRNF*>(this)->flush_blend_peak_scale();
+            }
+            os << _blend_peak;
+            os << _renders;
+        }
+    }
+
+    void MRNF::read_peak_state(std::istream& is) {
+        int32_t retire_first_iter = -1;
+        lfs::core::serialization_detail::read_exact(
+            is, &retire_first_iter, sizeof(retire_first_iter), "MRNF retire first iter");
+        if (retire_first_iter < -1)
+            throw std::runtime_error("Invalid MRNF checkpoint: retire first iter is invalid");
+
+        uint8_t has_peak_rows = 0;
+        lfs::core::serialization_detail::read_exact(
+            is, &has_peak_rows, sizeof(has_peak_rows), "MRNF peak-rows flag");
+        if (has_peak_rows > 1)
+            throw std::runtime_error("Invalid MRNF checkpoint: peak-rows flag must be boolean");
+        lfs::core::Tensor blend_peak;
+        lfs::core::Tensor renders;
+        if (has_peak_rows) {
+            is >> blend_peak;
+            is >> renders;
+            const size_t model_size = static_cast<size_t>(_splat_data->size());
+            if (!blend_peak.is_valid() || blend_peak.dtype() != lfs::core::DataType::Float32 ||
+                blend_peak.ndim() != 1 || blend_peak.numel() != model_size ||
+                !renders.is_valid() || renders.dtype() != lfs::core::DataType::Float32 ||
+                renders.ndim() != 1 || renders.numel() != model_size) {
+                throw std::runtime_error("Invalid MRNF checkpoint: peak rows have incompatible schema");
+            }
+        }
+
+        // Nothing changes until everything has been read and placed on the model's device.
+        if (has_peak_rows && peak_rows_on()) {
+            const auto dev = _splat_data->means().device();
+            auto step_blend_peak = zero_splat_vector(blend_peak.numel(), dev);
+            if (blend_peak.device() != dev)
+                blend_peak = blend_peak.to(dev);
+            if (renders.device() != dev)
+                renders = renders.to(dev);
+            _blend_peak = std::move(blend_peak);
+            _renders = std::move(renders);
+            _step_blend_peak = std::move(step_blend_peak);
+        }
+        _retire_first_iter = static_cast<int>(retire_first_iter);
+    }
+
     void MRNF::deserialize(std::istream& is) {
         cancel_blob_seeding();
         _ray_depth_state = lfs::core::Tensor();
-        // Growth exchange importance is transient: after a resume it warms up again.
+        _blend_peak = lfs::core::Tensor();
+        _step_blend_peak = lfs::core::Tensor();
+        _renders = lfs::core::Tensor();
+        _blend_peak_scale = 1.0;
+        _retire_first_iter = -1;
+        _step_stats_folded_sparse = false;
+        _noise_injected_fused = false;
+        _edge_view_scores_clean = false;
+        // The optional trailing block restores completed opportunity windows.
         reset_exchange_state();
         uint32_t magic = 0, version = 0;
         lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "MRNF magic");
@@ -2650,7 +3682,7 @@ namespace lfs::training {
 
         if (magic != LFS_MAGIC)
             throw std::runtime_error("Invalid MRNF checkpoint: wrong magic");
-        if (version == 0 || version > LFS_VERSION)
+        if (version == 0 || version > LFS_MAX_VERSION)
             throw std::runtime_error("Unsupported MRNF checkpoint version: " + std::to_string(version));
 
         uint8_t has_optimizer = 0;
@@ -2712,8 +3744,12 @@ namespace lfs::training {
             _mean_lr_unscaled = _params ? _params->means_lr : _mean_lr_unscaled;
             _scale_lr_current = optimizer_scaling_lr > 0.0
                                     ? optimizer_scaling_lr
-                                    : (_params ? _params->scaling_lr : _scale_lr_current);
+                                    : (_params ? _params->scaling_lr * fast_group_lr_boost(_schedule, ParamType::Scaling)
+                                               : _scale_lr_current);
         }
+
+        if (version >= 4)
+            read_peak_state(is);
 
         if (!_free_mask.is_valid()) {
             const size_t capacity = splat_reserved_capacity(*_splat_data);
@@ -2736,6 +3772,10 @@ namespace lfs::training {
         _splat_data->_densification_info.slice(0, 3, 4).zero_();
         _precomputed_edge_scores = lfs::core::Tensor();
         _edge_precompute_valid = false;
+        _planar_surfel_mask = lfs::core::Tensor();
+        _support_envelope.clear();
+        _support_envelope_attempted = true;
+        _support_envelope_seed_synced = true;
 
         if (_splat_data->size() == 0 || active_count() == 0) {
             _bounds_valid = false;
@@ -2759,12 +3799,14 @@ namespace lfs::training {
 
     bool MRNF::can_adopt_checkpoint_state(const IStrategy& loaded) const noexcept {
         const auto* source = dynamic_cast<const MRNF*>(&loaded);
-        return source && static_cast<bool>(_optimizer) == static_cast<bool>(source->_optimizer) &&
+        return source &&
+               static_cast<bool>(_optimizer) == static_cast<bool>(source->_optimizer) &&
                static_cast<bool>(_scheduler) == static_cast<bool>(source->_scheduler);
     }
 
     void MRNF::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<MRNF>(loaded);
+        _temporal_motion.swap(source._temporal_motion);
         cancel_blob_seeding();
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);
@@ -2777,18 +3819,34 @@ namespace lfs::training {
         }
         std::swap(_refine_weight_max, source._refine_weight_max);
         std::swap(_rendered_count, source._rendered_count);
-        _blend_peak = lfs::core::Tensor();
-        _step_blend_peak = lfs::core::Tensor();
-        _renders = lfs::core::Tensor();
-        _retire_first_iter = -1;
+        std::swap(_blend_peak, source._blend_peak);
+        std::swap(_step_blend_peak, source._step_blend_peak);
+        std::swap(_renders, source._renders);
+        std::swap(_support_envelope, source._support_envelope);
+        std::swap(_support_envelope_attempted, source._support_envelope_attempted);
+        std::swap(_support_envelope_seed_synced, source._support_envelope_seed_synced);
+        std::swap(_blend_peak_scale, source._blend_peak_scale);
+        _step_stats_folded_sparse = false;
+        _noise_injected_fused = false;
+        std::swap(_retire_first_iter, source._retire_first_iter);
         std::swap(_precomputed_edge_scores, source._precomputed_edge_scores);
         std::swap(_edge_precompute_valid, source._edge_precompute_valid);
         std::swap(_edge_score_sum, source._edge_score_sum);
         std::swap(_edge_view_scores, source._edge_view_scores);
         std::swap(_edge_sample_count, source._edge_sample_count);
+        std::swap(_edge_view_scores_clean, source._edge_view_scores_clean);
         std::swap(_free_mask, source._free_mask);
         reset_exchange_state();
+        std::swap(_initial_active, source._initial_active);
+        if (source._opportunity_error.is_valid() && persistent_growth()) {
+            std::swap(_exchange_windows, source._exchange_windows);
+            std::swap(_opportunity_error, source._opportunity_error);
+            std::swap(_exchange_importance_sum, source._exchange_importance_sum);
+            std::swap(_exchange_view_count, source._exchange_view_count);
+            std::swap(_exchange_birth, source._exchange_birth);
+        }
         std::swap(_far_field_mask, source._far_field_mask);
+        std::swap(_planar_surfel_mask, source._planar_surfel_mask);
         std::swap(_cam_centroid, source._cam_centroid);
         std::swap(_orbit_radius, source._orbit_radius);
         std::swap(_camera_hull_valid, source._camera_hull_valid);
@@ -2802,6 +3860,9 @@ namespace lfs::training {
         std::swap(_scale_lr_current, source._scale_lr_current);
         std::swap(_mean_lr_gamma, source._mean_lr_gamma);
         std::swap(_scale_lr_gamma, source._scale_lr_gamma);
+        std::swap(_coarse_resolution_cap, source._coarse_resolution_cap);
+        std::swap(_full_res_blob_views_seen, source._full_res_blob_views_seen);
+        std::swap(_full_res_blob_view_uids, source._full_res_blob_view_uids);
         _ray_depth_state = lfs::core::Tensor();
         sync_ray_depth();
         publish_vram_attribution();
@@ -2815,11 +3876,13 @@ namespace lfs::training {
     }
 
     void MRNF::set_optimization_params(const lfs::core::param::OptimizationParameters& params) {
+        const bool was_persistent = persistent_growth();
         const bool renderer_changed = _params && _params->gut != params.gut;
         const bool support_changed = !_params || _params->opacity_decay_rendered_only != params.opacity_decay_rendered_only;
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(
             with_noise_outside_cap(resolve_mrnf_params(params), _splat_data));
-        if (renderer_changed)
+        _schedule = lfs::core::param::SchedulePolicy(*_params);
+        if (renderer_changed || was_persistent != persistent_growth())
             reset_exchange_state();
         if ((support_changed || renderer_changed) && params.gut && params.opacity_decay_rendered_only)
             LOG_INFO("opacity_decay_rendered_only has no effect with GUT");
@@ -2831,10 +3894,10 @@ namespace lfs::training {
         }
 
         if (_mean_lr_unscaled <= 0.0) {
-            _mean_lr_unscaled = params.means_lr;
+            _mean_lr_unscaled = _params->means_lr;
         }
         if (_scale_lr_current <= 0.0) {
-            _scale_lr_current = params.scaling_lr;
+            _scale_lr_current = _params->scaling_lr * fast_group_lr_boost(_schedule, ParamType::Scaling);
         }
 
         refresh_decay_schedule_from_current_state();
@@ -2861,6 +3924,11 @@ namespace lfs::training {
         sync_mean_learning_rate();
     }
 
+    void MRNF::set_coarse_resolution_cap(const float cap_fraction) {
+        _coarse_resolution_cap =
+            (std::isfinite(cap_fraction) && cap_fraction > 0.0f) ? std::clamp(cap_fraction, 0.05f, 1.0f) : 1.0f;
+    }
+
     void MRNF::refresh_decay_schedule_from_current_state() {
         const int64_t completed_steps = _optimizer ? std::max<int64_t>(0, _optimizer->get_step_count(ParamType::Means))
                                                    : 0;
@@ -2870,7 +3938,8 @@ namespace lfs::training {
                 : 0;
 
         const double mean_lr_end = _params ? _params->means_lr_end : _mean_lr_unscaled;
-        const double scaling_lr_end = _params ? _params->scaling_lr_end : _scale_lr_current;
+        const double scaling_lr_end =
+            _params ? _params->scaling_lr_end * fast_group_lr_boost(_schedule, ParamType::Scaling) : _scale_lr_current;
         _mean_lr_gamma = compute_decay_gamma(_mean_lr_unscaled, mean_lr_end, remaining_steps);
         _scale_lr_gamma = compute_decay_gamma(_scale_lr_current, scaling_lr_end, remaining_steps);
     }

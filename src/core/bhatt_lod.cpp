@@ -540,6 +540,8 @@ namespace lfs::core {
         const SplatData& input,
         const BhattLodBuildOptions& options,
         SplatSimplifyProgressCallback progress) {
+        if (input.temporal_time_range.has_value())
+            return std::unexpected("LOD construction cannot preserve temporal splat motion");
         const float lod_base = options.lod_base;
         try {
             const auto t_total_start = std::chrono::high_resolution_clock::now();
@@ -997,6 +999,7 @@ namespace lfs::core {
                 std::move(opacity_tensor),
                 1.0f // scene_scale
             );
+            result->set_antialiased(input.is_antialiased());
 
             // Populate SplatLodTree
             auto lod_tree = std::make_unique<SplatLodTree>();

@@ -165,13 +165,13 @@ namespace lfs::vis {
                 {
                     const auto& fv = request.frame_view;
                     if (fv.orthographic) {
-                        params.pixel_scale_limit = fv.ortho_scale / static_cast<float>(fv.size.y);
-                        if (fv.ortho_scale > 0.0f) {
-                            params.ortho_half_width =
-                                static_cast<float>(fv.size.x) / (2.0f * fv.ortho_scale);
-                            params.ortho_half_height =
-                                static_cast<float>(fv.size.y) / (2.0f * fv.ortho_scale);
-                        }
+                        // A node of world radius r covers r * ortho_scale pixels at any
+                        // depth, so it refines while r > 1 / ortho_scale: zooming in
+                        // lowers the limit and adds detail.
+                        const float ortho_scale = lfs::rendering::sanitizeRasterOrthoScale(fv.ortho_scale);
+                        params.pixel_scale_limit = 1.0f / ortho_scale;
+                        params.ortho_half_width = static_cast<float>(fv.size.x) / (2.0f * ortho_scale);
+                        params.ortho_half_height = static_cast<float>(fv.size.y) / (2.0f * ortho_scale);
                     } else {
                         float vfov = lfs::rendering::focalLengthToVFov(fv.focal_length_mm);
                         float half_tan_fov = std::tan(glm::radians(vfov) * 0.5f);

@@ -11,7 +11,9 @@
 // dispatch this shader (RADIX, 1, 1), so that gl_WorkGroupID.x is radix
 layout (local_size_x = WORKGROUP_SIZE) in;
 
-layout (std430, binding = 0) restrict buffer GlobalHistogram {
+// On NVIDIA 621.47, downsweep could read the pre-scan histogram despite the
+// dispatch barrier. Keep the global SSBO coherent in all three radix stages.
+layout (std430, binding = 0) restrict coherent buffer GlobalHistogram {
   uint32_t data[];  // (8, R)
 } globalHistogram;
 

@@ -10,7 +10,9 @@
 #include <filesystem>
 #include <string>
 
+struct AVCodecParameters;
 struct AVFormatContext;
+struct AVFrame;
 
 namespace lfs::io::video {
 
@@ -23,8 +25,14 @@ namespace lfs::io::video {
         bool untimed_stream = false;
         bool is_hdr = false;
         bool has_dolby_vision = false;
+        bool dolby_vision_single_layer = false;
         HdrFormat hdr_format = HdrFormat::SDR;
+        std::string log_profile; // built-in Log profile, filled by probeVideoFileMetadata() only
     };
+
+    LFS_MEDIA_API void readVideoHdrMetadata(const AVCodecParameters* parameters, VideoMetadata& metadata);
+    LFS_MEDIA_API void inheritHdrStreamColorimetry(AVFrame* frame, const AVCodecParameters* parameters,
+                                                   HdrFormat format);
 
     // Reads stream-level metadata from an already opened demuxer. It does not configure a
     // decoder, create a CUDA context, or decode a preview frame.

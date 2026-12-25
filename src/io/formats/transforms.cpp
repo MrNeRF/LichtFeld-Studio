@@ -817,7 +817,9 @@ namespace lfs::io {
         // Random RGB colors
         lfs::core::Tensor colors = Tensor::randint({static_cast<size_t>(numInitGaussian), 3}, 0, 256, Device::CPU, DataType::UInt8);
 
-        return PointCloud(positions, colors);
+        PointCloud cloud(positions, colors);
+        cloud.render_cache_revision = 1;
+        return cloud;
     }
 
     PointCloud load_simple_ply_point_cloud(const std::filesystem::path& filepath,
@@ -980,7 +982,9 @@ namespace lfs::io {
             throw_if_load_cancel_requested(options, "Transforms PLY upload cancelled");
 
             // Move to CUDA for GPU rendering
-            return PointCloud(positions.gpu(), color_tensor.gpu());
+            PointCloud cloud(positions.gpu(), color_tensor.gpu());
+            cloud.render_cache_revision = 1;
+            return cloud;
 
         } catch (const std::exception& e) {
             throw std::runtime_error(std::format("Failed to load PLY file {}: {}", lfs::core::path_to_utf8(filepath), e.what()));

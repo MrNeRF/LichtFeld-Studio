@@ -70,4 +70,64 @@ namespace lfs::core {
         internal::require_same_gpu_backend(linear, scales, "affine_splat_geometry");
         affine_geometry({}, &linear, scales, rotations, output_scales, output_rotations);
     }
+
+    Tensor contract_splat_rows(const splat_transform::SkyboxContraction& contraction,
+                               Tensor& means, Tensor& scales, Tensor& rotations, const Tensor& deleted) {
+        LFS_ASSERT_MSG(means.is_valid() && means.ndim() == 2, "contract_splat_rows expects Float32 [N,3] means");
+        const size_t n = means.size(0);
+        const auto check = [&](const Tensor& t, size_t columns) {
+            return t.is_valid() && t.dtype() == DataType::Float32 && t.ndim() == 2 && t.size(0) == n &&
+                   t.size(1) == columns && t.is_contiguous() && !t.has_zero_stride() && t.device() == means.device();
+        };
+        LFS_ASSERT_MSG(check(means, 3) && check(scales, 3) && check(rotations, 4),
+                       "contract_splat_rows expects contiguous Float32 [N,3], [N,3] and [N,4] rows on one device");
+        LFS_ASSERT_MSG(!deleted.is_valid() || (deleted.dtype() == DataType::Bool && deleted.ndim() == 1 &&
+                                               deleted.size(0) == n && deleted.device() == means.device()),
+                       "contract_splat_rows expects a Bool [N] deleted mask on the device of the rows");
+        for (auto* t : {&means, &scales, &rotations}) {
+            internal::require_same_gpu_backend(means, *t, "contract_splat_rows");
+            internal::preserve_lazy_snapshots_before_write(*t);
+        }
+        if (means.device() == Device::GPU) {
+            const GpuBackendScope scope(*gpu_backend_of(means));
+            if (!n)
+                return Tensor::zeros_bool({n}, Device::GPU);
+            auto moved = Tensor::zeros_bool({n}, Device::GPU);
+            const Tensor skip = deleted.is_valid() ? deleted.contiguous() : Tensor{};
+            pin_operands({&means, &scales, &rotations, &moved});
+            if (skip.is_valid())
+                pin_operands({&skip});
+            const auto stream = skip.is_valid() ? prepare_inputs_for_stream({&means, &scales, &rotations, &moved, &skip})
+                                                : prepare_inputs_for_stream({&means, &scales, &rotations, &moved});
+            if (internal::backend_ops_for(means).contract_splats(
+                    internal::storage_ref(means), internal::storage_ref(scales), internal::storage_ref(rotations),
+                    skip.is_valid() ? std::optional(internal::storage_ref(skip)) : std::nullopt,
+                    internal::storage_ref(moved), contraction, n, {stream})) {
+                for (auto* t : {&means, &scales, &rotations, &moved})
+                    t->set_stream(stream);
+                return moved;
+            }
+            // A backend without a kernel for it takes the rows through the host.
+            auto host_means = means.cpu(), host_scales = scales.cpu(), host_rotations = rotations.cpu();
+            const auto host_moved = contract_splat_rows(contraction, host_means, host_scales, host_rotations,
+                                                        skip.is_valid() ? skip.cpu() : Tensor{});
+            means.copy_from(host_means);
+            scales.copy_from(host_scales);
+            rotations.copy_from(host_rotations);
+            return host_moved.to(Device::GPU);
+        }
+        auto moved = Tensor::zeros_bool({n}, Device::CPU);
+        const Tensor skip = deleted.is_valid() ? deleted.contiguous() : Tensor{};
+        auto* mean_rows = means.ptr<float>();
+        auto* scale_rows = scales.ptr<float>();
+        auto* rotation_rows = rotations.ptr<float>();
+        const bool* skip_rows = skip.is_valid() ? skip.ptr<bool>() : nullptr;
+        bool* moved_rows = moved.ptr<bool>();
+        tbb::parallel_for(size_t{0}, n, [&](size_t i) {
+            moved_rows[i] = !(skip_rows && skip_rows[i]) &&
+                            splat_transform::contract_splat(contraction, mean_rows + 3 * i, scale_rows + 3 * i,
+                                                            rotation_rows + 4 * i);
+        });
+        return moved;
+    }
 } // namespace lfs::core

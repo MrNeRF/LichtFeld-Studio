@@ -180,16 +180,16 @@ namespace {
         if (device == Device::CPU)
             GTEST_SKIP() << "GPU dispatch limit";
         constexpr int width = 65536 * 256 + 17;
+        constexpr int undistorted_width = 65535 * 16; // the widest lens that is accepted
         auto p = camera(1, 1);
-        p.dst_width = width;
-        p.dst_fx = float(width);
-        p.src_fx = 0;
-        p.src_fy = 0;
+        p.dst_width = undistorted_width;
+        p.dst_fx = float(undistorted_width);
+        p.src_fx = p.src_fy = 1e-6f;
         auto undistorted = internal::undistort_image_tensor(Tensor::full({1, 1}, 0.37f, device), p, true);
-        EXPECT_NEAR(undistorted.slice(1, width - 1, width).item(), 0.37f, 1e-6f);
+        EXPECT_NEAR(undistorted.slice(1, undistorted_width - 1, undistorted_width).item(), 0.37f, 1e-6f);
         undistorted = {};
         auto undistorted_rgb = internal::undistort_image_tensor(Tensor::full({3, 1, 1}, 0.37f, device), p, false);
-        close(undistorted_rgb.slice(2, width - 1, width), Tensor::full({3, 1, 1}, 0.37f, Device::CPU));
+        close(undistorted_rgb.slice(2, undistorted_width - 1, undistorted_width), Tensor::full({3, 1, 1}, 0.37f, Device::CPU));
         undistorted_rgb = {};
         auto prior = resize_depth_prior(Tensor::full({1, 1}, 0.7f, device), 1, width);
         EXPECT_NEAR(prior.slice(1, width - 1, width).item(), 0.7f, 1e-6f);

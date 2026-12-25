@@ -15,6 +15,12 @@ float logOnePlus(float x) {
     precise float y = 1.0f + x;
     return y == 1.0f ? x : log(y) * (x / (y - 1.0f));
 }
+// exp(x) - 1 for x <= 0, by its series near 0 where the difference would cancel.
+float expMinusOne(float x) {
+    if (x < -0.25f)
+        return exp(x) - 1.0f;
+    return x * (1.0f + x * (1.0f / 2.0f) * (1.0f + x * (1.0f / 3.0f) * (1.0f + x * (1.0f / 4.0f) * (1.0f + x * (1.0f / 5.0f) * (1.0f + x * (1.0f / 6.0f))))));
+}
 [numthreads(256,1,1)]
 void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p) {
     uint3 groups=spirv_asm { result:$$uint3 = OpLoad builtin(NumWorkgroups:uint3); };
@@ -25,8 +31,9 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         medianHistogram[lane] = 0;
         GroupMemoryBarrierWithGroupSync();
         uint prefix = state[256];
+        const Ptr<uint, Access.Read> rows = (Ptr<uint, Access.Read>)p.c;
         for (uint i = index; i < p.count; i += groups.x * 256u) {
-            float value = values[i];
+            float value = values[p.c != 0 ? rows[i] : i];
             uint bits = asuint(value);
             if (value > 0.0f && (((bits ^ prefix) >> p.reserved) >> 8u) == 0u)
                 InterlockedAdd(medianHistogram[(bits >> p.reserved) & 255u], 1u);
@@ -71,6 +78,35 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         }
         return;
     }
+    // Edge scores of the listed rows (c), or of all, over the selected median, added to their sums (d) and cleared.
+    if (operation == 11) {
+        if (index >= p.count)
+            return;
+        const uint row = p.c != 0 ? ((Ptr<uint, Access.Read>)p.c)[index] : index;
+        const Ptr<float, Access.ReadWrite> score = elementAt<float>(p.a, row);
+        const Ptr<uint, Access.Read> state = (Ptr<uint, Access.Read>)p.b;
+        const float value = score[0];
+        if (value == 0.0f)
+            return;
+        const bool frozen = row < p.countA && ((Ptr<uint8_t, Access.Read>)p.e)[row] != 0;
+        if (state[258] != 0u && !isnan(value) && !frozen)
+            elementAt<float>(p.d, row)[0] += value / max(asfloat(state[256]), 1e-9f);
+        score[0] = 0.0f;
+        return;
+    }
+    // Rows that no training step can repair (compute_mrnf_hard_invalid_mask_kernel).
+    if (operation == 12) {
+        if (index >= p.count)
+            return;
+        const float opacity = elementAt<float>(p.d, index)[0];
+        const float3 mean = loadFloat3(p.a, index), scale = loadFloat3(p.b, index);
+        const Ptr<float, Access.ReadWrite> q = rowAt<float>(p.c, index, 4u);
+        const float norm = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        const bool valid = isfinite(opacity) && opacity >= p.minimumOpacity && all(isfinite(mean)) && all(isfinite(scale)) &&
+                           max(max(scale.x, scale.y), scale.z) >= p.limit && norm >= 1e-8f && isfinite(norm);
+        ((Ptr<uint8_t, Access.ReadWrite>)p.e)[index] = uint8_t(valid ? 0u : 1u);
+        return;
+    }
     if(operation==0) {
         if(index>=p.count)return;
         Ptr<float,Access.ReadWrite> opacity=(Ptr<float,Access.ReadWrite>)p.e;
@@ -91,7 +127,25 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         uint axis=longestAxis(s); uint other0=(axis+1)%3, other1=(axis+2)%3;
         float3 ns = s;
         float newOpacity;
-        if (p.limit > 0) {
+        // Parents that split along their plane into two covering surfels, and at the cap the others alike in 3D.
+        const bool preserve = p.reserved != 0;
+        const bool surfel = preserve && (p.l == 0 || (src < p.countA && ((Ptr<uint8_t, Access.Read>)p.l)[src] != 0));
+        const bool covering = surfel || (preserve && p.limit > 0);
+        if (covering) {
+            const uint first = axis == 0 ? 1 : 0, second = axis == 2 ? 1 : 2;
+            const uint smallest = s[first] <= s[second] ? first : second;
+            const uint middle = smallest == first ? second : first;
+            ns[axis] += log(0.60f);
+            ns[middle] += log(0.85f);
+            if (!surfel)
+                ns[smallest] += log(0.85f);
+            // The children overlap at the parent's center with weight exp(-0.5 (0.45 / 0.60)^2) each. Their opacity
+            // gives the parent's there, 1 - sqrt(1 - opacity) over that weight, up to 0.85.
+            const float value = opacity[src];
+            const float softplus = max(value, 0.0f) + logOnePlus(exp(-abs(value)));
+            const float child = min(0.85f, max(1e-5f, -expMinusOne(-0.5f * softplus) / 0.75483960f));
+            newOpacity = log(child / (1.0f - child));
+        } else if (p.limit > 0) {
             uint first = axis == 0 ? 1 : 0, second = axis == 2 ? 1 : 2;
             uint smallest = s[first] <= s[second] ? first : second;
             ns[axis] += log(p.limit);
@@ -107,7 +161,7 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
             float probability = clamp(sigmoid(opacity[src]) * 0.6f, 1e-7f, 1.0f - 1e-7f);
             newOpacity = log(probability / (1.0f - probability));
         }
-        float3 offset=cols[axis]*(0.5f*exp(s[axis]));
+        float3 offset=cols[axis]*((covering?0.45f:0.5f)*exp(s[axis]));
         for(uint j=0;j<3;++j){means[j]=pos[j]+offset[j]; childMeans[j]=pos[j]-offset[j]; scales[j]=ns[j]; childScales[j]=ns[j]; childSh0[j]=sh0[j];}
         for(uint j=0;j<4;++j)childRotations[j]=q[j];
         opacity[src]=newOpacity; childOpacity[index]=newOpacity; return;
@@ -126,13 +180,15 @@ void main(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex,uniform Parameters p)
         uint4 v=uint4(0);
         Ptr<uint8_t,Access.Read> ba=(Ptr<uint8_t,Access.Read>)p.a, bb=(Ptr<uint8_t,Access.Read>)p.b;
         Ptr<float,Access.Read> fc=(Ptr<float,Access.Read>)p.c, fd=(Ptr<float,Access.Read>)p.d;
-        for(uint n=lane;n<p.countA;n+=256u)v.x+=ba[n]!=0?1u:0u;
-        for(uint n=lane;n<p.countB;n+=256u)v.y+=bb[n]!=0?1u:0u;
-        for(uint n=lane;n<p.countC;n+=256u)v.z+=fc[n]>0.0f?1u:0u;
-        for(uint n=lane;n<p.countD;n+=256u)v.w+=fd[n]>0.0f?1u:0u;
+        const uint stride=groups.x*256u;
+        for(uint n=index;n<p.countA;n+=stride)v.x+=ba[n]!=0?1u:0u;
+        for(uint n=index;n<p.countB;n+=stride)v.y+=bb[n]!=0?1u:0u;
+        for(uint n=index;n<p.countC;n+=stride)v.z+=fc[n]>0.0f?1u:0u;
+        for(uint n=index;n<p.countD;n+=stride)v.w+=fd[n]>0.0f?1u:0u;
         partial[lane]=v; GroupMemoryBarrierWithGroupSync();
         for(uint offset=128;offset>0;offset>>=1){if(lane<offset)partial[lane]+=partial[lane+offset];GroupMemoryBarrierWithGroupSync();}
-        if(lane==0){Ptr<int64_t,Access.ReadWrite> out=(Ptr<int64_t,Access.ReadWrite>)p.e;out[0]=int64_t(partial[0].x);out[1]=int64_t(partial[0].y);out[2]=int64_t(partial[0].z);out[3]=int64_t(partial[0].w);} return;
+        // The groups add to the low words of the cleared 64-bit counts; a count fits in 32 bits.
+        if(lane==0){Ptr<uint,Access.ReadWrite> out=(Ptr<uint,Access.ReadWrite>)p.e;for(uint n=0;n<4;++n)InterlockedAdd(out[2u*n],partial[0][n]);} return;
     }
     if(operation==3) { if(index<p.count){Ptr<float,Access.ReadWrite> v=(Ptr<float,Access.ReadWrite>)p.a; if(isnan(v[index]))v[index]=0.0f;} return; }
     if(operation==5) {

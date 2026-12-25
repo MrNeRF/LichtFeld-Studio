@@ -40,7 +40,7 @@ namespace {
         std::vector<float> exposure, vignetting, color, crf;
     };
 
-    // Transliteration of the former host-side PPISP::reg_loss_gpu / reg_backward.
+    // Transliteration of the former host-side loss and gradient of PPISP::reg_forward_and_backward.
     Reference reference(const lfs::training::PPISPConfig& c, const std::vector<float>& e,
                         const std::vector<float>& v, const std::vector<float>& col,
                         const std::vector<float>& crf, const std::vector<float>& pinv) {
@@ -162,12 +162,10 @@ namespace {
         }
         const Reference expected = reference(config, e, v, col, crf, pinv);
 
-        const auto loss = host(ppisp.reg_loss_gpu());
+        ppisp.zero_grad();
+        const auto loss = host(ppisp.reg_forward_and_backward());
         ASSERT_EQ(loss.size(), 1u);
         EXPECT_NEAR(loss[0], expected.loss, 1e-5f * std::abs(expected.loss));
-
-        ppisp.zero_grad();
-        ppisp.reg_backward();
         expect_close(host(ppisp.exposure_grad()), expected.exposure, "exposure grad");
         expect_close(host(ppisp.vignetting_grad()), expected.vignetting, "vignetting grad");
         expect_close(host(ppisp.color_grad()), expected.color, "color grad");

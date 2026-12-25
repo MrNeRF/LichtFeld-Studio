@@ -1,0 +1,1132 @@
+// SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef LFS_GSPLAT_PROJECT_SLANGH
+#define LFS_GSPLAT_PROJECT_SLANGH
+// Projection of the splats: the pixels each one can touch, its mip filter, depth and colour.
+//
+// The box around a splat holds every pixel whose ray sees it with at least kGsplatAlphaMin (Footprint3DGS.cuh of the
+// CUDA rasterizer). The rays that do so cross a flat ellipse in camera space, and the box surrounds the image of that
+// ellipse. Rasters skip whole 8x8 quadrants outside the box, so a box that is too small cuts visible parts off.
+// Everything here is 32-bit: many devices have no doubles. Margins cover the rounding, and where the formulas for a
+// tight box do not apply, a larger one is used.
+#include "gsplat_common.slangh"
+
+// The camera block holds two more words for fisheye cameras, behind those of gsplat_camera_store.
+static const uint kCameraReach = 40u, kCameraWidestAngle = 41u, kCameraFold = 42u;
+
+struct GsplatLens {
+    GsplatCamera cam;
+    float2 size;        // of the rendered image or tile
+    float reach2;       // squared distance from the principal point, in focal lengths, that no pixel reaches
+    float widest_angle; // from the optical axis that a pixel can see
+    float fold;         // angle at which a fisheye image starts to turn back
+};
+
+// ---------------------------------------------------------------------------
+// The ellipse
+
+struct GsplatDisc {
+    float3 c0, a, b; // camera space: c0 + a cos(t) + b sin(t)
+    float3 mean;     // the splat's centre and the ball around its visible part
+    float ball;
+    bool inside; // the camera is inside the visible part: every pixel may see it
+};
+
+// The stripe |dot(normal, pixel) - centre| <= width around a long splat, across which its box is much too large.
+struct GsplatStripe {
+    float2 normal;
+    float centre, width; // no stripe when the width is negative
+};
+static const GsplatStripe kNoStripe = {float2(0.0f), 0.0f, -1.0f};
+
+// Unit vector along the shorter axis of an ellipse with the covariance (xx, yy, xy). Any direction gives a valid stripe,
+// this one the narrowest.
+float2 gsplat_minor_axis(const float3 covariance) {
+    const float largest = max(covariance.x, covariance.y);
+    if (!(largest > 1e-30f) || !isfinite(largest))
+        return float2(1.0f, 0.0f);
+    const float half_difference = 0.5f * (covariance.x - covariance.y) / largest, xy = covariance.z / largest;
+    const float along = sqrt(half_difference * half_difference + xy * xy) + abs(half_difference), squared = along * along + xy * xy;
+    if (!(squared > 1e-20f))
+        return float2(1.0f, 0.0f);
+    return (half_difference >= 0.0f ? float2(-xy, along) : float2(-along, xy)) * rsqrt(squared);
+}
+
+float gsplat_max3(const float3 v) { return max(v.x, max(v.y, v.z)); }
+
+// Length without overflow or underflow of the squares, 0 for a vector that is not finite.
+float gsplat_safe_length(const float3 v) {
+    const float m = gsplat_max3(abs(v));
+    if (!(m > 0.0f) || !isfinite(m))
+        return 0.0f;
+    const float3 u = v / m;
+    return m * sqrt(dot(u, u));
+}
+float gsplat_norm2(const float x, const float y) {
+    const float hi = max(abs(x), abs(y)), lo = min(abs(x), abs(y));
+    if (!(hi > 0.0f))
+        return 0.0f;
+    const float r = lo / hi;
+    return hi * sqrt(1.0f + r * r);
+}
+
+// `axes` holds the splat's axes in camera space as rows, `r2` its squared visible radius in standard deviations.
+bool gsplat_disc(const float3 mean, const float3x3 axes, const float3 scale, const float r2, out GsplatDisc d) {
+    d = (GsplatDisc)0;
+    d.mean = d.c0 = mean;
+    if (!(r2 > 0.0f) || !isfinite(r2))
+        return false;
+    // Thickening needles contains the real splat and keeps the ratios of the scales within 1e-3.
+    const float3 s = max(scale, max(1e-3f * gsplat_max3(scale), 1e-12f));
+    const float largest = gsplat_max3(s);
+    d.ball = sqrt(r2) * largest;
+    const float3 local = mul(axes, mean);
+    const float m = gsplat_max3(abs(local));
+    if (!isfinite(m))
+        return false;
+    d.inside = true;
+    if (!(m > 0.0f))
+        return true;
+    const float3 scaled = (local / m) / (s / largest);
+    const float scaled_length = sqrt(dot(scaled, scaled));
+    if (!(scaled_length > 0.0f) || !isfinite(scaled_length))
+        return false;
+    const float ratio = (sqrt(r2) / scaled_length) * (largest / m);
+    const float k = ratio * ratio;
+    if (!(k < 1.0f / 1.001f))
+        return true;
+    d.inside = false;
+    const float rho = sqrt(max(0.0f, r2 * (1.0f - k)));
+    const float3 h = scaled / scaled_length;
+    // Two unit vectors perpendicular to h (Duff et al. 2017).
+    const float sg = h.z >= 0.0f ? 1.0f : -1.0f;
+    const float p = -1.0f / (sg + h.z), o = h.x * h.y * p;
+    const float3 u1 = float3(1.0f + sg * h.x * h.x * p, sg * o, -sg * h.x), u2 = float3(o, sg + h.y * h.y * p, -h.y);
+    d.c0 = mean * (1.0f - k);
+    d.a = mul(rho * s * u1, axes);
+    d.b = mul(rho * s * u2, axes);
+    return all(isfinite(d.c0)) && all(isfinite(d.a)) && all(isfinite(d.b));
+}
+
+// Largest distance of the ellipse from its centre.
+float gsplat_disc_radius(const GsplatDisc d) {
+    const float s = max(gsplat_max3(abs(d.a)), gsplat_max3(abs(d.b)));
+    if (!(s > 0.0f) || !isfinite(s))
+        return 0.0f;
+    const float3 a = d.a / s, b = d.b / s;
+    const float aa = dot(a, a), bb = dot(b, b), ab = dot(a, b), diff = 0.5f * (aa - bb);
+    return s * sqrt(max(0.5f * (aa + bb) + sqrt(max(0.0f, diff * diff + ab * ab)), 0.0f));
+}
+
+// Whether the ray along `dir` from the camera crosses the ellipse.
+bool gsplat_disc_contains(const GsplatDisc d, const float3 dir) {
+    if (d.inside)
+        return true;
+    const float la = gsplat_safe_length(d.a), lb = gsplat_safe_length(d.b);
+    if (!(la > 0.0f) || !(lb > 0.0f))
+        return false;
+    const float3 a = d.a / la, b = d.b / lb, n = cross(a, b);
+    const float n_len = gsplat_safe_length(n);
+    if (!(n_len > 1e-12f))
+        return false;
+    const float3 normal = n / n_len;
+    const float num = dot(d.c0, normal), den = dot(dir, normal);
+    if (den == 0.0f || num == 0.0f || (num > 0.0f) != (den > 0.0f))
+        return false;
+    const float t = num / den;
+    if (!(t > 0.0f) || !isfinite(t))
+        return false;
+    const float3 p = dir * t - d.c0;
+    const float u = (dot(cross(p, b), normal) / n_len) / la, v = (dot(cross(a, p), normal) / n_len) / lb;
+    return isfinite(u) && isfinite(v) && u * u + v * v <= 1.0f + 1e-5f;
+}
+
+// Whether the camera all but touches the area of the ellipse.
+bool gsplat_disc_near_camera(const GsplatDisc d) {
+    const float la = gsplat_safe_length(d.a), lb = gsplat_safe_length(d.b);
+    if (!(la > 0.0f) || !(lb > 0.0f))
+        return false;
+    // The axes are the images of two perpendicular unit vectors, but need not be perpendicular themselves.
+    const float3 a = d.a / la, b = d.b / lb, n = cross(a, b);
+    const float n2 = dot(n, n);
+    if (!(n2 > 1e-12f))
+        return false;
+    const float height = dot(d.c0, n);
+    const float u = dot(cross(b, d.c0), n) / (n2 * la), v = dot(cross(d.c0, a), n) / (n2 * lb);
+    return height * height <= 1e-8f * n2 && u * u + v * v <= 1.001f;
+}
+
+// Points at 45 degree steps of the ellipse, and what fits an ellipse through the images of these points.
+static const float kEighthCos[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+float gsplat_eighth_cos(const uint k) { return kEighthCos[k & 7u]; }
+float gsplat_eighth_sin(const uint k) { return kEighthCos[(k + 6u) & 7u]; }
+float3 gsplat_rim(const GsplatDisc d, const uint k, const float radius) {
+    return d.c0 + radius * (gsplat_eighth_cos(k) * d.a + gsplat_eighth_sin(k) * d.b);
+}
+// Polygons around the ellipse are this much larger: 1 / cos(pi / corners).
+static const float kOctagonInflate = 1.0823922f, kHexadecagonInflate = 1.0195912f, kWideInflate = 1.0048386f;
+static const uint kWideCorners = 32u;
+// A direction turned by one corner. Repeated steps are exact to a few units in the last place, which cos() need not be.
+float2 gsplat_turn(const float2 direction, const float2 step) {
+    return float2(direction.x * step.x - direction.y * step.y, direction.x * step.y + direction.y * step.x);
+}
+static const float2 kWideStep = float2(0.98078528f, 0.19509032f), kHexadecagonStep = float2(0.92387953f, 0.38268343f);
+float3 gsplat_corner(const GsplatDisc d, const float2 direction, const float radius) {
+    return d.c0 + radius * (direction.x * d.a + direction.y * d.b);
+}
+
+// The box around an ellipse fitted to eight image points, which `pad` widens by twice the largest misfit. False when it
+// spans more than `limit`.
+bool gsplat_fitted_box(const float2 points[8], const float2 margin, const float2 limit, out float4 box, out GsplatStripe stripe) {
+    float2 mid = float2(0.0f), a = float2(0.0f), b = float2(0.0f);
+    [unroll] for (uint k = 0; k < 8u; ++k) {
+        mid += 0.125f * points[k];
+        a += 0.25f * gsplat_eighth_cos(k) * points[k];
+        b += 0.25f * gsplat_eighth_sin(k) * points[k];
+    }
+    float2 misfit = float2(0.0f);
+    [unroll] for (uint k = 0; k < 8u; ++k)
+        misfit = max(misfit, abs(points[k] - mid - gsplat_eighth_cos(k) * a - gsplat_eighth_sin(k) * b));
+    const float2 pad = 2.0f * misfit + margin, reach = sqrt(max(a * a + b * b, 0.0f)) + pad;
+    box = float4(mid - reach, mid + reach);
+    stripe.normal = gsplat_minor_axis(float3(a.x * a.x + b.x * b.x, a.y * a.y + b.y * b.y, a.x * a.y + b.x * b.y));
+    stripe.centre = dot(stripe.normal, mid);
+    stripe.width = length(float2(dot(stripe.normal, a), dot(stripe.normal, b))) + dot(abs(stripe.normal), pad);
+    return all(2.0f * reach <= limit) && all(isfinite(box));
+}
+
+// ---------------------------------------------------------------------------
+// Pinhole
+
+// The image of an ellipse whose depth varies by less than its centre's: with everything divided by the centre's depth, it
+// is an ellipse with known half-widths.
+struct GsplatImageEllipse {
+    float2 centre, axis_a, axis_b, slope, rounding;
+    // xx, yy, xy of the matrix whose quadratic form is the squared half-width along a direction.
+    float3 covariance() {
+        const float2 crossed = axis_b * slope.x - axis_a * slope.y;
+        return float3(max(axis_a * axis_a + axis_b * axis_b - crossed * crossed, 0.0f), axis_a.x * axis_a.y + axis_b.x * axis_b.y - crossed.x * crossed.y);
+    }
+    float half_width(const float2 along) {
+        const float a = dot(along, axis_a), b = dot(along, axis_b), c = b * slope.x - a * slope.y;
+        return sqrt(max(a * a + b * b - c * c, 0.0f));
+    }
+};
+bool gsplat_image_ellipse(const GsplatDisc d, const float2 focal, const float2 principal, out GsplatImageEllipse e) {
+    e = (GsplatImageEllipse)0;
+    if (!(d.c0.z > 1e-18f && d.c0.z < 1e18f))
+        return false;
+    const float inv_z = 1.0f / d.c0.z;
+    e.slope = float2(d.a.z, d.b.z) * inv_z;
+    const float spread = dot(e.slope, e.slope);
+    if (!(spread <= 0.75f))
+        return false;
+    const float2 scale = focal / (1.0f - spread);
+    const float2 c = d.c0.xy * inv_z, a = d.a.xy * inv_z, b = d.b.xy * inv_z;
+    e.axis_a = scale * (c * e.slope.x - a);
+    e.axis_b = scale * (c * e.slope.y - b);
+    e.centre = focal * c + (e.axis_a * e.slope.x + e.axis_b * e.slope.y) + principal;
+    e.rounding = 1e-5f * (abs(e.axis_a) + abs(e.axis_b) + abs(scale) * (abs(a) + abs(b)));
+    return true;
+}
+
+// The margins cover the rounding of the pixels' rays too.
+bool gsplat_pinhole_ellipse_box(const GsplatDisc d, const float2 focal, const float2 principal, out float4 box, out GsplatStripe stripe) {
+    box = float4(0.0f);
+    stripe = kNoStripe;
+    GsplatImageEllipse e;
+    if (!gsplat_image_ellipse(d, focal, principal, e))
+        return false;
+    const float2 pad = max(2e-3f, 1.5e-5f * (abs(focal) + abs(principal) + abs(e.centre))) + e.rounding;
+    const float3 covariance = e.covariance();
+    const float2 reach = sqrt(covariance.xy) + pad;
+    box = float4(e.centre - reach, e.centre + reach);
+    stripe.normal = gsplat_minor_axis(covariance);
+    stripe.centre = dot(stripe.normal, e.centre);
+    stripe.width = e.half_width(stripe.normal) + dot(abs(stripe.normal), pad);
+    return all(abs(box) < 1e9f);
+}
+
+// For an ellipse that comes close to the camera plane or crosses it: the octagon around it, clipped to the view. The corners
+// of what is left are the ends of the octagon's clipped edges and the corners of the view that lie in it. Keeping a polygon
+// instead would need an array, for which the driver sets memory aside for every thread the device can run.
+bool gsplat_clipped_box(const GsplatDisc d, const float2 focal, const float2 principal, const float2 size, inout float4 box) {
+    const float largest = gsplat_max3(abs(d.c0)) + kOctagonInflate * (gsplat_max3(abs(d.a)) + gsplat_max3(abs(d.b)));
+    if (!(largest > 0.0f) || !isfinite(largest))
+        return true;
+    GsplatDisc wide = d;
+    wide.c0 /= largest;
+    wide.a *= kOctagonInflate / largest;
+    wide.b *= kOctagonInflate / largest;
+    if (gsplat_disc_near_camera(wide))
+        return true;
+    const float2 e0 = -principal / focal, e1 = (size - principal) / focal, lo = min(e0, e1), hi = max(e0, e1);
+    const float2 margin = 1e-5f * (1.0f + max(abs(lo), abs(hi)));
+    float2 low = float2(1e30f), high = float2(-1e30f), direction = float2(1.0f, 0.0f);
+    float3 start = gsplat_corner(wide, direction, 1.0f);
+    [loop] for (uint k = 1; k <= 8u; ++k) {
+        direction = k == 8u ? float2(1.0f, 0.0f) : gsplat_turn(direction, float2(0.70710678f, 0.70710678f));
+        const float3 end = gsplat_corner(wide, direction, 1.0f);
+        // Distances from the four sides of the view, negative outside. The camera plane is the fifth.
+        const float4 sides0 = float4(start.xy - lo * start.z, hi * start.z - start.xy) + margin.xyxy;
+        const float4 sides1 = float4(end.xy - lo * end.z, hi * end.z - end.xy) + margin.xyxy;
+        const float4 cuts = clamp(sides0 / (sides0 - sides1), 0.0f, 1.0f);
+        const float cut = clamp(start.z / (start.z - end.z), 0.0f, 1.0f);
+        float first = start.z < 0.0f ? cut : 0.0f, last = end.z < 0.0f ? cut : 1.0f;
+        bool outside = start.z < 0.0f && end.z < 0.0f;
+        [unroll] for (uint i = 0; i < 4u; ++i) {
+            outside = outside || (sides0[i] < 0.0f && sides1[i] < 0.0f);
+            first = sides0[i] < 0.0f ? max(first, cuts[i]) : first;
+            last = sides1[i] < 0.0f ? min(last, cuts[i]) : last;
+        }
+        if (!outside && first <= last + 1e-5f) {
+            const float3 p0 = lerp(start, end, first), p1 = lerp(start, end, last);
+            if (!(min(p0.z, p1.z) > 1e-7f))
+                return true; // it reaches the camera: any pixel may see it
+            const float2 q0 = p0.xy / p0.z, q1 = p1.xy / p1.z;
+            low = min(low, min(q0, q1));
+            high = max(high, max(q0, q1));
+        }
+        start = end;
+    }
+    [loop] for (uint k = 0; k < 4u; ++k) {
+        const float2 corner = float2((k & 1u) != 0u ? hi.x : lo.x, (k & 2u) != 0u ? hi.y : lo.y);
+        if (gsplat_disc_contains(wide, float3(corner, 1.0f))) {
+            low = min(low, corner);
+            high = max(high, corner);
+        }
+    }
+    if (!all(low <= high))
+        return false;
+    const float2 p0 = focal * low + principal, p1 = focal * high + principal;
+    if (all(isfinite(p0)) && all(isfinite(p1)))
+        box = float4(min(p0, p1) - 1e-2f, max(p0, p1) + 1e-2f);
+    return true;
+}
+
+// The bounds functions return false for a splat no pixel sees and leave `box`, the whole image, and `stripe` as they are
+// when they cannot say more.
+bool gsplat_pinhole_bounds(const GsplatDisc d, const GsplatLens lens, inout float4 box, inout GsplatStripe stripe) {
+    if (!(d.c0.z + gsplat_norm2(d.a.z, d.b.z) > 0.0f))
+        return false;
+    float4 tight;
+    GsplatStripe narrow;
+    if (gsplat_pinhole_ellipse_box(d, lens.cam.focal, lens.cam.principal, tight, narrow)) {
+        box = tight;
+        stripe = narrow;
+        return true;
+    }
+    return gsplat_clipped_box(d, lens.cam.focal, lens.cam.principal, lens.size, box);
+}
+
+// ---------------------------------------------------------------------------
+// Pinhole with distortion. Rays are (u, v, 1), distortion maps (u, v) to q, and s stands for u^2 + v^2.
+
+// Range of 1 + c.x s + c.y s^2 + c.z s^3 and of its derivative for s in [lo, hi].
+float2 gsplat_polynomial_range(const float3 c, const float lo, const float hi) {
+    const float3 at_lo = c * float3(lo, lo * lo, lo * lo * lo), at_hi = c * float3(hi, hi * hi, hi * hi * hi);
+    return 1.0f + float2(dot(min(at_lo, at_hi), float3(1.0f)), dot(max(at_lo, at_hi), float3(1.0f)));
+}
+float2 gsplat_derivative_range(const float3 c, const float lo, const float hi) {
+    const float2 at_lo = float2(2.0f * c.y * lo, 3.0f * c.z * lo * lo), at_hi = float2(2.0f * c.y * hi, 3.0f * c.z * hi * hi);
+    return c.x + float2(dot(min(at_lo, at_hi), float2(1.0f)), dot(max(at_lo, at_hi), float2(1.0f)));
+}
+float2 gsplat_interval_product(const float2 a, const float2 b) {
+    const float4 products = float4(a.x * b.x, a.x * b.y, a.y * b.x, a.y * b.y);
+    return float2(min(min(products.x, products.y), min(products.z, products.w)), max(max(products.x, products.y), max(products.z, products.w)));
+}
+float3 gsplat_numerator(const GsplatCamera cam) { return float3(cam.radial[0], cam.radial[1], cam.radial[2]); }
+float3 gsplat_denominator(const GsplatCamera cam) { return float3(cam.radial[3], cam.radial[4], cam.radial[5]); }
+bool gsplat_is_range(const float lo, const float hi) { return isfinite(lo) && isfinite(hi * hi * hi) && lo >= 0.0f && hi >= lo; }
+// Largest tangential and prism displacement up to s = hi.
+float2 gsplat_largest_shift(const GsplatCamera cam, const float hi) {
+    const float2 p = float2(abs(cam.tangential[0]), abs(cam.tangential[1]));
+    return float2((p.x + 3.0f * p.y + abs(cam.prism[0])) * hi + abs(cam.prism[1]) * hi * hi,
+                  (3.0f * p.x + p.y + abs(cam.prism[2])) * hi + abs(cam.prism[3]) * hi * hi);
+}
+
+// Whether the distortion is one to one wherever s is in [lo, hi]. The outline of a region then maps to the outline of its
+// image.
+bool gsplat_fold_free(const GsplatCamera cam, const float lo, const float hi) {
+    if (!gsplat_is_range(lo, hi))
+        return false;
+    const float2 num = gsplat_polynomial_range(gsplat_numerator(cam), lo, hi), den = gsplat_polynomial_range(gsplat_denominator(cam), lo, hi);
+    const float2 dnum = gsplat_derivative_range(gsplat_numerator(cam), lo, hi), dden = gsplat_derivative_range(gsplat_denominator(cam), lo, hi);
+    if (!all(isfinite(num)) || !all(isfinite(den)) || !all(isfinite(dnum)) || !all(isfinite(dden)) || !(den.x > 1e-6f) || !(num.x > 1e-6f))
+        return false;
+    // The radial part stretches by num / den across the radius and by `along` / den^2 along it.
+    const float across = num.x / den.y;
+    const float change = gsplat_interval_product(dnum, den).x - gsplat_interval_product(num, dden).y;
+    const float along = num.x * den.x + 2.0f * (change >= 0.0f ? lo : hi) * change;
+    if (!(along > 0.0f) || !isfinite(along))
+        return false;
+    // Largest stretch of the tangential and prism parts.
+    const float2 p = float2(abs(cam.tangential[0]), abs(cam.tangential[1]));
+    const float r = sqrt(hi), r3 = r * hi;
+    const float2 linear = float2(abs(cam.prism[0]), abs(cam.prism[2])) * (2.0f * r), cubic = float2(abs(cam.prism[1]), abs(cam.prism[3])) * (4.0f * r3);
+    const float4 parts = float4((2.0f * p.x + 6.0f * p.y) * r + linear.x + cubic.x, (2.0f * p.x + 2.0f * p.y) * r + linear.x + cubic.x,
+                                (2.0f * p.x + 2.0f * p.y) * r + linear.y + cubic.y, (6.0f * p.x + 2.0f * p.y) * r + linear.y + cubic.y);
+    const float shift = sqrt(dot(parts, parts));
+    return isfinite(shift) && across > shift + 1e-4f && along / (den.y * den.y) > shift + 1e-4f;
+}
+
+// Range (lo, hi) of q for (u, v) in `rect` with s in [lo, hi].
+bool gsplat_distorted_range(const GsplatCamera cam, const float4 rect, const float lo, const float hi, out float4 range) {
+    range = float4(0.0f);
+    if (!gsplat_is_range(lo, hi))
+        return false;
+    const float2 num = gsplat_polynomial_range(gsplat_numerator(cam), lo, hi), den = gsplat_polynomial_range(gsplat_denominator(cam), lo, hi);
+    if (!all(isfinite(num)) || !all(isfinite(den)) || !(den.x > 1e-6f))
+        return false;
+    // Rays exist only where the radial factor is positive.
+    const float2 factor = float2(max(0.0f, num.x >= 0.0f ? num.x / den.y : num.x / den.x), max(0.0f, num.y >= 0.0f ? num.y / den.x : num.y / den.y));
+    const float2 shift = gsplat_largest_shift(cam, hi);
+    const float2 x = gsplat_interval_product(factor, rect.xz), y = gsplat_interval_product(factor, rect.yw);
+    range = float4(x.x - shift.x, y.x - shift.y, x.y + shift.x, y.y + shift.y);
+    return all(isfinite(range));
+}
+
+// Whether no pixel sees a ray with s in [lo, hi].
+bool gsplat_distortion_excludes(const GsplatCamera cam, const float lo, const float hi, const float reach2) {
+    if (!gsplat_is_range(lo, hi))
+        return false;
+    const float2 num = gsplat_polynomial_range(gsplat_numerator(cam), lo, hi), den = gsplat_polynomial_range(gsplat_denominator(cam), lo, hi);
+    if (!all(isfinite(num)) || !all(isfinite(den)))
+        return false;
+    if ((num.y <= 0.0f && den.x > 0.0f) || (num.x > 0.0f && den.y <= 0.0f))
+        return true;
+    if (!(num.x > 0.0f && den.x > 0.0f))
+        return false;
+    const float2 shift = gsplat_largest_shift(cam, hi);
+    const float moved = gsplat_norm2(shift.x, shift.y);
+    return isfinite(moved) && sqrt(lo) * (num.x / den.y) - moved > sqrt(reach2) + 1e-4f;
+}
+
+float4 gsplat_focal_box(const GsplatCamera cam, const float4 range) {
+    const float2 p0 = cam.focal * range.xy, p1 = cam.focal * range.zw;
+    const float pad = max(0.05f, 2e-5f * max(abs(cam.focal.x), abs(cam.focal.y)));
+    return float4(min(p0, p1) + cam.principal - pad, max(p0, p1) + cam.principal + pad);
+}
+
+// Distorts one point. False when its image is not that of a ray near the view, or close to where the distortion folds.
+// `error` bounds how far rounding moves q.
+bool gsplat_distort(const GsplatCamera cam, const float2 uv, const float reach2, out float2 q, out float2 error) {
+    const float s = dot(uv, uv);
+    const float3 num_c = gsplat_numerator(cam), den_c = gsplat_denominator(cam), powers = float3(s, s * s, s * s * s);
+    const float num = 1.0f + dot(num_c, powers), den = 1.0f + dot(den_c, powers), factor = num / den;
+    q = error = float2(0.0f);
+    if (!(factor > 0.0f) || !isfinite(factor))
+        return false;
+    const float3 slopes = float3(1.0f, 2.0f * s, 3.0f * s * s);
+    const float dfactor = (dot(num_c, slopes) * den - num * dot(den_c, slopes)) / (den * den);
+    const float p0 = cam.tangential[0], p1 = cam.tangential[1], u = uv.x, v = uv.y;
+    const float2 bend = float2(cam.prism[0] + 2.0f * cam.prism[1] * s, cam.prism[2] + 2.0f * cam.prism[3] * s);
+    const float2 column0 = float2(2.0f * p0 * v + 6.0f * p1 * u, 2.0f * p0 * u + 2.0f * p1 * v) + 2.0f * u * bend;
+    const float2 column1 = float2(2.0f * p0 * u + 2.0f * p1 * v, 6.0f * p0 * v + 2.0f * p1 * u) + 2.0f * v * bend;
+    const float2 du = float2(factor + 2.0f * u * u * dfactor, 2.0f * u * v * dfactor) + column0;
+    const float2 dv = float2(2.0f * u * v * dfactor, factor + 2.0f * v * v * dfactor) + column1;
+    if (!(du.x * dv.y - du.y * dv.x > 0.1f))
+        return false;
+    const float a1 = 2.0f * u * v, a2 = s + 2.0f * u * u, a3 = s + 2.0f * v * v;
+    const float2 shift = float2(p0 * a1 + p1 * a2 + s * (cam.prism[0] + s * cam.prism[1]), p0 * a3 + p1 * a1 + s * (cam.prism[2] + s * cam.prism[3]));
+    const float2 shift_size = float2(abs(p0 * a1) + abs(p1 * a2) + s * (abs(cam.prism[0]) + s * abs(cam.prism[1])),
+                                     abs(p0 * a3) + abs(p1 * a1) + s * (abs(cam.prism[2]) + s * abs(cam.prism[3])));
+    const float factor_error = 8e-7f * (1.0f + dot(abs(num_c), powers) + factor * (1.0f + dot(abs(den_c), powers))) / abs(den);
+    // Twice what the pixels' rays need, as this function rounds like them.
+    error = 2.0f * ((abs(du) + abs(dv)) * (2e-7f * max(1.0f, sqrt(s))) + factor_error * abs(uv) + 8e-7f * shift_size);
+    q = factor * uv + shift;
+    return all(isfinite(error)) && dot(q, q) <= reach2;
+}
+
+// The ellipse in (u, v) = (x, y) / z, which the distortion bends afterwards.
+struct GsplatBentEllipse {
+    GsplatDisc disc;
+    bool simple; // centre + cos(t) major + sin(t) minor. Otherwise its depth varies too much for that.
+    float2 centre, major, minor;
+    float2 at(const float2 direction, const float radius) {
+        if (simple)
+            return centre + radius * (direction.x * major + direction.y * minor);
+        const float3 corner = gsplat_corner(disc, direction, radius);
+        return corner.xy / corner.z;
+    }
+};
+
+bool gsplat_distorted_bounds(const GsplatDisc d, const GsplatLens lens, inout float4 box, inout GsplatStripe stripe) {
+    const float spread = gsplat_norm2(d.a.z, d.b.z);
+    if (!(d.c0.z + spread > 0.0f))
+        return false;
+    // Close to the camera plane (u, v) grows without limit, and the distortion may map it anywhere.
+    if (!(d.c0.z - kWideInflate * spread > 2e-3f * d.c0.z))
+        return true;
+    const GsplatCamera cam = lens.cam;
+    GsplatBentEllipse outline = (GsplatBentEllipse)0;
+    outline.disc = d;
+    float4 rect = float4(0.0f);
+    float closest = 0.0f, farthest = 0.0f;
+    bool big = true;
+    GsplatImageEllipse e;
+    outline.simple = gsplat_image_ellipse(d, float2(1.0f), float2(0.0f), e);
+    if (outline.simple) {
+        const float3 covariance = e.covariance();
+        const float2 n = gsplat_minor_axis(covariance), along = float2(n.y, -n.x);
+        const float widest = e.half_width(along), radius = kWideInflate * widest;
+        outline.centre = e.centre;
+        outline.major = widest * along;
+        outline.minor = e.half_width(n) * n;
+        const float2 reach = kWideInflate * sqrt(covariance.xy) + 1e-6f * max(1.0f, length(e.centre));
+        rect = float4(e.centre - reach, e.centre + reach);
+        closest = max(0.0f, length(e.centre) - radius);
+        farthest = length(e.centre) + radius;
+        big = !(widest <= 0.15f) || gsplat_disc_radius(d) > 0.25f * gsplat_safe_length(d.c0);
+    }
+    if (big) {
+        // The polygon around the ellipse stays a polygon in (u, v).
+        float2 direction = float2(1.0f, 0.0f);
+        float2 previous = outline.at(direction, kWideInflate);
+        rect = float4(previous, previous);
+        float near2 = dot(previous, previous), far2 = near2;
+        [loop] for (uint k = 1; k <= kWideCorners; ++k) {
+            direction = k == kWideCorners ? float2(1.0f, 0.0f) : gsplat_turn(direction, kWideStep);
+            const float2 current = outline.at(direction, kWideInflate), edge = current - previous;
+            const float t = clamp(-dot(previous, edge) / max(dot(edge, edge), 1e-30f), 0.0f, 1.0f);
+            const float2 closest_point = previous + t * edge;
+            near2 = min(near2, dot(closest_point, closest_point));
+            far2 = max(far2, dot(current, current));
+            rect = float4(min(rect.xy, current), max(rect.zw, current));
+            previous = current;
+        }
+        rect += float4(-1e-6f, -1e-6f, 1e-6f, 1e-6f) * max(1.0f, sqrt(far2));
+        closest = gsplat_disc_contains(d, float3(0.0f, 0.0f, 1.0f)) || (all(rect.xy <= 0.0f) && all(rect.zw >= 0.0f)) ? 0.0f : sqrt(near2);
+        farthest = sqrt(far2);
+    }
+    const float lo = closest * closest * (1.0f - 1e-4f), hi = farthest * farthest * (1.0f + 1e-4f);
+    if (gsplat_distortion_excludes(cam, lo, hi, lens.reach2))
+        return false;
+    if (!gsplat_fold_free(cam, lo, hi)) {
+        float4 range;
+        if (gsplat_distorted_range(cam, rect, lo, hi, range)) {
+            const float4 whole = gsplat_focal_box(cam, range);
+            if (all(isfinite(whole)))
+                box = whole;
+        }
+        return true;
+    }
+
+    if (!big) {
+        float2 points[8], error = float2(0.0f);
+        bool fits = true;
+        [unroll] for (uint k = 0; k < 8u; ++k) {
+            float2 q, q_error;
+            fits = gsplat_distort(cam, outline.at(float2(gsplat_eighth_cos(k), gsplat_eighth_sin(k)), 1.0f), lens.reach2, q, q_error) && fits;
+            error = max(error, q_error);
+            points[k] = cam.focal * q + cam.principal;
+        }
+        const float pad = max(0.05f, 2e-5f * max(abs(cam.focal.x), abs(cam.focal.y)));
+        float4 tight;
+        GsplatStripe narrow;
+        if (gsplat_fitted_box(points, pad + abs(cam.focal) * error, 0.5f * abs(cam.focal), tight, narrow) && fits) {
+            box = tight;
+            stripe = narrow;
+            return true;
+        }
+    }
+    // The outline of the polygon, edge by edge.
+    float2 direction = float2(1.0f, 0.0f);
+    float2 previous = outline.at(direction, kWideInflate);
+    float4 range = float4(1e30f, 1e30f, -1e30f, -1e30f);
+    [loop] for (uint k = 1; k <= kWideCorners; ++k) {
+        direction = k == kWideCorners ? float2(1.0f, 0.0f) : gsplat_turn(direction, kWideStep);
+        const float2 current = outline.at(direction, kWideInflate), edge = current - previous;
+        const float slack = 1e-6f * max(1.0f, max(length(previous), length(current)));
+        const float t = clamp(-dot(previous, edge) / max(dot(edge, edge), 1e-30f), 0.0f, 1.0f);
+        const float2 closest_point = previous + t * edge;
+        float4 part;
+        if (!gsplat_distorted_range(cam, float4(min(previous, current) - slack, max(previous, current) + slack),
+                                    dot(closest_point, closest_point) * (1.0f - 1e-5f), max(dot(previous, previous), dot(current, current)) * (1.0f + 1e-5f), part))
+            return true;
+        range = float4(min(range.xy, part.xy), max(range.zw, part.zw));
+        previous = current;
+    }
+    const float4 whole = gsplat_focal_box(cam, range);
+    if (all(isfinite(whole)))
+        box = whole;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Fisheye, with or without a thin prism. theta is the angle from the optical axis.
+
+float gsplat_theta(const float3 p) { return atan2(gsplat_norm2(p.x, p.y), p.z); }
+// Rotating a ray into the world rounds its direction by up to this angle.
+static const float kRayRotation = 4e-6f;
+
+// Largest displacement of the prism up to `theta`.
+float2 gsplat_prism_shift(const GsplatCamera cam, const float theta, const bool prism) {
+    if (!prism)
+        return float2(0.0f);
+    return float2(abs(cam.prism[0]) + 3.0f * abs(cam.prism[1]) + abs(cam.prism[2]), 3.0f * abs(cam.prism[0]) + abs(cam.prism[1]) + abs(cam.prism[3])) * (theta * theta);
+}
+
+// The widest angle a pixel can see, rounded up. The lens is one to one up to max_angle.
+float gsplat_widest_angle(const GsplatCamera cam, const float corner, const bool prism) {
+    const float2 shift = gsplat_prism_shift(cam, cam.max_angle, prism);
+    const float radius = corner + 1e-4f + gsplat_norm2(shift.x, shift.y);
+    const float limit = cam.max_angle * (1.0f + 1.2e-7f);
+    const float widest = gsplat_fisheye_forward(cam, limit);
+    if (!isfinite(widest) || widest <= radius)
+        return limit;
+    float lo = 0.0f, hi = limit;
+    [loop] for (uint i = 0; i < 14u; ++i) {
+        const float mid = 0.5f * (lo + hi);
+        if (gsplat_fisheye_forward(cam, mid) <= radius)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return hi;
+}
+
+// Smallest angle of any point of the splat, from the two balls that hold it and its ellipse.
+float gsplat_closest_theta(const GsplatDisc d, const float radius, const float dist) {
+    float closest = 0.0f;
+    const float mean_dist = gsplat_safe_length(d.mean);
+    if (d.ball < mean_dist)
+        closest = max(closest, gsplat_theta(d.mean) - asin(min(d.ball / mean_dist, 1.0f)));
+    if (radius < dist)
+        closest = max(closest, gsplat_theta(d.c0) - asin(min(radius / dist, 1.0f)));
+    return closest;
+}
+
+// Whether the whole ellipse lies behind the camera at angles beyond `limit`. The cone there is convex, so the corners of
+// a polygon around the ellipse decide.
+bool gsplat_behind_cone(const GsplatDisc d, const float limit) {
+    if (!(limit > 0.5f * kGsplatPi + 1e-4f))
+        return false;
+    float2 direction = float2(1.0f, 0.0f);
+    [loop] for (uint k = 0; k < 16u; ++k) {
+        const float3 p = gsplat_corner(d, direction, kHexadecagonInflate);
+        if (!(p.z < 0.0f) || !(gsplat_theta(p) > limit + 1e-5f))
+            return false;
+        direction = gsplat_turn(direction, kHexadecagonStep);
+    }
+    return true;
+}
+
+// Adds the ring sector of radii [r_lo, r_hi] around azimuth `phi`.
+void gsplat_add_sector(const float r_lo, const float r_hi, const float phi, const float half_width, inout float4 range) {
+    const float phi_lo = phi - half_width, phi_hi = phi + half_width;
+    const int first = int(ceil(phi_lo / (0.5f * kGsplatPi))), last = int(floor(phi_hi / (0.5f * kGsplatPi)));
+    [loop] for (int k = -2; k <= 4; ++k) { // both sides, then the axes between them
+        const int quarter = first + k;
+        if (k >= 0 && quarter > last)
+            break;
+        const float angle = k == -2 ? phi_lo : k == -1 ? phi_hi : float(quarter) * (0.5f * kGsplatPi);
+        const float2 dir = float2(cos(angle), sin(angle));
+        range = float4(min(range.xy, min(dir * r_lo, dir * r_hi)), max(range.zw, max(dir * r_lo, dir * r_hi)));
+    }
+}
+
+// Where the angle from the optical axis turns around on the segment from a to b, or -1.
+float gsplat_theta_turn(const float3 from, const float3 to) {
+    const float m = max(gsplat_max3(abs(from)), gsplat_max3(abs(to)));
+    if (!(m > 0.0f) || !isfinite(m))
+        return -1.0f;
+    const float3 a = from / m, e = (to - from) / m;
+    const float aa = dot(a, a), ae = dot(a, e), ee = dot(e, e);
+    const float num = a.z * ae - e.z * aa, den = e.z * ae - a.z * ee;
+    if (abs(den) <= 1e-12f * max(aa, max(ee, 1e-12f)))
+        return -1.0f;
+    const float t = num / den;
+    return isfinite(t) && t > 0.0f && t < 1.0f ? t : -1.0f;
+}
+
+struct GsplatOutline {
+    float4 range; // of q
+    float widest; // visible angle
+    bool seen, failed;
+};
+
+// Adds everything between the segment from a to b and its neighbourhood of the optical axis.
+void gsplat_add_segment(const GsplatLens lens, const float3 a, const float3 b, inout GsplatOutline outline) {
+    const GsplatCamera cam = lens.cam;
+    const float3 e = b - a;
+    const float along = dot(e.xy, e.xy);
+    const float3 closest = a + (along > 1e-30f ? clamp(-dot(a.xy, e.xy) / along, 0.0f, 1.0f) : 0.0f) * e;
+    const float axis_distance = gsplat_norm2(closest.x, closest.y);
+    const float rotation = kRayRotation * max(gsplat_safe_length(a), gsplat_safe_length(b));
+    if (axis_distance <= max(1e-5f * max(abs(closest.z), 1e-6f), rotation)) {
+        // It crosses the axis: a sector from the centre to either end.
+        if (!(closest.z > 0.0f)) {
+            outline.failed = true;
+            return;
+        }
+        outline.seen = true;
+        [unroll] for (uint i = 0; i < 2u; ++i) {
+            const float3 end = i == 0u ? a : b;
+            const float xy = gsplat_norm2(end.x, end.y), end_rotation = kRayRotation * gsplat_safe_length(end);
+            const float theta = min(lens.widest_angle, atan2(xy, end.z) + 1e-5f), r = max(0.0f, gsplat_fisheye_forward(cam, theta));
+            outline.widest = max(outline.widest, theta);
+            if (!isfinite(r)) {
+                outline.failed = true;
+                return;
+            }
+            if (xy > max(end_rotation, 1e-20f))
+                gsplat_add_sector(0.0f, r, atan2(end.y, end.x), min(kGsplatPi, asin(min(end_rotation / xy, 1.0f)) + 1e-5f), outline.range);
+            else
+                outline.range = float4(min(outline.range.xy, -r), max(outline.range.zw, r));
+        }
+        return;
+    }
+    const float theta_a = gsplat_theta(a), theta_b = gsplat_theta(b), turn = gsplat_theta_turn(a, b);
+    float lo = min(theta_a, theta_b), hi = max(theta_a, theta_b);
+    if (turn > 0.0f) {
+        const float theta = gsplat_theta(a + turn * e);
+        lo = min(lo, theta);
+        hi = max(hi, theta);
+    }
+    lo = max(0.0f, lo - 1e-5f);
+    hi = min(kGsplatPi, hi + 1e-5f);
+    if (lo <= lens.widest_angle + 1e-5f)
+        outline.seen = true;
+    lo = min(lo, lens.widest_angle);
+    hi = min(hi, lens.widest_angle);
+    outline.widest = max(outline.widest, hi);
+    const float r_lo = max(0.0f, gsplat_fisheye_forward(cam, lo)), r_hi = max(r_lo, gsplat_fisheye_forward(cam, hi));
+    if (!isfinite(r_lo) || !isfinite(r_hi)) {
+        outline.failed = true;
+        return;
+    }
+    const float phi = atan2(a.y, a.x);
+    float turned = atan2(b.y, b.x) - phi;
+    turned += turned > kGsplatPi ? -2.0f * kGsplatPi : turned < -kGsplatPi ? 2.0f * kGsplatPi : 0.0f;
+    if (abs(turned) > kGsplatPi - 1e-3f) // opposite sides: the cross product knows the way around
+        turned = a.x * b.y - a.y * b.x >= 0.0f ? abs(turned) : -abs(turned);
+    const float half_width = min(kGsplatPi, 0.5f * abs(turned) + 1e-5f + asin(min(rotation / axis_distance, 1.0f)));
+    gsplat_add_sector(r_lo, r_hi, phi + 0.5f * turned, half_width, outline.range);
+}
+// In steps of at most 0.12 rad around the axis, which keeps the sectors of long needles thin.
+void gsplat_add_segments(const GsplatLens lens, const float3 a, const float3 b, inout GsplatOutline outline) {
+    float turned = abs(atan2(b.y, b.x) - atan2(a.y, a.x));
+    if (turned > kGsplatPi)
+        turned = 2.0f * kGsplatPi - turned;
+    const uint parts = turned > 0.12f ? min(8u, uint(ceil(turned / 0.12f))) : 1u;
+    float3 from = a;
+    [loop] for (uint i = 1; i <= parts && !outline.failed; ++i) {
+        const float3 to = i == parts ? b : a + (float(i) / float(parts)) * (b - a);
+        gsplat_add_segment(lens, from, to, outline);
+        from = to;
+    }
+}
+
+// The outline of the polygon around the ellipse, for splats that are large, wide off the axis or partly unseen.
+bool gsplat_fisheye_outline_bounds(const GsplatDisc d, const GsplatLens lens, const float dist, const bool prism, inout float4 box) {
+    const GsplatCamera cam = lens.cam;
+    // The visible disc of the lens holds whatever cannot be bounded otherwise.
+    float4 whole = float4(1e30f, 1e30f, -1e30f, -1e30f);
+    gsplat_add_sector(0.0f, max(0.0f, gsplat_fisheye_forward(cam, lens.widest_angle)), 0.0f, kGsplatPi, whole);
+    const float2 whole_shift = gsplat_prism_shift(cam, lens.widest_angle, prism);
+    whole = gsplat_focal_box(cam, whole + float4(-whole_shift, whole_shift));
+    if (all(isfinite(whole)))
+        box = whole;
+
+    // Does the polygon cross the axis, and in front of the camera?
+    bool holds_axis = gsplat_disc_contains(d, float3(0.0f, 0.0f, 1.0f));
+    const float limit = kWideInflate + 1e-3f, det = d.a.x * d.b.y - d.a.y * d.b.x;
+    if (abs(det) > 1e-6f * max(max(abs(d.a.x), abs(d.a.y)) * max(abs(d.b.x), abs(d.b.y)), 1e-20f)) {
+        const float u = (-d.c0.x * d.b.y + d.c0.y * d.b.x) / det, v = (-d.a.x * d.c0.y + d.a.y * d.c0.x) / det;
+        if (isfinite(u) && isfinite(v) && u * u + v * v <= limit * limit) {
+            if (!(d.c0.z + u * d.a.z + v * d.b.z > 0.0f))
+                return true;
+            holds_axis = true;
+        }
+    } else {
+        // Its plane holds the axis, nearly.
+        const float a = gsplat_norm2(d.a.x, d.a.y), b = gsplat_norm2(d.b.x, d.b.y), longer = max(a, b);
+        bool crosses = true;
+        if (longer > 1e-20f) {
+            const float2 major = a >= b ? d.a.xy : d.b.xy, n = float2(-major.y, major.x) / longer;
+            crosses = abs(dot(d.c0.xy, n)) <= limit * (abs(dot(d.a.xy, n)) + abs(dot(d.b.xy, n))) + 1e-4f * max(dist, 1e-6f);
+        }
+        if (crosses) {
+            if (d.c0.z - limit * gsplat_norm2(d.a.z, d.b.z) <= 0.0f)
+                return true;
+            holds_axis = true;
+        }
+    }
+
+    GsplatOutline outline = GsplatOutline(float4(1e30f, 1e30f, -1e30f, -1e30f), 0.0f, false, false);
+    float2 direction = float2(1.0f, 0.0f);
+    float3 previous = gsplat_corner(d, direction, kWideInflate);
+    [loop] for (uint k = 1; k <= kWideCorners && !outline.failed; ++k) {
+        direction = k == kWideCorners ? float2(1.0f, 0.0f) : gsplat_turn(direction, kWideStep);
+        const float3 current = gsplat_corner(d, direction, kWideInflate);
+        const float turn = gsplat_theta_turn(previous, current);
+        const float3 middle = turn > 0.0f ? previous + turn * (current - previous) : current;
+        gsplat_add_segments(lens, previous, middle, outline);
+        if (turn > 0.0f && !outline.failed)
+            gsplat_add_segments(lens, middle, current, outline);
+        previous = current;
+    }
+    if (outline.failed)
+        return true;
+    if (!outline.seen && !holds_axis)
+        return false;
+    if (holds_axis)
+        outline.range = float4(min(outline.range.xy, 0.0f), max(outline.range.zw, 0.0f));
+    const float2 shift = gsplat_prism_shift(cam, outline.widest, prism);
+    const float4 tight = gsplat_focal_box(cam, outline.range + float4(-shift, shift));
+    if (all(isfinite(tight)))
+        box = tight;
+    return true;
+}
+
+bool gsplat_fisheye_bounds(const GsplatDisc d, const GsplatLens lens, const bool prism, inout float4 box, inout GsplatStripe stripe) {
+    const GsplatCamera cam = lens.cam;
+    const float radius = gsplat_disc_radius(d), dist = gsplat_safe_length(d.c0);
+    if (gsplat_closest_theta(d, radius, dist) > lens.widest_angle + 1e-5f || gsplat_behind_cone(d, lens.widest_angle))
+        return false;
+    if (gsplat_disc_contains(d, float3(0.0f, 0.0f, -1.0f)))
+        return true; // it surrounds the view
+    if (radius <= 0.25f * dist && d.c0.z > 0.25f * dist) {
+        float2 points[8];
+        bool fits = true;
+        [unroll] for (uint k = 0; k < 8u; ++k) {
+            const float3 rim = gsplat_rim(d, k, 1.0f);
+            const float xy = gsplat_norm2(rim.x, rim.y), theta = atan2(xy, rim.z), distorted = gsplat_fisheye_forward(cam, theta);
+            const float2 dir = xy > 0.0f ? rim.xy / xy : float2(0.0f);
+            const float2 q = dir * distorted + (prism ? gsplat_thin_prism_terms(cam, dir * theta) : float2(0.0f));
+            fits = fits && theta <= 0.85f * cam.max_angle && gsplat_fisheye_dforward(cam, theta) > 0.25f && dot(q, q) <= lens.reach2;
+            points[k] = cam.focal * q + cam.principal;
+        }
+        const float pad = max(0.05f, 2e-5f * max(abs(cam.focal.x), abs(cam.focal.y)));
+        float4 tight;
+        GsplatStripe narrow;
+        if (gsplat_fitted_box(points, float2(pad), 0.5f * abs(cam.focal), tight, narrow) && fits) {
+            box = tight;
+            stripe = narrow;
+            return true;
+        }
+    }
+    return gsplat_fisheye_outline_bounds(d, lens, dist, prism, box);
+}
+
+// ---------------------------------------------------------------------------
+// Equirectangular. The left and the right edge of the full image meet; a splat across them gets whole rows.
+
+// The full image coordinates of a direction, precise at the poles.
+float2 gsplat_equirect_pixel(const float2 full, const float3 p) {
+    const float xz = gsplat_norm2(p.x, p.z);
+    return float2((atan2(p.x, p.z) / (2.0f * kGsplatPi) + 0.5f) * full.x,
+                  p.y < 0.0f ? atan2(xz, -p.y) / kGsplatPi * full.y : full.y - atan2(xz, p.y) / kGsplatPi * full.y);
+}
+// Narrows the box to the directions within a ball.
+bool gsplat_equirect_ball(const float2 full, const float3 centre, const float radius, inout float4 range) {
+    const float dist = gsplat_safe_length(centre), r = radius + kRayRotation * dist;
+    if (!(dist > 0.0f) || !(r < dist))
+        return false;
+    const float xz = gsplat_norm2(centre.x, centre.z), angle = asin(min(r / dist, 1.0f));
+    const float north = atan2(xz, -centre.y), south = atan2(xz, centre.y);
+    if (north > angle)
+        range.y = max(range.y, max(0.0f, (north - angle) / kGsplatPi * full.y - 0.05f));
+    if (south > angle)
+        range.w = min(range.w, min(full.y, full.y - (south - angle) / kGsplatPi * full.y + 0.05f));
+    if (r < xz && north > angle && south > angle) {
+        const float azimuth = atan2(centre.x, centre.z), turn = asin(r / xz);
+        const float lo = ((azimuth - turn) / (2.0f * kGsplatPi) + 0.5f) * full.x - 0.05f, hi = ((azimuth + turn) / (2.0f * kGsplatPi) + 0.5f) * full.x + 0.05f;
+        if (lo >= 0.0f && hi <= full.x) {
+            range.x = max(range.x, lo);
+            range.z = min(range.z, hi);
+        }
+    }
+    return true;
+}
+
+bool gsplat_equirect_bounds(const GsplatDisc d, const GsplatLens lens, inout float4 box, inout GsplatStripe stripe) {
+    const float2 full = float2(lens.cam.resolution);
+    const float4 offset = float4(lens.cam.offset, lens.cam.offset);
+    const float radius = gsplat_disc_radius(d), dist = gsplat_safe_length(d.c0), xz = gsplat_norm2(d.c0.x, d.c0.z);
+    const float r = radius + kRayRotation * dist;
+    if (r <= 0.25f * dist && r <= 0.25f * xz && dist > 0.0f) {
+        const float middle = gsplat_equirect_pixel(full, d.c0).x;
+        float2 points[8];
+        [unroll] for (uint k = 0; k < 8u; ++k) {
+            points[k] = gsplat_equirect_pixel(full, gsplat_rim(d, k, 1.0f));
+            points[k].x -= full.x * round((points[k].x - middle) / full.x);
+        }
+        const float2 margin = 0.05f + float2(asin(min(kRayRotation * dist / max(xz - r, 1e-12f), 1.0f)) / (2.0f * kGsplatPi) * full.x, kRayRotation / kGsplatPi * full.y);
+        float4 tight;
+        GsplatStripe narrow;
+        if (gsplat_fitted_box(points, margin, float2(2.0f * full.x, 0.5f * full.y / kGsplatPi), tight, narrow)) {
+            const float scale = full.y / kGsplatPi; // pixels per radian of latitude
+            const bool north = gsplat_disc_contains(d, float3(0.0f, -1.0f, 0.0f)), south = gsplat_disc_contains(d, float3(0.0f, 1.0f, 0.0f));
+            const float latitude = max(abs(tight.y - 0.5f * full.y), abs(tight.w - 0.5f * full.y)) / scale;
+            const float extent = max(tight.w - tight.y, (tight.z - tight.x) * cos(min(latitude, 0.5f * kGsplatPi))) / scale;
+            if (north || south || 0.5f * kGsplatPi - latitude < extent || tight.x < 0.0f || tight.z > full.x) {
+                tight.x = 0.0f;
+                tight.z = full.x;
+            } else {
+                stripe = narrow;
+                stripe.centre -= dot(narrow.normal, lens.cam.offset);
+            }
+            if (north)
+                tight.y = 0.0f;
+            if (south)
+                tight.w = full.y;
+            box = tight - offset;
+            return true;
+        }
+    }
+    float4 range = float4(0.0f, 0.0f, full);
+    const bool any_ball = gsplat_equirect_ball(full, d.mean, d.ball, range), other = gsplat_equirect_ball(full, d.c0, radius, range);
+    if (!any_ball && !other)
+        return true;
+    if (range.y > range.w)
+        range.yw = float2(0.0f, full.y);
+    if (range.x > range.z)
+        range.xz = float2(0.0f, full.x);
+    box = range - offset;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Mip filter
+
+// Pixels per area perpendicular to the view ray at `p`, 0 where the lens does not project it.
+float gsplat_pixel_density(const GsplatLens lens, const uint kind, const float3 p) {
+    const GsplatCamera cam = lens.cam;
+    const float dist = gsplat_safe_length(p);
+    if (!(dist > 1e-12f))
+        return 0.0f;
+    if (kind == kGsplatEquirect) {
+        const float xz = gsplat_norm2(p.x, p.z);
+        return xz > 0.0f ? float(cam.resolution.x) / (2.0f * kGsplatPi * kGsplatPi * dist) * (float(cam.resolution.y) / xz) : 0.0f;
+    }
+    const float2 focal = abs(cam.focal);
+    if (kind == kGsplatPinhole || kind == kGsplatDistorted) {
+        if (!(p.z > 0.0f))
+            return 0.0f;
+        const float density = (focal.x / p.z) * (focal.y / p.z) * (dist / p.z);
+        if (kind == kGsplatPinhole)
+            return density;
+        const float2 uv = p.xy / p.z;
+        const float s = dot(uv, uv);
+        const float3 powers = float3(s, s * s, s * s * s), slopes = float3(1.0f, 2.0f * s, 3.0f * s * s);
+        const float num = 1.0f + dot(gsplat_numerator(cam), powers), den = 1.0f + dot(gsplat_denominator(cam), powers), factor = num / den;
+        if (!(factor > 0.0f) || !isfinite(factor))
+            return 0.0f;
+        const float dfactor = (dot(gsplat_numerator(cam), slopes) * den - num * dot(gsplat_denominator(cam), slopes)) / (den * den);
+        const float p0 = cam.tangential[0], p1 = cam.tangential[1], u = uv.x, v = uv.y;
+        const float2 bend = float2(cam.prism[0] + 2.0f * cam.prism[1] * s, cam.prism[2] + 2.0f * cam.prism[3] * s);
+        const float2 e0 = float2(2.0f * p0 * v + 6.0f * p1 * u, 2.0f * p0 * u + 2.0f * p1 * v) + 2.0f * u * bend;
+        const float2 e1 = float2(2.0f * p0 * u + 2.0f * p1 * v, 6.0f * p0 * v + 2.0f * p1 * u) + 2.0f * v * bend;
+        const float det = factor * (factor + 2.0f * s * dfactor) + factor * (e0.x + e1.y) +
+                          2.0f * dfactor * (v * v * e0.x + u * u * e1.y - u * v * (e1.x + e0.y)) + (e0.x * e1.y - e1.x * e0.y);
+        return isfinite(det) ? density * abs(det) : 0.0f;
+    }
+    const float xy = gsplat_norm2(p.x, p.y);
+    const float theta = atan2(xy, p.z), t2 = theta * theta;
+    // Splats centred next to the image count too, so the lens itself is the limit, not the image.
+    if (!(theta < lens.fold) || (p.z <= 0.0f && xy == 0.0f))
+        return 0.0f;
+    const float k1 = cam.radial[0], k2 = cam.radial[1], k3 = cam.radial[2], k4 = cam.radial[3];
+    const float s = 1.0f + t2 * (k1 + t2 * (k2 + t2 * (k3 + t2 * k4))), slope = gsplat_fisheye_dforward(cam, theta);
+    const float stretch = theta < 1e-4f ? 1.0f + t2 / 6.0f : xy > 0.0f ? theta / (xy / dist) : 0.0f;
+    if (!(s > 0.0f) || !(slope > 0.0f) || !(stretch > 0.0f) || !isfinite(stretch))
+        return 0.0f;
+    float det = s * slope;
+    if (kind == kGsplatThinPrism) {
+        const float c = 2.0f * k1 + t2 * (4.0f * k2 + t2 * (6.0f * k3 + t2 * (8.0f * k4)));
+        const float2 t = p.xy * (theta < 1e-4f ? stretch / dist : theta / xy);
+        const float p1 = cam.prism[0], p2 = cam.prism[1], sx = cam.prism[2], sy = cam.prism[3];
+        const float e00 = 2.0f * p1 * t.y + (6.0f * p2 + 2.0f * sx) * t.x, e01 = 2.0f * p1 * t.x + (2.0f * p2 + 2.0f * sx) * t.y;
+        const float e10 = (2.0f * p1 + 2.0f * sy) * t.x + 2.0f * p2 * t.y, e11 = (6.0f * p1 + 2.0f * sy) * t.y + 2.0f * p2 * t.x;
+        det += s * (e00 + e11) + c * (t.y * t.y * e00 + t.x * t.x * e11 - t.x * t.y * (e01 + e10)) + (e00 * e11 - e01 * e10);
+    }
+    return isfinite(det) ? (focal.x / dist) * (focal.y / dist) * stretch * abs(det) : 0.0f;
+}
+
+// The factor that keeps a splat's integral along `view`, in its own frame, when every squared scale grows by `variance`.
+float gsplat_mip_compensation(const float3 scale, const float3 view, const float variance) {
+    const float largest = max(gsplat_max3(scale), sqrt(variance));
+    if (!(largest > 0.0f) || !isfinite(largest))
+        return 1.0f;
+    const float3 s = scale / largest, a = s * s, b = a + variance / largest / largest, d = view * view;
+    const float wide = dot(d, b.yzx * b.zxy);
+    return wide > 0.0f ? sqrt(max(0.0f, dot(d, a.yzx * a.zxy) / wide)) : 1.0f;
+}
+
+// ---------------------------------------------------------------------------
+
+struct GsplatProjectParams {
+    uint64_t camera;
+    Ptr<float, Access.ReadWrite> means;
+    Ptr<float, Access.ReadWrite> scales;
+    Ptr<float, Access.ReadWrite> quats;
+    Ptr<float, Access.ReadWrite> opacities;
+    Ptr<float, Access.ReadWrite> sh0;
+    uint64_t sh_rest;                         // swizzled float storage
+    Ptr<uint16_t, Access.ReadWrite> sh_codes; // swizzled Q16 storage
+    uint64_t sh_bounds;                       // Q16 bounds, float2 per 256 primitives
+    Ptr<int, Access.ReadWrite> radii;         // [N, 2]
+    Ptr<float, Access.ReadWrite> means2d;     // [N, 2], centre of the box
+    Ptr<float, Access.ReadWrite> colors;      // [N, 3]
+    Ptr<uint, Access.ReadWrite> depth_keys;   // [N]
+    Ptr<uint, Access.ReadWrite> tile_counts;  // [N], 0 for a splat out of view
+    uint count;
+    uint width, height;
+    uint tiles_x, tiles_y;
+    uint degree;
+    uint layout_rest;
+    uint sh_format;
+    uint64_t mip;
+    uint64_t rows; // [N, 3], GsplatTileRows
+};
+
+struct GsplatTileRect {
+    uint x0, y0, x1, y1;
+};
+
+GsplatTileRect gsplat_tile_rect(const float2 mean, const int2 radius, const uint tiles_x, const uint tiles_y) {
+    const float tile = float(kGsplatTile);
+    const float rx = float(radius.x) / tile, ry = float(radius.y) / tile;
+    const float tx = mean.x / tile, ty = mean.y / tile;
+    return GsplatTileRect(uint(clamp(floor(tx - rx), 0.0f, float(tiles_x))), uint(clamp(floor(ty - ry), 0.0f, float(tiles_y))),
+                          uint(clamp(ceil(tx + rx), 0.0f, float(tiles_x))), uint(clamp(ceil(ty + ry), 0.0f, float(tiles_y))));
+}
+
+// A stripe in tiles: in the row y it crosses the columns offset + slope * y, give or take `reach`. The projection counts
+// the tiles of a splat and a later stage lists them, so both have to find the same ones. That is why only additions and
+// multiplications, which round the same everywhere, are left to do per row.
+struct GsplatTileRows {
+    float slope, offset, reach;
+    // Tiles [x, y) of a row.
+    uint2 columns(const GsplatTileRect rect, const uint y) {
+        const float middle = offset + slope * float(y);
+        const float first = max(ceil(middle - reach), float(rect.x0)), end = min(floor(middle + reach) + 1.0f, float(rect.x1));
+        return end > first ? uint2(uint(first), uint(end)) : uint2(0u);
+    }
+};
+static const float kEveryColumn = 1e9f;
+GsplatTileRows gsplat_tile_rows(const GsplatStripe stripe, const GsplatTileRect rect, const uint tiles_y) {
+    const GsplatTileRows every = {0.0f, 0.0f, kEveryColumn};
+    if (!(stripe.width >= 0.0f) || rect.x1 <= rect.x0 + 1u || rect.y1 <= rect.y0 + 1u || !(abs(stripe.normal.x) > 1e-6f))
+        return every;
+    const float tile = float(kGsplatTile), across = 1.0f / (stripe.normal.x * tile);
+    // The centres of a tile's outer pixels lie this far from its centre.
+    const float corner = 0.5f * (tile - 1.0f) * (abs(stripe.normal.x) + abs(stripe.normal.y));
+    GsplatTileRows rows;
+    rows.slope = -stripe.normal.y * across * tile;
+    rows.offset = (stripe.centre - 0.5f * tile * stripe.normal.y) * across - 0.5f;
+    rows.reach = (1.001f * stripe.width + 0.0125f + 1.2e-5f * abs(stripe.centre) + 1.0001f * corner) * abs(across);
+    rows.reach += 1e-6f * (abs(rows.offset) + abs(rows.slope) * float(tiles_y));
+    return isfinite(rows.slope) && isfinite(rows.offset) && rows.reach < kEveryColumn ? rows : every;
+}
+
+// Once per frame, after gsplat_camera_setup.
+void gsplat_lens_setup(const uint64_t camera, const float2 size) {
+    const Ptr<float, Access.ReadWrite> data = (Ptr<float, Access.ReadWrite>)camera;
+    const GsplatCamera cam = gsplat_camera_load(data);
+    const float2 corner = max(cam.principal, size - cam.principal) / abs(cam.focal);
+    const bool fisheye = cam.model == kGsplatFisheye || cam.model == kGsplatThinPrism;
+    data[kCameraReach] = 1.1f * dot(corner, corner);
+    data[kCameraWidestAngle] = fisheye ? gsplat_widest_angle(cam, length(corner), cam.model == kGsplatThinPrism) : 0.0f;
+    data[kCameraFold] = fisheye ? gsplat_fisheye_fold(cam.radial[0], cam.radial[1], cam.radial[2], cam.radial[3]) : 0.0f;
+}
+
+// `kind` is the camera model, with kGsplatDistorted for a pinhole that has coefficients.
+void gsplat_project(GsplatProjectParams p, const uint g, const uint kind) {
+    const Ptr<int, Access.ReadWrite> radius_row = rowAt(p.radii, g, 2u);
+    radius_row[0] = 0;
+    radius_row[1] = 0;
+    elementAt(p.tile_counts, g)[0] = 0;
+    elementAt(p.depth_keys, g)[0] = 0xffffffffu;
+
+    GsplatLens lens;
+    lens.cam = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
+    lens.size = float2(p.width, p.height);
+    lens.reach2 = ((Ptr<float, Access.Read>)p.camera)[kCameraReach];
+    lens.widest_angle = ((Ptr<float, Access.Read>)p.camera)[kCameraWidestAngle];
+    lens.fold = ((Ptr<float, Access.Read>)p.camera)[kCameraFold];
+
+    // Offsets from the camera first: large world coordinates would cancel otherwise.
+    const float3 mean = gsplat_load3(p.means, g), offset = mean - lens.cam.origin, mean_c = mul(offset, lens.cam.R);
+    const float depth = kind == kGsplatPinhole || kind == kGsplatDistorted ? mean_c.z : length(mean_c);
+    if (!all(isfinite(mean_c)) || !(depth >= kGsplatNear && depth <= kGsplatFar))
+        return;
+    const float raw_opacity = gsplat_sigmoid(elementAt(p.opacities, g)[0]);
+    if (!(raw_opacity >= kGsplatAlphaMin))
+        return;
+    const float3 scale = exp(gsplat_load3(p.scales, g));
+    const float4 quat = gsplat_load4(p.quats, g);
+    const float quat_length = length(quat);
+    if (!all(isfinite(scale)) || !isfinite(quat_length) || !(quat_length > 1e-15f))
+        return;
+    const float3x3 rotation = gsplat_rotmat(quat / quat_length);
+
+    float variance = 0.0f, opacity = raw_opacity;
+    if (p.mip != 0) {
+        const float spread = kGsplatMipPixels / gsplat_pixel_density(lens, kind, mean_c);
+        variance = isfinite(spread) ? spread : 0.0f;
+        const float compensation = gsplat_mip_compensation(scale, mul(rotation, normalize(offset)), variance);
+        elementAt<float2>(p.mip, g)[0] = float2(variance, compensation);
+        opacity *= compensation;
+        if (!(opacity >= kGsplatAlphaMin))
+            return;
+    }
+    const float3 visible_scale = variance > 0.0f ? sqrt(scale * scale + variance) : scale;
+    if (!all(visible_scale > 0.0f) || !all(isfinite(visible_scale)))
+        return;
+    GsplatDisc disc;
+    if (!gsplat_disc(mean_c, mul(rotation, lens.cam.R), visible_scale, 2.0f * log(opacity / kGsplatAlphaMin) * 1.002f + 1e-4f, disc))
+        return;
+
+    float4 box = float4(0.0f, 0.0f, lens.size);
+    GsplatStripe stripe = kNoStripe;
+    if (!disc.inside) {
+        bool visible;
+        if (kind == kGsplatPinhole)
+            visible = gsplat_pinhole_bounds(disc, lens, box, stripe);
+        else if (kind == kGsplatDistorted)
+            visible = gsplat_distorted_bounds(disc, lens, box, stripe);
+        else if (kind == kGsplatEquirect)
+            visible = gsplat_equirect_bounds(disc, lens, box, stripe);
+        else
+            visible = gsplat_fisheye_bounds(disc, lens, kind == kGsplatThinPrism, box, stripe);
+        if (!visible)
+            return;
+    }
+    // Pixels are sampled at their centres.
+    if (!(all(box.zw >= 0.5f) && all(box.xy <= lens.size - 0.5f)))
+        return;
+    const float2 lo = max(box.xy, 0.0f), hi = min(box.zw, lens.size), centre = 0.5f * (lo + hi);
+    const int2 radius = max(int2(1), int2(ceil(0.5f * (hi - lo))));
+    const Ptr<float, Access.ReadWrite> mean_row = rowAt(p.means2d, g, 2u);
+    radius_row[0] = radius.x;
+    radius_row[1] = radius.y;
+    mean_row[0] = centre.x;
+    mean_row[1] = centre.y;
+    elementAt(p.depth_keys, g)[0] = asuint(depth);
+    const GsplatTileRect rect = gsplat_tile_rect(centre, radius, p.tiles_x, p.tiles_y);
+    const GsplatTileRows rows = gsplat_tile_rows(stripe, rect, p.tiles_y);
+    elementAt<GsplatTileRows>(p.rows, g)[0] = rows;
+    uint tiles = 0u;
+    for (uint y = rect.y0; y < rect.y1; ++y) {
+        const uint2 columns = rows.columns(rect, y);
+        tiles += columns.y - columns.x;
+    }
+    elementAt(p.tile_counts, g)[0] = tiles;
+    if (tiles == 0u)
+        return;
+
+    float basis[16];
+    gsplat_sh_basis(offset, p.degree, basis);
+    const uint bases = (p.degree + 1u) * (p.degree + 1u);
+    const Ptr<float, Access.ReadWrite> sh0_row = rowAt(p.sh0, g, 3u), color_row = rowAt(p.colors, g, 3u);
+    for (uint c = 0; c < 3u; ++c) {
+        float color = basis[0] * sh0_row[c];
+        for (uint k = 1; k < bases; ++k)
+            color += basis[k] * shReadCell(p.sh_rest, p.sh_bounds, p.sh_format, p.layout_rest, p.count, g, (k - 1u) * 3u + c);
+        color_row[c] = color + 0.5f;
+    }
+}
+#endif

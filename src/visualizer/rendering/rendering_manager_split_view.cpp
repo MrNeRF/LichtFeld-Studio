@@ -3,12 +3,13 @@
 
 #include "rendering_manager_split_view.hpp"
 
-#include "core/camera.hpp"
 #include "core/environment_math.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/image_layout.hpp"
 #include "rendering/rendering.hpp"
+#include "split_view_service.hpp"
 #include "viewport_request_builder.hpp"
 
 #include <algorithm>
@@ -18,42 +19,6 @@
 #include <vector>
 
 namespace lfs::vis {
-    glm::ivec2 gtComparisonPreviewSize(const lfs::core::Camera& camera,
-                                       const glm::ivec2 viewport_size) {
-        int base_width = camera.camera_width();
-        int base_height = camera.camera_height();
-        if (base_width <= 0 || base_height <= 0) {
-            base_width = camera.image_width();
-            base_height = camera.image_height();
-        }
-        if (camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-            camera.is_undistort_precomputed()) {
-            const auto& undistort = camera.undistort_params();
-            base_width = undistort.dst_width;
-            base_height = undistort.dst_height;
-        }
-
-        base_width = std::max(base_width, 1);
-        base_height = std::max(base_height, 1);
-        const int bound_width = std::max(viewport_size.x, 1);
-        const int bound_height = std::max(viewport_size.y, 1);
-        const bool width_limited = static_cast<std::int64_t>(base_width) * bound_height >=
-                                   static_cast<std::int64_t>(base_height) * bound_width;
-        const int max_dimension = std::max(width_limited ? bound_width : bound_height, 1);
-        if (base_width <= max_dimension && base_height <= max_dimension)
-            return {base_width, base_height};
-        if (base_width >= base_height) {
-            return {max_dimension,
-                    std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_height /
-                                              base_width),
-                             1)};
-        }
-        return {std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_width /
-                                          base_height),
-                         1),
-                max_dimension};
-    }
-
     std::shared_ptr<lfs::core::Tensor> makeGTComparePlaceholderTensor(
         glm::ivec2 size, const glm::vec3 tint) {
         size.x = std::max(size.x, 1);
@@ -146,89 +111,89 @@ namespace lfs::vis {
     }
 
     std::vector<ViewportInteractionPanel> buildSplitViewInteractionPanels(
-        const Viewport& viewport, const RenderSettings& settings,
+        const Viewport& viewport, const SplitViewService& split_view_service,
+        const RenderSettings& settings, const bool wipe_active,
         const glm::vec2 screen_viewport_pos, const glm::vec2 screen_viewport_size) {
         std::vector<ViewportInteractionPanel> panels;
         if (screen_viewport_size.x <= 0.0f || screen_viewport_size.y <= 0.0f)
             return panels;
 
+        const int full_screen_width = std::max(static_cast<int>(std::lround(screen_viewport_size.x)), 1);
         const int full_screen_height = std::max(static_cast<int>(std::lround(screen_viewport_size.y)), 1);
-        panels.push_back({
-            .panel = SplitViewPanelId::Left,
-            .viewport_data =
-                {.rotation = viewport.getRotationMatrix(),
-                 .translation = viewport.getTranslation(),
-                 .size = {std::max(static_cast<int>(std::lround(screen_viewport_size.x)), 1),
-                          full_screen_height},
-                 .focal_length_mm = settings.focal_length_mm,
-                 .orthographic = settings.orthographic,
-                 .ortho_scale = settings.ortho_scale},
-            .viewport_pos = screen_viewport_pos,
-            .viewport_size = screen_viewport_size,
-        });
+        const auto add_panel = [&](const SplitViewPanelId panel_id, const Viewport& panel_viewport,
+                                   const float offset_x, const float width) {
+            panels.push_back({
+                .panel = panel_id,
+                .viewport_data =
+                    {.rotation = panel_viewport.getRotationMatrix(),
+                     .translation = panel_viewport.getTranslation(),
+                     .size = {std::max(static_cast<int>(std::lround(width)), 1), full_screen_height},
+                     .focal_length_mm = settings.focal_length_mm,
+                     .orthographic = settings.orthographic,
+                     .ortho_scale = panel_viewport.effectiveOrthoScale(settings.ortho_scale)},
+                .viewport_pos = {screen_viewport_pos.x + offset_x, screen_viewport_pos.y},
+                .viewport_size = {width, screen_viewport_size.y},
+            });
+        };
+
+        // Only the independent dual view has a camera per panel; every other layout is one camera over
+        // the whole viewport.
+        const auto layouts = split_view_service.panelLayouts(settings, full_screen_width);
+        if (wipe_active || !layouts || full_screen_width <= 1) {
+            add_panel(SplitViewPanelId::Left, viewport, 0.0f, screen_viewport_size.x);
+            return panels;
+        }
+        add_panel(SplitViewPanelId::Left, viewport,
+                  static_cast<float>((*layouts)[0].x), static_cast<float>((*layouts)[0].width));
+        add_panel(SplitViewPanelId::Right, split_view_service.secondaryViewport(),
+                  static_cast<float>((*layouts)[1].x), static_cast<float>((*layouts)[1].width));
         return panels;
     }
 
-    lfs::rendering::ViewportRenderRequest buildPlyComparisonRenderRequest(
+    lfs::rendering::ViewportRenderRequest buildNodeComparisonRenderRequest(
         const FrameContext& context, const glm::ivec2 panel_size,
         const Viewport& source_viewport, const SplitViewPanelId panel_id,
         const glm::ivec2 full_size) {
-        const auto layouts = makePlyComparisonPanelLayouts(full_size.x, context.settings.split_position);
+        const auto layouts = makeNodeComparisonPanelLayouts(full_size.x, context.settings.split_position);
         const auto& layout = layouts[splitViewPanelIndex(panel_id)];
         return buildViewportRenderRequest(
             context, panel_size, &source_viewport, panel_id,
             {layout.panel.x, 0}, full_size);
     }
 
-    SplitCompositeContentRect resolveSplitCompositeContentRect(
-        const glm::ivec2 output_size, const bool letterbox, const glm::ivec2 content_size) {
-        SplitCompositeContentRect rect{.width = output_size.x, .height = output_size.y};
-        if (!letterbox || content_size.x <= 0 || content_size.y <= 0 ||
-            output_size.x <= 0 || output_size.y <= 0) {
-            return rect;
-        }
-
-        const float content_aspect =
-            static_cast<float>(content_size.x) / static_cast<float>(content_size.y);
-        const float output_aspect =
-            static_cast<float>(output_size.x) / static_cast<float>(output_size.y);
-        if (content_aspect > output_aspect) {
-            rect.width = output_size.x;
-            rect.height = std::max(
-                static_cast<int>(std::lround(static_cast<float>(output_size.x) / content_aspect)), 1);
-            rect.y = std::max((output_size.y - rect.height) / 2, 0);
-        } else {
-            rect.height = output_size.y;
-            rect.width = std::max(
-                static_cast<int>(std::lround(static_cast<float>(output_size.y) * content_aspect)), 1);
-            rect.x = std::max((output_size.x - rect.width) / 2, 0);
-        }
-        rect.width = std::clamp(rect.width, 1, output_size.x);
-        rect.height = std::clamp(rect.height, 1, output_size.y);
-        return rect;
-    }
-
     lfs::rendering::FrameMetadata makeSplitMetadata(
         const lfs::rendering::FrameMetadata& left,
         const lfs::rendering::FrameMetadata& right,
         const float split_position) {
+        const auto panel_metadata = [](const lfs::rendering::FrameMetadata& source,
+                                       const float start, const float end) {
+            lfs::rendering::FramePanelMetadata panel;
+            if (source.depth_panel_count > 0) {
+                panel = source.depth_panels[0];
+            } else {
+                panel.near_plane = source.near_plane;
+                panel.far_plane = source.far_plane;
+                panel.orthographic = source.orthographic;
+                panel.depth_is_ndc = source.depth_is_ndc;
+            }
+            panel.start_position = start;
+            panel.end_position = end;
+            return panel;
+        };
+        const auto& shared = left.valid ? left : right;
         return {
             .viewer_backend = left.viewer_backend == lfs::rendering::ViewerBackend::Cuda
                                   ? right.viewer_backend.value_or(lfs::rendering::ViewerBackend::Cuda)
                                   : (left.viewer_backend ? left.viewer_backend : right.viewer_backend),
             .depth_panels =
-                {lfs::rendering::FramePanelMetadata{
-                     .depth = left.depth_panel_count > 0 ? left.depth_panels[0].depth : nullptr,
-                     .start_position = 0.0f,
-                     .end_position = split_position},
-                 lfs::rendering::FramePanelMetadata{
-                     .depth = right.depth_panel_count > 0 ? right.depth_panels[0].depth : nullptr,
-                     .start_position = split_position,
-                     .end_position = 1.0f}},
+                {panel_metadata(left, 0.0f, split_position),
+                 panel_metadata(right, split_position, 1.0f)},
             .depth_panel_count = 2,
             .valid = true,
-            .far_plane = left.valid ? left.far_plane : right.far_plane,
-            .orthographic = left.valid ? left.orthographic : right.orthographic,
+            .depth_is_ndc = shared.depth_is_ndc,
+            .near_plane = shared.near_plane,
+            .far_plane = shared.far_plane,
+            .orthographic = shared.orthographic,
         };
     }
 
@@ -432,7 +397,7 @@ namespace lfs::vis {
                 const auto& environment = panel.environment;
                 const auto& image = &panel == &left_panel ? left_environment : right_environment;
                 glm::vec3 background{0.0f};
-                if (image) {
+                if (environment.skybox_sh || image) {
                     namespace math = lfs::core::envmath;
                     auto direction = math::environmentWorldDirection(
                         panel_u * environment.viewport_size.x - 0.5f,
@@ -441,17 +406,28 @@ namespace lfs::vis {
                         environment.equirectangular_view,
                         environment.intrinsics.x, environment.intrinsics.y,
                         environment.intrinsics.z, environment.intrinsics.w,
-                        &environment.camera_to_world[0][0]);
+                        &environment.camera_to_world[0][0],
+                        environment.orthographic);
                     direction = math::rotateAroundY(direction, environment.rotation_radians);
-                    const auto uv = math::equirectUvForDirection(direction);
-                    const auto radiance = math::sampleEnvironmentBilinear(
-                        [&](const int sx, const int sy) {
-                            const auto offset = (static_cast<std::size_t>(sy) * image->width + sx) * 3;
-                            return math::Vec3{image->pixels[offset], image->pixels[offset + 1], image->pixels[offset + 2]};
-                        },
-                        uv.u, uv.v, image->width, image->height);
-                    const auto shaded = math::shadeEnvironmentRadiance(radiance, std::exp2(environment.exposure));
-                    background = {shaded.x, shaded.y, shaded.z};
+                    if (environment.skybox_sh) {
+                        const glm::vec3 data_direction = glm::normalize(
+                            environment.skybox_world_to_data *
+                            glm::vec3(direction.x, direction.y, direction.z));
+                        const auto rgb = lfs::core::eval_skybox_sh_rgb(
+                            *environment.skybox_sh, data_direction.x, data_direction.y, data_direction.z);
+                        background = glm::max(glm::vec3(rgb[0], rgb[1], rgb[2]) * std::exp2(environment.exposure),
+                                              glm::vec3(0.0f));
+                    } else {
+                        const auto uv = math::equirectUvForDirection(direction);
+                        const auto radiance = math::sampleEnvironmentBilinear(
+                            [&](const int sx, const int sy) {
+                                const auto offset = (static_cast<std::size_t>(sy) * image->width + sx) * 3;
+                                return math::Vec3{image->pixels[offset], image->pixels[offset + 1], image->pixels[offset + 2]};
+                            },
+                            uv.u, uv.v, image->width, image->height);
+                        const auto shaded = math::shadeEnvironmentRadiance(radiance, std::exp2(environment.exposure));
+                        background = {shaded.x, shaded.y, shaded.z};
+                    }
                 }
                 const float alpha = std::get<3>(data) >= 4
                                         ? std::clamp(params.exact_texel_sampling ? exact_sample(3)

@@ -5,12 +5,17 @@
 #pragma once
 
 #include "core/splat_data.hpp"
+#include "core/tensor_execution.hpp"
 #include "core/tensor_upload.hpp"
+#include "lfs/training/fastgs_phase_memory.hpp"
 #include "lfs/training/ops/adam.hpp"
 #include "lfs/training/ops/raster.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -32,6 +37,7 @@
  */
 
 namespace lfs::training {
+    struct TemporalRasterTensors;
 
     struct AdamConfig {
         float lr = 1e-3f;
@@ -47,6 +53,9 @@ namespace lfs::training {
         // The higher SH coefficients take no step during the first 1,000 iterations. MRNF trains them from
         // the first step. A property of the strategy, not stored in checkpoints.
         bool sh_warmup = true;
+
+        // Colors-only runs: positions, scales, rotations and opacities hold no moments and take no step.
+        bool fixed_geometry = false;
     };
 
     struct AdamParamState {
@@ -93,6 +102,12 @@ namespace lfs::training {
     public:
         explicit AdamOptimizer(lfs::core::SplatData& splat_data, const AdamConfig& config);
 
+        // Extra headroom learned from memory pressure over this optimizer's lifetime.
+        void raise_vram_growth_reserve(size_t bytes);
+        [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
+
+        FastGSPhaseEnvelope phase_memory{};
+
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
         // Groups and optimizer scalars. Loss tensors stay unbound (absent_);
@@ -100,8 +115,29 @@ namespace lfs::training {
         lfs::gpu_ops::BackwardAdam prepare_fastgs_fused_adam(int iteration, lfs::core::TensorExecutionTarget execution_stream = lfs::core::TensorExecutionTarget::default_queue(lfs::core::default_gpu_backend()));
         // Backward adds raw gradients into get_grad() instead of updating, so manual
         // gradients can join them before step(). Resident SH rest is captured from its first step.
-        lfs::gpu_ops::BackwardAdam prepare_fastgs_gradient_capture(lfs::core::TensorExecutionTarget execution_stream);
+        // For a temporal render the means, rotations and opacities are the posed rows, and their gradients go to
+        // posed_gradient, which must outlive the result.
+        lfs::gpu_ops::BackwardAdam prepare_fastgs_gradient_capture(lfs::core::TensorExecutionTarget execution_stream,
+                                                                   TemporalRasterTensors* posed = nullptr,
+                                                                   TemporalRasterTensors* posed_gradient = nullptr);
         void commit_fastgs_fused_adam(int iteration);
+        // Catch up any pending standalone lazy Adam moments/params (shN and sh0+rotation)
+        // before full-model reads or topology mutations. Leaves FastGS-owned lazy state untouched.
+        void flush_lazy_adam();
+        [[nodiscard]] bool has_standalone_lazy_adam() const noexcept {
+            return lazy_shn_standalone_ || lazy_geom_standalone_;
+        }
+        // True while rows still owe lazy steps, so their sh0, rotation and SH-rest lag behind the last step.
+        [[nodiscard]] bool has_unsettled_rows() const noexcept {
+            return rows_unsettled_ && (lazy_last_step_.is_valid() || geom_last_step_.is_valid());
+        }
+        // Iteration of the last committed FastGS step.
+        [[nodiscard]] int fused_step_iteration() const noexcept { return static_cast<int>(fused_step_iteration_); }
+        void mark_rows_settled() noexcept { rows_unsettled_ = false; }
+        // Queue of the last step; empty before the first one.
+        [[nodiscard]] const std::optional<lfs::core::TensorExecutionTarget>& last_execution_target() const noexcept {
+            return last_execution_target_;
+        }
         void set_frozen_mask(lfs::core::Tensor mask);
         [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
         void set_frozen_lr_scale(float scale);
@@ -153,16 +189,33 @@ namespace lfs::training {
         void zero_grad(int iteration);
         lfs::core::Tensor& get_grad(ParamType type);
 
+        // SH-rest step fused into the 3DGUT backward. Normally the backward writes the SH-rest gradient (192 bytes
+        // per splat at degree 3) and step() reads it back. When the caller knows that one backward supplies this
+        // iteration's whole gradient and that step(iteration) follows, it can arm the optimizer: the backward then
+        // steps SH-rest straight from its color gradients, no gradient buffer is allocated, and step() leaves
+        // SH-rest alone. The backward writes the model, so the caller must hold the lock step() needs.
+        // Without arming, or if the optimizer cannot serve the request, the gradient path runs as usual.
+        void arm_fused_shN_step(int iteration) noexcept { armed_shN_iteration_ = iteration; }
+        // For the backward: consumes the arming. True means it must not write an SH-rest gradient and must call
+        // step_shN_from_color_grad once its color gradients are complete. False on backends whose AdamOps have no
+        // step_sh_lazy.
+        [[nodiscard]] bool begin_fused_shN_step(const lfs::core::SplatData& model, std::uint32_t sh_degree);
+        void step_shN_from_color_grad(const lfs::gpu_ops::ShColorGradient& color);
+
         // Learning rate
         void set_lr(float lr) { config_.lr = lr; }
         float get_lr() const { return config_.lr; }
-        void set_param_lr(ParamType type, double lr) { config_.param_lrs[param_name(type)] = lr; }
-        bool has_param_lr(ParamType type) const { return config_.param_lrs.contains(param_name(type)); }
+        void set_param_lr(ParamType type, double lr) {
+            const size_t idx = param_index(type);
+            param_lr_values_[idx] = lr;
+            param_lr_set_[idx] = true;
+            config_.param_lrs[param_name(type)] = lr;
+        }
+        bool has_param_lr(ParamType type) const noexcept { return param_lr_set_[param_index(type)]; }
 
-        double get_param_lr(ParamType type) const {
-            const auto name = param_name(type);
-            const auto it = config_.param_lrs.find(name);
-            return (it != config_.param_lrs.end()) ? it->second : static_cast<double>(config_.lr);
+        double get_param_lr(ParamType type) const noexcept {
+            const size_t idx = param_index(type);
+            return param_lr_set_[idx] ? param_lr_values_[idx] : static_cast<double>(config_.lr);
         }
 
         static constexpr std::array<ParamType, 6> all_param_types() {
@@ -180,6 +233,10 @@ namespace lfs::training {
         [[nodiscard]] bool preflight_grow_capacity(size_t n_new);
         // indices are int64 device rows.
         void relocate_params_at_indices_gpu(ParamType type, const lfs::core::Tensor& indices);
+        // Resets the moments of the same rows in every parameter group.
+        void relocate_rows_all_groups_gpu(const lfs::core::Tensor& indices);
+        // Accepts int32 or int64 indices on any device.
+        void reset_rows_all_groups(const lfs::core::Tensor& indices);
 
         // Low-level state manipulation
         void reset_state_at_indices(ParamType type, const std::vector<int64_t>& indices);
@@ -198,10 +255,19 @@ namespace lfs::training {
         void deserialize(std::istream& is);
         void adopt_checkpoint_state(AdamOptimizer& loaded) noexcept;
         void reserve_capacity(size_t capacity);
+        // A finished run keeps its moments for a later project save, but nothing reads them on the device until
+        // then: the moments move and come back byte for byte, and the transient gradients are dropped. Returns the
+        // bytes moved. A failure part way leaves each moment whole on one device or the other.
+        size_t move_moments_to(lfs::core::Device device);
+        [[nodiscard]] bool moments_on_host() const noexcept;
+        // Makes the next moves to `to` fail after this many moments, as an allocation that fails there would.
+        static void fail_moment_moves_for_testing(lfs::core::Device to, std::optional<size_t> after_moments);
 
         // Control notifications for external mutations
         void reset_state(ParamType type);
         void reset_all_states();
+        [[nodiscard]] lfs::core::Tensor& lazy_last_step_mutable() noexcept { return lazy_last_step_; }
+        [[nodiscard]] lfs::core::Tensor& geom_last_step_mutable() noexcept { return geom_last_step_; }
 
         /// Telemetry: times the capacity=0 / no-headroom slow grow path has fired
         /// (process-wide). Loud LOG_WARN is emitted at each site; tests assert this counter.
@@ -209,16 +275,36 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
+        static constexpr size_t kNumParamTypes = 6;
+        static constexpr size_t param_index(const ParamType type) noexcept {
+            return static_cast<size_t>(type);
+        }
+        [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
+            return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
+        }
+        void sync_param_lr_cache() noexcept;
+        void flush_lazy_geom_internal(std::uint32_t target_step);
+        void flush_lazy_shn_internal(std::uint32_t target_step);
+        // How the joint moments of one group are laid out as a reset target; empty when the group has none.
+        [[nodiscard]] std::optional<lfs::gpu_ops::JointCodecParams> joint_zero_params(ParamType type) const;
+        // indices are int64 device rows.
+        void zero_moment_rows(std::span<const ParamType> types, const lfs::core::Tensor& indices);
+        // Encodes zero moments for the appended rows [start, start + count).
+        void zero_moment_range(ParamType type, size_t start, size_t count);
+        [[nodiscard]] lfs::core::Tensor upload_rows(std::span<const int64_t> rows);
+        // Contiguous device int64 copy of int32 or int64 indices from any device.
+        [[nodiscard]] lfs::core::Tensor device_rows(const lfs::core::Tensor& indices, const char* what);
         static void note_slow_path_grow(const char* site, const std::string& name);
+        std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
+        std::array<double, kNumParamTypes> param_lr_values_{};
+        std::array<bool, kNumParamTypes> param_lr_set_{};
         lfs::core::SplatData& splat_data_;
         const lfs::gpu_ops::AdamOps* ops_ = nullptr;
         // Binds absent optional op arguments.
         lfs::core::Tensor absent_;
-        std::unordered_map<std::string, AdamParamState> states_;
-        lfs::core::TensorUpload reset_indices_upload_;
-        lfs::core::TensorUpload extend_indices_upload_;
-        lfs::core::TensorUpload add_indices_upload_;
+        std::array<std::unique_ptr<AdamParamState>, kNumParamTypes> states_{};
+        lfs::core::TensorUpload rows_upload_;
         lfs::core::Tensor frozen_mask_;
         float frozen_lr_scale_ = 0.0f;
         lfs::core::Tensor crop_damping_mask_;
@@ -236,24 +322,45 @@ namespace lfs::training {
         lfs::core::Tensor ray_depth_camera_;
         float ray_depth_far_limit_ = 0.0f;
         bool ray_depth_skip_ = false;
-        // [N] between the halves of an unfused step: the proposed dt.
-        lfs::core::Tensor ray_depth_scratch_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
         float screen_share_penalty_ = 0.0f;
         bool collect_projected_screen_share_ = false;
         int64_t fused_step_iteration_ = -1;
-        bool last_step_zeroed_gradients_ = false;
+        int armed_shN_iteration_ = -1;   // arm_fused_shN_step, until a backward or step() consumes it
+        int pending_shN_iteration_ = -1; // between begin_fused_shN_step and step_shN_from_color_grad
+        int fused_shN_iteration_ = -1;   // last iteration whose SH-rest step the backward took
+        bool shN_grad_dirty_ = false;    // the SH-rest gradient was handed out since it was last zeroed
+        std::uint8_t zeroed_grad_mask_ = 0u;
+        std::optional<lfs::core::TensorExecutionTarget> last_execution_target_;
+        // Per-primitive [N, 2] uint8 tags, the step each row was last brought up to (lfs/training/lazy_adam.hpp).
+        // Allocated only for backends with lazy Adam.
+        lfs::core::Tensor lazy_last_step_;
+        lfs::core::Tensor geom_last_step_;
+        size_t lazy_reserved_capacity_ = 0;
+        std::uint32_t last_shn_committed_step_ = 0u;
+        std::uint32_t last_geom_committed_step_ = 0u;
+        bool lazy_shn_standalone_ = false;
+        bool lazy_geom_standalone_ = false;
+        bool rows_unsettled_ = false;
+
+        void ensure_lazy_step_buffer(
+            lfs::core::Tensor& buf, size_t n_live, std::uint32_t init_committed_step,
+            lfs::core::TensorExecutionTarget target);
 
         lfs::core::Tensor& get_param(ParamType type);
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
-        void step_shN(int iteration, bool apply_sh_warmup);
+        // A color source replaces the SH-rest gradient buffer.
+        void step_shN(int iteration, bool apply_sh_warmup,
+                      const lfs::gpu_ops::ShColorGradient* color = nullptr);
         [[nodiscard]] const lfs::gpu_ops::AdamOps& adam_ops() const;
         [[nodiscard]] lfs::gpu_ops::AdamHyper adam_hyper() const;
         [[nodiscard]] lfs::gpu_ops::AdamModifiers adam_modifiers() const;
+        [[nodiscard]] bool shN_value_bounds_bound() const;
+        [[nodiscard]] lfs::gpu_ops::ShStepParams sh_step_params(const AdamParamState& state) const;
         void validate_mean_step_far_mask();
         [[nodiscard]] bool ray_depth_bound();
         size_t compute_new_capacity(size_t current_capacity, size_t required_size) const;

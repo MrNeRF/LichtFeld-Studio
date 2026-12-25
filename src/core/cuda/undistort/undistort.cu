@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/cuda_error.hpp"
+#include "core/device/lens_sampling.hpp"
 #include "core/gpu_backend_fwd.hpp"
 #include "core/logger.hpp"
 #include "core/tensor_cuda_interop.hpp"
@@ -32,9 +34,8 @@ namespace lfs::core::cuda {
                 float* __restrict__ dst,
                 const int channels,
                 const int output_y_offset,
-                const int quadrature,
                 const UndistortParams params) {
-            undistort_image_kernel_impl<false>(src, dst, channels, output_y_offset, quadrature, params, 0);
+            undistort_image_kernel_impl<false>(src, dst, channels, output_y_offset, params, 0);
         }
 
         __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
@@ -55,9 +56,8 @@ namespace lfs::core::cuda {
                 const int channels,
                 const AreaFilterMode mode,
                 const int output_y_offset,
-                const int quadrature,
                 const UndistortParams params) {
-            undistort_area_kernel_impl<false>(src, dst, channels, mode, output_y_offset, quadrature, params, 0);
+            undistort_area_kernel_impl<false>(src, dst, channels, mode, output_y_offset, params, 0);
         }
 
         __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
@@ -105,6 +105,7 @@ namespace lfs::core::cuda {
             int64_t(x) + width > full_params.dst_width || int64_t(y) + height > full_params.dst_height) {
             throw std::invalid_argument("Invalid undistort image source or destination region");
         }
+        detail::validate_undistort_lens(full_params);
         const GpuBackendScope backend_scope(GpuBackend::CUDA);
         const CUDAStreamGuard stream_guard(stream);
         const auto input = src.contiguous();
@@ -126,12 +127,12 @@ namespace lfs::core::cuda {
             const dim3 grid((width + BLOCK_DIM - 1) / BLOCK_DIM, (tile_rows + BLOCK_DIM - 1) / BLOCK_DIM);
             if (input.dtype() == DataType::UInt8) {
                 undistort_image_kernel<<<grid, block, 0, stream>>>(
-                    input.ptr<std::uint8_t>(), dst.ptr<float>(), channels, output_y, area_quadrature(params), params);
+                    input.ptr<std::uint8_t>(), dst.ptr<float>(), channels, output_y, params);
                 if (cudaGetLastError() != cudaSuccess)
                     throw std::runtime_error("undistort image UInt8 kernel launch failed");
             } else {
                 undistort_image_kernel<<<grid, block, 0, stream>>>(
-                    input.ptr<float>(), dst.ptr<float>(), channels, output_y, area_quadrature(params), params);
+                    input.ptr<float>(), dst.ptr<float>(), channels, output_y, params);
                 if (cudaGetLastError() != cudaSuccess)
                     throw std::runtime_error("undistort image Float32 kernel launch failed");
             }
@@ -154,10 +155,7 @@ namespace lfs::core::cuda {
         const CUDAStreamGuard stream_guard(stream);
         const auto input = src.contiguous();
         input.sync_to_stream(stream);
-        const int channels = static_cast<int>(input.shape()[0]);
-        assert(channels > 0 && channels <= 4);
-        assert(static_cast<int>(src.shape()[1]) == params.dst_height);
-        assert(static_cast<int>(src.shape()[2]) == params.dst_width);
+        const int channels = detail::validated_undistort_channels(input, params, false);
 
         auto dst = Tensor::zeros(
             {static_cast<size_t>(channels), static_cast<size_t>(params.src_height),
@@ -176,8 +174,7 @@ namespace lfs::core::cuda {
                 input.ptr<float>(), dst.ptr<float>(), validity_mask.ptr<uint8_t>(),
                 channels, output_y, params);
         }
-        const cudaError_t error = cudaGetLastError();
-        assert(error == cudaSuccess && "distort_image_to_source_kernel launch failed");
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "distort_image_to_source_kernel launch");
         return dst;
     }
 
@@ -193,12 +190,11 @@ namespace lfs::core::cuda {
             const auto input = src.contiguous();
             input.sync_to_stream(stream);
             const bool scalar = input.ndim() == 2;
-            const int channels = scalar ? 1 : static_cast<int>(input.shape()[0]);
-            assert((scalar || src.ndim() == 3) && channels > 0 && channels <= 4);
-            assert(static_cast<int>(src.shape()[src.ndim() - 2]) == params.src_height);
-            assert(static_cast<int>(src.shape()[src.ndim() - 1]) == params.src_width);
-            if (mode == AreaFilterMode::NORMAL)
-                assert(!scalar && channels == 3);
+            const int channels = detail::validated_undistort_channels(input, params, true);
+            if ((mode == AreaFilterMode::NORMAL && (scalar || channels != 3)) ||
+                (mode == AreaFilterMode::DEPTH && !scalar) ||
+                (mode == AreaFilterMode::THREE_CLASS && !scalar))
+                throw std::invalid_argument("Undistortion input has the wrong channel layout");
 
             TensorShape output_shape = scalar
                                            ? TensorShape({static_cast<size_t>(params.dst_height),
@@ -214,18 +210,19 @@ namespace lfs::core::cuda {
                     (params.dst_width + BLOCK_DIM - 1) / BLOCK_DIM,
                     (tile_rows + BLOCK_DIM - 1) / BLOCK_DIM);
                 undistort_area_kernel<<<grid, block, 0, stream>>>(
-                    input.ptr<float>(), dst.ptr<float>(), channels, mode, output_y,
-                    area_quadrature(params), params);
+                    input.ptr<float>(), dst.ptr<float>(), channels, mode, output_y, params);
             }
-            const cudaError_t error = cudaGetLastError();
-            assert(error == cudaSuccess && "undistort_area_kernel launch failed");
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "undistort_area_kernel launch");
             return dst;
         }
     } // namespace
 
     Tensor undistort_mask_area(
-        const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
-        return launch_undistort_area(src, params, AreaFilterMode::NONNEGATIVE, stream);
+        const Tensor& src, const UndistortParams& params, cudaStream_t stream, const MaskSampling sampling) {
+        return launch_undistort_area(
+            src, params,
+            sampling == MaskSampling::ThreeClass ? AreaFilterMode::THREE_CLASS : AreaFilterMode::NONNEGATIVE,
+            stream);
     }
 
     Tensor undistort_depth_area(
@@ -250,12 +247,10 @@ namespace lfs::core::cuda {
             const auto input = src.contiguous();
             input.sync_to_stream(stream);
             const bool scalar = input.ndim() == 2;
-            const int channels = scalar ? 1 : static_cast<int>(input.shape()[0]);
-            assert((scalar || src.ndim() == 3) && channels > 0 && channels <= 4);
-            assert(static_cast<int>(src.shape()[src.ndim() - 2]) == params.dst_height);
-            assert(static_cast<int>(src.shape()[src.ndim() - 1]) == params.dst_width);
-            if (mode == AreaFilterMode::NORMAL)
-                assert(!scalar && channels == 3);
+            const int channels = detail::validated_undistort_channels(input, params, false);
+            if ((mode == AreaFilterMode::NORMAL && (scalar || channels != 3)) ||
+                (mode == AreaFilterMode::DEPTH && !scalar))
+                throw std::invalid_argument("Undistortion input has the wrong channel layout");
 
             TensorShape output_shape = scalar
                                            ? TensorShape({static_cast<size_t>(params.src_height),
@@ -273,8 +268,7 @@ namespace lfs::core::cuda {
                 distort_area_to_source_kernel<<<grid, block, 0, stream>>>(
                     input.ptr<float>(), dst.ptr<float>(), channels, mode, output_y, params);
             }
-            const cudaError_t error = cudaGetLastError();
-            assert(error == cudaSuccess && "distort_area_to_source_kernel launch failed");
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "distort_area_to_source_kernel launch");
             return dst;
         }
     } // namespace
@@ -303,8 +297,8 @@ namespace lfs::core::cuda {
     }
 
     Tensor inverse_distortion_sample_map(const UndistortParams& params, cudaStream_t stream) {
+        detail::validate_undistort_lens(params);
         assert(!is_view(params));
-        assert(params.src_width > 0 && params.src_height > 0);
         nvtxRangePush("inverse_distortion_sample_map");
         const CUDAStreamGuard stream_guard(stream);
         auto samples = Tensor::empty(
@@ -316,8 +310,7 @@ namespace lfs::core::cuda {
             (params.src_height + BLOCK_DIM - 1) / BLOCK_DIM);
         inverse_distortion_sample_map_kernel<<<grid, block, 0, stream>>>(
             reinterpret_cast<float2*>(samples.ptr<float>()), params);
-        const cudaError_t error = cudaGetLastError();
-        assert(error == cudaSuccess && "inverse_distortion_sample_map_kernel launch failed");
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "inverse_distortion_sample_map_kernel launch");
         nvtxRangePop();
         return samples;
     }

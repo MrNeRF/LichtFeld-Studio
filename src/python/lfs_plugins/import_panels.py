@@ -184,6 +184,7 @@ class NewProjectPanel(_ImportDialogPanel):
         self._source_path = ""
         self._source_kind = "blank"
         self._dataset_info = None
+        self._temporal_capture = None
         self._images_path = ""
         self._init_path = ""
         self._ppisp_sidecar_path = ""
@@ -215,6 +216,9 @@ class NewProjectPanel(_ImportDialogPanel):
 
         model.bind_func("panel_label", lambda: lf.ui.tr("new_project.title"))
         model.bind_func("source_is_dataset", lambda: self._source_kind == "dataset")
+        model.bind_func("source_is_temporal", lambda: self._source_kind == "temporal")
+        model.bind_func("show_max_width", lambda: self._source_kind in {"dataset", "temporal"})
+        model.bind_func("temporal_summary", self._temporal_summary)
         model.bind_func("embed_dataset_visible", lambda: self._source_kind == "dataset")
         model.bind_func("advanced_expanded", lambda: self._advanced_expanded)
         model.bind_func("can_create", self._can_create)
@@ -244,6 +248,7 @@ class NewProjectPanel(_ImportDialogPanel):
         model.bind_event("browse_destination", self._on_browse_destination)
         model.bind_event("browse_folder", self._on_browse_folder)
         model.bind_event("browse_file", self._on_browse_file)
+        model.bind_event("browse_sequence", self._on_browse_sequence)
         model.bind_event("browse_images", self._on_browse_images)
         model.bind_event("browse_init", self._on_browse_init)
         model.bind_event("browse_ppisp_sidecar", self._on_browse_ppisp_sidecar)
@@ -281,6 +286,7 @@ class NewProjectPanel(_ImportDialogPanel):
         self._source_path = ""
         self._source_kind = "blank"
         self._dataset_info = None
+        self._temporal_capture = None
         self._images_path = ""
         self._init_path = ""
         self._centralize_dataset = "off"
@@ -319,7 +325,7 @@ class NewProjectPanel(_ImportDialogPanel):
 
     def _preview_base_path(self, dataset_path: str) -> Path:
         path = Path(dataset_path)
-        if path.suffix.lower() == ".json":
+        if path.suffix.lower() in {".json", ".opf"}:
             return path.parent
         return path
 
@@ -327,6 +333,7 @@ class NewProjectPanel(_ImportDialogPanel):
         next_value = str(source_path).strip()
         self._source_path = next_value
         self._dataset_info = None
+        self._temporal_capture = None
         if not next_value:
             self._source_kind = "blank"
         elif self._is_splat_path(next_value):
@@ -339,6 +346,9 @@ class NewProjectPanel(_ImportDialogPanel):
         self._dirty_model(
             "source_path",
             "source_is_dataset",
+            "source_is_temporal",
+            "show_max_width",
+            "temporal_summary",
             "embed_dataset_visible",
             "images_path",
             "sparse_path",
@@ -362,7 +372,20 @@ class NewProjectPanel(_ImportDialogPanel):
         if lf.io.is_ssog_path(path) or lf.io.is_tiles3d_path(path):
             return True
         suffix = Path(path).suffix.lower()
-        return suffix in {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad"} or suffix.startswith(".usd")
+        return suffix in {".ply", ".sog", ".ssog", ".lcc2", ".spz", ".glb", ".rad", ".trigsbin", ".asog"} or suffix.startswith(".usd")
+
+    @staticmethod
+    def _resolve_slam_capture_path(path: str) -> str:
+        slam = getattr(lf, "slam", None)
+        resolver = getattr(slam, "resolve_capture_path", None) if slam is not None else None
+        if callable(resolver):
+            return str(resolver(path) or "")
+        candidate = Path(path)
+        if candidate.is_file() and candidate.suffix.lower() in {
+            ".mp4", ".mov", ".m4v", ".qt", ".avi", ".mkv", ".webm", ".flv", ".wmv", ".insv", ".osv", ".mcap"
+        }:
+            return str(candidate)
+        return ""
 
     def _set_source_path(self, value, derive_name=False):
         previous = self._source_path
@@ -423,12 +446,19 @@ class NewProjectPanel(_ImportDialogPanel):
             kind = "blank" if not path else "invalid"
             info = None
             colmap = False
+            temporal = None
             try:
                 if cancel.is_set():
                     if cancel is self._source_probe_cancel:
                         self._source_probe_active = False
                     return
-                if path and lf.is_dataset_path(path):
+                if path:
+                    probe = getattr(lf, "_probe_temporal_capture", None)
+                    if probe is not None:
+                        temporal = probe(path)
+                if temporal is not None:
+                    kind = "temporal"
+                elif path and lf.is_dataset_path(path):
                     kind = "dataset"
                     base = str(self._preview_base_path(path))
                     info = lf.detect_dataset_info(base, images_path=images) if images else lf.detect_dataset_info(base)
@@ -436,6 +466,8 @@ class NewProjectPanel(_ImportDialogPanel):
                                   _directory_has_colmap_file(str(info.sparse_path)))
                 elif path and Path(path).is_file() and self._is_splat_path(path):
                     kind = "splat"
+                elif path and self._resolve_slam_capture_path(path):
+                    kind = "slam"
             except Exception:
                 kind = "invalid"
             base = name.strip() or "untitled"
@@ -446,7 +478,7 @@ class NewProjectPanel(_ImportDialogPanel):
             while (Path(location) / f"{deduped}.licht").exists():
                 deduped = f"{base}-{suffix}"
                 suffix += 1
-            result = (kind, info, colmap, target_exists, base, deduped)
+            result = (kind, info, temporal, colmap, target_exists, base, deduped)
 
             def complete() -> None:
                 if generation != self._source_generation or cancel.is_set():
@@ -459,6 +491,7 @@ class NewProjectPanel(_ImportDialogPanel):
                 (
                     self._source_kind,
                     self._dataset_info,
+                    self._temporal_capture,
                     self._colmap_available,
                     target_exists,
                     base,
@@ -579,7 +612,7 @@ class NewProjectPanel(_ImportDialogPanel):
     def _can_create(self) -> bool:
         return (
             self._name_is_valid()
-            and self._source_kind in {"blank", "dataset", "splat"}
+            and self._source_kind in {"blank", "dataset", "splat", "slam", "temporal"}
             and not self._images_missing()
         )
 
@@ -612,6 +645,17 @@ class NewProjectPanel(_ImportDialogPanel):
     def _location_preview(self) -> str:
         template = lf.ui.tr("new_project.location_preview") or "Will be created at: {path}"
         return template.replace("{path}", str(self._target_path()))
+
+    def _temporal_summary(self) -> str:
+        if self._source_kind != "temporal":
+            return ""
+        capture = self._temporal_capture
+        duration = capture["last_seconds"] - capture["first_seconds"]
+        return (
+            lf.ui.tr("new_project.temporal_summary")
+            .replace("{frames}", str(capture["frame_count"]))
+            .replace("{seconds}", f"{duration:.3f}")
+        )
 
     def _create_hint(self) -> str:
         if self._target_exists():
@@ -785,7 +829,15 @@ class NewProjectPanel(_ImportDialogPanel):
             self._start_source_probe()
 
     def _on_browse_file(self, _handle=None, _ev=None, _args=None):
-        path = lf.ui.open_ply_file_dialog("")
+        picker = getattr(lf.ui, "open_new_project_file_dialog", lf.ui.open_ply_file_dialog)
+        path = picker("")
+        if path:
+            self._set_source_path(path)
+            self._source_probe_due = 0.0
+            self._start_source_probe()
+
+    def _on_browse_sequence(self, _handle=None, _ev=None, _args=None):
+        path = lf.ui.open_json_file_dialog()
         if path:
             self._set_source_path(path)
             self._source_probe_due = 0.0
@@ -797,6 +849,7 @@ class NewProjectPanel(_ImportDialogPanel):
 
         source_path = self._source_path.strip()
         source_kind = self._source_kind
+        temporal_manifest = self._temporal_capture["manifest"] if source_kind == "temporal" else None
         target = self._target_path()
         init_path = self._init_path.strip()
         ppisp_sidecar_path = self._ppisp_sidecar_path.strip()
@@ -814,7 +867,8 @@ class NewProjectPanel(_ImportDialogPanel):
         def _commit(stop_training: bool, overwrite: bool) -> None:
             if (
                 not self._name_is_valid()
-                or self._source_kind not in {"blank", "dataset", "splat"}
+                or self._source_kind != source_kind
+                or self._source_path.strip() != source_path
                 or self._target_path() != target
             ):
                 self._dirty_model()
@@ -872,8 +926,21 @@ class NewProjectPanel(_ImportDialogPanel):
                 lf.load_file(**load_kwargs)
                 if embed_dataset:
                     lf.project_embed_dataset()
+            elif source_kind == "temporal":
+                lf.load_file(path=temporal_manifest, is_dataset=True, max_width=max_width,
+                             stop_training=stop_training, discard_changes=True, temporal_capture=True)
             elif source_kind == "splat":
                 lf.load_file(path=source_path, is_dataset=False, discard_changes=True)
+            elif source_kind == "slam":
+                from .capture import open_capture, use_legacy_windows
+
+                resolved = self._resolve_slam_capture_path(source_path) or source_path
+                if use_legacy_windows():
+                    from .slam_panel import open_video
+
+                    open_video(resolved)
+                else:
+                    open_capture(resolved)
 
         def _after_consent(overwrite: bool) -> None:
             confirm_discard_work_then(
@@ -981,7 +1048,7 @@ class ResumeCheckpointPanel(_ImportDialogPanel):
             self._handle.dirty(field)
 
     def _validate_dataset(self, path: str) -> bool:
-        return bool(path) and Path(path).is_dir()
+        return bool(path) and (Path(path).is_dir() or lf.is_dataset_path(path))
 
     def _checkpoint_filename(self) -> str:
         if not self._checkpoint_path:

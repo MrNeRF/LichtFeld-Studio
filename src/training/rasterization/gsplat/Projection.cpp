@@ -11,6 +11,7 @@
 namespace gsplat_lfs {
 
     void projection_ut_3dgs_fused(
+        Workspace& saved,
         const float* means,
         const float* quats,
         const float* scales,
@@ -55,7 +56,7 @@ namespace gsplat_lfs {
         }
 
         launch_projection_ut_3dgs_fused_kernel(
-            means, quats, scales, opacities,
+            saved, means, quats, scales, opacities,
             viewmats0, viewmats1, Ks,
             N, C, image_width, image_height,
             eps2d, near_plane, far_plane, radius_clip,

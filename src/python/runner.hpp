@@ -224,4 +224,30 @@ namespace lfs::python {
      */
     LFS_PYTHON_RUNTIME_API std::vector<CapabilityInfo> list_capabilities();
 
+    LFS_PYTHON_RUNTIME_API void reset_slam_project();
+
+    /**
+     * @brief Whether captures open in the separate Camera Tracking window instead of Capture.
+     * @return The saved preference, or false while Python is not running.
+     */
+    [[nodiscard]] LFS_PYTHON_RUNTIME_API bool uses_legacy_capture_windows();
+
+    /**
+     * @brief Open the Camera Tracking panel with a local capture loaded.
+     * @param path Capture file or directory (.mp4, .mov, .insv, .osv, .mcap, or folder).
+     * @param auto_start If true, start tracking once metadata inspection completes.
+     * @param output_path Optional COLMAP export destination passed via -o.
+     * @return true if the panel hook was invoked successfully.
+     */
+    LFS_PYTHON_RUNTIME_API bool open_slam_capture(const std::filesystem::path& path,
+                                                  bool auto_start,
+                                                  const std::filesystem::path& output_path = {});
+
+    LFS_PYTHON_RUNTIME_API bool open_slam_capture(const std::vector<std::filesystem::path>& paths,
+                                                  bool auto_start,
+                                                  const std::filesystem::path& output_path = {},
+                                                  const std::filesystem::path& calibration_path = {},
+                                                  const std::vector<std::filesystem::path>& mask_paths = {},
+                                                  bool append_videos = false);
+
 } // namespace lfs::python

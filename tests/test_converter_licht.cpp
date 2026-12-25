@@ -3,11 +3,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <limits>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <streambuf>
 #include <string>
@@ -20,6 +24,8 @@
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
 #include "io/exporter.hpp"
+#include "io/formats/animated_splat_container.hpp"
+#include "io/formats/asog_stream.hpp"
 #include "io/formats/ply.hpp"
 #include "io/loader.hpp"
 #include "io/project_document.hpp"
@@ -27,6 +33,7 @@
 #include "licht_test_support.hpp"
 #include "training/checkpoint.hpp"
 #include "training/strategies/mcmc.hpp"
+#include "training/training_setup.hpp"
 
 namespace fs = std::filesystem;
 using namespace lfs::core;
@@ -305,6 +312,554 @@ namespace {
             ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
         }
     };
+
+    TEST_F(ConverterLichtTest, SamplesTemporalPlyAtExplicitRateIntoNewDirectory) {
+        if (lfs::core::default_gpu_backend() == lfs::core::GpuBackend::Vulkan)
+            GTEST_SKIP() << "Vulkan has no operations for splats that move over time";
+        const auto input = temp_dir / "motion.ply";
+        const auto output = temp_dir / "frames";
+        auto model = make_splat(2);
+        model->temporal_time_range = TemporalSplatTimeRange{4.0, 5.0};
+        std::vector<TemporalSplatRow> rows(model->size());
+        for (auto& row : rows)
+            row[2] = 1.0;
+        model->temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(rows);
+        ASSERT_TRUE(save_ply(*model, {.output_path = input}));
+        auto params = make_convert_params(input, output);
+        params.sequence_fps = 2.0;
+        ASSERT_EQ(lfs::app::run_converter(params), 0);
+        std::ifstream manifest;
+        ASSERT_TRUE(lfs::core::open_file_for_read(output / "sequence.json", std::ios::binary, manifest));
+        const auto reference = nlohmann::json::parse(manifest);
+        EXPECT_EQ(reference.at("type"), "lichtfeld.splat_sequence");
+        EXPECT_EQ(reference.at("version"), 1);
+        EXPECT_EQ(reference.at("fps"), 2.0);
+        EXPECT_EQ(reference.at("frames"), nlohmann::json::array({"frame_000000.ply", "frame_000001.ply", "frame_000002.ply"}));
+        for (int i = 0; i < 3; ++i) {
+            const auto pose = load_ply(output / std::format("frame_{:06}.ply", i));
+            ASSERT_TRUE(pose);
+            EXPECT_EQ(pose->value.size(), 2u);
+            EXPECT_EQ(pose->value.means_raw().cpu().to_vector(), model->means_raw().cpu().to_vector());
+        }
+        EXPECT_FALSE(fs::exists(output / "frame_000003.ply"));
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        params.input_path = output / "frame_000000.ply";
+        params.output_path = temp_dir / "rejected";
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+    }
+
+    TEST_F(ConverterLichtTest, AsogReadsSegmentBoundsAndFivePlaneSignedValues) {
+        constexpr unsigned char compressed[]{120, 156, 99, 248, 207, 200, 248, 159, 129,
+                                             17, 8, 1, 15, 16, 2, 3};
+        const nlohmann::json descriptor{{"count", 2u}, {"channels", 1u}, {"planes", 5u}, {"byteOffset", 0u}, {"byteLength", sizeof(compressed)}, {"delta", true}, {"zigzag", true}};
+        const nlohmann::json manifest{
+            {"format", "asog"},
+            {"version", 2},
+            {"count", 2u},
+            {"streams", nlohmann::json::array()},
+            {"segments", nlohmann::json::array({{{"clips", nlohmann::json::array({0})},
+                                                 {"count", 2u},
+                                                 {"byteOffset", 0u},
+                                                 {"byteLength", sizeof(compressed)},
+                                                 {"streams", nlohmann::json::array({descriptor})}}})}};
+        const auto metadata = manifest.dump();
+        const uint64_t payload_offset = (64 + metadata.size() + 63) & ~uint64_t{63};
+        const animated::Header header{{'A', 'S', 'O', 'G'}, 0, 0, 64, metadata.size(), payload_offset, sizeof(compressed), 0, 0};
+        std::string bytes(reinterpret_cast<const char*>(&header), sizeof(header));
+        bytes += metadata;
+        bytes.resize(payload_offset, '\0');
+        bytes.append(reinterpret_cast<const char*>(compressed), sizeof(compressed));
+        std::istringstream input(bytes);
+        const auto file = asog::open(input);
+        const auto blocks = asog::stream_blocks(file);
+        ASSERT_EQ(blocks.size(), 1u);
+        const auto& block = blocks.front();
+        const auto stream = asog::Stream::parse(block.descriptors->at(0), block.rows, 1, block.offset, block.length);
+        const auto decoded = stream.inflate(input, file);
+        const auto first = stream.value(decoded, 0, 0, 0);
+        EXPECT_EQ(first, 0x101ff0100LL / 2);
+        EXPECT_EQ(stream.value(decoded, 1, 0, first), first - 256);
+        EXPECT_THROW((void)asog::Stream::parse(descriptor, 2, 1, 0, sizeof(compressed) - 1), std::runtime_error);
+        auto wrong_size = stream;
+        wrong_size.rows = 1;
+        EXPECT_THROW((void)wrong_size.inflate(input, file), std::runtime_error);
+    }
+
+    TEST_F(ConverterLichtTest, AsogDequantizesAxialTranslationSeparatelyFromAngularMotion) {
+        const nlohmann::json manifest = nlohmann::json::parse(R"({
+            "mu":{"scale":2048},"logsigma":{"min":0,"max":0,"bits":8},
+            "motion":{"qp":2,"qa":8,"sm":2,"midO":3,"midG":2,"r_min":0.02,"mref_samples":9}
+        })");
+        const auto q = asog::MotionQuantization::parse(manifest);
+        asog::QuantizedMotion encoded{.center = 512, .duration = 255, .rotation = {3, 0, 0, 1, 0, 0, 3, 0, 0}, .translation = {1, 1, 1, 1, 1}};
+        const auto decoded = asog::decode_motion(q, encoded, {1, 0, 0});
+        EXPECT_DOUBLE_EQ(decoded.center, 0.25);
+        EXPECT_DOUBLE_EQ(decoded.rotation[0], 0.003);
+        EXPECT_DOUBLE_EQ(decoded.rotation[3], 0.003);
+        EXPECT_NEAR(decoded.axial_dot[0], 0.000003, 1e-14);
+        EXPECT_NEAR(decoded.axial_dot[2], 0.000006, 1e-14);
+        encoded.duration = 256;
+        EXPECT_THROW((void)asog::decode_motion(q, encoded, {1, 0, 0}), std::runtime_error);
+    }
+
+    TEST_F(ConverterLichtTest, AsogRoundTripRetainsQuarticMotionInProject) {
+        auto model = make_shaped_splat(2, 1);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        (*rows)[0][2] = 1;
+        auto& dynamic = (*rows)[1];
+        dynamic[0] = 0.5;
+        dynamic[2] = axial_quartic_motion_tag;
+        dynamic[12] = dynamic[18] = dynamic[24] = 1.0;
+        for (const auto slot : axial_quartic_slots)
+            dynamic[slot] = 0.3;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 3, 0, 3}, {1, 3, 2, 3, 1, 1, 0}};
+        timeline->groups = {{1, 0}, {1, 1}};
+        model->playback_timeline = timeline;
+        const auto asset = temp_dir / "motion.asog";
+        const auto encoded = save_asog(*model, asset, 2.0);
+        ASSERT_TRUE(encoded) << encoded.error().format();
+        const auto cancelled_path = temp_dir / "cancelled.asog";
+        float progress_seen = 0;
+        const auto cancelled = save_asog(*model, cancelled_path, 2.0, [&](float percent, const std::string&) {
+            EXPECT_GE(percent, progress_seen);
+            progress_seen = percent;
+            return percent < 65;
+        });
+        ASSERT_FALSE(cancelled);
+        EXPECT_EQ(cancelled.error().code, ErrorCode::CANCELLED);
+        EXPECT_GE(progress_seen, 65);
+        EXPECT_FALSE(fs::exists(cancelled_path));
+        std::ifstream input;
+        ASSERT_TRUE(open_file_for_read(asset, std::ios::binary, input));
+        const auto container = asog::open(input);
+        EXPECT_EQ(container.manifest.at("version"), 2);
+        ASSERT_EQ(asog::stream_blocks(container).size(), 2u);
+        auto time_manifest = container.manifest;
+        time_manifest["timeline"].erase("totalFrames");
+        for (auto& clip : time_manifest["clips"]) {
+            for (const auto* key : {"activeFrameStart", "activeFrameEndExclusive", "coreFrameStart", "coreFrameEndExclusive"})
+                clip["global"].erase(key);
+        }
+        std::vector<std::byte> payload(container.header.payload_bytes);
+        container.read(input, 0, payload);
+        auto load_time_manifest = [&](const nlohmann::json& manifest) {
+            const auto json = manifest.dump();
+            auto header = container.header;
+            header.manifest_bytes = json.size();
+            header.payload_offset = (64 + json.size() + 63) & ~uint64_t{63};
+            const auto path = temp_dir / "time-fields.asog";
+            std::ofstream out(path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+            out.write(json.data(), json.size());
+            const std::string pad(header.payload_offset - 64 - json.size(), '\0');
+            out.write(pad.data(), pad.size());
+            out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+            out.close();
+            return Loader::create()->load(path);
+        };
+        const auto time_only = load_time_manifest(time_manifest);
+        ASSERT_TRUE(time_only);
+        const auto& time_only_splat = std::get<std::shared_ptr<SplatData>>(time_only->data);
+        EXPECT_EQ(time_only_splat->playback_timeline->clips[1].active_start, 1);
+        EXPECT_NEAR(time_only_splat->temporal_rows->at(1)[0], dynamic[0], 1.0 / 2048);
+        auto unsupported_transition = time_manifest;
+        unsupported_transition["clips"][1]["render"]["fadeCurve"] = "linear";
+        const auto invalid_fade = load_time_manifest(unsupported_transition);
+        ASSERT_FALSE(invalid_fade);
+        EXPECT_NE(invalid_fade.error().message.find("Unsupported ASOG clip transition"), std::string::npos);
+
+        auto near_integer = time_manifest;
+        near_integer["clips"][1]["global"]["activeTimeStart"] = 0.50000002;
+        near_integer["clips"][1]["global"]["activeFrameStart"] = 1;
+        near_integer["segments"][1]["timeStart"] = 0.50000002;
+        const auto snapped = load_time_manifest(near_integer);
+        ASSERT_TRUE(snapped);
+        EXPECT_FALSE(std::get<std::shared_ptr<SplatData>>(snapped->data)->playback_timeline->requires_extended_clip_boundaries());
+        near_integer["clips"][1]["global"]["activeTimeStart"] = 0.625;
+        near_integer["segments"][1]["timeStart"] = 0.625;
+        EXPECT_FALSE(load_time_manifest(near_integer));
+        auto overlap = time_manifest;
+        auto& streams = overlap["segments"][0]["streams"];
+        streams[1]["byteOffset"] = streams[0]["byteOffset"];
+        const auto rejected_overlap = load_time_manifest(overlap);
+        ASSERT_FALSE(rejected_overlap);
+        EXPECT_NE(rejected_overlap.error().message.find("Overlapping ASOG"), std::string::npos);
+        time_manifest["clips"][1]["global"]["activeFrameStart"] = 0;
+        EXPECT_FALSE(load_time_manifest(time_manifest));
+        time_manifest["clips"][1]["global"].erase("activeFrameStart");
+        time_manifest["clips"][1]["global"]["activeTimeStart"] = 0.625;
+        time_manifest["clips"][1]["global"]["coreTimeStart"] = 1.125;
+        time_manifest["segments"][1]["timeStart"] = 0.625;
+        time_manifest["clips"][0]["global"]["activeTimeStart"] = -0.125;
+        time_manifest["clips"][0]["global"]["activeTimeEnd"] = 1.75;
+        time_manifest["segments"][0]["timeStart"] = -0.125;
+        time_manifest["segments"][0]["timeEnd"] = 1.75;
+        ASSERT_TRUE(load_time_manifest(time_manifest));
+        const auto subframe_project = temp_dir / "subframe.licht";
+        ASSERT_TRUE(create_splat_project(temp_dir / "time-fields.asog", subframe_project, false, true));
+        const auto subframe_reader = ProjectReader::open(subframe_project);
+        ASSERT_TRUE(subframe_reader);
+        EXPECT_TRUE(subframe_reader->commit().required_reader_capabilities.contains(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1));
+        EXPECT_TRUE(subframe_reader->commit().required_writer_capabilities.contains(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1));
+        ReaderOptions old_reader;
+        old_reader.reader_capabilities.set(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1, false);
+        EXPECT_FALSE(ProjectReader::open(subframe_project, old_reader));
+        const auto subframe = load_project_splats(subframe_project, false, {}, ProjectSplatMotion::Preserve);
+        ASSERT_TRUE(subframe);
+        const auto schedule = subframe->splats->playback_timeline;
+        ASSERT_TRUE(schedule);
+        EXPECT_DOUBLE_EQ(schedule->clips[0].active_start, -0.25);
+        EXPECT_DOUBLE_EQ(schedule->clips[0].active_end, 3.5);
+        EXPECT_DOUBLE_EQ(schedule->clips[1].active_start, 1.25);
+        EXPECT_DOUBLE_EQ(schedule->clips[1].opacity(1.75), 0.5);
+        const auto subframe_asset = temp_dir / "subframe-export.asog";
+        ASSERT_TRUE(save_asog(*subframe->splats, subframe_asset));
+        std::ifstream subframe_input;
+        ASSERT_TRUE(open_file_for_read(subframe_asset, std::ios::binary, subframe_input));
+        const auto subframe_container = asog::open(subframe_input);
+        EXPECT_DOUBLE_EQ(subframe_container.manifest["segments"][1]["timeStart"].get<double>(), 0.625);
+        EXPECT_DOUBLE_EQ(subframe_container.manifest["clips"][1]["global"]["coreTimeStart"].get<double>(), 1.125);
+        const auto project = temp_dir / "motion.licht";
+        ASSERT_TRUE(create_splat_project(asset, project, false, true));
+        const auto reopened = load_project_splats(project, false, {}, ProjectSplatMotion::Preserve);
+        ASSERT_TRUE(reopened);
+        const auto& splat = *reopened->splats;
+        ASSERT_TRUE(splat.has_temporal_motion());
+        ASSERT_TRUE(splat.playback_timeline);
+        ASSERT_EQ(splat.size(), 2u);
+        EXPECT_DOUBLE_EQ(splat.temporal_rows->at(0)[2], 1);
+        const auto& decoded = splat.temporal_rows->at(1);
+        EXPECT_DOUBLE_EQ(decoded[2], axial_quartic_motion_tag);
+        EXPECT_NEAR(decoded[12], 1.0, 0.01);
+        EXPECT_NEAR(decoded[9], 0.3, 0.01);
+        EXPECT_FALSE(save_trigsbin(splat, temp_dir / "unsupported.trigsbin"));
+        EXPECT_FALSE(fs::exists(temp_dir / "unsupported.trigsbin"));
+
+        // ASOG files declaring embedded audio are cleanly rejected.
+        {
+            auto audio_manifest = container.manifest;
+            audio_manifest["audio"] = {{"mime", "audio/wav"}, {"byteOffset", 0u}, {"byteLength", 4u}};
+            const auto audio_res = load_time_manifest(audio_manifest);
+            ASSERT_FALSE(audio_res);
+            EXPECT_NE(audio_res.error().message.find("embedded audio is not supported"), std::string::npos);
+        }
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        const auto trimmed = temp_dir / "trimmed.asog";
+        ASSERT_TRUE(save_asog(*model, trimmed));
+        const auto loaded = Loader::create()->load(trimmed);
+        ASSERT_TRUE(loaded);
+        const auto& trimmed_timeline = std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline;
+        ASSERT_TRUE(trimmed_timeline);
+        ASSERT_EQ(trimmed_timeline->clips.size(), 1u);
+        EXPECT_EQ(trimmed_timeline->frames, 3);
+        EXPECT_EQ(trimmed_timeline->clips.front().active_start, 1);
+        ASSERT_EQ(trimmed_timeline->groups.size(), 1u);
+        EXPECT_EQ(trimmed_timeline->groups.front().clip, 0);
+
+        const auto quartic_target = temp_dir / "quartic-without-audio.trigsbin";
+        const auto quartic_export = save_trigsbin(*model, quartic_target);
+        ASSERT_FALSE(quartic_export);
+        EXPECT_EQ(quartic_export.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_NE(quartic_export.error().message.find("axial quartic motion"), std::string::npos);
+        EXPECT_FALSE(fs::exists(quartic_target));
+
+        auto quartic_ply_model = model->clone();
+        quartic_ply_model.playback_timeline.reset();
+        const auto quartic_ply = temp_dir / "unsupported-quartic.ply";
+        const auto rejected_ply = save_ply(quartic_ply_model, {.output_path = quartic_ply});
+        ASSERT_FALSE(rejected_ply);
+        EXPECT_NE(rejected_ply.error().message.find("axial quartic motion"), std::string::npos);
+        EXPECT_FALSE(fs::exists(quartic_ply));
+        quartic_ply_model.deleted().ptr<bool>()[0] = false;
+        quartic_ply_model.deleted().ptr<bool>()[1] = true;
+        quartic_ply_model.refresh_deleted_count();
+        ASSERT_TRUE(save_ply(quartic_ply_model, {.output_path = quartic_ply}));
+        const auto reopened_ply = Loader::create()->load(quartic_ply);
+        ASSERT_TRUE(reopened_ply);
+        EXPECT_EQ(std::get<std::shared_ptr<SplatData>>(reopened_ply->data)->size(), 1u);
+
+        timeline->clips[1] = {0, 3, 0, 3};
+        const auto compatible_asog = temp_dir / "compatible.asog";
+        ASSERT_TRUE(save_asog(*model, compatible_asog));
+        auto params = make_convert_params(compatible_asog, temp_dir / "converted.trigsbin");
+        params.format = OutputFormat::TRIGSBIN;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        dynamic[axial_quartic_slots.front()] += 0.1;
+        const auto approximate_asog = temp_dir / "approximate.asog";
+        ASSERT_TRUE(save_asog(*model, approximate_asog));
+        params.input_path = approximate_asog;
+        params.output_path = temp_dir / "approximate.trigsbin";
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.motion_tolerance = std::numeric_limits<double>::quiet_NaN();
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.motion_tolerance = 1.0;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        params.input_path = params.output_path;
+        params.output_path = temp_dir / "reencoded.asog";
+        params.format = OutputFormat::ASOG;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        EXPECT_TRUE(Loader::create()->load(params.output_path));
+
+        params.input_path = compatible_asog;
+        params.output_path = temp_dir / "converted.ply";
+        params.format = OutputFormat::PLY;
+        params.motion_tolerance.reset();
+        EXPECT_NE(lfs::app::run_converter(params), 0);
+        EXPECT_FALSE(fs::exists(params.output_path));
+        params.opacity_tolerance = 0.05;
+        EXPECT_EQ(lfs::app::run_converter(params), 0);
+        const auto portable_ply = Loader::create()->load(params.output_path);
+        ASSERT_TRUE(portable_ply);
+        EXPECT_TRUE(std::get<std::shared_ptr<SplatData>>(portable_ply->data)->has_temporal_motion());
+    }
+
+    TEST_F(ConverterLichtTest, AsogExportRequiresConsentForDifferentOpacityCutoff) {
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        rows->front()[0] = 0.5;
+        rows->front()[2] = axial_quartic_motion_tag;
+        rows->back()[2] = 1;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        const auto path = temp_dir / "cutoff.asog";
+
+        const auto strict = save_asog(*model, path, 2.0);
+        ASSERT_FALSE(strict);
+        EXPECT_EQ(strict.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        EXPECT_NE(strict.error().message.find("alpha error of at least 0.05"), std::string::npos);
+        EXPECT_FALSE(fs::exists(path));
+        EXPECT_FALSE(save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.049}));
+        EXPECT_FALSE(fs::exists(path));
+        ASSERT_TRUE(save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.05}));
+        const auto loaded = Loader::create()->load(path);
+        ASSERT_TRUE(loaded);
+        EXPECT_DOUBLE_EQ(std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline->opacity_cutoff, 0.05);
+
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.01;
+        timeline->clips = {{0, 3, 0, 3}};
+        timeline->groups = {{2, 0}};
+        model->playback_timeline = timeline;
+        const auto fractional_path = temp_dir / "fractional-cutoff.asog";
+        const auto fractional = save_asog(*model, fractional_path);
+        ASSERT_FALSE(fractional);
+        const std::string marker = "at least ";
+        const auto offset = fractional.error().message.find(marker);
+        ASSERT_NE(offset, std::string::npos);
+        EXPECT_FALSE(fs::exists(fractional_path));
+        const auto& diagnostic = fractional.error().message;
+        double suggested = 0;
+        const auto parsed = std::from_chars(diagnostic.data() + offset + marker.size(), diagnostic.data() + diagnostic.size(), suggested);
+        ASSERT_EQ(parsed.ec, std::errc{});
+        const auto retried = save_asog(*model, fractional_path, {}, {}, {.opacity_tolerance = suggested});
+        ASSERT_TRUE(retried) << retried.error().format();
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        ASSERT_TRUE(save_asog(*model, temp_dir / "only-static.asog"));
+    }
+
+    TEST_F(ConverterLichtTest, AsogExportRejectsInvalidCadenceAndVisibleLinearFades) {
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        for (auto& row : *rows)
+            row[2] = 1;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1};
+        const auto output = temp_dir / "checked-schedule.asog";
+        const auto invalid_fps = save_asog(*model, output, 2.5);
+        ASSERT_FALSE(invalid_fps);
+        EXPECT_NE(invalid_fps.error().message.find("2.5 FPS"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+        const auto invalid_number = save_asog(*model, output, std::numeric_limits<double>::quiet_NaN());
+        ASSERT_FALSE(invalid_number);
+        EXPECT_NE(invalid_number.error().message.find("positive and finite"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 3;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 3, 1, 3, 0, 1, 0, false}, {0, 3, 0, 3}};
+        timeline->groups = {{1, 0}, {1, 1}};
+        model->playback_timeline = timeline;
+        const auto linear = save_asog(*model, output);
+        ASSERT_FALSE(linear);
+        EXPECT_NE(linear.error().message.find("linear fade in clip 1"), std::string::npos);
+        EXPECT_FALSE(fs::exists(output));
+
+        model->deleted() = Tensor::zeros({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[0] = true;
+        model->refresh_deleted_count();
+        const auto accepted = save_asog(*model, output);
+        ASSERT_TRUE(accepted) << accepted.error().format();
+        const auto loaded = Loader::create()->load(output);
+        ASSERT_TRUE(loaded);
+        EXPECT_EQ(std::get<std::shared_ptr<SplatData>>(loaded->data)->playback_timeline->clips.size(), 1u);
+    }
+
+    TEST_F(ConverterLichtTest, AsogExportChecksMotionBetweenLegacyQuantizationSamples) {
+        auto model = make_shaped_splat(2, 0);
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(2);
+        auto& motion = rows->front();
+        motion[0] = 2.0;
+        motion[10] = 1.0; // Translation perpendicular to the rotation axis.
+        motion[12] = -0.0625 * 0.002;
+        motion[18] = 0.4375 * 0.002;
+        motion[24] = 0.9375 * 0.002;
+        rows->back() = motion;
+        motion[10] = 0.25;
+        model->temporal_rows = rows;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 4};
+        const auto path = temp_dir / "crossing.asog";
+        const auto strict = save_asog(*model, path, 2.0, {}, {.opacity_tolerance = 0.05});
+        ASSERT_FALSE(strict);
+        EXPECT_EQ(strict.error().code, lfs::io::ErrorCode::UNSUPPORTED_FORMAT);
+        const std::string marker = "Gaussian 1 has the maximum sampled position error ";
+        const auto offset = strict.error().message.find(marker);
+        ASSERT_NE(offset, std::string::npos);
+        EXPECT_FALSE(fs::exists(path));
+
+        const auto& diagnostic = strict.error().message;
+        double suggested = 0;
+        const auto parsed = std::from_chars(diagnostic.data() + offset + marker.size(), diagnostic.data() + diagnostic.size(), suggested);
+        ASSERT_EQ(parsed.ec, std::errc{});
+        const TemporalExportOptions options{.motion_tolerance = suggested, .opacity_tolerance = 0.05};
+        std::atomic<int> checked{0};
+        const auto stopped = save_asog(*model, path, 2.0, {}, options, [&] { return checked.fetch_add(1) > 0; });
+        ASSERT_FALSE(stopped);
+        EXPECT_EQ(stopped.error().code, lfs::io::ErrorCode::CANCELLED);
+        EXPECT_FALSE(fs::exists(path));
+        const auto retried = save_asog(*model, path, 2.0, {}, options);
+        ASSERT_TRUE(retried) << retried.error().format();
+        EXPECT_TRUE(Loader::create()->load(path));
+        EXPECT_DOUBLE_EQ(model->temporal_rows->front()[2], 0);
+    }
+
+    TEST_F(ConverterLichtTest, TrigsRoundTripPreservesClipGroupsAndRejectsCancelledExport) {
+        const auto& dir = temp_dir;
+        auto model = make_shaped_splat(4, 1);
+        auto motion = std::make_shared<std::vector<TemporalSplatRow>>(4);
+        (*motion)[0][0] = 1.25;
+        (*motion)[0][9] = 0.125;
+        (*motion)[1][0] = 0.5;
+        (*motion)[2][2] = 1;
+        model->deleted() = Tensor::zeros({std::size_t{4}}, Device::CPU, DataType::Bool);
+        model->deleted().ptr<bool>()[3] = true;
+        model->refresh_deleted_count();
+        auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+        timeline->fps = 4;
+        timeline->frames = 8;
+        timeline->opacity_cutoff = 0.05;
+        timeline->clips = {{0, 6, 0, 4, 0, 0, 2}, {2, 8, 4, 8, 2, 2, 0}};
+        timeline->groups = {{1, 1}, {1, 0}, {1, -1}, {1, 0}};
+        model->temporal_rows = motion;
+        model->temporal_time_range = TemporalSplatTimeRange{0, 1.75};
+        model->playback_timeline = timeline;
+
+        const auto cancelled = save_trigsbin(*model, dir / "cancelled.trigsbin", {}, [](float, const auto&) { return false; });
+        ASSERT_FALSE(cancelled);
+        EXPECT_EQ(cancelled.error().code, lfs::io::ErrorCode::CANCELLED);
+        EXPECT_TRUE(fs::is_empty(dir));
+        EXPECT_FALSE(save_trigsbin(*model, dir / "wrong-fps.trigsbin", 8));
+        EXPECT_TRUE(fs::is_empty(dir));
+
+        const auto path = dir / "clip.trigsbin";
+        const auto saved = save_trigsbin(*model, path, {});
+        ASSERT_TRUE(saved) << saved.error().format();
+        std::ifstream wire;
+        ASSERT_TRUE(open_file_for_read(path, std::ios::binary, wire));
+        std::array<std::uint64_t, 4> extents{};
+        wire.seekg(16);
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(extents.data()), sizeof(extents)));
+        wire.seekg(extents[0]);
+        std::string manifest_bytes(extents[1], '\0');
+        ASSERT_TRUE(wire.read(manifest_bytes.data(), manifest_bytes.size()));
+        const auto manifest = nlohmann::json::parse(manifest_bytes);
+        const auto& tensors = manifest.at("clips").at(1).at("dynamic").at("tensors");
+        wire.seekg(extents[2] + tensors.at("times").at("byteOffset").get<std::uint64_t>());
+        float local_time{};
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(&local_time), sizeof(local_time)));
+        EXPECT_FLOAT_EQ(local_time, 0.75f);
+        wire.seekg(extents[2] + tensors.at("quats").at("byteOffset").get<std::uint64_t>());
+        std::array<float, 4> xyzw{};
+        ASSERT_TRUE(wire.read(reinterpret_cast<char*>(xyzw.data()), sizeof(xyzw)));
+        EXPECT_EQ(xyzw, (std::array{0.0f, 0.0f, 0.0f, 1.0f}));
+        wire.close();
+        const auto loaded = Loader::create()->load(path, {.full_detail = true});
+        ASSERT_TRUE(loaded) << loaded.error().format();
+        const auto& restored = *std::get<std::shared_ptr<SplatData>>(loaded->data);
+        ASSERT_TRUE(restored.has_temporal_motion());
+        ASSERT_TRUE(restored.playback_timeline);
+        EXPECT_EQ(*restored.temporal_rows, (std::vector{(*motion)[2], (*motion)[1], (*motion)[0]}));
+        EXPECT_EQ(restored.means_raw().cpu().to_vector(), (std::vector<float>{2, 0, 0, 1, 0, 0, 0, 0, 0}));
+        EXPECT_EQ(restored.shN_canonical_cpu().to_vector(), std::vector<float>(27, 1.0f));
+        EXPECT_EQ(restored.playback_timeline->groups.size(), 3u);
+        EXPECT_EQ(restored.playback_timeline->clips.at(1).local_origin, 2);
+        EXPECT_DOUBLE_EQ(restored.playback_timeline->clips.at(1).opacity(2.5), 0.15625);
+        EXPECT_DOUBLE_EQ(restored.playback_timeline->opacity_cutoff, 0.05);
+
+        TrainingParameters training;
+        training.init_path = path_to_utf8(path);
+        const auto init = lfs::training::loadInitialPointCloud(training, glm::vec3{0.0f});
+        ASSERT_FALSE(init);
+        EXPECT_NE(init.error().user_message().find("clip schedule"), std::string_view::npos);
+
+        fs::resize_file(path, fs::file_size(path) - 1);
+        EXPECT_FALSE(Loader::create()->load(path, {.full_detail = true}));
+        ASSERT_TRUE(save_trigsbin(*model, path));
+        const auto blend = manifest_bytes.find("weighted_opacity");
+        ASSERT_NE(blend, std::string::npos);
+        const auto check_bad_blend = [&](const size_t offset) {
+            std::fstream invalid(path, std::ios::in | std::ios::out | std::ios::binary);
+            invalid.seekp(extents[0] + offset);
+            ASSERT_TRUE(invalid.write("invalid_opacity!", 16));
+            invalid.close();
+            const auto unsupported = Loader::create()->load(path, {.validate_only = true});
+            ASSERT_FALSE(unsupported);
+            EXPECT_NE(unsupported.error().message.find("compositing"), std::string::npos);
+            ASSERT_TRUE(save_trigsbin(*model, path));
+        };
+        check_bad_blend(blend);
+        const auto global_blend = manifest_bytes.rfind("weighted_opacity");
+        ASSERT_GT(global_blend, blend);
+        check_bad_blend(global_blend);
+
+        model->deleted().ptr<bool>()[1] = true;
+        model->refresh_deleted_count();
+        ASSERT_EQ(model->apply_deleted(), 2u);
+        ASSERT_TRUE(model->has_temporal_motion());
+        ASSERT_TRUE(model->playback_timeline);
+        ASSERT_EQ(model->playback_timeline->groups.size(), 2u);
+        EXPECT_EQ(model->playback_timeline->groups[0].clip, 1);
+        EXPECT_EQ(model->playback_timeline->groups[1].clip, -1);
+        EXPECT_EQ(model->temporal_rows->at(0), motion->at(0));
+        EXPECT_EQ(model->temporal_rows->at(1), motion->at(2));
+        model->deleted() = Tensor::ones({std::size_t{2}}, Device::CPU, DataType::Bool);
+        model->refresh_deleted_count();
+        const auto empty_path = dir / "empty.trigsbin";
+        EXPECT_FALSE(save_trigsbin(*model, empty_path));
+        EXPECT_FALSE(fs::exists(empty_path));
+    }
 
     TEST_F(ConverterLichtTest, ConvertsSingleSpltProjectToPly) {
         const auto project = temp_dir / "single-splt.licht";
@@ -737,6 +1292,123 @@ namespace {
         EXPECT_NE(stdout_text.find(lfs::core::path_to_utf8(output.filename())),
                   std::string::npos);
         EXPECT_NE(stdout_text.find("1 skipped"), std::string::npos);
+    }
+
+    TEST_F(ConverterLichtTest, TrigsbinRejectsAliasedOomBombAndCorruptInputs) {
+        auto model = make_splat(4);
+        model->temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+        auto rows = std::make_shared<std::vector<TemporalSplatRow>>(4);
+        for (auto& r : *rows)
+            r[2] = 1.0;
+        model->temporal_rows = rows;
+        const auto good = temp_dir / "good.trigsbin";
+        ASSERT_TRUE(save_trigsbin(*model, good, 2.0));
+
+        // 1. Bad magic rejected
+        const auto bad_magic = temp_dir / "bad_magic.trigsbin";
+        {
+            std::ofstream out(bad_magic, std::ios::binary);
+            const std::string garbage(128, 'X');
+            out.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+        }
+        auto loader = Loader::create();
+        EXPECT_FALSE(loader->load(bad_magic));
+
+        // 2. Truncated file rejected
+        std::string raw;
+        {
+            std::ifstream in(good, std::ios::binary);
+            raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        ASSERT_GT(raw.size(), 64u);
+        const auto truncated = temp_dir / "truncated.trigsbin";
+        {
+            std::ofstream out(truncated, std::ios::binary);
+            out.write(raw.data(), static_cast<std::streamsize>(raw.size() - 4));
+        }
+        EXPECT_FALSE(loader->load(truncated));
+
+        // 3. Pathological aliasing bomb (>64 MiB logical expansion from tiny payload) rejected
+        const uint64_t payload_bytes = 64 * 1024; // 64 KiB payload
+        const size_t n = 4096;                    // 4096 * 4 * 4 = 64 KiB max per tensor
+        const auto desc = [&](std::vector<size_t> shape, size_t bytes) {
+            return nlohmann::json{{"dtype", "float32"}, {"shape", shape}, {"byteOffset", 0}, {"byteLength", bytes}};
+        };
+        nlohmann::json group{
+            {"count", n},
+            {"shCoeffCount", 0},
+            {"tensors", {{"means", desc({n, 3}, n * 12)}, {"scales", desc({n, 3}, n * 12)}, {"quats", desc({n, 4}, n * 16)}, {"opacities", desc({n}, n * 4)}, {"sh0", desc({n, 1, 3}, n * 12)}}},
+        };
+        // 400 clips aliasing the same 64 KiB payload -> ~91 MiB attribute expansion (> 64 MiB cap)
+        nlohmann::json clips = nlohmann::json::array();
+        for (int c = 0; c < 400; ++c) {
+            clips.push_back({
+                {"id", "c" + std::to_string(c)},
+                {"global", {{"frameStart", 0}, {"activeFrameStart", 0}, {"activeFrameEndExclusive", 2}, {"coreFrameStart", 0}, {"coreFrameEndExclusive", 2}}},
+                {"local", {{"frameStart", 0}}},
+                {"render", {{"fadeInFrames", 0}, {"fadeOutFrames", 0}}},
+                {"static", group},
+                {"dynamic", {{"count", 0}, {"shCoeffCount", 0}, {"tensors", nlohmann::json::object()}}},
+            });
+        }
+        nlohmann::json bomb_manifest{
+            {"format", "trigs.runtime"},
+            {"version", 1},
+            {"timeline", {{"frameRate", 2.0}, {"totalFrames", 2}}},
+            {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"}, {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"}}},
+            {"clips", std::move(clips)},
+        };
+        const auto manifest_str = bomb_manifest.dump();
+        const uint64_t payload_offset = (64 + manifest_str.size() + 63) & ~uint64_t{63};
+        const animated::Header hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 64, 64, manifest_str.size(), payload_offset, payload_bytes, 64, 0};
+        const auto bomb_path = temp_dir / "alias_bomb.trigsbin";
+        {
+            std::ofstream out(bomb_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            out.write(manifest_str.data(), static_cast<std::streamsize>(manifest_str.size()));
+            const std::string pad(payload_offset - sizeof(hdr) - manifest_str.size(), '\0');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            const std::vector<char> zeros(payload_bytes, 0);
+            out.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+        const auto bomb_res = loader->load(bomb_path);
+        ASSERT_FALSE(bomb_res);
+        EXPECT_NE(bomb_res.error().message.find("aliasing"), std::string::npos);
+
+        // 4. Non-finite float16 attribute rejected
+        const auto fp16_desc = [&](std::vector<size_t> shape, size_t bytes) {
+            return nlohmann::json{{"dtype", "float16"}, {"shape", shape}, {"byteOffset", 0}, {"byteLength", bytes}};
+        };
+        nlohmann::json nan_manifest{
+            {"format", "trigs.runtime"},
+            {"version", 1},
+            {"timeline", {{"frameRate", 2.0}, {"totalFrames", 2}}},
+            {"semantics", {{"quaternionOrder", "xyzw"}, {"shChannelOrder", "rgb"}, {"scaleValueDomain", "log"}, {"opacityValueDomain", "logit"}, {"dynamicMotionModel", "trigs.se3_bezier_v1"}}},
+            {"clips", nlohmann::json::array({{
+                          {"id", "c0"},
+                          {"global", {{"frameStart", 0}, {"activeFrameStart", 0}, {"activeFrameEndExclusive", 2}, {"coreFrameStart", 0}, {"coreFrameEndExclusive", 2}}},
+                          {"local", {{"frameStart", 0}}},
+                          {"render", {{"fadeInFrames", 0}, {"fadeOutFrames", 0}}},
+                          {"static", {{"count", 1}, {"shCoeffCount", 0}, {"tensors", {{"means", fp16_desc({1, 3}, 6)}, {"scales", fp16_desc({1, 3}, 6)}, {"quats", fp16_desc({1, 4}, 8)}, {"opacities", fp16_desc({1}, 2)}, {"sh0", fp16_desc({1, 1, 3}, 6)}}}}},
+                          {"dynamic", {{"count", 0}, {"shCoeffCount", 0}, {"tensors", nlohmann::json::object()}}},
+                      }})},
+        };
+        const auto nan_str = nan_manifest.dump();
+        const uint64_t nan_payload_offset = (64 + nan_str.size() + 63) & ~uint64_t{63};
+        const animated::Header nan_hdr{{'T', 'R', 'I', 'G', 'S', 'B', 'I', 'N'}, 1, 64, 64, nan_str.size(), nan_payload_offset, 16, 64, 0};
+        const auto nan_path = temp_dir / "fp16_nan.trigsbin";
+        {
+            std::ofstream out(nan_path, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&nan_hdr), sizeof(nan_hdr));
+            out.write(nan_str.data(), static_cast<std::streamsize>(nan_str.size()));
+            const std::string pad(nan_payload_offset - sizeof(nan_hdr) - nan_str.size(), '\0');
+            out.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+            const std::array<uint16_t, 8> nan_payload{0x7e00, 0x7e00, 0x7e00, 0x7e00, 0, 0, 0, 0};
+            out.write(reinterpret_cast<const char*>(nan_payload.data()), sizeof(nan_payload));
+        }
+        const auto nan_res = loader->load(nan_path);
+        ASSERT_FALSE(nan_res);
+        EXPECT_NE(nan_res.error().message.find("Non-finite"), std::string::npos);
     }
 
 } // namespace

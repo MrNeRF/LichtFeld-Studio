@@ -24,8 +24,8 @@ struct Parameters {
     Ptr<uint8_t, Access.Read> photo_u8;
     Ptr<float, Access.Read> mask;
     Ptr<uint8_t, Access.Read> mask_u8;
-    Ptr<float, Access.ReadWrite> ssim_map; // [N,1,H,W]: the sharp SSIM
-    Ptr<float, Access.ReadWrite> cs_map;   // [N,1,H,W]: the blend's contrast-structure
+    Ptr<float, Access.ReadWrite> ssim_map; // [N,1,H,W]: the sharp SSIM; null: not wanted
+    Ptr<float, Access.ReadWrite> cs_map;   // [N,1,H,W]: the blend's contrast-structure; null: not wanted
     Ptr<uint2, Access.ReadWrite> sharp;    // [N,C,H,W] x 4 fp16: raw mean, raw sigma^2, raw sigma12, corrected mean partials
     Ptr<uint2, Access.ReadWrite> blurred;  // the blurred branch's partials in the same order
     Ptr<uint, Access.ReadWrite> vu;        // [N,C,H,W] x 2 fp16: written by the branch pass, read by the gradient pass
@@ -34,6 +34,8 @@ struct Parameters {
     Ptr<float, Access.ReadWrite> mask_sum; // masked: the loss denominator, formed by blur_reduce
     Ptr<float, Access.ReadWrite> grad;     // the corrected image's, or both images' sum without grad_raw
     Ptr<float, Access.ReadWrite> grad_raw; // decoupled only
+    Ptr<float, Access.ReadWrite> error_map;      // [H,W] densification error, max(0, 1 - map); null: not wanted
+    Ptr<float, Access.Read> gpu_denominator;     // masked: the caller's denominator on the GPU; null: use the host one
     int width, height, channels, batches;
     uint tiles_x, tiles_y, groups, count; // count: blur_reduce's partial sums
     float ssim_weight;
@@ -41,6 +43,7 @@ struct Parameters {
     float divisor;     // unmasked: the cropped element count
     float denominator; // masked: the caller's loss denominator, or 0 for the mask sum
     float tap0, tap1, tap2, tap3, tap4, tap5; // centre-first normalised taps, scalars for the tensor binding ABI
+    int error_contrast, error_square;         // error_map reads the contrast-structure map; is squared
 };
 [[vk::push_constant]] ConstantBuffer<Parameters> p;
 
@@ -134,6 +137,17 @@ bool validCentre<let MASKED : int>(const int y, const int x) {
     const int H = p.height, W = p.width;
     return x >= 0 && x < W && y >= 0 && y < H &&
            (MASKED != 0 || ((H <= 10 || (y >= 5 && y < H - 5)) && (W <= 10 || (x >= 5 && x < W - 5))));
+}
+
+void writeMaps(const uint at, const float similarity, const float contrast) {
+    if ((uint64_t)p.ssim_map != 0)
+        p.ssim_map[at] = similarity;
+    if ((uint64_t)p.cs_map != 0)
+        p.cs_map[at] = contrast;
+    if ((uint64_t)p.error_map != 0) {
+        const float error = max(1.0f - (p.error_contrast != 0 ? contrast : similarity), 0.0f);
+        p.error_map[at] = p.error_square != 0 ? error * error : error;
+    }
 }
 
 // Sum over the group; the result is valid in thread 0.
@@ -389,8 +403,7 @@ void forwardTile<let MASKED : int>(const uint tile, const uint2 t, const uint ra
             p.sharp[index] = uint2(0);
             p.blurred[index] = uint2(0);
         }
-        p.ssim_map[b * plane + pixel] = 1.0f;
-        p.cs_map[b * plane + pixel] = 1.0f;
+        writeMaps(b * plane + pixel, 1.0f, 1.0f);
         return;
     }
 
@@ -456,8 +469,7 @@ void forwardTile<let MASKED : int>(const uint tile, const uint2 t, const uint ra
         return;
     const float invC = 1.0f / float(C);
     const bool kept = MASKED == 0 || centre > 0.0f;
-    p.ssim_map[b * plane + pixel] = kept ? ssimSum * invC : 1.0f;
-    p.cs_map[b * plane + pixel] = kept ? csSum * invC : 1.0f;
+    writeMaps(b * plane + pixel, kept ? ssimSum * invC : 1.0f, kept ? csSum * invC : 1.0f);
     const float blend = kept ? blendSum * invC : 1.0f;
     const float perPixel = (1.0f - p.ssim_weight) * l1Sum + float(C) * p.ssim_weight * (1.0f - blend);
     if (MASKED != 0) {
@@ -669,7 +681,9 @@ void blur_reduce(uint rank : SV_GroupIndex) {
     if (rank != 0)
         return;
     if (masked) {
-        const float normalized = p.denominator > 0.0f ? p.denominator : mask * float(p.batches * p.channels) + kMaskEpsilon;
+        const float normalized = (uint64_t)p.gpu_denominator != 0 ? p.gpu_denominator[0]
+                                 : p.denominator > 0.0f           ? p.denominator
+                                                                  : mask * float(p.batches * p.channels) + kMaskEpsilon;
         p.loss[0] = sum / normalized;
         p.mask_sum[0] = normalized;
     } else {

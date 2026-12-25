@@ -39,6 +39,7 @@ namespace lfs::vis::op {
             {"crop.draw_polygon"},
             {"crop_polygon.set"},
             {"scale_distance.pick_point"},
+            {"align.models"},
         }};
 
     } // namespace

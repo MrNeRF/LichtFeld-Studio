@@ -22,6 +22,10 @@ namespace lfs::vis {
         void shutdown() override;
         void notifyFramebufferResized(int width, int height,
                                       GraphicsResizeIntent intent) override;
+        void prepareManualResize() override { context_.prepareManualFramebufferResize(); }
+        [[nodiscard]] bool manualResizePreparationPending() const override {
+            return context_.manualFramebufferResizePreparationPending();
+        }
         [[nodiscard]] bool hasPendingResize() const override;
         [[nodiscard]] bool pendingResizeReady() const override;
         [[nodiscard]] double secondsUntilPendingResizeReady() const override;

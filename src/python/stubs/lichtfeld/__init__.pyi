@@ -11,6 +11,7 @@ from . import (
     animation as animation,
     app as app,
     build_info as build_info,
+    capture as capture,
     diagnostics as diagnostics,
     io as io,
     keymap as keymap,
@@ -28,6 +29,7 @@ from . import (
     scripts as scripts,
     selection as selection,
     shaders as shaders,
+    slam as slam,
     ui as ui,
     undo as undo
 )
@@ -93,6 +95,10 @@ class Hook(enum.Enum):
 
     training_end = 4
 
+    save_start = 5
+
+    save_end = 6
+
 class ControlSession:
     def __init__(self) -> None: ...
 
@@ -110,6 +116,16 @@ class ControlSession:
 
     def on_training_end(self, arg: Callable, /) -> None:
         """Register training end callback"""
+
+    def on_save_start(self, arg: Callable, /) -> None:
+        """
+        Register a callback called for each project file the trainer saves, before that save's on_save_end; it receives the save's dict
+        """
+
+    def on_save_end(self, arg: Callable, /) -> None:
+        """
+        Register a callback called once a project file is written, or failed; it receives the save's dict
+        """
 
     def clear(self) -> None:
         """Unregister all callbacks"""
@@ -131,6 +147,12 @@ class ScopedHandler:
 
     def on_training_end(self, callback: Callable) -> None:
         """Register training end callback"""
+
+    def on_save_start(self, callback: Callable) -> None:
+        """Register save start callback"""
+
+    def on_save_end(self, callback: Callable) -> None:
+        """Register save end callback"""
 
     def clear(self) -> None:
         """Unregister all callbacks"""
@@ -412,8 +434,10 @@ def switch_to_edit_mode() -> None:
 def apple_reframe_available() -> bool:
     """Whether Apple photo reconstruction is ready on this Mac"""
 
-def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False, images_folder: str = '') -> None:
-    """Load a file (PLY, checkpoint) or dataset into the scene."""
+def load_file(path: str, is_dataset: bool = False, output_path: str = '', init_path: str = '', centralize_dataset: str = 'off', max_width: int | None = None, apply_auto_crop: bool = False, min_track_length: int | None = None, stop_training: bool = False, discard_changes: bool = False, replace: bool = False, images_folder: str = '', temporal_capture: bool = False, preserve_view: bool = False) -> None:
+    """
+    Load a file (PLY, checkpoint) or dataset into the scene. preserve_view applies to dataset imports.
+    """
 
 def load_files(paths: Sequence[str], stop_training: bool = False, discard_changes: bool = False, replace: bool = False, _user_batch: bool = False) -> None:
     """Import splat and mesh files as one ordered batch."""
@@ -461,9 +485,9 @@ def prepare_gallery_project(source_path: str, destination: str, payload_format: 
     Prepare a saved .licht project on the managed export worker without opening it in the editor. Destination must be a fresh staging directory. Poll ui.get_export_state() for progress, errors and commit_uuid.
     """
 
-def export_scene(format: int, path: str, node_names: Sequence[str], sh_degree: int, rad_flip_y: bool = False, rad_streamable: bool = True, spz_version: int = 4, include_provenance: bool = True, *, apply_modifiers: bool = True, lod_levels: int = 4, lod_ratio: float = 0.5, chunk_count_k: int = 512, chunk_extent: float = 16.0, chunk_min_k: int = 8, kmeans_iterations: int = 10) -> None:
+def export_scene(format: int, path: str, node_names: Sequence[str], sh_degree: int, rad_flip_y: bool = False, rad_streamable: bool = True, spz_version: int = 4, include_provenance: bool = True, *, apply_modifiers: bool = True, lod_levels: int = 4, lod_ratio: float = 0.5, chunk_count_k: int = 512, chunk_extent: float = 16.0, chunk_min_k: int = 8, kmeans_iterations: int = 10, output_fps: float | None = None, motion_tolerance: float | None = None, opacity_tolerance: float | None = None) -> None:
     """
-    Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB. For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. apply_modifiers (default true) exports the evaluated Node Editor result; false exports the stored payload. Ignored for COLMAP and SPZ v3.
+    Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG, 16=Voxel Schematic. For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. apply_modifiers (default true) exports the evaluated Node Editor result; false exports the stored payload. Ignored for COLMAP and SPZ v3. output_fps supplies a frame rate for temporal ASOG or TRiGS export when absent from the source. motion_tolerance sets the maximum sampled position error in scene units. opacity_tolerance accepts the maximum per-Gaussian alpha error from a cutoff change for ASOG or PLY.
     """
 
 def save_config_file(path: str) -> None:
@@ -530,6 +554,9 @@ def set_node_visibility(name: str, visible: bool) -> None:
 
 def set_camera_training_enabled(name: str, enabled: bool) -> None:
     """Enable or disable a camera for training by name"""
+
+def set_camera_training_flags(flags: Sequence[tuple[str, bool]]) -> None:
+    """Enable or disable multiple cameras for training in a single batch"""
 
 def remove_disabled_cameras(camera_group_id: int) -> int:
     """Remove disabled direct camera children and return their count"""
@@ -611,6 +638,11 @@ def get_node_transform(name: str) -> list[float] | None:
 
 def get_node_source_path(name: str) -> str | None:
     """Get original source path for a node if available"""
+
+def get_colmap_export_info() -> tuple[str, str] | None:
+    """
+    Get the source sparse folder and COLMAP extension, or None when unavailable. The folder is empty for in-memory SLAM.
+    """
 
 def get_colmap_sparse_source_path() -> str | None:
     """Get the loaded dataset's COLMAP sparse metadata folder if available"""
@@ -828,6 +860,16 @@ def on_pre_optimizer_step(callback: Callable) -> Callable:
 
 def on_training_end(callback: Callable) -> Callable:
     """Decorator for training end handler"""
+
+def on_save_start(callback: Callable) -> Callable:
+    """
+    Decorator for a handler called for each project file the trainer saves, before that save's on_save_end
+    """
+
+def on_save_end(callback: Callable) -> Callable:
+    """
+    Decorator for a handler called once a project file is written, or failed
+    """
 
 def tensor_backend_selftest(backend: str) -> None:
     """
@@ -1708,7 +1750,7 @@ def capture_viewport() -> ViewportRender | None:
     Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)
     """
 
-def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True) -> dict:
+def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, dof_supersampling: int = 1, dof_samples: int = 1, progress: Callable | None = None) -> dict:
     """
     Export the active viewport image to PNG or JPEG.
 
@@ -1720,12 +1762,22 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         transparent: For PNG only, export straight RGBA from the preview renderer.
         jpeg_quality: JPEG compression quality in [1, 100].
         include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+        dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+            requested output size and require an opaque export with active depth of field
+            in a single supported perspective viewport, with no training in progress or paused.
+        dof_samples: 1 blurs a single render, like the viewport. 64 averages 60 renders from
+            an 8x8 grid over the lens aperture, which also shows what is hidden behind blurred
+            edges. It needs the same conditions as dof_supersampling and a script thread, not
+            a panel callback. Blur circles below 8 output pixels can keep a faint pattern.
+            Editing the scene, playing a timeline or resizing the viewport meanwhile fails the export.
+        progress: Optional callable, called as progress(finished, total) after every render.
+            An exception from it cancels the export.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.
     """
 
-def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, with_depth: bool = False, depth_mode: str = 'median') -> object:
+def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, with_depth: bool = False, depth_mode: str = 'median', orthographic: bool | None = None, ortho_scale: float | None = None, reference_height: int = 0) -> object:
     """
     Render scene from arbitrary camera parameters.
 
@@ -1739,6 +1791,9 @@ def render_view(rotation: Tensor, translation: Tensor, width: int, height: int, 
         with_depth: If True, also return the per-pixel linear depth from the same render
         depth_mode: "median" (default) = depth at 50% transmittance (sharp, undefined where
             coverage < 50%); "expected" = alpha-weighted depth (dense/hole-free, softer at edges)
+        orthographic: Optional projection override. None uses current render settings.
+        ortho_scale: Optional orthographic pixels-per-world-unit override.
+        reference_height: Optional viewport height in pixels that ortho_scale refers to.
 
     Returns:
         with_depth=False: CPU Tensor [H, W, 3] RGB image
@@ -1758,7 +1813,7 @@ def render_linear_image(width: int, height: int, transparent: bool = True) -> Te
     Raises an error if no active renderable viewer is available.
     """
 
-def render_view_u8(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, orthographic: bool | None = None, ortho_scale: float | None = None) -> Tensor | None:
+def render_view_u8(rotation: Tensor, translation: Tensor, width: int, height: int, fov: float = 60.0, bg_color: Tensor | None = None, orthographic: bool | None = None, ortho_scale: float | None = None, reference_height: int = 0) -> Tensor | None:
     """
     Render scene from arbitrary camera parameters as an 8-bit RGB image.
 
@@ -1895,6 +1950,20 @@ class RenderSettings:
     def __dir__(self) -> list: ...
 
 def get_render_settings() -> RenderSettings | None: ...
+
+def begin_viewport_focus_pick() -> bool:
+    """Arm the next viewport click to lock the camera focus point."""
+
+def viewport_depth_of_field_eligible() -> bool:
+    """Return whether the current viewport mode supports depth of field."""
+
+def viewport_focus_state() -> tuple[bool, bool, float]:
+    """
+    Return whether focus is locked, whether a pick is pending, and the axial distance.
+    """
+
+def release_viewport_focus_point() -> bool:
+    """Release the picked point and return to the manual focus distance."""
 
 def get_lod_stats() -> dict:
     """
@@ -2328,6 +2397,8 @@ class BackgroundMode(enum.Enum):
 
     RANDOM = 3
 
+    SKYSPHERE = 4
+
 def training_backends() -> list:
     """Available training backends and their viewer mapping"""
 
@@ -2344,7 +2415,7 @@ class OptimizationParams:
     def builtin_default(self, name: str) -> object:
         """Get the built-in default for the active method and step scaling"""
 
-    def set_scaled_iterations(self, target: int) -> None:
+    def set_scaled_iterations(self, target: int, manual_override: bool = False) -> None:
         """Set the iteration limit and rescale its schedule together"""
 
     def set(self, name: str, value: object) -> None:
@@ -2606,8 +2677,53 @@ class OptimizationParams:
     def apply_step_scaling(self, new_scaler: float) -> None:
         """Set steps_scaler and scale all step-related parameters by the ratio"""
 
-    def auto_scale_steps(self, image_count: int) -> None:
-        """Auto-scale steps for all strategies based on image count"""
+    @property
+    def temporal_training(self) -> bool:
+        """Whether the current trainer uses a temporal capture"""
+
+    @property
+    def temporal_auto_manual(self) -> bool:
+        """Whether the temporal iteration schedule was set manually"""
+
+    @property
+    def auto_schedule_locked(self) -> bool:
+        """Whether automatic training schedule reconciliation is locked"""
+
+    @auto_schedule_locked.setter
+    def auto_schedule_locked(self, arg: bool, /) -> None: ...
+
+    @property
+    def auto_schedule_static_manual_override(self) -> bool:
+        """Whether static iterations have a manual override"""
+
+    @property
+    def auto_schedule_unresolved_error(self) -> str:
+        """Last unresolved automatic schedule validation error"""
+
+    @property
+    def auto_schedule_generation(self) -> int:
+        """Automatic schedule policy generation"""
+
+    def reconcile_auto_schedule(self) -> bool:
+        """Reconcile the training schedule with the active camera mask"""
+
+    def set_auto_schedule_locked(self, locked: bool, resume_manual: bool = False) -> bool:
+        """
+        Set the automatic schedule lock and optionally resume a temporal manual schedule
+        """
+
+    def restore_auto_schedule_locked(self, locked: bool) -> bool:
+        """Restore the automatic schedule lock without reconciling parameters"""
+
+    def clear_auto_schedule_manual_override_and_reconcile(self) -> bool:
+        """
+        Clear the static manual override and reconcile the current camera count
+        """
+
+    def auto_scale_steps(self, image_count: int, resume_manual: bool = False) -> None:
+        """
+        Auto-scale schedules using active capture times for temporal training or image count for static training
+        """
 
     @property
     def raster_backend(self) -> str:
@@ -2827,6 +2943,10 @@ class OptimizationParams:
     def ppisp_controller_activation_step(self, arg: int, /) -> None: ...
 
     @property
+    def resolved_ppisp_activation_step(self) -> int:
+        """Resolved controller activation iteration for the current schedule"""
+
+    @property
     def ppisp_controller_lr(self) -> float:
         """Learning rate for PPISP controller"""
 
@@ -2839,6 +2959,13 @@ class OptimizationParams:
 
     @ppisp_freeze_gaussians.setter
     def ppisp_freeze_gaussians(self, arg: bool, /) -> None: ...
+
+    @property
+    def export_sky_shell(self) -> bool:
+        """Export the learned skysphere as a separate Gaussian shell"""
+
+    @export_sky_shell.setter
+    def export_sky_shell(self, arg: bool, /) -> None: ...
 
     @property
     def bg_mode(self) -> BackgroundMode:
@@ -2906,7 +3033,7 @@ class OptimizationParams:
     @property
     def depth_loss_mode(self) -> str:
         """
-        Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', or 'ssi-depth'
+        Depth prior convention: 'ssi' (auto-detect), 'ssi-disparity', 'ssi-depth', or 'metric'
         """
 
     @depth_loss_mode.setter
@@ -2915,11 +3042,133 @@ class OptimizationParams:
     @property
     def depth_auto_generate(self) -> bool:
         """
-        Generate missing or size-mismatched depth maps with MoGe-2 from the full-resolution images/ folder
+        Generate missing or size-mismatched depth maps with DA3 from the full-resolution images/ folder
         """
 
     @depth_auto_generate.setter
     def depth_auto_generate(self, arg: bool, /) -> None: ...
+
+    @property
+    def surface_consistent_depth(self) -> bool:
+        """Evaluate per-fragment surface depth instead of Gaussian center depth"""
+
+    @surface_consistent_depth.setter
+    def surface_consistent_depth(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_depth_weight(self) -> float:
+        """
+        Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)
+        """
+
+    @lidar_depth_weight.setter
+    def lidar_depth_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def lidar_depth_late_floor(self) -> float:
+        """
+        Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)
+        """
+
+    @lidar_depth_late_floor.setter
+    def lidar_depth_late_floor(self, arg: float, /) -> None: ...
+
+    @property
+    def training_profile(self) -> str:
+        """
+        Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)
+        """
+
+    @training_profile.setter
+    def training_profile(self, arg: str, /) -> None: ...
+
+    def apply_training_profile(self, profile: str) -> None:
+        """Apply a named training profile ('sfm' or 'lidar')"""
+
+    @property
+    def training_schedule(self) -> str:
+        """
+        Training schedule preset: 'fast' (16k steps, sublinear above 300 images) or 'linear' (classic 30k steps, 10k per 100 images)
+        """
+
+    @training_schedule.setter
+    def training_schedule(self, arg: str, /) -> None: ...
+
+    @property
+    def supports_training_schedule(self) -> bool:
+        """
+        Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data
+        """
+
+    @property
+    def flat_init(self) -> bool:
+        """
+        Initialize Gaussians as flat surfels aligned to point cloud surface normals
+        """
+
+    @flat_init.setter
+    def flat_init(self, arg: bool, /) -> None: ...
+
+    @property
+    def flat_init_ratio(self) -> float:
+        """Initial normal-to-tangent thickness ratio when flat_init is enabled"""
+
+    @flat_init_ratio.setter
+    def flat_init_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def flat_init_tangent_scale(self) -> float:
+        """
+        Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled
+        """
+
+    @flat_init_tangent_scale.setter
+    def flat_init_tangent_scale(self, arg: float, /) -> None: ...
+
+    @property
+    def max_flatness_ratio(self) -> float:
+        """
+        Hard cap on s_min/s_mid flatness ratio enforced during training (0 disables)
+        """
+
+    @max_flatness_ratio.setter
+    def max_flatness_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def max_elongation_ratio(self) -> float:
+        """
+        Upper cap on s_max/s_mid elongation ratio enforced during training to tame needle-shaped Gaussians (<= 1 disables)
+        """
+
+    @max_elongation_ratio.setter
+    def max_elongation_ratio(self, arg: float, /) -> None: ...
+
+    @property
+    def use_lidar_priors(self) -> bool:
+        """
+        Project metric depth and surface normal priors on GPU directly from the seed LiDAR point cloud
+        """
+
+    @use_lidar_priors.setter
+    def use_lidar_priors(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_solid_field(self) -> bool:
+        """
+        Enable LiDAR Solid Field (analytic TSDF, foreground/sky labels, planar gap bridging)
+        """
+
+    @lidar_solid_field.setter
+    def lidar_solid_field(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_solid_opacity(self) -> float:
+        """
+        Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)
+        """
+
+    @lidar_solid_opacity.setter
+    def lidar_solid_opacity(self, arg: float, /) -> None: ...
 
     @property
     def use_normal_loss(self) -> bool:
@@ -2931,7 +3180,7 @@ class OptimizationParams:
     @property
     def normal_auto_generate(self) -> bool:
         """
-        Generate missing or size-mismatched maps with MoGe-2 from the full-resolution images/ folder so they work at every training resolution
+        Generate missing or size-mismatched maps with DA3 from the full-resolution images/ folder so they work at every training resolution
         """
 
     @normal_auto_generate.setter
@@ -2943,6 +3192,15 @@ class OptimizationParams:
 
     @normal_loss_weight.setter
     def normal_loss_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def normal_prior_depth_weight(self) -> float:
+        """
+        Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)
+        """
+
+    @normal_prior_depth_weight.setter
+    def normal_prior_depth_weight(self, arg: float, /) -> None: ...
 
     @property
     def normal_consistency_weight(self) -> float:
@@ -3123,6 +3381,13 @@ class DatasetParams:
     def min_track_length(self, arg: int, /) -> None: ...
 
     @property
+    def dataloader_seed(self) -> int:
+        """Seed controlling training image shuffle order"""
+
+    @dataloader_seed.setter
+    def dataloader_seed(self, arg: int, /) -> None: ...
+
+    @property
     def use_cpu_cache(self) -> bool:
         """Cache images in CPU memory"""
 
@@ -3165,10 +3430,43 @@ class DatasetParams:
     def sharpen_threshold(self, arg: float, /) -> None: ...
 
     @property
+    def input_lut(self) -> str:
+        """
+        Color conversion of the dataset images, evaluation included: 'builtin:<profile>' or a .cube path; empty keeps the stored colors
+        """
+
+    @input_lut.setter
+    def input_lut(self, arg: str, /) -> None: ...
+
+    @property
     def centralize_dataset(self) -> str:
         """
         Dataset centralization mode used for the last load: 'off', 'by_pointcloud', 'by_cameras'
         """
+
+    @property
+    def camera_groups(self) -> list:
+        """
+        Per-camera mask target groups in the loaded dataset (camera folder or COLMAP camera ID)
+        """
+
+    @property
+    def camera_masks(self) -> list:
+        """Active static per-camera masks (--camera-mask=[CAMERA:]FILE)"""
+
+    def set_camera_masks(self, specs: Sequence) -> None:
+        """
+        Replace and apply static per-camera masks onto the loaded dataset cameras
+        """
+
+    def add_camera_mask(self, camera: str, file: str) -> None:
+        """Add a static per-camera mask (empty camera targets all cameras)"""
+
+    def remove_camera_mask(self, index: int) -> None:
+        """Remove a static per-camera mask by index"""
+
+    def clear_camera_masks(self, camera: str | None = None) -> None:
+        """Clear all static per-camera masks, or only those targeting `camera`"""
 
 def dataset_params() -> DatasetParams:
     """Get the dataset parameters object"""
@@ -3187,6 +3485,11 @@ def property_callback(property_path: str) -> object:
     Decorator for property change handlers.
     Usage: @lf.property_callback('optimization.means_lr')
            def on_lr_change(old_val, new_val): ...
+    """
+
+def sample_training_preview_pose() -> tuple[Tensor, Tensor, Tensor]:
+    """
+    Sample positions, rotations and opacity logits for the current temporal training hook.
     """
 
 def get_scene() -> scene.Scene | None:
@@ -3338,4 +3641,4 @@ def scale_scene_by_apriltags(constraints: Sequence[tuple[int, int, float]], fami
     Calibrate the complete scene from a background editor script. Explicit targets allow partial scaling; viewer-thread calls are rejected
     """
 
-__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'scene', 'io', 'media', 'packages', 'mcp', 'shaders')
+__all__: tuple = ('context', 'gaussians', 'session', 'get_scene', 'Tensor', 'Hook', 'ScopedHandler', 'SplatSimplifyResult', 'SplatSimplifyMergeTree', 'on_training_start', 'on_iteration_start', 'on_post_step', 'on_pre_optimizer_step', 'on_training_end', 'on_save_start', 'on_save_end', 'mesh_to_splat', 'is_mesh2splat_active', 'get_mesh2splat_progress', 'get_mesh2splat_stage', 'get_mesh2splat_error', 'simplify_splats', 'simplify_splat_data_with_history', 'build_splat_lod_hierarchy', 'cancel_splat_simplify', 'is_splat_simplify_active', 'get_splat_simplify_progress', 'get_splat_simplify_stage', 'get_splat_simplify_error', 'on_frame', 'stop_animation', 'on_scene_time', 'clear_scene_time', 'run', 'list_scene', 'mat4', 'colormap', 'help', 'scene', 'io', 'media', 'packages', 'mcp', 'shaders')

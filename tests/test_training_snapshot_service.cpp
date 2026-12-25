@@ -12,9 +12,11 @@
 #include "core/uuid.hpp"
 #include "cuda_backend_test.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
+#include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/background_sh.hpp"
 #include "training/components/popspa_controller.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/project_snapshot_chapters.hpp"
@@ -333,6 +335,93 @@ namespace {
         }
     };
 #endif
+
+    struct SwitchingPayload final : lfs::training::MCMC {
+        using MCMC::MCMC;
+        lfs::core::Tensor first = selection_mask(64, 1), second = selection_mask(64, 2);
+        bool switched = false, shift_payload = false, fail_serialization = false;
+        void serialize(std::ostream& stream) const override {
+            MCMC::serialize(stream);
+            if (fail_serialization)
+                throw std::runtime_error("layout changed in unrelated metadata");
+            if (shift_payload)
+                stream.put('x');
+            stream << (switched ? second : first);
+        }
+    };
+
+    struct SnapshotCapture {
+        PinnedHostMemory memory{64ull * 1024 * 1024 * 1024};
+        lfs::core::param::TrainingParameters params = make_snapshot_test_params(128);
+        std::unique_ptr<lfs::core::SplatData> model = make_snapshot_test_splat(128);
+        SwitchingPayload strategy{*model};
+        lfs::training::TrainingSnapshotService service{{.ring_slots = 4, .band_bytes = 64 * 1024, .calibration_bytes = 64, .calibration_iterations = 4}};
+        lfs::training::TrainingSnapshotCaptureRequest request{.iteration = 1, .strategy = strategy, .params = params};
+        SnapshotCapture() { strategy.initialize(params.optimization); }
+        void check(const std::function<void()>& change, const bool replan) {
+            ASSERT_TRUE(service.initialize(request));
+            auto prepared = service.prepare(request);
+            ASSERT_TRUE(prepared) << lfs::format_for_developer(prepared.error());
+            change();
+            auto pending = service.capture(std::move(*prepared), request);
+            if (replan) {
+                ASSERT_FALSE(pending);
+                EXPECT_TRUE(pending.error().code() == lfs::ErrorCode::FailedPrecondition && pending.error().retryability() == lfs::Retryability::Retryable);
+                return;
+            }
+            ASSERT_TRUE(pending) << lfs::format_for_developer(pending.error());
+            auto captured = pending->wait();
+            ASSERT_TRUE(captured);
+            std::ostringstream ref(std::ios::binary);
+            ASSERT_TRUE(lfs::training::serialize_checkpoint(ref, request.iteration, strategy, params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, request.skybox));
+            const auto& bytes = *captured->checkpoint_bytes;
+            EXPECT_TRUE(bytes.size() == ref.view().size() && std::memcmp(bytes.data(), ref.view().data(), bytes.size()) == 0);
+        }
+    };
+
+    TEST_F(TrainingSnapshotServiceTest, PayloadAddressChangeLayoutDriftAndNonLayoutFailures) {
+        SnapshotCapture f;
+        ASSERT_NE(f.strategy.first.data_ptr(), f.strategy.second.data_ptr());
+        f.check([&] { f.strategy.switched = true; }, false);
+        f.strategy.switched = false;
+        f.strategy.second = selection_mask(32, 2);
+        f.check([&] { f.strategy.switched = true; }, true);
+        f.check([&] { f.strategy.second = lfs::core::Tensor::zeros({32}, lfs::core::Device::CPU, lfs::core::DataType::Float32); }, true);
+        f.check([&] { f.strategy.second = f.strategy.second.gpu(); }, true);
+        f.check([&] { f.strategy.shift_payload = true; }, true);
+        f.check([&] { f.params.dataset.output_path = std::string(512, 'a'); }, true);
+        f.strategy.shift_payload = f.strategy.switched = false;
+        f.strategy.first = selection_mask(64, 1).gpu();
+        f.strategy.second = selection_mask(64, 2).gpu();
+        ASSERT_NE(f.strategy.first.data_ptr(), f.strategy.second.data_ptr());
+        f.check([&] { f.strategy.switched = true; }, true);
+
+        ASSERT_TRUE(f.service.initialize(f.request));
+        auto prepared = f.service.prepare(f.request);
+        ASSERT_TRUE(prepared);
+        auto retained = std::move(*prepared);
+        auto moved = f.service.capture(std::move(*prepared), f.request);
+        ASSERT_FALSE(moved);
+        EXPECT_TRUE(moved.error().code() == lfs::ErrorCode::FailedPrecondition && moved.error().retryability() == lfs::Retryability::NotRetryable);
+        f.strategy.fail_serialization = true;
+        auto failed = f.service.capture(std::move(retained), f.request);
+        ASSERT_FALSE(failed);
+        EXPECT_TRUE(failed.error().code() == lfs::ErrorCode::Internal && failed.error().retryability() == lfs::Retryability::NotRetryable);
+    }
+
+    TEST_F(TrainingSnapshotServiceTest, SkyResidualWarmupTransitionAndBakedCapture) {
+        if (const auto missing = lfs::training::unavailable_training_family(lfs::core::default_gpu_backend(),
+                                                                            lfs::training::Family::Background))
+            GTEST_SKIP() << *missing;
+        SnapshotCapture f;
+        lfs::training::BackgroundSH sky(3);
+        sky.enable_residual_map(false, 64, 16, 0, 1);
+        ASSERT_EQ(sky.residual_strength(), 0.f);
+        f.params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+        f.request.skybox = &sky;
+        f.check([&] { sky.zero_grad(); sky.step(); ASSERT_GT(sky.residual_strength(), 0.f); }, true);
+        f.check([] {}, false);
+    }
 
     TEST_F(TrainingSnapshotServiceTest,
            ExplicitSavesUseRelaxedHostMemoryGate) {

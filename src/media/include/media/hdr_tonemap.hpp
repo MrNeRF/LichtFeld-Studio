@@ -18,6 +18,11 @@ namespace lfs::io {
         UNKNOWN,
     };
 
+    [[nodiscard]] constexpr bool isDolbyVisionFormat(const HdrFormat format) noexcept {
+        return format == HdrFormat::DOLBY_VISION_HLG || format == HdrFormat::DOLBY_VISION_HDR10 ||
+               format == HdrFormat::DOLBY_VISION_NATIVE;
+    }
+
     [[nodiscard]] LFS_MEDIA_API HdrFormat detectHdrFormat(int color_trc, int bit_depth,
                                                           bool has_mastering_display_metadata = false,
                                                           bool has_content_light_metadata = false);

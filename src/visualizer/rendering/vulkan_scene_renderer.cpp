@@ -19,9 +19,16 @@ namespace lfs::vis {
             std::expected<void, std::string> ensureHandshakeReady() override { return renderer_.ensureHandshakeReady(context_); }
             std::expected<void, std::string> ensureTrainingSharedScratchReady(size_t count, glm::ivec2 size) override { return renderer_.ensureTrainingSharedScratchReady(context_, count, size); }
             void releaseScratchOnIdle(bool shared, bool reclaim) override { renderer_.releaseScratchOnIdle(shared, reclaim); }
+            void markSharedScratchReclaimEligible() override { renderer_.markSharedScratchReclaimEligible(); }
             void requestArenaHandoff() override { renderer_.requestArenaHandoff(); }
             void cancelArenaHandoff() override { renderer_.cancelArenaHandoff(); }
             bool pollArenaHandoff() override { return renderer_.pollArenaHandoff(); }
+            bool pollOrReserveArenaForRender(bool explicit_edit, bool trainer_running) override { return renderer_.pollOrReserveArenaForRender(explicit_edit, trainer_running); }
+            void harvestCompletedGpuTimings() override { renderer_.harvestCompletedGpuTimings(); }
+            double passiveHandoffWaitMs() const override { return renderer_.passiveHandoffWaitMs(); }
+            std::shared_ptr<void> scopedSharedScratchGroup() override {
+                return std::make_shared<VksplatViewportRenderer::ScopedSharedScratchGroup>(renderer_.scopedSharedScratchGroup());
+            }
             bool waitForArenaHandoff(std::chrono::milliseconds timeout) override { return renderer_.waitForArenaHandoff(timeout); }
             void setLiveSubmitCallback(std::function<void(uint64_t)> callback) override { renderer_.setLiveSubmitCallback(std::move(callback)); }
         };
@@ -114,7 +121,7 @@ namespace lfs::vis {
             std::expected<std::shared_ptr<core::Tensor>, std::string> readPreviewDepth(RenderTargetId target) const override { return renderer_.readPreviewDepth(context_, target); }
             void setDepthCaptureMode(bool enabled, bool expected) override { renderer_.setDepthCaptureMode(enabled, expected); }
             std::expected<void, std::string> readOutputImageIntoCpuHwc(RenderTargetId target, core::Tensor& destination, int x, int y) const override { return renderer_.readOutputImageIntoCpuHwc(context_, target, destination, x, y); }
-            std::expected<float, std::string> sampleDepthAtPixel(const DepthSampleRequest& request) const override { return renderer_.sampleDepthAtPixel(context_, request); }
+            std::expected<rendering::DepthSample, std::string> sampleDepth(const DepthSampleRequest& request) const override { return renderer_.sampleDepth(context_, request); }
             std::expected<uint64_t, std::string> submitReadbackTicket(const ReadbackRequest& request) const override {
                 if (request.kind == ReadbackRequest::Kind::Depth)
                     return renderer_.submitReadOutputDepthImageTicket(context_, request.target, request.destination);
@@ -147,7 +154,7 @@ namespace lfs::vis {
             explicit VulkanPointSceneRenderer(VulkanContext& context) : context_(context) {}
             std::expected<RenderResult, std::string> render(const RenderRequest& request, RenderTargetId target) override { return renderer_.render(context_, request, target); }
             std::expected<std::shared_ptr<core::Tensor>, std::string> readOutputImage(RenderTargetId target, bool rgba8) override { return renderer_.readOutputImage(context_, target, rgba8); }
-            lfs::Result<float> sampleDepthAtPixel(const DepthSampleRequest& request) override { return renderer_.sampleDepthAtPixel(context_, request); }
+            lfs::Result<rendering::DepthSample> sampleDepthAtPixel(const DepthSampleRequest& request) override { return renderer_.sampleDepthAtPixel(context_, request); }
             bool takeRefinementRequest() override { return renderer_.takeRefinementRequest(); }
             bool hasRenderTarget(RenderTargetId target) const override { return renderer_.hasRenderTarget(target); }
             bool releaseRenderTarget(RenderTargetId target) override { return renderer_.releaseRenderTarget(target); }

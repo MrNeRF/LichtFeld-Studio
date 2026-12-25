@@ -73,6 +73,8 @@ namespace lfs::vis::gui {
         [[nodiscard]] virtual PreviewTextureStatus previewTextureStatus(const std::string& source) const = 0;
         // Resolves `preview://memory=` sources; decode workers receive only weak bytes.
         virtual void setPreviewMemoryProvider(PreviewMemoryProvider provider) = 0;
+        // Resolves the undistorted views of `preview://cam=` sources.
+        virtual void setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver) = 0;
         [[nodiscard]] virtual UiRendererMemoryStatistics memoryStatistics() const = 0;
     };
 

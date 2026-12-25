@@ -902,7 +902,7 @@ namespace lfs::vis::gui {
                                                                               last_tracking_off_summary_ != tracking_off_summary,
                                                                               std::chrono::steady_clock::now(), last_process_sample_);
         if (summary_sample_due) {
-            sampled_memory = queryGpuMemory();
+            sampled_memory = cachedGpuMemory();
             sampled = &sampled_memory;
             last_process_sample_ = std::chrono::steady_clock::now();
             summary_key = trackingOffSummaryKey(sampled_memory, state.snapshot.process.device_name);
@@ -976,7 +976,7 @@ namespace lfs::vis::gui {
         if (!state_.visible) {
             if (!compact && state_.perf_hud.visible) {
                 refreshTabClasses();
-                const auto memory = sampled != nullptr ? *sampled : queryGpuMemory();
+                const auto memory = sampled != nullptr ? *sampled : cachedGpuMemory();
                 applySummary(memory, memory.process_valid ? memory.process_used : 0, memory.total);
             }
             return;
@@ -986,7 +986,7 @@ namespace lfs::vis::gui {
         applyTimeline();
 
         const auto& s = state_.snapshot;
-        const auto memory = queryGpuMemory();
+        const auto memory = cachedGpuMemory();
         const auto process_used = memory.process_valid ? memory.process_used : 0;
         const auto process_total = memory.total > 0 ? memory.total : bestProcessTotal(s);
 
@@ -1042,7 +1042,7 @@ namespace lfs::vis::gui {
             element->SetClass("warn", value >= 80.0f && value < 92.0f);
             element->SetClass("crit", value >= 92.0f);
         };
-        const auto memory = sampled != nullptr ? *sampled : queryGpuMemory();
+        const auto memory = sampled != nullptr ? *sampled : cachedGpuMemory();
         const auto process_bytes = memory.process_valid ? memory.process_used : 0;
         const auto total_bytes = memory.total > 0 ? memory.total : s.vram_total_bytes;
         const auto device_bytes = memory.total > 0 ? memory.total_used : s.vram_used_bytes;
@@ -1250,7 +1250,7 @@ namespace lfs::vis::gui {
                                                         formatBytes(points.back().capacity_bytes),
                                                         points.back().capacity_bytes > ceiling ? " ↑" : ""));
         if (timeline_capacity_)
-            timeline_capacity_->SetAttribute("title", LOC(gpuDeviceMemoryTooltipKey(queryGpuMemory())));
+            timeline_capacity_->SetAttribute("title", LOC(gpuDeviceMemoryTooltipKey(cachedGpuMemory())));
         if (auto* scale = document_->GetElementById("vram-hud-scale-toggle"))
             scale->SetInnerRML(device_scale_ ? LOC("ui.vram_scale_device") : LOC("ui.vram_scale_fit"));
         if (panel_overview_) {

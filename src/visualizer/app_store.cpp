@@ -3,7 +3,21 @@
 
 #include "visualizer/app_store.hpp"
 
+#include <mutex>
+
 namespace lfs::vis {
+
+    namespace {
+        std::mutex& slamProgressOwnerMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
+
+        const void*& slamProgressOwner() {
+            static const void* owner = nullptr;
+            return owner;
+        }
+    } // namespace
 
     AppStore::AppStore()
         : iteration(store_, Field::Iteration, "iteration", 0),
@@ -60,9 +74,11 @@ namespace lfs::vis {
           depth_window_draw_generation(store_, Field::DepthWindowDrawGeneration, "depth_window_draw_generation", 0),
           depth_window_draw_commit(store_, Field::DepthWindowDrawCommitValue, "depth_window_draw_commit", AppStore::DepthWindowDrawCommit{}),
           viewer_backend(store_, Field::ViewerBackendValue, "viewer_backend", std::nullopt),
+          viewport_focus_generation(store_, Field::ViewportFocusGeneration, "viewport_focus_generation", 0),
           align_state_generation(store_, Field::AlignStateGeneration, "align_state_generation", 0),
           scale_distance_state_generation(store_, Field::ScaleDistanceStateGeneration, "scale_distance_state_generation", 0),
-          vr_state(store_, Field::VrStateValue, "vr_state", VrState{}) {}
+          vr_state(store_, Field::VrStateValue, "vr_state", VrState{}),
+          slam_progress_state(store_, Field::SlamProgressStateValue, "slam_progress_state", SlamProgressState{}) {}
 
     AppStore& app_store() {
         // Subscription tokens can outlive static destruction across module boundaries.
@@ -100,6 +116,27 @@ namespace lfs::vis {
             .scale_x = scale_x,
             .scale_y = scale_y,
         });
+    }
+
+    void setSlamProgressState(const void* owner, AppStore::SlamProgressState state) {
+        {
+            std::lock_guard lock(slamProgressOwnerMutex());
+            slamProgressOwner() = owner;
+        }
+        app_store().slam_progress_state.set(std::move(state));
+    }
+
+    void clearSlamProgressState(const void* owner) {
+        bool should_clear = false;
+        {
+            std::lock_guard lock(slamProgressOwnerMutex());
+            if (owner == nullptr || slamProgressOwner() == owner) {
+                slamProgressOwner() = nullptr;
+                should_clear = true;
+            }
+        }
+        if (should_clear)
+            app_store().slam_progress_state.set(AppStore::SlamProgressState{});
     }
 
 } // namespace lfs::vis

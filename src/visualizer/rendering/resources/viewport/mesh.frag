@@ -14,7 +14,7 @@ layout(set = 0, binding = 0) uniform LightUbo {
     vec4 params;     // x = intensity, y = ambient, z = shadow_enabled, w unused
     vec4 selection;  // x = emphasized, y = dim others, z = panorama, w = reserved
     mat4 light_vp;   // light view-projection (for sampling shadow map)
-    vec4 camera_forward; // xyz = world-space view direction
+    vec4 camera_forward; // xyz = world-space view direction, w = orthographic (1.0)
     vec4 depth_view; // x = enabled, y = near, z = far, w = grayscale
     mat4 view;
     mat4 projection;
@@ -35,7 +35,12 @@ layout(set = 1, binding = 3) uniform sampler2D u_metallic_roughness;
 
 const float PI = 3.14159265359;
 
-float normalizedDepth(float depth, float lo, float hi) {
+float normalizedDepth(float depth, float lo, float hi, bool orthographic) {
+    if (orthographic) {
+        hi = max(hi, lo + 1.0e-4);
+        const float linear_t = clamp((depth - lo) / max(hi - lo, 1.0e-5), 0.0, 1.0);
+        return smoothstep(0.0, 1.0, linear_t);
+    }
     lo = max(lo, 1.0e-4);
     hi = max(hi, lo + 1.0e-4);
     depth = clamp(depth, lo, hi);
@@ -114,7 +119,8 @@ void main() {
         const float lo = u_light.depth_view.y;
         if (hi <= lo + 1.0e-5) hi = lo + 1.0;
         const float depth = dot(inWorldPos - u_light.camera_pos.xyz, u_light.camera_forward.xyz);
-        const float near_t = 1.0 - normalizedDepth(depth, lo, hi);
+        const bool orthographic = u_light.camera_forward.w > 0.5;
+        const float near_t = 1.0 - normalizedDepth(depth, lo, hi, orthographic);
         const vec3 color = u_light.depth_view.w > 0.5 ? vec3(near_t) : depthPalette(near_t);
         outColor = vec4(color, 1.0);
         return;
@@ -150,7 +156,10 @@ void main() {
         N = normalize(inTBN * normal_sample);
     }
 
-    vec3 V = normalize(u_light.camera_pos.xyz - inWorldPos);
+    // Orthographic rays are parallel: the direction to the viewer is constant.
+    vec3 V = u_light.camera_forward.w > 0.5
+                 ? -normalize(u_light.camera_forward.xyz)
+                 : normalize(u_light.camera_pos.xyz - inWorldPos);
     vec3 L = normalize(u_light.light_dir.xyz);
     vec3 H = normalize(V + L);
 

@@ -83,7 +83,7 @@ namespace {
         std::printf("%-14s %10zu %12.3f %12.3f %9.2fx\n", name, count, vulkan, metal, vulkan / metal);
     }
 
-    // Layers at the sizes of the SAM2 and MoGe encoders, in both precisions.
+    // Layers at the sizes of the SAM2 and DA3 encoders, in both precisions.
     struct Layers {
         Tensor tokens, weight, bias, heads, image, kernel3, kernel1, strided, up, channels;
     };

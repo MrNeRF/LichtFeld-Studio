@@ -84,6 +84,8 @@ namespace lfs::vis {
         void prepareEnvironment(const VulkanEnvironmentParams& params, std::size_t frame_slot);
 
         [[nodiscard]] SharedEnvironmentTexture environmentTexture() const;
+        // Always bindable: a black pixel, for a view without an environment texture.
+        [[nodiscard]] SharedEnvironmentTexture environmentPlaceholder() const;
 
         [[nodiscard]] VkDescriptorSetLayout meshMaterialLayout() const;
 

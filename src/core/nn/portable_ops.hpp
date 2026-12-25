@@ -18,6 +18,9 @@ namespace lfs::core::nn::portable {
     Tensor resize(const Tensor& input, int height, int width, ResizeMode mode, CoordTransform coord);
     // Separable bilinear resampling with antialiasing, as resize2d_bilinear_antialiased.
     Tensor resize_antialiased(const Tensor& input, int height, int width);
+    // Bicubic resampling at (i + 0.5) * inverse_scale - 0.5 with clamped borders, as kernels::resize2d_scaled.
+    Tensor resize_bicubic_scaled(const Tensor& input, int height, int width, float inverse_scale_h,
+                                 float inverse_scale_w);
     Tensor pool(const Tensor& input, int kh, int kw, int sh, int sw, int ph, int pw,
                 bool average = false, bool count_include_pad = true);
     Tensor window_partition(const Tensor& input, int window);

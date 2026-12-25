@@ -3,9 +3,11 @@
 
 #include "core/camera.hpp"
 #include "core/editor_context.hpp"
+#include "core/error_bus.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/path_utils.hpp"
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor_backend.hpp"
@@ -32,6 +34,7 @@
 #include "screen/screen_service.hpp"
 #include "test_view_targets.hpp"
 #include "tools/tool_base.hpp"
+#include "visualizer/app_store.hpp"
 #include "visualizer/visualizer.hpp"
 #include "visualizer_impl.hpp"
 #include <algorithm>
@@ -214,6 +217,88 @@ namespace lfs::vis {
         };
     } // namespace
 
+    TEST_F(InputControllerFocusTest, FocusPickPublishesCancellationOnEscapeAndFocusLoss) {
+        SceneManager scene_manager;
+        scene_manager.getScene().addMesh("mesh", lfs::test::licht::make_triangle_mesh());
+        services().set(&scene_manager);
+        screen::ScreenService rendering_views;
+        RenderingManager rendering(rendering_views);
+        services().set(&rendering);
+        auto settings = rendering.getSettings();
+        settings.depth_of_field = true;
+        rendering.updateSettings(settings);
+        Viewport viewport(200, 200);
+        TestViewTargets controller_views{viewport};
+        InputController controller(nullptr, controller_views);
+        const auto& generation = app_store().viewport_focus_generation;
+
+        auto before = generation.get();
+        ASSERT_TRUE(controller.beginFocusPick());
+        EXPECT_GT(generation.get(), before);
+        before = generation.get();
+        controller.handleKey(input::KEY_ESCAPE, input::ACTION_PRESS, input::MODIFIER_NONE);
+        EXPECT_FALSE(controller.focusPickPending());
+        EXPECT_GT(generation.get(), before);
+
+        ASSERT_TRUE(controller.beginFocusPick());
+        before = generation.get();
+        controller.onWindowFocusLost();
+        EXPECT_FALSE(controller.focusPickPending());
+        EXPECT_GT(generation.get(), before);
+    }
+
+    TEST_F(InputControllerFocusTest, DroppedTemporalFolderOpensDatasetImport) {
+        lfs::test::licht::TemporaryDirectory directory;
+        Viewport viewport(200, 200);
+        TestViewTargets controller_views{viewport};
+        InputController controller(nullptr, controller_views);
+        std::optional<std::filesystem::path> opened;
+        std::optional<std::filesystem::path> config;
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::cmd::ShowNewProjectDialog>([&](const auto& event) { opened = event.source_path; });
+        handlers.subscribe<core::events::cmd::LoadConfigFile>([&](const auto& event) { config = event.path; });
+
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_FALSE(opened);
+
+        const auto invalid_source = directory.path / "folder-marker";
+        ASSERT_TRUE(std::filesystem::create_directories(invalid_source / "sequence.json"));
+        controller.handleFileDrop({core::path_to_utf8(invalid_source)});
+        EXPECT_FALSE(opened);
+
+        std::ofstream(directory.path / "sequence.json") << "{}";
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_EQ(opened, directory.path);
+        EXPECT_FALSE(config);
+
+        opened.reset();
+        const auto config_path = directory.path / "training-config.json";
+        std::ofstream(config_path) << "{}";
+        controller.handleFileDrop({core::path_to_utf8(config_path)});
+        EXPECT_EQ(opened, config_path);
+        EXPECT_FALSE(config);
+    }
+
+    TEST_F(InputControllerFocusTest, DroppedSynchronizedColmapFolderAndTimingOpenDatasetImport) {
+        lfs::test::licht::TemporaryDirectory directory;
+        ASSERT_TRUE(std::filesystem::create_directories(directory.path / "sparse" / "0"));
+        const auto timing = directory.path / "frame_timestamps.json";
+        std::ofstream(timing) << R"({"logical_origin_timestamp_ns":0,"cameras":{"cam0":{"timestamp_ns":[0,1]},"cam1":{"timestamp_ns":[0,1]}}})";
+        Viewport viewport(200, 200);
+        TestViewTargets controller_views{viewport};
+        InputController controller(nullptr, controller_views);
+        std::optional<std::filesystem::path> opened;
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::cmd::ShowNewProjectDialog>([&](const auto& event) { opened = event.source_path; });
+
+        controller.handleFileDrop({core::path_to_utf8(directory.path)});
+        EXPECT_EQ(opened, directory.path);
+        opened.reset();
+
+        controller.handleFileDrop({core::path_to_utf8(timing)});
+        EXPECT_EQ(opened, timing);
+    }
+
     TEST_F(InputControllerFocusTest, WalkRejectionDoesNotEscapeNativeDispatch) {
         SceneManager manager;
         services().set(&manager);
@@ -234,10 +319,34 @@ namespace lfs::vis {
         bar.rebuildToolbarButtons();
         EXPECT_TRUE(bar.camera_buttons_.back().enabled);
         viewport.camera.t = {0, 20, 0};
+        class ToastCounter final : public lfs::NativeErrorConsumer {
+        public:
+            void on_error(const lfs::ErrorNotification& notification,
+                          const lfs::ErrorDeliveryInfo&) noexcept override {
+                if (notification.surface == lfs::ErrorSurface::Toast)
+                    ++count;
+            }
+            int count = 0;
+        } toasts;
+        auto subscription = lfs::ErrorBus::instance().subscribe(toasts);
         EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
         EXPECT_EQ(controller.walk_error, LOC("collision.walk_no_support"));
         EXPECT_EQ(controller.cameraNavigationMode(), InputController::CameraNavigationMode::Orbit);
         EXPECT_EQ(viewport.camera.t, glm::vec3(0, 20, 0));
+        EXPECT_EQ(toasts.count, 1);
+
+        // Repeat explicit Walk activation clicks with the same error still publish feedback.
+        EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
+        EXPECT_EQ(toasts.count, 2);
+
+        // Entering Walk below standing height snaps camera and pivot cleanly onto the floor.
+        viewport.camera.t = {0, 1.0f, 0};
+        viewport.camera.pivot = {0, 1.0f, -3.0f};
+        EXPECT_NO_THROW(bar.dispatchToolbarAction("set_camera_navigation_mode", "walk"));
+        EXPECT_EQ(controller.cameraNavigationMode(), InputController::CameraNavigationMode::Walk);
+        EXPECT_TRUE(controller.walk_error.empty());
+        EXPECT_NEAR(viewport.camera.t.y, controller.walk_settings.height, .002f);
+        EXPECT_NEAR(viewport.camera.pivot.y, controller.walk_settings.height, .002f);
     }
 
     TEST_F(InputControllerFocusTest, WalkIdleAndSettingsKeepThePhysicsOwnerAcrossActiveViewChanges) {
@@ -414,11 +523,18 @@ namespace lfs::vis {
         Viewport viewport(200, 200);
         TestViewTargets controller_views{viewport};
         InputController controller{nullptr, controller_views};
+        controller.updateViewportBounds(0, 0, 200, 200);
+        const auto point = viewport.camera.pivot;
         controller.handleMouseButton(static_cast<int>(input::AppMouseButton::RIGHT),
                                      input::ACTION_PRESS, 100.0, 100.0);
         ASSERT_TRUE(controller.isCameraDragging());
         EXPECT_FALSE(controller.needsCameraAnimationFrame());
         controller.handleMouseMove(125.0, 105.0);
+        const auto screen = lfs::rendering::projectWorldPoint(
+            viewport.camera.R, viewport.camera.t, viewport.windowSize, point, lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
+        ASSERT_TRUE(screen);
+        EXPECT_NEAR(screen->x, 115.0f, 1e-3f);
+        EXPECT_NEAR(screen->y, 103.0f, 1e-3f);
         ASSERT_TRUE(viewport.camera.hasPanMomentum());
         EXPECT_FALSE(controller.needsCameraAnimationFrame());
         controller.handleMouseButton(static_cast<int>(input::AppMouseButton::RIGHT),
@@ -445,7 +561,10 @@ namespace lfs::vis {
         EXPECT_TRUE(controller.needsCameraAnimationFrame());
     }
 
-    TEST_F(InputControllerFocusTest, OrthographicWasdMatchesPerspectiveThroughUpdate) {
+    // Sliding the eye along the view axis does not change a parallel projection, so
+    // forward and backward zoom by scale. Sideways motion keeps the perspective world
+    // speed at every zoom level.
+    TEST_F(InputControllerFocusTest, OrthographicWasdSlidesAtWorldSpeedAndDolliesByScale) {
         screen::ScreenService rendering_manager_views;
         RenderingManager rendering{rendering_manager_views};
         services().set(&rendering);
@@ -471,16 +590,22 @@ namespace lfs::vis {
         ortho_router.focusViewportKeyboard();
         const auto eye = ortho.camera.t;
         const auto pivot = ortho.camera.pivot;
-        const float distance_to_pivot = glm::length(pivot - eye);
         hold(ortho_controller, input::KEY_A);
-        const float ortho_pixels = glm::length(ortho.camera.t - eye) * settings.ortho_scale;
+        const glm::vec3 ortho_slide = ortho.camera.t - eye;
+        EXPECT_GT(glm::length(ortho_slide), 0.0f);
+        EXPECT_LT(glm::length((ortho.camera.pivot - pivot) - ortho_slide), 1e-5f);
+        EXPECT_NEAR(glm::dot(ortho_slide, lfs::rendering::cameraForward(ortho.camera.R)), 0.0f, 1e-5f);
+        EXPECT_FLOAT_EQ(rendering.getSettings().ortho_scale, 70.0f);
+
         settings.ortho_scale = 140.0f;
         rendering.updateSettings(settings);
         ortho.camera.clearWasdMomentum();
         ortho.camera.t = eye;
         ortho.camera.pivot = pivot;
         hold(ortho_controller, input::KEY_A);
-        const float wide_ortho_pixels = glm::length(ortho.camera.t - eye) * settings.ortho_scale;
+        const glm::vec3 zoomed_slide = ortho.camera.t - eye;
+        EXPECT_LT(glm::length(zoomed_slide - ortho_slide), 1e-5f);
+
         settings.ortho_scale = 70.0f;
         rendering.updateSettings(settings);
         Viewport forward_ortho(200, 200);
@@ -493,14 +618,31 @@ namespace lfs::vis {
         forward_controller.initialize();
         forward_router.focusViewportKeyboard();
         hold(forward_controller, input::KEY_W);
-        EXPECT_GT(rendering.getSettings().ortho_scale, settings.ortho_scale);
-        const glm::vec3 forward = lfs::rendering::cameraForward(forward_ortho.camera.R);
-        const float moved_distance = glm::dot(forward_ortho.camera.t - eye, forward);
-        EXPECT_GT(moved_distance, 0.0f);
-        const float next_distance = glm::length(forward_ortho.camera.pivot - forward_ortho.camera.t);
+        const float zoomed_in = rendering.getSettings().ortho_scale;
+        EXPECT_GT(zoomed_in, 70.0f);
+        EXPECT_LT(glm::length(forward_ortho.camera.t - eye), 1e-5f);
         EXPECT_LT(glm::length(forward_ortho.camera.pivot - pivot), 1e-5f);
-        EXPECT_NEAR(next_distance * rendering.getSettings().ortho_scale,
-                    distance_to_pivot * settings.ortho_scale, 1e-3f);
+        settings.ortho_scale = 70.0f;
+        rendering.updateSettings(settings);
+        Viewport backward_ortho(200, 200);
+        backward_ortho.camera.t = eye;
+        backward_ortho.camera.pivot = pivot;
+        TestViewTargets backward_views{backward_ortho};
+        InputController backward_controller{nullptr, backward_views};
+        input::InputRouter backward_router;
+        backward_controller.setInputRouter(&backward_router);
+        backward_controller.initialize();
+        backward_router.focusViewportKeyboard();
+        hold(backward_controller, input::KEY_S);
+        const float zoomed_out = rendering.getSettings().ortho_scale;
+        EXPECT_LT(zoomed_out, 70.0f);
+        // The dolly travels at the walking speed of the equivalent perspective camera, whose
+        // distance is proportional to 1 / scale: the same hold covers the same distance
+        // in either direction.
+        EXPECT_NEAR(1.0f / zoomed_in + 1.0f / zoomed_out, 2.0f / 70.0f, 2e-5f);
+        EXPECT_LT(glm::length(backward_ortho.camera.t - eye), 1e-5f);
+        EXPECT_LT(glm::length(backward_ortho.camera.pivot - pivot), 1e-5f);
+
         settings.orthographic = false;
         rendering.updateSettings(settings);
         Viewport perspective(200, 200);
@@ -521,13 +663,7 @@ namespace lfs::vis {
         perspective_controller.handleKey(input::KEY_A, input::ACTION_RELEASE, input::KEYMOD_NONE);
         EXPECT_EQ(perspective.camera.t, expected.t);
         EXPECT_EQ(perspective.camera.pivot, expected.pivot);
-        const float perspective_pixels =
-            glm::length(perspective.camera.t - eye) *
-            (static_cast<float>(perspective.windowSize.y) /
-             (2.0f * distance_to_pivot *
-              std::tan(glm::radians(lfs::rendering::focalLengthToVFov(rendering.getSettings().focal_length_mm)) * 0.5f)));
-        EXPECT_NEAR(ortho_pixels, perspective_pixels, 0.75f);
-        EXPECT_NEAR(wide_ortho_pixels, perspective_pixels, 0.75f);
+        EXPECT_LT(glm::length((perspective.camera.t - eye) - ortho_slide), 1e-5f);
     }
 
     TEST_F(InputControllerFocusTest, PausedOrbitDecaysWithoutFrameTicks) {
@@ -3582,6 +3718,53 @@ namespace lfs::vis {
         ASSERT_EQ(controller.gamepadNavigationView(), ViewId{2});
         ++views.epoch; // an area/layout change may replace the views
         EXPECT_EQ(controller.gamepadNavigationView(), ViewId{1});
+    }
+
+    TEST_F(InputControllerFocusTest, ApplyNavigationSpeedPreferencesEmitsOnlyChangedSpeedEvents) {
+        Viewport primary(200, 200);
+        primary.camera.setZoomSpeed(10.0f);
+        primary.camera.setWasdSpeed(12.0f);
+        TestViewTargets controller_views{primary};
+        InputController controller(nullptr, controller_views);
+
+        int wasd_events = 0;
+        int zoom_events = 0;
+        float last_wasd = 0.0f;
+        float last_zoom = 0.0f;
+
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::ui::SpeedChanged>([&](const auto& e) {
+            ++wasd_events;
+            last_wasd = e.current_speed;
+        });
+        handlers.subscribe<core::events::ui::ZoomSpeedChanged>([&](const auto& e) {
+            ++zoom_events;
+            last_zoom = e.zoom_speed;
+        });
+
+        // Unchanged values must emit neither event.
+        controller.applyNavigationSpeedPreferences(10.0f, 12.0f);
+        EXPECT_EQ(wasd_events, 0);
+        EXPECT_EQ(zoom_events, 0);
+
+        // Changing only navigation (WASD) speed emits only SpeedChanged.
+        controller.applyNavigationSpeedPreferences(10.0f, 25.0f);
+        EXPECT_EQ(wasd_events, 1);
+        EXPECT_FLOAT_EQ(last_wasd, 25.0f);
+        EXPECT_EQ(zoom_events, 0);
+
+        // Changing only zoom speed emits only ZoomSpeedChanged.
+        controller.applyNavigationSpeedPreferences(40.0f, 25.0f);
+        EXPECT_EQ(wasd_events, 1);
+        EXPECT_EQ(zoom_events, 1);
+        EXPECT_FLOAT_EQ(last_zoom, 40.0f);
+
+        // Changing both emits both.
+        controller.applyNavigationSpeedPreferences(55.0f, 30.0f);
+        EXPECT_EQ(wasd_events, 2);
+        EXPECT_FLOAT_EQ(last_wasd, 30.0f);
+        EXPECT_EQ(zoom_events, 2);
+        EXPECT_FLOAT_EQ(last_zoom, 55.0f);
     }
 
 } // namespace lfs::vis

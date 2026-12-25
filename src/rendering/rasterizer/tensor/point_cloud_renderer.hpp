@@ -19,8 +19,11 @@ namespace lfs::rendering {
         std::array<float, 16> view_projection{}, view{}, crop_to_local{};
         std::array<float, 4> crop_min{}, crop_max{}, voxel_focal_ortho{};
         std::array<uint32_t, 4> counts{};
+        // Depth filter window, read only with flag 65536: NDC half extent and
+        // center (y down), then the nearest and farthest view depth inside.
+        std::array<float, 4> view_window{}, view_depth_range{};
     };
-    static_assert(sizeof(PointParameters) == 256);
+    static_assert(sizeof(PointParameters) == 288);
     static_assert(std::is_standard_layout_v<PointParameters>);
     static_assert(std::is_trivially_copyable_v<PointParameters>);
 

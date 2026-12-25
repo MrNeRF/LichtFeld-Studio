@@ -36,7 +36,8 @@ void seedDepth(uint3 tid : SV_DispatchThreadID) {
         q = min(q, uint2(p.splatWidth - 1u, p.splatHeight - 1u));
         float z = p.splat[q.y * p.splatWidth + q.x];
         // Zero-to-one depth of glm::perspective / glm::ortho (GLM_FORCE_DEPTH_ZERO_TO_ONE).
-        if (z > 0.0 && z < 1.0e9)
+        // Orthographic view depth is signed: the eye plane is not a limit.
+        if (z < 1.0e9 && z > (p.orthographic != 0 ? -1.0e9 : 0.0))
             ndc = saturate(p.orthographic != 0
                                ? (z - p.nearPlane) / (p.farPlane - p.nearPlane)
                                : p.farPlane / (p.farPlane - p.nearPlane) * (1.0 - p.nearPlane / max(z, p.nearPlane)));

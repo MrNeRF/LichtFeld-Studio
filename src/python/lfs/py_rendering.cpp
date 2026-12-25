@@ -25,6 +25,7 @@
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering.hpp"
 #include "scene/scene_render_state.hpp"
+#include "visualizer/input/input_controller.hpp"
 #include "visualizer/internal/viewport.hpp"
 #include "visualizer/ipc/render_settings_convert.hpp"
 #include "visualizer/ipc/view_context.hpp"
@@ -34,6 +35,7 @@
 #include "visualizer/rendering/viewport_appearance_correction.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/visualizer.hpp"
+#include "visualizer/visualizer_impl.hpp"
 
 #include <algorithm>
 #include <array>
@@ -46,6 +48,7 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <stdexcept>
@@ -54,12 +57,29 @@
 #include <variant>
 
 #include <glm/glm.hpp>
+#include <nanobind/eval.h>
 
 namespace nb = nanobind;
 
 namespace lfs::python {
 
     namespace {
+        template <typename Result, typename Function>
+        Result withFocusViewport(Result fallback, Function fn) {
+            auto* const viewer = dynamic_cast<vis::VisualizerImpl*>(get_visualizer());
+            if (!viewer)
+                return fallback;
+            auto run = [viewer, fn = std::move(fn)] { return fn(*viewer); };
+            if (viewer->isOnViewerThread())
+                return run();
+            if (!viewer->acceptsPostedWork())
+                return fallback;
+            nb::gil_scoped_release release;
+            return vis::post_work_and_wait(
+                [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                std::move(run), [fallback] { return fallback; });
+        }
+
         constexpr std::uintmax_t MAX_RENDERED_ASSET_PREVIEW_BYTES =
             2ull * 1024ull * 1024ull * 1024ull;
 
@@ -538,7 +558,11 @@ namespace lfs::python {
                     height,
                     background_color_override,
                     orthographic_override,
-                    ortho_scale_override);
+                    ortho_scale_override,
+                    /*equirectangular=*/false,
+                    /*deterministic_export=*/true,
+                    /*scene_time=*/std::nullopt,
+                    reference_height);
             }
             if (readback != PreviewReadback::FloatRgb) {
                 rendering_manager->releasePreviewImageResources();
@@ -582,7 +606,10 @@ namespace lfs::python {
             const int width,
             const int height,
             const float fov_degrees,
-            const bool expected_depth) {
+            const bool expected_depth,
+            const std::optional<bool> orthographic_override = std::nullopt,
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
             if (width <= 0 || height <= 0 || !std::isfinite(fov_degrees) || fov_degrees <= 0.0f) {
                 return std::nullopt;
             }
@@ -600,7 +627,10 @@ namespace lfs::python {
                 width,
                 height,
                 expected_depth,
-                std::nullopt);
+                std::nullopt,
+                orthographic_override,
+                ortho_scale_override,
+                reference_height);
             if (!rgbd.image || !rgbd.depth || !rgbd.image->is_valid() || !rgbd.depth->is_valid()) {
                 return std::nullopt;
             }
@@ -621,10 +651,15 @@ namespace lfs::python {
             const int width,
             const int height,
             const float fov_degrees,
-            const bool expected_depth) {
+            const bool expected_depth,
+            const std::optional<bool> orthographic_override = std::nullopt,
+            const std::optional<float> ortho_scale_override = std::nullopt,
+            const int reference_height = 0) {
             const auto frame = [width, height] { return vis::RenderingManager::ExportFrame{.width = width, .height = height, .depth = true}; };
             return drawWithViewportShaders(std::nullopt, frame, [&] {
-                return renderViewAndDepthOnViewerThread(rotation, translation, width, height, fov_degrees, expected_depth);
+                return renderViewAndDepthOnViewerThread(
+                    rotation, translation, width, height, fov_degrees, expected_depth,
+                    orthographic_override, ortho_scale_override, reference_height);
             });
         }
     } // namespace
@@ -782,7 +817,10 @@ namespace lfs::python {
         // Background
         add_color3(&Proxy::background_color, "background_color", "Color", "Viewport background color", {0.0, 0.0, 0.0});
         add_int_enum(&Proxy::environment_mode, "environment_mode", "Environment", "Viewport background mode",
-                     {{"Solid Color", "SOLID_COLOR", 0}, {"Equirectangular HDRI", "EQUIRECTANGULAR", 1}}, 0);
+                     {{"Solid Color", "SOLID_COLOR", 0},
+                      {"Equirectangular HDRI", "EQUIRECTANGULAR", 1},
+                      {"Skysphere", "SKYSPHERE", 2}},
+                     0);
         add_string(&Proxy::environment_map_path, "environment_map_path", "Preset",
                    "Relative asset path or absolute HDRI path for the environment background",
                    std::string(vis::kDefaultEnvironmentMapPath));
@@ -816,7 +854,7 @@ namespace lfs::python {
         // Point Cloud Mode
         add_bool(&Proxy::point_cloud_mode, "point_cloud_mode", "Point Cloud Mode",
                  "Render as point cloud instead of splats", false);
-        add_float(&Proxy::voxel_size, "voxel_size", "Point Size", "Point size in point cloud mode", 0.01, 0.001, 0.1);
+        add_float(&Proxy::voxel_size, "voxel_size", "Point Size", "Point size in point cloud mode", 0.01, 0.0002, 0.1);
 
         // Selection Colors
         add_color3(&Proxy::selection_color_preview, "selection_color_preview", "Preview", "Preview selection color",
@@ -832,6 +870,8 @@ namespace lfs::python {
         add_float(&Proxy::selection_outline_threshold, "selection_outline_threshold", "Threshold", "Outline appearance", 0.5, 0.05, 0.95);
         add_bool(&Proxy::selection_outline, "selection_outline", "Selection Outline",
                  "Outline selected splat objects using precise per-pixel rendering", false);
+        add_bool(&Proxy::isolate_selected_gaussians, Proxy::ISOLATION_PROPERTY, "Isolate Selected Gaussians",
+                 "Preview only the selected Gaussians in the viewport", false);
         add_bool(&Proxy::desaturate_unselected, "desaturate_unselected", "Desaturate Unselected",
                  "Desaturate unselected PLYs when one is selected", false);
         add_bool(&Proxy::desaturate_cropping, "desaturate_cropping", "Desaturate Cropping",
@@ -856,6 +896,28 @@ namespace lfs::python {
                 "Selection depth-filter visualization mode (0 = off, 1 = dim, 2 = hide)", 1, 0, 2);
 
         // View Settings
+        add_bool(&Proxy::show_focus_point, "show_focus_point", "Show Focus Point", "Show the marker for the locked point", true);
+        add_bool(&Proxy::haze_enabled, "haze_enabled", "Atmosphere", "Enable camera atmosphere", false);
+        add_int_enum(&Proxy::haze_mode, "haze_mode", "Atmosphere type", "Distance attenuation profile",
+                     {{"Haze", "haze", 0}, {"Fog", "fog", 1}}, 0);
+        add_float(&Proxy::haze_strength, "haze_strength", "Strength", "Percentage of the selected atmosphere", 100.0, 0.0, 100.0);
+        add_float(&Proxy::haze_visibility, "haze_visibility", "Range", "Distance beyond the start to reach 98% of the effect in scene units", 20.0, 0.01, 100000.0);
+        add_float(&Proxy::haze_start, "haze_start", "Start distance", "Clear distance from the camera in scene units", 0.0, 0.0, 100000.0);
+        add_float(&Proxy::haze_variation, "haze_variation", "Variation", "Spatial variation of atmospheric density in percent", 30.0, 0.0, 100.0);
+        add_float(&Proxy::haze_scale, "haze_scale", "Bank scale", "Size of cloud banks relative to the atmosphere range, in percent", 100.0, 25.0, 300.0);
+        add_float(&Proxy::haze_turbulence, "haze_turbulence", "Turbulence", "Detail and deformation of cloud banks in percent", 45.0, 0.0, 100.0);
+        add_float(&Proxy::haze_direction, "haze_direction", "Wind direction", "Wind angle in degrees in the world XZ plane", 0.0, 0.0, 360.0);
+        add_float(&Proxy::haze_speed, "haze_speed", "Drift speed", "Relative motion speed in percent, zero for still air", 0.0, 0.0, 100.0);
+        add_color3(&Proxy::haze_color, "haze_color", "Atmosphere color", "Scattered light color",
+                   {vis::default_haze_color.r, vis::default_haze_color.g, vis::default_haze_color.b});
+        add_bool(&Proxy::chromatic_aberration_enabled, "chromatic_aberration_enabled", "Chromatic Aberration", "Simulate lateral chromatic aberration", false);
+        add_float(&Proxy::chromatic_shift, "chromatic_shift", "Corner Shift", "Red and blue shift per channel as a percentage of the center-to-corner distance", vis::default_chromatic_shift, 0.0, vis::max_chromatic_shift);
+        add_float(&Proxy::chromatic_edge_bias, "chromatic_edge_bias", "Edge Bias", "Blend linear magnification into cubic radial distortion in percent", vis::default_chromatic_edge_bias, 0.0, 100.0);
+        add_bool(&Proxy::chromatic_reverse, "chromatic_reverse", "Reverse Fringes", "Swap the red and blue displacement directions", false);
+        add_bool(&Proxy::depth_of_field, "depth_of_field", "Depth of Field", "Apply camera depth of field to the viewport", false);
+        add_float(&Proxy::focus_distance, "focus_distance", "Focus Distance", "Axial focus distance in scene units", 5.0, 0.01, 100000.0);
+        add_float(&Proxy::aperture_fstop, "aperture_fstop", "Aperture (f/)", "Lens f-number", 4.0, 0.7, 64.0);
+        add_float(&Proxy::lens_scene_units_per_meter, "lens_scene_units_per_meter", "Scene units per meter", "Scene scale for the physical lens", 1.0, 0.001, 1000.0);
         add_float(&Proxy::focal_length_mm, "focal_length_mm", "Focal Length", "Focal length in mm", 35.0, 10.0, 200.0);
         add_int_enum(&Proxy::sh_degree, "sh_degree", "SH Degree", "Spherical harmonics degree",
                      {{"0", "0", 0}, {"1", "1", 1}, {"2", "2", 2}, {"3", "3", 3}}, 3);
@@ -887,9 +949,10 @@ namespace lfs::python {
                    "native");
         add_bool(&Proxy::normal_view, "normal_view", "Normals View", "Render camera-space surface normals", false);
         add_float(&Proxy::depth_view_min, "depth_view_min", "Depth Near", "Depth-map visualization near range",
-                  lfs::rendering::DEFAULT_DEPTH_VIEW_MIN, 0.0, lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
+                  lfs::rendering::DEFAULT_DEPTH_VIEW_MIN, -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE,
+                  lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
         add_float(&Proxy::depth_view_max, "depth_view_max", "Depth Far", "Depth-map visualization far range",
-                  lfs::rendering::DEFAULT_DEPTH_VIEW_MAX, lfs::rendering::DEFAULT_DEPTH_VIEW_MIN,
+                  lfs::rendering::DEFAULT_DEPTH_VIEW_MAX, -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE,
                   lfs::rendering::MAX_DEPTH_VIEW_DISTANCE);
         add_int_enum(&Proxy::depth_visualization_mode, "depth_visualization_mode", "Depth Mode",
                      "Depth-map visualization mode",
@@ -1046,10 +1109,6 @@ namespace lfs::python {
 
     void PyRenderSettings::set_impl(
         const std::string& name, nb::object value, const bool mark_session_dirty) {
-        std::optional<std::any> previous_value;
-        if (mark_session_dirty)
-            previous_value = prop_.get_value(name);
-
         using core::prop::PropertyObjectRef;
         auto meta = core::prop::PropertyRegistry::instance().get_property(prop_.group_id(), name);
         if (!meta)
@@ -1129,7 +1188,7 @@ namespace lfs::python {
                 meta->on_update(ref, applied->previous, applied->current);
             core::prop::PropertyRegistry::instance().notify(prop_.group_id(), name, applied->previous, applied->current);
         }
-        if (mark_session_dirty && applied->changed)
+        if (mark_session_dirty && applied->changed && !vis::RenderSettingsProxy::isViewportOnly(name))
             markProjectSessionChapterCommitted("VIEW");
         request_redraw();
     }
@@ -1330,13 +1389,115 @@ namespace lfs::python {
                     .mode = mode};
         }
 
+        bool requireActiveDepthOfField(vis::Visualizer& viewer) {
+            const auto* const rendering = viewer.getRenderingManager();
+            const auto* const scene = viewer.getSceneManager();
+            if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
+                return true;
+            if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
+                throw std::invalid_argument("Using dof_supersampling or dof_samples requires training to finish");
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires active depth of field in a supported viewport");
+        }
+
+        // Return draw failures through the shader lease so it can
+        // resolve any render host first discovered by the draw.
+        // Invalid dimensions are rejected before shader discovery.
+        [[nodiscard]] Error exportDrawError(const std::runtime_error& error) {
+            return make_error(ErrorInit{
+                .code = ErrorCode::FailedPrecondition,
+                .domain = ErrorDomain::Rendering,
+                .user_message = error.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        [[nodiscard]] Error exportCancelled() {
+            return make_error(ErrorInit{
+                .code = ErrorCode::Cancelled,
+                .domain = ErrorDomain::Rendering,
+                .user_message = "viewport export was cancelled",
+                .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+
+        // Runs one viewer task per aperture sample, so the window stays usable and
+        // the script can be stopped between samples. All of them draw with the same shaders.
+        [[nodiscard]] core::Tensor renderApertureExport(const vis::ExportImageRequest& request,
+                                                        const int dof_supersampling,
+                                                        const std::optional<nb::callable>& progress) {
+            vis::RenderingManager::ExportLease lease;
+            std::unique_ptr<vis::ApertureExport> aperture;
+            const bool started = withFocusViewport(false, [&](vis::VisualizerImpl& viewer) {
+                requireActiveDepthOfField(viewer);
+                auto& rendering = *viewer.getRenderingManager();
+                aperture = viewer.beginApertureExport(request, dof_supersampling, true);
+                lease = rendering.prepareShaderExport(rendering.exportImageFrame(viewer.getSceneManager(), request));
+                return true;
+            });
+            if (!started)
+                throw Exception(exportCancelled());
+            constexpr const char* unsupported = "dof_samples=64 is not supported for this scene or view";
+            if (!aperture)
+                throw std::invalid_argument(unsupported);
+
+            struct Release {
+                ~Release() {
+                    withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                        viewer.releaseApertureExport();
+                        return true;
+                    });
+                }
+            } release;
+
+            auto& viewer = dynamic_cast<vis::VisualizerImpl&>(*get_visualizer());
+            const auto post = [&viewer](auto run) {
+                return vis::post_work_and_wait(
+                    [&viewer](vis::Visualizer::WorkItem work) { return viewer.postWork(std::move(work)); },
+                    std::move(run), [] { return Result<bool>(exportCancelled()); });
+            };
+            const auto count = aperture->samples.size();
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto draw = [&]() -> Result<bool> {
+                    try {
+                        return viewer.renderApertureSample(*aperture, i);
+                    } catch (const std::runtime_error& error) {
+                        return exportDrawError(error);
+                    }
+                };
+                {
+                    nb::gil_scoped_release unlocked;
+                    if (!unwrap(viewer.getRenderingManager()->drawWithShaders(&lease, post, draw)))
+                        throw std::invalid_argument(unsupported);
+                }
+                if (progress)
+                    (*progress)(i + 1, count);
+                // Stop sets an asynchronous exception, which only running bytecode raises.
+                nb::exec("pass", nb::dict());
+            }
+
+            core::Tensor image;
+            if (!withFocusViewport(false, [&](vis::VisualizerImpl& owner) {
+                    image = owner.encodeApertureExport(*aperture);
+                    return true;
+                }))
+                throw Exception(exportCancelled());
+            return image;
+        }
+
         // Throws when the shaders the viewport binds cannot draw it.
         [[nodiscard]] Result<core::Tensor> renderCurrentViewExport(const vis::ViewInfo& view_info,
                                                                    const int width,
                                                                    const int height,
-                                                                   const vis::ExportPostProcessMode mode) {
+                                                                   const vis::ExportPostProcessMode mode,
+                                                                   const int dof_supersampling,
+                                                                   const bool sample_aperture,
+                                                                   const std::optional<nb::callable>& progress) {
             const auto request = currentViewImageRequest(view_info, width, height, mode);
-            const auto render = [&request, mode]() -> Result<core::Tensor> {
+            if (sample_aperture)
+                return renderApertureExport(request, dof_supersampling, progress);
+            if (dof_supersampling != 1)
+                withFocusViewport(false, requireActiveDepthOfField);
+
+            const auto render = [&request, mode, dof_supersampling]() -> Result<core::Tensor> {
                 auto* const viewer = get_visualizer();
                 auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
                 auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
@@ -1348,6 +1509,19 @@ namespace lfs::python {
                         .detection = LFS_SOURCE_SITE_CURRENT(),
                     });
                 }
+                if (dof_supersampling != 1)
+                    requireActiveDepthOfField(*viewer);
+                if (mode != vis::ExportPostProcessMode::Transparent &&
+                    vis::RenderingManager::viewportCameraEffectsActive(rendering_manager->getSettings(), scene_manager)) {
+                    try {
+                        if (auto composited = viewer->captureOffscreenViewport(request, dof_supersampling))
+                            return std::move(*composited);
+                    } catch (const std::runtime_error& error) {
+                        return exportDrawError(error);
+                    }
+                }
+                if (dof_supersampling != 1)
+                    throw std::invalid_argument("Using dof_supersampling or dof_samples requires active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
                     LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
@@ -1364,12 +1538,7 @@ namespace lfs::python {
                 auto* const viewer = get_visualizer();
                 return viewer->getRenderingManager()->exportImageFrame(viewer->getSceneManager(), request);
             };
-            return drawWithViewportShaders(make_error(ErrorInit{
-                                               .code = ErrorCode::Cancelled,
-                                               .domain = ErrorDomain::Rendering,
-                                               .user_message = "viewport export was cancelled",
-                                               .detection = LFS_SOURCE_SITE_CURRENT()}),
-                                           frame, render, true);
+            return drawWithViewportShaders(exportCancelled(), frame, render, true);
         }
     } // namespace
 
@@ -1624,7 +1793,10 @@ namespace {
 namespace lfs::python {
 
     std::optional<PyTensor> render_view(const PyTensor& rotation, const PyTensor& translation, int width, int height,
-                                        float fov_degrees, const PyTensor* bg_color) {
+                                        float fov_degrees, const PyTensor* bg_color,
+                                        std::optional<bool> orthographic,
+                                        std::optional<float> ortho_scale,
+                                        int reference_height) {
         (void)bg_color;
 
         const auto rotation_matrix = tensorToVisualizerRotation(rotation);
@@ -1640,7 +1812,10 @@ namespace lfs::python {
             height,
             fov_degrees,
             PreviewReadback::FloatRgb,
-            std::nullopt);
+            std::nullopt,
+            orthographic,
+            ortho_scale,
+            reference_height);
         if (!image || !image->is_valid() || image->ndim() != 3) {
             return std::nullopt;
         }
@@ -1662,7 +1837,8 @@ namespace lfs::python {
     std::optional<PyTensor> render_view_u8(const PyTensor& rotation, const PyTensor& translation, int width, int height,
                                            float fov_degrees, const PyTensor* bg_color,
                                            std::optional<bool> orthographic,
-                                           std::optional<float> ortho_scale) {
+                                           std::optional<float> ortho_scale,
+                                           int reference_height) {
         (void)bg_color;
 
         const auto rotation_matrix = tensorToVisualizerRotation(rotation);
@@ -1680,7 +1856,8 @@ namespace lfs::python {
             PreviewReadback::UInt8Rgb,
             std::nullopt,
             orthographic,
-            ortho_scale);
+            ortho_scale,
+            reference_height);
         if (!image || !image->is_valid() || image->ndim() != 3) {
             return std::nullopt;
         }
@@ -1746,7 +1923,21 @@ namespace lfs::python {
                                    int height,
                                    const bool transparent,
                                    const int jpeg_quality,
-                                   const bool include_provenance) {
+                                   const bool include_provenance,
+                                   const int dof_supersampling,
+                                   const int dof_samples,
+                                   const std::optional<nb::callable>& progress) {
+        if (dof_supersampling < 1 || dof_supersampling > 4)
+            throw std::invalid_argument("dof_supersampling must be between 1 and 4");
+        if (dof_samples != 1 && dof_samples != 64)
+            throw std::invalid_argument("dof_samples must be 1 or 64");
+        const bool sample_aperture = dof_samples != 1;
+        const bool needs_depth_of_field = sample_aperture || dof_supersampling != 1;
+        if (needs_depth_of_field && transparent)
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires an opaque export");
+        auto* const viewer = get_visualizer();
+        if (sample_aperture && viewer && viewer->isOnViewerThread())
+            throw std::invalid_argument("dof_samples=64 must run in a script, not in a panel or operator callback");
         auto output_path = core::utf8_to_path(path);
         const auto normalized_format = normalizeExportImageFormat(format, output_path);
         if (transparent && normalized_format != "png") {
@@ -1768,6 +1959,9 @@ namespace lfs::python {
         const bool split_view =
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
+        if (needs_depth_of_field && split_view)
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires a single viewport");
+
         core::Tensor image;
         // Only the live viewport composes split-view panels; every other export renders the scene.
         if (!transparent && target_width <= 0 && target_height <= 0 && split_view) {
@@ -1782,31 +1976,40 @@ namespace lfs::python {
             if (target_width <= 0 && target_height <= 0) {
                 target_width = current_width;
                 target_height = current_height;
-            } else if (target_width <= 0) {
-                target_width = static_cast<int>(std::lround(
-                    static_cast<double>(target_height) *
-                    static_cast<double>(current_width) /
-                    static_cast<double>(current_height)));
-            } else if (target_height <= 0) {
-                target_height = static_cast<int>(std::lround(
-                    static_cast<double>(target_width) *
-                    static_cast<double>(current_height) /
-                    static_cast<double>(current_width)));
+            } else if (target_width <= 0 || target_height <= 0) {
+                const bool infer_width = target_width <= 0;
+                const auto known = infer_width ? target_height : target_width;
+                const auto numerator = infer_width ? current_width : current_height;
+                const auto denominator = infer_width ? current_height : current_width;
+                const double inferred = std::round(static_cast<double>(known) * numerator / denominator);
+                if (inferred > std::numeric_limits<int>::max())
+                    throw std::invalid_argument("Inferred viewport export dimension is too large");
+                (infer_width ? target_width : target_height) = static_cast<int>(inferred);
             }
             target_width = std::max(1, target_width);
             target_height = std::max(1, target_height);
 
+            const auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
             const bool export_hdr_environment =
                 render_settings &&
                 render_settings->environment_mode ==
                     static_cast<int>(vis::EnvironmentBackgroundMode::Equirectangular) &&
                 !render_settings->environment_map_path.empty();
+            const bool export_skybox_environment =
+                render_settings &&
+                render_settings->environment_mode ==
+                    static_cast<int>(vis::EnvironmentBackgroundMode::Skysphere) &&
+                rendering_manager && rendering_manager->hasLearnedSkybox();
+            const bool export_environment = export_hdr_environment || export_skybox_environment;
             image = unwrap(renderCurrentViewExport(
                 *view_info, target_width, target_height,
-                transparent              ? vis::ExportPostProcessMode::Transparent
-                : export_hdr_environment ? vis::ExportPostProcessMode::EnvironmentComposite
-                                         : vis::ExportPostProcessMode::Opaque));
+                transparent          ? vis::ExportPostProcessMode::Transparent
+                : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
+                                     : vis::ExportPostProcessMode::Opaque,
+                dof_supersampling, sample_aperture, progress));
         }
+        if (progress && !sample_aperture)
+            (*progress)(1, 1);
 
         const auto comment = core::provenance_to_json(
             include_provenance ? core::make_provenance_stamp()
@@ -1917,6 +2120,9 @@ namespace lfs::python {
               nb::arg("transparent") = false,
               nb::arg("jpeg_quality") = 95,
               nb::arg("include_provenance") = true,
+              nb::arg("dof_supersampling") = 1,
+              nb::arg("dof_samples") = 1,
+              nb::arg("progress") = nb::none(),
               R"doc(
 Export the active viewport image to PNG or JPEG.
 
@@ -1928,6 +2134,16 @@ Args:
     transparent: For PNG only, export straight RGBA from the preview renderer.
     jpeg_quality: JPEG compression quality in [1, 100].
     include_provenance: When true, writes a full Comment stamp on PNG and JPEG; when false, a minimal build stamp is still embedded.
+    dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
+        requested output size and require an opaque export with active depth of field
+        in a single supported perspective viewport, with no training in progress or paused.
+    dof_samples: 1 blurs a single render, like the viewport. 64 averages 60 renders from
+        an 8x8 grid over the lens aperture, which also shows what is hidden behind blurred
+        edges. It needs the same conditions as dof_supersampling and a script thread, not
+        a panel callback. Blur circles below 8 output pixels can keep a faint pattern.
+        Editing the scene, playing a timeline or resizing the viewport meanwhile fails the export.
+    progress: Optional callable, called as progress(finished, total) after every render.
+        An exception from it cancels the export.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.
@@ -1937,9 +2153,14 @@ Returns:
             "render_view",
             [](const PyTensor& rotation, const PyTensor& translation, int width, int height,
                float fov_degrees, const PyTensor* bg_color, bool with_depth,
-               const std::string& depth_mode) -> nb::object {
+               const std::string& depth_mode,
+               std::optional<bool> orthographic,
+               std::optional<float> ortho_scale,
+               int reference_height) -> nb::object {
                 if (!with_depth) {
-                    auto image = render_view(rotation, translation, width, height, fov_degrees, bg_color);
+                    auto image = render_view(
+                        rotation, translation, width, height, fov_degrees, bg_color,
+                        orthographic, ortho_scale, reference_height);
                     if (!image) {
                         return nb::none();
                     }
@@ -1952,7 +2173,8 @@ Returns:
                 }
                 const bool expected_depth = depth_mode == "expected";
                 auto rgbd = renderViewAndDepthThreadSafe(
-                    *rotation_matrix, *translation_vector, width, height, fov_degrees, expected_depth);
+                    *rotation_matrix, *translation_vector, width, height, fov_degrees, expected_depth,
+                    orthographic, ortho_scale, reference_height);
                 if (!rgbd) {
                     return nb::none();
                 }
@@ -1963,6 +2185,8 @@ Returns:
             nb::arg("rotation"), nb::arg("translation"), nb::arg("width"), nb::arg("height"),
             nb::arg("fov") = DEFAULT_FOV, nb::arg("bg_color") = nb::none(), nb::arg("with_depth") = false,
             nb::arg("depth_mode") = std::string("median"),
+            nb::arg("orthographic") = nb::none(), nb::arg("ortho_scale") = nb::none(),
+            nb::arg("reference_height") = 0,
             R"doc(
 Render scene from arbitrary camera parameters.
 
@@ -1976,6 +2200,9 @@ Args:
     with_depth: If True, also return the per-pixel linear depth from the same render
     depth_mode: "median" (default) = depth at 50% transmittance (sharp, undefined where
         coverage < 50%); "expected" = alpha-weighted depth (dense/hole-free, softer at edges)
+    orthographic: Optional projection override. None uses current render settings.
+    ortho_scale: Optional orthographic pixels-per-world-unit override.
+    reference_height: Optional viewport height in pixels that ortho_scale refers to.
 
 Returns:
     with_depth=False: CPU Tensor [H, W, 3] RGB image
@@ -2026,6 +2253,7 @@ Raises an error if no active renderable viewer is available.
         m.def("render_view_u8", &render_view_u8, nb::arg("rotation"), nb::arg("translation"), nb::arg("width"), nb::arg("height"),
               nb::arg("fov") = DEFAULT_FOV, nb::arg("bg_color") = nb::none(),
               nb::arg("orthographic") = nb::none(), nb::arg("ortho_scale") = nb::none(),
+              nb::arg("reference_height") = 0,
               R"doc(
 Render scene from arbitrary camera parameters as an 8-bit RGB image.
 
@@ -2194,6 +2422,35 @@ Args:
             .def("__dir__", &PyRenderSettings::python_dir);
 
         m.def("get_render_settings", &get_render_settings);
+        m.def("begin_viewport_focus_pick", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                    auto* const input = viewer.getInputController();
+                                                    return input && input->beginFocusPick();
+                                                }); }, "Arm the next viewport click to lock the camera focus point.");
+        m.def("viewport_depth_of_field_eligible", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                           const auto* const rendering = viewer.getRenderingManager();
+                                                           const auto* const scene = viewer.getSceneManager();
+                                                           return rendering && scene && vis::RenderingManager::viewportDepthOfFieldEligible(rendering->getSettings(), scene);
+                                                       }); }, "Return whether the current viewport mode supports depth of field.");
+        m.def("viewport_focus_state", [] { return withFocusViewport(std::tuple{false, false, 0.0f}, [](vis::VisualizerImpl& viewer) {
+                                               const auto* const input = viewer.getInputController();
+                                               const auto* const rendering = viewer.getRenderingManager();
+                                               const auto settings = rendering ? rendering->getSettings() : vis::RenderSettings{};
+                                               return std::tuple{settings.focus_point_locked, input && input->focusPickPending(),
+                                                                 settings.focusDistanceForView(viewer.getViewport().getViewMatrix())};
+                                           }); }, "Return whether focus is locked, whether a pick is pending, and the axial distance.");
+        m.def("release_viewport_focus_point", [] { return withFocusViewport(false, [](vis::VisualizerImpl& viewer) {
+                                                       auto* const rendering = viewer.getRenderingManager();
+                                                       if (!rendering)
+                                                           return false;
+                                                       auto settings = rendering->getSettings();
+                                                       if (!settings.focus_point_locked)
+                                                           return false;
+                                                       settings.focus_point_locked = false;
+                                                       rendering->updateSettings(settings, vis::DirtyFlag::OVERLAY);
+                                                       viewer.projectMarkSessionChapterCommitted("VIEW");
+                                                       return true;
+                                                   }); }, "Release the picked point and return to the manual focus distance.");
+
         m.def("get_lod_stats", &get_lod_stats,
               "Get LOD statistics: {enabled, selected, budget, levels:[{level, count}, ...]}");
         m.def("get_tiles_settings", &get_tiles_settings,

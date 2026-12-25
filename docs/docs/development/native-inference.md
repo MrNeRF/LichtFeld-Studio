@@ -1,6 +1,6 @@
 # Native model inference on GPU backends
 
-LPIPS, MoGe 2, and SAM2 use the native `.lfw` weight files on the CUDA,
+LPIPS, DA3 Metric Large, AnyCalib and SAM2 use the native `.lfw` weight files on the CUDA,
 Vulkan and Metal tensor backends. Select Vulkan before loading the model and creating
 its input tensors:
 
@@ -11,10 +11,10 @@ its input tensors:
 The C++ equivalent is `GpuBackendScope{GpuBackend::Vulkan}` around weight loading
 and input creation. Model execution follows the backend of its input and weights;
 mixing CUDA and Vulkan tensors in a model call is rejected. The preprocessing
-MoGe path and Python SAM2 bindings also accept the Vulkan backend. Vulkan inference
+path and the Python SAM2 bindings also accept the Vulkan backend. Vulkan inference
 does not require an available CUDA device.
 
-Standalone MoGe preprocessing also follows this selection:
+Standalone preprocessing also follows this selection:
 
 ```sh
 ./build/LichtFeld-Studio preprocess /path/to/dataset
@@ -38,10 +38,10 @@ processes queries in tiles with an 8 MiB score target, and ordinary convolution
 packs at most a 16 MiB target of columns per tile; these targets do not include
 model weights, activations, or every temporary tensor.
 
-The existing LPIPS and MoGe reference tests can be run against either backend
-with the test runner argument `--tensor-backend=vulkan`. Full MoGe parity is opt-in through
-`LFS_MOGE2_WEIGHTS=/path/to/moge-2-vitb-normal.lfw`. SAM2 fixture tests require the
-fixtures described in `tests/test_sam2.cpp`. Keep fixture comparisons separate
+The existing LPIPS reference tests can be run against either backend with the test
+runner argument `--tensor-backend=vulkan`. The DA3 and AnyCalib reference tests run on
+CUDA and skip when their weights are not in the local model cache. SAM2 fixture tests
+require the fixtures described in `tests/test_sam2.cpp`. Keep fixture comparisons separate
 from direct comparisons between CUDA and Vulkan model outputs.
 
 This support covers inference. The application's training path still requires

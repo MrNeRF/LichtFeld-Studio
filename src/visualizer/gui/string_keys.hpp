@@ -87,6 +87,7 @@ namespace lichtfeld::Strings {
             inline constexpr const char* IMAGES = "training.dataset.images";
             inline constexpr const char* RESIZE_FACTOR = "training.dataset.resize_factor";
             inline constexpr const char* MAX_WIDTH = "training.dataset.max_width";
+            inline constexpr const char* DATALOADER_SEED = "training.dataset.dataloader_seed";
             inline constexpr const char* CPU_CACHE = "training.dataset.cpu_cache";
             inline constexpr const char* OUTPUT = "training.dataset.output";
         } // namespace Dataset
@@ -180,6 +181,7 @@ namespace lichtfeld::Strings {
             inline constexpr const char* EXTENT = "training.tooltip.extent";
             inline constexpr const char* RESIZE_FACTOR = "training.tooltip.resize_factor";
             inline constexpr const char* MAX_WIDTH = "training.tooltip.max_width";
+            inline constexpr const char* DATALOADER_SEED = "training.tooltip.dataloader_seed";
             inline constexpr const char* CPU_CACHE = "training.tooltip.cpu_cache";
             inline constexpr const char* SAVE_STEPS = "training.tooltip.save_steps";
             inline constexpr const char* LR_POSITION = "training.tooltip.lr_position";
@@ -232,6 +234,8 @@ namespace lichtfeld::Strings {
         inline constexpr const char* GO_TO_CAMERA_VIEW = "scene.go_to_camera_view";
         inline constexpr const char* GO_TO_IMAGE = "scene.go_to_image";
         inline constexpr const char* OPEN_IN_GT_COMPARE = "scene.open_in_gt_compare";
+        inline constexpr const char* COMPARE_LEFT = "scene.compare_left";
+        inline constexpr const char* COMPARE_RIGHT = "scene.compare_right";
         inline constexpr const char* SHOW_IN_FILE_MANAGER = "scene.show_in_file_manager";
         inline constexpr const char* FIT_TO_SCENE = "scene.fit_to_scene";
         inline constexpr const char* FIT_TO_SCENE_TRIMMED = "scene.fit_to_scene_trimmed";
@@ -348,6 +352,7 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PRIMARY_VIEW = "status_bar.primary_view";
         inline constexpr const char* SECONDARY_VIEW = "status_bar.secondary_view";
         inline constexpr const char* GPU = "status_bar.gpu";
+        inline constexpr const char* GPU_PREPARATION = "status_bar.gpu_preparation";
         inline constexpr const char* STRATEGY_DEFAULT = "status_bar.strategy_default";
         inline constexpr const char* EXPORT_CANCELLED = "status_bar.export_cancelled";
     } // namespace StatusBar
@@ -562,7 +567,6 @@ namespace lichtfeld::Strings {
     namespace ExportDialog {
         inline constexpr const char* FORMAT = "export_dialog.format";
         inline constexpr const char* MODELS = "export_dialog.models";
-        inline constexpr const char* NO_MODELS = "export_dialog.no_models";
         inline constexpr const char* SH_DEGREE = "export_dialog.sh_degree";
         inline constexpr const char* SPZ_VERSION = "export_dialog.spz_version";
         inline constexpr const char* SPZ_VERSION_V4 = "export_dialog.spz_version_v4";
@@ -669,6 +673,11 @@ namespace lichtfeld::Strings {
         inline constexpr const char* PLUGIN_INVALID_MANIFEST = "startup.plugin_invalid_manifest";
         inline constexpr const char* PLUGIN_INCOMPATIBLE_API = "startup.plugin_incompatible_api";
         inline constexpr const char* PLUGIN_LOAD_FAILED = "startup.plugin_load_failed";
+        inline constexpr const char* GPU_KERNELS_CHECKING = "startup.gpu_kernels_checking";
+        inline constexpr const char* GPU_KERNELS_WAITING = "startup.gpu_kernels_waiting";
+        inline constexpr const char* GPU_KERNELS_PROGRESS = "startup.gpu_kernels_progress";
+        inline constexpr const char* GPU_KERNELS_FINALIZING = "startup.gpu_kernels_finalizing";
+        inline constexpr const char* GPU_KERNELS_HINT = "startup.gpu_kernels_hint";
         inline constexpr const char* DROP_FILES_TITLE = "startup.drop_files_title";
         inline constexpr const char* DROP_FILES_SUBTITLE = "startup.drop_files_subtitle";
         inline constexpr const char* DROP_FILES_HINT = "startup.drop_files_hint";
@@ -914,6 +923,7 @@ namespace lichtfeld::Strings {
     } // namespace ErrorModal
 
     namespace ErrorActions {
+        inline constexpr const char* SAVE_ELSEWHERE = "error_actions.save_elsewhere";
         inline constexpr const char* RETRY = "error_actions.retry";
         inline constexpr const char* CHOOSE_PATH = "error_actions.choose_path";
         inline constexpr const char* OPEN_LOG = "error_actions.open_log";
@@ -921,6 +931,9 @@ namespace lichtfeld::Strings {
     } // namespace ErrorActions
 
     namespace Runtime {
+        inline constexpr const char* PROJECT_SAVE_RECOVERY = "runtime.project_save_recovery";
+        inline constexpr const char* AUTOSAVE_RECOVERY = "runtime.autosave_recovery";
+        inline constexpr const char* SAVE_RECOVERY_CONTINUE = "runtime.save_recovery_continue";
         inline constexpr const char* TASK_INITIALIZING = "runtime.task_initializing";
         inline constexpr const char* TASK_STARTING = "runtime.task_starting";
         inline constexpr const char* TASK_STARTING_ELLIPSIS = "runtime.task_starting_ellipsis";

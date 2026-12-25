@@ -171,9 +171,10 @@ float3 project_point_pinhole(float3 point, Camera cam) {
 [Differentiable]
 float3 project_point_ortho(float3 point, Camera cam) {
     float3 view_point = geom_transform_points(point, cam.world_view_transform);
+    float dz = view_point.z - cam.dist_coeffs.z;
     return {
-        cam.fx * view_point.x + cam.cx,
-        cam.fy * view_point.y + cam.cy,
+        cam.fx * (view_point.x + cam.dist_coeffs.x * dz) + cam.cx,
+        cam.fy * (view_point.y + cam.dist_coeffs.y * dz) + cam.cy,
         view_point.z
     };
 }
@@ -221,8 +222,8 @@ float3x3 compute_jacobian_pinhole(float3 xyz_ws, Camera cam) {
 
 [Differentiable]
 float3x3 compute_jacobian_ortho(float3 xyz_ws, Camera cam) {
-    return float3x3(cam.fx, 0.0, 0.0,
-                    0.0, cam.fy, 0.0,
+    return float3x3(cam.fx, 0.0, cam.fx * cam.dist_coeffs.x,
+                    0.0, cam.fy, cam.fy * cam.dist_coeffs.y,
                     0.0, 0.0, 0.0);
 }
 
@@ -526,10 +527,11 @@ WorldRay pixel_to_world_ray(float2 pixel, Camera cam) {
         return { camera_origin, direction, isfinite(dot(camera_origin, camera_origin)) && isfinite(dot(direction, direction)) };
     }
     float3 ray_camera = cam.model == int(CameraModel::ORTHO)
-                            ? float3(0.0f, 0.0f, 1.0f)
+                            ? safe_normalize(float3(-cam.dist_coeffs.x, -cam.dist_coeffs.y, 1.0f))
                             : safe_normalize(float3(uv, 1.0f));
     float3 origin = cam.model == int(CameraModel::ORTHO)
-                        ? camera_origin + mul(view_to_world_rotation, float3(uv, 0.0f))
+                        ? camera_origin + mul(view_to_world_rotation,
+                                              float3(uv + cam.dist_coeffs.xy * cam.dist_coeffs.z, 0.0f))
                         : camera_origin;
     float3 direction = safe_normalize(mul(view_to_world_rotation, ray_camera));
     return { origin, direction, isfinite(dot(origin, origin)) && isfinite(dot(direction, direction)) };
@@ -547,7 +549,8 @@ float3 view_direction_to_point(float3 world_point, Camera cam) {
     float4x3 world_view_t = transpose(cam.world_view_transform);
     float3x3 view_to_world_rotation = float3x3(world_view_t);
     if (cam.model == int(CameraModel::ORTHO)) {
-        return safe_normalize(mul(view_to_world_rotation, float3(0.0f, 0.0f, 1.0f)));
+        return safe_normalize(mul(view_to_world_rotation,
+                                  float3(-cam.dist_coeffs.x, -cam.dist_coeffs.y, 1.0f)));
     }
     float3 camera_origin = -mul(view_to_world_rotation, world_view_t[3]);
     return safe_normalize(world_point - camera_origin);
@@ -956,14 +959,7 @@ float4 evaluate_splat_spark_rad(Splat_2D_AlphaBlend g,
 [ForceInline]
 float4 evaluate_gut_splat(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, float3 ray_direction)
 {
-    // Same world-space 3DGUT alpha test as the CUDA path: transform the pixel
-    // ray into the Gaussian's normalized local frame and measure ray distance.
-    float3 gro = mul(g.iscl_rot, ray_origin - g.xyz_ws);
-    float3 grd = safe_normalize(mul(g.iscl_rot, ray_direction));
-    float3 gcrod = cross(grd, gro);
-    float power = -0.5f * dot(gcrod, gcrod);
-    float alpha = float(clipOpacity(g.opacity * exp(power)));
-    return float4(clamp(g.rgb, float3(0.0f), float3(MAX_BLEND_COLOR)) * alpha, alpha);
+    return evaluate_gut_splat_lod(g, ray_origin, ray_direction, false, 0u);
 }
 
 [ForceInline]
@@ -989,10 +985,16 @@ float evaluate_splat_alpha(
 [ForceInline]
 float4 evaluate_gut_splat_lod(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, float3 ray_direction,
                               bool spark_rad, uint profile) {
+    // Same world-space 3DGUT forward-ray test as the CUDA path: reject rays
+    // whose closest approach lies behind the camera (t* <= 0) or is non-finite.
     float3 gro = mul(g.iscl_rot, ray_origin - g.xyz_ws);
     float3 grd = safe_normalize(mul(g.iscl_rot, ray_direction));
+    if (!(dot(grd, gro) < 0.0f))
+        return float4(0.0f);
     float3 distance = cross(grd, gro);
     float sigma_over_2 = 0.5f * dot(distance, distance);
+    if (!(sigma_over_2 >= 0.0f) || !isfinite(sigma_over_2) || !(g.opacity > 0.0f) || !isfinite(g.opacity))
+        return float4(0.0f);
     float value = exp(-sigma_over_2);
     float alpha;
     // Spark RAD leaves (opacity <= 1) blend like ordinary splats; only high-density LOD parents
@@ -1001,10 +1003,15 @@ float4 evaluate_gut_splat_lod(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, floa
         alpha = spark_rad_alpha_from_value(
             g.opacity, sigma_over_2 > power_threshold_for_spark_rad_opacity(g.opacity) ? 0.0f : value);
     } else {
-        alpha = clipOpacity(g.opacity * value);
+        float raw_alpha = g.opacity * value;
+        if (!(raw_alpha > 0.0f) || !isfinite(raw_alpha))
+            return float4(0.0f);
+        alpha = clipOpacity(raw_alpha);
         if (!spark_rad && profile == 1u && alpha < (1.0f / 255.0f))
             alpha = 0.0f;
     }
+    if (!(alpha > 0.0f) || !isfinite(alpha))
+        return float4(0.0f);
     return float4(clamp(g.rgb, float3(0.0f), float3(MAX_BLEND_COLOR)) * alpha, alpha);
 }
 
@@ -1318,6 +1325,7 @@ uint higs_macro_grid_height(uint grid_height) {
 static const uint OVERLAY_FLAG_DIM = 1;
 static const uint OVERLAY_FLAG_NONSELECTABLE = 2;
 static const uint OVERLAY_FLAG_OUTLINE_SELECTED = 4;
+static const uint OVERLAY_FLAG_DEPTH_REJECTED = 8;
 
 static const uint SELECTION_PREVIEW_FLAG = 0x80;
 static const uint SELECTION_GROUP_MASK = 0x7F;
@@ -1534,7 +1542,7 @@ uint selection_status(
     uint preview_byte,
     OverlayUniformState state)
 {
-    if (state.saturation_preview) {
+    if (state.saturation_preview || (flags & OVERLAY_FLAG_DEPTH_REJECTED) != 0u) {
         return 0u;
     }
     bool selectable = (flags & OVERLAY_FLAG_NONSELECTABLE) == 0u;
@@ -1608,6 +1616,15 @@ float3 selection_overlay_target_color(uint sel_status, StructuredBuffer<float4> 
 // show_rings / ring_width come from hoisted OverlayUniformState — no buffer
 // loads and no exp() until the cheap enable gates pass.
 [ForceInline]
+bool splat_ring_band_contains(float gaussian, float opacity, float ring_width)
+{
+    float boundary_gaussian = ALPHA_THRESHOLD / max(opacity, eps);
+    float ring_outer = boundary_gaussian * (1.0f + ring_width * 10.0f);
+    float ring_inner = boundary_gaussian * (1.0f - ring_width * 10.0f);
+    return gaussian < ring_outer && gaussian > ring_inner;
+}
+
+[ForceInline]
 float4 apply_ring_overlay(
     float4 gauss_rgba,
     Splat_2D_AlphaBlend g,
@@ -1626,10 +1643,7 @@ float4 apply_ring_overlay(
     float3 inv_cov = g.inv_cov_vs_opacity.xyz;
     float sigma_over_2 = 0.5f * (inv_cov.x * d.x * d.x + inv_cov.z * d.y * d.y) + inv_cov.y * d.x * d.y;
     float gaussian = exp(-sigma_over_2);
-    float boundary_gaussian = ALPHA_THRESHOLD / max(g.inv_cov_vs_opacity.w, eps);
-    float ring_outer = boundary_gaussian * (1.0f + ring_width * 10.0f);
-    float ring_inner = boundary_gaussian * (1.0f - ring_width * 10.0f);
-    if (gaussian < ring_outer && gaussian > ring_inner) {
+    if (splat_ring_band_contains(gaussian, g.inv_cov_vs_opacity.w, ring_width)) {
         float3 color = unpremultiplied_color(gauss_rgba);
         uint group_id = sel_status & SELECTION_GROUP_MASK;
         bool is_preview = (sel_status & SELECTION_PREVIEW_FLAG) != 0u;

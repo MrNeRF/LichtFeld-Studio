@@ -14,7 +14,6 @@
 #include <vector>
 
 namespace lfs::core {
-    class Camera;
     class Tensor;
 } // namespace lfs::core
 
@@ -25,29 +24,21 @@ namespace lfs::rendering {
 
 namespace lfs::vis {
     struct FrameContext;
-    struct SplitCompositeContentRect {
-        int x = 0;
-        int y = 0;
-        int width = 0;
-        int height = 0;
-    };
+    class SplitViewService;
 
-    [[nodiscard]] glm::ivec2 gtComparisonPreviewSize(
-        const lfs::core::Camera& camera, glm::ivec2 viewport_size);
     [[nodiscard]] std::shared_ptr<lfs::core::Tensor> makeGTComparePlaceholderTensor(
         glm::ivec2 size, glm::vec3 tint);
     [[nodiscard]] std::shared_ptr<lfs::core::Tensor> makeNormalDisplayFromDepthTensor(
         const lfs::core::Tensor& depth,
         const lfs::rendering::CameraIntrinsics& intrinsics);
     [[nodiscard]] std::vector<ViewportInteractionPanel> buildSplitViewInteractionPanels(
-        const Viewport& viewport, const RenderSettings& settings,
+        const Viewport& viewport, const SplitViewService& split_view_service,
+        const RenderSettings& settings, bool wipe_active,
         glm::vec2 screen_viewport_pos, glm::vec2 screen_viewport_size);
-    [[nodiscard]] lfs::rendering::ViewportRenderRequest buildPlyComparisonRenderRequest(
+    [[nodiscard]] lfs::rendering::ViewportRenderRequest buildNodeComparisonRenderRequest(
         const FrameContext& context, glm::ivec2 panel_size,
         const Viewport& source_viewport, SplitViewPanelId panel_id,
         glm::ivec2 full_size);
-    [[nodiscard]] SplitCompositeContentRect resolveSplitCompositeContentRect(
-        glm::ivec2 output_size, bool letterbox, glm::ivec2 content_size);
     [[nodiscard]] lfs::rendering::FrameMetadata makeSplitMetadata(
         const lfs::rendering::FrameMetadata& left,
         const lfs::rendering::FrameMetadata& right,

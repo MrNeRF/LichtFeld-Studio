@@ -29,8 +29,8 @@ namespace lfs::core::internal {
                 throw std::runtime_error(std::string("DLPack CUDA synchronization failed: ") + cudaGetErrorString(status));
         } else if (*stream != -1) {
             const auto consumer = dlpack_cuda_stream(*stream);
-            if (consumer != home)
-                bridgeStreams(home, consumer);
+            if (consumer != home && !bridgeStreams(home, consumer))
+                throw std::runtime_error("DLPack CUDA stream synchronization failed");
         }
         return tensor;
     }

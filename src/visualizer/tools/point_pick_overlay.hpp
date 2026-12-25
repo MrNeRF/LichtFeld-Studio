@@ -5,6 +5,7 @@
 #pragma once
 
 #include "internal/viewport.hpp"
+#include "operator/operator_id.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "tools/tool_base.hpp"
 #include <optional>
@@ -33,9 +34,23 @@ namespace lfs::vis::tools {
         float screen_scale_x = 1.0f;
         float screen_scale_y = 1.0f;
     };
+    // pos is meaningful only when valid: a point the panel camera cannot project must not be drawn.
     struct ProjectedScreen {
         glm::vec2 pos{-1000.0f, -1000.0f};
         bool valid = false;
+    };
+
+    // Clips world-space overlay geometry to the panel it is projected for, so a split view
+    // never shows one panel's markers and lines over the other.
+    class ScopedPanelClip {
+    public:
+        ScopedPanelClip(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& proj)
+            : clip_(overlay,
+                    {proj.info.x, proj.info.y},
+                    {proj.info.x + proj.info.width, proj.info.y + proj.info.height}) {}
+
+    private:
+        lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip_;
     };
 
     struct PointPickOverlayFrame {
@@ -50,18 +65,24 @@ namespace lfs::vis::tools {
     void drawLabel(lfs::rendering::ScreenOverlayRenderer& overlay, const glm::vec2& pos,
                    const char* text, const lfs::rendering::OverlayColor& color, float size);
     [[nodiscard]] ProjectedScreen projectToScreenChecked(const PanelProjection& proj, const glm::vec3& world_pos);
-    [[nodiscard]] glm::vec2 projectToScreen(const PanelProjection& proj, const glm::vec3& world_pos);
-    [[nodiscard]] PointPickOverlayFrame pointPickOverlayFrame(const ToolContext& ctx);
+    [[nodiscard]] PointPickOverlayFrame pointPickOverlayFrame(const ToolContext& ctx,
+                                                              std::optional<SplitViewPanelId> panel = std::nullopt);
+    void drawPointMarker(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& panel_proj,
+                         const glm::vec3& world, bool selected, const lfs::rendering::OverlayColor& color,
+                         float label_size, std::string_view label, bool translucent = false);
     void drawPointMarkers(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& panel_proj,
-                          const std::vector<glm::vec3>& picked_points, std::optional<int> selected_point,
+                          const std::vector<glm::vec3>& points, std::optional<int> selected,
                           const lfs::rendering::OverlayColor& color, float label_size);
     void drawPointPickHud(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& panel_proj,
                           std::string_view hint, const std::string& count_text, const std::string* status,
                           std::string_view option_text = {});
+    [[nodiscard]] bool pointPickHoverAvailable(const PointPickOverlayFrame& frame);
+    void drawPointPickPreview(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                              const glm::vec3& point, const lfs::rendering::OverlayColor& color,
+                              float label_size, std::string_view label);
     [[nodiscard]] std::optional<glm::vec3> drawPointPickHover(lfs::rendering::ScreenOverlayRenderer& overlay,
-                                                              RenderingManager* rendering_manager,
-                                                              const PointPickOverlayFrame& frame,
-                                                              size_t point_count, size_t max_points, bool sample_hover,
+                                                              op::BuiltinOp tool,
+                                                              const PointPickOverlayFrame& frame, size_t point_count,
                                                               const lfs::rendering::OverlayColor& color, float label_size);
 
 } // namespace lfs::vis::tools

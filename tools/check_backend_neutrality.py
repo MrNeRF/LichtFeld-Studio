@@ -29,7 +29,7 @@ SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cuh", ".cu", ".m", ".mm
 # Native API rules apply to the viewer, trainer and their tensor consumers.
 VIEWER_ROOTS = (
     "src/visualizer/", "src/app/", "src/python/", "src/mcp/",
-    "src/io/formats/", "src/io/project/", "src/rendering/",
+    "src/io/formats/", "src/io/project/", "src/rendering/", "src/slam/",
 )
 TRAINER_ROOTS = ("src/training/",)
 TRAINER_CUDA_ROOTS = (
@@ -50,11 +50,12 @@ TRAINER_CUDA_FILE = re.compile(
 # headers stay on the implementation side of that boundary.
 TRAINER_KERNEL_INCLUDE = re.compile(
     r'(?:^|/)kernels/|_(?:cuda|hip)\.hpp$|^(?:cuda(?:_runtime(?:_api)?)?\.h)$')
-CUDA_RASTERIZERS = ("src/rendering/rasterizer/cuda/",)
+CUDA_IMPLEMENTATION_ROOTS = ("src/rendering/rasterizer/cuda/", "src/slam/cuda/")
 # File-specific native interoperability and backend selection seams.
 SEAMS = {
     "src/app/main.cpp": "Process startup selects and initializes the execution backend.",
     "src/app/application.cpp": "Application startup coordinates the viewer and CUDA trainer devices.",
+    "src/app/ptx_worker.cpp": "The kernel cache worker compiles CUDA modules through the CUDA driver; only CUDA builds compile it.",
     "src/python/lfs/py_tensor.cpp": "DLPack exposes CUDA device and stream interoperability.",
     "src/visualizer/rendering/vksplat_viewport_renderer.cpp": "Viewport interop connects Vulkan rendering to the CUDA trainer.",
     "src/visualizer/rendering/vksplat_viewport_renderer.hpp": "Viewport interop owns the CUDA trainer handshake handles.",
@@ -68,6 +69,18 @@ SEAMS = {
     "src/visualizer/window/vulkan_context.cpp": "Native Vulkan device selection negotiates physical GPU compatibility with the selected CUDA device.",
     "src/visualizer/window/vulkan_graphics_context.cpp": "The Vulkan presenter adopts a compatible tensor device or retains an independent device for staged transfers.",
     "src/visualizer/window/metal_graphics_context.mm": "The platform presenter owns the final Metal image tensor and selects Metal allocation explicitly.",
+    # lfs_slam_gpu: only CUDA builds compile these; others compile slam_gpu_unsupported.cpp.
+    "src/slam/depth.cpp": "Depth inference waits on its CUDA stream and recognizes fatal CUDA errors.",
+    "src/slam/depth.hpp": "The scale fit takes float2 pairs, the type of the CUDA depth kernels.",
+    "src/slam/gpu_service.cpp": "The SLAM GPU service owns the CUDA streams of feature extraction and matching.",
+    "src/slam/operator_mask.cpp": "SAM2.1 operator masks run on a CUDA stream.",
+    "src/slam/session.cpp": "The capture session creates the CUDA streams its GPU workers share.",
+    "src/slam/sift_matcher.cpp": "The SIFT matcher is built for the current CUDA device.",
+    "src/slam/video.cpp": "Hardware decoding delivers its frames on a CUDA stream.",
+    # lfs_slam_core: CUDA shortcuts behind LFS_HAS_CUDA, with a CPU path in every build.
+    "src/slam/capture_source.cpp": "Mask tracking runs on its own CUDA stream; other builds use the default queue.",
+    "src/slam/colmap_export.cpp": "Sharpness of a CUDA frame is measured on the device, of any other frame on the CPU.",
+    "src/slam/lidar/colorized_cloud.cpp": "The coloured cloud grows in CUDA memory when there is a device, else in host memory.",
 }
 # Exact private-interface exceptions pending ownership changes in other lanes.
 PRIVATE_SEAMS = {
@@ -84,6 +97,18 @@ PRIVATE_SEAMS = {
     },
     "src/core/cuda/diagnostics_compile_check.cu": {
         ("*", "*"): "Compile-only probe checks the private tensor/CUDA contract.",
+    },
+    "src/core/collision_voxelization_metal.mm": {
+        ("private-header", "tensor/backend/metal/metal_context.hpp"):
+            "The Metal collision voxelizer encodes its own passes on lfs_core's Metal queue and tensor storage.",
+        ("private-symbol", "internal::StorageRef"):
+            "The Metal collision voxelizer encodes its own passes on lfs_core's Metal queue and tensor storage.",
+        ("private-symbol", "internal::storage_ref"):
+            "The Metal collision voxelizer encodes its own passes on lfs_core's Metal queue and tensor storage.",
+        ("private-symbol", "internal::metal"):
+            "The Metal collision voxelizer encodes its own passes on lfs_core's Metal queue and tensor storage.",
+        ("private-symbol", "internal::metal_backend_available"):
+            "The Metal collision voxelizer encodes its own passes on lfs_core's Metal queue and tensor storage.",
     },
     "tests/cuda_template_stub_fixture.cu": {
         ("*", "*"): "Fixture instantiates a private CUDA broadcast kernel to check per-TU template stubs.",
@@ -206,7 +231,7 @@ def scan(path: Path) -> list[tuple[int, str, str]]:
     code = mask_tokens(source)
     core_scope = CORE_SCOPE.search(code) is not None
     native_checked = ((not path.is_relative_to(PROJECT_ROOT) or relative.startswith((*VIEWER_ROOTS, *TRAINER_ROOTS))) and
-                      not relative.startswith(CUDA_RASTERIZERS) and relative not in SEAMS)
+                      not relative.startswith(CUDA_IMPLEMENTATION_ROOTS) and relative not in SEAMS)
     findings = []
 
     def add(position: int, kind: str, text: str) -> None:

@@ -19,9 +19,15 @@ layout(push_constant) uniform PushConstants {
     ivec4 counts;
 } pc;
 
+const int FLAG_ORTHOGRAPHIC    = 1 << 3;
 const int FLAG_DEPTH_GRAYSCALE = 1 << 8;
 
-float normalizedDepth(float depth, float lo, float hi) {
+float normalizedDepth(float depth, float lo, float hi, bool orthographic) {
+    if (orthographic) {
+        hi = max(hi, lo + 1.0e-4);
+        const float linear_t = clamp((depth - lo) / max(hi - lo, 1.0e-5), 0.0, 1.0);
+        return smoothstep(0.0, 1.0, linear_t);
+    }
     lo = max(lo, 1.0e-4);
     hi = max(hi, lo + 1.0e-4);
     depth = clamp(depth, lo, hi);
@@ -69,7 +75,8 @@ void main() {
         if (hi <= lo + 1.0e-5) {
             hi = lo + 1.0;
         }
-        const float depth_t = normalizedDepth(v_view_depth, lo, hi);
+        const bool orthographic = (pc.counts.z & FLAG_ORTHOGRAPHIC) != 0;
+        const float depth_t = normalizedDepth(v_view_depth, lo, hi, orthographic);
         const float near_t = 1.0 - depth_t;
         vec3 depth_color = (pc.counts.z & FLAG_DEPTH_GRAYSCALE) != 0
                                ? vec3(near_t)

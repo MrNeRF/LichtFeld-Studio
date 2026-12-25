@@ -69,6 +69,9 @@ namespace lfs::gpu_ops {
         void (*fill_bytes)(Out storage, size_t byte_count, uint8_t value);
         Tensor (*concatenate_into_arena)(std::span<const Tensor> parts, char* data,
                                          core::TensorShape shape, core::DataType dtype, core::TensorExecutionTarget);
+
+        // Whether work on another queue already waits for these ops' writes; otherwise the caller waits for the device.
+        bool orders_queues = false;
     };
 
 } // namespace lfs::gpu_ops

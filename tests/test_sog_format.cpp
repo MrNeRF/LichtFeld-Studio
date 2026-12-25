@@ -953,6 +953,31 @@ TEST_F(SogFormatTest, EMeansPaletteKeepsLargeCoefficients) {
     }
 }
 
+// Rows with values that are not finite still get a label inside the palette, and leave the other rows' centroids alone.
+TEST_F(SogFormatTest, EMeansLabelsStayInsideThePaletteForInvalidRows) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+    std::mt19937 rng(5);
+    std::uniform_real_distribution<float> random(-1.0f, 1.0f);
+    for (const auto [sh_coeffs, n, k] : {std::tuple{3, size_t{3000}, 1024}, std::tuple{15, size_t{20000}, 4096}}) {
+        SCOPED_TRACE(sh_coeffs);
+        const size_t dims = static_cast<size_t>(sh_coeffs) * 3;
+        auto points = Tensor::zeros({sh_swizzled_float_count(n, sh_coeffs)}, Device::CPU);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t d = 0; d < dims; ++d) {
+                constexpr std::array bad{std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -1e30f};
+                points.ptr<float>()[sh_swizzled_index(i, d / 4, sh_coeffs) * 4 + d % 4] =
+                    i % 500 == 0 && d == 2 ? bad[i / 500 % 3] : random(rng);
+            }
+        const auto [centroids, labels] = emeans_sh_swizzled(points.gpu(), int(n), sh_coeffs, k);
+        const auto labels_cpu = labels.cpu(), centroids_cpu = centroids.cpu();
+        const auto* label = labels_cpu.ptr<int>();
+        EXPECT_TRUE(std::all_of(label, label + n, [&](const int l) { return l >= 0 && l < k; }));
+        const auto* values = centroids_cpu.ptr<float>();
+        EXPECT_TRUE(std::all_of(values, values + centroids_cpu.numel(), [](const float v) { return std::isfinite(v); }));
+    }
+}
+
 TEST_F(SogFormatTest, StreamedSh3ScreeningMatchesReferenceNearTiesAndHalfLimits) {
     using namespace lfs::core;
     using namespace lfs::io;
@@ -1071,4 +1096,78 @@ TEST_F(SogFormatTest, HierarchicalSh3KeepsSeparatedGroups) {
             ASSERT_FLOAT_EQ(host.ptr<float>()[size_t(ids[row]) * 45 + dim], value(row, dim))
                 << "row=" << row << " dim=" << dim;
     }
+}
+
+TEST_F(SogFormatTest, AntialiasedMetadataRoundTrip) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+    ScopedSogDirectory dir;
+
+    auto make_splat = [](const bool antialiased) {
+        constexpr size_t n = 16;
+        std::vector<float> means(n * 3, 0.0f);
+        std::vector<float> sh0(n * 3, 0.0f);
+        std::vector<float> scales(n * 3, -2.0f);
+        std::vector<float> rots(n * 4, 0.0f);
+        std::vector<float> opac(n, 0.0f);
+        for (size_t i = 0; i < n; ++i) {
+            means[i * 3 + 0] = static_cast<float>(i) * 0.25f;
+            rots[i * 4 + 0] = 1.0f;
+        }
+        SplatData splat(
+            0,
+            Tensor::from_vector(means, {n, 3}, Device::CUDA),
+            Tensor::from_vector(sh0, {n, 1, 3}, Device::CUDA),
+            Tensor::zeros({n, 0, 3}, Device::CUDA),
+            Tensor::from_vector(scales, {n, 3}, Device::CUDA),
+            Tensor::from_vector(rots, {n, 4}, Device::CUDA),
+            Tensor::from_vector(opac, {n, 1}, Device::CUDA),
+            1.0f);
+        splat.set_antialiased(antialiased);
+        return splat;
+    };
+
+    // Bundled .sog round-trip for antialiased=true and antialiased=false.
+    const fs::path mip_sog = dir.path() / "mip.sog";
+    const fs::path def_sog = dir.path() / "default.sog";
+    ASSERT_TRUE(save_sog(make_splat(true), {.output_path = mip_sog, .kmeans_iterations = 2, .use_gpu = false}).has_value());
+    ASSERT_TRUE(save_sog(make_splat(false), {.output_path = def_sog, .kmeans_iterations = 2, .use_gpu = false}).has_value());
+
+    auto loaded_mip = load_sog(mip_sog);
+    ASSERT_TRUE(loaded_mip.has_value()) << loaded_mip.error().format();
+    EXPECT_TRUE(loaded_mip->is_antialiased());
+
+    auto loaded_def = load_sog(def_sog);
+    ASSERT_TRUE(loaded_def.has_value()) << loaded_def.error().format();
+    EXPECT_FALSE(loaded_def->is_antialiased());
+
+    // Directory SOG verifies exact meta.json `"model": "antialiased"` field presence/absence.
+    const fs::path mip_dir = dir.path() / "mip_dir";
+    const fs::path def_dir = dir.path() / "def_dir";
+    SogEncodeOptions mip_opts;
+    mip_opts.output_path = mip_dir;
+    mip_opts.kmeans_iterations = 2;
+    mip_opts.use_gpu = false;
+    ASSERT_TRUE(encode_sog_directory(make_splat(true), mip_opts).has_value());
+    SogEncodeOptions def_opts;
+    def_opts.output_path = def_dir;
+    def_opts.kmeans_iterations = 2;
+    def_opts.use_gpu = false;
+    ASSERT_TRUE(encode_sog_directory(make_splat(false), def_opts).has_value());
+
+    {
+        std::ifstream in(mip_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        ASSERT_TRUE(meta.contains("model"));
+        EXPECT_EQ(meta["model"].get<std::string>(), "antialiased");
+    }
+    {
+        std::ifstream in(def_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        EXPECT_FALSE(meta.contains("model"));
+    }
+
+    auto loaded_dir_mip = load_sog(mip_dir);
+    ASSERT_TRUE(loaded_dir_mip.has_value()) << loaded_dir_mip.error().format();
+    EXPECT_TRUE(loaded_dir_mip->is_antialiased());
 }

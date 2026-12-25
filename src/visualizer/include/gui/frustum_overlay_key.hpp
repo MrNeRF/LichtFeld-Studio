@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace lfs::vis::gui {
@@ -13,6 +14,7 @@ namespace lfs::vis::gui {
         std::uintptr_t scene_identity = 0;
         std::uint64_t camera_list_generation = 0;
         std::uint64_t scene_render_generation = 0;
+        std::optional<double> temporal_camera_frame;
         std::uint64_t view_projection_hash = 0;
         std::int32_t hovered_camera_id = -1;
         std::uint64_t selected_set_generation = 0;
@@ -44,6 +46,8 @@ namespace lfs::vis::gui {
             append("camera_list_generation");
         if (previous.scene_render_generation != current.scene_render_generation)
             append("scene_render_generation");
+        if (previous.temporal_camera_frame != current.temporal_camera_frame)
+            append("temporal_camera_frame");
         if (previous.view_projection_hash != current.view_projection_hash)
             append("view_projection_hash");
         if (previous.hovered_camera_id != current.hovered_camera_id)

@@ -9,7 +9,6 @@
 
 set(LFS_TENSOR_CUDA_SOURCES
     backend/cuda/kernels/tensor_ops.cu
-    backend/cuda/kernels/tensor_uint32.cu
     backend/cuda/kernels/tensor_warp_reduce.cu
     backend/cuda/kernels/tensor_matrix_ops.cu
     backend/cuda/kernels/tensor_broadcast_ops.cu

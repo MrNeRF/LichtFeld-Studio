@@ -267,6 +267,12 @@ namespace lfs::core {
     } // namespace
 
     namespace serialization_detail {
+        void expect_serialized_tensor(std::istream& is, const TensorShape& shape, const DataType dtype) {
+            const auto payload = parse_serialized_tensor_header(is);
+            if (payload.shape != shape || payload.dtype != dtype)
+                throw std::runtime_error("Serialized tensor does not match the expected shape or type");
+        }
+
         void skip_serialized_tensor(std::istream& is) {
             const auto parsed = parse_serialized_tensor_header(is);
             seek_serialized_payload(is, parsed.payload_bytes);
@@ -394,6 +400,10 @@ namespace lfs::core {
     void TensorArchiveReader::require_remaining_bytes(const std::uint64_t bytes,
                                                       const std::string_view field) {
         serialization_detail::require_remaining_bytes(impl_->stream, bytes, field);
+    }
+
+    void TensorArchiveReader::expect_tensor(const TensorShape& shape, const DataType dtype) {
+        serialization_detail::expect_serialized_tensor(impl_->stream, shape, dtype);
     }
 
     void TensorArchiveReader::skip_tensor() {

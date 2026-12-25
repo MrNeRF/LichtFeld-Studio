@@ -22,4 +22,3 @@
 .gallery-choice-difference { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .gallery-segmented { display: flex; flex-shrink: 0; gap: 0dp; }
 .gallery-segmented .btn {  }
-.gallery-segmented .is-active { background-color: #89b4fa; color: #1e1e2e; }

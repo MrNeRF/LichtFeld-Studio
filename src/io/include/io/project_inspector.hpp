@@ -92,6 +92,7 @@ namespace lfs::io::project {
     struct LFS_IO_API ProjectInspectorParameters {
         std::string active_strategy;
         std::optional<std::uint64_t> planned_iterations;
+        bool dataset_embedding_supported = true;
         bool embedded_dataset_present = false;
         bool embedded_dataset_complete = false;
         std::uint64_t embedded_images = 0;

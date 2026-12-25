@@ -1,18 +1,50 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "../model_ops.hpp"
+#include "core/nn/activation_arena.hpp"
 #include "core/nn/ops.hpp"
+#include "core/tensor_cuda_interop.hpp"
 #include <cmath>
 #include <numbers>
+#include <vector>
 
 namespace lfs::core::nn::models::llmdet_detail {
-    inline Tensor sine_positions(const Tensor& positions, int features, float temperature) {
+    struct ScopedArenaUnbind {
+        ActivationArena* prev = nullptr;
+        explicit ScopedArenaUnbind(ActivationArena* arena) : prev(arena) {
+            if (prev)
+                ActivationArena::bind(nullptr);
+        }
+        ~ScopedArenaUnbind() {
+            if (prev)
+                ActivationArena::bind(prev);
+        }
+        ScopedArenaUnbind(const ScopedArenaUnbind&) = delete;
+        ScopedArenaUnbind& operator=(const ScopedArenaUnbind&) = delete;
+    };
+
+    inline Tensor recapture_outside_arena(Tensor& slot, const Tensor& src, ActivationArena* arena) {
+        const Tensor contig = src.is_contiguous() ? src : src.contiguous();
+        const ScopedArenaUnbind unbind(arena);
+        model_ops::recapture(slot, contig, getCurrentCUDAStream());
+        return slot;
+    }
+
+    inline Tensor make_sine_divisors(int features, float temperature, Device device) {
         std::vector<float> divisors(features / 2);
         for (int i = 0; i < features / 2; ++i)
             divisors[i] = std::pow(temperature, float(2 * i) / features);
-        const auto divisor = Tensor::from_vector(divisors, {divisors.size()}, Device::CPU).to(Device::GPU);
+        return Tensor::from_vector(divisors, {divisors.size()}, device);
+    }
+
+    inline Tensor sine_positions(const Tensor& positions, const Tensor& divisor) {
         const Tensor angles = positions * (2.f * std::numbers::pi_v<float>) / divisor;
         return Tensor::stack({angles.sin(), angles.cos()}, -1).flatten(-2, -1);
+    }
+
+    inline Tensor sine_positions(const Tensor& positions, int features, float temperature) {
+        return sine_positions(positions, make_sine_divisors(features, temperature, positions.device()));
     }
 
     inline Tensor heads(const Tensor& x, int count) {

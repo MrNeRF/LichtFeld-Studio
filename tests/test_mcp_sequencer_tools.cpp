@@ -31,7 +31,7 @@ namespace {
 
     using json = nlohmann::json;
 
-    constexpr std::array<const char*, 17> kSequencerToolNames = {
+    constexpr std::array<const char*, 18> kSequencerToolNames = {
         "sequencer.get",
         "sequencer.reveal_get",
         "sequencer.reveal_set",
@@ -48,6 +48,7 @@ namespace {
         "sequencer.load_path",
         "sequencer.set_playback_speed",
         "sequencer.load_ply_sequence",
+        "sequencer.set_ply_source_playback",
         "sequencer.scrub",
     };
 
@@ -181,7 +182,7 @@ namespace {
                 .set_playback_speed = [this](const float speed) {
                     controller.setPlaybackSpeed(speed);
                     ui_state.playback_speed = controller.playbackSpeed(); },
-                .load_ply_sequence = [this](const std::string& directory, const float fps) -> lfs::Result<void> {
+                .load_ply_sequence = [this](const std::string& directory, const float fps, bool, bool) -> lfs::Result<void> {
                     ply_sequence_directory = directory;
                     ply_sequence_load_rates.push_back(fps);
                     return {}; },
@@ -697,7 +698,7 @@ TEST_F(McpSequencerToolsTest, RejectedPlySequenceLoadReportsErrorAndPreservesSta
     backend_.controller.seek(1.0f / 24.0f);
     const auto before = lfs::mcp::ToolRegistry::instance().call_tool("sequencer.get", json::object());
     auto backend = backend_.tool_backend();
-    backend.load_ply_sequence = [](const std::string&, float) -> lfs::Result<void> {
+    backend.load_ply_sequence = [](const std::string&, float, bool, bool) -> lfs::Result<void> {
         return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::InvalidArgument,
             .domain = lfs::ErrorDomain::IO,
@@ -719,16 +720,21 @@ TEST_F(McpSequencerToolsTest, RejectedPlySequenceLoadReportsErrorAndPreservesSta
 
 TEST_F(McpSequencerToolsTest, SuccessfulPlySequenceLoadPreservesResponseContract) {
     auto backend = backend_.tool_backend();
-    backend.load_ply_sequence = [this](const std::string& directory, float fps) -> lfs::Result<void> {
+    std::vector<bool> requested_order;
+    backend.load_ply_sequence = [this, &requested_order](const std::string& directory, float fps, bool numbered_order, bool) -> lfs::Result<void> {
+        requested_order.push_back(numbered_order);
         backend_.controller.setPlySequence(directory, "sequence", {"frame_0.ply", "frame_1.ply"},
                                            {"frame_0", "frame_1"}, fps);
         return {};
     };
     unregister_tools();
     lfs::app::register_gui_sequencer_tools(lfs::mcp::ToolRegistry::instance(), &viewer_, backend);
-    for (const float fps : {5.0f, 24.0f}) {
-        const auto result = lfs::mcp::ToolRegistry::instance().call_tool(
-            "sequencer.load_ply_sequence", json{{"directory", "frames"}, {"fps", fps}, {"show_sequencer", false}});
+    for (const bool numbered : {true, false}) {
+        const float fps = numbered ? 24.0f : 5.0f;
+        json args{{"directory", "frames"}, {"fps", fps}, {"show_sequencer", false}};
+        if (!numbered)
+            args["numbered_order"] = false;
+        const auto result = lfs::mcp::ToolRegistry::instance().call_tool("sequencer.load_ply_sequence", args);
         EXPECT_FALSE(result.contains("error"));
         EXPECT_TRUE(result.value("success", false));
         auto expected = lfs::mcp::ToolRegistry::instance().call_tool("sequencer.get", json::object());
@@ -737,6 +743,8 @@ TEST_F(McpSequencerToolsTest, SuccessfulPlySequenceLoadPreservesResponseContract
         EXPECT_EQ(result["ply_sequence_fps"], fps);
         EXPECT_EQ(result["ply_sequence_frame_count"], 2);
     }
+    EXPECT_EQ(requested_order, (std::vector<bool>{true, false}));
+    unregister_tools();
 }
 
 // Without an explicit time a keyframe lands at the playhead, and seeking is clamped to
@@ -948,4 +956,42 @@ TEST_F(McpSequencerToolsTest, PlaybackAndPersistenceToolsRoundTripState) {
     EXPECT_EQ(load_result["keyframe_count"], 2);
 
     std::filesystem::remove(path);
+}
+
+TEST_F(McpSequencerToolsTest, SetPlySourcePlaybackValidatesArguments) {
+    auto backend = backend_.tool_backend();
+    std::string last_uuid;
+    std::optional<size_t> last_frame;
+    std::optional<bool> last_playing;
+    backend.set_ply_source_playback = [&](const std::string& uuid, const std::optional<size_t> frame,
+                                          const std::optional<bool> playing) {
+        last_uuid = uuid;
+        last_frame = frame;
+        last_playing = playing;
+        return true;
+    };
+    unregister_tools();
+    lfs::app::register_gui_sequencer_tools(lfs::mcp::ToolRegistry::instance(), &viewer_, backend);
+
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json::object())
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", ""}})
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"frame", -1}})
+                    .contains("error"));
+    EXPECT_TRUE(lfs::mcp::ToolRegistry::instance()
+                    .call_tool("sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"playing", "yes"}})
+                    .contains("error"));
+    EXPECT_TRUE(last_uuid.empty());
+
+    const auto ok = lfs::mcp::ToolRegistry::instance().call_tool(
+        "sequencer.set_ply_source_playback", json{{"uuid", "abc"}, {"frame", 3}, {"playing", true}});
+    EXPECT_FALSE(ok.contains("error"));
+    EXPECT_EQ(last_uuid, "abc");
+    EXPECT_EQ(last_frame, std::optional<size_t>{3});
+    EXPECT_EQ(last_playing, std::optional<bool>{true});
+    unregister_tools();
 }

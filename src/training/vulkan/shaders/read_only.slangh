@@ -1,0 +1,43 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_READ_ONLY_SLANGH
+#define LFS_READ_ONLY_SLANGH
+// Loads of memory that no invocation of the dispatch writes. Slang drops that promise from its pointers and aligns every
+// access to four bytes, for which NVIDIA splits a vector into four loads and orders each with the stores around it. Told
+// both, it reads the vector at once and from the cache, as CUDA does: the Fast blend takes 5 % less time.
+// The address is a multiple of the value's size.
+T readOnly<T>(uint64_t address) {
+    static const int kBytes = sizeof(T);
+    return spirv_asm {
+        %block = OpTypeStruct $$T;
+        OpDecorate %block Block;
+        OpMemberDecorate %block 0 Offset 0;
+        OpMemberDecorate %block 0 NonWritable;
+        %blockPointer = OpTypePointer PhysicalStorageBuffer %block;
+        %valuePointer = OpTypePointer PhysicalStorageBuffer $$T;
+        %b:%blockPointer = OpConvertUToPtr $address;
+        %zero = OpConstant $$uint 0;
+        %v:%valuePointer = OpAccessChain %b %zero;
+        result:$$T = OpLoad %v Aligned !kBytes;
+    };
+}
+// The same for memory that the invocation also writes: only the promise of the alignment.
+T alignedLoad<T>(uint64_t address) {
+    static const int kBytes = sizeof(T);
+    return spirv_asm {
+        %valuePointer = OpTypePointer PhysicalStorageBuffer $$T;
+        %v:%valuePointer = OpConvertUToPtr $address;
+        result:$$T = OpLoad %v Aligned !kBytes;
+    };
+}
+void alignedStore<T>(uint64_t address, T value) {
+    static const int kBytes = sizeof(T);
+    spirv_asm {
+        %valuePointer = OpTypePointer PhysicalStorageBuffer $$T;
+        %v:%valuePointer = OpConvertUToPtr $address;
+        OpStore %v $value Aligned !kBytes;
+    };
+}
+uint readOnlyUint(uint64_t base, uint64_t index) { return readOnly<uint>(base + index * 4); }
+float readOnlyFloat(uint64_t base, uint64_t index) { return readOnly<float>(base + index * 4); }
+#endif

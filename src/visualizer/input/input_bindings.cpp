@@ -78,7 +78,7 @@ namespace lfs::vis::input {
             publishKeymapNotice(lfs::ErrorCode::InvalidArgument, std::move(message));
         }
 
-        constexpr int PROFILE_VERSION = 42; // Merge dev v41 and master v41 defaults: image preview segmentation.
+        constexpr int PROFILE_VERSION = 44; // Merge dev v42 and master v43 defaults: Capture and alignment pair cycling.
 
         [[nodiscard]] std::optional<Binding> parseStoredBinding(const nlohmann::json& value);
         [[nodiscard]] std::string triggerIdentity(const Binding& binding);
@@ -139,7 +139,7 @@ namespace lfs::vis::input {
 
         static_assert(kLatestHistoricalProfileVersion == PROFILE_VERSION - 1,
                       "Snapshot the previous keymap defaults before bumping PROFILE_VERSION");
-        constexpr Action LAST_ACTION = Action::TOGGLE_RIGHT_DOCK;
+        constexpr Action LAST_ACTION = Action::ALIGN_NEXT_PAIR;
         constexpr int REMOVED_TOOL_MODE_2 = 2;
         constexpr int REMOVED_ACTION_39 = 39;
         constexpr int REMOVED_ACTION_66 = 66;
@@ -469,6 +469,26 @@ namespace lfs::vis::input {
             return true;
         }
 
+        // Snapshot data is immutable and shared across profile versions. Reuse
+        // the canonical binding identities instead of cloning and serializing
+        // each historical binding on every legacy profile load.
+        [[nodiscard]] const std::vector<std::vector<std::string>>& historicalBindingKeys() {
+            static const auto keys = [] {
+                std::vector<std::vector<std::string>> result;
+                const auto& data = historicalKeymapDefaults().at("data");
+                result.reserve(data.size());
+                for (const auto& snapshot : data) {
+                    const auto& bindings = snapshot.at("bindings");
+                    auto& keys_for_snapshot = result.emplace_back();
+                    keys_for_snapshot.reserve(bindings.size());
+                    for (const auto& binding : bindings)
+                        keys_for_snapshot.push_back(bindingKey(binding));
+                }
+                return result;
+            }();
+            return keys;
+        }
+
         struct HistoricalProfileMatch {
             std::set<std::string> keys, stale_keys, malformed_default_keys;
             std::set<std::pair<int, int>> stale_actions;
@@ -535,6 +555,8 @@ namespace lfs::vis::input {
                     return ids;
                 };
                 const auto hasInvalidRecordFor = [&](const nlohmann::json& candidate) {
+                    if (malformed_default_ids.empty())
+                        return false;
                     const auto mode = candidate.value("mode", 0);
                     const auto action = candidate.value("action", 0);
                     const auto description = toLowerCopy(
@@ -546,24 +568,28 @@ namespace lfs::vis::input {
                 };
                 const auto& historical = historicalKeymapDefaults();
                 std::unordered_set<std::string> best_malformed_ids;
+                const auto& keys_by_snapshot = historicalBindingKeys();
+                const std::vector<std::string>* matched_keys = nullptr;
                 for (const auto& snapshot : historical["profiles"]) {
                     if (snapshot.at("version").get<int>() != version)
                         continue;
-                    const auto& snapshot_data = historical["data"].at(
-                        snapshot.at("data").get<size_t>());
+                    const auto data_index = snapshot.at("data").get<size_t>();
+                    const auto& snapshot_data = historical["data"].at(data_index);
+                    const auto& candidate_keys = keys_by_snapshot.at(data_index);
                     const auto& candidate = snapshot_data["bindings"];
                     auto candidate_malformed = malformedIdsFor(
                         snapshot_data.value("actions", nlohmann::json::object()));
                     std::swap(malformed_default_ids, candidate_malformed);
                     size_t matches = 0;
-                    for (const auto& b : candidate)
-                        matches += stored_keys.contains(bindingKey(b)) || hasInvalidRecordFor(b);
+                    for (size_t i = 0; i < candidate.size(); ++i)
+                        matches += stored_keys.contains(candidate_keys[i]) || hasInvalidRecordFor(candidate[i]);
                     const size_t difference = candidate.size() + stored_keys.size() - 2 * matches;
                     if (matches > best_matches ||
                         (matches == best_matches && difference < best_difference)) {
                         best_matches = matches;
                         best_difference = difference;
                         historical_bindings = candidate;
+                        matched_keys = &candidate_keys;
                         historical_action_symbols = snapshot_data.value("actions", nlohmann::json::object());
                         best_malformed_ids = malformed_default_ids;
                     }
@@ -576,10 +602,10 @@ namespace lfs::vis::input {
                      best_matches * 2 < historical_bindings.size())) {
                     historical_bindings = nlohmann::json::array();
                 } else {
-                    for (const auto& old : historical_bindings) {
-                        if (hasInvalidRecordFor(old)) {
-                            stored_keys.insert(bindingKey(old));
-                            malformed_default_keys.insert(bindingKey(old));
+                    for (size_t i = 0; i < historical_bindings.size(); ++i) {
+                        if (hasInvalidRecordFor(historical_bindings[i])) {
+                            stored_keys.insert((*matched_keys)[i]);
+                            malformed_default_keys.insert((*matched_keys)[i]);
                         }
                     }
                     for (auto it = historical_action_symbols.begin();
@@ -588,8 +614,8 @@ namespace lfs::vis::input {
                             historical_actions.emplace(std::stoi(it.key()), *mapped);
                     }
                     const auto current_defaults = detail::defaultProfile().bindings;
+                    historical_keys.insert(matched_keys->begin(), matched_keys->end());
                     for (const auto& b : historical_bindings) {
-                        historical_keys.insert(bindingKey(b));
                         const auto old_mode = static_cast<ToolMode>(b.value("mode", 0));
                         const auto old_description = toLowerCopy(b.value("description", ""));
                         std::optional<Action> named_default;
@@ -609,16 +635,18 @@ namespace lfs::vis::input {
                         else if (const auto mapped = findActionBySymbol(b.value("action_symbol", "")))
                             historical_actions.try_emplace(old_id, *mapped);
                     }
-                    for (const auto& snapshot : historicalKeymapDefaults()["profiles"]) {
+                    for (const auto& snapshot : historical["profiles"]) {
                         if (snapshot.at("version").get<int>() >= version)
                             continue;
                         // Earlier loaders could resave old defaults with a newer version.
                         // Only discard residues with a shifted action ID or a mode
                         // binding now inherited globally; keep ambiguous rebinds.
-                        const auto& prior_profile = historicalKeymapDefaults()["data"].at(
-                            snapshot.at("data").get<size_t>());
-                        for (const auto& old : prior_profile["bindings"]) {
-                            const auto key = bindingKey(old);
+                        const auto data_index = snapshot.at("data").get<size_t>();
+                        const auto& prior_bindings = historical["data"].at(data_index)["bindings"];
+                        const auto& prior_keys = keys_by_snapshot.at(data_index);
+                        for (size_t i = 0; i < prior_bindings.size(); ++i) {
+                            const auto& old = prior_bindings[i];
+                            const auto& key = prior_keys[i];
                             if (historical_keys.contains(key) || !stored_keys.contains(key))
                                 continue;
                             const auto action = findActionBySymbol(old.value("action_symbol", ""));
@@ -1380,7 +1408,8 @@ namespace lfs::vis::input {
                   def.action == Action::ASSET_GALLERY_COPY_LINK ||
                   def.action == Action::ASSET_REFRESH)) ||
                 (version < 32 && def.action == Action::TOGGLE_MAXIMIZE_AREA) ||
-                (version < 42 && def.mode == ToolMode::IMAGE_PREVIEW);
+                (version < 42 && def.mode == ToolMode::IMAGE_PREVIEW) ||
+                (version < 44 && def.mode == ToolMode::CAPTURE);
             if (!should_add) {
                 continue;
             }
@@ -2233,6 +2262,12 @@ namespace lfs::vis::input {
         profile.bindings.push_back({ToolMode::IMAGE_PREVIEW, KeyTrigger{KEY_ENTER}, Action::IMAGE_PREVIEW_GENERATE, "Generate Mask"});
         profile.bindings.push_back({ToolMode::IMAGE_PREVIEW, MouseButtonTrigger{MouseButton::RIGHT}, Action::IMAGE_PREVIEW_REMOVE_POINT, "Remove Control Point at Cursor"});
 
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_T}, Action::CAPTURE_TOGGLE_TIMELINE, "Toggle Capture Timeline"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_M}, Action::CAPTURE_TOGGLE_MASK_OVERLAY, "Toggle Mask Overlay"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_B}, Action::CAPTURE_MASK_BRUSH, "Mask Brush"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_E}, Action::CAPTURE_MASK_ERASE, "Mask Erase"});
+        profile.bindings.push_back({ToolMode::CAPTURE, KeyTrigger{KEY_X}, Action::CAPTURE_EXCLUDE_SPAN, "Exclude Span"});
+
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_F5}, Action::EDITOR_RUN, "Run Document"});
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_ENTER, MODIFIER_CTRL}, Action::EDITOR_RUN, "Run Document"});
         profile.bindings.push_back({ToolMode::EDITOR, KeyTrigger{KEY_KP_ENTER, MODIFIER_CTRL}, Action::EDITOR_RUN, "Run Document"});
@@ -2271,6 +2306,11 @@ namespace lfs::vis::input {
                                     KeyTrigger{KEY_KP_ENTER, MODIFIER_NONE},
                                     Action::APPLY_ALIGNMENT,
                                     "Apply alignment"});
+
+        profile.bindings.push_back({ToolMode::ALIGN, KeyTrigger{KEY_PAGE_UP, MODIFIER_NONE},
+                                    Action::ALIGN_PREVIOUS_PAIR, "Previous alignment pair"});
+        profile.bindings.push_back({ToolMode::ALIGN, KeyTrigger{KEY_PAGE_DOWN, MODIFIER_NONE},
+                                    Action::ALIGN_NEXT_PAIR, "Next alignment pair"});
 
         // Node picking only for transform modes (not selection/cropbox/align)
         for (const auto mode : NODE_PICK_MODES) {
@@ -2358,6 +2398,7 @@ namespace lfs::vis::input {
         case Action::TOGGLE_UI: return "Toggle UI";
         case Action::TOGGLE_LEFT_DOCK: return "Toggle Left Dock";
         case Action::TOGGLE_RIGHT_DOCK: return "Toggle Right Dock";
+        case Action::TOGGLE_BOTTOM_DOCK: return "Toggle Bottom Dock";
         case Action::TOGGLE_FULLSCREEN: return "Toggle Fullscreen";
         case Action::TOGGLE_PERFORMANCE_HUD: return "Toggle Performance HUD";
         case Action::SEQUENCER_ADD_KEYFRAME: return "Add Keyframe";
@@ -2376,12 +2417,19 @@ namespace lfs::vis::input {
         case Action::IMAGE_PREVIEW_DELETE: return "Remove Control Point or Box";
         case Action::IMAGE_PREVIEW_GENERATE: return "Generate Mask";
         case Action::IMAGE_PREVIEW_REMOVE_POINT: return "Remove Control Point at Cursor";
+        case Action::CAPTURE_TOGGLE_TIMELINE: return "Toggle Capture Timeline";
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY: return "Toggle Mask Overlay";
+        case Action::CAPTURE_MASK_BRUSH: return "Mask Brush";
+        case Action::CAPTURE_MASK_ERASE: return "Mask Erase";
+        case Action::CAPTURE_EXCLUDE_SPAN: return "Exclude Span";
         case Action::PIE_MENU: return "Pie Menu";
         case Action::HISTOGRAM_ZOOM_MARKED: return "Zoom Histogram at Cursor";
         case Action::NEXT_SIDEBAR_CATEGORY: return "Next Sidebar Category";
         case Action::PREVIOUS_SIDEBAR_CATEGORY: return "Previous Sidebar Category";
         case Action::REMOVE_LAST_POINT: return "Remove Last Point";
         case Action::APPLY_ALIGNMENT: return "Apply Alignment";
+        case Action::ALIGN_PREVIOUS_PAIR: return "Previous Alignment Pair";
+        case Action::ALIGN_NEXT_PAIR: return "Next Alignment Pair";
         case Action::INSERT_CROP_POLYGON_VERTEX: return "Insert Crop Polygon Vertex";
         case Action::REMOVE_CROP_POLYGON_VERTEX: return "Remove Crop Polygon Vertex";
         case Action::EXIT_WALK: return "Exit Walk";
@@ -2487,6 +2535,7 @@ namespace lfs::vis::input {
         case Action::TOGGLE_UI: return "toggle_ui";
         case Action::TOGGLE_LEFT_DOCK: return "toggle_left_dock";
         case Action::TOGGLE_RIGHT_DOCK: return "toggle_right_dock";
+        case Action::TOGGLE_BOTTOM_DOCK: return "toggle_bottom_dock";
         case Action::TOGGLE_FULLSCREEN: return "toggle_fullscreen";
         case Action::TOGGLE_PERFORMANCE_HUD: return "toggle_performance_hud";
         case Action::SEQUENCER_ADD_KEYFRAME: return "sequencer_add_keyframe";
@@ -2505,12 +2554,19 @@ namespace lfs::vis::input {
         case Action::IMAGE_PREVIEW_DELETE: return "image_preview_delete";
         case Action::IMAGE_PREVIEW_GENERATE: return "image_preview_generate";
         case Action::IMAGE_PREVIEW_REMOVE_POINT: return "image_preview_remove_point";
+        case Action::CAPTURE_TOGGLE_TIMELINE: return "capture_toggle_timeline";
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY: return "capture_toggle_mask_overlay";
+        case Action::CAPTURE_MASK_BRUSH: return "capture_mask_brush";
+        case Action::CAPTURE_MASK_ERASE: return "capture_mask_erase";
+        case Action::CAPTURE_EXCLUDE_SPAN: return "capture_exclude_span";
         case Action::PIE_MENU: return "pie_menu";
         case Action::HISTOGRAM_ZOOM_MARKED: return "histogram_zoom_marked";
         case Action::NEXT_SIDEBAR_CATEGORY: return "next_sidebar_category";
         case Action::PREVIOUS_SIDEBAR_CATEGORY: return "previous_sidebar_category";
         case Action::REMOVE_LAST_POINT: return "remove_last_point";
         case Action::APPLY_ALIGNMENT: return "apply_alignment";
+        case Action::ALIGN_PREVIOUS_PAIR: return "align_previous_pair";
+        case Action::ALIGN_NEXT_PAIR: return "align_next_pair";
         case Action::INSERT_CROP_POLYGON_VERTEX: return "insert_crop_polygon_vertex";
         case Action::REMOVE_CROP_POLYGON_VERTEX: return "remove_crop_polygon_vertex";
         case Action::EXIT_WALK: return "exit_walk";
@@ -2575,6 +2631,7 @@ namespace lfs::vis::input {
             {ToolMode::VR, "vr", "VR"},
             {ToolMode::EDITOR, "editor", "Editor"},
             {ToolMode::IMAGE_PREVIEW, "image_preview", "Image Preview"},
+            {ToolMode::CAPTURE, "capture", "Capture"},
         };
     } // namespace
 
@@ -3336,6 +3393,8 @@ namespace lfs::vis::input {
             return d_crop_box_click;
         case Action::REMOVE_LAST_POINT:
         case Action::APPLY_ALIGNMENT:
+        case Action::ALIGN_PREVIOUS_PAIR:
+        case Action::ALIGN_NEXT_PAIR:
             return d_align_key;
 
         case Action::NODE_PICK:
@@ -3345,6 +3404,7 @@ namespace lfs::vis::input {
 
         case Action::TOGGLE_LEFT_DOCK:
         case Action::TOGGLE_RIGHT_DOCK:
+        case Action::TOGGLE_BOTTOM_DOCK:
         case Action::TOGGLE_UI:
         case Action::NEXT_SIDEBAR_CATEGORY:
         case Action::PREVIOUS_SIDEBAR_CATEGORY:
@@ -3369,6 +3429,11 @@ namespace lfs::vis::input {
             return d_ui_key;
         case Action::IMAGE_PREVIEW_DELETE:
         case Action::IMAGE_PREVIEW_GENERATE:
+        case Action::CAPTURE_TOGGLE_TIMELINE:
+        case Action::CAPTURE_TOGGLE_MASK_OVERLAY:
+        case Action::CAPTURE_MASK_BRUSH:
+        case Action::CAPTURE_MASK_ERASE:
+        case Action::CAPTURE_EXCLUDE_SPAN:
             return d_preview_key;
         case Action::IMAGE_PREVIEW_REMOVE_POINT:
             return d_preview_mouse;

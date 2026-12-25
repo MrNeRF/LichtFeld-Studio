@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import check_backend_neutrality as gate
 
@@ -105,6 +106,29 @@ class NeutralTrainerIncludeTest(unittest.TestCase):
             shutil.rmtree(probe)
         self.assertTrue(failed, output.getvalue())
         self.assertIn("probe.mm:1: [backend-branch]", output.getvalue())
+
+
+class SeamTest(unittest.TestCase):
+    def test_every_seam_is_still_needed(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        for relative, reason in gate.SEAMS.items():
+            with self.subTest(relative):
+                self.assertTrue(reason)
+                self.assertTrue((root / relative).is_file(), "the file is gone; drop its entry")
+                with mock.patch.dict(gate.SEAMS):
+                    del gate.SEAMS[relative]
+                    self.assertTrue(gate.scan(root / relative), "the file is neutral now; drop its entry")
+
+    def test_slam_is_checked_outside_its_cuda_kernels(self) -> None:
+        root = Path(__file__).resolve().parent.parent / "src/slam"
+        for directory, expected in ((root, 1), (root / "cuda", 0)):
+            probe = directory / "neutrality_probe.cpp"
+            probe.write_text("void f() { cudaDeviceSynchronize(); }\n", encoding="utf-8")
+            try:
+                findings = gate.scan(probe)
+            finally:
+                probe.unlink()
+            self.assertEqual(len(findings), expected, directory)
 
 
 class SharedTensorDispatchTest(unittest.TestCase):

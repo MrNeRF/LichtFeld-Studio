@@ -34,7 +34,8 @@ namespace lfs::io {
                                             int output_width, int output_height,
                                             int rotation_degrees,
                                             std::vector<unsigned char>& output_rgba,
-                                            std::string& error);
+                                            std::string& error,
+                                            HdrPreviewMode mode = HdrPreviewMode::Still);
         void reset();
 
     private:

@@ -504,9 +504,14 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
         auto grad = torch::tensor(
             {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}, GPU_F32);
 
-        lfs::training::kernels::launch_ppisp_adam_update(
-            params.data_ptr<float>(), exp_avg.data_ptr<float>(), exp_avg_sq.data_ptr<float>(),
-            grad.data_ptr<float>(), 2, 1.0e-3f, 0.9f, 0.999f, 10.0f, 10.0f, 1.0e-8f, nullptr);
+        const lfs::training::kernels::PPISPAdamGroup group{
+            .params = params.data_ptr<float>(),
+            .exp_avg = exp_avg.data_ptr<float>(),
+            .exp_avg_sq = exp_avg_sq.data_ptr<float>(),
+            .grad = grad.data_ptr<float>(),
+            .n = 2};
+        lfs::training::kernels::launch_ppisp_adam_update_batched(
+            group, {}, {}, {}, 1.0e-3f, 0.9f, 0.999f, 10.0f, 10.0f, 1.0e-8f, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         EXPECT_TRUE(torch::isfinite(params).all().item<bool>());
@@ -564,6 +569,62 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
                         abs_diff <= 5e-2f * std::max({std::abs(analytical), std::abs(numerical), 1e-6f}))
                 << "rgb[" << i << "] analytical=" << analytical << " numerical=" << numerical;
         }
+    }
+
+    TEST(PPISPCudaVsTorch, RestoringHighlightClampBreaksDeadZoneWithoutBreakingSaturation) {
+        auto params = createParams(1, 1, DEFAULT_SEED);
+        params.exposure.zero_();
+        params.vignetting.zero_();
+        params.color.zero_();
+        // Identity CRF: softplus(0.766) + 0.3 ~= 1.0? Use exact values that yield identity CRF or neutral params.
+        // Regardless of smooth CRF shape, at rgb_in = 1.20 > 1.0, forward clamps output to 1.0.
+        params.crf.zero_();
+
+        const auto rgb_over = torch::full({3, 4, 4}, 1.20f, GPU_F32);
+        const auto grad_pos = torch::full({3, 4, 4}, +0.5f, GPU_F32); // loss wants pixel darker (GT < 1.0)
+        const auto grad_neg = torch::full({3, 4, 4}, -0.5f, GPU_F32); // loss wants pixel brighter (GT == 1.0)
+
+        auto run_bwd = [&](const torch::Tensor& rgb, const torch::Tensor& go, const bool restoring) {
+            auto ge = torch::zeros_like(params.exposure);
+            auto gv = torch::zeros_like(params.vignetting);
+            auto gc = torch::zeros_like(params.color);
+            auto gcrf = torch::zeros_like(params.crf);
+            auto grgb = torch::zeros_like(rgb);
+            lfs::training::kernels::launch_ppisp_backward_chw(
+                params.exposure.data_ptr<float>(), params.vignetting.data_ptr<float>(),
+                params.color.data_ptr<float>(), params.crf.data_ptr<float>(),
+                rgb.data_ptr<float>(), go.data_ptr<float>(),
+                ge.data_ptr<float>(), gv.data_ptr<float>(), gc.data_ptr<float>(), gcrf.data_ptr<float>(),
+                grgb.data_ptr<float>(), 4, 4, 1, 1, 0, 0, nullptr, restoring);
+            cudaDeviceSynchronize();
+            return grgb;
+        };
+
+        // 1) Exact mode (restoring=false): dead zone above 1.0 gives exact zero regardless of sign.
+        EXPECT_FLOAT_EQ(run_bwd(rgb_over, grad_pos, false).abs().max().item<float>(), 0.0f);
+        EXPECT_FLOAT_EQ(run_bwd(rgb_over, grad_neg, false).abs().max().item<float>(), 0.0f);
+
+        // 2) Restoring mode (restoring=true): grad_out > 0 passes through to pull rgb_in down;
+        //    grad_out <= 0 remains exact zero so truly saturated highlights (HDR sun) stay untouched.
+        const auto g_pull_down = run_bwd(rgb_over, grad_pos, true);
+        EXPECT_NEAR(g_pull_down.min().item<float>(), 0.5f, 1e-4f);
+        EXPECT_NEAR(g_pull_down.max().item<float>(), 0.5f, 1e-4f);
+        EXPECT_FLOAT_EQ(run_bwd(rgb_over, grad_neg, true).abs().max().item<float>(), 0.0f);
+
+        // 3) Convergence test: starting at 1.20 with target 0.87 converges back below 1.0 under restoring clamp
+        //    while staying permanently trapped at 1.20 under exact clamp.
+        auto x_exact = torch::full({3, 4, 4}, 1.20f, GPU_F32);
+        auto x_restore = torch::full({3, 4, 4}, 1.20f, GPU_F32);
+        constexpr float kTarget = 0.87f;
+        for (int s = 0; s < 40; ++s) {
+            const auto y_e = runCudaForward(params, x_exact, 4, 4, 0, 0);
+            const auto y_r = runCudaForward(params, x_restore, 4, 4, 0, 0);
+            x_exact = x_exact - 0.1f * run_bwd(x_exact, 2.0f * (y_e - kTarget), false);
+            x_restore = x_restore - 0.1f * run_bwd(x_restore, 2.0f * (y_r - kTarget), true);
+        }
+        EXPECT_NEAR(x_exact.mean().item<float>(), 1.20f, 1e-5f);
+        const auto y_final = runCudaForward(params, x_restore, 4, 4, 0, 0);
+        EXPECT_NEAR(y_final.mean().item<float>(), kTarget, 2e-2f);
     }
 
 } // namespace

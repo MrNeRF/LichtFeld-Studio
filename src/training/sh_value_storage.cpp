@@ -36,11 +36,6 @@ namespace lfs::training::sh_value {
         using core::Tensor;
         using core::TensorShape;
 
-        [[nodiscard]] lfs::gpu_ops::BackendState& q16_run_state() {
-            static const lfs::gpu_ops::State state = training_sh_ops().create_run_scratch();
-            return *state;
-        }
-
         [[nodiscard]] std::uint32_t layout_rest(const core::SplatData& splat) {
             return static_cast<std::uint32_t>(splat.max_sh_coeffs_rest());
         }
@@ -58,7 +53,8 @@ namespace lfs::training::sh_value {
         /// densify runs on the strategy stream while the next forward may launch on
         // the training stream without an intervening wait (multi-stream UAF).
         void sync_codec_stream(lfs::core::TensorExecutionTarget stream) {
-            core::gpu_device_barrier(stream.backend());
+            if (!training_sh_ops().orders_queues)
+                core::gpu_device_barrier(stream.backend());
         }
 
         [[nodiscard]] Tensor as_i64_indices(const Tensor& indices, lfs::core::TensorExecutionTarget stream) {
@@ -194,14 +190,6 @@ namespace lfs::training::sh_value {
                     DataType::Float32,
                     "SplatData.shN_value_bounds",
                     "splat.shN_value_bounds");
-        }
-
-        [[nodiscard]] Tensor make_fp32_chunk(std::uint32_t rest, lfs::core::TensorExecutionTarget stream) {
-            constexpr std::size_t kChunk = static_cast<std::size_t>(core::sh_value_quant::kBlockSize);
-            const std::size_t chunk_floats = core::sh_swizzled_float_count(kChunk, rest);
-            Tensor chunk = Tensor::zeros(TensorShape({chunk_floats}), Device::GPU, DataType::Float32);
-            chunk.set_stream(stream);
-            return chunk;
         }
 
         void encode_chunk_into_q16(
@@ -348,8 +336,9 @@ namespace lfs::training::sh_value {
             run_offsets.set_stream(stream);
             n_runs.set_stream(stream);
 
+            const lfs::gpu_ops::State run_state = training_sh_ops().create_run_scratch();
             training_sh_ops().block_runs(
-                q16_run_state(), sorted.first, unique_blocks, run_offsets, n_runs);
+                *run_state, sorted.first, unique_blocks, run_offsets, n_runs);
             training_sh_ops().reencode_touched(
                 live,
                 bounds,
@@ -624,12 +613,17 @@ namespace lfs::training::sh_value {
             grow_q16_storage(splat, new_n, stream);
             auto& live = splat.shN();
             auto& bounds = splat.shN_value_bounds();
-            Tensor fp32_chunk = make_fp32_chunk(rest, stream);
-            constexpr std::size_t kChunk = static_cast<std::size_t>(core::sh_value_quant::kBlockSize);
-            const std::size_t first_block = old_n / kChunk;
-            const std::size_t last_block = (new_n - 1) / kChunk;
-            for (std::size_t block = first_block; block <= last_block; ++block) {
-                const std::size_t block_start = block * kChunk;
+            // Rows go through a chunk of whole blocks, of which only the first can hold rows that exist already.
+            // Many blocks per chunk keep the number of commands low, and their count bounds the memory.
+            constexpr std::size_t kBlock = static_cast<std::size_t>(core::sh_value_quant::kBlockSize);
+            constexpr std::size_t kChunk = 64 * kBlock;
+            static_assert(kBlock % core::kShReorderSize == 0);
+            const std::size_t first_row = old_n / kBlock * kBlock;
+            const std::size_t chunk_rows = std::min(kChunk, (new_n - first_row + kBlock - 1) / kBlock * kBlock);
+            Tensor fp32_chunk = Tensor::empty(
+                TensorShape({core::sh_swizzled_float_count(chunk_rows, rest)}), Device::GPU, DataType::Float32);
+            fp32_chunk.set_stream(stream);
+            for (std::size_t block_start = first_row; block_start < new_n; block_start += kChunk) {
                 const std::size_t n_in = std::min(kChunk, new_n - block_start);
                 fp32_chunk.fill_(0.0f, stream);
                 const std::size_t n_decode =

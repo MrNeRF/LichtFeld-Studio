@@ -5,7 +5,12 @@
 #pragma once
 
 #include "core/tensor.hpp"
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,7 +21,8 @@ namespace lfs::core {
         Tensor colors; // [N, 3] uint8 or float32
 
         // For Gaussian point clouds (optional, can be empty for basic point clouds)
-        Tensor normals; // [N, 3] float32
+        Tensor normals;      // [N, 3] float32
+        Tensor reflectivity; // Optional [N] float32 normalized in [0, 1]
         // PLY export may request the conventional zero normal columns without
         // materialising an [N,3] tensor. This is intentionally separate from
         // `normals`: callers that provide actual normals still take precedence.
@@ -26,6 +32,58 @@ namespace lfs::core {
         Tensor opacity;  // [N, 1] float32
         Tensor scaling;  // [N, 3] float32
         Tensor rotation; // [N, 4] float32
+
+        // Optional immutable-streaming generation used by the visualizer's
+        // merged point-cloud render cache and scene bounds cache. Zero keeps
+        // the mutable behavior (always refreshed); file loaders and publishers
+        // set non-zero revisions to enable caching.
+        uint64_t render_cache_revision = 0;
+
+        // Ring history of dirty-tail updates for streaming publishers. Consumers
+        // holding a cached revision matching an unbroken suffix of this history
+        // (and matching tensor pointers) only need to re-copy [min_begin .. N).
+        struct RenderDirtyRecord {
+            uint64_t revision = 0;
+            size_t begin = 0;
+        };
+        static constexpr size_t kRenderDirtyHistorySize = 8;
+        std::array<RenderDirtyRecord, kRenderDirtyHistorySize> render_dirty_history{};
+        uint8_t render_dirty_history_len = 0;
+        uint8_t render_dirty_history_head = 0;
+
+        void recordRenderDirtyRange(const uint64_t new_revision, const size_t dirty_begin) noexcept {
+            render_cache_revision = new_revision;
+            if (dirty_begin == 0) {
+                render_dirty_history_len = 0;
+                render_dirty_history_head = 0;
+                return;
+            }
+            render_dirty_history[render_dirty_history_head] = {new_revision, dirty_begin};
+            render_dirty_history_head = static_cast<uint8_t>((render_dirty_history_head + 1) % kRenderDirtyHistorySize);
+            if (render_dirty_history_len < kRenderDirtyHistorySize)
+                ++render_dirty_history_len;
+        }
+
+        [[nodiscard]] std::optional<size_t> dirtyBeginSince(const uint64_t cached_revision) const noexcept {
+            if (cached_revision == 0 || render_cache_revision <= cached_revision)
+                return std::nullopt;
+            const uint64_t steps = render_cache_revision - cached_revision;
+            if (steps > render_dirty_history_len)
+                return std::nullopt;
+            size_t min_begin = std::numeric_limits<size_t>::max();
+            uint64_t expected_rev = render_cache_revision;
+            for (uint64_t s = 0; s < steps; ++s) {
+                const size_t idx =
+                    (render_dirty_history_head + kRenderDirtyHistorySize - 1 - static_cast<size_t>(s)) %
+                    kRenderDirtyHistorySize;
+                const auto& rec = render_dirty_history[idx];
+                if (rec.revision != expected_rev)
+                    return std::nullopt;
+                min_begin = std::min(min_begin, rec.begin);
+                --expected_rev;
+            }
+            return min_begin;
+        }
 
         // Metadata
         std::vector<std::string> attribute_names;
@@ -54,12 +112,45 @@ namespace lfs::core {
             pc.means = means.is_valid() ? means.to(device) : means;
             pc.colors = colors.is_valid() ? colors.to(device) : colors;
             pc.normals = normals.is_valid() ? normals.to(device) : normals;
+            pc.reflectivity = reflectivity.is_valid() ? reflectivity.to(device) : reflectivity;
             pc.emit_zero_normals = emit_zero_normals;
             pc.sh0 = sh0.is_valid() ? sh0.to(device) : sh0;
             pc.shN = shN.is_valid() ? shN.to(device) : shN;
             pc.opacity = opacity.is_valid() ? opacity.to(device) : opacity;
             pc.scaling = scaling.is_valid() ? scaling.to(device) : scaling;
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
+            pc.render_cache_revision = render_cache_revision;
+            pc.render_dirty_history = render_dirty_history;
+            pc.render_dirty_history_len = render_dirty_history_len;
+            pc.render_dirty_history_head = render_dirty_history_head;
+            pc.attribute_names = attribute_names;
+            return pc;
+        }
+
+        PointCloud cpu() const { return to(Device::CPU); }
+        PointCloud cuda() const { return to(Device::CUDA); }
+
+        PointCloud select_rows(const Tensor& selector) const {
+            PointCloud pc;
+            const auto sel = (means.is_valid() && selector.device() != means.device())
+                                 ? selector.to(means.device())
+                                 : selector;
+            const bool is_mask = sel.dtype() == DataType::Bool || sel.dtype() == DataType::UInt8;
+            const auto pick = [&](const Tensor& t) -> Tensor {
+                if (!t.is_valid())
+                    return t;
+                return is_mask ? static_cast<Tensor>(t[sel]) : t.index_select(0, sel);
+            };
+            pc.means = pick(means);
+            pc.colors = pick(colors);
+            pc.normals = pick(normals);
+            pc.reflectivity = pick(reflectivity);
+            pc.emit_zero_normals = emit_zero_normals;
+            pc.sh0 = pick(sh0);
+            pc.shN = pick(shN);
+            pc.opacity = pick(opacity);
+            pc.scaling = pick(scaling);
+            pc.rotation = pick(rotation);
             pc.attribute_names = attribute_names;
             return pc;
         }

@@ -23,15 +23,28 @@ namespace lfs::gpu_ops {
         float weight, gradient_weight, prior_quantization_step;
         const training::kernels::DepthAnchor* anchor;
         const training::kernels::DepthRayGrid* ray_grid = nullptr;
+
+        // Fields below need GeometryLossOps::depth_confidence.
+        core::Tensor confidence; // optional Float32 [H, W]
+        bool wrap_horizontal = false;
+    };
+    struct MetricDepthParams {
+        float weight = 0.f;
+        training::kernels::MetricDepthLossOptions options;
+        const training::kernels::DepthRayGrid* ray_grid = nullptr;
+        core::Tensor confidence;       // optional Float32 [H, W]
+        core::Tensor mono_source_mask; // optional UInt8 [H, W]: pixels whose target is a monocular estimate
     };
     struct AnchorParams {
         Intrinsics intrinsics;
         float near_plane;
         std::array<float, 3> aabb_lo, aabb_hi;
         training::kernels::DepthCameraProjection projection;
+        // Needs GeometryLossOps::anchor_options.
+        training::kernels::DepthAnchorCollectOptions collect;
     };
     // Scratch retains the diagnostic float prefix followed by aligned double
-    // statistics: depth 10+6B slots, normal/consistency 6+6B, B=min(ceil(HW/256),1024).
+    // statistics: depth 14+14B slots, normal/consistency 6+8B, B=min(ceil(HW/256),1024).
     struct GeometryLossOps {
         void (*depth_impl)(In depth, In alpha, In target, In pixel_weight,
                            Out grad_depth, Out grad_alpha, Out loss, Out partials, const DepthParams&);
@@ -64,5 +77,20 @@ namespace lfs::gpu_ops {
                             Out grad_depth, Out grad_alpha, Out loss, Out partials,
                             GeometryCamera, float weight);
         std::vector<AnchorSample> (*collect_anchor_samples)(In points, In view, In prior, const AnchorParams&);
+
+        // Whether depth takes DepthParams::confidence and wrap_horizontal. Callers must not set them otherwise.
+        bool depth_confidence = false;
+        // Whether collect_anchor_samples takes AnchorParams::collect and DepthCameraProjection::native.
+        bool anchor_options = false;
+        // normal with a per-pixel confidence (Float32 [H, W]) on the prior.
+        void (*normal_confident)(In normal, In alpha, In target, In pixel_weight, In confidence,
+                                 Out grad_normal, Out loss, Out partials, float weight) = nullptr;
+        // prior_depth with a per-pixel confidence (Float32 [H, W]) on the prior.
+        void (*prior_depth_confident)(In prior_normal, In depth, In alpha, In pixel_weight, In confidence,
+                                      Out grad_depth, Out grad_alpha, Out loss, Out partials, GeometryCamera,
+                                      float weight) = nullptr;
+        // Huber loss in linear depth against a metric target.
+        void (*metric_depth)(In depth, In alpha, In target, In pixel_weight, Out grad_depth, Out grad_alpha,
+                             Out loss, Out partials, const MetricDepthParams&) = nullptr;
     };
 } // namespace lfs::gpu_ops

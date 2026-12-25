@@ -153,6 +153,9 @@ namespace lfs::training {
                    {ref(corrected)}, vk::dispatch_groups(*ctx, static_cast<size_t>(h) * w));
         }
 
+        // This many workgroups keep the largest devices filled (PPISP_BACKWARD_MAX_BLOCKS). Each leaves its sums, kSums in
+        // ppisp.slang, for a second dispatch that adds them up.
+        constexpr uint32_t kBackwardGroups = 1024, kBackwardSums = 37;
         void backward(const PPISPInputs& pp, In rgb, In grad_output, const PPISPOutputs& g, Out grad_rgb,
                       int, int, int camera, int frame) {
             const uint32_t h = count32(rgb.shape()[1]), w = count32(rgb.shape()[2]);
@@ -173,8 +176,16 @@ namespace lfs::training {
             p.camera_index = camera;
             p.frame_index = frame;
             const auto ctx = acquire_vulkan_context();
-            launch(ctx, p, 1, {ref(pp.exposure), ref(pp.vignetting), ref(pp.color), ref(pp.crf), ref(rgb), ref(grad_output), ref(g.exposure), ref(g.vignetting), ref(g.color), ref(g.crf)},
-                   {ref(grad_rgb), ref(g.exposure), ref(g.vignetting), ref(g.color), ref(g.crf)}, vk::dispatch_groups(*ctx, static_cast<size_t>(h) * w));
+            const uint32_t groups = std::min(vk::dispatch_groups(*ctx, static_cast<size_t>(h) * w), kBackwardGroups);
+            const Tensor sums = Tensor::empty({kBackwardSums, groups}, core::Device::GPU);
+            p.output = vk::address(ref(sums));
+            p.count = groups;
+            launch(ctx, p, 1, {ref(pp.exposure), ref(pp.vignetting), ref(pp.color), ref(pp.crf), ref(rgb), ref(grad_output)},
+                   {ref(grad_rgb), ref(sums)}, groups);
+            const std::vector<StorageRef> gradients{ref(g.exposure), ref(g.vignetting), ref(g.color), ref(g.crf)};
+            auto inputs = gradients;
+            inputs.insert(inputs.end(), {ref(pp.exposure), ref(pp.color), ref(pp.crf), ref(sums)});
+            launch(ctx, p, 6, inputs, gradients, 1);
         }
 
         void adam(const PPISPAdamGroup& group, const PPISPAdamUpdateParams& a) {
@@ -251,7 +262,8 @@ namespace lfs::training {
                    {ref(outputs.exposure), ref(outputs.vignetting), ref(outputs.color), ref(outputs.crf)}, vk::dispatch_groups(*ctx, p.count));
         }
 
-        const PPISPOps kOps{forward, backward, adam, adam_batch, vignetting_regularization, project_mean, initialize};
+        // A pixel's inputs are loaded before its result is stored, so the outputs may cover them.
+        const PPISPOps kOps{forward, backward, adam, adam_batch, vignetting_regularization, project_mean, initialize, /*in_place=*/true};
     } // namespace
     const gpu_ops::PPISPOps& vulkan_ppisp_ops() { return kOps; }
 } // namespace lfs::training

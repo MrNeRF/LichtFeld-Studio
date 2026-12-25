@@ -88,10 +88,6 @@
     cursor: pointer;
 }
 
-.bugreport-radio-option:hover {
-    background-color: rgba(137, 180, 250, 24);
-}
-
 .bugreport-radio-option span {
     flex: 1;
 }
@@ -173,12 +169,6 @@
     text-align: right;
     font-size: 10dp;
     opacity: 0.75;
-}
-
-.bugreport-counter.over-limit,
-.bugreport-error,
-.bugreport-error-detail {
-    color: #e06c75;
 }
 
 .bugreport-checkbox {

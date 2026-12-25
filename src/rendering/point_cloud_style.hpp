@@ -14,5 +14,6 @@ namespace lfs::rendering::pcraster {
     inline constexpr float SELECTION_PREVIEW_BLEND = 0.9f;
     inline constexpr float SELECTION_COMMITTED_SCALE = 1.35f;
     inline constexpr float SELECTION_PREVIEW_SCALE = 1.6f;
+    inline constexpr float DEPTH_FILTER_BRIGHTNESS = 0.25f;
 
 } // namespace lfs::rendering::pcraster

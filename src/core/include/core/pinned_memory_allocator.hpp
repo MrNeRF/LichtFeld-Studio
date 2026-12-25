@@ -77,6 +77,9 @@ namespace lfs::core {
         /** Returns whether an active allocation can be read directly by CUDA kernels. */
         bool is_cuda_host_allocation(const void* ptr) const;
 
+        /** Actual capacity of an active allocation, or zero for an unknown pointer. */
+        [[nodiscard]] size_t allocation_charged_bytes(const void* ptr) const;
+
         /**
          * @brief Severs references to `stream` before it is destroyed: waits for
          * its pending work, then drops it from all recorded uses.
@@ -205,6 +208,7 @@ namespace lfs::core {
             size_t size{0};
             Backend backend{Backend::CudaHost};
             std::vector<cudaStream_t> extra_streams;
+            bool quarantined{false};
         };
 
         // Cache of free blocks organized by size

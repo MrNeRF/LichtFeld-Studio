@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cub/cub.cuh>
 #include <gtest/gtest.h>
 #include <numeric>
 #include <vector>

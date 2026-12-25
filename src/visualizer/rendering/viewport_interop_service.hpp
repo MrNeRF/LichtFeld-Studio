@@ -143,9 +143,13 @@ namespace lfs::vis {
                                glm::ivec2 size,
                                std::uint64_t generation);
         void clearDepthBlitImage();
+        // Drops every source image and completion of the scene renderer. The slots
+        // keep their own uploaded images and their generations keep counting.
+        LFS_VIS_API void dropSources();
 
         // Throws std::runtime_error on hard interop failure (callers catch).
         LFS_VIS_API void prepareFrame(VulkanContext& context, bool resize_deferring);
+        LFS_VIS_API void trimIdle(VulkanContext& context);
 
         // Roll back layout commits and discard unrecorded frame barriers on
         // every GUI frame that may endFrame, including export-locked frames that
@@ -219,7 +223,9 @@ namespace lfs::vis {
         void clearPublished(Channel& channel);
         void publishFromTarget(Channel& channel, const VulkanSceneInteropTarget& target);
         void drainInteropPool(VulkanContext& context, bool force);
-        void releaseSlotTarget(VulkanContext& context, VulkanSceneInteropTarget& target);
+        void trimInteropPoolAged(VulkanContext& context);
+        void trimInteropPoolIdle(VulkanContext& context);
+        void releaseSlotTarget(VulkanContext& context, VulkanSceneInteropTarget& target, bool evict = false);
         void rollbackUnsubmittedLayoutCommits(VulkanContext& context);
         [[nodiscard]] bool sourceOk(const Channel& channel) const;
         [[nodiscard]] static ChannelPolicy policyFor(ChannelId id);

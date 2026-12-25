@@ -289,6 +289,48 @@ namespace lfs::vis {
 
     } // namespace
 
+    std::shared_ptr<lfs::core::Tensor> compositeGTComparisonSkysphere(
+        const std::shared_ptr<lfs::core::Tensor>& rgba,
+        const lfs::core::SkyboxSHSnapshot& skybox,
+        const GTRenderCamera& camera,
+        const glm::ivec2 render_size,
+        const glm::mat3& skybox_world_to_data,
+        const RenderSettings& settings,
+        const bool flip_y) {
+        if (!rgba || !rgba->is_valid() || !isImageWithAlpha(*rgba))
+            return {};
+        const bool is_hwc = rgba->size(2) == 4;
+        const glm::ivec2 size{static_cast<int>(rgba->size(is_hwc ? 1 : 2)),
+                              static_cast<int>(rgba->size(is_hwc ? 0 : 1))};
+        lfs::rendering::EnvironmentCompositeBandParams params{
+            .camera_rotation = camera.rotation,
+            .full_size = size,
+            .equirectangular_view = camera.equirectangular,
+            .exposure = settings.environment_exposure,
+            .rotation_degrees = settings.environment_rotation_degrees,
+            .skybox_world_to_data = skybox_world_to_data,
+        };
+        if (camera.intrinsics) {
+            const glm::vec2 scale = glm::vec2(size) / glm::vec2(glm::max(render_size, glm::ivec2(1)));
+            params.focal_x = camera.intrinsics->focal_x * scale.x;
+            params.focal_y = camera.intrinsics->focal_y * scale.y;
+            params.center_x = camera.intrinsics->center_x * scale.x;
+            params.center_y = camera.intrinsics->center_y * scale.y;
+        } else {
+            const auto [focal_x, focal_y] = lfs::rendering::computePixelFocalLengths(size, settings.focal_length_mm);
+            params.focal_x = focal_x;
+            params.focal_y = focal_y;
+            params.center_x = static_cast<float>(size.x) * 0.5f;
+            params.center_y = static_cast<float>(size.y) * 0.5f;
+        }
+        auto composited = lfs::rendering::compositeSkyboxOverRgbaFloat(skybox, params, *rgba, flip_y);
+        if (!composited) {
+            LOG_WARN("GT comparison skysphere composite failed: {}", composited.error());
+            return {};
+        }
+        return std::make_shared<lfs::core::Tensor>(std::move(*composited));
+    }
+
     std::expected<lfs::core::Tensor, std::string> applyExportPostProcess(
         lfs::core::Tensor image_u8_hwc_cpu,
         SceneManager* const scene_manager,
@@ -352,13 +394,21 @@ namespace lfs::vis {
         }
 
         std::shared_ptr<const lfs::rendering::EnvironmentMap> env_map;
+        const bool use_skybox_env =
+            needs_env && settings.environment_mode == EnvironmentBackgroundMode::Skysphere;
         lfs::rendering::EnvironmentCompositeBandParams env_params;
         if (needs_env) {
-            auto loaded = lfs::rendering::getOrLoadEnvironmentMap(settings.environment_map_path, lfs::core::default_gpu_backend());
-            if (!loaded) {
-                return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+            if (use_skybox_env) {
+                if (!view.skybox_sh) {
+                    return std::unexpected("export learned skybox is unavailable");
+                }
+            } else {
+                auto loaded = lfs::rendering::getOrLoadEnvironmentMap(settings.environment_map_path, lfs::core::default_gpu_backend());
+                if (!loaded) {
+                    return std::unexpected(std::format("export environment map failed: {}", loaded.error()));
+                }
+                env_map = std::move(*loaded);
             }
-            env_map = std::move(*loaded);
             const auto [focal_x, focal_y] =
                 lfs::rendering::computePixelFocalLengths({width, height}, view.focal_length_mm);
             env_params.camera_rotation = view.rotation;
@@ -368,8 +418,10 @@ namespace lfs::vis {
             env_params.center_x = static_cast<float>(width) * 0.5f;
             env_params.center_y = static_cast<float>(height) * 0.5f;
             env_params.equirectangular_view = view.equirectangular_view;
+            env_params.orthographic = view.orthographic;
             env_params.exposure = settings.environment_exposure;
             env_params.rotation_degrees = settings.environment_rotation_degrees;
+            env_params.skybox_world_to_data = view.skybox_world_to_data;
         }
 
         try {
@@ -456,9 +508,13 @@ namespace lfs::vis {
                 lfs::core::Tensor band_u8;
                 if (needs_env) {
                     env_params.y_offset = y0;
-                    if (auto composited = lfs::rendering::compositeEnvironmentBand(
-                            *env_map, env_params, corrected, alpha, band_u8);
-                        !composited) {
+                    const auto composited =
+                        use_skybox_env
+                            ? lfs::rendering::compositeSkyboxBand(
+                                  *view.skybox_sh, env_params, corrected, alpha, band_u8)
+                            : lfs::rendering::compositeEnvironmentBand(
+                                  *env_map, env_params, corrected, alpha, band_u8);
+                    if (!composited) {
                         return std::unexpected(
                             std::format("export environment composite failed: {}", composited.error()));
                     }

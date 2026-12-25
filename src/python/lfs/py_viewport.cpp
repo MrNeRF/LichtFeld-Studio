@@ -5,6 +5,7 @@
 #include "py_viewport.hpp"
 #include "core/logger.hpp"
 #include "python/python_runtime.hpp"
+#include "rendering/render_constants.hpp"
 
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -78,8 +79,13 @@ namespace lfs::python {
         if (has_camera_state_) {
             const float ndc_x = ((sx - viewport_pos_.x) / viewport_size_.x) * 2.0f - 1.0f;
             const float ndc_y = 1.0f - ((sy - viewport_pos_.y) / viewport_size_.y) * 2.0f;
-            const glm::mat4 inv_proj = glm::inverse(proj_matrix_);
             const glm::mat4 inv_view = glm::inverse(view_matrix_);
+            if (lfs::rendering::isOrthographicProjection(proj_matrix_)) {
+                // Parallel projection: every pixel looks along the camera's forward axis.
+                const glm::vec3 forward = glm::normalize(glm::vec3(inv_view * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f)));
+                return {forward.x, forward.y, forward.z};
+            }
+            const glm::mat4 inv_proj = glm::inverse(proj_matrix_);
             const glm::vec4 clip_near(ndc_x, ndc_y, -1.0f, 1.0f);
             glm::vec4 eye = inv_proj * clip_near;
             eye /= eye.w;

@@ -136,6 +136,12 @@ namespace lfs::io::project {
         std::uint64_t bytes_written = 0;
     };
 
+    [[nodiscard]] LFS_IO_API lfs::Result<void>
+    create_splat_project(const std::filesystem::path& source, const std::filesystem::path& destination,
+                         bool replace_existing, bool include_provenance);
+
+    struct TemporalSplatPlayback;
+
     struct LFS_IO_API ProjectSplatScene {
         std::shared_ptr<lfs::core::SplatData> splats;
         std::size_t node_count = 0;
@@ -183,7 +189,8 @@ namespace lfs::io::project {
     [[nodiscard]] LFS_IO_API lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress progress = {},
-                       ProjectOperationCancel cancel = {});
+                       ProjectOperationCancel cancel = {},
+                       const std::filesystem::path& explicit_dataset_path = {});
 
     [[nodiscard]] LFS_IO_API lfs::Result<DatasetReferenceResult>
     set_dataset_reference(const std::filesystem::path& path,
@@ -206,6 +213,9 @@ namespace lfs::io::project {
                            ProjectOperationProgress progress = {},
                            ProjectOperationCancel cancel = {});
 
+    enum class ProjectSplatMotion { Reject,
+                                    Preserve };
+
     // Merge the visible splat nodes of a saved project in project world space:
     // parent visibility and transforms, the SH degree of each published asset,
     // applied enabled crops and removal of each source's noise infill.
@@ -214,7 +224,7 @@ namespace lfs::io::project {
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         bool keep_lod_tree = false,
-                        ProjectOperationCancel cancel = {});
+                        ProjectOperationCancel cancel = {}, ProjectSplatMotion motion = ProjectSplatMotion::Reject);
 
     [[nodiscard]] LFS_IO_API lfs::Result<ProjectExportResult>
     export_project_as(const std::filesystem::path& path,

@@ -171,6 +171,19 @@ TEST_F(FastGSSortBufferTest, StableTileSortMatchesFullDepthKeysAndOriginalIds) {
         ASSERT_EQ(pair.first->numel(), pair.second->numel());
         EXPECT_EQ(std::memcmp(pair.first->data_ptr(), pair.second->data_ptr(), pair.first->numel() * sizeof(float)), 0);
     }
+
+    // Disjoint-lifetime visible sort aliasing stays strictly below the legacy 4-array footprint.
+    fast_lfs::rasterization::set_sort_mode_for_testing(1);
+    auto large_splat = make_splat(131072);
+    large_splat->means().zero_();
+    auto large_res = fast_rasterize_forward(*camera_, *large_splat, bg_, 0, 0, 0, 0, false, {}, false, true);
+    ASSERT_TRUE(large_res) << lfs::format_for_developer(large_res.error());
+    const auto& large_raw = large_res->second.forward_ctx;
+    ASSERT_EQ(large_raw.n_visible, 131072);
+    const auto align256 = [](size_t b) { return (b + 255u) & ~size_t{255u}; };
+    const size_t key_bytes = align256(static_cast<size_t>(large_raw.n_visible) * sizeof(uint));
+    EXPECT_GE(large_raw.visible_sort_scratch_size, 2u * key_bytes);
+    EXPECT_LT(large_raw.visible_sort_scratch_size, 3u * key_bytes);
 }
 
 TEST_F(FastGSSortBufferTest, SortWorkspaceIsExactAndArenaOwned) {
@@ -453,4 +466,128 @@ TEST_F(FastGSThreadLocalCacheTest, SpawnRenderJoinReturnsVram) {
         << " delta_MiB="
         << (static_cast<long long>(used_after) - static_cast<long long>(used_before)) /
                (1024 * 1024);
+}
+
+namespace {
+
+    // Axial order swaps between front face (1, 0, 2) and 30-deg yawed face (0, 1, 2); radial order is (0, 1, 2) in both.
+    constexpr std::array<std::array<float, 3>, 3> kRadialScene{{{-0.3f, 0.0f, 2.0f}, {1.2f, 0.0f, 1.9f}, {0.4f, 0.2f, 2.6f}}};
+    constexpr float kFaceYaw = 0.5235988f;
+
+    std::unique_ptr<SplatData> scene_splat(std::initializer_list<std::array<float, 3>> centres) {
+        auto splat = make_splat(static_cast<int>(centres.size()));
+        std::vector<float> flat;
+        flat.reserve(centres.size() * 3);
+        for (const auto& c : centres)
+            flat.insert(flat.end(), c.begin(), c.end());
+        splat->means().copy_from(Tensor::from_vector(flat, {centres.size(), 3}, Device::CPU));
+        return splat;
+    }
+
+    Camera scene_camera(const CameraModelType model) {
+        return Camera(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 8.f, 8.f, 8.f, 8.f, Tensor(), Tensor(),
+                      model, "photo", "", std::filesystem::path{}, 16, 16, 0);
+    }
+
+    std::shared_ptr<Camera> split_face(const Camera& photo, const float yaw, const int uid) {
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        return photo.make_pinhole_view(
+            UndistortParams{.src_fx = 8, .src_fy = 8, .src_cx = 8, .src_cy = 8, .dst_fx = 8, .dst_fy = 8, .dst_cx = 8, .dst_cy = 8, .src_width = 16, .src_height = 16, .dst_width = 16, .dst_height = 16, .model_type = CameraModelType::FISHEYE, .distortion = {}, .num_distortion = 0, .view = true, .view_rotation = {c, 0, s, 0, 1, 0, -s, 0, c}},
+            uid, "face");
+    }
+
+    struct SortedRender {
+        std::vector<std::uint32_t> ids;
+        std::vector<float> image, alpha, depth;
+    };
+
+    // force_radial: -1 = wrapper default, 0 = raw axial, 1 = raw radial.
+    SortedRender render_sorted(Camera& camera, SplatData& splat, const int force_radial = -1) {
+        auto bg = Tensor::zeros({3}, Device::CUDA);
+        const auto read_back = [](const auto& frame, const cudaStream_t stream, const Tensor& img,
+                                  const Tensor& a, const Tensor& d) {
+            SortedRender out;
+            out.ids.resize(static_cast<size_t>(frame.n_instances));
+            EXPECT_EQ(cudaMemcpyAsync(out.ids.data(), frame.sorted_primitive_indices,
+                                      out.ids.size() * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, stream),
+                      cudaSuccess);
+            EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+            out.image = img.cpu().to_vector();
+            out.alpha = a.cpu().to_vector();
+            out.depth = d.cpu().to_vector();
+            return out;
+        };
+        if (force_radial < 0) {
+            auto result = fast_rasterize_forward(camera, splat, bg);
+            EXPECT_TRUE(result) << lfs::format_for_developer(result.error());
+            if (!result)
+                return {};
+            auto out = read_back(result->second.forward_ctx, result->second.completion_stream, result->first.image, result->first.alpha, result->first.depth);
+            result->second.release_forward_context();
+            return out;
+        }
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        const size_t w = static_cast<size_t>(camera.image_width()), h = static_cast<size_t>(camera.image_height());
+        auto image = Tensor::zeros({3, h, w}, Device::CUDA), alpha = Tensor::zeros({1, h, w}, Device::CUDA),
+             depth = Tensor::zeros({1, h, w}, Device::CUDA);
+        const auto raw = fast_lfs::rasterization::forward_raw(
+            splat.means().ptr<float>(), splat.scaling_raw().ptr<float>(), splat.rotation_raw().ptr<float>(),
+            splat.opacity_raw().ptr<float>(), splat.sh0().ptr<float>(), splat.shN().ptr<float>(),
+            camera.world_view_transform_ptr(), camera.cam_position_ptr(), image.ptr<float>(), alpha.ptr<float>(),
+            depth.ptr<float>(), nullptr, bg.ptr<float>(), nullptr, static_cast<int>(splat.size()), 1, 1,
+            static_cast<int>(w), static_cast<int>(h), fx, fy, cx, cy, 0.01f, 1e10f, false, splat.means().stream(),
+            nullptr, 0, 0, nullptr, 1.0f, false, force_radial != 0);
+        EXPECT_TRUE(raw.success);
+        auto out = read_back(raw, raw.stream, image, alpha, depth);
+        fast_lfs::rasterization::release_forward_context(raw, raw.stream);
+        return out;
+    }
+
+} // namespace
+
+TEST_F(FastGSSortBufferTest, OrdinaryPinholeKeepsAxialSortBitIdentical) {
+    auto splat = scene_splat({kRadialScene[0], kRadialScene[1], kRadialScene[2]});
+    auto camera = scene_camera(CameraModelType::PINHOLE);
+    const auto wrapped = render_sorted(camera, *splat);
+    const auto axial = render_sorted(camera, *splat, 0);
+    EXPECT_EQ(wrapped.ids, (std::vector<std::uint32_t>{1, 0, 2}));
+    EXPECT_EQ(wrapped.ids, axial.ids);
+    for (const auto& [a, b] : {std::pair{&wrapped.image, &axial.image},
+                               std::pair{&wrapped.alpha, &axial.alpha},
+                               std::pair{&wrapped.depth, &axial.depth}}) {
+        ASSERT_EQ(a->size(), b->size());
+        EXPECT_EQ(std::memcmp(a->data(), b->data(), a->size() * sizeof(float)), 0);
+    }
+    EXPECT_EQ(render_sorted(camera, *splat, 1).ids, (std::vector<std::uint32_t>{0, 1, 2}));
+}
+
+TEST_F(FastGSSortBufferTest, SplitFacesUseRadialSortWithAxialRenderedDepth) {
+    struct RestoreMode {
+        int mode = fast_lfs::rasterization::sort_mode_for_testing();
+        ~RestoreMode() { fast_lfs::rasterization::set_sort_mode_for_testing(mode); }
+    } restore;
+    auto splat = scene_splat({kRadialScene[0], kRadialScene[1], kRadialScene[2]});
+    const auto photo = scene_camera(CameraModelType::FISHEYE);
+    const auto front = split_face(photo, 0.f, 10);
+    const auto turned = split_face(photo, kFaceYaw, 11);
+    ASSERT_TRUE(front->is_undistort_prepared() && is_view(front->undistort_params()));
+    EXPECT_EQ(render_sorted(*front, *splat, 0).ids, (std::vector<std::uint32_t>{1, 0, 2}));
+    EXPECT_EQ(render_sorted(*turned, *splat, 0).ids, (std::vector<std::uint32_t>{0, 1, 2}));
+    for (const int mode : {0, 1}) {
+        fast_lfs::rasterization::set_sort_mode_for_testing(mode);
+        EXPECT_EQ(render_sorted(*front, *splat).ids, (std::vector<std::uint32_t>{0, 1, 2})) << "mode " << mode;
+        EXPECT_EQ(render_sorted(*turned, *splat).ids, (std::vector<std::uint32_t>{0, 1, 2})) << "mode " << mode;
+    }
+
+    const auto& centre = kRadialScene[1];
+    auto single = scene_splat({centre});
+    const auto out = render_sorted(*turned, *single);
+    ASSERT_EQ(out.ids, (std::vector<std::uint32_t>{0}));
+    const float face_z = centre[0] * std::sin(kFaceYaw) + centre[2] * std::cos(kFaceYaw);
+    const float radial2 = centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2];
+    const size_t pixel = 8 * 16 + 8;
+    ASSERT_GT(out.alpha[pixel], 0.1f);
+    const float depth = out.depth[pixel] / out.alpha[pixel];
+    EXPECT_NEAR(depth, face_z, 1e-4f * face_z);
+    EXPECT_GT(std::abs(depth - radial2), 1.f);
 }

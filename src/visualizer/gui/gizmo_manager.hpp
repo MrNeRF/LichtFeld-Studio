@@ -92,9 +92,14 @@ namespace lfs::vis {
             LFS_VIS_API void setCropToolOperation(const std::string& operation);
             [[nodiscard]] LFS_VIS_API bool ensureCropToolStateForRestore();
             [[nodiscard]] LFS_VIS_API std::string cropToolOperation() const;
+            // Applies the active Crop; on a point-cloud ROI it commits the edit and leaves the tool.
             LFS_VIS_API void applyActiveCropTool();
             LFS_VIS_API void deleteActiveCropToolVolume();
             [[nodiscard]] ViewId viewportGizmoDragView() const { return viewport_gizmo_dragging_ ? viewport_gizmo_view_ : kNoView; }
+            // Enters builtin.cropbox, builtin.roi or builtin.crop on the selected splat or point cloud and
+            // selects that role's volume, creating a box when there is none. False when no volume is edited.
+            LFS_VIS_API bool activateCropTool(const std::string& tool_id);
+            [[nodiscard]] core::NodeId cropToolVolumeNodeId() const { return crop_tool_volume_node_id_; }
             // Polygon button: edit the selected splat's or point cloud's polygon, or start drawing one.
             LFS_VIS_API void activateCropPolygonTool();
             // Fit or reset the selected crop polygon, or the selected splat's or point cloud's.
@@ -108,6 +113,7 @@ namespace lfs::vis {
             // The view whose axis widget is pressed or dragged, and the pressed marker (-1 for the sphere).
             struct ViewportGizmoPress {
                 ViewId view = kNoView;
+                SplitViewPanelId panel = SplitViewPanelId::Left;
                 int axis = -1;
             };
             [[nodiscard]] std::optional<ViewportGizmoPress> viewportGizmoPress() const;
@@ -131,6 +137,7 @@ namespace lfs::vis {
             struct ToolStateStamp {
                 bool valid = false;
                 bool ui_hidden = false;
+                bool model_alignment = false;
                 bool gt_compare = false;
                 bool has_scene_manager = false;
                 bool has_selected_node = false;
@@ -149,6 +156,7 @@ namespace lfs::vis {
             VisualizerImpl* viewer_;
             void beginViewportGizmoOrbit(::Viewport& viewport, const glm::vec2& mouse, float time);
             void orbitViewportGizmo(::Viewport& viewport, float time);
+            void publishViewportGizmoCameraMove(const ::Viewport& viewport);
             void releaseViewportGizmoPointer();
             [[nodiscard]] std::optional<core::NodeId> selectedCropVolumeNodeId(core::NodeId target_id) const;
             [[nodiscard]] bool ensureCropVolumeForCurrentSelection();
@@ -194,6 +202,7 @@ namespace lfs::vis {
             bool crop_tool_initialized_ = false;
             core::NodeId crop_tool_target_node_id_ = core::NULL_NODE;
             core::NodeId crop_tool_volume_node_id_ = core::NULL_NODE;
+            core::NodeType crop_tool_volume_type_ = core::NodeType::CROPBOX;
             bool crop_tool_drag_active_ = false;
             bool crop_tool_drag_changed_ = false;
             glm::vec3 crop_tool_box_min_before_drag_{-0.5f};
@@ -238,6 +247,7 @@ namespace lfs::vis {
             glm::vec2 viewport_gizmo_drag_pos_{0.0f};
             std::uint64_t viewport_gizmo_epoch_ = 0;
             ViewId viewport_gizmo_view_ = kNoView;
+            SplitViewPanelId viewport_gizmo_panel_ = SplitViewPanelId::Left;
             ViewId transform_gizmo_view_ = kNoView;
             glm::dvec2 gizmo_drag_start_cursor_{0.0, 0.0};
             glm::vec3 viewport_gizmo_camera_position_before_drag_{0.0f};
@@ -296,6 +306,8 @@ namespace lfs::vis {
             void previewCropPolygonOutline(const std::vector<glm::vec2>& vertices, const glm::mat4& polygon_to_world);
             bool commitCropPolygonOutline(std::vector<glm::vec2> vertices);
             [[nodiscard]] bool isCropToolActive() const;
+            void showRoiEllipsoidUnsupported();
+            void followSelectedCropRole(const std::string& gizmo_type);
             [[nodiscard]] bool isSelectionVolumeMode() const;
             [[nodiscard]] bool isVolumeGizmoToolActive() const;
             [[nodiscard]] std::optional<core::NodeId> selectedCropTargetNodeId() const;

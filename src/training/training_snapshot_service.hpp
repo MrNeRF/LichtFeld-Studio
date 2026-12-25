@@ -8,6 +8,7 @@
 
 #include "core/error.hpp"
 #include "core/parameters.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "core/tensor_execution.hpp"
 #include "core/uuid.hpp"
 
@@ -30,6 +31,7 @@ namespace lfs::training {
     class POPSpaController;
     class AdamOptimizer;
     class CalibrationCorrection;
+    class BackgroundSH;
 
     struct TrainingSnapshotServiceConfig {
 #if defined(__APPLE__)
@@ -39,9 +41,9 @@ namespace lfs::training {
         std::size_t band_bytes = 16ull * 1024 * 1024;
 #else
         std::size_t ring_slots = 4;
-        std::size_t band_bytes = 64ull * 1024 * 1024;
+        std::size_t band_bytes = 32ull * 1024 * 1024;
 #endif
-        std::size_t calibration_bytes = 32ull * 1024 * 1024;
+        std::size_t calibration_bytes = 8ull * 1024 * 1024;
         int calibration_iterations = 4;
     };
 
@@ -129,6 +131,8 @@ namespace lfs::training {
         const POPSpaController* popspa_controller = nullptr;
         const AdamOptimizer* popspa_optimizer = nullptr;
         const CalibrationCorrection* calibration_correction = nullptr;
+        const BackgroundSH* skybox = nullptr;
+        std::optional<core::TemporalSplatTimeRange> capture_range;
         std::span<const lfs::core::TensorExecutionTarget> mutating_queues;
         // Runs inside the measured safe-point clock after all mutation streams
         // are quiescent. The callback may only copy detached value state and

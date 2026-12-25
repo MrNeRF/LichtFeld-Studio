@@ -1,0 +1,99 @@
+/* Capture stage rail: palette-dependent roles using LichtFeld theme tokens. */
+.cs-rail-title { color: @{text}; }
+.cs-rail-flow, .cs-card-subline, .cs-device-serial, .cs-drop-hint, .cs-section-label, .cs-shelf-meta,
+.cs-pill-k, .cs-note, .cs-k, .cs-step-v, .cs-slam-msg, .cs-engine, .cs-result-dim { color: @{text_dim}; }
+
+.cs-dataset-export-ring > progress, .cs-dataset-export-ring > progress fill { image-color: @{text_dim}; background-color: transparent; border-width: 0; decorator: none; }
+
+.cs-card { background-color: @{surface}; border-color: @{border}; border-radius: @{radius.surface}dp; }
+.cs-card.is-open { border-color: @{primary}; background-color: @{blend(surface,primary,0.05)}; }
+.cs-card-head:hover { background-color: @{alpha(surface_bright,0.55)}; }
+.cs-card-title { color: @{text}; }
+.cs-num { color: @{text_dim}; border-color: @{border}; border-radius: @{radius.round}dp; }
+.cs-card.is-open .cs-num { color: @{text}; background-color: @{primary}; border-color: @{primary}; }
+.cs-card.is-done .cs-num { color: @{success}; border-color: @{success}; }
+.cs-card.is-open.is-done .cs-num { color: @{text}; background-color: @{primary}; border-color: @{primary}; }
+
+.cs-card.is-locked .cs-card-head:hover { background-color: transparent; }
+.cs-card.is-locked .cs-card-title, .cs-card.is-locked .cs-card-subline,
+.cs-card.is-locked .cs-num { color: @{alpha(text_dim,0.55)}; }
+.cs-card.is-locked .cs-num { border-color: @{border}; }
+.cs-dot { border-radius: @{radius.round}dp; border-color: @{border}; }
+.cs-dot.dot-ready { background-color: transparent; border-color: @{border}; }
+.cs-card.is-open .cs-dot { background-color: @{primary}; border-color: @{primary}; }
+.cs-card.is-open .cs-dot.dot-done { background-color: @{success}; border-color: @{success}; }
+.cs-dot.dot-busy { background-color: @{primary}; border-color: @{primary}; }
+.cs-dot.dot-done { background-color: @{success}; border-color: @{success}; }
+.cs-dot.dot-error { background-color: @{error}; border-color: @{error}; }
+
+.cs-drop { border-color: @{border}; border-radius: @{radius.surface}dp; background-color: @{alpha(background,0.6)}; }
+.cs-drop-title { color: @{text}; }
+.cs-shelf-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
+.cs-shelf-row:hover { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-clip-row { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
+.cs-clip-row:hover, .cs-clip-row.is-active { border-color: @{primary}; background-color: @{blend(surface,primary,0.12)}; }
+.cs-clip-idx { color: @{text_dim}; border-color: @{border}; border-radius: @{radius.round}dp; }
+.cs-clip-name { color: @{text}; }
+.cs-clip-meta { color: @{text_dim}; }
+.cs-shelf-thumb, .cs-device-thumb { border-radius: @{radius.control}dp; border-color: @{border}; }
+.cs-shelf-name, .cs-device-name, .cs-facts, .cs-device-product { color: @{text}; }
+
+.cs-pill { border-radius: @{radius.round}dp; color: @{text}; }
+.cs-pill.pill-ok { border-color: @{success}; background-color: @{alpha(success,0.10)}; }
+.cs-pill.pill-ok .cs-pill-k { color: @{success}; }
+.cs-pill.pill-wait { border-color: @{border}; background-color: @{alpha(surface_bright,0.4)}; color: @{text_dim}; }
+.cs-pill.pill-neutral { border-color: @{primary}; background-color: @{alpha(info,0.08)}; }
+.cs-pill.pill-neutral .cs-pill-k { color: @{info}; }
+.cs-pill.pill-dim { border-color: @{border}; color: @{text_dim}; }
+.cs-pill.pill-warn { border-color: @{warning}; background-color: @{alpha(warning,0.10)}; color: @{warning}; }
+
+.cs-kv { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
+.cs-v { color: @{text}; }
+.cs-v-accent { color: @{primary}; }
+.cs-suggest { border-color: @{warning}; border-radius: @{radius.control}dp; background-color: @{alpha(warning,0.08)}; }
+.cs-suggest-icon, .cs-suggest-text { color: @{warning}; }
+.cs-seg { border-color: @{border}; border-radius: @{radius.control}dp; }
+.cs-seg-item { color: @{text_dim}; }
+.cs-seg-item:hover { background-color: @{alpha(surface_bright,0.6)}; }
+.cs-seg-item.is-on { color: @{text}; background-color: @{alpha(primary,0.22)}; }
+.cs-seg-item + .cs-seg-item { border-left-color: @{border}; }
+.cs-truth { color: @{text_dim}; border-left-color: @{primary}; }
+.cs-hint { color: @{warning}; }
+
+.cs-chip { border-radius: @{radius.round}dp; border-color: @{border}; color: @{text_dim}; }
+.cs-chip:hover { border-color: @{primary}; }
+.cs-chip.is-on { color: @{text}; border-color: @{error}; background-color: @{alpha(error,0.16)}; }
+.cs-visuals .cs-chip.is-on { color: @{text}; border-color: @{primary}; background-color: @{alpha(primary,0.18)}; }
+.cs-chip.is-fixed { border-color: @{border}; background-color: @{alpha(text_dim,0.12)}; }
+.cs-chip.is-disabled { color: @{alpha(text_dim,0.45)}; border-color: @{border}; background-color: transparent; }
+.cs-readout { color: @{text}; }
+.cs-sam { color: @{text_dim}; }
+.cs-sam.sam-busy { color: @{warning}; }
+.cs-sam.sam-ready { color: @{success}; }
+
+.cs-steps { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
+.cs-step-name { color: @{text_dim}; }
+.cs-step-dot { border-radius: @{radius.round}dp; border-color: @{border}; }
+.cs-step.step-on .cs-step-name { color: @{text}; }
+.cs-step.step-on .cs-step-dot { background-color: @{primary}; border-color: @{primary}; }
+.cs-step.step-done .cs-step-name { color: @{text}; }
+.cs-step.step-done .cs-step-dot { background-color: @{success}; border-color: @{success}; }
+.cs-step.step-on .cs-step-v { color: @{primary}; }
+.cs-result { color: @{text}; }
+.cs-error { color: @{error}; border-color: @{error}; border-radius: @{radius.control}dp; background-color: @{alpha(error,0.08)}; }
+
+.cs-clip-rm { color: @{error}; background-color: transparent; border-width: 0; }
+.cs-clip-rm:hover { background-color: @{alpha(error,0.12)}; }
+
+.cs-cam-mask-group { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.5)}; }
+.cs-cam-mask-label { color: @{text}; }
+.cs-cam-mask-name { color: @{text_dim}; }
+.cs-cam-mask-rm { color: @{error}; background-color: transparent; border-width: 0; }
+.cs-cam-mask-rm:hover { background-color: @{alpha(error,0.12)}; }
+.cs-cam-mask-rm[disabled]:hover, .cs-cam-mask-rm:disabled:hover,
+.cs-cam-mask-add[disabled]:hover, .cs-cam-mask-add:disabled:hover { background-color: transparent; }
+
+.cs-source-action.is-on, .cs-layout-option.is-on, .cs-rail-timeline-btn.is-on { border-color: @{primary}; background-color: @{alpha(primary,0.22)}; }
+
+.cs-clip-row.is-dragged { border-color: @{primary}; background-color: @{blend(surface,primary,0.22)}; }
+.cs-clip-grip:focus-visible, .cs-clip-grip.has-restored-focus:focus { background-color: @{alpha(primary,0.35)}; }

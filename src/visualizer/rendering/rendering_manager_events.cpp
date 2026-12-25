@@ -17,13 +17,13 @@
 #include "visualizer/app_store.hpp"
 #include "window/window_manager.hpp"
 #include <algorithm>
+#include <utility>
 
 namespace lfs::vis {
 
     using namespace lfs::core::events;
 
     namespace {
-
         void cancelDepthWindowDragBeforeSplitModeChange(const SplitViewMode current_mode,
                                                         const SplitViewMode target_mode) {
             if (current_mode == target_mode) {
@@ -99,7 +99,7 @@ namespace lfs::vis {
         event_handlers_.subscribe<state::SceneChanged>(
             [this](const auto& event) { handleSceneChanged(event.mutation_flags); });
         event_handlers_.subscribe<state::SceneCleared>([this](const auto&) { handleSceneCleared(); });
-        event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handlePLYVisibilityChanged(); });
+        event_handlers_.subscribe<cmd::SetPLYVisibility>([this](const auto&) { handleNodeVisibilityChanged(); });
         event_handlers_.subscribe<state::PLYAdded>([this](const auto&) { handlePLYAdded(); });
         event_handlers_.subscribe<state::PLYRemoved>([this](const auto&) { handlePLYRemoved(); });
         event_handlers_.subscribe<ui::CropBoxChanged>(
@@ -110,10 +110,56 @@ namespace lfs::vis {
             [this](const auto& event) { handlePointCloudModeChanged(event); });
     }
 
+    SplitViewService::ModeChangeResult RenderingManager::changeSplitMode(
+        const ViewId view, const std::optional<SplitViewMode> target_mode, const SplitModeChange& change) {
+        SplitViewService::ModeChangeResult result;
+        if (!view_source_.viewSettings(view))
+            return result;
+        auto& state = viewState(view);
+        {
+            // Hold across cancellation and mode change to exclude drag release sequences.
+            // Acquire transition before settings/history locks; release settings before
+            // pushing history.
+            const auto transition_lock = acquireDepthWindowTransitionLock(view);
+            const auto before = trySettingsForView(view);
+            if (!before)
+                return result;
+            if (target_mode)
+                cancelDepthWindowDragBeforeSplitModeChange(before->split_view_mode, *target_mode);
+
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            const auto current = view_source_.viewSettings(view);
+            if (!current)
+                return result;
+            RenderSettings settings(settings_, *current);
+            result = change(state.split_view_service_, settings);
+            if (settings.view() != *current)
+                view_source_.editViewSettings(view, [&](ViewSettings& target) { target = settings.view(); });
+            applyDepthWindowModeTransitionLocked(current->split_view_mode, settings.split_view_mode, view);
+        }
+        if (!result.mode_changed && !result.render_settings_changed)
+            return result;
+
+        const auto involves = [&result](const SplitViewMode mode) {
+            return result.previous_mode == mode || result.current_mode == mode;
+        };
+        DirtyMask dirty = DirtyFlag::SPLIT_VIEW | DirtyFlag::OVERLAY;
+        if (involves(SplitViewMode::GTComparison))
+            dirty |= DirtyFlag::SPLATS;
+        if (involves(SplitViewMode::IndependentDual))
+            dirty |= DirtyFlag::CAMERA;
+        markViewDirty(view, dirty, FrameReason::SettingsChange);
+        applySplitModeChange(state, result);
+        return result;
+    }
+
     void RenderingManager::handleToggleSplitView() {
-        if (!isPLYComparisonActive()) {
+        const ViewId view = activeViewId();
+        if (independentPanelOverrides(view))
+            return;
+        if (!isNodeComparisonActive()) {
             const auto* const scene_manager = services().sceneOrNull();
-            if (!scene_manager || plyComparisonNodes(scene_manager->getScene()).size() < 2) {
+            if (!scene_manager || nodeComparisonNodes(scene_manager->getScene()).size() < 2) {
                 lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
                     .error = lfs::make_error({
                         .code = lfs::ErrorCode::FailedPrecondition,
@@ -130,59 +176,28 @@ namespace lfs::vis {
             }
         }
 
-        // Hold across cancellation and mode change to exclude drag release sequences.
-        // Acquire transition before settings/history locks; release settings before
-        // pushing history.
-        const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-        const SplitViewMode current_mode = getSettings().split_view_mode;
-        cancelDepthWindowDragBeforeSplitModeChange(
-            current_mode, toggledSplitViewTarget(current_mode, SplitViewMode::PLYComparison));
-
-        SplitViewService::ModeChangeResult result;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex_);
-            auto settings = activeSettingsLocked();
-            const SplitViewMode previous_mode = settings.split_view_mode;
-            result =
-                this->state().split_view_service_.toggleMode(settings, SplitViewMode::PLYComparison);
-            applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-            markViewDirty(view_source_.activeView(), DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SettingsChange);
-
-            storeActiveSettingsLocked(settings);
-        }
-        applySplitModeChange(result);
-        LOG_INFO("Split view: {}", result.current_mode == SplitViewMode::PLYComparison ? "PLY comparison mode" : "disabled");
+        const auto result = changeSplitMode(
+            view, toggledSplitViewTarget(getSplitViewMode(), SplitViewMode::NodeComparison),
+            [](SplitViewService& service, RenderSettings& settings) {
+                return service.toggleMode(settings, SplitViewMode::NodeComparison);
+            });
+        LOG_INFO("Split view: {}", result.current_mode == SplitViewMode::NodeComparison ? "node comparison mode" : "disabled");
     }
 
     void RenderingManager::handleToggleGTComparison() {
+        const ViewId view = activeViewId();
+        if (independentPanelOverrides(view))
+            return;
         if (!isGTComparisonActive() && !hasGTComparisonAvailable()) {
             LOG_WARN("GT comparison requires a loaded dataset with source images");
             return;
         }
 
-        // Hold across cancellation and mode change to exclude drag release sequences.
-        // Acquire transition before settings/history locks; release settings before
-        // pushing history.
-        const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-        const SplitViewMode current_mode = getSettings().split_view_mode;
-        cancelDepthWindowDragBeforeSplitModeChange(
-            current_mode, toggledSplitViewTarget(current_mode, SplitViewMode::GTComparison));
-
-        SplitViewService::ModeChangeResult result;
-
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex_);
-            auto settings = activeSettingsLocked();
-            const SplitViewMode previous_mode = settings.split_view_mode;
-            result =
-                this->state().split_view_service_.toggleMode(settings, SplitViewMode::GTComparison);
-            applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-            markViewDirty(view_source_.activeView(), DirtyFlag::SPLIT_VIEW | DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
-
-            storeActiveSettingsLocked(settings);
-        }
-
-        applySplitModeChange(result);
+        const auto result = changeSplitMode(
+            view, toggledSplitViewTarget(getSplitViewMode(), SplitViewMode::GTComparison),
+            [](SplitViewService& service, RenderSettings& settings) {
+                return service.toggleMode(settings, SplitViewMode::GTComparison);
+            });
         if (splitViewUsesGTComparison(result.current_mode)) {
             // "selection.depth_window_drag" == to_string(BuiltinOp::DepthWindowDrag)
             if (op::operators().activeModalId() == "selection.depth_window_drag") {
@@ -199,9 +214,34 @@ namespace lfs::vis {
             // cancellation and the new epoch handle racing drags; the transition
             // handles their backups.
         }
-        if (!splitViewUsesGTComparison(result.current_mode)) {
+    }
+
+    void RenderingManager::restoreSplitViewMode(
+        const SplitViewMode mode,
+        Viewport& primary_viewport,
+        const std::optional<float> position,
+        const std::optional<size_t> offset,
+        const std::optional<std::optional<int32_t>> left_node_id,
+        const std::optional<std::optional<int32_t>> right_node_id,
+        const ViewId view) {
+        (void)changeSplitMode(
+            view == kNoView ? activeViewId() : view, mode,
+            [&](SplitViewService& service, RenderSettings& settings) {
+                auto result = service.setMode(settings, mode, &primary_viewport);
+                // Entering or leaving a node comparison resets these.
+                if (position)
+                    settings.split_position = std::clamp(*position, 0.0f, 1.0f);
+                if (offset)
+                    settings.split_view_offset = *offset;
+                if (left_node_id)
+                    settings.split_view_left_node_id = *left_node_id;
+                if (right_node_id)
+                    settings.split_view_right_node_id = *right_node_id;
+                result.render_settings_changed = true;
+                return result;
+            });
+        if (mode != SplitViewMode::GTComparison)
             invalidateCameraMetricsRequests(true);
-        }
     }
 
     void RenderingManager::handleGoToCamView(const int cam_id) {
@@ -305,139 +345,94 @@ namespace lfs::vis {
     }
 
     void RenderingManager::handleSceneLoaded() {
-        // Hold across cancellation and mode change to exclude drag release sequences.
-        // Acquire transition before settings/history locks; release settings before
-        // pushing history.
-        const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-        const SplitViewMode current_mode = getSettings().split_view_mode;
-        const SplitViewMode target_mode =
-            splitViewUsesGTComparison(current_mode) ? SplitViewMode::Disabled : current_mode;
-        cancelDepthWindowDragBeforeSplitModeChange(current_mode, target_mode);
-
         LOG_DEBUG("Scene loaded, marking render dirty");
         markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
+        invalidateGTComparisonImageCache(state());
         invalidateCameraMetricsRequests(true);
         camera_interaction_service_.clearCurrentCamera();
         camera_interaction_service_.clearHoveredCamera();
 
-        SplitViewService::ModeChangeResult result;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex_);
-            auto settings = activeSettingsLocked();
-            const SplitViewMode previous_mode = settings.split_view_mode;
-            result = this->state().split_view_service_.handleSceneLoaded(settings);
-            applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-
-            storeActiveSettingsLocked(settings);
-        }
-        applySplitModeChange(result);
-        if (splitViewUsesGTComparison(result.previous_mode) && !splitViewUsesGTComparison(result.current_mode)) {
-            LOG_INFO("Scene loaded, disabling GT comparison (camera selection reset)");
+        for (const auto id : knownViews()) {
+            const auto settings = trySettingsForView(id);
+            if (!settings)
+                continue;
+            const auto result = changeSplitMode(
+                id, splitViewUsesGTComparison(settings->split_view_mode) ? SplitViewMode::Disabled : settings->split_view_mode,
+                [](SplitViewService& service, RenderSettings& target) { return service.handleSceneLoaded(target); });
+            if (splitViewUsesGTComparison(result.previous_mode) && !splitViewUsesGTComparison(result.current_mode)) {
+                LOG_INFO("Scene loaded, disabling GT comparison (camera selection reset)");
+            }
         }
         dropViewStates();
+    }
+
+    void RenderingManager::disableSelectionIsolation() {
+        {
+            std::lock_guard lock(settings_mutex_);
+            if (!std::exchange(settings_.isolate_selected_gaussians, false))
+                return;
+        }
+        clearSelectionIsolationView();
+        auto& generation = app_store().render_settings_generation;
+        generation.set(generation.get() + 1);
     }
 
     void RenderingManager::handleSceneChanged(const uint32_t mutation_flags) {
         auto dirty = dirtyMaskForSceneMutations(mutation_flags);
         using Mutation = lfs::core::Scene::MutationType;
+        // Group clearing and selection resets both publish a scene mutation.
+        if (hasSceneMutation(mutation_flags, Mutation::SELECTION_CHANGED) && selectionIsolationEnabled()) {
+            if (const auto* manager = services().sceneOrNull(); manager && !manager->getScene().hasSelection())
+                disableSelectionIsolation();
+        }
         if (hasSceneMutation(mutation_flags, Mutation::VISIBILITY_CHANGED) ||
-            hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED)) {
-            // Hold across cancellation and mode change to exclude drag release sequences.
-            // Acquire transition before settings/history locks; release settings before
-            // pushing history.
-            const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-            const SplitViewMode current_mode = getSettings().split_view_mode;
-            if (splitViewUsesPLYComparison(current_mode)) {
-                if (auto* const scene_manager = services().sceneOrNull()) {
-                    if (plyComparisonNodes(scene_manager->getScene()).size() < 2) {
-                        cancelDepthWindowDragBeforeSplitModeChange(
-                            current_mode, SplitViewMode::Disabled);
-                    }
-                }
-            }
-
-            SplitViewService::ModeChangeResult result;
-            {
-                std::lock_guard<std::mutex> lock(settings_mutex_);
-                auto settings = activeSettingsLocked();
-                const SplitViewMode previous_mode = settings.split_view_mode;
-                result = this->state().split_view_service_.handleVisiblePLYsChanged(settings, services().sceneOrNull());
-                applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-                storeActiveSettingsLocked(settings);
-            }
-            applySplitModeChange(result);
-            if (result.mode_changed) {
-                dirty |= DirtyFlag::SPLIT_VIEW;
-            }
+            hasSceneMutation(mutation_flags, Mutation::NODE_REPARENTED) ||
+            hasSceneMutation(mutation_flags, Mutation::NODE_REMOVED)) {
+            updateNodeComparisons();
         }
         markDirty(dirty, lfs::vis::FrameReason::SceneChange);
     }
 
-    void RenderingManager::handleSceneCleared() {
-        // Hold across cancellation and mode change to exclude drag release sequences.
-        // Acquire transition before settings/history locks; release settings before
-        // pushing history.
-        const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-        const SplitViewMode current_mode = getSettings().split_view_mode;
-        cancelDepthWindowDragBeforeSplitModeChange(current_mode, SplitViewMode::Disabled);
+    bool RenderingManager::updateNodeComparisons() {
+        bool mode_changed = false;
+        for (const auto id : knownViews()) {
+            mode_changed |= changeSplitMode(id, std::nullopt, [](SplitViewService& service, RenderSettings& settings) {
+                                return service.handleComparableNodesChanged(settings, services().sceneOrNull());
+                            }).mode_changed;
+        }
+        return mode_changed;
+    }
 
+    void RenderingManager::handleSceneCleared() {
+        disableSelectionIsolation();
+        (void)state(); // the active view counts even before its first frame
+        const auto views = knownViews();
         releaseSceneRenderResources();
         invalidateCameraMetricsRequests(true);
-        SplitViewService::ModeChangeResult result;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex_);
-            auto settings = activeSettingsLocked();
-            const SplitViewMode previous_mode = settings.split_view_mode;
-            result = this->state().split_view_service_.handleSceneCleared(settings);
-            applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-
-            storeActiveSettingsLocked(settings);
+        clearLearnedSkybox();
+        for (const auto id : views) {
+            (void)changeSplitMode(id, SplitViewMode::Disabled, [](SplitViewService& service, RenderSettings& settings) {
+                return service.handleSceneCleared(settings);
+            });
         }
         camera_interaction_service_.clearCurrentCamera();
         camera_interaction_service_.clearHoveredCamera();
-        applySplitModeChange(result);
         markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
     }
 
-    void RenderingManager::handlePLYVisibilityChanged() {
+    void RenderingManager::handleNodeVisibilityChanged() {
         markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
     }
 
     void RenderingManager::handlePLYAdded() {
-        LOG_DEBUG("PLY added, marking render dirty");
+        LOG_DEBUG("Node added, marking render dirty");
         markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY, lfs::vis::FrameReason::SceneChange);
     }
 
     void RenderingManager::handlePLYRemoved() {
-        // Hold across cancellation and mode change to exclude drag release sequences.
-        // Acquire transition before settings/history locks; release settings before
-        // pushing history.
-        const auto transition_lock = acquireDepthWindowTransitionLock(view_source_.activeView());
-        const SplitViewMode current_mode = getSettings().split_view_mode;
-        if (splitViewUsesPLYComparison(current_mode)) {
-            if (auto* const scene_manager = services().sceneOrNull()) {
-                if (plyComparisonNodes(scene_manager->getScene()).size() < 2) {
-                    cancelDepthWindowDragBeforeSplitModeChange(
-                        current_mode, SplitViewMode::Disabled);
-                }
-            }
-        }
-
-        SplitViewService::ModeChangeResult result;
-        {
-            std::lock_guard<std::mutex> lock(settings_mutex_);
-            auto settings = activeSettingsLocked();
-            const SplitViewMode previous_mode = settings.split_view_mode;
-            result = this->state().split_view_service_.handleVisiblePLYsChanged(settings,
-                                                                                services().sceneOrNull());
-            applyDepthWindowModeTransitionLocked(previous_mode, result.current_mode);
-            markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY | DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SceneChange);
-
-            storeActiveSettingsLocked(settings);
-        }
-        applySplitModeChange(result);
-        if (result.mode_changed) {
-            LOG_DEBUG("PLY removed, disabling split view (not enough PLYs)");
+        markDirty(DirtyFlag::SPLATS | DirtyFlag::MESH | DirtyFlag::OVERLAY | DirtyFlag::SPLIT_VIEW, lfs::vis::FrameReason::SceneChange);
+        if (updateNodeComparisons()) {
+            LOG_DEBUG("Comparable node removed, disabling split view (not enough comparable nodes)");
         }
     }
 

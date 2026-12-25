@@ -177,7 +177,7 @@ namespace lfs::core {
         }
         p.view = true;
         const double reach = fisheye_reach(p, lens_limit);
-        if (reach < kFisheyeViewThresholdDegrees * degree)
+        if (reach + 1.e-7 < kFisheyeViewThresholdDegrees * degree)
             return result;
 
         const double focal = std::max(p.src_fx, p.src_fy);
@@ -186,44 +186,77 @@ namespace lfs::core {
         p.dst_cx = p.dst_cy = p.dst_width * 0.5f;
         result.push_back({p, "_f"});
 
-        constexpr double tilt = 60 * degree;
-        const double across = std::tan(51 * degree);
-        double beta = std::min(93 * degree, reach - degree);
-        // A hemisphere needs the far edge on the horizon even when there is no outward margin.
-        if (reach >= std::numbers::pi / 2)
-            beta = std::max(beta, std::numbers::pi / 2);
-        double outer = std::tan(beta - tilt);
-        // Below the horizon the far corners lie farther off-axis than the edge midpoint.
-        if (reach < std::numbers::pi / 2) {
-            double lo = 0, hi = outer;
-            for (int i = 0; i < 32; ++i) {
-                const double u = (lo + hi) / 2;
-                const double z = std::cos(tilt) - u * std::sin(tilt);
-                if (z >= std::cos(reach) * std::sqrt(1 + u * u + across * across))
-                    lo = u;
-                else
-                    hi = u;
-            }
-            outer = lo;
+        // Bound the angular reach of the entire rectangle, including its corners.
+        // The tangential and prism terms may pull a ray inside the sensor.
+        const double radius = std::hypot(std::max(p.src_cx, p.src_width - p.src_cx) / p.src_fx,
+                                         std::max(p.src_cy, p.src_height - p.src_cy) / p.src_fy);
+        const auto* k = p.distortion;
+        const double r2 = double(lens_limit) * lens_limit;
+        const double shift = r2 * (3 * std::hypot(k[4], k[5]) + std::hypot(k[6], k[8]) + r2 * std::hypot(k[7], k[9]));
+        double lo = 0, hi = lens_limit;
+        for (int i = 0; i < 32; ++i) {
+            const double mid = (lo + hi) / 2, s = mid * mid;
+            const double radial = mid * (1 + s * (k[0] + s * (k[1] + s * (k[2] + s * k[3]))));
+            if (radial <= radius + shift)
+                lo = mid;
+            else
+                hi = mid;
         }
-        const int along_size = std::max(1, int(std::floor(focal * (std::tan(45 * degree) + outer))));
-        const int across_size = std::max(1, int(std::floor(2 * focal * across)));
+        // On the dominant side axis, |z| / max(|x|,|y|) <= sqrt(2) tan(theta - pi/2).
+        // A rear chart takes over if that bound exceeds the context margin.
+        const double extent = std::tan(kPanoramaViewFovDegrees * degree / 2);
+        const bool rear = hi >= std::numbers::pi / 2 + std::atan(extent / std::sqrt(2.));
+        // Tilt toward the front to keep neighboring frusta in common.
+        // With m=max(|x|,|y|), side depth is at least m*(sin-outer*cos).
+        // Rotate the limiting diagonal in the side plane and reserve overlap
+        // along both axes. Use orthogonal sides for wider lenses.
+        const double bound = rear ? extent : std::min(extent, std::sqrt(2.) * std::tan(std::max(0., hi - std::numbers::pi / 2)));
+        const double tilt = std::min(15 * degree, std::max(0., std::atan(extent) - std::atan(bound)));
+        const float s = std::cos(tilt), c = std::sin(tilt);
+        const double outer = std::min(extent, (c + s * bound) / (s - c * bound) + extent - 1);
+        const double across = extent / (s - c * bound);
+        const int along_size = int(std::ceil(focal * (extent + outer)));
+        const int across_size = int(std::ceil(2 * focal * across));
         for (int i = 0; i < 4; ++i) {
             const bool horizontal = i < 2;
-            const int sign = i % 2 == 0 ? 1 : -1;
-            const float c = std::cos(tilt), t = sign * std::sin(tilt);
+            const float sign = i % 2 == 0 ? 1.f : -1.f;
             const std::array<float, 9> rotation = horizontal
-                                                      ? std::array<float, 9>{c, 0, t, 0, 1, 0, -t, 0, c}
-                                                      : std::array<float, 9>{1, 0, 0, 0, c, t, 0, -t, c};
+                                                      ? std::array<float, 9>{c, 0, sign * s, 0, 1, 0, -sign * s, 0, c}
+                                                      : std::array<float, 9>{1, 0, 0, 0, c, sign * s, 0, -sign * s, c};
             std::copy(rotation.begin(), rotation.end(), p.view_rotation);
-            const float centre = sign > 0 ? along_size - focal * outer : focal * outer;
+            const float centre = sign > 0 ? focal * extent : along_size - focal * extent;
             p.dst_width = horizontal ? along_size : across_size;
             p.dst_height = horizontal ? across_size : along_size;
             p.dst_cx = horizontal ? centre : across_size / 2.f;
             p.dst_cy = horizontal ? across_size / 2.f : centre;
             result.push_back({p, faces[i].suffix});
         }
+        if (rear) {
+            auto back = result.front().params;
+            back.view_rotation[0] = back.view_rotation[8] = -1;
+            result.push_back({back, "_nz"});
+        }
         return result;
+    }
+
+    std::vector<PinholeView> plan_camera_views_default(const Camera& source) {
+        const auto model = source.camera_model_type();
+        if (model == CameraModelType::EQUIRECTANGULAR)
+            return plan_panorama(source.camera_width(), source.camera_height());
+        if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE)
+            return {};
+        std::array<float, 6> radial{};
+        if (const auto& r = source.radial_distortion(); r.is_valid() && r.numel() > 0) {
+            const auto host = r.cpu().contiguous();
+            std::copy_n(host.ptr<float>(), std::min(radial.size(), host.numel()), radial.data());
+        }
+        const float lens_limit = static_cast<float>(fisheye_radial_limit(radial.data()));
+        return plan_camera_views(source, lens_limit);
+    }
+
+    size_t count_camera_views(const Camera& source) {
+        const auto plan = plan_camera_views_default(source);
+        return plan.empty() ? size_t{1} : plan.size();
     }
 
     std::vector<std::shared_ptr<Camera>> make_camera_views(
@@ -239,6 +272,39 @@ namespace lfs::core {
                                                      path_to_utf8(view_name)));
         }
         return views;
+    }
+
+    std::shared_ptr<Camera> resolve_camera_view(const Camera& source, const int view_index) {
+        if (view_index < 0)
+            return nullptr;
+        const auto plan = plan_camera_views_default(source);
+        if (static_cast<size_t>(view_index) >= plan.size())
+            return nullptr;
+        const auto name = utf8_to_path(source.image_name());
+        auto view_name = name;
+        view_name.replace_extension();
+        view_name += plan[static_cast<size_t>(view_index)].suffix;
+        view_name += name.extension();
+        return source.make_pinhole_view(
+            plan[static_cast<size_t>(view_index)].params, source.uid(), path_to_utf8(view_name));
+    }
+
+    std::string camera_view_display_label(const std::string_view suffix) {
+        if (suffix == "_f")
+            return "Front";
+        if (suffix == "_px")
+            return "+X";
+        if (suffix == "_nx")
+            return "-X";
+        if (suffix == "_py")
+            return "+Y";
+        if (suffix == "_ny")
+            return "-Y";
+        if (suffix == "_pz")
+            return "+Z";
+        if (suffix == "_nz")
+            return "-Z";
+        return std::string(suffix);
     }
 
 } // namespace lfs::core

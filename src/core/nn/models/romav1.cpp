@@ -9,6 +9,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
+#include "core/tensor_execution.hpp"
 #include "nn_kernels.hpp"
 #include "nn_nvtx.hpp"
 
@@ -106,7 +107,7 @@ namespace lfs::core::nn::models {
                                   std::format("weight file is missing {}", required));
             }
         }
-        if (default_gpu_backend() == GpuBackend::CUDA && dtype == DataType::Float16 &&
+        if (TensorExecutionTarget::current().backend() == GpuBackend::CUDA && dtype == DataType::Float16 &&
             kernels::conv3x3_mma_available()) {
             for (const auto& [name, tensor] : model.weights_) {
                 if (tensor.ndim() != 4 || tensor.shape()[2] != 3 || tensor.shape()[3] != 3 ||

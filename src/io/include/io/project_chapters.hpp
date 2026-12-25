@@ -442,6 +442,7 @@ namespace lfs::io::project {
         std::string image_name;
         std::string image_path;
         std::string mask_path;
+        std::vector<std::string> extra_mask_paths;
         std::optional<lfs::core::Uuid> mask_asset_uuid;
         std::string depth_path;
         std::string normal_path;
@@ -454,6 +455,8 @@ namespace lfs::io::project {
         std::optional<CameraUndistortionRecord> undistortion;
         // Observations of this camera node in the project's SFMO chapter.
         std::uint64_t sfm_observation_count = 0;
+
+        std::optional<double> capture_seconds;
 
         friend bool operator==(const CameraRecord&, const CameraRecord&) = default;
     };
@@ -473,6 +476,7 @@ namespace lfs::io::project {
         bool visible = true;
         bool locked = false;
         bool training_enabled = true;
+        bool secondary_crop = false;
         bool payload_diverged = false;
         bool point_cloud_source = false;
         std::optional<GeorefPose> georef_pose = std::nullopt;
@@ -536,6 +540,14 @@ namespace lfs::io::project {
         mutable bool hierarchy_valid_ = false;
     };
 
+    struct TemporalAutoState {
+        bool manual = false;
+        std::optional<nlohmann::json> source;
+        friend bool operator==(const TemporalAutoState&, const TemporalAutoState&) = default;
+    };
+    inline constexpr std::array<std::string_view, 3> temporal_auto_roles{"mcmc", "mrnf", "igs+"};
+    using TemporalAutoStates = std::array<TemporalAutoState, temporal_auto_roles.size()>;
+
     struct ParameterManagerSnapshot {
         // Role-qualified logical identities. Raw filesystem paths are never
         // serialized in PRMS; the app-level restore adapter resolves these
@@ -550,6 +562,9 @@ namespace lfs::io::project {
 
         // Preserve CLI step locks across in-process replace-load, never in PRMS.
         std::optional<std::string> cli_step_locked_strategy;
+        // Per temporal_auto_roles entry. In-process replace-load only, never serialized;
+        // PRMS restores every role as explicit.
+        std::array<bool, temporal_auto_roles.size()> mask_mode_explicit{true, true, true};
         std::string active_strategy = std::string(lfs::core::param::kStrategyMRNF);
         lfs::core::param::OptimizationParameters mcmc_session;
         lfs::core::param::OptimizationParameters mrnf_session;
@@ -563,6 +578,7 @@ namespace lfs::io::project {
         ReferenceBindings mcmc_current_references;
         ReferenceBindings mrnf_current_references;
         ReferenceBindings igs_current_references;
+        TemporalAutoStates temporal_auto;
         lfs::core::param::DatasetConfig dataset;
 
         // Calls fn(role, parameters, bindings) for every strategy role, so

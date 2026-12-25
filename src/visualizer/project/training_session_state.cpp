@@ -87,23 +87,27 @@ namespace lfs::vis {
     }
 
     void TrainerManager::publishStoredSessionPresentation() {
+        Visualizer::ProjectTrainingSessionState session;
+        if (viewer_) {
+            session = viewer_->projectTrainingSessionState();
+        }
         if (trainer_) {
+            // The live trainer owns the presentation. Panels still re-read the stored
+            // session when a restore hydrates it or a Reset abandons it under this trainer.
             const auto& last = g_last_stored_session_publish;
-            const bool restore_completed =
-                last.owner == this && last.valid && last.available &&
-                !last.hydrated;
+            const bool session_changed =
+                last.owner == this && last.valid &&
+                (last.available != session.available || last.hydrated != session.hydrated);
             clearStoredSessionPresentation();
-            if (restore_completed)
+            if (session_changed)
                 app_store().stored_session_generation.set(
                     app_store().stored_session_generation.get() + 1);
             g_last_stored_session_publish = {};
             g_last_stored_session_publish.owner = this;
             g_last_stored_session_publish.valid = true;
+            g_last_stored_session_publish.available = session.available;
+            g_last_stored_session_publish.hydrated = session.hydrated;
             return;
-        }
-        Visualizer::ProjectTrainingSessionState session;
-        if (viewer_) {
-            session = viewer_->projectTrainingSessionState();
         }
 
         LastStoredSessionPublish desired;
@@ -263,6 +267,20 @@ namespace lfs::vis {
             .error_info = core::to_wire_error(typed)}
             .emit();
         return typed;
+    }
+
+    void TrainerManager::clearMetricHistory() {
+        lfs::training::CommandCenter::instance().clear_loss_history();
+        {
+            std::lock_guard<std::mutex> lock(loss_buffer_mutex_);
+            loss_buffer_.clear();
+        }
+        clearEvaluationMetrics();
+        auto& store = app_store();
+        lfs::core::reactive::BatchUpdate batch(store.store());
+        store.eval_psnr.set(std::nullopt);
+        store.eval_ssim.set(std::nullopt);
+        store.eval_lpips.set(std::nullopt);
     }
 
     FinishReason TrainerManager::resolvedRestoredFinishReason() const {

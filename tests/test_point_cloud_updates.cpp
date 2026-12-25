@@ -456,21 +456,23 @@ static void verifyIndependentSnapshotAndRendererLeasesAvoidHostRoundtrip() {
     ASSERT_TRUE(sampled) << lfs::format_for_developer(sampled.error());
     ASSERT_TRUE(until([&] {
         sampled = renderer.sampleDepthAtPixel(graphics.vulkanContext(), depth_request);
-        return !sampled || *sampled != PointSceneRenderer::kDepthSamplePending;
+        return !sampled || sampled->status != lfs::rendering::DepthStatus::Pending;
     }));
     ASSERT_TRUE(sampled) << lfs::format_for_developer(sampled.error());
-    EXPECT_NEAR(*sampled, 3.0f, 1e-4f);
+    ASSERT_TRUE(sampled->hit());
+    EXPECT_NEAR(sampled->view_depth, 3.0f, 1e-4f);
     depth_request.nonblocking = false;
     const auto synchronous = renderer.sampleDepthAtPixel(graphics.vulkanContext(), depth_request);
     ASSERT_TRUE(synchronous) << lfs::format_for_developer(synchronous.error());
-    EXPECT_NEAR(*synchronous, *sampled, 1e-5f);
+    ASSERT_TRUE(synchronous->hit());
+    EXPECT_NEAR(synchronous->view_depth, sampled->view_depth, 1e-5f);
     depth_request.target = RenderTargetId{9};
     EXPECT_FALSE(renderer.sampleDepthAtPixel(graphics.vulkanContext(), depth_request));
     depth_request.target = RenderTargetId{1};
     depth_request.pixel = {0, 0};
     const auto background_depth = renderer.sampleDepthAtPixel(graphics.vulkanContext(), depth_request);
     ASSERT_TRUE(background_depth);
-    EXPECT_LT(*background_depth, 0.0f);
+    EXPECT_EQ(background_depth->status, lfs::rendering::DepthStatus::Background);
     auto positions_cpu = current->means.cpu();
     auto colors_cpu = current->colors.cpu();
     auto reference_request = request;

@@ -145,7 +145,7 @@ namespace lfs::vis {
         // createPipeline checks the actual physical-device limit before creating the layout.
         static_assert(sizeof(FrustumPush) <= 256);
 
-        constexpr std::uint32_t kFrustumVertexCount = 48;
+        constexpr std::uint32_t kFrustumVertexCount = 13 * 6;
         constexpr float kFrustumLineThickness = 1.5f;
 
         [[nodiscard]] VkDescriptorSet descriptorSetFromId(const std::uintptr_t texture_id) {
@@ -217,8 +217,13 @@ namespace lfs::vis {
             bool temporal_split_presentation = false;
             VulkanSplitViewParams effective_split_view;
             std::uint64_t bound_shape_overlay_depth_revision = 0;
+            VkDescriptorSet split_right_shape_overlay_descriptor_set = VK_NULL_HANDLE;
+            VkImageView bound_split_right_shape_overlay_depth_view = VK_NULL_HANDLE;
+            std::uint64_t bound_split_right_shape_overlay_depth_revision = 0;
             bool scene_split_active = false;
             bool use_left_mesh_depth = false;
+            bool split_has_left_depth = false;
+            bool split_has_right_depth = false;
         };
         std::vector<FrameResources> frame_resources;
 
@@ -227,9 +232,13 @@ namespace lfs::vis {
         VkDescriptorPool scene_descriptor_pool = VK_NULL_HANDLE;
         VulkanSceneImageUploader scene_image_uploader;
         std::shared_ptr<SharedViewportGpuAssets> gpu_assets;
+        VulkanSceneImageUploader offscreen_scene_image_uploader;
+        VkDescriptorSet offscreen_scene_descriptor_set = VK_NULL_HANDLE;
         VulkanMeshPass mesh_pass;
         VulkanEnvironmentPass environment_pass;
         VulkanDepthBlitPass depth_blit_pass;
+        VulkanCameraEffectsPass camera_effects_pass;
+        bool camera_depth_missing = false;
         VulkanDepthBlitPass split_depth_blit_pass;
         VulkanSplitViewPass split_view_pass;
         VulkanSceneTemporalPipeline temporal_pipeline;
@@ -393,12 +402,21 @@ namespace lfs::vis {
                     if (sceneSplitActive(p)) {
                         return true;
                     }
-                    const auto& frame = resourcesForFrame(p.frame_slot);
-                    return scene_image_uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
-                           frame.scene_descriptor_set != VK_NULL_HANDLE;
+                    const auto [uploader, descriptor_set] = sceneBinding(p.frame_slot);
+                    return uploader.hasImage() && scene_pipeline != VK_NULL_HANDLE &&
+                           descriptor_set != VK_NULL_HANDLE;
                 },
                 [this, rect_of](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     recordScenePass(c.cmd, rect_of(c), p);
+                });
+            addGraphPass(
+                "point_pick_surface_hover", P::WorldOverlay,
+                [this](const VulkanViewportPassParams& p) {
+                    return surfaceHoverDepth(p) != nullptr &&
+                           surfaceHoverPass(p).hasDepth(p.frame_slot);
+                },
+                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    recordSurfaceHover(c, p);
                 });
             addGraphPass(
                 "depth_blit", P::DepthBlit,
@@ -422,9 +440,40 @@ namespace lfs::vis {
                     recordMeshPass(c.cmd, rect_of(c), p);
                 });
             addGraphPass(
+                "camera_effects", P::Geometry,
+                [this](const VulkanViewportPassParams& p) {
+                    if (!p.camera_effects_frame)
+                        return false;
+                    const bool has_color = p.external_scene_image_view != VK_NULL_HANDLE ||
+                                           p.scene_image || !p.mesh_items.empty();
+                    return (p.camera_dof.chromatic.x != 0.0f && has_color) ||
+                           (p.camera_dof.needsDepth() && cameraDepthMatched(p));
+                },
+                [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
+                    auto optics = p.camera_dof;
+                    if (optics.needsDepth() && !cameraDepthMatched(p)) {
+                        // Live aberration can continue while depth catches up. A
+                        // still export must include every requested camera effect.
+                        if (p.camera_effects_recorded)
+                            return;
+                        optics.lens.pupil_radius = 0.0f;
+                        optics.air.w = 0.0f;
+                    }
+                    const bool recorded = camera_effects_pass.record(
+                        *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
+                        optics, p.depth_blit, p.depth_blit.external_image_view,
+                        [this](auto shader, auto descriptors, auto extra_descriptors, const auto& push, auto& layout, auto& pipeline) {
+                            return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_effects", descriptors, &push,
+                                                  false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
+                                                  extra_descriptors, false, false);
+                        });
+                    if (p.camera_effects_recorded)
+                        *p.camera_effects_recorded = recorded;
+                });
+            addGraphPass(
                 "scene_capture", P::Geometry,
                 [](const VulkanViewportPassParams& p) {
-                    return !p.mesh_items.empty() && p.record_scene_capture != nullptr;
+                    return p.needsComposedSceneCapture() && p.record_scene_capture != nullptr;
                 },
                 [](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     (void)p.record_scene_capture(p.scene_capture_context, c.cmd);
@@ -439,7 +488,7 @@ namespace lfs::vis {
                 [this](const ViewportRecordContext& c, const VulkanViewportPassParams& p) {
                     const auto& frame = resourcesForFrame(p.frame_slot);
                     recordTexturedOverlayPass(c, p, texturedOverlays(p), frame.textured_overlay,
-                                              c.world_depth_params_push);
+                                              c.world_depth_params_push, /*apply_depth_test=*/true);
                 });
             addGraphPass(
                 "base_overlay", P::WorldOverlay,
@@ -521,7 +570,7 @@ namespace lfs::vis {
                     const auto& frame = resourcesForFrame(p.frame_slot);
                     // depth_params = 0 → UI text/icons always render in front of the scene.
                     recordTexturedOverlayPass(c, p, p.ui_textured_overlays, frame.ui_textured_overlay,
-                                              glm::vec4(0.0f));
+                                              glm::vec4(0.0f), /*apply_depth_test=*/false);
                 });
             addGraphPass(
                 "post_ui_overlay", P::UiOverlay,
@@ -540,6 +589,13 @@ namespace lfs::vis {
             return params.frustum_overlay_data
                        ? params.frustum_overlay_data->textured_overlays
                        : params.textured_overlays;
+        }
+
+        [[nodiscard]] const std::vector<VulkanViewportTexturedOverlayVertex>& texturedMeshVertices(
+            const VulkanViewportPassParams& params) const {
+            return params.frustum_overlay_data
+                       ? params.frustum_overlay_data->textured_mesh_vertices
+                       : params.textured_mesh_vertices;
         }
 
         [[nodiscard]] const std::vector<VulkanViewportFrustumInstance>& frustumInstances(
@@ -749,7 +805,9 @@ namespace lfs::vis {
                                         scene_descriptor_layout,
                                         "viewport.scene.descriptor.layout");
 
-            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size());
+            // The offscreen image expires after readback. The live descriptor
+            // must keep its own binding when resize defers new interop uploads.
+            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size() + 1);
             VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count};
             VkDescriptorPoolCreateInfo pool_info{};
             pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -772,8 +830,8 @@ namespace lfs::vis {
                                         scene_descriptor_pool,
                                         "viewport.scene.descriptor.pool");
 
-            std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), scene_descriptor_layout);
-            std::vector<VkDescriptorSet> sets(frame_resources.size(), VK_NULL_HANDLE);
+            std::vector<VkDescriptorSetLayout> layouts(descriptor_count, scene_descriptor_layout);
+            std::vector<VkDescriptorSet> sets(descriptor_count, VK_NULL_HANDLE);
             VkDescriptorSetAllocateInfo alloc_info{};
             alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             alloc_info.descriptorPool = scene_descriptor_pool;
@@ -798,6 +856,9 @@ namespace lfs::vis {
                                              "viewport.scene.descriptor[{}]",
                                              i);
             }
+            offscreen_scene_descriptor_set = sets.back();
+            context->setDebugObjectName(VK_OBJECT_TYPE_DESCRIPTOR_SET, offscreen_scene_descriptor_set,
+                                        "viewport.scene.descriptor.offscreen");
             return true;
         }
 
@@ -1266,7 +1327,7 @@ namespace lfs::vis {
                                         shape_overlay_descriptor_layout,
                                         "viewport.shape_overlay.descriptor.layout");
 
-            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size());
+            const auto descriptor_count = static_cast<std::uint32_t>(frame_resources.size() * 2u);
             VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, descriptor_count};
             VkDescriptorPoolCreateInfo desc_pool_info{};
             desc_pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -1289,8 +1350,8 @@ namespace lfs::vis {
                                         shape_overlay_descriptor_pool,
                                         "viewport.shape_overlay.descriptor.pool");
 
-            std::vector<VkDescriptorSetLayout> layouts(frame_resources.size(), shape_overlay_descriptor_layout);
-            std::vector<VkDescriptorSet> sets(frame_resources.size(), VK_NULL_HANDLE);
+            std::vector<VkDescriptorSetLayout> layouts(descriptor_count, shape_overlay_descriptor_layout);
+            std::vector<VkDescriptorSet> sets(descriptor_count, VK_NULL_HANDLE);
             VkDescriptorSetAllocateInfo alloc_info{};
             alloc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
             alloc_info.descriptorPool = shape_overlay_descriptor_pool;
@@ -1309,24 +1370,35 @@ namespace lfs::vis {
                 return false;
             }
             for (std::size_t i = 0; i < frame_resources.size(); ++i) {
-                frame_resources[i].shape_overlay_descriptor_set = sets[i];
+                frame_resources[i].shape_overlay_descriptor_set = sets[i * 2u];
+                frame_resources[i].split_right_shape_overlay_descriptor_set = sets[i * 2u + 1u];
                 context->setDebugObjectNamef(VK_OBJECT_TYPE_DESCRIPTOR_SET,
-                                             sets[i],
+                                             sets[i * 2u],
                                              "viewport.shape_overlay.descriptor[{}]",
                                              i);
+                context->setDebugObjectNamef(VK_OBJECT_TYPE_DESCRIPTOR_SET,
+                                             sets[i * 2u + 1u],
+                                             "viewport.shape_overlay.descriptor_right[{}]",
+                                             i);
                 bindShapeOverlayDepth(frame_resources[i], shape_overlay_dummy_depth_view);
+                bindSplitRightShapeOverlayDepth(frame_resources[i], shape_overlay_dummy_depth_view);
             }
             return true;
         }
 
-        void bindShapeOverlayDepth(FrameResources& frame, VkImageView view,
-                                   const std::uint64_t binding_revision = 0) {
+        void bindShapeOverlayDepthSet(VkDescriptorSet descriptor_set,
+                                      VkImageView& bound_view,
+                                      std::uint64_t& bound_revision,
+                                      VkImageView view,
+                                      const std::uint64_t binding_revision = 0) {
+            if (descriptor_set == VK_NULL_HANDLE) {
+                return;
+            }
             if (view == VK_NULL_HANDLE) {
                 view = shape_overlay_dummy_depth_view;
             }
             // A recreated depth image can reuse the same Vulkan handle.
-            if (frame.bound_shape_overlay_depth_view == view &&
-                frame.bound_shape_overlay_depth_revision == binding_revision) {
+            if (bound_view == view && bound_revision == binding_revision) {
                 return;
             }
             VkDescriptorImageInfo di{};
@@ -1335,14 +1407,32 @@ namespace lfs::vis {
             di.sampler = shape_overlay_depth_sampler;
             VkWriteDescriptorSet w{};
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = frame.shape_overlay_descriptor_set;
+            w.dstSet = descriptor_set;
             w.dstBinding = 0;
             w.descriptorCount = 1;
             w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             w.pImageInfo = &di;
             vkUpdateDescriptorSets(device, 1, &w, 0, nullptr);
-            frame.bound_shape_overlay_depth_view = view;
-            frame.bound_shape_overlay_depth_revision = binding_revision;
+            bound_view = view;
+            bound_revision = binding_revision;
+        }
+
+        void bindShapeOverlayDepth(FrameResources& frame, VkImageView view,
+                                   const std::uint64_t binding_revision = 0) {
+            bindShapeOverlayDepthSet(frame.shape_overlay_descriptor_set,
+                                     frame.bound_shape_overlay_depth_view,
+                                     frame.bound_shape_overlay_depth_revision,
+                                     view,
+                                     binding_revision);
+        }
+
+        void bindSplitRightShapeOverlayDepth(FrameResources& frame, VkImageView view,
+                                             const std::uint64_t binding_revision = 0) {
+            bindShapeOverlayDepthSet(frame.split_right_shape_overlay_descriptor_set,
+                                     frame.bound_split_right_shape_overlay_depth_view,
+                                     frame.bound_split_right_shape_overlay_depth_revision,
+                                     view,
+                                     binding_revision);
         }
 
         [[nodiscard]] bool createQuadBuffer() {
@@ -1377,7 +1467,8 @@ namespace lfs::vis {
                                           VkPipelineLayout& pipeline_layout,
                                           VkPipeline& pipeline,
                                           VkDescriptorSetLayout extra_descriptor_layout = VK_NULL_HANDLE,
-                                          bool depth_test = false) {
+                                          bool depth_test = false,
+                                          bool has_depth_attachment = true) {
             if (push_constant) {
                 VkPhysicalDeviceProperties properties{};
                 vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
@@ -1470,12 +1561,12 @@ namespace lfs::vis {
                     attributes[5].offset = offsetof(VulkanViewportShapeOverlayVertex, params);
                     attributes[6].location = 6;
                     attributes[6].binding = 0;
-                    attributes[6].format = VK_FORMAT_R32_SFLOAT;
+                    attributes[6].format = VK_FORMAT_R32G32_SFLOAT;
                     attributes[6].offset = offsetof(VulkanViewportShapeOverlayVertex, view_depth);
                 } else if (vertex_layout == PipelineVertexLayout::TexturedOverlay) {
                     attributes[2].location = 2;
                     attributes[2].binding = 0;
-                    attributes[2].format = VK_FORMAT_R32_SFLOAT;
+                    attributes[2].format = VK_FORMAT_R32G32_SFLOAT;
                     attributes[2].offset = offsetof(VulkanViewportTexturedOverlayVertex, view_depth);
                 }
 
@@ -1580,8 +1671,8 @@ namespace lfs::vis {
             rendering_info.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
             rendering_info.colorAttachmentCount = 1;
             rendering_info.pColorAttachmentFormats = &color_format;
-            rendering_info.depthAttachmentFormat = depth_stencil_format;
-            rendering_info.stencilAttachmentFormat = depth_stencil_format;
+            rendering_info.depthAttachmentFormat = has_depth_attachment ? depth_stencil_format : VK_FORMAT_UNDEFINED;
+            rendering_info.stencilAttachmentFormat = rendering_info.depthAttachmentFormat;
 
             VkGraphicsPipelineCreateInfo pipeline_info{};
             pipeline_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -1793,6 +1884,7 @@ namespace lfs::vis {
         }
 
         void updateTexturedOverlayBuffer(const std::vector<VulkanViewportTexturedOverlay>& overlays,
+                                         const std::vector<VulkanViewportTexturedOverlayVertex>& mesh_vertices,
                                          DynamicBuffer& resource,
                                          const std::size_t frame_slot,
                                          const std::string_view label) {
@@ -1800,7 +1892,19 @@ namespace lfs::vis {
             if (overlays.empty()) {
                 return;
             }
-            const std::size_t vertex_count = overlays.size() * 6u;
+            std::size_t vertex_count = 0;
+            for (const auto& overlay : overlays) {
+                if (overlay.mesh_vertex_count > 0 &&
+                    static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                        mesh_vertices.size()) {
+                    vertex_count += overlay.mesh_vertex_count;
+                } else {
+                    vertex_count += 6u;
+                }
+            }
+            if (vertex_count == 0) {
+                return;
+            }
             const VkBuffer previous_buffer = resource.buffer;
             if (!ensureDynamicBuffer(resource,
                                      vertex_count,
@@ -1821,7 +1925,14 @@ namespace lfs::vis {
             std::vector<VulkanViewportTexturedOverlayVertex> vertices;
             vertices.reserve(vertex_count);
             for (const auto& overlay : overlays) {
-                vertices.insert(vertices.end(), overlay.vertices.begin(), overlay.vertices.end());
+                if (overlay.mesh_vertex_count > 0 &&
+                    static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                        mesh_vertices.size()) {
+                    const auto begin = mesh_vertices.begin() + static_cast<std::ptrdiff_t>(overlay.mesh_vertex_offset);
+                    vertices.insert(vertices.end(), begin, begin + static_cast<std::ptrdiff_t>(overlay.mesh_vertex_count));
+                } else {
+                    vertices.insert(vertices.end(), overlay.vertices.begin(), overlay.vertices.end());
+                }
             }
 
             const VkDeviceSize bytes =
@@ -2029,9 +2140,21 @@ namespace lfs::vis {
             }
         }
 
+        struct SceneBinding {
+            VulkanSceneImageUploader& uploader;
+            VkDescriptorSet descriptor_set;
+        };
+
+        [[nodiscard]] SceneBinding sceneBinding(const std::size_t frame_slot) {
+            if (context->recordingOffscreenFrame())
+                return {offscreen_scene_image_uploader, offscreen_scene_descriptor_set};
+            return {scene_image_uploader, resourcesForFrame(frame_slot).scene_descriptor_set};
+        }
+
         void uploadSceneImage(const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
-            scene_image_uploader.upload(params, frame.scene_descriptor_set);
+            auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
+            if (uploader.init(*context, scene_sampler))
+                uploader.upload(params, descriptor_set);
         }
 
         [[nodiscard]] SceneUpscalerFallback sceneUpscalerFallback(
@@ -2294,9 +2417,10 @@ namespace lfs::vis {
                     updateSceneUpscalerSelection(backend, false);
                     return false;
                 }
-                if (!scene_image_uploader.bindPresentationView(frame.scene_descriptor_set,
-                                                               result.output_view,
-                                                               result.output_layout)) {
+                const auto scene = sceneBinding(params.frame_slot);
+                if (!scene.uploader.bindPresentationView(scene.descriptor_set,
+                                                         result.output_view,
+                                                         result.output_layout)) {
                     plugin_pipeline.reset(result.view, TemporalResetReason::ResolveFailure);
                     reportPluginFailure(backend, "presentation descriptor bind failed");
                     updateSceneUpscalerSelection(backend, false);
@@ -2359,9 +2483,10 @@ namespace lfs::vis {
                 updateSceneUpscalerSelection(params.scene_upscaler, false);
                 return false;
             }
-            if (!scene_image_uploader.bindPresentationView(frame.scene_descriptor_set,
-                                                           result.output_view,
-                                                           VK_IMAGE_LAYOUT_GENERAL)) {
+            const auto scene = sceneBinding(params.frame_slot);
+            if (!scene.uploader.bindPresentationView(scene.descriptor_set,
+                                                     result.output_view,
+                                                     VK_IMAGE_LAYOUT_GENERAL)) {
                 temporal_pipeline.reset(result.view, TemporalResetReason::ResolveFailure);
                 reportTemporalFailure("presentation descriptor bind failed");
                 updateSceneUpscalerSelection(params.scene_upscaler, false);
@@ -2401,6 +2526,7 @@ namespace lfs::vis {
             if (!frustum_overlay_unchanged) {
                 updateFrustumInstances(params);
                 updateTexturedOverlayBuffer(texturedOverlays(params),
+                                            texturedMeshVertices(params),
                                             frame.textured_overlay,
                                             params.frame_slot,
                                             "textured_overlay");
@@ -2408,7 +2534,9 @@ namespace lfs::vis {
                 frame.uploaded_frustum_overlay_generation =
                     frustum_overlay ? frustum_overlay->generation : 0;
             }
+            static const std::vector<VulkanViewportTexturedOverlayVertex> kEmptyMeshVertices;
             updateTexturedOverlayBuffer(params.ui_textured_overlays,
+                                        kEmptyMeshVertices,
                                         frame.ui_textured_overlay,
                                         params.frame_slot,
                                         "ui_textured_overlay");
@@ -2427,6 +2555,7 @@ namespace lfs::vis {
                 .view_projection = params.mesh_view_projection,
                 .camera_position = params.mesh_camera_position,
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,
@@ -2590,7 +2719,7 @@ namespace lfs::vis {
 
         void recordShapeOverlays(VkCommandBuffer command_buffer,
                                  const DynamicBuffer& resource,
-                                 const FrameResources& frame,
+                                 const VkDescriptorSet depth_descriptor_set,
                                  const ShapeOverlayPush& push) const {
             LFS_VK_DEBUG_ASSERT(
                 resource.count > 0 && resource.buffer != VK_NULL_HANDLE &&
@@ -2599,16 +2728,16 @@ namespace lfs::vis {
                 resource.count,
                 vkHandleValue(resource.buffer),
                 vkHandleValue(shape_overlay_pipeline),
-                vkHandleValue(frame.shape_overlay_descriptor_set));
+                vkHandleValue(depth_descriptor_set));
             const VkDeviceSize offset = 0;
             vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shape_overlay_pipeline);
-            if (frame.shape_overlay_descriptor_set != VK_NULL_HANDLE) {
+            if (depth_descriptor_set != VK_NULL_HANDLE) {
                 vkCmdBindDescriptorSets(command_buffer,
                                         VK_PIPELINE_BIND_POINT_GRAPHICS,
                                         shape_overlay_pipeline_layout,
                                         0,
                                         1,
-                                        &frame.shape_overlay_descriptor_set,
+                                        &depth_descriptor_set,
                                         0,
                                         nullptr);
             }
@@ -2631,17 +2760,162 @@ namespace lfs::vis {
             return resourcesForFrame(params.frame_slot).scene_split_active;
         }
 
+        [[nodiscard]] static bool hasDepthSource(const VulkanDepthBlitParams& depth) {
+            return static_cast<bool>(depth.depth) || depth.external_image_view != VK_NULL_HANDLE;
+        }
+
+        struct OverlayDepthBinding {
+            VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+            VkRect2D scissor{};
+            glm::vec4 depth_viewport_rect{0.0f};
+            glm::vec4 depth_params{0.0f};
+            glm::vec4 uv_region{1.0f, 1.0f, 1.0f, 1.0f};
+            glm::vec4 ndc_to_view_coeffs{0.0f};
+        };
+
+        [[nodiscard]] OverlayDepthBinding resolvePanelOverlayDepth(
+            const ViewportRecordContext& ctx,
+            const VulkanViewportPassParams& params,
+            const bool right_panel) const {
+            const auto& frame = resourcesForFrame(params.frame_slot);
+            const auto& split_panel = right_panel ? params.split_view.right : params.split_view.left;
+            const auto& depth_blit = split_panel.depth_blit;
+
+            int content_x = ctx.rect_x;
+            int content_y = ctx.rect_y;
+            float content_w = static_cast<float>(std::max(ctx.rect_w, 1u));
+            float content_h = static_cast<float>(std::max(ctx.rect_h, 1u));
+            if (params.split_view.content_rect.z > 0 && params.split_view.content_rect.w > 0) {
+                const glm::ivec4 content = params.split_view.contentRectAt(
+                    {static_cast<int>(ctx.rect_w), static_cast<int>(ctx.rect_h)});
+                content_x = ctx.rect_x + content.x;
+                content_y = ctx.rect_y + content.y;
+                content_w = static_cast<float>(std::max(content.z, 1));
+                content_h = static_cast<float>(std::max(content.w, 1));
+            }
+
+            const int rect_min_x = ctx.rect_x;
+            const int rect_max_x = ctx.rect_x + static_cast<int>(ctx.rect_w);
+            const int divider_x = std::clamp(
+                content_x + static_cast<int>(std::floor(
+                                std::clamp(params.split_view.split_position, 0.0f, 1.0f) * content_w + 0.5f)),
+                rect_min_x,
+                rect_max_x);
+            const int scissor_x0 = params.split_view.loss_visualization
+                                       ? rect_min_x
+                                       : (right_panel ? divider_x : rect_min_x);
+            const int scissor_x1 = params.split_view.loss_visualization
+                                       ? rect_max_x
+                                       : (right_panel ? rect_max_x : divider_x);
+            const VkRect2D scissor{
+                .offset = {scissor_x0, ctx.rect_y},
+                .extent = {static_cast<std::uint32_t>(std::max(scissor_x1 - scissor_x0, 0)), ctx.rect_h},
+            };
+
+            // Matches split_view.frag's sample_panel UV mapping (panel normalization + texcoord_scale/offset).
+            const float span = std::max(split_panel.end_position - split_panel.start_position, 1.0e-6f);
+            const float base_x = static_cast<float>(content_x) +
+                                 (split_panel.normalize_x_to_panel ? split_panel.start_position * content_w : 0.0f);
+            const float base_w = split_panel.normalize_x_to_panel ? std::max(span * content_w, 1.0f) : content_w;
+            const float sx = std::max(split_panel.texcoord_scale.x, 1.0e-6f);
+            const float eff_w = base_w / sx;
+            const float eff_x = base_x - split_panel.texcoord_offset.x * eff_w;
+            const float sy = std::max(split_panel.texcoord_scale.y, 1.0e-6f);
+            const float eff_h = content_h / sy;
+            const float eff_y = static_cast<float>(content_y) - split_panel.texcoord_offset.y * eff_h;
+
+            const bool available =
+                right_panel
+                    ? (frame.split_has_right_depth && split_depth_blit_pass.hasDepth(params.frame_slot))
+                    : (frame.split_has_left_depth && depth_blit_pass.hasDepth(params.frame_slot));
+            return OverlayDepthBinding{
+                .descriptor_set = right_panel
+                                      ? frame.split_right_shape_overlay_descriptor_set
+                                      : frame.shape_overlay_descriptor_set,
+                .scissor = scissor,
+                .depth_viewport_rect = {eff_x, eff_y, eff_w, eff_h},
+                .depth_params = {
+                    available ? 1.0f : 0.0f,
+                    depth_blit.flip_y ? 1.0f : 0.0f,
+                    0.0f,
+                    depth_blit.orthographic ? 1.0f : 0.0f},
+                .uv_region = glm::vec4(depth_blit.uv_scale, depth_blit.uv_clamp_max),
+                .ndc_to_view_coeffs = depth_blit.ndc_to_view_coeffs,
+            };
+        }
+
+        [[nodiscard]] VulkanDepthBlitPass& surfaceHoverPass(const VulkanViewportPassParams& params) {
+            if (!sceneSplitActive(params)) {
+                return depth_blit_pass;
+            }
+            return (params.surface_hover && params.surface_hover->right_panel)
+                       ? split_depth_blit_pass
+                       : depth_blit_pass;
+        }
+
+        [[nodiscard]] bool cameraDepthMatched(const VulkanViewportPassParams& params) const {
+            if (!params.camera_dof_depth_ready)
+                return false;
+            const auto depth_view = params.depth_blit.external_image_view;
+            return depth_view != VK_NULL_HANDLE ? depth_blit_pass.depthView(params.frame_slot) == depth_view
+                                                : !params.mesh_items.empty();
+        }
+
+        [[nodiscard]] const VulkanDepthBlitParams* surfaceHoverDepth(const VulkanViewportPassParams& params) const {
+            // Meshes can occlude the Gaussian depth used for picking.
+            if (!params.surface_hover || !params.mesh_items.empty())
+                return nullptr;
+            if (params.split_view.enabled && !sceneSplitActive(params))
+                return nullptr;
+            const auto& panel = params.surface_hover->right_panel ? params.split_view.right : params.split_view.left;
+            // Orthographic view depth is signed: a surface at or behind the eye plane is
+            // drawn, so its hover depth is valid as long as it is finite.
+            const bool orthographic = (sceneSplitActive(params) ? panel.depth_blit : params.depth_blit).orthographic;
+            if (!lfs::rendering::isValidViewDepth(params.surface_hover->view_depth, orthographic))
+                return nullptr;
+            // Only reuse a split depth image when its UVs cover this panel directly.
+            if (sceneSplitActive(params) &&
+                (!panel.normalize_x_to_panel || panel.texcoord_scale != glm::vec2(1.0f) ||
+                 panel.texcoord_offset != glm::vec2(0.0f)))
+                return nullptr;
+            const auto& depth = sceneSplitActive(params) ? panel.depth_blit : params.depth_blit;
+            // The halo compares linear depths. Point Cloud mode only provides NDC depth.
+            return !depth.depth_is_ndc && depth.external_image_view != VK_NULL_HANDLE ? &depth : nullptr;
+        }
+
+        void recordSurfaceHover(const ViewportRecordContext& record, const VulkanViewportPassParams& params) {
+            const auto* depth = surfaceHoverDepth(params);
+            if (!depth)
+                return;
+
+            const auto& hover = *params.surface_hover;
+            const auto min = glm::ivec2(glm::round(hover.panel.min * params.framebuffer_scale));
+            const auto max = glm::ivec2(glm::round(hover.panel.max * params.framebuffer_scale));
+            if (min.x < 0 || min.y < 0 || max.x <= min.x || max.y <= min.y ||
+                max.x > static_cast<int>(record.extent.width) || max.y > static_cast<int>(record.extent.height))
+                return;
+            const VkRect2D rect{{min.x, min.y}, {static_cast<uint32_t>(max.x - min.x), static_cast<uint32_t>(max.y - min.y)}};
+            surfaceHoverPass(params).recordSurfaceHover(record.cmd, rect, *depth, params.frame_slot,
+                                                        {.center = hover.center * params.framebuffer_scale,
+                                                         .radius = hover.radius * params.framebuffer_scale,
+                                                         .view_depth = hover.view_depth,
+                                                         .color = hover.color});
+        }
+
         void prepareSplitDepth(const VulkanViewportPassParams& params) {
             auto& frame = resourcesForFrame(params.frame_slot);
             split_view_pass.prepare(params.split_view, params.frame_slot);
             frame.scene_split_active = params.split_view.enabled && split_view_pass.ready(params.frame_slot);
             frame.use_left_mesh_depth = meshUsesLeftDepth(params, frame.scene_split_active);
-            const auto& primary_depth = frame.use_left_mesh_depth
+            frame.split_has_left_depth =
+                frame.scene_split_active && hasDepthSource(params.split_view.left.depth_blit);
+            frame.split_has_right_depth =
+                frame.scene_split_active && hasDepthSource(params.split_view.right.depth_blit);
+            const auto& primary_depth = (frame.use_left_mesh_depth || frame.split_has_left_depth)
                                             ? params.split_view.left.depth_blit
                                             : params.depth_blit;
             depth_blit_pass.prepare(primary_depth, params.frame_slot);
-            if (!params.mesh_items.empty() && frame.scene_split_active &&
-                params.mesh_panels.size() > 1) {
+            if (frame.split_has_right_depth) {
                 split_depth_blit_pass.prepare(params.split_view.right.depth_blit, params.frame_slot);
             }
         }
@@ -2694,10 +2968,11 @@ namespace lfs::vis {
 
         void recordScenePass(VkCommandBuffer command_buffer, const FramebufferRect& rect,
                              const VulkanViewportPassParams& params) {
-            auto& frame = resourcesForFrame(params.frame_slot);
+            const auto& frame = resourcesForFrame(params.frame_slot);
+            const auto [uploader, descriptor_set] = sceneBinding(params.frame_slot);
             const bool has_scene =
-                scene_image_uploader.hasImage() &&
-                frame.scene_descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
+                uploader.hasImage() &&
+                descriptor_set != VK_NULL_HANDLE && scene_pipeline != VK_NULL_HANDLE;
             const bool split_active = sceneSplitActive(params);
             LFS_VK_DEBUG_ASSERT(
                 split_active || has_scene,
@@ -2705,8 +2980,8 @@ namespace lfs::vis {
                 params.frame_slot,
                 params.split_view.enabled,
                 split_active,
-                scene_image_uploader.hasImage(),
-                vkHandleValue(frame.scene_descriptor_set),
+                uploader.hasImage(),
+                vkHandleValue(descriptor_set),
                 vkHandleValue(scene_pipeline));
             if (split_active) {
                 // content_rect arrives panel-local; lift it into framebuffer
@@ -2737,7 +3012,7 @@ namespace lfs::vis {
                                         selected_layout,
                                         0,
                                         1,
-                                        &frame.scene_descriptor_set,
+                                        &descriptor_set,
                                         0,
                                         nullptr);
                 const glm::ivec2 valid = params.scene_image_size;
@@ -2862,6 +3137,7 @@ namespace lfs::vis {
             const bool split_mesh_panels_active = split_active && !params.mesh_panels.empty();
             VulkanMeshPassParams mesh_params{
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,
@@ -2890,6 +3166,7 @@ namespace lfs::vis {
                     mesh_params.view_projection = panel.view_projection;
                     mesh_params.camera_position = panel.camera_position;
                     mesh_params.camera_backward = panel.camera_backward;
+                    mesh_params.orthographic = panel.orthographic;
                     mesh_params.draw_group = panel_index;
                     const VkRect2D mesh_rect{
                         .offset = {x0, rect.y},
@@ -2910,6 +3187,7 @@ namespace lfs::vis {
                 mesh_params.view_projection = params.mesh_view_projection;
                 mesh_params.camera_position = params.mesh_camera_position;
                 mesh_params.camera_backward = params.mesh_camera_backward;
+                mesh_params.orthographic = params.mesh_orthographic;
                 if (params.environment.equirectangular_view) {
                     glm::mat4 camera_to_world(params.environment.camera_to_world);
                     camera_to_world[3] = glm::vec4(params.mesh_camera_position, 1.0f);
@@ -2943,7 +3221,8 @@ namespace lfs::vis {
                                        const VulkanViewportPassParams& params,
                                        const std::vector<VulkanViewportTexturedOverlay>& overlays,
                                        const DynamicBuffer& resource,
-                                       const glm::vec4& depth_params) {
+                                       const glm::vec4& depth_params,
+                                       const bool apply_depth_test) {
             const VkCommandBuffer command_buffer = ctx.cmd;
             auto& frame = resourcesForFrame(params.frame_slot);
             LFS_VK_DEBUG_ASSERT(
@@ -2958,52 +3237,90 @@ namespace lfs::vis {
             const VkDeviceSize offset = 0;
             vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, textured_overlay_pipeline);
             vkCmdBindVertexBuffers(command_buffer, 0, 1, &resource.buffer, &offset);
-            if (frame.shape_overlay_descriptor_set != VK_NULL_HANDLE) {
-                vkCmdBindDescriptorSets(command_buffer,
-                                        VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        textured_overlay_pipeline_layout,
-                                        1,
-                                        1,
-                                        &frame.shape_overlay_descriptor_set,
-                                        0,
-                                        nullptr);
-            }
-            std::uint32_t first_vertex = 0;
-            for (const auto& overlay : overlays) {
-                if (!overlay.image || first_vertex + 6u > resource.count) {
-                    first_vertex += 6u;
-                    continue;
+            const auto& mesh_vertices = texturedMeshVertices(params);
+            const auto draw_all_with_binding = [&](const VkDescriptorSet depth_set,
+                                                   const glm::vec4& viewport_rect,
+                                                   const glm::vec4& panel_depth_params,
+                                                   const glm::vec4& uv_region,
+                                                   const glm::vec4& ndc_coeffs) {
+                if (depth_set != VK_NULL_HANDLE) {
+                    vkCmdBindDescriptorSets(command_buffer,
+                                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            textured_overlay_pipeline_layout,
+                                            1,
+                                            1,
+                                            &depth_set,
+                                            0,
+                                            nullptr);
                 }
-                const VkDescriptorSet descriptor_set = gui::referenceUiTextureDescriptor(*overlay.image);
-                if (descriptor_set == VK_NULL_HANDLE) {
-                    first_vertex += 6u;
-                    continue;
+                std::uint32_t first_vertex = 0;
+                for (const auto& overlay : overlays) {
+                    const bool valid_mesh =
+                        overlay.mesh_vertex_count > 0 &&
+                        static_cast<std::size_t>(overlay.mesh_vertex_offset) + overlay.mesh_vertex_count <=
+                            mesh_vertices.size();
+                    const std::uint32_t draw_vertices = valid_mesh ? overlay.mesh_vertex_count : 6u;
+                    if (!overlay.image || first_vertex + draw_vertices > resource.count) {
+                        first_vertex += draw_vertices;
+                        continue;
+                    }
+                    const VkDescriptorSet descriptor_set = gui::referenceUiTextureDescriptor(*overlay.image);
+                    if (descriptor_set == VK_NULL_HANDLE) {
+                        first_vertex += draw_vertices;
+                        continue;
+                    }
+                    TexturedOverlayPush push{};
+                    push.tint_opacity = overlay.tint_opacity;
+                    push.effects = overlay.effects;
+                    push.viewport_rect = viewport_rect;
+                    push.depth_params = panel_depth_params;
+                    push.ndc_to_view_coeffs = ndc_coeffs;
+                    push.uv_region = uv_region;
+                    vkCmdBindDescriptorSets(command_buffer,
+                                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            textured_overlay_pipeline_layout,
+                                            0,
+                                            1,
+                                            &descriptor_set,
+                                            0,
+                                            nullptr);
+                    vkCmdPushConstants(command_buffer,
+                                       textured_overlay_pipeline_layout,
+                                       VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0,
+                                       sizeof(push),
+                                       &push);
+                    vkCmdDraw(command_buffer, draw_vertices, 1, first_vertex, 0);
+                    first_vertex += draw_vertices;
                 }
-                TexturedOverlayPush push{};
-                push.tint_opacity = overlay.tint_opacity;
-                push.effects = overlay.effects;
-                push.viewport_rect = ctx.viewport_rect_push;
-                push.depth_params = depth_params;
-                push.ndc_to_view_coeffs = params.depth_blit.ndc_to_view_coeffs;
-                push.uv_region = glm::vec4(params.depth_blit.uv_scale,
-                                           params.depth_blit.uv_clamp_max);
-                vkCmdBindDescriptorSets(command_buffer,
-                                        VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                        textured_overlay_pipeline_layout,
-                                        0,
-                                        1,
-                                        &descriptor_set,
-                                        0,
-                                        nullptr);
-                vkCmdPushConstants(command_buffer,
-                                   textured_overlay_pipeline_layout,
-                                   VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0,
-                                   sizeof(push),
-                                   &push);
-                vkCmdDraw(command_buffer, 6, 1, first_vertex, 0);
-                first_vertex += 6u;
+            };
+
+            const bool use_split_depth = apply_depth_test && sceneSplitActive(params);
+            if (use_split_depth && !params.split_view.loss_visualization) {
+                for (const bool right_panel : {false, true}) {
+                    const auto binding = resolvePanelOverlayDepth(ctx, params, right_panel);
+                    if (binding.scissor.extent.width == 0 || binding.scissor.extent.height == 0) {
+                        continue;
+                    }
+                    vkCmdSetScissor(command_buffer, 0, 1, &binding.scissor);
+                    draw_all_with_binding(binding.descriptor_set, binding.depth_viewport_rect,
+                                          binding.depth_params, binding.uv_region, binding.ndc_to_view_coeffs);
+                }
+                const VkRect2D full_scissor{{ctx.rect_x, ctx.rect_y}, {ctx.rect_w, ctx.rect_h}};
+                vkCmdSetScissor(command_buffer, 0, 1, &full_scissor);
+                return;
             }
+            if (use_split_depth && params.split_view.loss_visualization) {
+                const auto binding = resolvePanelOverlayDepth(ctx, params, true);
+                draw_all_with_binding(binding.descriptor_set, binding.depth_viewport_rect,
+                                      binding.depth_params, binding.uv_region, binding.ndc_to_view_coeffs);
+                return;
+            }
+            draw_all_with_binding(frame.shape_overlay_descriptor_set,
+                                  ctx.viewport_rect_push,
+                                  depth_params,
+                                  glm::vec4(params.depth_blit.uv_scale, params.depth_blit.uv_clamp_max),
+                                  params.depth_blit.ndc_to_view_coeffs);
         }
 
         void recordBaseOverlayPass(VkCommandBuffer command_buffer, const VulkanViewportPassParams& params) {
@@ -3027,13 +3344,42 @@ namespace lfs::vis {
         void recordWorldShapePass(const ViewportRecordContext& ctx,
                                   const VulkanViewportPassParams& params) {
             auto& frame = resourcesForFrame(params.frame_slot);
+            if (sceneSplitActive(params)) {
+                if (params.split_view.loss_visualization) {
+                    const auto binding = resolvePanelOverlayDepth(ctx, params, true);
+                    const ShapeOverlayPush push{
+                        .viewport_rect = binding.depth_viewport_rect,
+                        .params = binding.depth_params,
+                        .uv_region = binding.uv_region,
+                        .ndc_to_view_coeffs = binding.ndc_to_view_coeffs};
+                    recordShapeOverlays(ctx.cmd, frame.shape_overlay, binding.descriptor_set, push);
+                    return;
+                }
+                for (const bool right_panel : {false, true}) {
+                    const auto binding = resolvePanelOverlayDepth(ctx, params, right_panel);
+                    if (binding.scissor.extent.width == 0 || binding.scissor.extent.height == 0) {
+                        continue;
+                    }
+                    vkCmdSetScissor(ctx.cmd, 0, 1, &binding.scissor);
+                    const ShapeOverlayPush push{
+                        .viewport_rect = binding.depth_viewport_rect,
+                        .params = binding.depth_params,
+                        .uv_region = binding.uv_region,
+                        .ndc_to_view_coeffs = binding.ndc_to_view_coeffs};
+                    recordShapeOverlays(ctx.cmd, frame.shape_overlay, binding.descriptor_set, push);
+                }
+                const VkRect2D full_scissor{{ctx.rect_x, ctx.rect_y}, {ctx.rect_w, ctx.rect_h}};
+                vkCmdSetScissor(ctx.cmd, 0, 1, &full_scissor);
+                return;
+            }
             const ShapeOverlayPush world_shape_overlay_push{
                 .viewport_rect = ctx.viewport_rect_push,
                 .params = ctx.world_depth_params_push,
                 .uv_region = glm::vec4(params.depth_blit.uv_scale,
                                        params.depth_blit.uv_clamp_max),
                 .ndc_to_view_coeffs = params.depth_blit.ndc_to_view_coeffs};
-            recordShapeOverlays(ctx.cmd, frame.shape_overlay, frame, world_shape_overlay_push);
+            recordShapeOverlays(ctx.cmd, frame.shape_overlay, frame.shape_overlay_descriptor_set,
+                                world_shape_overlay_push);
         }
 
         void recordFrustumPass(const ViewportRecordContext& ctx,
@@ -3054,16 +3400,7 @@ namespace lfs::vis {
                 vkHandleValue(frame.shape_overlay_descriptor_set),
                 vkHandleValue(frame.frustum_instances.buffer));
             vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, frustum_pipeline);
-            const std::array<VkDescriptorSet, 2> sets{
-                frame.shape_overlay_descriptor_set, frame.frustum_descriptor_set};
-            vkCmdBindDescriptorSets(command_buffer,
-                                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                    frustum_pipeline_layout,
-                                    0,
-                                    static_cast<std::uint32_t>(sets.size()),
-                                    sets.data(),
-                                    0,
-                                    nullptr);
+            const bool split_active = sceneSplitActive(params);
             for (const auto& batch : frustumBatches(params)) {
                 if (batch.instance_count == 0 ||
                     batch.first_instance + batch.instance_count > frame.frustum_instances.count) {
@@ -3075,29 +3412,85 @@ namespace lfs::vis {
                     continue;
                 }
                 bindViewport(command_buffer, rect);
-                FrustumPush push{};
                 const float projection_mode = batch.equirectangular ? 2.0f : (batch.orthographic ? 1.0f : 0.0f);
-                push.viewport_rect = glm::vec4(static_cast<float>(rect.x),
-                                               static_cast<float>(rect.y),
-                                               static_cast<float>(rect.width),
-                                               static_cast<float>(rect.height));
-                push.params = glm::vec4(ctx.world_depth_params_push.x,
-                                        ctx.world_depth_params_push.y,
-                                        kFrustumLineThickness,
-                                        projection_mode);
-                push.uv_region = glm::vec4(params.depth_blit.uv_scale,
-                                           params.depth_blit.uv_clamp_max);
-                push.ndc_to_view_coeffs = params.depth_blit.ndc_to_view_coeffs;
-                push.view = batch.view;
-                push.viewport_panel = glm::vec4(batch.viewport_pos, batch.viewport_size);
-                push.projection = glm::vec4(batch.render_size, batch.focal_x, batch.focal_y);
-                vkCmdPushConstants(command_buffer,
-                                   frustum_pipeline_layout,
-                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                                   0,
-                                   sizeof(push),
-                                   &push);
-                vkCmdDraw(command_buffer, kFrustumVertexCount, batch.instance_count, 0, batch.first_instance);
+                const std::uint32_t vertex_count =
+                    batch.edge_count > 0 ? batch.edge_count * 6u : kFrustumVertexCount;
+
+                const auto emit_frustum_draw = [&](const VkDescriptorSet depth_set,
+                                                   const glm::vec4& depth_viewport_rect,
+                                                   const glm::vec4& depth_params,
+                                                   const glm::vec4& uv_region,
+                                                   const glm::vec4& ndc_coeffs) {
+                    const std::array<VkDescriptorSet, 2> sets{depth_set, frame.frustum_descriptor_set};
+                    vkCmdBindDescriptorSets(command_buffer,
+                                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            frustum_pipeline_layout,
+                                            0,
+                                            static_cast<std::uint32_t>(sets.size()),
+                                            sets.data(),
+                                            0,
+                                            nullptr);
+                    FrustumPush push{};
+                    push.viewport_rect = depth_viewport_rect;
+                    push.params = glm::vec4(depth_params.x,
+                                            depth_params.y,
+                                            kFrustumLineThickness,
+                                            projection_mode);
+                    push.uv_region = uv_region;
+                    push.ndc_to_view_coeffs = ndc_coeffs;
+                    push.view = batch.view;
+                    push.viewport_panel = glm::vec4(batch.viewport_pos, batch.viewport_size);
+                    push.projection = glm::vec4(batch.render_size, batch.focal_x, batch.focal_y);
+                    vkCmdPushConstants(command_buffer,
+                                       frustum_pipeline_layout,
+                                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0,
+                                       sizeof(push),
+                                       &push);
+                    vkCmdDraw(command_buffer, vertex_count, batch.instance_count, 0, batch.first_instance);
+                };
+
+                if (split_active && params.split_view.left.normalize_x_to_panel) {
+                    // Independent dual view: each batch belongs to its own panel and depth buffer.
+                    const bool right_panel = batch.panel == SplitViewPanelId::Right;
+                    const auto binding = resolvePanelOverlayDepth(ctx, params, right_panel);
+                    emit_frustum_draw(binding.descriptor_set, binding.depth_viewport_rect,
+                                      binding.depth_params, binding.uv_region, binding.ndc_to_view_coeffs);
+                } else if (split_active && !params.split_view.loss_visualization) {
+                    // Shared-viewport split (wipe / node comparison / GT comparison): test each half against its panel depth.
+                    for (const bool right_panel : {false, true}) {
+                        const auto binding = resolvePanelOverlayDepth(ctx, params, right_panel);
+                        const int sx0 = std::max(rect.x, binding.scissor.offset.x);
+                        const int sy0 = std::max(rect.y, binding.scissor.offset.y);
+                        const int sx1 = std::min(rect.x + static_cast<int>(rect.width),
+                                                 binding.scissor.offset.x + static_cast<int>(binding.scissor.extent.width));
+                        const int sy1 = std::min(rect.y + static_cast<int>(rect.height),
+                                                 binding.scissor.offset.y + static_cast<int>(binding.scissor.extent.height));
+                        if (sx1 <= sx0 || sy1 <= sy0) {
+                            continue;
+                        }
+                        const VkRect2D clipped{
+                            .offset = {sx0, sy0},
+                            .extent = {static_cast<std::uint32_t>(sx1 - sx0), static_cast<std::uint32_t>(sy1 - sy0)},
+                        };
+                        vkCmdSetScissor(command_buffer, 0, 1, &clipped);
+                        emit_frustum_draw(binding.descriptor_set, binding.depth_viewport_rect,
+                                          binding.depth_params, binding.uv_region, binding.ndc_to_view_coeffs);
+                    }
+                } else if (split_active && params.split_view.loss_visualization) {
+                    const auto binding = resolvePanelOverlayDepth(ctx, params, true);
+                    emit_frustum_draw(binding.descriptor_set, binding.depth_viewport_rect,
+                                      binding.depth_params, binding.uv_region, binding.ndc_to_view_coeffs);
+                } else {
+                    emit_frustum_draw(frame.shape_overlay_descriptor_set,
+                                      glm::vec4(static_cast<float>(rect.x),
+                                                static_cast<float>(rect.y),
+                                                static_cast<float>(rect.width),
+                                                static_cast<float>(rect.height)),
+                                      ctx.world_depth_params_push,
+                                      glm::vec4(params.depth_blit.uv_scale, params.depth_blit.uv_clamp_max),
+                                      params.depth_blit.ndc_to_view_coeffs);
+                }
             }
         }
 
@@ -3168,7 +3561,8 @@ namespace lfs::vis {
             auto& frame = resourcesForFrame(params.frame_slot);
             // depth_available = 0 → UI shapes (gizmos, pivot) always render in front.
             const ShapeOverlayPush ui_shape_overlay_push{.viewport_rect = ctx.viewport_rect_push};
-            recordShapeOverlays(ctx.cmd, frame.ui_shape_overlay, frame, ui_shape_overlay_push);
+            recordShapeOverlays(ctx.cmd, frame.ui_shape_overlay, frame.shape_overlay_descriptor_set,
+                                ui_shape_overlay_push);
         }
 
         void recordPostUiOverlayPass(VkCommandBuffer command_buffer, const VulkanViewportPassParams& params) {
@@ -3193,6 +3587,17 @@ namespace lfs::vis {
         void record(VkCommandBuffer command_buffer,
                     const VkExtent2D extent,
                     const VulkanViewportPassParams& params) {
+            if (params.camera_effects_frame) {
+                camera_effects_pass.releaseUnused(*context, params.frame_slot, params.camera_effects_enabled,
+                                                  params.camera_dof.lens.pupil_radius > 0.0f);
+                // The graph can skip the pass, so report here. Exports fail with their own error.
+                if (!params.camera_effects_recorded) {
+                    const bool depth_missing = params.camera_dof.needsDepth() && !cameraDepthMatched(params);
+                    if (depth_missing && !camera_depth_missing)
+                        LOG_INFO("Depth of field and haze are skipped until depth matches the displayed scene");
+                    camera_depth_missing = depth_missing;
+                }
+            }
             auto& frame = resourcesForFrame(params.frame_slot);
             const FramebufferRect rect = toFramebufferRect(params, extent);
             if (rect.width == 0 || rect.height == 0 || quad_buffer == VK_NULL_HANDLE) {
@@ -3205,14 +3610,23 @@ namespace lfs::vis {
                 static_cast<float>(rect.width),
                 static_cast<float>(rect.height)};
             const bool depth_available = depth_blit_pass.hasDepth(params.frame_slot);
+            const bool split_right_depth_available =
+                frame.split_has_right_depth && split_depth_blit_pass.hasDepth(params.frame_slot);
+            // w tells the overlay shaders that view depth is orthographic, hence signed:
+            // overlay vertices and the sampled surface may lie at or behind the eye plane.
             const glm::vec4 world_depth_params_push{
                 depth_available ? 1.0f : 0.0f,
                 params.depth_blit.flip_y ? 1.0f : 0.0f,
-                0.0f, 0.0f};
+                0.0f,
+                params.depth_blit.orthographic ? 1.0f : 0.0f};
             bindShapeOverlayDepth(
                 frame,
                 depth_available ? depth_blit_pass.depthView(params.frame_slot) : VK_NULL_HANDLE,
                 depth_available ? depth_blit_pass.depthBindingRevision(params.frame_slot) : 0);
+            bindSplitRightShapeOverlayDepth(
+                frame,
+                split_right_depth_available ? split_depth_blit_pass.depthView(params.frame_slot) : VK_NULL_HANDLE,
+                split_right_depth_available ? split_depth_blit_pass.depthBindingRevision(params.frame_slot) : 0);
 
             bindViewport(command_buffer, rect);
             bindQuad(command_buffer);
@@ -3253,7 +3667,9 @@ namespace lfs::vis {
                 }
                 temporal_pipeline.shutdown();
                 plugin_pipeline.shutdown();
+                camera_effects_pass.shutdown();
                 scene_image_uploader.shutdown();
+                offscreen_scene_image_uploader.shutdown();
                 mesh_pass.shutdown();
                 environment_pass.shutdown();
                 depth_blit_pass.shutdown();
@@ -3358,6 +3774,22 @@ namespace lfs::vis {
         return impl_->init(context);
     }
 
+    void VulkanViewportPass::releaseOffscreenResources(const std::size_t frame_slot) {
+        if (impl_) {
+            if (frame_slot < impl_->frame_resources.size()) {
+                auto& frame = impl_->frame_resources[frame_slot];
+                if (frame.shape_overlay_descriptor_set != VK_NULL_HANDLE)
+                    impl_->bindShapeOverlayDepth(frame, VK_NULL_HANDLE);
+                if (frame.split_right_shape_overlay_descriptor_set != VK_NULL_HANDLE)
+                    impl_->bindSplitRightShapeOverlayDepth(frame, VK_NULL_HANDLE);
+            }
+            impl_->depth_blit_pass.clearFrameBinding(frame_slot);
+            impl_->split_depth_blit_pass.clearFrameBinding(frame_slot);
+            impl_->offscreen_scene_image_uploader.shutdown();
+            impl_->camera_effects_pass.releaseFrame(frame_slot);
+        }
+    }
+
     void VulkanViewportPass::discardImportMesh(uint64_t mesh_id) {
         if (impl_)
             impl_->mesh_pass.discardImport(mesh_id);
@@ -3377,6 +3809,7 @@ namespace lfs::vis {
                 .view_projection = params.mesh_view_projection,
                 .camera_position = params.mesh_camera_position,
                 .camera_backward = params.mesh_camera_backward,
+                .orthographic = params.mesh_orthographic,
                 .depth_view = params.mesh_depth_view,
                 .depth_view_min = params.mesh_depth_view_min,
                 .depth_view_max = params.mesh_depth_view_max,

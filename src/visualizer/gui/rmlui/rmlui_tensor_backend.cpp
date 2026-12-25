@@ -555,9 +555,10 @@ namespace lfs::vis::gui {
     Rml::TextureHandle TensorRmlUiRenderer::LoadTexture(Rml::Vector2i& dimensions,
                                                         const Rml::String& source) {
         if (isPreviewTextureSource(source)) {
-            const auto request = parsePreviewTextureRequest(source);
+            auto request = parsePreviewTextureRequest(source);
             if (!request)
                 return {};
+            impl_->previews.resolveCameraView(*request);
             dimensions = request->layoutDimensions();
             static constexpr Rml::byte transparent_pixel[4] = {0, 0, 0, 0};
             const auto handle = GenerateTexture({transparent_pixel, sizeof(transparent_pixel)}, {1, 1});
@@ -824,6 +825,9 @@ namespace lfs::vis::gui {
     }
     void TensorRmlUiRenderer::setPreviewMemoryProvider(PreviewMemoryProvider provider) {
         impl_->previews.setMemoryProvider(std::move(provider));
+    }
+    void TensorRmlUiRenderer::setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver) {
+        impl_->previews.setCameraUndistortResolver(std::move(resolver));
     }
     UiRendererMemoryStatistics TensorRmlUiRenderer::memoryStatistics() const {
         const std::size_t backdrop_bytes = impl_->frosted_glass.bytes();

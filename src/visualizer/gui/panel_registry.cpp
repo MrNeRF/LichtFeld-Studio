@@ -26,6 +26,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <tuple>
 
 namespace lfs::vis::gui {
 
@@ -35,12 +36,18 @@ namespace lfs::vis::gui {
             return localization.hasKey(source) ? std::string(localization.get(source)) : source;
         }
 
+        auto floatingStackKey(const bool minimized, const uint64_t stack_order,
+                              const int order, const std::string_view label) {
+            return std::tuple{minimized, stack_order, order, label};
+        }
+
         bool supportsWindowControls(const PanelInfo& panel) {
             return panel.space == PanelSpace::Floating && panel.parent_id.empty() && panel.panel &&
                    panel.panel->renderCapabilities().direct &&
                    !panel.has_option(PanelOption::SELF_MANAGED) &&
                    !panel.has_option(PanelOption::HIDE_HEADER) &&
-                   !panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+                   !panel.has_option(PanelOption::FLOAT_IN_VIEWPORT) &&
+                   !panel.has_option(PanelOption::FILL_VIEWPORT);
         }
 
         float floatingUiScale() {
@@ -269,20 +276,24 @@ namespace lfs::vis::gui {
         void writeProvisionalFloatingBounds(const PanelInfo& panel,
                                             FloatingPanelInteraction& interaction) {
             const auto seed = cachedLayoutDrawContext();
-            const bool in_viewport = panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            const bool fill = panel.has_option(PanelOption::FILL_VIEWPORT);
+            const bool in_viewport = fill || panel.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            if (fill && !seed.viewport)
+                return;
             const auto anchor = floatingAnchorRect(seed, in_viewport);
             if (anchor.width <= 0.0f || anchor.height <= 0.0f)
                 return;
 
-            const auto box = resolveFloatingPanelBox(anchor,
-                                                     panel.initial_width,
-                                                     panel.initial_height,
-                                                     interaction.x,
-                                                     interaction.y,
-                                                     interaction.auto_center,
-                                                     in_viewport,
-                                                     floatingUiScale(),
-                                                     interaction.last_height);
+            const auto box = fill ? FloatingPanelBox{anchor.x, anchor.y, anchor.width, anchor.height}
+                                  : resolveFloatingPanelBox(anchor,
+                                                            panel.initial_width,
+                                                            panel.initial_height,
+                                                            interaction.x,
+                                                            interaction.y,
+                                                            interaction.auto_center,
+                                                            in_viewport,
+                                                            floatingUiScale(),
+                                                            interaction.last_height);
             interaction.last_x = box.x;
             interaction.last_y = box.y;
             interaction.last_width = box.width;
@@ -675,9 +686,11 @@ apply_registered_chrome:
     void PanelRegistry::render_space_panels(PanelSpace space, const PanelDrawContext& ctx,
                                             const PanelInputState* input) {
         std::vector<PanelSnapshot> snapshots;
+        bool explicit_floating_raise = false;
         {
             std::lock_guard lock(mutex_);
             if (space == PanelSpace::Floating) {
+                explicit_floating_raise = std::exchange(explicit_floating_raise_pending_, false);
                 for (auto& [id, interaction] : floating_interactions_) {
                     (void)id;
                     interaction.last_bounds_valid = false;
@@ -689,15 +702,10 @@ apply_registered_chrome:
         if (space == PanelSpace::Floating) {
             std::stable_sort(snapshots.begin(), snapshots.end(),
                              [](const PanelSnapshot& a, const PanelSnapshot& b) {
-                                 const bool am = a.float_window_state == FloatingWindowState::Minimized;
-                                 const bool bm = b.float_window_state == FloatingWindowState::Minimized;
-                                 if (am != bm)
-                                     return !am;
-                                 if (a.float_stack_order != b.float_stack_order)
-                                     return a.float_stack_order < b.float_stack_order;
-                                 if (a.order != b.order)
-                                     return a.order < b.order;
-                                 return a.label < b.label;
+                                 return floatingStackKey(a.float_window_state == FloatingWindowState::Minimized,
+                                                         a.float_stack_order, a.order, a.label) <
+                                        floatingStackKey(b.float_window_state == FloatingWindowState::Minimized,
+                                                         b.float_stack_order, b.order, b.label);
                              });
         }
 
@@ -804,7 +812,10 @@ apply_registered_chrome:
                 snap.has_option(PanelOption::SELF_MANAGED))
                 return;
 
-            const bool in_viewport = snap.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            const bool fill = snap.has_option(PanelOption::FILL_VIEWPORT);
+            const bool in_viewport = fill || snap.has_option(PanelOption::FLOAT_IN_VIEWPORT);
+            if (fill && (!ctx.viewport || ctx.viewport->size.x <= 0.0f || ctx.viewport->size.y <= 0.0f))
+                return;
             if (!in_viewport)
                 snap.panel->restoreDesktopWindow();
             if (auto* native = snap.panel->nativeWindow()) {
@@ -825,7 +836,8 @@ apply_registered_chrome:
             if (anchor.width <= 0.0f || anchor.height <= 0.0f)
                 return;
 
-            layout.window_state = snap.float_window_state.value_or(FloatingWindowState::Normal);
+            layout.window_state = fill ? FloatingWindowState::Maximized
+                                       : snap.float_window_state.value_or(FloatingWindowState::Normal);
             if (layout.window_state != FloatingWindowState::Normal) {
                 layout.valid = true;
                 layout.has_user_height = true;
@@ -850,7 +862,7 @@ apply_registered_chrome:
                     layout.pos_y = shelf_top;
                 } else {
                     layout.width = anchor.width;
-                    layout.height = std::max(kTitleH, shelf_anchor.height - shelf_height);
+                    layout.height = fill ? anchor.height : std::max(kTitleH, shelf_anchor.height - shelf_height);
                     layout.pos_x = anchor.x;
                     layout.pos_y = anchor.y;
                 }
@@ -1122,8 +1134,9 @@ apply_registered_chrome:
                                         return entry.second.dragging || entry.second.resizing;
                                     });
 
-                                if (interactive && (layout.mouse_in_panel || layout.mouse_in_resize_grip) &&
-                                    mouse_clicked_left) {
+                                // A click can already have raised another panel through its action.
+                                if (!explicit_floating_raise && interactive &&
+                                    (layout.mouse_in_panel || layout.mouse_in_resize_grip) && mouse_clicked_left) {
                                     bring_floating_panel_to_front_locked(pi);
                                 }
 
@@ -1271,23 +1284,25 @@ apply_registered_chrome:
                         }
 
                         const float forced = layout.window_state != FloatingWindowState::Normal ? h : ((has_user_height && drawn_h > 0 && h > drawn_h) ? h : 0.0f);
-                        PanelInputState masked_resize_input;
+                        const bool covered = hovered_floating_direct >= 0 &&
+                                             static_cast<int>(snap_idx) != hovered_floating_direct;
+                        PanelInputState masked_pointer_input;
                         const PanelInputState* panel_input = input;
-                        if (resize_owns_input && input) {
-                            masked_resize_input = *input;
-                            masked_resize_input.mouse_x = -1.0e9f;
-                            masked_resize_input.mouse_y = -1.0e9f;
-                            for (auto& down : masked_resize_input.mouse_down)
+                        if ((resize_owns_input || covered) && input) {
+                            masked_pointer_input = *input;
+                            masked_pointer_input.mouse_x = -1.0e9f;
+                            masked_pointer_input.mouse_y = -1.0e9f;
+                            for (auto& down : masked_pointer_input.mouse_down)
                                 down = false;
-                            for (auto& clicked : masked_resize_input.mouse_clicked)
+                            for (auto& clicked : masked_pointer_input.mouse_clicked)
                                 clicked = false;
-                            for (auto& released : masked_resize_input.mouse_released)
+                            for (auto& released : masked_pointer_input.mouse_released)
                                 released = false;
-                            masked_resize_input.mouse_button_events.clear();
-                            masked_resize_input.mouse_wheel = 0.0f;
-                            masked_resize_input.mouse_wheel_x = 0.0f;
-                            masked_resize_input.pinch_scale = 1.0f;
-                            panel_input = &masked_resize_input;
+                            masked_pointer_input.mouse_button_events.clear();
+                            masked_pointer_input.mouse_wheel = 0.0f;
+                            masked_pointer_input.mouse_wheel_x = 0.0f;
+                            masked_pointer_input.pinch_scale = 1.0f;
+                            panel_input = &masked_pointer_input;
                         }
                         const auto result = snap.panel->renderDirect({
                                                                          .mode = PanelDirectRenderMode::Draw,
@@ -1544,11 +1559,24 @@ apply_registered_chrome:
         return y_offset;
     }
 
-    bool PanelRegistry::isPositionOverFloatingPanel(const double x, const double y) const {
+    bool PanelRegistry::isPositionOverFloatingPanel(const double x, const double y,
+                                                    const std::string_view above_panel,
+                                                    const bool include_fill_viewport) const {
         const double kResizeEdge = static_cast<double>(floatingResizeEdge());
         const double rounding = std::max(0.0f, theme().sizes.window_rounding);
 
         std::lock_guard lock(mutex_);
+        std::optional<decltype(floatingStackKey(false, 0, 0, {}))> above;
+        if (!above_panel.empty()) {
+            const auto owner = std::ranges::find(panels_, above_panel, &PanelInfo::id);
+            if (owner == panels_.end())
+                return false;
+            const auto found = floating_interactions_.find(owner->id);
+            if (found == floating_interactions_.end())
+                return false;
+            above = floatingStackKey(found->second.window_state == FloatingWindowState::Minimized,
+                                     found->second.stack_order, owner->order, owner->label);
+        }
         for (const auto& panel : panels_) {
             const auto interaction_it = floating_interactions_.find(panel.id);
             if (panel.space != PanelSpace::Floating || !panel.enabled || panel.error_disabled ||
@@ -1556,9 +1584,15 @@ apply_registered_chrome:
                 !interaction_it->second.last_bounds_valid) {
                 continue;
             }
+            const bool is_fill_viewport = panel.has_option(PanelOption::FILL_VIEWPORT);
+            if (is_fill_viewport && !include_fill_viewport)
+                continue;
 
             const auto& interaction = interaction_it->second;
-            if (interaction.window_state != FloatingWindowState::Normal &&
+            if (above && floatingStackKey(interaction.window_state == FloatingWindowState::Minimized,
+                                          interaction.stack_order, panel.order, panel.label) <= *above)
+                continue;
+            if ((interaction.window_state != FloatingWindowState::Normal || is_fill_viewport) &&
                 (x < interaction.last_x || x >= interaction.last_x + interaction.last_width ||
                  y < interaction.last_y || y >= interaction.last_y + interaction.last_height))
                 continue;
@@ -1872,7 +1906,7 @@ apply_registered_chrome:
                 if (saved.float_stack_order != 0)
                     interaction.stack_order =
                         saved.float_stack_order;
-                if (found->has_option(PanelOption::FLOAT_IN_VIEWPORT))
+                if (found->has_option(PanelOption::FLOAT_IN_VIEWPORT) || found->has_option(PanelOption::FILL_VIEWPORT))
                     writeProvisionalFloatingBounds(*found, interaction);
                 requested_project_floating_state_.insert_or_assign(
                     saved.id, saved);
@@ -1943,6 +1977,7 @@ apply_registered_chrome:
         requested_panel_payloads_.clear();
         floating_interactions_.clear();
         next_float_stack_order_ = 1;
+        explicit_floating_raise_pending_ = false;
         minimized_first_slot_ = 0;
         minimized_scroll_to_end_ = false;
         for (auto& panel : panels_) {
@@ -2092,6 +2127,8 @@ apply_registered_chrome:
             lfs::python::request_redraw();
         }
         if (panel_to_notify) {
+            if (!enabled)
+                panel_to_notify->suspendInput();
             try {
                 panel_to_notify->on_visibility_changed(enabled);
             } catch (const std::exception& e) {
@@ -2171,6 +2208,7 @@ apply_registered_chrome:
                     if (interaction.window_state == FloatingWindowState::Minimized)
                         interaction.window_state = interaction.before_minimize;
                     bring_floating_panel_to_front_locked(p);
+                    explicit_floating_raise_pending_ = true;
                     panel = p.panel;
                     break;
                 }

@@ -7,15 +7,16 @@
 #include "lens_lookup.hpp"
 
 #include "core/camera.hpp"
-#include "core/cuda_error.hpp"
 #include "core/environment.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
-#include "core/nn/models/moge2.hpp"
+#include "core/nn/models/anycalib_default.hpp"
+#include "core/nn/models/da3.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
+#include "core/user_paths.hpp"
 #include "lfs/training/depth_camera_projection.hpp"
 #if LFS_BUILD_TRAINER
 #include "depth_anchor_cache.hpp"
@@ -25,9 +26,6 @@
 #include "io/atomic_output.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
-#if LFS_HAS_CUDA
-#include <cuda_runtime.h>
-#endif
 
 #include "indicators.hpp"
 #include <curl/curl.h>
@@ -75,57 +73,33 @@ namespace fs = lfs::core::native_fs;
 
 namespace {
 
-    constexpr std::string_view kDefaultModelFile = "moge-2-vitb-normal.lfw";
-    constexpr std::string_view kDefaultModelUrl =
-        "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-moge2-v1/moge-2-vitb-normal.lfw";
-    constexpr std::string_view kDefaultModelSha256 =
-        "db1fbe8dcd6ff91f6cdb0369c3a31f9f04e1a71a8114573ef189593f10de9cd9";
-    constexpr std::string_view kDefaultModelDownloadMessage =
-        "Downloading MoGe-2 ViT-B normal model weights (MIT license, (c) Microsoft)";
+    constexpr std::string_view kDa3ModelFile = lfs::core::nn::models::kDa3MetricArchive;
+    constexpr std::string_view kDa3ModelUrl = lfs::core::nn::models::kDa3MetricUrl;
+    constexpr std::string_view kDa3ModelSha256 = lfs::core::nn::models::kDa3MetricSha256;
+    constexpr std::string_view kAnyCalibModelFile = lfs::core::nn::models::kAnyCalibGenArchive;
+    constexpr std::string_view kAnyCalibModelUrl = lfs::core::nn::models::kAnyCalibGenUrl;
+    constexpr std::string_view kAnyCalibModelSha256 = lfs::core::nn::models::kAnyCalibGenSha256;
 
     constexpr std::string_view kSam2ModelFile = "sam2.1-hiera-base-plus.lfw";
     constexpr std::string_view kSam2ModelUrl =
         "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-sam2-v1/sam2.1-hiera-base-plus.lfw";
     constexpr std::string_view kSam2ModelSha256 =
         "eb24b1d788fceb44f5d46309a7d55084bd5df0b546199968799a631d6f64575c";
-    constexpr std::string_view kSam2ModelDownloadMessage =
-        "Downloading SAM 2.1 Hiera base+ weights (Apache-2.0, (c) Meta)";
 
-    struct CachedWeightSpec {
-        std::string_view filename;
-        std::string_view url;
-        std::string_view sha256;
-        std::string_view download_message;
-    };
-
-    constexpr CachedWeightSpec kMoge2Weights{
-        kDefaultModelFile,
-        kDefaultModelUrl,
-        kDefaultModelSha256,
-        kDefaultModelDownloadMessage,
-    };
-
-    constexpr CachedWeightSpec kSam2Weights{
-        kSam2ModelFile,
-        kSam2ModelUrl,
-        kSam2ModelSha256,
-        kSam2ModelDownloadMessage,
-    };
     constexpr std::string_view kRomaV1ModelFile = "romav1.lfw";
     constexpr std::string_view kRomaV1ModelUrl =
         "https://github.com/MrNeRF/LichtFeld-Studio/releases/download/model-romav1-v1/romav1.lfw";
     constexpr std::string_view kRomaV1ModelSha256 =
         "9405046ae904c84345d6926d66187abbd3a8728ecc50921f4c430220623d54fc";
-    constexpr std::string_view kRomaV1ModelDownloadMessage =
-        "Downloading RoMa v1 dense matcher weights (MIT, (c) Johan Edstedt et al.; DINOv2 "
-        "backbone Apache-2.0, (c) Meta)";
 
-    constexpr CachedWeightSpec kRomaV1Weights{
-        kRomaV1ModelFile,
-        kRomaV1ModelUrl,
-        kRomaV1ModelSha256,
-        kRomaV1ModelDownloadMessage,
+    struct CachedWeightSpec {
+        std::string_view filename;
+        std::string_view url;
+        std::string_view sha256;
     };
+
+    constexpr CachedWeightSpec kSam2Weights{kSam2ModelFile, kSam2ModelUrl, kSam2ModelSha256};
+    constexpr CachedWeightSpec kRomaV1Weights{kRomaV1ModelFile, kRomaV1ModelUrl, kRomaV1ModelSha256};
 
     constexpr std::string_view kLpipsModelFile = "lpips-vgg16-v0.1.lfw";
     constexpr std::string_view kLpipsModelUrl =
@@ -151,7 +125,8 @@ namespace {
     using lfs::preprocessing::ModelPreparationPhase;
     constexpr std::array kModelCatalog = {
         ModelDescriptor{CachedModel::Sam2, "SAM 2.1 Hiera Base+", "preferences.models.masking", kSam2VideoModelFile, kSam2VideoModelUrl, kSam2VideoModelSha256},
-        ModelDescriptor{CachedModel::Moge2, "MoGe-2 ViT-B", "preferences.models.depth", kDefaultModelFile, kDefaultModelUrl, kDefaultModelSha256},
+        ModelDescriptor{CachedModel::Da3Metric, "DA3 Metric Large", "preferences.models.depth", kDa3ModelFile, kDa3ModelUrl, kDa3ModelSha256},
+        ModelDescriptor{CachedModel::AnyCalib, "AnyCalib ViT-L", "preferences.models.calibration", kAnyCalibModelFile, kAnyCalibModelUrl, kAnyCalibModelSha256},
         ModelDescriptor{CachedModel::Lpips, "LPIPS VGG16 v0.1", "preferences.models.quality", kLpipsModelFile, kLpipsModelUrl, kLpipsModelSha256},
         ModelDescriptor{CachedModel::LlmDet, "LLMDet Tiny", "preferences.models.semantic", kLlmDetModelFile, kLlmDetModelUrl, kLlmDetModelHash},
     };
@@ -162,9 +137,6 @@ namespace {
             throw std::invalid_argument("Unknown cached model");
         return kModelCatalog[index];
     }
-
-    void remove_file_if_exists(const fs::path& path);
-    void replace_file(const fs::path& source, const fs::path& destination);
 
     bool stdout_is_tty() {
 #ifdef _WIN32
@@ -239,118 +211,8 @@ namespace {
                ext == ".webp";
     }
 
-    fs::path home_directory() {
-#ifdef _WIN32
-        if (const auto profile = lfs::core::environment::value("USERPROFILE"))
-            return lfs::core::utf8_to_path(*profile);
-        const auto drive = lfs::core::environment::value("HOMEDRIVE");
-        const auto homepath = lfs::core::environment::value("HOMEPATH");
-        if (drive && homepath)
-            return lfs::core::utf8_to_path(*drive + *homepath);
-#else
-        if (const auto home = lfs::core::environment::value("HOME"))
-            return lfs::core::utf8_to_path(*home);
-#endif
-        return fs::temp_directory_path();
-    }
-
-    fs::path lfw_path_for_onnx(const fs::path& onnx_path) {
-        fs::path out = onnx_path;
-        out.replace_extension(".lfw");
-        return out;
-    }
-
     const char* backend_name(lfs::core::param::InferenceBackend) {
         return "native";
-    }
-
-    fs::path find_nn_export_script() {
-        if (const auto env = lfs::core::environment::value("LFS_NN_EXPORT"))
-            return lfs::core::utf8_to_path(*env);
-        std::error_code ec;
-        std::vector<fs::path> roots;
-#ifdef __linux__
-        const auto exe = fs::read_symlink("/proc/self/exe", ec);
-        if (!ec)
-            roots.push_back(exe.parent_path());
-#endif
-        roots.push_back(fs::current_path());
-        for (const auto& root : roots) {
-            fs::path cursor = root;
-            for (int i = 0; i < 6; ++i) {
-                const auto candidate = cursor / "tools" / "nn_export" / "export_onnx_weights.py";
-                if (fs::is_regular_file(candidate))
-                    return candidate;
-                if (!cursor.has_parent_path() || cursor.parent_path() == cursor)
-                    break;
-                cursor = cursor.parent_path();
-            }
-        }
-        return {};
-    }
-
-    fs::path find_python_for_export(const fs::path& script) {
-        if (const auto env = lfs::core::environment::value("LFS_PYTHON"))
-            return lfs::core::utf8_to_path(*env);
-        if (!script.empty()) {
-            const auto vcpkg = script.parent_path().parent_path().parent_path() / "build" /
-                               "vcpkg_installed" / "x64-linux" / "tools" / "python3" / "python3";
-            if (fs::is_regular_file(vcpkg))
-                return vcpkg;
-        }
-        return "python3";
-    }
-
-    void convert_onnx_to_lfw(const fs::path& onnx_path, const fs::path& lfw_path) {
-        const auto script = find_nn_export_script();
-        if (script.empty()) {
-            throw std::runtime_error(
-                "Native inference needs " + path_to_string(lfw_path) +
-                " next to the ONNX. Could not find tools/nn_export/export_onnx_weights.py. Run:\n"
-                "  python3 tools/nn_export/export_onnx_weights.py --onnx " +
-                path_to_string(onnx_path) + " --out " + path_to_string(lfw_path) +
-                " --fp16 --moge2");
-        }
-        const auto python = find_python_for_export(script);
-        fs::path tmp = lfw_path;
-        tmp += ".tmp";
-        const std::string cmd =
-            path_to_string(python) + " " + path_to_string(script) +
-            " --onnx " + path_to_string(onnx_path) + " --out " +
-            path_to_string(tmp) + " --fp16 --moge2";
-        std::cout << "Converting ONNX weights to " << path_to_string(lfw_path) << "\n";
-#ifdef _WIN32
-        const int rc = _wsystem(lfs::core::utf8_to_wstring(cmd).c_str());
-#else
-        const int rc = std::system(cmd.c_str());
-#endif
-        if (rc != 0 || !fs::is_regular_file(tmp)) {
-            remove_file_if_exists(tmp);
-            throw std::runtime_error(
-                "ONNX to .lfw conversion failed (status " + std::to_string(rc) +
-                "). Install the `onnx` package in that Python and run:\n  " + cmd);
-        }
-        replace_file(tmp, lfw_path);
-    }
-
-    fs::path legacy_model_path() {
-        fs::path root;
-#ifdef _WIN32
-        if (const auto local = lfs::core::environment::value("LOCALAPPDATA"))
-            root = lfs::core::utf8_to_path(*local) / "LichtFeld";
-        else if (const auto temp = lfs::core::environment::value("TEMP"))
-            root = lfs::core::utf8_to_path(*temp) / "LichtFeld";
-        else
-            root = fs::temp_directory_path() / "LichtFeld";
-#else
-        if (const auto xdg = lfs::core::environment::value("XDG_CACHE_HOME"))
-            root = lfs::core::utf8_to_path(*xdg) / "lichtfeld";
-        else if (const auto home = lfs::core::environment::value("HOME"))
-            root = lfs::core::utf8_to_path(*home) / ".cache" / "lichtfeld";
-        else
-            root = fs::temp_directory_path() / "lichtfeld";
-#endif
-        return root / "models" / "Ruicheng" / "moge-2-vitb-normal-onnx" / "model.onnx";
     }
 
     class DownloadIntegrityError : public std::runtime_error {
@@ -409,11 +271,6 @@ namespace {
         return out.str();
     }
 
-    void remove_file_if_exists(const fs::path& path) {
-        std::error_code ec;
-        fs::remove(path, ec);
-    }
-
     void require_sha256(const fs::path& path,
                         std::string_view expected_hash,
                         std::string_view label,
@@ -426,33 +283,6 @@ namespace {
         throw DownloadIntegrityError(std::string(label) + " SHA-256 mismatch for " +
                                      path_to_string(path) + ": expected " +
                                      std::string(expected_hash) + ", got " + hash);
-    }
-
-    void replace_file(const fs::path& source, const fs::path& destination) {
-        std::error_code ec;
-        fs::rename(source, destination, ec);
-        if (!ec)
-            return;
-
-        std::error_code exists_ec;
-        if (fs::exists(destination, exists_ec)) {
-            ec.clear();
-            fs::remove(destination, ec);
-            if (ec) {
-                remove_file_if_exists(source);
-                throw std::runtime_error("Could not replace " + path_to_string(destination) +
-                                         ": " + ec.message());
-            }
-
-            ec.clear();
-            fs::rename(source, destination, ec);
-        }
-
-        if (ec) {
-            remove_file_if_exists(source);
-            throw std::runtime_error("Could not move verified download to " +
-                                     path_to_string(destination) + ": " + ec.message());
-        }
     }
 
     size_t curl_write(void* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -577,7 +407,9 @@ namespace {
     }
 
     fs::path cached_model_path(const std::string_view filename) {
-        return home_directory() / ".lichtfeld" / "onnx" / std::string(filename);
+        if (const auto paths = lfs::core::UserPaths::resolve())
+            return paths->rootDir() / "onnx" / std::string(filename);
+        return fs::temp_directory_path() / ".lichtfeld" / "onnx" / std::string(filename);
     }
 
     bool cached_weight_file_present(const fs::path& path) {
@@ -653,36 +485,8 @@ namespace {
         return std::move(*result);
     }
 
-    fs::path ensure_moge_cached_model(bool no_download, const std::function<bool()>& cancel_requested, const ModelPreparationCallback& progress) {
-        const fs::path path = cached_model_path(kDefaultModelFile);
-        if (!fs::exists(path)) {
-            const fs::path legacy = legacy_model_path();
-            if (fs::is_regular_file(legacy)) {
-                try {
-                    check_download_cancelled(cancel_requested);
-                    fs::create_directories(path.parent_path());
-                    lfs::io::ScopedAtomicOutputFile migration(path);
-                    fs::copy_file(legacy, migration.temp_path(), fs::copy_options::overwrite_existing);
-                    require_sha256(migration.temp_path(), kDefaultModelSha256, "Migrated model", cancel_requested, progress);
-                    check_download_cancelled(cancel_requested);
-                    if (const auto committed = migration.commit(); !committed)
-                        throw std::runtime_error(committed.error().message);
-                    return path;
-                } catch (const DownloadIntegrityError& e) {
-                    std::cerr << e.what() << "\nIgnoring untrusted legacy cached model at "
-                              << path_to_string(legacy) << "\n";
-                }
-            }
-        }
-        auto ensured = ensure_cached_model(kDefaultModelFile, kDefaultModelUrl, kDefaultModelSha256,
-                                           !no_download, "MoGe-2 ViT-B normal model", cancel_requested, progress);
-        if (!ensured)
-            throw lfs::Exception(ensured.error());
-        return std::move(*ensured);
-    }
-
     lfs::core::nn::WeightFile ensure_default_model(const bool no_download) {
-        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Moge2, !no_download);
+        auto result = lfs::preprocessing::prepare_cached_model(CachedModel::Da3Metric, !no_download);
         if (!result)
             throw lfs::Exception(result.error());
         return std::move(*result);
@@ -823,8 +627,11 @@ namespace {
         fs::create_directories(path.parent_path());
         const int compression = std::clamp(png_compression, 0, 9);
         const int bit_depth = std::is_same_v<PixelT, uint16_t> ? 16 : 8;
-        if (!lfs::core::save_png(path, data.data(), width, height, channels, bit_depth, compression))
+        lfs::io::ScopedAtomicOutputFile atomic_output(path);
+        if (!lfs::core::save_png(atomic_output.temp_path(), data.data(), width, height, channels, bit_depth, compression))
             throw std::runtime_error("Failed to write image output: " + path_to_string(path));
+        if (auto committed = atomic_output.commit(); !committed)
+            throw std::runtime_error("Failed to commit image output: " + committed.error().message);
     }
 
     VectorMap tensor_to_vector3(const lfs::core::Tensor& tensor, int fallback_width,
@@ -876,31 +683,22 @@ namespace {
         return SpatialMap{.width = width, .height = height, .values = std::move(values)};
     }
 
-    class NativeMogeSession {
+    class NativeDa3Session {
     public:
-        explicit NativeMogeSession(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
-            auto loaded = prepared ? lfs::core::nn::models::Moge2::load(*prepared, lfs::core::Device::GPU)
-                                   : lfs::core::nn::models::Moge2::load(lfw_path, lfs::core::Device::GPU);
+        explicit NativeDa3Session(const fs::path& lfw_path, const lfs::core::nn::WeightFile* prepared) {
+            auto loaded = prepared ? lfs::core::nn::models::Da3Metric::load(*prepared, lfs::core::Device::GPU)
+                                   : lfs::core::nn::models::Da3Metric::load(lfw_path, lfs::core::Device::GPU);
             if (!loaded)
-                throw std::runtime_error("Failed to load native MoGe-2 weights from " +
+                throw std::runtime_error("Failed to load native DA3METRIC-LARGE weights from " +
                                          path_to_string(lfw_path) + ": " +
                                          std::string(loaded.error().detail()));
             model_ = std::move(*loaded);
-#if LFS_HAS_CUDA
-            int device = 0;
-            cudaDeviceProp properties{};
-            if (cudaGetDevice(&device) != cudaSuccess ||
-                cudaGetDeviceProperties(&properties, device) != cudaSuccess) {
-                throw std::runtime_error("Failed to query native MoGe CUDA device");
-            }
-            LOG_INFO("Normal estimation: native engine on CUDA device {} ({})", device, properties.name);
-#else
-            LOG_INFO("Normal estimation: native engine on {}",
+            LOG_INFO("Depth/normal estimation: native DA3METRIC-LARGE on {}",
                      lfs::core::gpu_backend_name(lfs::core::default_gpu_backend()));
-#endif
         }
 
-        HeadMaps run(const Image& image, int64_t num_tokens) {
+        HeadMaps run(const Image& image, int64_t num_tokens,
+                     const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
             auto chw = hwc_to_nchw(image);
             const auto shape = lfs::core::TensorShape(std::vector<std::size_t>{
                 1, 3, static_cast<std::size_t>(image.height),
@@ -911,36 +709,60 @@ namespace {
                 input_ = lfs::core::Tensor::empty(shape, lfs::core::Device::GPU,
                                                   lfs::core::DataType::Float32);
             }
-            if (lfs::core::gpu_backend_of(input_) != lfs::core::GpuBackend::CUDA) {
-                input_.copy_from(lfs::core::Tensor::from_vector(chw, shape, lfs::core::Device::CPU));
-            }
-#if LFS_HAS_CUDA
-            else {
-                LFS_CUDA_CHECK(cudaMemcpyAsync(input_.data_ptr(), chw.data(), input_.bytes(),
-                                               cudaMemcpyHostToDevice, input_.stream()));
-            }
-#endif
-            auto result = model_.forward(input_, num_tokens);
+            input_.copy_from(lfs::core::Tensor::from_vector(chw, shape, lfs::core::Device::CPU));
+            lfs::core::nn::models::Da3ForwardOptions opts;
+            opts.num_tokens = num_tokens;
+            opts.intrinsics = intrinsics;
+            opts.compute_normal = true;
+            auto result = model_.forward(input_, opts);
             if (!result)
-                throw std::runtime_error("Native MoGe-2 forward failed: " +
+                throw std::runtime_error("Native DA3METRIC-LARGE forward failed: " +
                                          std::string(result.error().detail()));
+
+            auto depth_map = tensor_to_mask(result->depth, image.width, image.height);
+            auto mask_map = tensor_to_mask(result->mask, image.width, image.height);
+            auto normals_map = tensor_to_vector3(result->normal, image.width, image.height);
+
+            const float default_f =
+                0.85f * std::hypot(static_cast<float>(image.width), static_cast<float>(image.height));
+            const float fx = intrinsics.valid() ? intrinsics.fx : default_f;
+            const float fy = intrinsics.valid() ? intrinsics.fy : default_f;
+            const float cx = (intrinsics.valid() && intrinsics.cx > 0.0f)
+                                 ? intrinsics.cx
+                                 : 0.5f * static_cast<float>(image.width);
+            const float cy = (intrinsics.valid() && intrinsics.cy > 0.0f)
+                                 ? intrinsics.cy
+                                 : 0.5f * static_cast<float>(image.height);
+            const float inv_fx = 1.0f / fx;
+            const float inv_fy = 1.0f / fy;
+
+            VectorMap points_map;
+            points_map.width = image.width;
+            points_map.height = image.height;
+            points_map.xyz_hwc.resize(static_cast<std::size_t>(image.width) * image.height * 3);
+            for (int y = 0; y < image.height; ++y) {
+                const float ny = (static_cast<float>(y) + 0.5f - cy) * inv_fy;
+                for (int x = 0; x < image.width; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * image.width + x;
+                    const float z = depth_map.values[idx];
+                    const float nx = (static_cast<float>(x) + 0.5f - cx) * inv_fx;
+                    points_map.xyz_hwc[idx * 3 + 0] = nx * z;
+                    points_map.xyz_hwc[idx * 3 + 1] = ny * z;
+                    points_map.xyz_hwc[idx * 3 + 2] = z;
+                }
+            }
+
             return HeadMaps{
-                .mask = tensor_to_mask(result->mask, image.width, image.height),
-                .points = tensor_to_vector3(result->points, image.width, image.height),
-                .normals = tensor_to_vector3(result->normal, image.width, image.height),
+                .mask = std::move(mask_map),
+                .points = std::move(points_map),
+                .normals = std::move(normals_map),
             };
         }
 
     private:
-        lfs::core::nn::models::Moge2 model_;
+        lfs::core::nn::models::Da3Metric model_;
         lfs::core::Tensor input_;
     };
-
-    void ensure_native_weights(const fs::path& lfw_path, const fs::path& onnx_path) {
-        if (fs::is_regular_file(lfw_path))
-            return;
-        convert_onnx_to_lfw(onnx_path, lfw_path);
-    }
 
     template <typename PixelT>
     std::vector<PixelT> build_depth_png(const SpatialMap& mask,
@@ -1083,7 +905,7 @@ namespace {
             }
             means = means.to(lfs::core::Device::GPU);
 
-            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras);
+            const auto fingerprint = lfs::training::computeAnchorFingerprint(means, scene->cameras, -1, 0);
 
             std::optional<indicators::ProgressBar> anchor_bar;
             lfs::training::DepthAnchorProgress progress;
@@ -1145,21 +967,27 @@ namespace {
         return path_to_string(ec ? path : canonical);
     }
 
-    // Images whose camera is not a pinhole: a monocular estimator assumes one, so these are estimated on
-    // pinhole faces of the lens instead. A bare image folder has no cameras and maps to nothing.
-    std::unordered_map<std::string, LensSource> load_lens_sources(
-        const lfs::core::param::PreprocessParameters& params) {
+    struct CameraCalibrationSources {
         std::unordered_map<std::string, LensSource> lenses;
+        std::unordered_map<std::string, LensSource> pinholes;
+    };
+
+    // Images with calibrated dataset cameras: non-pinhole lenses are estimated on pinhole faces,
+    // while calibrated pinholes supply scaled intrinsics so DA3 depth_to_normal uses true focal lengths.
+    // A bare image folder has no cameras and maps to nothing.
+    CameraCalibrationSources load_lens_sources(
+        const lfs::core::param::PreprocessParameters& params) {
+        CameraCalibrationSources sources;
         try {
             auto loader = lfs::io::Loader::create();
             lfs::io::LoadOptions options;
             options.images_folder = params.images_folder;
             auto result = loader->load(params.dataset_path, options);
             if (!result)
-                return lenses;
+                return sources;
             const auto* scene = std::get_if<lfs::io::LoadedScene>(&result->data);
             if (!scene)
-                return lenses;
+                return sources;
             const auto root = fs::absolute(params.dataset_path).lexically_normal();
             const auto folder = (root / params.images_folder).lexically_normal();
             std::unordered_map<std::string, const lfs::core::Camera*> owners;
@@ -1189,9 +1017,15 @@ namespace {
                 if (!cam)
                     continue;
                 const auto model = cam->camera_model_type();
-                if (model == lfs::core::CameraModelType::PINHOLE || model == lfs::core::CameraModelType::ORTHO)
+                if (model == lfs::core::CameraModelType::ORTHO)
                     continue;
                 auto lens = lfs::preprocessing::make_lens_camera(*cam);
+                if (model == lfs::core::CameraModelType::PINHOLE) {
+                    if (lens.width > 0 && lens.height > 0 && lens.fx > 0.0f && lens.fy > 0.0f) {
+                        sources.pinholes.emplace(key, lens);
+                    }
+                    continue;
+                }
                 // A lens with no face to estimate on would end the whole batch; its image is estimated as it is.
                 try {
                     (void)lfs::preprocessing::plan_lens_faces(lens, 1);
@@ -1199,12 +1033,12 @@ namespace {
                     LOG_WARN("{}: {}; estimating the raw image", key, e.what());
                     continue;
                 }
-                lenses.emplace(key, lens);
+                sources.lenses.emplace(key, lens);
             }
         } catch (const std::exception& e) {
             LOG_WARN("Lens cameras unavailable ({}); estimating on the raw images", e.what());
         }
-        return lenses;
+        return sources;
     }
 
     lfs::preprocessing::LensCamera lens_at(const LensSource& lens, const int width, const int height) {
@@ -1319,29 +1153,47 @@ namespace {
             print_plan_summary(params, plan, &model_path);
 
         if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend())) {
-            throw std::runtime_error("Native MoGe-2 inference requires an available GPU backend");
+            throw std::runtime_error("Native DA3METRIC-LARGE inference requires an available GPU backend");
         }
 
-        const fs::path lfw_path = lfw_path_for_onnx(model_path);
-        if (!prepared)
-            ensure_native_weights(lfw_path, model_path);
-        NativeMogeSession native_session(lfw_path, prepared ? &*prepared : nullptr);
+        NativeDa3Session native_session(model_path, prepared ? &*prepared : nullptr);
         prepared.reset();
         if (!progress)
-            std::cout << "Weights: " << path_to_string(lfw_path) << "\n";
+            std::cout << "Weights: " << path_to_string(model_path) << "\n";
 
-        const auto run_inference = [&](const Image& image, int64_t num_tokens) {
-            return native_session.run(image, num_tokens);
+        const auto run_inference = [&](const Image& image, int64_t num_tokens,
+                                       const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
+            return native_session.run(image, num_tokens, intrinsics);
         };
 
-        const auto lenses = load_lens_sources(params);
+        const auto cal_sources = load_lens_sources(params);
+        const auto& lenses = cal_sources.lenses;
+        const auto& pinholes = cal_sources.pinholes;
         if (!lenses.empty())
             LOG_INFO("Depth/normal estimation: {} images with a non-pinhole lens are estimated on pinhole faces",
                      lenses.size());
+        if (!pinholes.empty())
+            LOG_INFO("Depth/normal estimation: using calibrated pinhole intrinsics for {} images",
+                     pinholes.size());
         const auto estimate = [&](const PreprocessJob& job, const LoadedImage& loaded) -> HeadMaps {
-            const auto lens = lenses.find(lens_key(job.image_path));
-            if (lens == lenses.end())
-                return run_inference(loaded.inference, params.num_tokens);
+            const auto key = lens_key(job.image_path);
+            const auto lens = lenses.find(key);
+            if (lens == lenses.end()) {
+                lfs::core::nn::models::Da3Intrinsics intrinsics{};
+                if (const auto pin = pinholes.find(key); pin != pinholes.end() &&
+                                                         loaded.original.width > 0 && loaded.original.height > 0 &&
+                                                         pin->second.width > 0 && pin->second.height > 0) {
+                    const double img_aspect =
+                        static_cast<double>(loaded.original.width) / static_cast<double>(loaded.original.height);
+                    const double cal_aspect =
+                        static_cast<double>(pin->second.width) / static_cast<double>(pin->second.height);
+                    if (std::abs(img_aspect - cal_aspect) <= 0.01 * cal_aspect) {
+                        const auto scaled = lens_at(pin->second, loaded.inference.width, loaded.inference.height);
+                        intrinsics = {scaled.fx, scaled.fy, scaled.cx, scaled.cy};
+                    }
+                }
+                return run_inference(loaded.inference, params.num_tokens, intrinsics);
+            }
             const Image& original = loaded.original;
             const double grid_scale =
                 std::min(1.0, static_cast<double>(kLensGridSide) / std::max(original.width, original.height));
@@ -1350,9 +1202,11 @@ namespace {
                 lens_at(lens->second, std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
                         std::max(1, static_cast<int>(std::lround(original.height * grid_scale)))),
                 round_to_patch_multiple(params.max_side),
-                [&](const std::vector<float>& face_rgb, const int size) {
-                    auto maps = run_inference(Image{.width = size, .height = size, .rgb_hwc = face_rgb},
-                                              params.num_tokens);
+                [&](const std::vector<float>& face_rgb, const lfs::preprocessing::LensFace& face) {
+                    const float half = 0.5f * static_cast<float>(face.size);
+                    const lfs::core::nn::models::Da3Intrinsics face_k{face.focal, face.focal, half, half};
+                    auto maps = run_inference(Image{.width = face.size, .height = face.size, .rgb_hwc = face_rgb},
+                                              params.num_tokens, face_k);
                     return lfs::preprocessing::LensFaceOutputs{
                         .points = std::move(maps.points.xyz_hwc),
                         .normals = std::move(maps.normals.xyz_hwc),
@@ -1463,7 +1317,7 @@ namespace {
                 fs::path model_path = params.model_path;
                 if (model_path.empty()) {
                     (void)ensure_default_model(params.no_download);
-                    model_path = cached_model_path(model_descriptor(CachedModel::Moge2).filename);
+                    model_path = cached_model_path(model_descriptor(CachedModel::Da3Metric).filename);
                 }
                 if (!progress)
                     std::cout << "Cached model: " << path_to_string(model_path) << "\n";
@@ -1489,7 +1343,7 @@ namespace {
             fs::path model_path = params.model_path;
             if (model_path.empty()) {
                 prepared_weights = ensure_default_model(params.no_download);
-                model_path = cached_model_path(model_descriptor(CachedModel::Moge2).filename);
+                model_path = cached_model_path(model_descriptor(CachedModel::Da3Metric).filename);
             }
 
             if (!prepared_weights && !fs::is_regular_file(model_path))
@@ -1514,9 +1368,16 @@ namespace lfs::preprocessing {
 
     std::optional<LensCamera> lookup_lens_source(const core::param::PreprocessParameters& params,
                                                  const fs::path& image_path) {
-        const auto lenses = load_lens_sources(params);
-        const auto it = lenses.find(lens_key(image_path));
-        return it == lenses.end() ? std::nullopt : std::optional{it->second};
+        const auto sources = load_lens_sources(params);
+        const auto it = sources.lenses.find(lens_key(image_path));
+        return it == sources.lenses.end() ? std::nullopt : std::optional{it->second};
+    }
+
+    std::optional<LensCamera> lookup_pinhole_source(const core::param::PreprocessParameters& params,
+                                                    const fs::path& image_path) {
+        const auto sources = load_lens_sources(params);
+        const auto it = sources.pinholes.find(lens_key(image_path));
+        return it == sources.pinholes.end() ? std::nullopt : std::optional{it->second};
     }
 
     std::span<const ModelDescriptor> model_catalog() { return kModelCatalog; }
@@ -1560,10 +1421,10 @@ namespace lfs::preprocessing {
             while (!lock.try_lock_for(std::chrono::milliseconds(50)))
                 check_download_cancelled(cancel_requested);
             check_download_cancelled(cancel_requested);
-            auto result = mode == ModelPreparationMode::Acquire && model == CachedModel::Moge2
-                              ? lfs::Result<fs::path>(ensure_moge_cached_model(!allow_download, cancel_requested, progress))
-                              : ensure_cached_model(descriptor.filename, descriptor.url, descriptor.sha256,
-                                                    mode == ModelPreparationMode::Acquire && allow_download, descriptor.name, cancel_requested, progress);
+            auto result = ensure_cached_model(
+                descriptor.filename, descriptor.url, descriptor.sha256,
+                mode == ModelPreparationMode::Acquire && allow_download,
+                descriptor.name, cancel_requested, progress);
             if (!result)
                 return result.error();
             return core::nn::WeightFile::open(*result);
@@ -1605,16 +1466,36 @@ namespace lfs::preprocessing {
         }
     }
 
+    lfs::Result<core::nn::WeightFile> ensure_da3_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::Da3Metric, allow_download, cancel_requested, progress);
+    }
+
+    lfs::Result<core::nn::WeightFile> ensure_anycalib_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::AnyCalib, allow_download, cancel_requested, progress);
+    }
+
     lfs::Result<core::nn::WeightFile> ensure_lpips_weights(const bool allow_download) {
         return prepare_cached_model(CachedModel::Lpips, allow_download);
     }
 
-    lfs::Result<core::nn::WeightFile> ensure_sam2_video_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
-        return prepare_cached_model(CachedModel::Sam2, allow_download, cancel_requested);
+    lfs::Result<core::nn::WeightFile> ensure_sam2_video_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::Sam2, allow_download, cancel_requested, progress);
     }
 
-    lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(const bool allow_download, const std::function<bool()>& cancel_requested) {
-        return prepare_cached_model(CachedModel::LlmDet, allow_download, cancel_requested);
+    lfs::Result<core::nn::WeightFile> ensure_llmdet_weights(
+        const bool allow_download,
+        const std::function<bool()>& cancel_requested,
+        const ModelPreparationCallback& progress) {
+        return prepare_cached_model(CachedModel::LlmDet, allow_download, cancel_requested, progress);
     }
 
     PreprocessPlan build_preprocess_plan(const lfs::core::param::PreprocessParameters& params) {

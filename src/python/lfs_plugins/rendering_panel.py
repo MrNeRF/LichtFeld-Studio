@@ -54,25 +54,15 @@ def _mesh_wide_lines_supported():
     return bool(_graphics_capabilities().get("wide_lines", False))
 
 
-
-
-def _set_theme_vignette_style(*, radius=None, softness=None):
-    vignette = _theme_vignette()
-    if vignette is None:
-        return
-    lf.ui.set_theme_vignette_style(
-        float(vignette.intensity),
-        float(vignette.radius if radius is None else radius),
-        float(vignette.softness if softness is None else softness),
-    )
-
-
 SENSOR_HALF_HEIGHT_MM = 12.0
 LOD_BUDGET_MIN = 1
 LOD_BUDGET_FALLBACK_MAX = 5_000_000
 LOD_BUDGET_HARD_MAX = 500_000_000
 
 BOOL_PROPS = [
+    "depth_of_field", "show_focus_point",
+    "haze_enabled",
+    "chromatic_aberration_enabled", "chromatic_reverse",
     "selection_outline_holes",
     "show_coord_axes", "show_pivot", "show_grid", "show_camera_frustums", "hide_disabled_camera_frustums",
     "point_cloud_mode", "selection_outline", "desaturate_unselected", "desaturate_cropping",
@@ -83,7 +73,11 @@ BOOL_PROPS = [
 ]
 
 SLIDER_PROPS = [
+    "aperture_fstop", "focus_distance", "lens_scene_units_per_meter",
     "stochastic_max_frames",
+    "chromatic_shift", "chromatic_edge_bias",
+    "haze_strength", "haze_visibility", "haze_start", "haze_variation",
+    "haze_scale", "haze_turbulence", "haze_speed", "haze_direction",
     "selection_outline_opacity", "selection_outline_width", "selection_outline_threshold",
     "axes_size", "grid_opacity", "collision_preview_opacity", "camera_frustum_scale", "voxel_size",
     "focal_length_mm", "render_scale", "color_exposure", "environment_exposure", "environment_rotation_degrees",
@@ -96,6 +90,19 @@ SLIDER_PROPS = [
 ]
 
 SCRUB_FIELD_DEFS = {
+    "aperture_fstop": ScrubFieldSpec(0.7, 64.0, 0.1, "%.1f", logarithmic=True, log_drag_widths=1.0),
+    "focus_distance": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True, log_drag_widths=1.0),
+    "lens_scene_units_per_meter": ScrubFieldSpec(0.001, 1000.0, 0.001, "%.3f", logarithmic=True, log_drag_widths=1.0),
+    "haze_strength": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_visibility": ScrubFieldSpec(0.01, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "haze_start": ScrubFieldSpec(0.0, 100000.0, 0.01, "%.2f", logarithmic=True),
+    "haze_variation": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_scale": ScrubFieldSpec(25.0, 300.0, 1.0, "%.0f"),
+    "haze_turbulence": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "haze_direction": ScrubFieldSpec(0.0, 360.0, 1.0, "%.0f"),
+    "haze_speed": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
+    "chromatic_shift": ScrubFieldSpec(0.0, 0.8, 0.001, "%.3f"),
+    "chromatic_edge_bias": ScrubFieldSpec(0.0, 100.0, 1.0, "%.0f"),
     "stochastic_max_frames": ScrubFieldSpec(1, 1024, 1, "%d", data_type=int),
     "selection_outline_opacity": ScrubFieldSpec(0, 1, 0.01, "%.2f"),
     "selection_outline_width": ScrubFieldSpec(1, 12, 0.01, "%.2f"),
@@ -105,7 +112,7 @@ SCRUB_FIELD_DEFS = {
     "collision_preview_opacity": ScrubFieldSpec(0, 1, .01, "%.2f"),
     "grid_opacity": ScrubFieldSpec(0.0, 1.0, 0.01, "%.3f"),
     "camera_frustum_scale": ScrubFieldSpec(0.01, 10.0, 0.01, "%.3f"),
-    "voxel_size": ScrubFieldSpec(0.001, 0.1, 0.001, "%.3f"),
+    "voxel_size": ScrubFieldSpec(0.0002, 0.1, 0.0002, "%.4f"),
     "focal_length_mm": ScrubFieldSpec(10.0, 200.0, 0.1, "%.1f"),
     "render_scale": ScrubFieldSpec(0.25, 1.0, 0.01, "%.2f"),
     "color_exposure": ScrubFieldSpec(0.1, 8.0, 0.01, "%.2f"),
@@ -139,6 +146,7 @@ SCRUB_FIELD_DEFS = {
 }
 
 SELECT_PROPS = [
+    "haze_mode",
     "grid_plane", "sh_degree", "raster_backend", "camera_metrics_mode", "mesh_shadow_resolution",
     "depth_filter_viz_mode",
     "color_tonemapping",
@@ -161,21 +169,24 @@ CHROM_FLOAT_PROPS = [
 ]
 
 BACKGROUND_COLOR_PROP = "background_color"
+ENVIRONMENT_COLORS = {BACKGROUND_COLOR_PROP: "editing_background_color", "haze_color": "editing_haze_color"}
 
 COLOR_PROPS = [
     "selection_outline_color",
-    BACKGROUND_COLOR_PROP,
+    *ENVIRONMENT_COLORS,
     "selection_color_preview",
     "selection_color_center_marker",
     "mesh_wireframe_color",
 ]
 
 SECTION_NAMES = (
+    "depth_of_field",
     "viewport",
     "quality",
     "quality_advanced",
     "environment",
     "camera",
+    "chromatic_aberration",
     "lod",
     "lod_advanced",
     "selection",
@@ -186,6 +197,11 @@ SECTION_NAMES = (
 )
 
 LOCALE_KEY = {
+    "depth_of_field": "main_panel.depth_of_field",
+    "show_focus_point": "main_panel.show_focus_point",
+    "aperture_fstop": "main_panel.aperture_fstop",
+    "focus_distance": "main_panel.focus_distance",
+    "lens_scene_units_per_meter": "main_panel.lens_scene_units_per_meter",
     "selection_outline_opacity": "main_panel.selection_outline_opacity",
     "selection_outline_width": "main_panel.selection_outline_width",
     "selection_outline_threshold": "main_panel.selection_outline_threshold",
@@ -206,6 +222,21 @@ LOCALE_KEY = {
     "raster_backend": "main_panel.raster_backend",
     "transparency_mode": "main_panel.transparency_mode",
     "stochastic_max_frames": "main_panel.stochastic_max_frames",
+    "haze_enabled": "main_panel.haze_enabled",
+    "haze_mode": "main_panel.haze_mode",
+    "haze_strength": "main_panel.haze_strength",
+    "haze_visibility": "main_panel.haze_visibility",
+    "haze_start": "main_panel.haze_start",
+    "haze_variation": "main_panel.haze_variation",
+    "haze_scale": "main_panel.haze_scale",
+    "haze_turbulence": "main_panel.haze_turbulence",
+    "haze_direction": "main_panel.haze_direction",
+    "haze_speed": "main_panel.haze_speed",
+    "haze_color": "main_panel.haze_color",
+    "chromatic_aberration_enabled": "main_panel.chromatic_aberration",
+    "chromatic_shift": "main_panel.chromatic_shift",
+    "chromatic_edge_bias": "main_panel.chromatic_edge_bias",
+    "chromatic_reverse": "main_panel.chromatic_reverse",
     "mip_filter": "main_panel.mip_filter",
     "axes_size": "main_panel.axes_size",
     "grid_opacity": "main_panel.grid_opacity",
@@ -232,7 +263,7 @@ LOCALE_KEY = {
     "mesh_shadow_enabled": "main_panel.mesh_shadow_enabled",
     "mesh_shadow_resolution": "main_panel.mesh_shadow_resolution",
     "camera_frustum_scale": "main_panel.camera_frustum_scale",
-    "voxel_size": "main_panel.voxel_size",
+    "voxel_size": "main_panel.point_size",
     "apply_appearance_correction": "main_panel.appearance_correction",
     "ppisp_mode": "main_panel.ppisp_mode",
     "ppisp_exposure": "main_panel.ppisp_exposure",
@@ -334,6 +365,8 @@ class RenderingPanel(Panel):
         self._color_edit_group = None
         self._selection_groups = SelectionGroupsSection(self._show_group_color_picker)
         self._collapsed = set(RENDERING_INITIALLY_COLLAPSED)
+        self._focus_display = (False, "", False, False)
+        self._dof_eligible = False
         self._popup_el = None
         self._doc = None
         self._picker_click_handled = False
@@ -431,6 +464,9 @@ class RenderingPanel(Panel):
             RuntimeState.pivot_mode,
             RuntimeState.language_generation,
             RuntimeState.viewport_toolbar_generation,
+            RuntimeState.viewport_focus_generation,
+            RuntimeState.training_state,
+            RuntimeState.training_running,
         )
         self._reactive_binding.set_handle(self._handle).watch(*native_signals)
         self._reactive_binding.watch(RuntimeState.render_settings_generation, dirty="*")
@@ -520,7 +556,7 @@ class RenderingPanel(Panel):
         model.bind_func("label_lod_max_splats", lambda: _prop_label("lod_max_splats"))
 
         for prop_id in COLOR_PROPS:
-            if prop_id == BACKGROUND_COLOR_PROP:
+            if prop_id in ENVIRONMENT_COLORS:
                 for suffix, channel_index in COLOR_CHANNELS:
                     field = _color_channel_field(prop_id, suffix)
                     self._color_text_bufs[field] = None
@@ -587,6 +623,7 @@ class RenderingPanel(Panel):
 
         model.bind_func("label_hdr_quality", lambda: tr("rendering_panel.section_quality"))
         model.bind_func("label_hdr_environment", lambda: tr("rendering_panel.section_environment"))
+        model.bind_func("label_hdr_depth_of_field", lambda: tr("main_panel.depth_of_field"))
         model.bind_func("label_hdr_advanced", lambda: tr("rendering_panel.advanced"))
         model.bind_func("label_hdr_viewport",
                          lambda: _tr_fallback("rendering_panel.section_viewport", "Viewport & Guides"))
@@ -608,16 +645,20 @@ class RenderingPanel(Panel):
         model.bind_func("label_ppisp_crf",
                          lambda: lf.ui.tr("main_panel.ppisp_crf_advanced") or "CRF")
 
+        model.bind_func("dof_eligible", lambda: self._dof_eligible)
+        model.bind_func("focus_pick_pending", lambda: self._focus_display[0])
+        model.bind_func("focus_point_locked", lambda: self._focus_display[2])
+        model.bind_func("locked_focus_distance", lambda: self._focus_display[1])
+        model.bind_event("pick_focus_point", lambda *_: lf.begin_viewport_focus_pick())
+        model.bind_event("release_focus_point", lambda *_: lf.release_viewport_focus_point())
         model.bind_func("fov_display", self._compute_fov)
         model.bind_func("show_fov_controls", self._show_fov_controls)
 
         model.bind_func("picker_r", lambda: float(self._picker_color()[0]))
         model.bind_func("picker_g", lambda: float(self._picker_color()[1]))
         model.bind_func("picker_b", lambda: float(self._picker_color()[2]))
-        model.bind_func(
-            "editing_background_color",
-            lambda: self._color_edit_prop == BACKGROUND_COLOR_PROP,
-        )
+        for prop, binding in ENVIRONMENT_COLORS.items():
+            model.bind_func(binding, lambda p=prop: self._color_edit_prop == p)
 
         model.bind_func("is_windows", lambda: lf.ui.is_windows_platform())
         model.bind_event("save_defaults", lambda *_: lf.ui.capture_rendering_defaults())
@@ -678,7 +719,23 @@ class RenderingPanel(Panel):
             return False
 
         dirty = self._collision.update()
+        focus_display = (False, "", False, False)
+        eligible = lf.viewport_depth_of_field_eligible()
+        if eligible != self._dof_eligible:
+            self._dof_eligible = eligible
+            self._dirty_model("dof_eligible")
+            dirty = True
+        if eligible and getattr(s, "depth_of_field", False):
+            locked, pending, distance = lf.viewport_focus_state()
+            focus_display = (pending, f"{distance:.2f}" if locked else "", locked, s.show_focus_point)
+        if focus_display != self._focus_display:
+            self._focus_display = focus_display
+            self._dirty_model("focus_pick_pending", "locked_focus_distance", "focus_point_locked", "show_focus_point")
+            dirty = True
         if not getattr(s, "selection_outline", False) and self._color_edit_prop == "selection_outline_color":
+            self._hide_picker()
+            dirty = True
+        if self._color_edit_prop == "haze_color" and (not eligible or not getattr(s, "haze_enabled", False)):
             self._hide_picker()
             dirty = True
         dirty |= self._sync_environment_state()
@@ -1052,7 +1109,7 @@ class RenderingPanel(Panel):
         hex_field = f"{prop_id}_hex"
         if hex_field in self._color_text_bufs:
             self._color_text_bufs[hex_field] = w.color_to_hex(color)
-        if prop_id == BACKGROUND_COLOR_PROP:
+        if prop_id in ENVIRONMENT_COLORS:
             for suffix, channel_index in COLOR_CHANNELS:
                 field = _color_channel_field(prop_id, suffix)
                 self._color_text_bufs[field] = w.color_channel_text(color, channel_index)
@@ -1205,7 +1262,8 @@ class RenderingPanel(Panel):
             body = self._doc.get_element_by_id("body")
             if body is not None:
                 panel_height = float(body.client_height)
-        top = color_picker_popup_top(my, panel_height, _COLOR_PICKER_POPUP_HEIGHT * scale)
+        height = _COLOR_PICKER_POPUP_HEIGHT + (32 if self._color_edit_prop == "haze_color" else 0)
+        top = color_picker_popup_top(my, panel_height, height * scale)
         self._popup_el.set_property("left", f"{left}px")
         self._popup_el.set_property("top", f"{top}px")
         self._popup_el.set_class("visible", True)
@@ -1213,7 +1271,8 @@ class RenderingPanel(Panel):
             self._handle.dirty("picker_r")
             self._handle.dirty("picker_g")
             self._handle.dirty("picker_b")
-            self._handle.dirty("editing_background_color")
+            for binding in ENVIRONMENT_COLORS.values():
+                self._handle.dirty(binding)
 
     def _on_color_click(self, handle, event, args):
         del handle
@@ -1291,7 +1350,8 @@ class RenderingPanel(Panel):
         if self._popup_el:
             self._popup_el.set_class("visible", False)
         if self._handle:
-            self._handle.dirty("editing_background_color")
+            for binding in ENVIRONMENT_COLORS.values():
+                self._handle.dirty(binding)
 
     def _set_ppisp_mode(self, v):
         s = lf.get_render_settings()
@@ -1324,7 +1384,7 @@ class RenderingPanel(Panel):
             suffix_text = f"_{suffix}"
             if field.endswith(suffix_text):
                 prop_id = field[: -len(suffix_text)]
-                if prop_id == BACKGROUND_COLOR_PROP:
+                if prop_id in ENVIRONMENT_COLORS:
                     return prop_id, channel_index
         return None
 

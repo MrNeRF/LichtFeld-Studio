@@ -65,14 +65,11 @@ struct Params {
     float max_color_error;
     uint operation, group_offset;
 };
-struct Push {
-    uint64_t parameters;
-};
-[[vk::push_constant]] Push push;
+[[vk::binding(0, 0)]] ConstantBuffer<Params, Std430DataLayout> parameters;
 groupshared float row[4 * (256 + 128)];
 int clamp_to_edge(int index, int size) { return min(max(index, 0), size - 1); }
 [numthreads(256, 1, 1)] void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
-    Params p = ((Ptr<Params, Access.Read>)push.parameters)[0];
+    Params p = parameters;
     uint group = gid.x + p.group_offset;
     uint nx = (uint(p.width) + 255) / 256;
     int width = p.width, height = p.height, y = int(group / nx);

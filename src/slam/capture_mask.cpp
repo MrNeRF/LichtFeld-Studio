@@ -1,0 +1,1550 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#include "slam/capture_mask.hpp"
+
+#include "image_sequence.hpp"
+
+#include <core/image_io.hpp>
+#include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
+#include <core/slam_capture_path.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <format>
+#include <memory>
+
+namespace lfs::slam {
+    namespace {
+        [[nodiscard]] bool isValidCpuMaskU8(const core::Tensor& t) noexcept {
+            return t.is_valid() && t.device() == core::Device::CPU &&
+                   t.dtype() == core::DataType::UInt8 && t.ndim() == 2 &&
+                   t.is_contiguous() && t.shape()[0] > 0 && t.shape()[1] > 0;
+        }
+
+        [[nodiscard]] bool sampleTensorMaskClear(const core::Tensor& mask,
+                                                 const double u_norm,
+                                                 const double v_norm,
+                                                 const int ref_dim,
+                                                 const int clearance_px) noexcept {
+            if (!isValidCpuMaskU8(mask))
+                return true;
+            const int mh = static_cast<int>(mask.shape()[0]);
+            const int mw = static_cast<int>(mask.shape()[1]);
+            const int mx = std::clamp(static_cast<int>(std::lround(u_norm * double(mw) - 0.5)), 0, mw - 1);
+            const int my = std::clamp(static_cast<int>(std::lround(v_norm * double(mh) - 0.5)), 0, mh - 1);
+            const int r = (clearance_px > 0 && ref_dim > 0)
+                              ? std::max(0, static_cast<int>(std::lround(double(clearance_px) * double(mw) / double(ref_dim))))
+                              : 0;
+            return maskSquareClear(mask.ptr<uint8_t>(), mw, mh, mx, my, r);
+        }
+
+        void applyMaskAndNearest(uint8_t* dst, const int dw, const int dh,
+                                 const uint8_t* src, const int sw, const int sh) noexcept {
+            if (!dst || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+                return;
+            if (dw == sw && dh == sh) {
+                const size_t n = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+                for (size_t i = 0; i < n; ++i) {
+                    if (src[i] == 0)
+                        dst[i] = 0;
+                }
+                return;
+            }
+            const double sx = double(sw) / double(dw);
+            const double sy = double(sh) / double(dh);
+            for (int y = 0; y < dh; ++y) {
+                const int sy_i = std::clamp(static_cast<int>(y * sy), 0, sh - 1);
+                const uint8_t* srow = src + static_cast<size_t>(sy_i) * static_cast<size_t>(sw);
+                uint8_t* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dw);
+                for (int x = 0; x < dw; ++x) {
+                    if (drow[x] == 0)
+                        continue;
+                    const int sx_i = std::clamp(static_cast<int>(x * sx), 0, sw - 1);
+                    if (srow[sx_i] == 0)
+                        drow[x] = 0;
+                }
+            }
+        }
+
+        using AutomaticBracket = std::array<const uint64_t*, 2>;
+
+        [[nodiscard]] bool inClipSpan(const CaptureMaskSpec::AutomaticMask& entry, const uint64_t frame) noexcept {
+            return entry.clip_first <= frame && frame < entry.clip_stop;
+        }
+
+        // The clip-scoped, gap-bounded entries around `frame`.
+        [[nodiscard]] AutomaticBracket automaticBracket(const CaptureMaskSpec& spec, const size_t lens,
+                                                        const uint64_t frame) noexcept {
+            if (lens >= spec.automatic_masks.size() || spec.automatic_masks[lens].empty())
+                return {};
+            const auto& masks = spec.automatic_masks[lens];
+            const auto after = std::ranges::lower_bound(masks, frame, {}, &CaptureMaskSpec::AutomaticMask::frame);
+            const CaptureMaskSpec::AutomaticMask* upper =
+                (after != masks.end() && inClipSpan(*after, frame)) ? &*after : nullptr;
+            const CaptureMaskSpec::AutomaticMask* lower =
+                (after != masks.begin() && inClipSpan(*std::prev(after), frame)) ? &*std::prev(after) : nullptr;
+            if (!lower && !upper)
+                return {};
+            if (upper && upper->frame == frame) {
+                assert(upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
+                return {upper->masked.data(), upper->masked.data()};
+            }
+            if (lower && upper) {
+                assert(lower->masked.size() == CaptureMaskSpec::kAutomaticWords &&
+                       upper->masked.size() == CaptureMaskSpec::kAutomaticWords);
+                const uint64_t limit = std::max(lower->max_gap, upper->max_gap);
+                if (limit == 0 || upper->frame - lower->frame <= limit)
+                    return {lower->masked.data(), upper->masked.data()};
+                const uint64_t half = limit / 2;
+                if (frame - lower->frame <= half)
+                    return {lower->masked.data(), lower->masked.data()};
+                if (upper->frame - frame <= half)
+                    return {upper->masked.data(), upper->masked.data()};
+                return {};
+            }
+            const auto* nearest = lower ? lower : upper;
+            assert(nearest->masked.size() == CaptureMaskSpec::kAutomaticWords);
+            const uint64_t dist = lower ? (frame - lower->frame) : (upper->frame - frame);
+            if (nearest->max_gap > 0 && dist > nearest->max_gap)
+                return {};
+            return {nearest->masked.data(), nearest->masked.data()};
+        }
+
+        [[nodiscard]] bool automaticMasked(const AutomaticBracket& bracket, const int x, const int y) noexcept {
+            const size_t bit = size_t(y) * CaptureMaskSpec::kAutomaticSide + size_t(x);
+            return ((bracket[0][bit / 64] | bracket[1][bit / 64]) >> (bit % 64)) & 1u;
+        }
+
+        [[nodiscard]] bool automaticClear(const AutomaticBracket& bracket, const double u_norm, const double v_norm,
+                                          const int ref_w, const int ref_h, const int clearance_px) noexcept {
+            constexpr int side = CaptureMaskSpec::kAutomaticSide;
+            const int cx = std::clamp(static_cast<int>(u_norm * side), 0, side - 1);
+            const int cy = std::clamp(static_cast<int>(v_norm * side), 0, side - 1);
+            const int rx = clearance_px > 0 && ref_w > 0
+                               ? static_cast<int>(std::lround(double(clearance_px) * side / ref_w))
+                               : 0;
+            const int ry = clearance_px > 0 && ref_h > 0
+                               ? static_cast<int>(std::lround(double(clearance_px) * side / ref_h))
+                               : 0;
+            for (int y = std::max(0, cy - ry); y <= std::min(side - 1, cy + ry); ++y)
+                for (int x = std::max(0, cx - rx); x <= std::min(side - 1, cx + rx); ++x)
+                    if (automaticMasked(bracket, x, y))
+                        return false;
+            return true;
+        }
+
+        void applyAutomaticMask(uint8_t* dst, const int width, const int height, const AutomaticBracket& bracket) {
+            constexpr int side = CaptureMaskSpec::kAutomaticSide;
+            std::vector<uint8_t> keep(static_cast<size_t>(width));
+            int cached_y0 = -1, cached_y1 = -1;
+            bool any_masked = false;
+            for (int y = 0; y < height; ++y) {
+                const int sy0 = static_cast<int>(int64_t(y) * side / height);
+                const int sy1 = std::min(side, std::max(sy0 + 1, static_cast<int>((int64_t(y + 1) * side + height - 1) / height)));
+                if (sy0 != cached_y0 || sy1 != cached_y1) {
+                    cached_y0 = sy0;
+                    cached_y1 = sy1;
+                    any_masked = false;
+                    for (int x = 0; x < width; ++x) {
+                        const int sx0 = static_cast<int>(int64_t(x) * side / width);
+                        const int sx1 = std::min(side, std::max(sx0 + 1, static_cast<int>((int64_t(x + 1) * side + width - 1) / width)));
+                        bool masked = false;
+                        for (int sy = sy0; sy < sy1 && !masked; ++sy)
+                            for (int sx = sx0; sx < sx1; ++sx)
+                                if (automaticMasked(bracket, sx, sy)) {
+                                    masked = true;
+                                    break;
+                                }
+                        keep[size_t(x)] = masked ? 0 : 255;
+                        any_masked |= masked;
+                    }
+                }
+                if (!any_masked)
+                    continue;
+                uint8_t* row = dst + size_t(y) * size_t(width);
+                for (int x = 0; x < width; ++x)
+                    row[x] &= keep[size_t(x)];
+            }
+        }
+
+        void applyUnmaskNearest(uint8_t* dst, const uint8_t* floor_mask, const int dw, const int dh,
+                                const uint8_t* unmask, const int sw, const int sh) noexcept {
+            if (!dst || !floor_mask || !unmask || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+                return;
+            if (dw == sw && dh == sh) {
+                const size_t n = static_cast<size_t>(dw) * static_cast<size_t>(dh);
+                for (size_t i = 0; i < n; ++i) {
+                    if (unmask[i] != 0)
+                        dst[i] = floor_mask[i];
+                }
+                return;
+            }
+            const double sx = double(sw) / double(dw);
+            const double sy = double(sh) / double(dh);
+            for (int y = 0; y < dh; ++y) {
+                const int sy_i = std::clamp(static_cast<int>(y * sy), 0, sh - 1);
+                const uint8_t* urow = unmask + static_cast<size_t>(sy_i) * static_cast<size_t>(sw);
+                const uint8_t* frow = floor_mask + static_cast<size_t>(y) * static_cast<size_t>(dw);
+                uint8_t* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dw);
+                for (int x = 0; x < dw; ++x) {
+                    const int sx_i = std::clamp(static_cast<int>(x * sx), 0, sw - 1);
+                    if (urow[sx_i] != 0)
+                        drow[x] = frow[x];
+                }
+            }
+        }
+    } // namespace
+
+    std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
+        if (image_path.empty())
+            return std::nullopt;
+        std::error_code ec;
+        if (!core::native_fs::is_regular_file(image_path, ec))
+            return std::nullopt;
+        try {
+            auto [raw, mw, mh, mc] = core::load_image(image_path);
+            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
+            if (!raw || mw <= 0 || mh <= 0 || mc < 1)
+                return std::nullopt;
+            auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
+                                            core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t base = i * static_cast<size_t>(mc);
+                const uint8_t luma =
+                    mc >= 3 ? static_cast<uint8_t>(
+                                  (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                   29 * static_cast<int>(raw[base + 2])) >>
+                                  8)
+                            : raw[base];
+                dst[i] = luma > 127 ? 255 : 0;
+            }
+            return mask;
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
+            return std::nullopt;
+        }
+    }
+
+    CaptureMaskSpec CaptureMaskSpec::clone() const {
+        CaptureMaskSpec copy;
+        copy.enable_lens_circle = enable_lens_circle;
+        copy.lens_circle_radius_fraction = lens_circle_radius_fraction;
+        copy.enable_rim_occluder = enable_rim_occluder;
+        auto clone_tensor = [](const core::Tensor& t) -> core::Tensor {
+            return isValidCpuMaskU8(t) ? t.contiguous().clone() : core::Tensor{};
+        };
+        copy.static_lens_valid_mask.resize(static_lens_valid_mask.size());
+        for (size_t i = 0; i < static_lens_valid_mask.size(); ++i)
+            copy.static_lens_valid_mask[i] = clone_tensor(static_lens_valid_mask[i]);
+        copy.static_lens_unmask_mask.resize(static_lens_unmask_mask.size());
+        for (size_t i = 0; i < static_lens_unmask_mask.size(); ++i)
+            copy.static_lens_unmask_mask[i] = clone_tensor(static_lens_unmask_mask[i]);
+        copy.external_static_lens_valid_mask.resize(external_static_lens_valid_mask.size());
+        for (size_t i = 0; i < external_static_lens_valid_mask.size(); ++i)
+            copy.external_static_lens_valid_mask[i] = clone_tensor(external_static_lens_valid_mask[i]);
+        copy.extra_external_static_lens_masks.resize(extra_external_static_lens_masks.size());
+        for (size_t i = 0; i < extra_external_static_lens_masks.size(); ++i) {
+            copy.extra_external_static_lens_masks[i].reserve(extra_external_static_lens_masks[i].size());
+            for (const auto& layer : extra_external_static_lens_masks[i])
+                copy.extra_external_static_lens_masks[i].push_back(clone_tensor(layer));
+        }
+        copy.clip_masks.reserve(clip_masks.size());
+        for (const auto& cm : clip_masks)
+            copy.clip_masks.push_back({cm.lens, cm.first, cm.stop, clone_tensor(cm.valid)});
+        copy.clip_unmask_masks.reserve(clip_unmask_masks.size());
+        for (const auto& cm : clip_unmask_masks)
+            copy.clip_unmask_masks.push_back({cm.lens, cm.first, cm.stop, clone_tensor(cm.valid)});
+        copy.frame_valid_masks.resize(frame_valid_masks.size());
+        for (size_t i = 0; i < frame_valid_masks.size(); ++i) {
+            copy.frame_valid_masks[i].reserve(frame_valid_masks[i].size());
+            for (const auto& [frame_idx, fm] : frame_valid_masks[i]) {
+                copy.frame_valid_masks[i].emplace(
+                    frame_idx,
+                    FrameMask{clone_tensor(fm.valid),
+                              fm.replaces_static, fm.includes_edited_paint, fm.apply_over_file_mask,
+                              clone_tensor(fm.unmask)});
+            }
+        }
+        copy.frame_mask_paths = frame_mask_paths;
+        copy.automatic_masks = automatic_masks;
+        copy.automatic_masks_partial = automatic_masks_partial;
+        copy.swapped_dual_lens_spans = swapped_dual_lens_spans;
+        copy.automatic_masks_in_calibrated_order = automatic_masks_in_calibrated_order;
+        copy.frozen_ = false;
+        return copy;
+    }
+
+    std::shared_ptr<const CaptureMaskSpec> CaptureMaskSpec::snapshot() const {
+        auto frozen = std::make_shared<CaptureMaskSpec>(clone());
+        frozen->markFrozen();
+        return frozen;
+    }
+
+    void CaptureMaskSpec::ensureLensCount(const size_t n) {
+        const size_t target = std::min(n, kMaxMaskLenses);
+        if (static_lens_valid_mask.size() < target)
+            static_lens_valid_mask.resize(target);
+        if (static_lens_unmask_mask.size() < target)
+            static_lens_unmask_mask.resize(target);
+        if (external_static_lens_valid_mask.size() < target)
+            external_static_lens_valid_mask.resize(target);
+        if (extra_external_static_lens_masks.size() < target)
+            extra_external_static_lens_masks.resize(target);
+        if (frame_valid_masks.size() < target)
+            frame_valid_masks.resize(target);
+        if (frame_mask_paths.size() < target)
+            frame_mask_paths.resize(target);
+        if (automatic_masks.size() < target)
+            automatic_masks.resize(target);
+    }
+
+    bool CaptureMaskSpec::setStaticLensMaskFromFile(const size_t lens, const std::filesystem::path& image_path) {
+        if (lens >= kMaxMaskLenses || image_path.empty())
+            return false;
+        auto mask = loadExternalBinaryMaskU8(image_path);
+        if (!mask)
+            return false;
+        ensureLensCount(lens + 1);
+        external_static_lens_valid_mask[lens] = std::move(*mask);
+        extra_external_static_lens_masks[lens].clear();
+        return true;
+    }
+
+    bool CaptureMaskSpec::addStaticLensMaskFromFile(const size_t lens, const std::filesystem::path& image_path) {
+        if (lens >= kMaxMaskLenses || image_path.empty())
+            return false;
+        ensureLensCount(lens + 1);
+        if (!isValidCpuMaskU8(external_static_lens_valid_mask[lens]))
+            return setStaticLensMaskFromFile(lens, image_path);
+
+        auto mask = loadExternalBinaryMaskU8(image_path);
+        if (!mask)
+            return false;
+        extra_external_static_lens_masks[lens].push_back(std::move(*mask));
+        return true;
+    }
+
+    size_t CaptureMaskSpec::loadFrameMasksFromDirectory(const size_t lens, const std::filesystem::path& dir_path) {
+        if (lens >= kMaxMaskLenses || dir_path.empty())
+            return 0;
+        std::error_code ec;
+        if (!core::native_fs::is_directory(dir_path, ec))
+            return 0;
+        std::vector<std::filesystem::path> files;
+        auto it = core::native_fs::directory_iterator(dir_path, ec);
+        for (; !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
+            std::error_code f_ec;
+            if (!it->is_regular_file(f_ec) || f_ec)
+                continue;
+            if (core::detail::is_slam_image_extension(it->path()))
+                files.push_back(core::native_fs::entry_path(dir_path, it->path()));
+        }
+        std::sort(files.begin(), files.end(), core::natural_path_less);
+        if (files.empty())
+            return 0;
+        ensureLensCount(lens + 1);
+        for (size_t i = 0; i < files.size(); ++i)
+            frame_mask_paths[lens][static_cast<uint64_t>(i)] = files[i];
+        return files.size();
+    }
+
+    size_t CaptureMaskSpec::sourceLensFor(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        if (lens >= 2 || swapped_dual_lens_spans.empty())
+            return lens;
+        for (const auto& span : swapped_dual_lens_spans) {
+            if (source_frame_index >= span.first && source_frame_index < span.stop)
+                return lens ^ 1u;
+        }
+        return lens;
+    }
+
+    size_t CaptureMaskSpec::automaticLensFor(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        return automatic_masks_in_calibrated_order ? lens : sourceLensFor(lens, source_frame_index);
+    }
+
+    bool CaptureMaskSpec::hasExternalMasksForLens(const size_t lens) const noexcept {
+        const auto raw_has = [this](const size_t l) noexcept {
+            const bool has_static = l < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[l]);
+            const bool has_ext_static =
+                (l < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[l])) ||
+                (l < extra_external_static_lens_masks.size() &&
+                 std::ranges::any_of(extra_external_static_lens_masks[l], isValidCpuMaskU8));
+            const bool has_frame = l < frame_valid_masks.size() && !frame_valid_masks[l].empty();
+            const bool has_path = l < frame_mask_paths.size() && !frame_mask_paths[l].empty();
+            const bool has_automatic = l < automatic_masks.size() && !automatic_masks[l].empty();
+            return has_static || has_ext_static || has_frame || has_path || has_automatic ||
+                   std::ranges::any_of(clip_masks, [l](const ClipMask& mask) {
+                       return mask.lens == l;
+                   });
+        };
+        if (raw_has(lens))
+            return true;
+        return lens < 2 && !swapped_dual_lens_spans.empty() && raw_has(lens ^ 1u);
+    }
+
+    bool CaptureMaskSpec::hasExternalMasks() const noexcept {
+        if (!clip_masks.empty())
+            return true;
+        const size_t n = std::max({static_lens_valid_mask.size(), external_static_lens_valid_mask.size(),
+                                   frame_valid_masks.size(), frame_mask_paths.size(), automatic_masks.size()});
+        for (size_t lens = 0; lens < n; ++lens) {
+            if (hasExternalMasksForLens(lens))
+                return true;
+        }
+        return false;
+    }
+
+    bool CaptureMaskSpec::hasAutomaticMasks() const noexcept {
+        return std::ranges::any_of(automatic_masks, [](const auto& v) { return !v.empty(); });
+    }
+
+    core::Tensor CaptureMaskSpec::renderAutomaticMask(const size_t lens,
+                                                      const uint64_t source_frame_index,
+                                                      const int width,
+                                                      const int height) const {
+        if (width <= 0 || height <= 0)
+            return {};
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        const auto bracket = automaticBracket(*this, auto_lens, source_frame_index);
+        if (!bracket[0])
+            return {};
+        auto out = core::Tensor::empty_unpinned({size_t(height), size_t(width)}, core::DataType::UInt8);
+        std::memset(out.ptr<uint8_t>(), 255, out.numel());
+        applyAutomaticMask(out.ptr<uint8_t>(), width, height, bracket);
+        return out;
+    }
+
+    bool CaptureMaskSpec::hasFrameMask(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const bool has_t = src_lens < frame_valid_masks.size() && frame_valid_masks[src_lens].contains(source_frame_index);
+        const bool has_p = src_lens < frame_mask_paths.size() && frame_mask_paths[src_lens].contains(source_frame_index);
+        return has_t || has_p;
+    }
+
+    bool CaptureMaskSpec::hasDynamicMaskForFrame(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        if (hasFrameMask(lens, source_frame_index))
+            return true;
+        if (clipMask(lens, source_frame_index) != nullptr || clipUnmaskMask(lens, source_frame_index) != nullptr)
+            return true;
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        return automaticBracket(*this, auto_lens, source_frame_index)[0] != nullptr;
+    }
+
+    bool CaptureMaskSpec::hasStaticOverrideForLens(const size_t src_lens) const noexcept {
+        if (src_lens < frame_valid_masks.size()) {
+            for (const auto& [_, fm] : frame_valid_masks[src_lens]) {
+                if (fm.replaces_static || isValidCpuMaskU8(fm.unmask))
+                    return true;
+            }
+        }
+        return std::ranges::any_of(clip_unmask_masks, [src_lens](const ClipMask& cm) {
+            return cm.lens == src_lens && isValidCpuMaskU8(cm.valid);
+        });
+    }
+
+    core::Tensor CaptureMaskSpec::composeStaticLensValidMask(
+        const size_t src_lens,
+        const int native_w,
+        const int native_h,
+        const core::Tensor& base_native_mask) const {
+        if (native_w <= 0 || native_h <= 0)
+            return {};
+
+        const bool has_base = isValidCpuMaskU8(base_native_mask);
+        const bool has_ext_static =
+            (src_lens < external_static_lens_valid_mask.size() &&
+             isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) ||
+            (src_lens < extra_external_static_lens_masks.size() &&
+             std::ranges::any_of(extra_external_static_lens_masks[src_lens], isValidCpuMaskU8));
+        const bool allow_static_paint = !hasStaticOverrideForLens(src_lens);
+        const bool has_static_paint =
+            allow_static_paint && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
+        const core::Tensor* static_unmask =
+            (allow_static_paint && src_lens < static_lens_unmask_mask.size() &&
+             isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+
+        if (!has_base && !has_ext_static && !has_static_paint)
+            return {};
+        if (!has_ext_static && !has_static_paint)
+            return base_native_mask;
+
+        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
+        if (has_base &&
+            static_cast<int>(base_native_mask.shape()[1]) == native_w &&
+            static_cast<int>(base_native_mask.shape()[0]) == native_h) {
+            std::memcpy(dst, base_native_mask.ptr<uint8_t>(), total);
+        } else {
+            std::memset(dst, 255, total);
+            if (has_base) {
+                applyMaskAndNearest(dst, native_w, native_h, base_native_mask.ptr<uint8_t>(),
+                                    static_cast<int>(base_native_mask.shape()[1]),
+                                    static_cast<int>(base_native_mask.shape()[0]));
+            }
+        }
+
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
+            const auto& m = external_static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
+        }
+
+        std::vector<uint8_t> floor_mask;
+        if (static_unmask && has_static_paint) {
+            floor_mask.resize(total);
+            std::memcpy(floor_mask.data(), dst, total);
+        }
+        if (has_static_paint) {
+            const auto& m = static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (static_unmask && !floor_mask.empty()) {
+            applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, static_unmask->ptr<uint8_t>(),
+                               static_cast<int>(static_unmask->shape()[1]),
+                               static_cast<int>(static_unmask->shape()[0]));
+        }
+        return out;
+    }
+
+    const core::Tensor* CaptureMaskSpec::clipMask(const size_t lens, const uint64_t frame) const noexcept {
+        const size_t src_lens = sourceLensFor(lens, frame);
+        const auto mask = std::ranges::find_if(clip_masks, [src_lens, frame](const ClipMask& clip) {
+            return clip.lens == src_lens && clip.first <= frame && frame < clip.stop;
+        });
+        return mask == clip_masks.end() ? nullptr : &mask->valid;
+    }
+
+    const core::Tensor* CaptureMaskSpec::clipUnmaskMask(const size_t lens, const uint64_t frame) const noexcept {
+        const size_t src_lens = sourceLensFor(lens, frame);
+        const auto mask = std::ranges::find_if(clip_unmask_masks, [src_lens, frame](const ClipMask& clip) {
+            return clip.lens == src_lens && clip.first <= frame && frame < clip.stop;
+        });
+        return mask == clip_unmask_masks.end() ? nullptr : &mask->valid;
+    }
+
+    const CaptureMaskSpec::FrameMask* CaptureMaskSpec::frameMask(const size_t lens, const uint64_t frame) const noexcept {
+        const size_t src_lens = sourceLensFor(lens, frame);
+        if (src_lens >= frame_valid_masks.size())
+            return nullptr;
+        const auto& masks = frame_valid_masks[src_lens];
+        const auto it = masks.find(frame);
+        return it == masks.end() ? nullptr : &it->second;
+    }
+
+    bool CaptureMaskSpec::isPixelValid(const size_t lens,
+                                       const uint64_t source_frame_index,
+                                       const double u_norm,
+                                       const double v_norm,
+                                       const uint8_t* base_mask,
+                                       const int base_w,
+                                       const int base_h,
+                                       const int clearance_px) const noexcept {
+        if (u_norm < 0.0 || u_norm > 1.0 || v_norm < 0.0 || v_norm > 1.0)
+            return false;
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        const int ref_w = base_w > 0 ? base_w : 364;
+        const int ref_h = base_h > 0 ? base_h : ref_w;
+        if (base_mask && base_w > 0 && base_h > 0) {
+            const int bx = std::clamp(static_cast<int>(std::lround(u_norm * double(base_w) - 0.5)), 0, base_w - 1);
+            const int by = std::clamp(static_cast<int>(std::lround(v_norm * double(base_h) - 0.5)), 0, base_h - 1);
+            if (!maskSquareClear(base_mask, base_w, base_h, bx, by, std::max(0, clearance_px)))
+                return false;
+        }
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens]) &&
+            !sampleTensorMaskClear(external_static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
+            return false;
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& layer : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(layer) && !sampleTensorMaskClear(layer, u_norm, v_norm, ref_w, clearance_px))
+                    return false;
+            }
+        }
+        const auto* frame = frameMask(lens, source_frame_index);
+        if (frame && !sampleTensorMaskClear(frame->valid, u_norm, v_norm, ref_w, clearance_px))
+            return false;
+        const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
+        const core::Tensor* static_unmask =
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+        const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
+        const core::Tensor* frame_unmask =
+            (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
+        const bool unmasked_here =
+            (active_unmask && sampleTensorMaskClear(*active_unmask, u_norm, v_norm, ref_w, clearance_px)) ||
+            (frame_unmask && sampleTensorMaskClear(*frame_unmask, u_norm, v_norm, ref_w, clearance_px));
+        if (!unmasked_here && (!frame || !frame->replaces_static) && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens]) &&
+            !sampleTensorMaskClear(static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
+            return false;
+        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
+            automatic[0] && !unmasked_here && !automaticClear(automatic, u_norm, v_norm, ref_w, ref_h, clearance_px))
+            return false;
+        if (!unmasked_here && (!frame || !frame->includes_edited_paint)) {
+            if (const auto* clip = clipMask(lens, source_frame_index);
+                clip && !sampleTensorMaskClear(*clip, u_norm, v_norm, ref_w, clearance_px))
+                return false;
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> CaptureMaskSpec::composeLowresValidMask(
+        const size_t lens,
+        const uint64_t source_frame_index,
+        const int lw,
+        const int lh,
+        const std::vector<uint8_t>& base_lowres) const {
+        if (lw <= 0 || lh <= 0)
+            return {};
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        const size_t total = static_cast<size_t>(lw) * static_cast<size_t>(lh);
+        std::vector<uint8_t> out(total, 255);
+        if (base_lowres.size() == total)
+            std::memcpy(out.data(), base_lowres.data(), total);
+
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
+            const auto& m = external_static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
+        }
+        const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
+        const core::Tensor* static_unmask =
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+        const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
+        const auto* frame = frameMask(lens, source_frame_index);
+        const core::Tensor* frame_unmask =
+            (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
+        std::vector<uint8_t> floor_mask;
+        if (active_unmask || frame_unmask)
+            floor_mask = out;
+
+        if ((!frame || !frame->replaces_static) && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens])) {
+            const auto& m = static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index); automatic[0])
+            applyAutomaticMask(out.data(), lw, lh, automatic);
+        if (!frame || !frame->includes_edited_paint) {
+            if (const auto* clip = clipMask(lens, source_frame_index))
+                applyMaskAndNearest(out.data(), lw, lh, clip->ptr<uint8_t>(),
+                                    static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
+        }
+        if (active_unmask) {
+            applyUnmaskNearest(out.data(), floor_mask.data(), lw, lh, active_unmask->ptr<uint8_t>(),
+                               static_cast<int>(active_unmask->shape()[1]),
+                               static_cast<int>(active_unmask->shape()[0]));
+        }
+        if (frame_unmask) {
+            applyUnmaskNearest(out.data(), floor_mask.data(), lw, lh, frame_unmask->ptr<uint8_t>(),
+                               static_cast<int>(frame_unmask->shape()[1]),
+                               static_cast<int>(frame_unmask->shape()[0]));
+        }
+        if (frame && isValidCpuMaskU8(frame->valid)) {
+            const auto& m = frame->valid;
+            applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        return out;
+    }
+
+    core::Tensor CaptureMaskSpec::composeNativeValidMask(
+        const size_t lens,
+        const uint64_t source_frame_index,
+        const int native_w,
+        const int native_h,
+        const core::Tensor& base_native_mask) const {
+        if (native_w <= 0 || native_h <= 0)
+            return {};
+
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        const auto* frame = frameMask(lens, source_frame_index);
+        const bool has_frame_tensor = frame && isValidCpuMaskU8(frame->valid);
+        const bool has_ext_static =
+            (src_lens < external_static_lens_valid_mask.size() &&
+             isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) ||
+            (src_lens < extra_external_static_lens_masks.size() &&
+             std::ranges::any_of(extra_external_static_lens_masks[src_lens], isValidCpuMaskU8));
+        const bool has_static = !(has_frame_tensor && frame->replaces_static) &&
+                                src_lens < static_lens_valid_mask.size() &&
+                                isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
+        const bool in_path_range = src_lens < frame_mask_paths.size();
+        const auto fit_path = in_path_range ? frame_mask_paths[src_lens].find(source_frame_index)
+                                            : frame_mask_paths[0].end();
+        bool has_frame_path = false;
+        if (in_path_range && fit_path != frame_mask_paths[src_lens].end() && !fit_path->second.empty()) {
+            std::error_code ec;
+            has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
+        }
+
+        const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
+        const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
+        if (!has_ext_static && !has_static && !has_frame_tensor && !has_frame_path && !clip && !automatic[0])
+            return base_native_mask;
+
+        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
+        if (isValidCpuMaskU8(base_native_mask) &&
+            static_cast<int>(base_native_mask.shape()[1]) == native_w &&
+            static_cast<int>(base_native_mask.shape()[0]) == native_h) {
+            std::memcpy(dst, base_native_mask.ptr<uint8_t>(), total);
+        } else {
+            std::memset(dst, 255, total);
+            if (isValidCpuMaskU8(base_native_mask)) {
+                applyMaskAndNearest(dst, native_w, native_h, base_native_mask.ptr<uint8_t>(),
+                                    static_cast<int>(base_native_mask.shape()[1]),
+                                    static_cast<int>(base_native_mask.shape()[0]));
+            }
+        }
+
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
+            const auto& m = external_static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
+        }
+
+        const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
+        const core::Tensor* static_unmask =
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
+                : nullptr;
+        const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
+        const core::Tensor* frame_unmask =
+            (frame && isValidCpuMaskU8(frame->unmask)) ? &frame->unmask : nullptr;
+        std::vector<uint8_t> floor_mask;
+        if (active_unmask || frame_unmask) {
+            floor_mask.resize(total);
+            std::memcpy(floor_mask.data(), dst, total);
+        }
+
+        if (has_static) {
+            const auto& m = static_lens_valid_mask[src_lens];
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+
+        if (automatic[0])
+            applyAutomaticMask(dst, native_w, native_h, automatic);
+
+        if (clip)
+            applyMaskAndNearest(dst, native_w, native_h, clip->ptr<uint8_t>(),
+                                static_cast<int>(clip->shape()[1]), static_cast<int>(clip->shape()[0]));
+
+        bool applied_frame_path = false;
+        if (has_frame_path) {
+            try {
+                auto [raw, mw, mh, mc] = core::load_image(fit_path->second);
+                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
+                if (raw && mw > 0 && mh > 0 && mc >= 1) {
+                    std::vector<uint8_t> gray(static_cast<size_t>(mw) * static_cast<size_t>(mh));
+                    for (size_t i = 0; i < gray.size(); ++i)
+                        gray[i] = raw[i * static_cast<size_t>(mc)] > 127 ? 255 : 0;
+                    applyMaskAndNearest(dst, native_w, native_h, gray.data(), mw, mh);
+                    applied_frame_path = true;
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): preserve the in-memory fallback when the optional
+                // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
+            }
+        }
+        if (active_unmask) {
+            applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, active_unmask->ptr<uint8_t>(),
+                               static_cast<int>(active_unmask->shape()[1]),
+                               static_cast<int>(active_unmask->shape()[0]));
+        }
+        if (frame_unmask) {
+            applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, frame_unmask->ptr<uint8_t>(),
+                               static_cast<int>(frame_unmask->shape()[1]),
+                               static_cast<int>(frame_unmask->shape()[0]));
+        }
+        if (has_frame_tensor && (!applied_frame_path || frame->includes_edited_paint || frame->apply_over_file_mask)) {
+            const auto& m = frame->valid;
+            applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        return out;
+    }
+
+    core::Tensor buildFisheyeCircleMask(const int width,
+                                        const int height,
+                                        const double cx,
+                                        const double cy,
+                                        const double radius_fraction) {
+        if (width <= 0 || height <= 0)
+            return {};
+        auto mask = core::Tensor::empty({static_cast<size_t>(height), static_cast<size_t>(width)},
+                                        core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = mask.ptr<uint8_t>();
+        const double max_r = radius_fraction * double(std::min(width, height));
+        const double max_r2 = max_r * max_r;
+        for (int y = 0; y < height; ++y) {
+            const double dy = double(y) - cy;
+            const double dy2 = dy * dy;
+            uint8_t* row = dst + static_cast<size_t>(y) * static_cast<size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                const double dx = double(x) - cx;
+                row[x] = (dx * dx + dy2 <= max_r2) ? 255 : 0;
+            }
+        }
+        return mask;
+    }
+
+    core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask) {
+        if (!mask.is_valid())
+            return {};
+        core::Tensor cpu = mask.device() == core::Device::CPU ? mask : mask.cpu();
+        if (cpu.dtype() != core::DataType::UInt8)
+            cpu = cpu.to(core::DataType::UInt8);
+        if (cpu.ndim() == 3 && cpu.shape()[2] == 1)
+            cpu = cpu.squeeze(2);
+        else if (cpu.ndim() == 3 && cpu.shape()[0] == 1)
+            cpu = cpu.squeeze(0);
+        if (cpu.ndim() != 2 || cpu.shape()[0] == 0 || cpu.shape()[1] == 0)
+            return {};
+        cpu = cpu.contiguous();
+        const size_t h = cpu.shape()[0];
+        const size_t w = cpu.shape()[1];
+        auto out = core::Tensor::empty({h, w}, core::Device::CPU, core::DataType::UInt8);
+        const uint8_t* src = cpu.ptr<uint8_t>();
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t n = h * w;
+        for (size_t i = 0; i < n; ++i)
+            dst[i] = src[i] != 0 ? 255 : 0;
+        return out;
+    }
+
+    namespace {
+        bool downsampleRgbToGray(const core::Tensor& rgb, int dst_w, int dst_h, std::vector<uint8_t>& out) {
+            if (!rgb.is_valid() || dst_w <= 4 || dst_h <= 4)
+                return false;
+            core::Tensor cpu = rgb.device() == core::Device::CPU ? rgb : rgb.cpu();
+            if (cpu.dtype() != core::DataType::UInt8 || cpu.ndim() < 2)
+                return false;
+            cpu = cpu.contiguous();
+            const int src_h = static_cast<int>(cpu.shape()[0]);
+            const int src_w = static_cast<int>(cpu.shape()[1]);
+            const int channels = cpu.ndim() >= 3 ? static_cast<int>(cpu.shape()[2]) : 1;
+            if (src_w <= 0 || src_h <= 0 || channels < 1)
+                return false;
+            const uint8_t* src = cpu.ptr<uint8_t>();
+            out.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h));
+            for (int y = 0; y < dst_h; ++y) {
+                const int sy = std::clamp(int((double(y) + 0.5) * double(src_h) / double(dst_h)), 0, src_h - 1);
+                const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(src_w) * static_cast<size_t>(channels);
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w);
+                for (int x = 0; x < dst_w; ++x) {
+                    const int sx = std::clamp(int((double(x) + 0.5) * double(src_w) / double(dst_w)), 0, src_w - 1);
+                    const uint8_t* p = srow + static_cast<size_t>(sx) * static_cast<size_t>(channels);
+                    if (channels >= 3) {
+                        drow[x] = static_cast<uint8_t>((77u * p[0] + 150u * p[1] + 29u * p[2]) >> 8);
+                    } else {
+                        drow[x] = p[0];
+                    }
+                }
+            }
+            return true;
+        }
+
+        bool downsampleMaskToValid(const core::Tensor& mask, const int dst_w, const int dst_h,
+                                   std::vector<uint8_t>& out) {
+            if (!isValidCpuMaskU8(mask) || dst_w <= 4 || dst_h <= 4)
+                return false;
+            const int src_h = static_cast<int>(mask.shape()[0]);
+            const int src_w = static_cast<int>(mask.shape()[1]);
+            const uint8_t* src = mask.ptr<uint8_t>();
+            out.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h));
+            for (int y = 0; y < dst_h; ++y) {
+                const int sy = std::clamp(int((double(y) + 0.5) * double(src_h) / double(dst_h)), 0, src_h - 1);
+                const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(src_w);
+                uint8_t* drow = out.data() + static_cast<size_t>(y) * static_cast<size_t>(dst_w);
+                for (int x = 0; x < dst_w; ++x) {
+                    const int sx = std::clamp(int((double(x) + 0.5) * double(src_w) / double(dst_w)), 0, src_w - 1);
+                    drow[x] = srow[sx] != 0 ? 1 : 0;
+                }
+            }
+            return true;
+        }
+
+        // Excludes constant near-black outer circular fisheye vignette corners (seeded strictly from
+        // the 4 image corners) so black lens borders never masquerade as bottom-anchored scene occluders
+        // or depress upper-scene camera motion statistics.
+        void excludeCornerVignette(const std::vector<uint8_t>& max_gray, const int w, const int h,
+                                   std::vector<uint8_t>& valid) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (max_gray.size() != total || valid.size() != total)
+                return;
+            constexpr uint8_t kVignetteMaxGray = 4;
+            std::vector<int> queue;
+            std::vector<uint8_t> visited(total, 0);
+            const std::array<std::pair<int, int>, 4> corners{{{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1}}};
+            for (const auto& [cx, cy] : corners) {
+                const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(w) + static_cast<size_t>(cx);
+                if (max_gray[idx] <= kVignetteMaxGray && !visited[idx]) {
+                    visited[idx] = 1;
+                    queue.push_back(static_cast<int>(idx));
+                }
+            }
+            if (queue.empty())
+                return;
+            size_t head = 0;
+            while (head < queue.size()) {
+                const int cur = queue[head++];
+                const int cy = cur / w;
+                const int cx = cur % w;
+                const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+                const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = nx_arr[d];
+                    const int ny = ny_arr[d];
+                    if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+                        continue;
+                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (!visited[nidx] && max_gray[nidx] <= kVignetteMaxGray) {
+                        visited[nidx] = 1;
+                        queue.push_back(static_cast<int>(nidx));
+                    }
+                }
+            }
+            // Only apply corner-vignette exclusion when black corners form a real vignette border
+            // (and never erase an entire all-black frame).
+            if (queue.size() >= 16 && queue.size() < total / 2) {
+                for (const int idx : queue)
+                    valid[static_cast<size_t>(idx)] = 0;
+            }
+        }
+
+        // Binary morphological erosion/dilation on foreground (1 = masked, 0 = valid).
+        void morphFilterForeground(std::vector<uint8_t>& fg, int w, int h, int radius, bool dilate) {
+            if (radius <= 0 || w <= 0 || h <= 0)
+                return;
+            std::vector<uint8_t> tmp(fg.size(), 0);
+            for (int y = 0; y < h; ++y) {
+                const int y0 = std::max(0, y - radius);
+                const int y1 = std::min(h - 1, y + radius);
+                for (int x = 0; x < w; ++x) {
+                    const int x0 = std::max(0, x - radius);
+                    const int x1 = std::min(w - 1, x + radius);
+                    uint8_t acc = dilate ? 0 : 1;
+                    for (int ny = y0; ny <= y1; ++ny) {
+                        const uint8_t* row = fg.data() + static_cast<size_t>(ny) * static_cast<size_t>(w);
+                        for (int nx = x0; nx <= x1; ++nx) {
+                            if (dilate)
+                                acc |= row[nx];
+                            else
+                                acc &= row[nx];
+                        }
+                    }
+                    tmp[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = acc;
+                }
+            }
+            fg.swap(tmp);
+        }
+
+        size_t filterConnectedBlobs(std::vector<uint8_t>& fg, int w, int h, size_t min_area) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            std::vector<uint8_t> visited(total, 0);
+            std::vector<int> queue;
+            queue.reserve(256);
+            size_t kept_pixels = 0;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t seed = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (!fg[seed] || visited[seed])
+                        continue;
+                    queue.clear();
+                    queue.push_back(static_cast<int>(seed));
+                    visited[seed] = 1;
+                    size_t head = 0;
+                    while (head < queue.size()) {
+                        const int cur = queue[head++];
+                        const int cy = cur / w;
+                        const int cx = cur % w;
+                        const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+                        const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+                        for (int d = 0; d < 4; ++d) {
+                            const int nx = nx_arr[d];
+                            const int ny = ny_arr[d];
+                            if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+                                continue;
+                            const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                            if (fg[nidx] && !visited[nidx]) {
+                                visited[nidx] = 1;
+                                queue.push_back(static_cast<int>(nidx));
+                            }
+                        }
+                    }
+                    if (queue.size() < min_area) {
+                        for (const int idx : queue)
+                            fg[static_cast<size_t>(idx)] = 0;
+                    } else {
+                        kept_pixels += queue.size();
+                    }
+                }
+            }
+            return kept_pixels;
+        }
+        core::Tensor detectStaticOperatorTripodMaskFromGrays(
+            const std::vector<std::vector<uint8_t>>& grays,
+            const int w,
+            const int h,
+            const AutoMaskOptions& options,
+            const std::vector<uint8_t>* external_valid = nullptr,
+            bool* out_stationary_retry = nullptr) {
+            if (out_stationary_retry)
+                *out_stationary_retry = false;
+            if (!options.enable_static_operator_tripod || grays.size() < 4)
+                return {};
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+
+            std::vector<double> sum(total, 0.0);
+            std::vector<double> sum_sq(total, 0.0);
+            std::vector<uint8_t> max_gray(total, 0);
+            size_t used = 0;
+            for (const auto& gray : grays) {
+                if (gray.size() != total)
+                    continue;
+                for (size_t i = 0; i < total; ++i) {
+                    const double v = double(gray[i]);
+                    sum[i] += v;
+                    sum_sq[i] += v * v;
+                    if (gray[i] > max_gray[i])
+                        max_gray[i] = gray[i];
+                }
+                ++used;
+            }
+            if (used < 4)
+                return {};
+
+            std::vector<uint8_t> valid(total, 1);
+            if (external_valid && external_valid->size() == total) {
+                for (size_t i = 0; i < total; ++i)
+                    valid[i] = (*external_valid)[i] ? 1 : 0;
+            }
+            excludeCornerVignette(max_gray, w, h, valid);
+
+            // Measure global scene activity across valid upper-half pixels: if the camera itself is
+            // stationary (almost zero temporal variance everywhere), signal stationary retry instead
+            // of falsely masking scene background or permanently locking out detection.
+            const int upper_rows = std::max(1, int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))));
+            size_t upper_active = 0;
+            size_t upper_total = 0;
+            size_t valid_total = 0;
+            const double inv_n = 1.0 / double(used);
+            const double std_thresh_sq = double(options.static_std_threshold) * double(options.static_std_threshold);
+            std::vector<uint8_t> low_var(total, 0);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t i = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    if (!valid[i])
+                        continue;
+                    ++valid_total;
+                    if (y < upper_rows)
+                        ++upper_total;
+                    const double mean = sum[i] * inv_n;
+                    const double var = std::max(0.0, sum_sq[i] * inv_n - mean * mean);
+                    if (var <= std_thresh_sq) {
+                        low_var[i] = 1;
+                    } else if (y < upper_rows) {
+                        ++upper_active;
+                    }
+                }
+            }
+            if (valid_total < 32 || upper_total == 0)
+                return {};
+            // Require camera motion in the upper scene before classifying persistent bottom silhouettes as tripod/operator.
+            if (double(upper_active) < 0.25 * double(upper_total)) {
+                if (out_stationary_retry)
+                    *out_stationary_retry = true;
+                return {};
+            }
+
+            // Flood-fill valid low-variance pixels strictly anchored to the bottom valid border inside
+            // the nadir band (never traversing through invalid/circular-fisheye vignette pixels).
+            std::vector<uint8_t> fg(total, 0);
+            std::vector<int> queue;
+            queue.reserve(valid_total / 4);
+            const int min_y = std::clamp(int(double(h) * (1.0 - std::clamp(options.nadir_band_fraction, 0.1f, 0.6f))), 0, h - 1);
+            const int rim_x0 = int(double(w) * 0.20);
+            const int rim_x1 = int(double(w) * 0.80);
+            const int rim_min_y = std::max(min_y, int(double(h) * 0.82));
+            for (int x = 0; x < w; ++x) {
+                const size_t bot_idx = static_cast<size_t>(h - 1) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                if (valid[bot_idx] && low_var[bot_idx]) {
+                    fg[bot_idx] = 1;
+                    queue.push_back(static_cast<int>(bot_idx));
+                } else if (x >= rim_x0 && x <= rim_x1) {
+                    // For circular fisheye frames where y = h - 1 sits outside the lens circle,
+                    // anchor strictly at the lowest valid pixel along the bottom nadir arc.
+                    for (int y = h - 2; y >= rim_min_y; --y) {
+                        const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                        if (valid[idx]) {
+                            if (low_var[idx] && !fg[idx]) {
+                                fg[idx] = 1;
+                                queue.push_back(static_cast<int>(idx));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            size_t head = 0;
+            while (head < queue.size()) {
+                const int cur = queue[head++];
+                const int cy = cur / w;
+                const int cx = cur % w;
+                const int nx_arr[4] = {cx - 1, cx + 1, cx, cx};
+                const int ny_arr[4] = {cy, cy, cy - 1, cy + 1};
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = nx_arr[d];
+                    const int ny = ny_arr[d];
+                    if (nx < 0 || nx >= w || ny < min_y || ny >= h)
+                        continue;
+                    const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(w) + static_cast<size_t>(nx);
+                    if (valid[nidx] && low_var[nidx] && !fg[nidx]) {
+                        fg[nidx] = 1;
+                        queue.push_back(static_cast<int>(nidx));
+                    }
+                }
+            }
+
+            const size_t min_area = std::max<size_t>(8, size_t(double(valid_total) * double(options.min_blob_fraction)));
+            const size_t kept = filterConnectedBlobs(fg, w, h, min_area);
+            if (kept == 0 || double(kept) > double(valid_total) * double(options.max_masked_fraction))
+                return {};
+            morphFilterForeground(fg, w, h, std::max(1, options.dilation_radius), true);
+
+            auto mask = core::Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                            core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            for (size_t i = 0; i < total; ++i)
+                dst[i] = fg[i] ? 0 : 255;
+            return mask;
+        }
+
+        core::Tensor detectDynamicMotionMaskFromGrays(
+            const std::vector<uint8_t>& prev_g,
+            const std::vector<uint8_t>& curr_g,
+            const int w,
+            const int h,
+            const AutoMaskOptions& options,
+            const std::vector<uint8_t>* external_valid = nullptr) {
+            const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
+            if (!options.enable_dynamic_motion || prev_g.size() != total || curr_g.size() != total)
+                return {};
+            const bool has_valid = external_valid && external_valid->size() == total;
+            const auto is_valid_px = [&](const size_t idx) -> bool {
+                return !has_valid || (*external_valid)[idx] != 0;
+            };
+
+            // Estimate dominant global camera shift (dx, dy) via robust median across textured blocks.
+            constexpr int kGridX = 8;
+            constexpr int kGridY = 6;
+            constexpr int kSearchR = 6;
+            const int bw = std::max(6, w / kGridX);
+            const int bh = std::max(6, h / kGridY);
+            std::vector<int> block_dx;
+            std::vector<int> block_dy;
+            block_dx.reserve(kGridX * kGridY);
+            block_dy.reserve(kGridX * kGridY);
+
+            for (int gy = 0; gy < kGridY; ++gy) {
+                const int y0 = std::max(kSearchR, gy * bh);
+                const int y1 = std::min(h - kSearchR, (gy + 1) * bh);
+                for (int gx = 0; gx < kGridX; ++gx) {
+                    const int x0 = std::max(kSearchR, gx * bw);
+                    const int x1 = std::min(w - kSearchR, (gx + 1) * bw);
+                    if (x1 - x0 < 4 || y1 - y0 < 4)
+                        continue;
+                    double mean = 0.0, mean_sq = 0.0;
+                    int cnt = 0;
+                    int block_total = 0;
+                    for (int y = y0; y < y1; y += 2) {
+                        for (int x = x0; x < x1; x += 2) {
+                            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                            ++block_total;
+                            if (!is_valid_px(idx))
+                                continue;
+                            const double v = double(curr_g[idx]);
+                            mean += v;
+                            mean_sq += v * v;
+                            ++cnt;
+                        }
+                    }
+                    if (cnt == 0 || cnt * 2 < block_total)
+                        continue;
+                    mean /= cnt;
+                    const double var = mean_sq / cnt - mean * mean;
+                    if (var < 25.0)
+                        continue;
+
+                    auto block_sad = [&](const int dx, const int dy) -> int64_t {
+                        int64_t sad = 0;
+                        for (int y = y0; y < y1; y += 2) {
+                            const uint8_t* crow = curr_g.data() + static_cast<size_t>(y) * static_cast<size_t>(w);
+                            const uint8_t* prow = prev_g.data() + static_cast<size_t>(y - dy) * static_cast<size_t>(w);
+                            for (int x = x0; x < x1; x += 2)
+                                sad += std::abs(int(crow[x]) - int(prow[x - dx]));
+                        }
+                        return sad;
+                    };
+
+                    int best_dx = 0, best_dy = 0;
+                    int64_t best_sad = block_sad(0, 0);
+                    // Coarse 2-px step then 1-px refine.
+                    for (int dy = -kSearchR; dy <= kSearchR; dy += 2) {
+                        for (int dx = -kSearchR; dx <= kSearchR; dx += 2) {
+                            const int64_t s = block_sad(dx, dy);
+                            if (s < best_sad) {
+                                best_sad = s;
+                                best_dx = dx;
+                                best_dy = dy;
+                            }
+                        }
+                    }
+                    const int cx = best_dx, cy = best_dy;
+                    for (int dy = std::max(-kSearchR, cy - 1); dy <= std::min(kSearchR, cy + 1); ++dy) {
+                        for (int dx = std::max(-kSearchR, cx - 1); dx <= std::min(kSearchR, cx + 1); ++dx) {
+                            const int64_t s = block_sad(dx, dy);
+                            if (s < best_sad) {
+                                best_sad = s;
+                                best_dx = dx;
+                                best_dy = dy;
+                            }
+                        }
+                    }
+                    block_dx.push_back(best_dx);
+                    block_dy.push_back(best_dy);
+                }
+            }
+
+            int global_dx = 0, global_dy = 0;
+            if (!block_dx.empty()) {
+                std::nth_element(block_dx.begin(), block_dx.begin() + block_dx.size() / 2, block_dx.end());
+                std::nth_element(block_dy.begin(), block_dy.begin() + block_dy.size() / 2, block_dy.end());
+                global_dx = block_dx[block_dx.size() / 2];
+                global_dy = block_dy[block_dy.size() / 2];
+            }
+
+            // Ego-motion-compensated residual with local gradient tolerance to reject thin static edges.
+            std::vector<uint8_t> fg(total, 0);
+            const float thresh = std::max(8.0f, options.motion_residual_threshold);
+            for (int y = 1; y < h - 1; ++y) {
+                const int py = y - global_dy;
+                if (py < 1 || py >= h - 1)
+                    continue;
+                for (int x = 1; x < w - 1; ++x) {
+                    const int px = x - global_dx;
+                    if (px < 1 || px >= w - 1)
+                        continue;
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x);
+                    const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px);
+                    if (!is_valid_px(idx) || !is_valid_px(pidx))
+                        continue;
+                    const float diff = std::abs(float(curr_g[idx]) - float(prev_g[pidx]));
+                    const float gx = std::abs(float(curr_g[idx + 1]) - float(curr_g[idx - 1]));
+                    const float gy = std::abs(float(curr_g[idx + w]) - float(curr_g[idx - w]));
+                    const float grad = 0.5f * std::max(gx, gy);
+                    if (diff - 0.35f * grad >= thresh)
+                        fg[idx] = 1;
+                }
+            }
+
+            // Morphological opening removes isolated noise speckles before connected-component filtering.
+            morphFilterForeground(fg, w, h, 1, false);
+            morphFilterForeground(fg, w, h, 1, true);
+            const size_t min_area = std::max<size_t>(8, size_t(double(total) * double(options.min_blob_fraction)));
+            const size_t kept = filterConnectedBlobs(fg, w, h, min_area);
+            if (kept == 0 || double(kept) > double(total) * double(options.max_masked_fraction))
+                return {};
+            morphFilterForeground(fg, w, h, std::max(1, options.dilation_radius), true);
+
+            auto mask = core::Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                            core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            for (size_t i = 0; i < total; ++i)
+                dst[i] = fg[i] ? 0 : 255;
+            return mask;
+        }
+    } // namespace
+
+    core::Tensor detectStaticOperatorTripodMask(
+        const std::vector<core::Tensor>& frames_rgb_u8,
+        const AutoMaskOptions& options) {
+        if (!options.enable_static_operator_tripod || frames_rgb_u8.size() < 4)
+            return {};
+        const int w = std::clamp(options.work_width, 32, 320);
+        const int h = std::clamp(options.work_height, 24, 240);
+        std::vector<std::vector<uint8_t>> grays;
+        grays.reserve(frames_rgb_u8.size());
+        for (const auto& f : frames_rgb_u8) {
+            std::vector<uint8_t> g;
+            if (downsampleRgbToGray(f, w, h, g))
+                grays.push_back(std::move(g));
+        }
+        return detectStaticOperatorTripodMaskFromGrays(grays, w, h, options);
+    }
+
+    core::Tensor detectDynamicMotionMask(
+        const core::Tensor& prev_rgb_u8,
+        const core::Tensor& curr_rgb_u8,
+        const AutoMaskOptions& options) {
+        if (!options.enable_dynamic_motion || !prev_rgb_u8.is_valid() || !curr_rgb_u8.is_valid())
+            return {};
+        const int w = std::clamp(options.work_width, 32, 320);
+        const int h = std::clamp(options.work_height, 24, 240);
+        std::vector<uint8_t> prev_g, curr_g;
+        if (!downsampleRgbToGray(prev_rgb_u8, w, h, prev_g) ||
+            !downsampleRgbToGray(curr_rgb_u8, w, h, curr_g)) {
+            return {};
+        }
+        return detectDynamicMotionMaskFromGrays(prev_g, curr_g, w, h, options);
+    }
+
+    AutoDynamicMasker::AutoDynamicMasker(AutoMaskOptions options) : options_(options) {}
+
+    void AutoDynamicMasker::reset() { lenses_.clear(); }
+
+    core::Tensor AutoDynamicMasker::processFrame(const size_t lens,
+                                                 const core::Tensor& rgb_u8,
+                                                 const core::Tensor& existing_valid_mask,
+                                                 core::Tensor* automatic_only) {
+        if (automatic_only)
+            *automatic_only = {};
+        if (!rgb_u8.is_valid() || rgb_u8.ndim() < 2)
+            return existing_valid_mask;
+        if (!options_.enable_static_operator_tripod && !options_.enable_dynamic_motion)
+            return existing_valid_mask;
+        if (lens >= lenses_.size())
+            lenses_.resize(lens + 1);
+
+        auto& st = lenses_[lens];
+        const int native_h = static_cast<int>(rgb_u8.shape()[0]);
+        const int native_w = static_cast<int>(rgb_u8.shape()[1]);
+        const int work_w = std::clamp(options_.work_width, 32, 320);
+        const int work_h = std::clamp(options_.work_height, 24, 240);
+
+        std::vector<uint8_t> curr_gray;
+        if (!downsampleRgbToGray(rgb_u8, work_w, work_h, curr_gray))
+            return existing_valid_mask;
+        std::vector<uint8_t> valid_lowres;
+        const bool have_valid_lowres =
+            downsampleMaskToValid(existing_valid_mask, work_w, work_h, valid_lowres);
+        const std::vector<uint8_t>* valid_ptr = have_valid_lowres ? &valid_lowres : nullptr;
+
+        if (options_.enable_static_operator_tripod && !st.static_evaluated) {
+            const size_t target_warmup = std::max<size_t>(4, options_.static_warmup_frames);
+            if (st.warmup_grays.size() >= target_warmup) {
+                st.warmup_grays.erase(st.warmup_grays.begin());
+            }
+            st.warmup_grays.push_back(curr_gray);
+            if (st.warmup_grays.size() >= target_warmup) {
+                bool stationary_retry = false;
+                st.cached_static_mask = detectStaticOperatorTripodMaskFromGrays(
+                    st.warmup_grays, work_w, work_h, options_, valid_ptr, &stationary_retry);
+                ++st.static_warmup_attempts;
+                constexpr size_t kMaxStationaryRetries = 64;
+                if (!stationary_retry || st.static_warmup_attempts >= kMaxStationaryRetries) {
+                    st.warmup_grays.clear();
+                    st.warmup_grays.shrink_to_fit();
+                    st.static_evaluated = true;
+                }
+            }
+        }
+
+        core::Tensor dyn_mask;
+        if (options_.enable_dynamic_motion && !st.prev_gray.empty()) {
+            dyn_mask = detectDynamicMotionMaskFromGrays(
+                st.prev_gray, curr_gray, work_w, work_h, options_, valid_ptr);
+        }
+        st.prev_gray = std::move(curr_gray);
+
+        const bool has_static = isValidCpuMaskU8(st.cached_static_mask);
+        const bool has_dyn = isValidCpuMaskU8(dyn_mask);
+        if (!has_static && !has_dyn)
+            return existing_valid_mask;
+
+        auto out = core::Tensor::empty({static_cast<size_t>(native_h), static_cast<size_t>(native_w)},
+                                       core::Device::CPU, core::DataType::UInt8);
+        uint8_t* dst = out.ptr<uint8_t>();
+        const size_t total = static_cast<size_t>(native_w) * static_cast<size_t>(native_h);
+        if (isValidCpuMaskU8(existing_valid_mask) &&
+            static_cast<int>(existing_valid_mask.shape()[1]) == native_w &&
+            static_cast<int>(existing_valid_mask.shape()[0]) == native_h) {
+            std::memcpy(dst, existing_valid_mask.ptr<uint8_t>(), total);
+        } else {
+            std::memset(dst, 255, total);
+            if (isValidCpuMaskU8(existing_valid_mask)) {
+                applyMaskAndNearest(dst, native_w, native_h, existing_valid_mask.ptr<uint8_t>(),
+                                    static_cast<int>(existing_valid_mask.shape()[1]),
+                                    static_cast<int>(existing_valid_mask.shape()[0]));
+            }
+        }
+        const auto apply_automatic = [&](uint8_t* pixels, const int w, const int h) {
+            if (has_static) {
+                applyMaskAndNearest(pixels, w, h, st.cached_static_mask.ptr<uint8_t>(),
+                                    static_cast<int>(st.cached_static_mask.shape()[1]),
+                                    static_cast<int>(st.cached_static_mask.shape()[0]));
+            }
+            if (has_dyn) {
+                applyMaskAndNearest(pixels, w, h, dyn_mask.ptr<uint8_t>(),
+                                    static_cast<int>(dyn_mask.shape()[1]),
+                                    static_cast<int>(dyn_mask.shape()[0]));
+            }
+        };
+        apply_automatic(dst, native_w, native_h);
+        if (automatic_only && (has_static || has_dyn)) {
+            *automatic_only = core::Tensor::full({size_t(work_h), size_t(work_w)}, 255.0f,
+                                                 core::Device::CPU, core::DataType::UInt8);
+            apply_automatic(automatic_only->ptr<uint8_t>(), work_w, work_h);
+        }
+        return out;
+    }
+
+    lfs::Result<size_t> resolveSlamCameraMaskTarget(
+        const std::string_view camera,
+        const size_t lens_count,
+        const std::span<const std::string> lens_names,
+        const std::span<const std::filesystem::path> lens_paths) {
+        const auto fail = [](std::string message) -> lfs::Result<size_t> {
+            return lfs::make_error({
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
+        if (lens_count == 0)
+            return fail("SLAM capture has no active lenses");
+        const size_t active_lenses = std::min(lens_count, CaptureMaskSpec::kMaxMaskLenses);
+
+        std::vector<size_t> name_matches;
+        const size_t name_limit = std::min(lens_names.size(), active_lenses);
+        for (size_t i = 0; i < name_limit; ++i) {
+            if (!lens_names[i].empty() && lens_names[i] == camera)
+                name_matches.push_back(i);
+        }
+        if (name_matches.size() == 1)
+            return name_matches.front();
+        if (name_matches.size() > 1) {
+            return fail(std::format(
+                "Ambiguous SLAM camera selector '{}' matches {} lenses", camera, name_matches.size()));
+        }
+
+        std::vector<size_t> path_matches;
+        const size_t path_limit = std::min(lens_paths.size(), active_lenses);
+        for (size_t i = 0; i < path_limit; ++i) {
+            if (lens_paths[i].empty())
+                continue;
+            const auto stem = core::path_to_utf8(lens_paths[i].stem());
+            const auto filename = core::path_to_utf8(lens_paths[i].filename());
+            const auto parent = core::path_to_utf8(lens_paths[i].parent_path().filename());
+            if ((!stem.empty() && camera == stem) ||
+                (!filename.empty() && camera == filename) ||
+                (!parent.empty() && camera == parent)) {
+                path_matches.push_back(i);
+            }
+        }
+        if (path_matches.size() == 1)
+            return path_matches.front();
+        if (path_matches.size() > 1) {
+            return fail(std::format(
+                "Ambiguous SLAM camera selector '{}' matches {} capture sources", camera, path_matches.size()));
+        }
+
+        std::string lower(camera);
+        std::ranges::transform(lower, lower.begin(), [](const unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lower == "front" || lower == "left") {
+            if (active_lenses == 2)
+                return size_t{0};
+            return fail(std::format(
+                "SLAM camera selector '{}' requires a 2-lens capture (capture has {} lens(es))",
+                camera, active_lenses));
+        }
+        if (lower == "back" || lower == "rear" || lower == "right") {
+            if (active_lenses == 2)
+                return size_t{1};
+            return fail(std::format(
+                "SLAM camera selector '{}' requires a 2-lens capture (capture has {} lens(es))",
+                camera, active_lenses));
+        }
+
+        std::string_view digits = lower;
+        for (const std::string_view prefix : {"lens_", "lens", "cam_", "cam"}) {
+            if (digits.starts_with(prefix)) {
+                digits.remove_prefix(prefix.size());
+                break;
+            }
+        }
+        if (!digits.empty() && std::ranges::all_of(digits, [](const char c) {
+                return std::isdigit(static_cast<unsigned char>(c)) != 0;
+            })) {
+            size_t idx = 0;
+            auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), idx);
+            if (ec == std::errc{} && ptr == digits.data() + digits.size()) {
+                if (idx < active_lenses)
+                    return idx;
+                return fail(std::format(
+                    "SLAM camera selector '{}' targets lens {}, but capture has only {} lens(es)",
+                    camera, idx, active_lenses));
+            }
+        }
+
+        return fail(std::format(
+            "Unknown SLAM camera selector '{}' (capture has {} lens(es); use 0..{}, lens0/cam0, or omit CAMERA: for all lenses)",
+            camera, active_lenses, active_lenses - 1));
+    }
+
+} // namespace lfs::slam

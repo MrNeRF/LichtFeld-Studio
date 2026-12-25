@@ -6,13 +6,17 @@
 #include "core/editor_context.hpp"
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/events.hpp"
+#include "core/image_io.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/scene.hpp"
 #include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_data_transform.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/tensor.hpp"
 #include "core/training_manager.hpp"
 #include "cuda_backend_test.hpp"
+#include "licht_test_support.hpp"
 #include "operation/ops/edit_ops.hpp"
 #include "operation/pipeline.hpp"
 #include "operation/undo_history.hpp"
@@ -25,6 +29,7 @@
 
 #include <algorithm>
 #include <any>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -1091,6 +1096,42 @@ TEST_F(UndoHistoryTest, SceneGraphMetadataEntryRejectsTopologyChangedReplayBefor
     EXPECT_FALSE(scene.getNode("model")->visible);
 }
 
+TEST_F(UndoHistoryTest, SceneGraphMetadataRestoreAcceptsCameraShellWithoutPayload) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Cameras", lfs::core::NULL_NODE, 1);
+    const auto camera = scene.addCamera(
+        "Shell", group, make_test_camera("shell.png", 99));
+    ASSERT_NE(camera, lfs::core::NULL_NODE);
+    scene.getMutableNode("Shell")->camera.reset();
+    ASSERT_EQ(scene.getNodeById(camera)->camera, nullptr);
+
+    auto before =
+        lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"Shell"});
+    ASSERT_EQ(before.size(), 1u);
+    scene.setCameraTrainingEnabled(camera, false);
+    ASSERT_FALSE(scene.getNodeById(camera)->training_enabled);
+    scene.setNodeVisibility(camera, false);
+    auto after =
+        lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {"Shell"});
+    ASSERT_EQ(after.size(), 1u);
+
+    lfs::vis::op::SceneGraphMetadataEntry entry(
+        *scene_manager,
+        "camera.shell.metadata",
+        {lfs::vis::op::SceneGraphNodeMetadataDiff{
+            .before = std::move(before.front()),
+            .after = std::move(after.front()),
+        }});
+    EXPECT_NO_THROW(entry.undo());
+    EXPECT_TRUE(scene.getNodeById(camera)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(camera)->visible);
+    EXPECT_NO_THROW(entry.redo());
+    EXPECT_FALSE(scene.getNodeById(camera)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(camera)->visible);
+}
+
 TEST_F(UndoHistoryTest, SceneSnapshotRejectsTopologyChangedReplayWithoutMutatingSelection) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     lfs::vis::services().set(scene_manager.get());
@@ -1983,6 +2024,88 @@ TEST_F(UndoHistoryTest, TransformedSelectionClipboardCopyPreservesWorldPosition)
     ASSERT_NE(pasted_node, nullptr);
     ASSERT_NE(pasted_node->model, nullptr);
     EXPECT_EQ(mean_x_values(*pasted_node->model), (std::vector<float>{7.0f, 8.0f, 9.0f}));
+}
+
+TEST_F(UndoHistoryTest, MixedTemporalGaussianClipboardPreservesMotionAndUndoesAsOnePaste) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto moving = make_linear_test_splat(3);
+    auto rows = std::make_shared<std::vector<lfs::core::TemporalSplatRow>>(3);
+    (*rows)[1][9] = 2.0;
+    moving->temporal_rows = rows;
+    moving->temporal_time_range = lfs::core::TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+    timeline->fps = 2.0;
+    timeline->frames = 3;
+    timeline->clips = {{.active_start = 0, .active_end = 3, .core_start = 0, .core_end = 3}};
+    timeline->groups = {{.rows = 3, .clip = 0}};
+    moving->playback_timeline = timeline;
+
+    auto& scene = scene_manager->getScene();
+    const auto moving_id = scene.addSplat("moving", std::move(moving));
+    ASSERT_NE(moving_id, lfs::core::NULL_NODE);
+    auto still = make_linear_test_splat(3);
+    still->lod_tree = std::make_unique<lfs::core::SplatLodTree>();
+    still->lod_tree->child_count = {2, 0, 0};
+    still->lod_tree->child_start = {1, 0, 0};
+    still->lod_tree->lod_level = {1, 0, 0};
+    still->lod_tree->centers = {{0, 0, 0}, {1, 0, 0}, {2, 0, 0}};
+    still->lod_tree->sizes = {4, 1, 1};
+    still->lod_tree->lod_opacity_encoded = true;
+    still->opacity_raw() = Tensor::full({3, 1}, 0.25f, still->means_raw().device());
+    const auto still_id = scene.addSplat("still", std::move(still));
+    ASSERT_NE(still_id, lfs::core::NULL_NODE);
+    const auto transform = glm::scale(glm::translate(glm::mat4(1.0f), glm::vec3(7, 0, 0)), glm::vec3(2, 1, 1));
+    scene.setNodeTransform(moving_id, transform);
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 1, 1, 1})));
+
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+    scene.setNodeTransform(moving_id, glm::mat4(1.0f));
+    const auto pasted = scene_manager->pasteGaussians();
+    ASSERT_EQ(pasted.size(), 2u);
+    const auto check_paste = [&] {
+        const auto* animated = scene.getNode(pasted[0]);
+        const auto* static_node = scene.getNode(pasted[1]);
+        ASSERT_TRUE(animated && animated->model && static_node && static_node->model);
+        ASSERT_TRUE(animated->model->has_temporal_motion());
+        ASSERT_TRUE(animated->model->playback_timeline);
+        EXPECT_EQ(animated->model->temporal_rows->size(), 1u);
+        EXPECT_EQ(animated->model->temporal_rows->front(), (*rows)[1]);
+        EXPECT_EQ(animated->model->playback_timeline->groups.front().rows, 1u);
+        EXPECT_EQ(animated->model->playback_timeline->groups.front().clip, 0);
+        EXPECT_EQ(animated->model->playback_timeline->frames, 3u);
+        EXPECT_EQ(scene.getNodeTransform(animated->id), transform);
+        EXPECT_EQ(mean_x_values(*animated->model), (std::vector<float>{1.0f}));
+        EXPECT_FALSE(static_node->model->has_temporal_motion());
+        EXPECT_FALSE(static_node->model->lod_tree);
+        EXPECT_EQ(mean_x_values(*static_node->model), (std::vector<float>{1.0f, 2.0f}));
+        const auto opacity = static_node->model->get_opacity().cpu().to_vector();
+        ASSERT_EQ(opacity.size(), 2u);
+        EXPECT_NEAR(opacity[0], 0.25f, 1e-6f);
+        EXPECT_NEAR(opacity[1], 0.25f, 1e-6f);
+    };
+    check_paste();
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(scene.getNode(pasted[0]), nullptr);
+    EXPECT_EQ(scene.getNode(pasted[1]), nullptr);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    check_paste();
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    scene.setSelectionMask(std::make_shared<Tensor>(make_uint8_mask({0, 1, 0, 0, 1, 0})));
+    ASSERT_TRUE(scene_manager->copySelectedGaussians());
+    const auto partial = scene_manager->pasteGaussians();
+    ASSERT_EQ(partial.size(), 2u);
+    const auto* partial_static = scene.getNode(partial[1]);
+    ASSERT_TRUE(partial_static && partial_static->model);
+    EXPECT_EQ(mean_x_values(*partial_static->model), (std::vector<float>{1.0f}));
+    const auto opacity = partial_static->model->get_opacity().cpu().to_vector();
+    ASSERT_EQ(opacity.size(), 1u);
+    EXPECT_NEAR(opacity.front(), 0.25f, 1e-6f);
 }
 
 TEST_F(UndoHistoryTest, NodeCopyWithAllRowsDeletedProducesNoClipboard) {
@@ -3741,6 +3864,115 @@ TEST_F(UndoHistoryTest, CameraDeleteUndoRepublishesCameraCount) {
     EXPECT_EQ(lfs::vis::app_store().import_overlay_state.get().num_images, 1u);
 }
 
+TEST_F(UndoHistoryTest, DeletingCamerasRemovesTheirMasksAndUndoBringsThemBack) {
+    using lfs::core::param::CameraMaskSpec;
+    using lfs::core::param::MaskMode;
+    const lfs::test::licht::TemporaryDirectory temporary("camera-mask-undo");
+    const auto write_mask = [&](const std::string& name) {
+        const auto path = temporary.path / name;
+        const std::vector<std::uint8_t> pixels(64 * 64, 255);
+        EXPECT_TRUE(lfs::core::save_png(path, pixels.data(), 64, 64, 1, 8, 0));
+        return path;
+    };
+
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::ParameterManager parameters;
+    ASSERT_TRUE(parameters.ensureLoaded());
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+    lfs::vis::services().set(&parameters);
+
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 3);
+    const auto add_camera = [&](const std::string& name, const int uid, const int camera_id) {
+        return scene.addCamera(
+            name, group,
+            std::make_shared<lfs::core::Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 100.0f, 100.0f, 32.0f, 32.0f,
+                Tensor{}, Tensor{}, lfs::core::CameraModelType::PINHOLE, name, std::filesystem::path{},
+                std::filesystem::path{}, 64, 64, uid, camera_id));
+    };
+    ASSERT_NE(add_camera("a_lens1.png", 1, 1), lfs::core::NULL_NODE);
+    ASSERT_NE(add_camera("a_lens2.png", 2, 2), lfs::core::NULL_NODE);
+    ASSERT_NE(add_camera("b_lens2.png", 3, 2), lfs::core::NULL_NODE);
+
+    const CameraMaskSpec first{.camera = "1", .file = write_mask("lens1.png")};
+    const CameraMaskSpec second{.camera = "2", .file = write_mask("lens2.png")};
+    const std::vector both{first, second};
+    const auto assigned = scene_manager->setDatasetCameraMasks(both);
+    ASSERT_TRUE(assigned) << lfs::format_for_developer(assigned.error());
+    ASSERT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::Ignore);
+    const auto static_masks = [&](const char* const name) {
+        const auto* const node = scene.getNode(name);
+        return node && node->camera ? node->camera->extra_mask_paths() : std::vector<std::filesystem::path>{};
+    };
+    using Paths = std::vector<std::filesystem::path>;
+
+    // Camera 2 still has an image, so its mask stays.
+    ASSERT_TRUE(scene_manager->removeNodesByIdsWithResult({scene.getNodeIdByName("a_lens2.png")}));
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, both);
+
+    ASSERT_TRUE(scene_manager->removeNodesByIdsWithResult({scene.getNodeIdByName("b_lens2.png")}));
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, std::vector{first});
+    EXPECT_EQ(static_masks("a_lens1.png"), Paths{first.file});
+    // The edit that a stale mask used to block.
+    EXPECT_TRUE(scene_manager->setDatasetCameraMasks({first}));
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, both);
+    EXPECT_EQ(static_masks("b_lens2.png"), Paths{second.file});
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(static_masks("a_lens2.png"), Paths{second.file});
+    EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::Ignore);
+
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, both);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, std::vector{first});
+
+    // Without any mask left, masking that was only switched on for them goes off again.
+    ASSERT_TRUE(scene_manager->removeNodesByIdsWithResult({scene.getNodeIdByName("a_lens1.png")}));
+    EXPECT_TRUE(parameters.copyDatasetConfig().camera_masks.empty());
+    EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+    EXPECT_EQ(parameters.copyDatasetConfig().camera_masks, std::vector{first});
+    EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::Ignore);
+}
+
+TEST_F(UndoHistoryTest, UndoingACameraDeleteKeepsItsSourceDetails) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::screen::ScreenService rendering_manager_views;
+    auto rendering_manager = std::make_unique<lfs::vis::RenderingManager>(rendering_manager_views);
+    lfs::vis::services().set(scene_manager.get());
+    lfs::vis::services().set(rendering_manager.get());
+
+    auto& scene = scene_manager->getScene();
+    const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 1);
+    auto camera = make_test_camera("frame.png", 1);
+    camera->set_normal_path("/normals/frame.png");
+    camera->set_prior_sizes({}, {.width = 32, .height = 16});
+    camera->set_has_image(false);
+    camera->set_has_alpha(true);
+    camera->set_capture_seconds(1.5);
+    ASSERT_NE(scene.addCamera("frame.png", group, std::move(camera)), lfs::core::NULL_NODE);
+
+    const auto removed = scene_manager->removeNodesByIdsWithResult({group});
+    ASSERT_TRUE(removed) << removed.error();
+    ASSERT_EQ(scene.getNode("frame.png"), nullptr);
+    ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
+
+    const auto* const node = scene.getNode("frame.png");
+    ASSERT_NE(node, nullptr);
+    ASSERT_NE(node->camera, nullptr);
+    EXPECT_EQ(node->camera->normal_path(), "/normals/frame.png");
+    EXPECT_EQ(node->camera->normal_prior_size().width, 32);
+    EXPECT_FALSE(node->camera->has_image());
+    EXPECT_TRUE(node->camera->has_alpha());
+    EXPECT_EQ(node->camera->capture_seconds(), 1.5);
+}
+
 TEST_F(UndoHistoryTest, RemoveDisabledCamerasRemovesOnlyDirectDisabledCameras) {
     auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
     lfs::vis::screen::ScreenService rendering_manager_views;
@@ -3950,6 +4182,61 @@ TEST_F(UndoHistoryTest, CameraTrainingUndoRedoPublishesTrainingChange) {
     ASSERT_EQ(changes.size(), 2u);
     EXPECT_NE(changes.back() & camera_training_changed, 0u);
     EXPECT_EQ(scene.getActiveCameraCount(), 0u);
+}
+
+TEST_F(UndoHistoryTest, CameraTrainingMaskOperationUndoRedoRestoresExactTemporalPartialMask) {
+    auto scene_manager = std::make_unique<lfs::vis::SceneManager>();
+    lfs::vis::services().set(scene_manager.get());
+    auto& scene = scene_manager->getScene();
+    const auto static_group = scene.addCameraGroup(
+        "Static training", lfs::core::NULL_NODE, 2);
+    const auto static_first = scene.addCamera(
+        "static-1.png", static_group, make_test_camera("static-1.png", 1));
+    const auto static_second = scene.addCamera(
+        "static-2.png", static_group, make_test_camera("static-2.png", 2));
+    const auto dataset = scene.addDataset("Temporal");
+    const auto temporal_group = scene.addCameraGroup("Temporal training", dataset, 2);
+    auto temporal_first_camera = make_test_camera("temporal-1.png", 3);
+    temporal_first_camera->set_capture_seconds(1.0);
+    const auto temporal_first = scene.addCamera(
+        "temporal-1.png", temporal_group, std::move(temporal_first_camera));
+    auto temporal_second_camera = make_test_camera("temporal-2.png", 4);
+    temporal_second_camera->set_capture_seconds(2.0);
+    const auto temporal_second = scene.addCamera(
+        "temporal-2.png", temporal_group, std::move(temporal_second_camera));
+
+    const std::array flags{
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = static_first,
+                                             .enabled = false},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = static_second,
+                                             .enabled = true},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = temporal_first,
+                                             .enabled = false},
+        lfs::core::Scene::CameraTrainingFlag{.camera_id = temporal_second,
+                                             .enabled = true},
+    };
+    const auto committed = scene_manager->setCameraTrainingFlagsWithHistory(flags);
+    ASSERT_TRUE(committed) << committed.error().user_message();
+    EXPECT_EQ(*committed,
+              lfs::vis::SceneManager::CameraTrainingCommitOutcome::Changed);
+    EXPECT_EQ(lfs::vis::op::undoHistory().undoCount(), 1u);
+    EXPECT_FALSE(scene.getNodeById(static_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(static_second)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(temporal_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(temporal_second)->training_enabled);
+
+    const auto undo = lfs::vis::op::undoHistory().undo();
+    ASSERT_TRUE(undo.success) << undo.error;
+    for (const auto id : {static_first, static_second, temporal_first,
+                          temporal_second})
+        EXPECT_TRUE(scene.getNodeById(id)->training_enabled);
+
+    const auto redo = lfs::vis::op::undoHistory().redo();
+    ASSERT_TRUE(redo.success) << redo.error;
+    EXPECT_FALSE(scene.getNodeById(static_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(static_second)->training_enabled);
+    EXPECT_FALSE(scene.getNodeById(temporal_first)->training_enabled);
+    EXPECT_TRUE(scene.getNodeById(temporal_second)->training_enabled);
 }
 
 TEST_F(UndoHistoryTest, ReparentNodeCreatesUndoableSceneGraphEntry) {

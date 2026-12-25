@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/crop_polygon.hpp"
 #include "core/environment_math.hpp"
 #include "core/executable_path.hpp"
@@ -16,9 +17,12 @@
 #include "core/splat_data_transform.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
+#include "core/tensor_filters.hpp"
 #include "core/tensor_spatial.hpp"
 #include "environment_image.hpp"
 #include "image_layout.hpp"
+#include "point_cloud_style.hpp"
+#include "selection_ops.hpp"
 #if LFS_HAS_CUDA
 #include "rasterizer/cuda/point_cloud_raster.cuh"
 #endif
@@ -239,7 +243,8 @@ namespace lfs::rendering {
                 focal_y,
                 center_x,
                 center_y,
-                &frame_view.rotation[0][0]);
+                &frame_view.rotation[0][0],
+                frame_view.orthographic);
             return {dir.x, dir.y, dir.z};
         }
 
@@ -259,13 +264,36 @@ namespace lfs::rendering {
                 return image;
             }
 
+            const float exposure = std::exp2(request.environment.exposure);
+            const float rotation = glm::radians(request.environment.rotation_degrees);
+            if (request.environment.skybox_sh) {
+                const auto& snapshot = *request.environment.skybox_sh;
+                const glm::mat3& world_to_data = request.environment.skybox_world_to_data;
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const glm::vec3 world_dir = environmentDirectionForPixel(
+                            request.frame_view, x, y, request.environment.equirectangular);
+                        const auto rotated = envmath::rotateAroundY(
+                            {world_dir.x, world_dir.y, world_dir.z}, rotation);
+                        const glm::vec3 data_dir = glm::normalize(
+                            world_to_data * glm::vec3(rotated.x, rotated.y, rotated.z));
+                        const auto rgb = lfs::core::eval_skybox_sh_rgb(
+                            snapshot, data_dir.x, data_dir.y, data_dir.z);
+                        const size_t pixel =
+                            static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+                        image[pixel] = std::max(rgb[0] * exposure, 0.0f);
+                        image[pixel_count + pixel] = std::max(rgb[1] * exposure, 0.0f);
+                        image[2 * pixel_count + pixel] = std::max(rgb[2] * exposure, 0.0f);
+                    }
+                }
+                return image;
+            }
+
             auto environment = loadEnvironmentImageShared(request.environment.map_path);
             if (!environment) {
                 return std::unexpected(environment.error());
             }
 
-            const float exposure = std::exp2(request.environment.exposure);
-            const float rotation = glm::radians(request.environment.rotation_degrees);
             for (int y = 0; y < height; ++y) {
                 for (int x = 0; x < width; ++x) {
                     glm::vec3 world_dir = environmentDirectionForPixel(
@@ -286,18 +314,32 @@ namespace lfs::rendering {
         }
 
         [[nodiscard]] FrameMetadata makePointCloudFrameMetadata(
-            const RasterImageResult& result) {
+            const RasterImageResult& result,
+            const FrameView& frame_view) {
+            const float near_plane = effectiveNearPlane(frame_view.orthographic, frame_view.near_plane);
+            const float far_plane = effectiveFarPlane(frame_view.far_plane);
             return FrameMetadata{
                 .viewer_backend = result.viewer_backend,
                 .depth_panels = {FramePanelMetadata{
                     .depth = result.depth.is_valid() ? std::make_shared<Tensor>(result.depth) : nullptr,
                     .start_position = 0.0f,
                     .end_position = 1.0f,
+                    .pixel_geometry = {
+                        .storage_size = frame_view.size,
+                        .full_raster_size = frame_view.cameraSize(),
+                        .storage_origin = frame_view.subregion_origin,
+                    },
+                    .near_plane = near_plane,
+                    .far_plane = far_plane,
+                    .orthographic = frame_view.orthographic,
+                    .depth_is_ndc = false,
+                    .exact_depth = result.depth.is_valid(),
                 }},
                 .depth_panel_count = 1,
                 .valid = result.valid,
                 .flip_y = result.flip_y,
-                .far_plane = result.far_plane,
+                .near_plane = near_plane,
+                .far_plane = far_plane,
                 .orthographic = result.orthographic};
         }
 
@@ -342,9 +384,9 @@ namespace lfs::rendering {
             const glm::mat4& visualizer_camera_to_world,
             const float scale) {
             std::vector<glm::vec3> points;
-            // Picking must follow the calibrated frustum, not the resolution
-            // selected for loading training images. Undistortion updates these
-            // calibration dimensions and FoVy together; training downscaling
+            // Picking must follow the calibrated camera lens geometry, not the
+            // resolution selected for loading training images. Undistortion updates
+            // these calibration dimensions and FoVy together; training downscaling
             // only changes the operational decode dimensions.
             const int calibration_width = camera.camera_width();
             const int calibration_height = camera.camera_height();
@@ -352,50 +394,28 @@ namespace lfs::rendering {
                 return points;
             }
 
-            const bool equirectangular =
-                camera.camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
-            if (equirectangular) {
-                constexpr int SEGMENTS = 48;
-                points.reserve(SEGMENTS * 3);
-                for (int circle = 0; circle < 3; ++circle) {
-                    for (int i = 0; i < SEGMENTS; ++i) {
-                        const float a = static_cast<float>(i) / static_cast<float>(SEGMENTS) *
-                                        2.0f * glm::pi<float>();
-                        glm::vec3 local(0.0f);
-                        if (circle == 0) {
-                            local = {std::cos(a), std::sin(a), 0.0f};
-                        } else if (circle == 1) {
-                            local = {std::cos(a), 0.0f, std::sin(a)};
-                        } else {
-                            local = {0.0f, std::cos(a), std::sin(a)};
-                        }
-                        points.push_back(glm::vec3(
-                            visualizer_camera_to_world * glm::vec4(local * scale, 1.0f)));
-                    }
+            const auto model_type = camera.camera_model_type();
+            const bool requires_fov =
+                model_type != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                model_type != lfs::core::CameraModelType::ORTHO;
+            if (requires_fov && camera.FoVy() <= 0.0f) {
+                return points;
+            }
+
+            const lfs::core::CameraLensSpec spec = lfs::core::computeCameraLensSpec(camera);
+            const glm::mat4 model =
+                lfs::core::cameraLensModelMatrix(spec, visualizer_camera_to_world, scale);
+            const std::uint32_t edge_count = lfs::core::cameraLensEdgeCount(spec.shape);
+            points.reserve(static_cast<std::size_t>(edge_count) * 2u);
+            for (std::uint32_t edge = 0; edge < edge_count; ++edge) {
+                glm::vec3 local_a(0.0f);
+                glm::vec3 local_b(0.0f);
+                bool is_arrow = false;
+                if (!lfs::core::cameraLensEdgeLocal(spec, edge, local_a, local_b, is_arrow)) {
+                    break;
                 }
-                return points;
-            }
-
-            if (camera.FoVy() <= 0.0f) {
-                return points;
-            }
-
-            const float aspect = static_cast<float>(calibration_width) /
-                                 static_cast<float>(calibration_height);
-            const float fov_y = camera.FoVy();
-            const float half_height = std::tan(fov_y * 0.5f) * scale;
-            const float half_width = half_height * aspect;
-
-            const std::array local_points{
-                glm::vec3(0.0f, 0.0f, 0.0f),
-                glm::vec3(-half_width, half_height, -scale),
-                glm::vec3(half_width, half_height, -scale),
-                glm::vec3(half_width, -half_height, -scale),
-                glm::vec3(-half_width, -half_height, -scale),
-            };
-            points.reserve(local_points.size());
-            for (const glm::vec3& local : local_points) {
-                points.push_back(glm::vec3(visualizer_camera_to_world * glm::vec4(local, 1.0f)));
+                points.push_back(glm::vec3(model * glm::vec4(local_a, 1.0f)));
+                points.push_back(glm::vec3(model * glm::vec4(local_b, 1.0f)));
             }
             return points;
         }
@@ -437,11 +457,126 @@ namespace lfs::rendering {
                 request.viewport_pos.y + projected->y * scale_y);
         }
 
+        // Screen segment of a frustum edge, clipped as frustum.vert draws it: a perspective
+        // edge crossing the eye plane keeps its visible part, an orthographic edge is never
+        // clipped there. Empty when nothing of the edge can be drawn.
+        [[nodiscard]] std::optional<std::pair<glm::vec2, glm::vec2>> projectFrustumEdge(
+            glm::vec3 world_a,
+            glm::vec3 world_b,
+            const CameraFrustumPickRequest& request) {
+            if (!request.viewport.orthographic) {
+                constexpr float kMinViewZ = -1e-4f;
+                const glm::mat3 world_to_view = glm::transpose(request.viewport.rotation);
+                const glm::vec3 view_a = world_to_view * (world_a - request.viewport.translation);
+                const glm::vec3 view_b = world_to_view * (world_b - request.viewport.translation);
+                const bool a_behind = view_a.z >= kMinViewZ;
+                const bool b_behind = view_b.z >= kMinViewZ;
+                if (a_behind && b_behind)
+                    return std::nullopt;
+                if (a_behind != b_behind) {
+                    // Step just inside the plane so the clipped endpoint still projects.
+                    constexpr float kClipViewZ = 2.0f * kMinViewZ;
+                    const float t = (kClipViewZ - view_a.z) / (view_b.z - view_a.z);
+                    const glm::vec3 clipped = world_a + (world_b - world_a) * std::clamp(t, 0.0f, 1.0f);
+                    (a_behind ? world_a : world_b) = clipped;
+                }
+            }
+            const auto a = projectFrustumPoint(world_a, request);
+            const auto b = projectFrustumPoint(world_b, request);
+            if (!a || !b)
+                return std::nullopt;
+            return std::pair{*a, *b};
+        }
+
+        // GPU copies of a host point cloud, kept while its buffer and content revision stay the same.
+        struct PointCloudCache {
+            struct Upload {
+                Tensor tensor;
+                const void* source = nullptr;
+                std::size_t count = 0;
+                lfs::core::DataType dtype = lfs::core::DataType::Float32;
+                std::uint64_t revision = 0;
+            };
+            Upload positions;
+            Upload colors;
+            Tensor packed_scratch; // CUDA raster only
+        };
+
+        // `source` dense on the GPU, as Float32 or, with keep_bytes, as its UInt8 values.
+        // Revision 0 means unknown content, which is uploaded every time.
+        [[nodiscard]] Tensor pointCloudInput(const Tensor& source, const bool keep_bytes,
+                                             PointCloudCache::Upload* const slot, const std::uint64_t revision) {
+            const auto prepared = [&] {
+                const bool usable = source.dtype() == lfs::core::DataType::Float32 ||
+                                    (keep_bytes && source.dtype() == lfs::core::DataType::UInt8);
+                const Tensor values = usable ? source : source.to(lfs::core::DataType::Float32);
+                return values.is_contiguous() ? values : values.contiguous();
+            };
+            if (source.device() == lfs::core::Device::GPU)
+                return prepared();
+            const bool cacheable = slot && revision != 0;
+            const auto count = static_cast<std::size_t>(source.size(0));
+            if (cacheable && slot->tensor.is_valid() && slot->source == source.data_ptr() && slot->count == count &&
+                slot->dtype == source.dtype() && slot->revision == revision &&
+                lfs::core::gpu_backend_of(slot->tensor) == lfs::core::default_gpu_backend())
+                return slot->tensor;
+            Tensor uploaded = prepared().gpu();
+            if (cacheable)
+                *slot = {.tensor = uploaded, .source = source.data_ptr(), .count = count, .dtype = source.dtype(), .revision = revision};
+            return uploaded;
+        }
+
+        // Bool [N], set for the points inside the depth filter. `transforms` are column-major.
+        [[nodiscard]] Tensor pointsInDepthFilter(const PointCloudRenderRequest& request, const Tensor& positions,
+                                                 const Tensor& transforms, const Tensor& transform_indices) {
+            const auto& volume = *request.filters.view_volume;
+            auto inside = Tensor::ones({static_cast<std::size_t>(positions.size(0))}, lfs::core::Device::GPU,
+                                       lfs::core::DataType::Bool);
+            Tensor row_major;
+            if (transforms.is_valid())
+                row_major = transforms.reshape({-1, 4, 4}).permute({0, 2, 1}).contiguous();
+            const Tensor* const matrices = row_major.is_valid() ? &row_major : nullptr;
+            const Tensor* const indices = transform_indices.is_valid() ? &transform_indices : nullptr;
+            if (const auto& window = request.filters.screen_window) {
+                using Model = lfs::core::PointProjectionModel;
+                const auto& frame = request.frame_view;
+                const glm::ivec2 size = frame.cameraSize();
+                const auto intrinsics = frame.containment_intrinsics.value_or(frame.getCameraIntrinsics());
+                std::array<float, 9> rotation{};
+                std::copy_n(glm::value_ptr(frame.rotation), 9, rotation.begin());
+                const auto model = frame.orthographic               ? Model::Orthographic
+                                   : request.render.equirectangular ? Model::Equirectangular
+                                                                    : Model::Pinhole;
+                filter_selection_by_screen_window(
+                    inside, positions, rotation, {frame.translation.x, frame.translation.y, frame.translation.z},
+                    model, size.x, size.y, intrinsics.focal_x, intrinsics.focal_y, intrinsics.center_x,
+                    intrinsics.center_y, frame.ortho_scale, -volume.max.z, -volume.min.z, window->scale_x,
+                    window->scale_y, window->offset_x, window->offset_y, matrices, indices);
+                return inside;
+            }
+            const auto upload = [](const float* const values, const std::vector<std::size_t>& shape, const std::size_t count) {
+                return Tensor::from_vector(std::vector<float>(values, values + count), lfs::core::TensorShape(shape),
+                                           lfs::core::Device::GPU);
+            };
+            const auto to_local = upload(glm::value_ptr(volume.transform), {4, 4}, 16);
+            const auto low = upload(glm::value_ptr(volume.min), {3}, 3);
+            const auto high = upload(glm::value_ptr(volume.max), {3}, 3);
+            lfs::core::filter_points(inside, &positions,
+                                     {.transforms = matrices,
+                                      .indices = indices,
+                                      .box_transform = &to_local,
+                                      .box_min = &low,
+                                      .box_max = &high});
+            return inside;
+        }
+
         Result<RasterImageResult> renderTensorPointCloud(
             const Tensor& positions_source,
             const Tensor& colors_source,
             const PointCloudRenderRequest& request,
-            const Tensor* const deleted_mask_source) {
+            const Tensor* const deleted_mask_source,
+            PointCloudCache* const cache = nullptr,
+            const std::uint64_t content_revision = 0) {
             if (request.frame_view.size.x <= 0 || request.frame_view.size.y <= 0) {
                 return std::unexpected("Invalid viewport dimensions");
             }
@@ -462,23 +597,12 @@ namespace lfs::rendering {
                 return std::unexpected("Point cloud deleted mask must match point count");
             }
 
-            Tensor positions_cuda = positions_source;
-            if (positions_cuda.device() != lfs::core::Device::GPU) {
-                positions_cuda = positions_cuda.gpu();
-            }
-            positions_cuda = positions_cuda.contiguous();
-
-            Tensor colors_cuda = colors_source;
-            if (colors_cuda.dtype() == lfs::core::DataType::UInt8) {
-                colors_cuda = colors_cuda.to(lfs::core::DataType::Float32) / 255.0f;
-            }
-            if (colors_cuda.dtype() != lfs::core::DataType::Float32) {
-                colors_cuda = colors_cuda.to(lfs::core::DataType::Float32);
-            }
-            if (colors_cuda.device() != lfs::core::Device::GPU) {
-                colors_cuda = colors_cuda.gpu();
-            }
-            colors_cuda = colors_cuda.contiguous();
+            const std::uint64_t revision =
+                request.scene.data_revision != 0 ? request.scene.data_revision : content_revision;
+            const Tensor positions_cuda =
+                pointCloudInput(positions_source, false, cache ? &cache->positions : nullptr, revision);
+            // UInt8 colors stay bytes on the GPU: a quarter of the upload and memory of Float32.
+            Tensor colors_cuda = pointCloudInput(colors_source, true, cache ? &cache->colors : nullptr, revision);
 
             Tensor transform_indices_cuda;
             if (request.scene.transform_indices && request.scene.transform_indices->is_valid() &&
@@ -561,18 +685,19 @@ namespace lfs::rendering {
             // A clipped target keeps the full camera: points project into camera_size and
             // land at pixel - subregion_origin in the target.
             const glm::ivec2 camera_size = request.frame_view.cameraSize();
+            const float near_plane =
+                effectiveNearPlane(request.frame_view.orthographic, request.frame_view.near_plane);
             glm::mat4 projection = createProjectionMatrix(
                 camera_size,
                 focalLengthToVFov(request.frame_view.focal_length_mm),
                 request.frame_view.orthographic,
                 request.frame_view.ortho_scale,
-                request.frame_view.near_plane,
+                near_plane,
                 request.frame_view.far_plane);
             if (!request.frame_view.orthographic && request.frame_view.intrinsics_override) {
                 const auto& intrinsics = *request.frame_view.intrinsics_override;
-                // The point raster maps NDC endpoints to camera pixel indices [0, size - 1].
-                const float raster_width = static_cast<float>(std::max(camera_size.x - 1, 1));
-                const float raster_height = static_cast<float>(std::max(camera_size.y - 1, 1));
+                const float raster_width = static_cast<float>(std::max(camera_size.x, 1));
+                const float raster_height = static_cast<float>(std::max(camera_size.y, 1));
                 projection[0][0] = 2.0f * intrinsics.focal_x / raster_width;
                 projection[1][1] = 2.0f * intrinsics.focal_y / raster_height;
                 projection[2][0] = 1.0f - 2.0f * intrinsics.center_x / raster_width;
@@ -583,6 +708,30 @@ namespace lfs::rendering {
             const int width = request.frame_view.size.x;
             const int height = request.frame_view.size.y;
             const auto optional_tensor = [](const Tensor& tensor) { return tensor.is_valid() ? &tensor : nullptr; };
+
+            // Outside the depth filter points join the deleted mask, or are drawn dark and untinted.
+            if (request.filters.view_volume &&
+                (request.filters.cull_outside_view_volume || request.filters.dim_outside_view_volume)) {
+                const auto inside =
+                    pointsInDepthFilter(request, positions_cuda, transforms_cuda, transform_indices_cuda);
+                const auto outside = inside.logical_not();
+                if (request.filters.cull_outside_view_volume) {
+                    deleted_mask_cuda = deleted_mask_cuda.is_valid()
+                                            ? deleted_mask_cuda.logical_or(outside).contiguous()
+                                            : outside.contiguous();
+                } else {
+                    if (colors_cuda.dtype() == lfs::core::DataType::UInt8)
+                        colors_cuda = colors_cuda.to(lfs::core::DataType::Float32) / 255.0f;
+                    const Tensor dimmed = (colors_cuda.slice(1, 0, 1) * 0.2126f + colors_cuda.slice(1, 1, 2) * 0.7152f +
+                                           colors_cuda.slice(1, 2, 3) * 0.0722f) *
+                                          pcraster::DEPTH_FILTER_BRIGHTNESS;
+                    colors_cuda = Tensor::where(inside.unsqueeze(1), colors_cuda, dimmed).contiguous();
+                    // The masks may be the caller's own tensors.
+                    for (auto* const mask : {&selection_cuda, &preview_cuda})
+                        if (mask->is_valid())
+                            *mask = mask->masked_fill(outside, 0.0f).contiguous();
+                }
+            }
 
             const auto point_backend = lfs::core::gpu_backend_of(positions_cuda);
             // Vulkan and Metal splat through the tensor backend's rasterizer.
@@ -618,40 +767,47 @@ namespace lfs::rendering {
                     deleted_mask_cuda = deleted_mask_cuda.is_valid() ? deleted_mask_cuda.logical_or(hidden).contiguous()
                                                                      : hidden.contiguous();
                 }
-                // The backend rasterizer maps the whole camera onto its target. For a
-                // clipped target, a projective camera remaps NDC so the target window spans
-                // [-1, 1]; an equirectangular one renders the full camera and keeps the window.
+                if (colors_cuda.dtype() == lfs::core::DataType::UInt8)
+                    colors_cuda = colors_cuda.to(lfs::core::DataType::Float32) / 255.0f;
+                // The backend rasterizer maps NDC [-1, 1] to the pixel indices [0, size - 1] of
+                // its target. A projective camera is remapped so that NDC spans the full camera and
+                // pixel i covers [i, i + 1), seen from the target's origin; an equirectangular one
+                // renders the full camera and keeps the window.
                 const glm::ivec2 origin = request.frame_view.subregion_origin;
                 const bool clipped = camera_size != glm::ivec2(width, height) || origin != glm::ivec2(0);
                 const bool crop_full_camera =
                     clipped && request.render.equirectangular && origin.x >= 0 && origin.y >= 0 &&
                     origin.x + width <= camera_size.x && origin.y + height <= camera_size.y;
                 glm::mat4 raster_view_proj = view_proj;
-                float raster_ortho_scale = request.frame_view.ortho_scale;
-                if (clipped && !crop_full_camera) {
-                    const float target_x = static_cast<float>(std::max(width - 1, 1));
-                    const float target_y = static_cast<float>(std::max(height - 1, 1));
-                    const float scale_x = static_cast<float>(camera_size.x - 1) / target_x;
-                    const float scale_y = static_cast<float>(camera_size.y - 1) / target_y;
+                if (!request.render.equirectangular) {
+                    const glm::vec2 last = glm::max(glm::vec2(width - 1, height - 1), 1.0f);
+                    const glm::vec2 scale = glm::vec2(camera_size) / last;
+                    const glm::vec2 shift = (glm::vec2(camera_size - 1) - 2.0f * glm::vec2(origin)) / last - 1.0f;
                     glm::mat4 window(1.0f);
-                    window[0][0] = scale_x;
-                    window[3][0] = scale_x - 1.0f - 2.0f * static_cast<float>(origin.x) / target_x;
-                    window[1][1] = scale_y;
-                    window[3][1] = 1.0f - scale_y + 2.0f * static_cast<float>(origin.y) / target_y;
+                    window[0][0] = scale.x;
+                    window[3][0] = shift.x;
+                    window[1][1] = scale.y;
+                    window[3][1] = -shift.y;
                     raster_view_proj = window * view_proj;
-                    // Orthographic disk radii follow the camera's pixels per world unit.
-                    raster_ortho_scale *= static_cast<float>(height) / static_cast<float>(std::max(camera_size.y, 1));
                 }
+                // It also stops depths at zero. Orthographic views show points behind the eye, so
+                // measure from further back; points beyond the setback share one depth.
+                constexpr float kMaxSetback = 4096.0f;
+                const float setback =
+                    request.frame_view.orthographic ? std::clamp(-near_plane, 0.0f, kMaxSetback) : 0.0f;
+                glm::mat4 raster_view = view;
+                raster_view[3][2] -= setback;
                 lfs::core::PointRaster raster{
                     .width = crop_full_camera ? camera_size.x : width,
                     .height = crop_full_camera ? camera_size.y : height,
                     .orthographic = request.frame_view.orthographic,
                     .equirectangular = request.render.equirectangular,
                     .transparent_background = request.transparent_background,
-                    .ortho_scale = raster_ortho_scale,
+                    // World height of the target, which sets the orthographic disk radius.
+                    .ortho_scale = static_cast<float>(height) / std::max(request.frame_view.ortho_scale, 1.0e-5f),
                     .focal_y = request.frame_view.getCameraIntrinsics().focal_y,
                     .voxel_size = request.render.voxel_size * request.render.scaling_modifier,
-                    .far_plane = request.frame_view.far_plane,
+                    .far_plane = EMPTY_VIEW_DEPTH,
                     .background = {request.frame_view.background_color.r, request.frame_view.background_color.g,
                                    request.frame_view.background_color.b},
                     .crop_inverse = request.filters.crop_inverse,
@@ -659,7 +815,7 @@ namespace lfs::rendering {
                     .selection_colors = selection_colors,
                     .preview_additive = request.overlay.transient_mask.additive,
                 };
-                std::copy_n(glm::value_ptr(view), 16, raster.view.begin());
+                std::copy_n(glm::value_ptr(raster_view), 16, raster.view.begin());
                 std::copy_n(glm::value_ptr(raster_view_proj), 16, raster.view_projection.begin());
                 if (request.filters.crop_box) {
                     const auto& crop = *request.filters.crop_box;
@@ -678,6 +834,10 @@ namespace lfs::rendering {
                     optional_tensor(transform_indices_cuda), optional_tensor(visibility_cuda),
                     optional_tensor(deleted_mask_cuda), optional_tensor(selection_cuda),
                     optional_tensor(preview_cuda));
+                if (setback > 0.0f) {
+                    const auto empty = depth_tensor >= MAX_VALID_VIEW_DEPTH;
+                    depth_tensor = (depth_tensor - setback).masked_fill(empty, EMPTY_VIEW_DEPTH);
+                }
                 if (crop_full_camera) {
                     const auto window = [&](const Tensor& full) {
                         return full
@@ -706,10 +866,19 @@ namespace lfs::rendering {
                 {static_cast<size_t>(1), static_cast<size_t>(height), static_cast<size_t>(width)},
                 lfs::core::Device::GPU, lfs::core::DataType::Float32);
 
-            lfs::core::pin_operands({&positions_cuda, &colors_cuda});
+            const std::size_t pixels = width_pixels * height_pixels;
+            if (cache && (!cache->packed_scratch.is_valid() || cache->packed_scratch.numel() < pixels))
+                cache->packed_scratch = Tensor::empty({pixels}, lfs::core::Device::GPU, lfs::core::DataType::Int64);
+
+            static_assert(pcraster::kEmptyViewDepth == EMPTY_VIEW_DEPTH);
+            const bool byte_colors = colors_cuda.dtype() == lfs::core::DataType::UInt8;
+            lfs::core::pin_operands({&positions_cuda, &colors_cuda, cache ? &cache->packed_scratch : nullptr});
             pcraster::LaunchParams params{};
             params.positions = positions_cuda.ptr<float>();
-            params.colors = colors_cuda.ptr<float>();
+            params.colors = byte_colors ? nullptr : colors_cuda.ptr<float>();
+            params.colors_u8 = byte_colors ? colors_cuda.ptr<std::uint8_t>() : nullptr;
+            if (cache)
+                params.packed_scratch = reinterpret_cast<std::uint64_t*>(cache->packed_scratch.ptr<std::int64_t>());
             params.transforms = transforms_cuda.is_valid() ? transforms_cuda.ptr<float>() : nullptr;
             params.transform_indices =
                 transform_indices_cuda.is_valid() ? transform_indices_cuda.ptr<std::int32_t>() : nullptr;
@@ -962,6 +1131,7 @@ namespace lfs::rendering {
         }
 
         void shutdown() override {
+            point_cloud_cache_ = {};
             initialized_ = false;
         }
 
@@ -995,27 +1165,34 @@ namespace lfs::rendering {
                 splat_data.get_means(),
                 colors,
                 request,
-                splat_data.has_deleted_mask() ? &splat_data.deleted() : nullptr);
+                splat_data.has_deleted_mask() ? &splat_data.deleted() : nullptr,
+                &point_cloud_cache_);
             if (!result) {
                 return std::unexpected(result.error());
             }
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<PointCloudImageResult> renderPointCloudImage(
             const lfs::core::PointCloud& point_cloud,
             const PointCloudRenderRequest& request) override {
-            auto result = renderTensorPointCloud(point_cloud.means, point_cloud.colors, request, nullptr);
+            auto result = renderTensorPointCloud(
+                point_cloud.means,
+                point_cloud.colors,
+                request,
+                nullptr,
+                &point_cloud_cache_,
+                point_cloud.render_cache_revision);
             if (!result) {
                 return std::unexpected(result.error());
             }
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<GpuFrame> renderPointCloudGpuFrame(
@@ -1091,13 +1268,18 @@ namespace lfs::rendering {
             float best_score = HIT_RADIUS_PIXELS;
             float best_depth = std::numeric_limits<float>::max();
             const glm::vec3 viewer_position = request.viewport.translation;
+            // Equally close candidates resolve by what is in front. Orthographic rays are
+            // parallel, so that is the depth along the view axis, not the eye distance.
+            const bool orthographic = request.viewport.orthographic;
             for (size_t i = 0; i < frustums.size(); ++i) {
                 const auto& frustum = frustums[i];
                 if (frustum.points.empty()) {
                     continue;
                 }
                 const float camera_best = pick_distances_[i];
-                const float depth = glm::length(frustum.position - viewer_position);
+                const float depth = orthographic
+                                        ? axialViewDepth(request.viewport.rotation, viewer_position, frustum.position)
+                                        : glm::length(frustum.position - viewer_position);
                 if (camera_best < best_score ||
                     (std::abs(camera_best - best_score) <= 1e-3f && depth < best_depth)) {
                     best_score = camera_best;
@@ -1121,10 +1303,17 @@ namespace lfs::rendering {
             glm::mat4 scene_transform{1.0f};
             int width = 0;
             int height = 0;
+            float fov_x = 0.0f;
             float fov_y = 0.0f;
+            float focal_x = 0.0f;
+            float focal_y = 0.0f;
+            float center_x = 0.0f;
+            float center_y = 0.0f;
             lfs::core::CameraModelType model = lfs::core::CameraModelType::PINHOLE;
             std::vector<glm::vec3> points;
             glm::vec3 position{0.0f};
+            glm::vec3 bounds_center{0.0f};
+            float bounds_radius = 0.0f;
             int uid = -1;
         };
 
@@ -1135,8 +1324,10 @@ namespace lfs::rendering {
                                                    const glm::mat4& scene_transform) {
             return !frustum.camera.owner_before(camera) && !camera.owner_before(frustum.camera) &&
                    frustum.scene_transform == scene_transform && frustum.width == camera->camera_width() &&
-                   frustum.height == camera->camera_height() && frustum.fov_y == camera->FoVy() &&
-                   frustum.model == camera->camera_model_type();
+                   frustum.height == camera->camera_height() && frustum.fov_x == camera->FoVx() &&
+                   frustum.fov_y == camera->FoVy() && frustum.focal_x == camera->focal_x() &&
+                   frustum.focal_y == camera->focal_y() && frustum.center_x == camera->center_x() &&
+                   frustum.center_y == camera->center_y() && frustum.model == camera->camera_model_type();
         }
 
         [[nodiscard]] const std::vector<PickFrustum>& pickFrustums(
@@ -1162,13 +1353,28 @@ namespace lfs::rendering {
                            .scene_transform = scene_transform,
                            .width = camera->camera_width(),
                            .height = camera->camera_height(),
+                           .fov_x = camera->FoVx(),
                            .fov_y = camera->FoVy(),
+                           .focal_x = camera->focal_x(),
+                           .focal_y = camera->focal_y(),
+                           .center_x = camera->center_x(),
+                           .center_y = camera->center_y(),
                            .model = camera->camera_model_type()};
                 const auto transform = cameraVisualizerTransform(*camera, scene_transform);
                 if (!transform)
                     continue;
                 frustum.points = cameraFrustumWorldPoints(*camera, *transform, request.scale);
                 frustum.position = glm::vec3((*transform)[3]);
+                if (!frustum.points.empty()) {
+                    glm::vec3 min_p(std::numeric_limits<float>::max());
+                    glm::vec3 max_p(std::numeric_limits<float>::lowest());
+                    for (const auto& p : frustum.points) {
+                        min_p = glm::min(min_p, p);
+                        max_p = glm::max(max_p, p);
+                    }
+                    frustum.bounds_center = 0.5f * (min_p + max_p);
+                    frustum.bounds_radius = 0.5f * glm::length(max_p - min_p);
+                }
                 frustum.uid = camera->uid();
             }
             return pick_frustums_;
@@ -1180,53 +1386,40 @@ namespace lfs::rendering {
             const glm::vec2 mouse = request.mouse_pos;
             const auto& points = frustum.points;
             float best = hit_radius;
-            if (frustum.model == lfs::core::CameraModelType::EQUIRECTANGULAR) {
-                constexpr int SEGMENTS = 48;
-                for (int circle = 0; circle < 3; ++circle) {
-                    const int offset = circle * SEGMENTS;
-                    if (offset + SEGMENTS > static_cast<int>(points.size()))
-                        break;
-                    for (int segment = 0; segment < SEGMENTS; ++segment) {
-                        const auto a = projectFrustumPoint(points[offset + segment], request);
-                        const auto b = projectFrustumPoint(points[offset + ((segment + 1) % SEGMENTS)], request);
-                        if (a && b)
-                            best = std::min(best, pointSegmentDistance(mouse, *a, *b));
+            if (points.size() < 2)
+                return best;
+
+            // Fast bounding-sphere screen rejection when the entire lens shape lies in front of the viewer.
+            // An orthographic sphere projects to the same disc at any depth, also behind the eye plane.
+            const glm::vec3 center_view =
+                glm::transpose(request.viewport.rotation) * (frustum.bounds_center - request.viewport.translation);
+            if (request.viewport.orthographic || center_view.z + frustum.bounds_radius < -1e-4f) {
+                if (const auto center_screen = projectFrustumPoint(frustum.bounds_center, request)) {
+                    const float sx = request.viewport_size.x /
+                                     static_cast<float>(std::max(request.viewport.size.x, 1));
+                    const float sy = request.viewport_size.y /
+                                     static_cast<float>(std::max(request.viewport.size.y, 1));
+                    float screen_radius = 0.0f;
+                    if (request.viewport.orthographic) {
+                        screen_radius = frustum.bounds_radius * request.viewport.ortho_scale * std::max(sx, sy);
+                    } else {
+                        const auto [fx, fy] = computePixelFocalLengths(
+                            request.viewport.size, request.viewport.focal_length_mm);
+                        const float min_depth = std::max(-center_view.z - frustum.bounds_radius, 1e-4f);
+                        screen_radius = frustum.bounds_radius * std::max(fx * sx, fy * sy) / min_depth;
+                    }
+                    const float margin = screen_radius + hit_radius + 2.0f;
+                    if (std::abs(mouse.x - center_screen->x) > margin ||
+                        std::abs(mouse.y - center_screen->y) > margin) {
+                        return best;
                     }
                 }
-                return best;
             }
-            if (points.size() < 5)
-                return best;
-            std::array<std::optional<glm::vec2>, 5> projected;
-            glm::vec2 low(std::numeric_limits<float>::max());
-            glm::vec2 high(std::numeric_limits<float>::lowest());
-            for (size_t k = 0; k < projected.size(); ++k) {
-                projected[k] = projectFrustumPoint(points[k], request);
-                if (projected[k]) {
-                    low = glm::min(low, *projected[k]);
-                    high = glm::max(high, *projected[k]);
-                }
-            }
-            // Every edge lies within the bounds of its projected corners, so a cursor farther than the hit radius
-            // from those bounds misses all of them.
-            if (mouse.x < low.x - hit_radius || mouse.x > high.x + hit_radius ||
-                mouse.y < low.y - hit_radius || mouse.y > high.y + hit_radius)
-                return best;
-            constexpr std::array<std::pair<int, int>, 8> EDGES{{
-                {0, 1},
-                {0, 2},
-                {0, 3},
-                {0, 4},
-                {1, 2},
-                {2, 3},
-                {3, 4},
-                {4, 1},
-            }};
-            for (const auto& [a_index, b_index] : EDGES) {
-                const auto& a = projected[static_cast<size_t>(a_index)];
-                const auto& b = projected[static_cast<size_t>(b_index)];
-                if (a && b)
-                    best = std::min(best, pointSegmentDistance(mouse, *a, *b));
+
+            const size_t edge_count = points.size() / 2;
+            for (size_t e = 0; e < edge_count; ++e) {
+                if (const auto edge = projectFrustumEdge(points[e * 2], points[e * 2 + 1], request))
+                    best = std::min(best, pointSegmentDistance(mouse, edge->first, edge->second));
             }
             return best;
         }
@@ -1259,6 +1452,7 @@ namespace lfs::rendering {
         unsigned int cached_tensor_frame_id_ = 0;
         std::shared_ptr<lfs::core::Tensor> cached_tensor_frame_image_;
         FrameMetadata cached_tensor_frame_metadata_{};
+        PointCloudCache point_cloud_cache_;
         ScreenOverlayRenderer overlay_renderer_;
     };
 

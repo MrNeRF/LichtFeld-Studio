@@ -190,7 +190,7 @@ selection strokes, previews, and viewport-space hit data.
 | `draw_polygon_preview(points, closed=False, add_mode=True)` | `None` | Polygon preview overlay |
 | `draw_lasso_preview(points, add_mode=True)` | `None` | Lasso preview overlay |
 | `has_screen_positions()` / `get_screen_positions()` | `bool` / `Tensor \| None` | Viewport-projected positions `[N, 2]` |
-| `set_depth_filter_range(enabled, depth_near=0, depth_far=100, frustum_half_width=50)` | `None` | Camera-space selection depth filter |
+| `set_depth_filter_range(enabled, depth_near=0, depth_far=100, frustum_half_width=50)` | `None` | Camera-space selection depth filter; `frustum_half_width` gives the size of its screen window |
 | `get_depth_filter_range()` | `tuple[bool, float, float, float]` | `(enabled, near, far, half_width)` |
 | `set_crop_filter(enabled)` / `apply_crop_filter()` | `None` | Crop-box constrained selection |
 | `screen_to_render(screen_x, screen_y)` | `tuple[float, float]` | Convert screen to render coordinates |
@@ -324,12 +324,15 @@ Deprecated raw dataset-camera properties are still available on `Camera`:
 | `@lf.on_pre_optimizer_step` | Called before optimizer step         |
 | `@lf.on_post_step`          | Called after each step               |
 | `@lf.on_training_end`       | Called when training ends            |
+| `@lf.on_save_start`         | Called when a project save begins    |
+| `@lf.on_save_end`           | Called when a project save ends      |
 
 Callbacks registered with `lf.on_*` receive one positional hook payload. If
 you do not need it, declare the parameter as `_hook`. Keep a `lf.ControlSession()`
 for plugin-owned registrations; its `on_training_start`, `on_iteration_start`,
-`on_pre_optimizer_step`, `on_post_step`, and `on_training_end` methods register
-callbacks, and `clear()` unregisters that session's callbacks on unload.
+`on_pre_optimizer_step`, `on_post_step`, `on_training_end`, `on_save_start`,
+and `on_save_end` methods register callbacks, and `clear()` unregisters that
+session's callbacks on unload.
 The module-level decorators register callbacks until app shutdown; setting a
 Python variable to `None` does not unregister them.
 
@@ -338,6 +341,19 @@ Hook payloads are dictionaries containing `iteration`, `loss`, `num_splats`
 (the planned total). `on_training_end` additionally receives `terminal_state`:
 `"completed"`, `"stopped"`, or `"failed"`. An unspecified native outcome is
 reported as `"unknown"`; adapters must not treat it as successful completion.
+
+`on_save_start` and `on_save_end` are called for every project file (`.licht`)
+the trainer writes. Their payload adds `snapshot_id`, shared by a save's start
+and end, `path`, and `type`: `"save"`, `"autosave"`, `"standalone"`, `"final"`,
+`"stopped"`, or `"emergency"`. `on_save_end` also receives `ok`, `error` (`None`
+on success), the project's `generation`, the file size in `bytes`, and
+`seconds`. Every `on_save_start` is followed by one `on_save_end` with the same
+`snapshot_id`, unless the trainer goes away first, for example when the app
+exits. A save the trainer refuses to write still calls both, with `ok` false.
+
+During training both run on the training thread with the other hooks, also
+while training is paused. Outside training they run on the app's main thread
+at the next frame.
 
 Inside a model read boundary, `SplatData.shN_rows(rows, degree)` copies only the
 requested SH-rest rows and bands into owned Float32 CPU storage with shape
@@ -376,7 +392,7 @@ builds its bundled dependency from these canonical sources.
 | `get_current_view(panel="main")` | `ViewInfo or None`       | Current camera view        |
 | `get_viewport_render()` | `ViewportRender or None` | Latest cached CPU-visible capture (no forced readback)     |
 | `capture_viewport()` | `ViewportRender or None` | Explicit readback and clone for background use      |
-| `export_viewport_image(path, format='', width=0, height=0, transparent=False, jpeg_quality=95, include_provenance=True)` | `dict` | Export active viewport to PNG/JPEG (`include_provenance=False` still embeds a minimal build stamp) |
+| `export_viewport_image(path, format='', width=0, height=0, transparent=False, jpeg_quality=95, include_provenance=True, dof_supersampling=1, dof_samples=1, progress=None)` | `dict` | Export active viewport to PNG/JPEG (`include_provenance=False` still embeds a minimal build stamp) |
 | `look_at(eye, target, up=(0,1,0))`                    | `(Tensor, Tensor)` | Compute `(rotation, translation)` for rendering |
 | `render_view(rotation, translation, width, height, fov=60, bg_color=None, with_depth=False, depth_mode='median')` | `Tensor \| tuple \| None` | Render active scene from camera |
 | `render_view_u8(rotation, translation, width, height, fov=60, bg_color=None, orthographic=None, ortho_scale=None)` | `Tensor \| None` | Render active scene as CPU uint8 RGB |
@@ -393,6 +409,18 @@ builds its bundled dependency from these canonical sources.
 `(image, depth)` with CPU float depth `[H,W]`. `bg_color` is accepted for
 compatibility, but the Vulkan preview uses the current render settings.
 A missing visualizer/capture is represented by `None`.
+
+`export_viewport_image()` can refine depth of field. `dof_supersampling` (1 to 4)
+renders at a multiple of the output size. `dof_samples=64` averages 60 renders
+from an 8x8 grid over the lens aperture, so it also shows what is hidden behind
+blurred edges; `1` blurs a single render, like the viewport. Both need an opaque
+export with active depth of field in one supported viewport and no training in
+progress. Run `dof_samples=64` from a script, not from a panel callback. The
+viewport stays responsive, and Stop ends the export. Editing the scene, playing a
+timeline or resizing the viewport meanwhile raises an error, and no file is
+written. `progress(finished, total)` runs after every render, and an exception
+from it cancels the export. Blur circles below 8 output pixels in radius can keep
+a faint pattern.
 
 `render_lightfield_view_u8()` uses parallel perspective cameras with a horizontal
 principal-point offset (`shift_x`, in pixels). Its finite clipping distances must

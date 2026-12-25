@@ -12,11 +12,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/extracted_frame.hpp"
+#include "io/video/video_color.hpp"
 #include "media/hdr_tonemap.hpp"
 #include "media/image_output.hpp"
 #include "media/sharpness_score.hpp"
@@ -159,6 +161,8 @@ namespace lfs::io {
             bool write_source_metadata_sidecars = false;
             std::optional<media::SrtFrameMetadata> srt_metadata;
             std::optional<media::DjiFrameMetadata> dji_metadata;
+            // Replaces convert_hdr_to_sdr when set.
+            std::optional<video::VideoColorOptions> color;
         };
 
         struct ValidatedLayout {

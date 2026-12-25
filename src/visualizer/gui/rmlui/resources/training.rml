@@ -64,14 +64,14 @@
     <div class="training-actions-group" data-if="show_ctrl_completed">
       <div class="training-action-row">
         <button class="btn btn--success training-toolbar-action" data-attrif-disabled="start_blocked" data-attr-aria-label="label_start_training" data-tooltip="training.tooltip.btn_start" data-event-click="action('start')"><img src="../icon/sequencer/play.png" /><span>{{label_toolbar_start}}</span></button>
-        <button class="btn btn--success training-toolbar-action training-toolbar-action--primary" data-attr-aria-label="label_toolbar_edit" data-tooltip="training.tooltip.btn_switch_edit" data-event-click="action('switch_edit')"><img src="../icon/adjustments.png" /><span>{{label_toolbar_edit}}</span></button>
+        <button class="btn btn--success training-toolbar-action training-toolbar-action--primary" data-if="can_detach_motion" data-attr-aria-label="label_toolbar_edit" data-tooltip="training.tooltip.btn_switch_edit" data-event-click="action('switch_edit')"><img src="../icon/adjustments.png" /><span>{{label_toolbar_edit}}</span></button>
         <button class="btn btn--secondary training-toolbar-action" data-tooltip="training.tooltip.btn_reset" data-attr-aria-label="label_reset" data-attr-title="label_reset" data-event-click="action('reset')"><img src="../icon/reset.png" /><span>{{label_toolbar_reset}}</span></button>
         <button class="btn btn--secondary training-toolbar-action" data-tooltip="training.tooltip.btn_clear" data-attr-aria-label="label_clear" data-attr-title="label_clear" data-event-click="action('clear')"><img src="../icon/scene/trash.png" /><span>{{label_clear}}</span></button>
       </div>
     </div>
     <div class="training-actions-group" data-if="show_ctrl_stopped">
       <div class="training-action-row">
-        <button class="btn btn--success training-toolbar-action training-toolbar-action--primary" data-attr-aria-label="label_toolbar_edit" data-tooltip="training.tooltip.btn_switch_edit" data-event-click="action('switch_edit')"><img src="../icon/adjustments.png" /><span>{{label_toolbar_edit}}</span></button>
+        <button class="btn btn--success training-toolbar-action training-toolbar-action--primary" data-if="can_detach_motion" data-attr-aria-label="label_toolbar_edit" data-tooltip="training.tooltip.btn_switch_edit" data-event-click="action('switch_edit')"><img src="../icon/adjustments.png" /><span>{{label_toolbar_edit}}</span></button>
         <button class="btn btn--secondary training-toolbar-action" data-tooltip="training.tooltip.btn_reset" data-attr-aria-label="label_reset" data-attr-title="label_reset" data-event-click="action('reset')"><img src="../icon/reset.png" /><span>{{label_toolbar_reset}}</span></button>
         <button class="btn btn--secondary training-toolbar-action" data-tooltip="training.tooltip.btn_clear" data-attr-aria-label="label_clear" data-attr-title="label_clear" data-event-click="action('clear')"><img src="../icon/scene/trash.png" /><span>{{label_clear}}</span></button>
       </div>
@@ -83,6 +83,8 @@
       </div>
     </div>
     </div>
+    <button class="btn btn--secondary btn--full" data-if="show_open_capture_frame" data-event-click="action('open_capture_frame')">{{label_open_capture_frame}}</button>
+    <span class="training-action-status status-text status-muted" data-if="!can_detach_motion">{{label_temporal_edit_unavailable}}</span>
     <div id="training-controls-header" class="training-state-line">
       <span class="training-status-badge is-ready" data-if="show_ctrl_ready"><span class="training-status-badge-label">@tr:status.ready</span></span>
       <span class="training-status-badge is-active" data-if="show_ctrl_preparing" data-class-is-preparing="show_ctrl_preparing"><span class="training-preparation-indicator"></span><span class="training-status-badge-label">@tr:training_panel.preparing_training</span></span>
@@ -171,6 +173,21 @@
           <option value="mrnf" data-tooltip="training.tooltip.opt.strategy.mrnf">{{label_strategy_mrnf}}</option>
           <option value="igs+" data-tooltip="training.tooltip.opt.strategy.igs_plus">{{label_strategy_igs_plus}}</option>
           <option value="mcmc" data-tooltip="training.tooltip.opt.strategy.mcmc">{{label_strategy_mcmc}}</option>
+        </select>
+      </div>
+      <div class="setting-row" data-tooltip="training.tooltip.training_profile" data-if="pv_show_training_profile">
+        <span class="prop-label">{{label_training_profile}}</span>
+        <select data-value="training_profile">
+          <option value="sfm" data-tooltip="training.tooltip.opt.training_profile.sfm">{{label_training_profile_sfm}}</option>
+          <option value="lidar" data-tooltip="training.tooltip.opt.training_profile.lidar">{{label_training_profile_lidar}}</option>
+        </select>
+      </div>
+      <div class="setting-row" data-tooltip="training.tooltip.training_schedule"
+           data-if="pv_show_training_schedule &amp;&amp; show_training_schedule">
+        <span class="prop-label">{{label_training_schedule}}</span>
+        <select data-value="training_schedule">
+          <option value="fast" data-tooltip="training.tooltip.opt.training_schedule.fast">{{label_training_schedule_fast}}</option>
+          <option value="linear" data-tooltip="training.tooltip.opt.training_schedule.linear">{{label_training_schedule_linear}}</option>
         </select>
       </div>
       <div class="setting-row" data-if="pv_show_backend" data-tooltip="training.tooltip.backend">
@@ -287,6 +304,15 @@
           </div>
         </div>
       </div>
+      <div class="camera-masks-section" data-if="has_dataset &amp;&amp; show_camera_masks &amp;&amp; pv_show_camera_masks"
+           data-class-disabled-overlay="dataset_disabled">
+        <div class="setting-row" data-tooltip="training.tooltip.camera_masks">
+          <span class="prop-label">{{label_camera_masks}}</span>
+          <span class="text-disabled camera-masks-summary">{{camera_masks_summary}}</span>
+        </div>
+        <div id="training-camera-masks-list" class="camera-masks-list"></div>
+        <span class="status-text status-error camera-masks-error" data-if="camera_masks_error != ''">{{camera_masks_error}}</span>
+      </div>
       <div class="setting-row" data-for="row : pv_basic_depth_toggle_rows"
            data-attr-data-tooltip="row.tooltip_key">
         <span class="prop-label" data-attr-data-reset-prop="row.id">{{row.label}}</span>
@@ -304,6 +330,7 @@
           <option value="ssi" data-tooltip="training.tooltip.opt.depth_loss_mode.ssi">{{label_depth_loss_ssi}}</option>
           <option value="ssi-disparity" data-tooltip="training.tooltip.opt.depth_loss_mode.ssi_disparity">{{label_depth_loss_ssi_disparity}}</option>
           <option value="ssi-depth" data-tooltip="training.tooltip.opt.depth_loss_mode.ssi_depth">{{label_depth_loss_ssi_depth}}</option>
+          <option value="metric" data-tooltip="training.tooltip.opt.depth_loss_mode.metric">{{label_depth_loss_metric}}</option>
         </select>
       </div>
       <div class="setting-row" data-for="row : pv_basic_depth_weight_rows" data-if="dep_depth_loss &amp;&amp; row.kind == 'checkbox'"
@@ -393,6 +420,14 @@
                   data-attr-data-tooltip="item.tooltip_key">{{item.label}}</option>
         </select>
       </div>
+      <div data-if="dep_bg_skysphere">
+        <div class="setting-row" data-for="row : pv_bg_skysphere_shell_rows"
+             data-attr-data-tooltip="row.tooltip_key">
+          <span class="prop-label" data-attr-data-reset-prop="row.id">{{row.label}}</span>
+          <input type="checkbox" data-checked="row.checked"
+                 data-event-click="pv_value_change(row.id, !row.checked)" />
+        </div>
+      </div>
       <div class="setting-row" data-tooltip="training.tooltip.bg_color" data-if="dep_bg_color &amp;&amp; pv_show_background_fields">
         <span class="prop-label" data-reset-prop="bg_color">{{label_bg_color}}</span>
         <div class="setting-row__control-col setting-row__control-col--color color-compact-control">
@@ -452,6 +487,12 @@
             <input type="text" class="number-input" data-value="max_width_str" />
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', -1)">-</button>
             <button class="num-step-btn" data-event-mousedown="num_step('max_width', 1)">+</button>
+          </div>
+          <div class="setting-row" data-tooltip="training.tooltip.dataloader_seed" data-if="pv_show_dataset_fields">
+            <span class="prop-label">{{label_dataloader_seed}}</span>
+            <input type="text" class="number-input" data-value="dataloader_seed_str" />
+            <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', -1)">-</button>
+            <button class="num-step-btn" data-event-mousedown="num_step('dataloader_seed', 1)">+</button>
           </div>
           <div class="setting-row" data-tooltip="training.tooltip.cpu_cache" data-if="pv_show_dataset_fields">
             <span class="prop-label">{{label_cpu_cache}}</span>
@@ -567,7 +608,7 @@
             </div>
             <div data-if="dep_ppisp_controller">
               <div class="setting-row" data-tooltip="training.tooltip.ppisp_activation_step" data-if="pv_show_appearance_fields">
-                <span class="prop-label">{{label_ppisp_activation_step}}</span>
+                <span class="prop-label" data-reset-prop="ppisp_controller_activation_step">{{label_ppisp_activation_step}}</span>
                 <input type="text" class="number-input" data-value="ppisp_activation_step_str" />
                 <button class="num-step-btn" data-event-mousedown="num_step('ppisp_activation_step', -1)">-</button>
                 <button class="num-step-btn" data-event-mousedown="num_step('ppisp_activation_step', 1)">+</button>

@@ -3,10 +3,12 @@
 
 #include "core/camera.hpp"
 #include "core/camera_distortion_layout.hpp"
+#include "core/camera_views.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/undistort/distortion_model.cuh"
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/image_io.hpp"
+#include "core/scene.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include "core/tensor_image.hpp"
@@ -27,6 +29,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -1300,6 +1303,69 @@ TEST(UndistortDiagnostics, ReportsCropSolveFailure) {
     EXPECT_EQ(params.dst_height, 0);
 }
 
+TEST(UndistortValidation, RejectsInvalidLensesAndPreservesValidIdentity) {
+    const auto valid = compute_undistort_params(
+        TEST_FX, TEST_FY, TEST_CX, TEST_CY, TEST_W, TEST_H,
+        Tensor(), Tensor(), CameraModelType::PINHOLE);
+    const std::array invalid_focals{
+        -1.0f,
+        0.0f,
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()};
+
+    for (const float focal : invalid_focals) {
+        const auto failed_fx = compute_undistort_params(
+            focal, TEST_FY, TEST_CX, TEST_CY, TEST_W, TEST_H,
+            Tensor(), Tensor(), CameraModelType::PINHOLE);
+        EXPECT_TRUE(failed_fx.crop_solve_failed);
+        const auto failed_fy = compute_undistort_params(
+            TEST_FX, focal, TEST_CX, TEST_CY, TEST_W, TEST_H,
+            Tensor(), Tensor(), CameraModelType::PINHOLE);
+        EXPECT_TRUE(failed_fy.crop_solve_failed);
+
+        auto invalid_source = valid;
+        invalid_source.src_fx = focal;
+        EXPECT_THROW(
+            prepare_undistort_params(invalid_source, TEST_W, TEST_H, 1, 0),
+            std::invalid_argument);
+        EXPECT_THROW(
+            undistort_image(Tensor(), invalid_source, nullptr),
+            std::invalid_argument);
+
+        auto invalid_destination = valid;
+        invalid_destination.dst_fy = focal;
+        EXPECT_THROW(
+            prepare_undistort_params(invalid_destination, TEST_W, TEST_H, 1, 0),
+            std::invalid_argument);
+        EXPECT_THROW(
+            undistort_image(Tensor(), invalid_destination, nullptr),
+            std::invalid_argument);
+    }
+
+    const auto failed_cx = compute_undistort_params(
+        TEST_FX, TEST_FY, std::numeric_limits<float>::quiet_NaN(), TEST_CY,
+        TEST_W, TEST_H, Tensor(), Tensor(), CameraModelType::PINHOLE);
+    EXPECT_TRUE(failed_cx.crop_solve_failed);
+    const auto failed_cy = compute_undistort_params(
+        TEST_FX, TEST_FY, TEST_CX, std::numeric_limits<float>::infinity(),
+        TEST_W, TEST_H, Tensor(), Tensor(), CameraModelType::PINHOLE);
+    EXPECT_TRUE(failed_cy.crop_solve_failed);
+    auto invalid_principal = valid;
+    invalid_principal.dst_cy = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(
+        prepare_undistort_params(invalid_principal, TEST_W, TEST_H, 1, 0),
+        std::invalid_argument);
+    EXPECT_THROW(
+        undistort_image(Tensor(), invalid_principal, nullptr),
+        std::invalid_argument);
+    EXPECT_THROW(
+        prepare_undistort_params(valid, 0, TEST_H, 1, 0),
+        std::invalid_argument);
+
+    const auto prepared = prepare_undistort_params(valid, TEST_W, TEST_H, 1, 0);
+    expect_params_equal(prepared, valid);
+}
+
 // ====================== Fisheye model tests ======================
 
 TEST(UndistortFisheye, SimpleRadialFisheye) {
@@ -1737,8 +1803,11 @@ TEST(UndistortRegion, PreservesProducerOrderingOnRequestedNonblockingStream) {
 
     source = Tensor();
     region = Tensor();
+    lfs::core::release_cuda_stream(execution);
     EXPECT_EQ(cudaStreamDestroy(execution), cudaSuccess);
+    lfs::core::release_cuda_stream(producer);
     EXPECT_EQ(cudaStreamDestroy(producer), cudaSuccess);
+    lfs::core::release_cuda_stream(gate_holder);
     EXPECT_EQ(cudaStreamDestroy(gate_holder), cudaSuccess);
     EXPECT_EQ(cudaEventDestroy(gate), cudaSuccess);
 }
@@ -2283,4 +2352,128 @@ TEST(UndistortRegion, IdentityCropRetainsTheFullImageFastPath) {
         for (std::size_t i = 0; i < cropped.numel(); ++i)
             EXPECT_FLOAT_EQ(cropped.ptr<float>()[i], expected.ptr<float>()[i]) << i;
     }
+}
+
+TEST(UndistortViews, SceneActiveTrainingViewCountMatchesUndistortExpansion) {
+    Scene scene;
+    const auto group = scene.addCameraGroup("Cameras", NULL_NODE, 4);
+    const Tensor eye = Tensor::eye(3, Device::CPU);
+    const Tensor zero = Tensor::zeros({3}, Device::CPU);
+
+    auto pinhole = std::make_shared<Camera>(
+        eye, zero, 800.0f, 800.0f, 400.0f, 300.0f, Tensor(), Tensor(),
+        CameraModelType::PINHOLE, "pinhole.jpg", "", "", 800, 600, 0);
+    auto wide_fisheye = std::make_shared<Camera>(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "fisheye.jpg", "", "", 1920, 1920, 1);
+    auto equirect = std::make_shared<Camera>(
+        eye, zero, 640.0f, 640.0f, 1024.0f, 512.0f, Tensor(), Tensor(),
+        CameraModelType::EQUIRECTANGULAR, "pano.jpg", "", "", 2048, 1024, 2);
+    auto disabled_fisheye = std::make_shared<Camera>(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "disabled.jpg", "", "", 1920, 1920, 3);
+
+    scene.addCamera("pinhole", group, pinhole);
+    scene.addCamera("fisheye", group, wide_fisheye);
+    scene.addCamera("pano", group, equirect);
+    const NodeId disabled_id = scene.addCamera("disabled", group, disabled_fisheye);
+    scene.setCameraTrainingEnabled(disabled_id, false);
+
+    EXPECT_EQ(scene.getActiveCameraCount(), 3u);
+    EXPECT_EQ(scene.getActiveTrainingViewCount(false), 3u);
+    // Both wide lenses need a rear chart for the sensor corners.
+    EXPECT_EQ(scene.getActiveTrainingViewCount(true), 13u);
+
+    const auto raw_counts = scene.getCameraTrainingCounts(group, false);
+    EXPECT_EQ(raw_counts.enabled, 3u);
+    EXPECT_EQ(raw_counts.total, 4u);
+    EXPECT_EQ(raw_counts.enabled_views, 3u);
+    EXPECT_EQ(raw_counts.total_views, 4u);
+
+    const auto split_counts = scene.getCameraTrainingCounts(group, true);
+    EXPECT_EQ(split_counts.enabled, 3u);
+    EXPECT_EQ(split_counts.total, 4u);
+    EXPECT_EQ(split_counts.enabled_views, 13u);
+    EXPECT_EQ(split_counts.total_views, 19u);
+}
+
+TEST(UndistortTest, PlanResolveCameraViewsAndDisplayLabels) {
+    const Tensor eye = Tensor::eye(3, Device::CPU);
+    const Tensor zero = Tensor::zeros({3}, Device::CPU);
+
+    const Camera pinhole(
+        eye, zero, 800.0f, 800.0f, 400.0f, 300.0f, Tensor(), Tensor(),
+        CameraModelType::PINHOLE, "pinhole.jpg", "", "", 800, 600, 10);
+    EXPECT_TRUE(plan_camera_views_default(pinhole).empty());
+    EXPECT_EQ(resolve_camera_view(pinhole, 0), nullptr);
+
+    const Camera fisheye(
+        eye, zero, 520.0f, 520.0f, 960.0f, 960.0f,
+        Tensor::from_vector({0.0f, 0.0f, 0.0f, 0.0f}, {4}, Device::CPU), Tensor(),
+        CameraModelType::FISHEYE, "fisheye.jpg", "", "", 1920, 1920, 11);
+    const auto fisheye_plan = plan_camera_views_default(fisheye);
+    ASSERT_EQ(fisheye_plan.size(), 6u);
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[0].suffix), "Front");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[1].suffix), "+X");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[2].suffix), "-X");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[3].suffix), "+Y");
+    EXPECT_EQ(camera_view_display_label(fisheye_plan[4].suffix), "-Y");
+
+    const auto front = resolve_camera_view(fisheye, 0);
+    const auto plus_x = resolve_camera_view(fisheye, 1);
+    ASSERT_NE(front, nullptr);
+    ASSERT_NE(plus_x, nullptr);
+    EXPECT_EQ(front->camera_model_type(), CameraModelType::PINHOLE);
+    EXPECT_EQ(front->photograph_uid(), fisheye.uid());
+    EXPECT_TRUE(front->is_undistort_prepared());
+    EXPECT_TRUE(is_view(front->undistort_params()));
+    EXPECT_EQ(plus_x->camera_model_type(), CameraModelType::PINHOLE);
+    EXPECT_NE(front->undistort_params().view_rotation[2], plus_x->undistort_params().view_rotation[2]);
+    EXPECT_EQ(resolve_camera_view(fisheye, -1), nullptr);
+    EXPECT_NE(resolve_camera_view(fisheye, 5), nullptr);
+    EXPECT_EQ(resolve_camera_view(fisheye, 6), nullptr);
+
+    const Camera equirect(
+        eye, zero, 640.0f, 640.0f, 1024.0f, 512.0f, Tensor(), Tensor(),
+        CameraModelType::EQUIRECTANGULAR, "pano.jpg", "", "", 2048, 1024, 12);
+    const auto pano_plan = plan_camera_views_default(equirect);
+    ASSERT_EQ(pano_plan.size(), 6u);
+    EXPECT_EQ(camera_view_display_label(pano_plan[0].suffix), "+X");
+    EXPECT_EQ(camera_view_display_label(pano_plan[5].suffix), "-Z");
+}
+
+TEST(UndistortTest, NeutralNormalMapStaysZeroThroughUndistortAndDistort) {
+    const auto params = make_expanding_undistort_params();
+    // Neutral 8-bit grey (128/255 -> 1/255 in [-1, 1]) has tiny non-zero norm and must
+    // never be promoted to a unit vector during undistort or distort resampling.
+    const auto neutral = Tensor::full(
+        {3u, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)},
+        1.0f / 255.0f, Device::CUDA);
+    const auto undist_neutral = undistort_normal_area(neutral, params, nullptr);
+    ASSERT_EQ(undist_neutral.shape()[0], 3u);
+    EXPECT_EQ(undist_neutral.abs().max().item<float>(), 0.0f);
+
+    const auto neutral_dst = Tensor::full(
+        {3u, static_cast<size_t>(params.dst_height), static_cast<size_t>(params.dst_width)},
+        1.0f / 255.0f, Device::CUDA);
+    const auto redist_neutral = distort_normal_to_source_area(neutral_dst, params, nullptr);
+    ASSERT_EQ(redist_neutral.shape()[0], 3u);
+    EXPECT_EQ(redist_neutral.abs().max().item<float>(), 0.0f);
+
+    // Valid unit normals must survive undistort and distort with unit length at image center.
+    const size_t src_px = static_cast<size_t>(params.src_height) * params.src_width;
+    std::vector<float> unit_vals(3 * src_px, 0.0f);
+    std::fill(unit_vals.begin() + 2 * src_px, unit_vals.end(), -1.0f);
+    const auto valid_src = Tensor::from_vector(
+        unit_vals, {3u, static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, Device::CUDA);
+    const auto undist_valid = undistort_normal_area(valid_src, params, nullptr);
+    const auto redist_valid = distort_normal_to_source_area(undist_valid, params, nullptr).cpu().to_vector();
+    const size_t cy = static_cast<size_t>(params.src_height / 2);
+    const size_t cx = static_cast<size_t>(params.src_width / 2);
+    const size_t cidx = cy * params.src_width + cx;
+    EXPECT_NEAR(redist_valid[cidx], 0.0f, 1e-4f);
+    EXPECT_NEAR(redist_valid[src_px + cidx], 0.0f, 1e-4f);
+    EXPECT_NEAR(redist_valid[2 * src_px + cidx], -1.0f, 1e-4f);
 }

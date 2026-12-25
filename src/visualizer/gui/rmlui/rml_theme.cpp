@@ -583,6 +583,14 @@ namespace lfs::vis::gui::rml_theme {
             const auto panel_host_body_decor = enhanced_panel_chrome
                                                    ? "decorator: none; background-color: transparent"
                                                    : panel_body_decor;
+            const auto dock_tab_hover_decor = enhanced_panel_chrome
+                                                  ? std::format(
+                                                        "decorator: vertical-gradient({} {}); background-color: transparent",
+                                                        colorToRml(blend(p.surface_bright, p.primary, 0.12f)),
+                                                        colorToRml(blend(p.surface, p.primary, 0.07f)))
+                                                  : std::format(
+                                                        "background-color: {}",
+                                                        colorToRmlAlpha(p.surface_bright, 0.5f));
             const int enhanced_header_rounding =
                 std::max(4, static_cast<int>(std::round(t.sizes.frame_rounding)));
             const auto title_surface_col = is_light ? darken(p.surface, 0.02f) : lighten(p.surface, 0.045f);
@@ -909,6 +917,11 @@ namespace lfs::vis::gui::rml_theme {
                 {"panel_tabs.nav_disabled", colorToRmlAlpha(p.text_dim, 0.35f)},
                 {"panel.border", colorToRmlAlpha(p.border, 0.6f)},
                 {"panel.separator", colorToRmlAlpha(p.border, 0.4f)},
+                {"dock.tab_hover_decor", dock_tab_hover_decor},
+                {"dock.tab_separator", colorToRmlAlpha(p.border, 0.4f)},
+                {"dock.tab_idle_background", colorToRmlAlpha(p.surface_bright, 0.36f)},
+                {"dock.resize_hover", colorToRmlAlpha(p.info, 0.3f)},
+                {"dock.resize_active", colorToRmlAlpha(p.info, 0.5f)},
                 {"modal.surface", colorToRmlAlpha(p.surface, 0.98f)},
                 {"modal.border", colorToRmlAlpha(p.border, 0.4f)},
                 {"modal.backdrop", colorToRmlAlpha(is_light ? ThemeColor{0.12f, 0.14f, 0.18f, 1.0f} : p.background,
@@ -971,6 +984,13 @@ namespace lfs::vis::gui::rml_theme {
                 {"startup.select_bg", colorToRmlAlpha(p.background, is_light ? 0.90f : 0.78f)},
                 {"startup.selectbox_bg", colorToRmlAlpha(p.surface, is_light ? 0.95f : 0.90f)},
             };
+            // Older plugin stylesheets share this resolver. Keep their names
+            // mapped to the canonical dock values rather than duplicating formulas.
+            tokens.emplace("right_panel.tab_hover_decor", tokens.at("dock.tab_hover_decor"));
+            tokens.emplace("right_panel.separator", tokens.at("dock.tab_separator"));
+            tokens.emplace("right_panel.resize_hover", tokens.at("dock.resize_hover"));
+            tokens.emplace("right_panel.resize_active", tokens.at("dock.resize_active"));
+            tokens.emplace("right_panel.tab_active_bg", colorToRmlAlpha(p.surface_bright, 0.4f));
             return tokens;
         }
 
@@ -1091,6 +1111,8 @@ namespace lfs::vis::gui::rml_theme {
                 "    icon-trash:            48px 48px 24px 24px;\n"
                 "    icon-unlocked:         72px 48px 24px 24px;\n"
                 "    icon-visible:          96px 48px 24px 24px;\n"
+                "    icon-dataset-temporal: 120px 48px 24px 24px;\n"
+                "    icon-splat-temporal:   0px  72px 24px 24px;\n"
                 "}}\n\n",
                 atlas);
             result += std::format(

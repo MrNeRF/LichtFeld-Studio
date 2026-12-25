@@ -124,20 +124,39 @@ TEST_F(VideoMaskingPipeline, ReviewedSubjectTracksRequestedDirectionsWithoutPubl
         // An explicitly reviewed full-frame subject must survive the operator's
         // 40% heuristic, and the seed must not be inferred again from dummy points.
         options.prompt->mask = core::Tensor::ones({1, 1, 64, 64}, core::Device::CPU);
-        if (direction == VideoMaskDirection::Reverse)
-            options.prompt->mask = core::Tensor::full({1, 1, 64, 64}, 255, core::Device::CPU, core::DataType::UInt8);
+        const bool reviewed_border = direction == VideoMaskDirection::Reverse;
+        if (reviewed_border) {
+            std::vector<float> pixels(64 * 64);
+            for (size_t y = 0; y < 64; ++y)
+                std::fill_n(pixels.begin() + y * 64 + 32, 32, 255.0f);
+            options.prompt->mask = core::Tensor::from_vector(pixels, {1, 1, 64, 64}, core::Device::CPU).to(core::DataType::UInt8);
+            options.reviewed_border_offset = 2;
+        }
         std::mutex mutex;
         std::set<size_t> seen;
-        options.mask_ready = [&](size_t index, const core::Tensor& mask, float, bool) {
+        options.mask_ready = [&](size_t index, const core::Tensor& mask, float score, bool reliable) {
             EXPECT_EQ(mask.device(), core::Device::CPU);
             EXPECT_EQ(mask.dtype(), core::DataType::UInt8);
             EXPECT_EQ(mask.numel(), size_t(frames[index].width) * frames[index].height);
-            if (index == 1)
-                EXPECT_GT(mask.to(core::DataType::Float32).sum().item<float>() / (255.0f * mask.numel()), 0.95f);
+            if (index == 1) {
+                const auto fraction = mask.to(core::DataType::Float32).sum().item<float>() / (255.0f * mask.numel());
+                if (reviewed_border) {
+                    const auto* pixels = mask.ptr<uint8_t>();
+                    EXPECT_EQ(pixels[0], 0);
+                    const int center = (frames[index].height / 2) * frames[index].width + frames[index].width / 2;
+                    EXPECT_EQ(pixels[center], 255);
+                    EXPECT_EQ(pixels[center - 1], 255);
+                    EXPECT_FLOAT_EQ(score, 1.0f);
+                    EXPECT_TRUE(reliable);
+                } else {
+                    EXPECT_GT(fraction, 0.95f);
+                }
+            }
             std::lock_guard lock(mutex);
             EXPECT_TRUE(seen.insert(index).second);
         };
-        const auto result = mask_video_sequence(frames, {}, options, stream.value, &*model);
+        const ImageCircle circle = reviewed_border ? ImageCircle{.radius_x = 0.4, .radius_y = 0.4} : ImageCircle{};
+        const auto result = mask_video_sequence(frames, circle, options, stream.value, &*model);
         ASSERT_TRUE(result) << result.error().user_message();
         const std::set<size_t> expected = direction == VideoMaskDirection::Forward ? std::set<size_t>{1, 2} : direction == VideoMaskDirection::Reverse ? std::set<size_t>{0, 1}
                                                                                                                                                        : std::set<size_t>{0, 1, 2};
@@ -398,4 +417,84 @@ TEST_F(VideoMaskingGeometry, FisheyeCenterRoundTripAndRealImageSampling) {
                               .to_vector();
     EXPECT_LT(restored[0], 0);
     EXPECT_GE(restored[size_t(height * 0.55f) * width + size_t(width * 0.7f)], 0);
+}
+
+TEST_F(VideoMaskingPipeline, DirectFrameLoaderMatchesFileBackedMasking) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+    const auto weights = ensure_sam2_video_weights(false);
+    if (!weights)
+        GTEST_SKIP() << "SAM2.1 weights are not cached";
+
+    Stream stream;
+    const core::CUDAStreamGuard guard(stream.value);
+    auto model = core::nn::models::Sam2::load(*weights, core::Device::CUDA, core::DataType::Float16);
+    ASSERT_TRUE(model);
+
+    auto [pixels, width, height, channels] = core::load_image(photo);
+    ASSERT_EQ(channels, 3);
+    auto cpu_hwc = core::Tensor::empty({size_t(height), size_t(width), 3}, core::Device::CPU, core::DataType::UInt8);
+    std::memcpy(cpu_hwc.data_ptr(), pixels, cpu_hwc.bytes());
+    core::free_image(pixels);
+
+    OutputDirectory output;
+    const std::vector<VideoMaskFrame> disk_frames{frame(output.path, 0), frame(output.path, 1), frame(output.path, 2)};
+    std::vector<VideoMaskFrame> mem_frames = disk_frames;
+    for (auto& f : mem_frames)
+        f.image_path.clear();
+
+    auto run = [&](std::span<const VideoMaskFrame> seq, bool use_loader) {
+        VideoMaskOptions opts;
+        opts.profile = VideoMaskProfile::Subject;
+        opts.direction = VideoMaskDirection::Forward;
+        opts.keep_subject = true;
+        opts.dilation_radius = 0;
+        opts.prompt.emplace();
+        opts.prompt->frame = 0;
+        std::vector<float> seed(64 * 64, 0.0f);
+        for (size_t y = 16; y < 48; ++y)
+            for (size_t x = 16; x < 48; ++x)
+                seed[y * 64 + x] = 1.0f;
+        opts.prompt->mask = core::Tensor::from_vector(seed, {1, 1, 64, 64}, core::Device::CPU);
+        if (use_loader) {
+            opts.load_frame = [&](size_t, cudaStream_t s) {
+                auto gpu = cpu_hwc.to(core::Device::CUDA, s)
+                               .to(core::DataType::Float32)
+                               .div(255.0f)
+                               .permute({2, 0, 1})
+                               .contiguous();
+                gpu.set_stream(s);
+                return gpu;
+            };
+        }
+        std::mutex mu;
+        std::map<size_t, std::vector<uint8_t>> masks;
+        opts.mask_ready = [&](size_t idx, const core::Tensor& mask, float, bool) {
+            std::lock_guard lock(mu);
+            const auto* p = mask.ptr<uint8_t>();
+            masks[idx].assign(p, p + mask.numel());
+        };
+        const auto res = mask_video_sequence(seq, {}, opts, stream.value, &*model);
+        EXPECT_TRUE(res.has_value()) << (res ? std::string{} : std::string(res.error().user_message()));
+        model->reset_video();
+        return masks;
+    };
+
+    const auto disk_masks = run(disk_frames, false);
+    const auto mem_masks = run(mem_frames, true);
+    ASSERT_EQ(disk_masks.size(), 3u);
+    ASSERT_EQ(mem_masks.size(), 3u);
+    for (size_t i = 0; i < 3; ++i) {
+        ASSERT_EQ(disk_masks.at(i).size(), mem_masks.at(i).size());
+        size_t inter = 0, uni = 0;
+        for (size_t k = 0; k < disk_masks.at(i).size(); ++k) {
+            const bool a = disk_masks.at(i)[k] > 0;
+            const bool b = mem_masks.at(i)[k] > 0;
+            inter += (a && b);
+            uni += (a || b);
+        }
+        const double iou = uni > 0 ? double(inter) / double(uni) : 1.0;
+        EXPECT_GE(iou, 0.999) << "frame=" << i;
+    }
 }

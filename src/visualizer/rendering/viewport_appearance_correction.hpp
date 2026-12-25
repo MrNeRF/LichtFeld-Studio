@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_ppisp.hpp"
 #include "rendering_types.hpp"
@@ -24,6 +25,17 @@ namespace lfs::vis {
         int camera_uid,
         const lfs::core::PpispRegion& region = {});
 
+    // The learned sky behind a rendered RGBA comparison panel, seen by the dataset camera.
+    // Null when the image has no alpha or compositing fails. flip_y: rows run bottom-up.
+    [[nodiscard]] LFS_VIS_API std::shared_ptr<lfs::core::Tensor> compositeGTComparisonSkysphere(
+        const std::shared_ptr<lfs::core::Tensor>& rgba,
+        const lfs::core::SkyboxSHSnapshot& skybox,
+        const GTRenderCamera& camera,
+        glm::ivec2 render_size,
+        const glm::mat3& skybox_world_to_data,
+        const RenderSettings& settings,
+        bool flip_y);
+
     enum class ExportPostProcessMode {
         Opaque,              // [H,W,3] in -> [H,W,3] out, PPISP only
         Transparent,         // [H,W,4] in -> [H,W,4] out, PPISP on RGB, alpha preserved
@@ -34,6 +46,11 @@ namespace lfs::vis {
         glm::mat3 rotation{1.0f};
         float focal_length_mm = 0.0f;
         bool equirectangular_view = false;
+        bool orthographic = false;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox_sh;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
         // Live viewport size; the AUTO-mode controller predicts from a thumbnail of
         // this size so exports match the on-screen appearance at every resolution.
         glm::ivec2 controller_predict_size{0, 0};

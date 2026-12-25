@@ -36,6 +36,14 @@
     border-radius: 2dp;
 }
 
+.preparation-track {
+    border-radius: 2dp;
+}
+
+.preparation-fill {
+    border-radius: 2dp;
+}
+
 .progress-marker {
     border-radius: 2dp;
 }
@@ -139,7 +147,8 @@ body,
     color: @{text_dim};
 }
 
-#progress-container {
+#progress-container,
+.preparation-track {
     background-color: @{statusbar.progress_bg};
 }
 
@@ -185,4 +194,21 @@ body,
     color: @{warning};
     border-color: @{warning};
     background-color: @{blend(surface,warning,0.16)};
+}
+
+#gpu-icon:hover {
+    image-color: @{alpha(text, 0.84)};
+}
+
+#gpu-icon.active {
+    image-color: @{text};
+}
+
+#progress-container.tessle {
+    background-color: @{surface};
+}
+
+#progress-text.progress-text--tessle {
+    color: @{text};
+    background-color: @{surface};
 }

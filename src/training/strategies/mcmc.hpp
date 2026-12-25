@@ -13,17 +13,24 @@
 #include <cassert>
 #include <limits>
 #include <memory>
+#include <span>
 
 class CropDampingStrategyTest_McmcRejectedRowsAreNeverSampledAtZeroScale_Test;
 
 namespace lfs::training {
+    class TemporalMotionState;
 
     /// MCMC-based optimization strategy. SplatData owned by Scene.
-    class MCMC : public IStrategy, public ICheckpointStateAdopter {
+    class MCMC : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         MCMC() = delete;
         /// SplatData must be owned by Scene
         explicit MCMC(lfs::core::SplatData& splat_data);
+        ~MCMC() override;
+
+        void initialize_temporal_motion(std::span<const TemporalMotion> motion) override;
+        [[nodiscard]] TemporalMotionState* temporal_motion() const override { return _temporal_motion.get(); }
+        void restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) override;
 
         // Reference member prevents copy/move
         MCMC(const MCMC&) = delete;
@@ -34,6 +41,7 @@ namespace lfs::training {
         // IStrategy interface implementation
         void initialize(const lfs::core::param::OptimizationParameters& optimParams) override;
         void post_backward(int iter, RenderOutput& render_output) override;
+        bool fold_step_stats_sparse(int backward_iter, const lfs::core::Tensor& visible_rows) override;
         bool is_refining(int iter) const override;
         void step(int iter) override;
         void for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) override;
@@ -82,9 +90,6 @@ namespace lfs::training {
         // opacity and scale over it and its copies.
         void append_relocated_copies(const lfs::core::Tensor& sampled_idxs, const lfs::core::Tensor& ratios);
         void inject_noise();
-        void update_optimizer_for_relocate(const lfs::core::Tensor& sampled_indices,
-                                           const lfs::core::Tensor& dead_indices,
-                                           ParamType param_type);
         lfs::core::Tensor get_sampling_weights() const;
         // What the sampler reads: the error scores, floored at 1e-12 as they
         // are read. Only frozen rows, crop damping or an ROI share make it
@@ -98,6 +103,7 @@ namespace lfs::training {
 
         // Member variables
         std::unique_ptr<AdamOptimizer> _optimizer;
+        std::unique_ptr<TemporalMotionState> _temporal_motion;
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr; // Scene-owned
         std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
@@ -109,6 +115,7 @@ namespace lfs::training {
         lfs::core::Tensor _error_score_max;
         int _error_score_windows = 0;
         int _current_iteration = 0;
+        bool _step_stats_folded_sparse = false;
     };
 
 } // namespace lfs::training

@@ -1,19 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "borrowed_loss_view.hpp"
 #include "core/cuda_error.hpp"
-#include "core/memory_pressure.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include "kernel_stream.hpp"
-#include "lfs/training/ops/calibration.hpp"
-
+#include "lfs/kernels/ssim.cuh"
+#include "lfs/training/ops/calibration_cuda.hpp"
 #include "normal_loss.hpp"
+#include "parent_projection.cuh"
+#include "training/kernels/float_image_view.hpp"
 #include <algorithm>
+#include <array>
+#include <optional>
 
 namespace lfs::training {
     using namespace core;
     namespace {
         using namespace gpu_ops;
-        using Tile = CalibrationTile;
-        constexpr int threads = 128, chunk = 512;
+        struct Tile {
+            int width, height, x, y, w, h, side;
+            float sx, sy;
+            bool wrap = false;
+            core::UndistortParams view{};
+            float limit = 0;
+        };
+        Tile make_tile(const CalibrationTile& t, const CalibrationLens& lens) {
+            return {t.width, t.height, t.x, t.y, t.w, t.h, t.side, t.sx, t.sy, t.wrap != 0, lens.view, lens.limit};
+        }
+        struct UnmappedTile {
+            int width, height, x, y, w, h, side;
+            float sx, sy;
+            bool wrap;
+        };
+        __host__ __device__ __forceinline__ UnmappedTile make_unmapped(const Tile& t) {
+            return {t.width, t.height, t.x, t.y, t.w, t.h, t.side, t.sx, t.sy, t.wrap};
+        }
+        constexpr int accum_threads = 256;
         constexpr int partial_size = 4 * 5 + 1; // Four corner systems and an exact residual-presence bit.
         constexpr float epsilon = .03f;
         // One solver for training and the scoring alignment; only the share of each step they take differs.
@@ -31,28 +52,58 @@ namespace lfs::training {
                 return (k & 1 ? u : 1 - u) * (k & 2 ? v : 1 - v);
             }
         };
-        __device__ Location locate(const Tile t, int x, int y, const float2* row) {
+        template <bool Mapped, class TileT>
+        __device__ Location locate(const TileT t, int x, int y, const float2* row) {
             const int side = t.side, cells = side - 1;
             // An exact cell boundary must agree with the integer partition used by the reduction.
-            const float gx = __fdiv_rn((x + .5f) * cells, float(t.width));
-            const float gy = __fdiv_rn((y + .5f) * cells, float(t.height));
+            float gx = __fdiv_rn((x + .5f) * cells, float(t.width));
+            float gy = __fdiv_rn((y + .5f) * cells, float(t.height));
+            float2 sensor{};
+            if constexpr (Mapped) {
+                const auto position = detail::source_position(x + .5f, y + .5f, t.view);
+                sensor = make_float2(position.x + .5f, position.y + .5f);
+                gx = cells * __saturatef(sensor.x / t.view.src_width);
+                gy = cells * __saturatef(sensor.y / t.view.src_height);
+            }
             const int i = min(int(gx), cells - 1), j = min(int(gy), cells - 1);
             Location p{i + j * side, gx - i, gy - j, float(x), float(y)};
             float dx = 0, dy = 0;
+#pragma unroll
             for (int k = 0; k < 4; ++k) {
                 const auto d = row[p.cell + (k & 1) + (k >> 1) * side];
                 dx += p.weight(k) * d.x;
                 dy += p.weight(k) * d.y;
+            }
+            if constexpr (Mapped) {
+                // The controls displace sensor coordinates in milliradians. Reproject
+                // the corrected ray into this chart for sampling its filter context.
+                if (dx == 0 && dy == 0)
+                    return p;
+                const auto& lens = t.view;
+                sensor.x += dx * .001f * lens.src_fx;
+                sensor.y += dy * .001f * lens.src_fy;
+                float3 d;
+                float2 q;
+                if ((!parent::periodic(lens) && (sensor.x < 0 || sensor.x > lens.src_width || sensor.y < 0 || sensor.y > lens.src_height)) ||
+                    !parent::unproject(lens, sensor.x, sensor.y, t.limit, d) || parent::project(lens, d, q) <= 0) {
+                    p.y = -1;
+                    return p;
+                }
+                p.x = q.x - .5f;
+                p.y = q.y - .5f;
+                return p;
             }
             p.x += dx * t.sx;
             p.y += dy * t.sy;
             return p;
         }
         // A panorama continues across its left and right edge; rows, and the columns of other images, end there.
-        __device__ int column(Tile t, int x) {
+        template <class TileT>
+        __device__ __forceinline__ int column(const TileT& t, int x) {
             return t.wrap ? (x % t.width + t.width) % t.width : min(max(x, 0), t.width - 1);
         }
-        __device__ int line(Tile t, int y) {
+        template <class TileT>
+        __device__ __forceinline__ int line(const TileT& t, int y) {
             return min(max(y, 0), t.height - 1);
         }
         // The pixel left of and above a sample inside the photograph and the fractions towards the next ones.
@@ -60,7 +111,8 @@ namespace lfs::training {
             int x, y;
             float u, v;
         };
-        __device__ bool source(Location p, Tile t, Source& s) {
+        template <class TileT>
+        __device__ __forceinline__ bool source(Location p, const TileT& t, Source& s) {
             if (!(p.y >= 0 && p.y <= t.height - 1))
                 return false;
             float x = p.x;
@@ -78,10 +130,11 @@ namespace lfs::training {
             s.v = p.y - s.y;
             return true;
         }
-        __device__ float cubic(float a, float b, float c, float d, float f) {
+        __device__ __forceinline__ float cubic(float a, float b, float c, float d, float f) {
             return b + .5f * f * ((c - a) + f * ((2 * a - 5 * b + 4 * c - d) + f * (3 * (b - c) + d - a)));
         }
         struct Maps {
+            uint8_t* out_valid;
             const void* mask;
             void* out_mask;
             bool mask_float;
@@ -93,62 +146,167 @@ namespace lfs::training {
             bool background_image;
             float* stable;
         };
-        __device__ float linear(const float* src, Tile t, Source s) {
+        template <class TileT>
+        __device__ __forceinline__ float linear(const float* __restrict__ src, const TileT& t, Source s) {
             const int x1 = column(t, s.x + 1), y1 = line(t, s.y + 1);
-            const float top = (1 - s.u) * src[s.y * t.width + s.x] + s.u * src[s.y * t.width + x1];
-            const float bottom = (1 - s.u) * src[y1 * t.width + s.x] + s.u * src[y1 * t.width + x1];
+            const float top = (1 - s.u) * __ldg(&src[s.y * t.width + s.x]) + s.u * __ldg(&src[s.y * t.width + x1]);
+            const float bottom = (1 - s.u) * __ldg(&src[y1 * t.width + s.x]) + s.u * __ldg(&src[y1 * t.width + x1]);
             return (1 - s.v) * top + s.v * bottom;
         }
-        // Catmull-Rom through the 4 x 4 taps, clamped to the range of the 2 x 2 cell around the sample: past a hard
-        // edge the spline overshoots to values that no render can match.
+        // Catmull-Rom through precomputed 4x4 tap offsets, clamped to the 2x2 cell around the sample.
         template <class Read>
-        __device__ float sample_cubic(Source s, Tile t, Read read) {
-            if (s.u == 0 && s.v == 0)
-                return read(s.y * t.width + s.x);
-            float taps[4][4], lines[4];
+        __device__ __forceinline__ float sample_cubic_indexed(
+            const int (&row_off)[4], const int (&col_off)[4], const float u, const float v, Read read) {
+            float lines[4];
+            float t11 = 0.f, t12 = 0.f, t21 = 0.f, t22 = 0.f;
+#pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const int row = line(t, s.y + j - 1) * t.width;
-                for (int k = 0; k < 4; ++k)
-                    taps[j][k] = read(row + column(t, s.x + k - 1));
-                lines[j] = cubic(taps[j][0], taps[j][1], taps[j][2], taps[j][3], s.u);
+                const int r = row_off[j];
+                const float c0 = read(j, 0, r + col_off[0]);
+                const float c1 = read(j, 1, r + col_off[1]);
+                const float c2 = read(j, 2, r + col_off[2]);
+                const float c3 = read(j, 3, r + col_off[3]);
+                if (j == 1) {
+                    t11 = c1;
+                    t12 = c2;
+                } else if (j == 2) {
+                    t21 = c1;
+                    t22 = c2;
+                }
+                lines[j] = cubic(c0, c1, c2, c3, u);
             }
-            const float value = cubic(lines[0], lines[1], lines[2], lines[3], s.v);
-            const float low = fminf(fminf(taps[1][1], taps[1][2]), fminf(taps[2][1], taps[2][2]));
-            const float high = fmaxf(fmaxf(taps[1][1], taps[1][2]), fmaxf(taps[2][1], taps[2][2]));
+            const float value = cubic(lines[0], lines[1], lines[2], lines[3], v);
+            const float low = fminf(fminf(t11, t12), fminf(t21, t22));
+            const float high = fmaxf(fmaxf(t11, t12), fmaxf(t21, t22));
             return fminf(fmaxf(value, low), high);
         }
-        template <class Pixel>
-        __global__ void sample(Tile t, const Pixel* src, const float* render, const float2* row, float* output, Maps maps) {
-            const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
-            if (a >= n)
+        template <bool Mapped, bool HasAlpha, class Pixel, class TileT>
+        __global__ __launch_bounds__(256, 4) void sample(
+            const TileT t, const Pixel* __restrict__ src, kernels::FloatImageView render,
+            const float2* __restrict__ row, float* __restrict__ output, Maps maps) {
+            extern __shared__ float2 s_row[];
+            const int points = t.side * t.side;
+            const int tid = static_cast<int>(threadIdx.y * blockDim.x + threadIdx.x);
+            for (int i = tid; i < points; i += static_cast<int>(blockDim.x * blockDim.y))
+                s_row[i] = row[i];
+            __syncthreads();
+
+            const int tx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int ty = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (tx >= t.w || ty >= t.h)
                 return;
-            const auto p = locate(t, a % t.w + t.x, a / t.w + t.y, row);
+            const int n = t.w * t.h;
+            const int a = ty * t.w + tx;
+            const auto p = locate<Mapped>(t, tx + t.x, ty + t.y, s_row);
             Source s{};
             const bool valid = source(p, t, s);
-            const int pixels = t.width * t.height, dest = (a / t.w + t.y) * t.width + a % t.w + t.x;
+            const int pixels = t.width * t.height;
+            const int dest = (ty + t.y) * t.width + tx + t.x;
             constexpr float scale = sizeof(Pixel) == 1 ? 1.f / 255.f : 1.f;
-            for (int c = 0; c < 3; ++c) {
-                const Pixel* plane = src + c * pixels;
-                // Each tap is composited over the destination's background; the tap weights sum to one, so the
-                // background enters once and unshifted.
-                const auto over = [&](float background) {
-                    return sample_cubic(s, t, [&](int i) {
-                        const float alpha = fminf(fmaxf(maps.alpha[i], 0.f), 1.f);
-                        return float(plane[i]) * scale * alpha + background * (1 - alpha);
-                    });
-                };
-                float value = render[c * n + a];
-                if (valid && maps.alpha) {
-                    value = over(maps.background_image ? maps.background[c * pixels + dest] : maps.background[c]);
-                } else if (valid) {
-                    value = sample_cubic(s, t, [&](int i) { return float(plane[i]); });
-                    if constexpr (sizeof(Pixel) == 1)
-                        value *= 1.f / 255.f;
-                }
-                if (maps.stable)
-                    maps.stable[c * pixels + dest] = valid ? over(maps.stable_background[c]) : value;
-                output[c * n + a] = value;
+
+            const bool exact_tap = valid && s.u == 0.f && s.v == 0.f;
+            const int exact_idx = exact_tap ? (s.y * t.width + s.x) : 0;
+            int row_off[4];
+            int col_off[4];
+            if (valid && !exact_tap) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    row_off[j] = line(t, s.y + j - 1) * t.width;
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    col_off[k] = column(t, s.x + k - 1);
             }
+
+            if constexpr (HasAlpha) {
+                if (valid) {
+                    if (exact_tap) {
+                        const float alpha0 = fminf(fmaxf(__ldg(&maps.alpha[exact_idx]), 0.f), 1.f);
+                        const float one_minus_a = 1.f - alpha0;
+                        for (int c = 0; c < 3; ++c) {
+                            const Pixel* plane = src + c * pixels;
+                            const float fg = static_cast<float>(__ldg(&plane[exact_idx])) * scale * alpha0;
+                            const float bg = maps.background_image ? maps.background[c * pixels + dest] : maps.background[c];
+                            const float value = fg + bg * one_minus_a;
+                            if (maps.stable)
+                                maps.stable[c * pixels + dest] = fg + maps.stable_background[c] * one_minus_a;
+                            output[c * n + a] = value;
+                        }
+                    } else {
+                        const int passes = maps.stable ? 2 : 1;
+#pragma unroll 1
+                        for (int c = 0; c < 3; ++c) {
+                            const Pixel* plane = src + c * pixels;
+#pragma unroll 1
+                            for (int pass = 0; pass < passes; ++pass) {
+                                const float bg = pass == 0
+                                                     ? (maps.background_image ? maps.background[c * pixels + dest] : maps.background[c])
+                                                     : maps.stable_background[c];
+                                float lines[4];
+                                float t11 = 0.f, t12 = 0.f, t21 = 0.f, t22 = 0.f;
+#pragma unroll 1
+                                for (int j = 0; j < 4; ++j) {
+                                    const int r = row_off[j];
+                                    const auto tap_over = [&](const int col) {
+                                        const int idx = r + col;
+                                        const float alpha = fminf(fmaxf(__ldg(&maps.alpha[idx]), 0.f), 1.f);
+                                        return static_cast<float>(__ldg(&plane[idx])) * scale * alpha + bg * (1.f - alpha);
+                                    };
+                                    const float c0 = tap_over(col_off[0]);
+                                    const float c1 = tap_over(col_off[1]);
+                                    const float c2 = tap_over(col_off[2]);
+                                    const float c3 = tap_over(col_off[3]);
+                                    if (j == 1) {
+                                        t11 = c1;
+                                        t12 = c2;
+                                    } else if (j == 2) {
+                                        t21 = c1;
+                                        t22 = c2;
+                                    }
+                                    lines[j] = cubic(c0, c1, c2, c3, s.u);
+                                }
+                                const float val = cubic(lines[0], lines[1], lines[2], lines[3], s.v);
+                                const float low = fminf(fminf(t11, t12), fminf(t21, t22));
+                                const float high = fmaxf(fmaxf(t11, t12), fmaxf(t21, t22));
+                                const float clamped = fminf(fmaxf(val, low), high);
+                                if (pass == 0)
+                                    output[c * n + a] = clamped;
+                                else
+                                    maps.stable[c * pixels + dest] = clamped;
+                            }
+                        }
+                    }
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        const float value = render.load(static_cast<size_t>(c) * n + a);
+                        if (maps.stable)
+                            maps.stable[c * pixels + dest] = value;
+                        output[c * n + a] = value;
+                    }
+                }
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    float value;
+                    if (!valid) {
+                        value = render.load(static_cast<size_t>(c) * n + a);
+                    } else if (exact_tap) {
+                        const Pixel* plane = src + c * pixels;
+                        value = static_cast<float>(__ldg(&plane[exact_idx]));
+                        if constexpr (sizeof(Pixel) == 1)
+                            value *= 1.f / 255.f;
+                    } else {
+                        const Pixel* plane = src + c * pixels;
+                        value = sample_cubic_indexed(row_off, col_off, s.u, s.v, [&](int, int, int idx) {
+                            return static_cast<float>(__ldg(&plane[idx]));
+                        });
+                        if constexpr (sizeof(Pixel) == 1)
+                            value *= 1.f / 255.f;
+                    }
+                    output[c * n + a] = value;
+                }
+            }
+
+            if (maps.out_valid)
+                maps.out_valid[a] = valid ? uint8_t{1} : uint8_t{0};
             if (maps.mask) {
                 const int q = valid ? int(p.y + .5f) * t.width + column(t, int(s.x + s.u + .5f)) : 0;
                 if (maps.mask_float)
@@ -162,22 +320,55 @@ namespace lfs::training {
                 maps.out_edge[a] = valid ? linear(maps.edge, t, s) : 0;
         }
 
-        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad) {
+        __global__ __launch_bounds__(256, 4) void clear_outside_valid(
+            const uint8_t* __restrict__ valid, float* __restrict__ grad,
+            const int n, const int channels) {
+            const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int base = tid * 4;
+            if (base >= n)
+                return;
+            if (base + 4 <= n && (reinterpret_cast<uintptr_t>(valid + base) & 3u) == 0u) {
+                const uint32_t v4 = *reinterpret_cast<const uint32_t*>(valid + base);
+                if (v4 == 0x01010101u)
+                    return;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    if (((v4 >> (k * 8)) & 0xFFu) == 0u) {
+                        const int a = base + k;
+                        for (int c = 0; c < channels; ++c)
+                            grad[c * n + a] = 0.f;
+                    }
+                }
+                return;
+            }
+            for (int k = 0; k < 4 && base + k < n; ++k) {
+                const int a = base + k;
+                if (!valid[a]) {
+                    for (int c = 0; c < channels; ++c)
+                        grad[c * n + a] = 0.f;
+                }
+            }
+        }
+
+        // The same decided from the field, for callers that keep no validity map.
+        __global__ void clear_outside_tile(const UnmappedTile t, const float2* __restrict__ row, float* __restrict__ grad) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             Source s{};
-            if (a >= n || source(locate(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
+            if (a >= n || source(locate<false>(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
                 return;
             for (int c = 0; c < 3; ++c)
                 grad[c * n + a] = 0;
         }
 
-        // The prior's own grid is a tile covering the whole photograph at the prior's resolution.
-        __global__ void follow_prior(Tile t, const float2* row, const float* src, float* output, int channels) {
+        // The prior's own grid is a tile covering the whole photograph at the prior's own resolution.
+        template <bool Mapped, class TileT>
+        __global__ void follow_prior(const TileT t, const float2* __restrict__ row,
+                                     const float* __restrict__ src, float* __restrict__ output, int channels) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             if (a >= n)
                 return;
             Source s{};
-            const bool inside = source(locate(t, a % t.w, a / t.w, row), t, s);
+            const bool inside = source(locate<Mapped>(t, a % t.w, a / t.w, row), t, s);
             if (inside && s.u == 0 && s.v == 0) {
                 for (int c = 0; c < channels; ++c)
                     output[c * n + a] = src[c * n + s.y * t.w + s.x];
@@ -211,93 +402,333 @@ namespace lfs::training {
                 output[c * n + a] = sum[c] * norm;
         }
 
-        // Each block owns four corners of a single cell. Only the update gathers across cells.
-        __global__ void accumulate_tile(Tile t, const float2* row, const float* image, const float* rendered,
-                                        const float* grad, const void* weight, bool float_weight, float values,
-                                        int margin, float* partials, int chunks, bool first) {
-            const int cells = t.side - 1;
-            const int cell = blockIdx.y, col = cell % cells, r = cell / cells;
-            const int x0 = (2 * col * t.width + cells - 1) / (2 * cells), x1 = (2 * (col + 1) * t.width + cells - 1) / (2 * cells);
-            const int y0 = (2 * r * t.height + cells - 1) / (2 * cells), y1 = (2 * (r + 1) * t.height + cells - 1) / (2 * cells);
-            // The loss's valid padding leaves the pixels this close to the tile's edge without a term of their own.
+        // Invert the local sensor Jacobian to pull image derivatives back to
+        // the two control axes. Longitude differences take the shortest arc.
+        __device__ float4 control_jacobian(const UndistortParams& lens, float x, float y) {
+            const auto delta = [&](const auto& a, const auto& b) {
+                float dx = a.x - b.x;
+                if (parent::periodic(lens))
+                    dx -= nearbyintf(dx / lens.src_width) * lens.src_width;
+                return make_float2(dx / lens.src_fx, (a.y - b.y) / lens.src_fy);
+            };
+            const auto u = delta(detail::source_position(x + 1, y + .5f, lens), detail::source_position(x, y + .5f, lens));
+            const auto v = delta(detail::source_position(x + .5f, y + 1, lens), detail::source_position(x + .5f, y, lens));
+            const float det = u.x * v.y - u.y * v.x;
+            const float scale = fabsf(det) > 1.e-12f ? .001f / det : 0;
+            return {v.y * scale, -u.y * scale, -v.x * scale, u.x * scale};
+        }
+
+        __device__ __forceinline__ float warp_reduce_sum(float v) {
+            for (int offset = 16; offset; offset /= 2)
+                v += __shfl_down_sync(0xffffffffu, v, offset);
+            return v;
+        }
+
+        __device__ __forceinline__ void reduce_warps_20(const float (&sums)[4][5],
+                                                        float (&warps)[accum_threads / 32][20]) {
+            const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+#pragma unroll
+            for (int k = 0; k < 4; ++k)
+#pragma unroll
+                for (int f = 0; f < 5; ++f) {
+                    const float v = warp_reduce_sum(sums[k][f]);
+                    if (lane == 0)
+                        warps[warp][k * 5 + f] = v;
+                }
+        }
+
+        __device__ __forceinline__ void flush_warp_bins(float* partials, int cur_bin,
+                                                        const float (&sums)[4][5], bool differs, int lane) {
+            unsigned active = __ballot_sync(0xffffffffu, cur_bin >= 0);
+            while (active) {
+                const int target = __shfl_sync(0xffffffffu, cur_bin, __ffs(active) - 1);
+                const bool mine = cur_bin == target;
+                active &= ~__ballot_sync(0xffffffffu, mine);
+                const bool group_differs = __any_sync(0xffffffffu, mine && differs);
+                auto* dst = partials + target * partial_size;
+                if (lane == 0 && group_differs)
+                    atomicExch(dst + 20, 1.f);
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+#pragma unroll
+                    for (int f = 0; f < 5; ++f) {
+                        const float v = warp_reduce_sum(mine ? sums[k][f] : 0.f);
+                        if (lane == 0 && v != 0.f)
+                            atomicAdd(dst + 5 * k + f, v);
+                    }
+            }
+        }
+
+        // Each block owns four corners of a single cell (unmapped) or a 32x16 tile (mapped).
+        // Unmapped blocks stripe over rows by `chunks` and columns by `accum_threads` for coalesced
+        // zero-div access and 100% deterministic reduction order with <= 43 KB L2-resident partials.
+        template <bool Mapped, class TileT>
+        __global__ __launch_bounds__(accum_threads, 4) void accumulate_tile(
+            const TileT t, const float2* __restrict__ row, const float* __restrict__ image,
+            kernels::FloatImageView rendered,
+            const float* __restrict__ grad, const float* __restrict__ raw_grad,
+            const void* __restrict__ weight, bool float_weight,
+            const uint8_t* __restrict__ valid, float values, const float* __restrict__ gpu_values, int margin,
+            float* __restrict__ partials, int chunks, bool first) {
+            if (gpu_values)
+                values = *gpu_values;
+            extern __shared__ float2 s_row[];
+            const int side = t.side;
+            const int points = side * side;
+            for (int i = static_cast<int>(threadIdx.x); i < points; i += accum_threads)
+                s_row[i] = row[i];
+            __syncthreads();
+
+            const int cells = side - 1;
             const int mx = t.w > 2 * margin ? margin : 0, my = t.h > 2 * margin ? margin : 0;
-            // A tile spanning a panorama's full width continues across the seam for the central differences.
             const bool seam = t.wrap && t.w == t.width;
+            const int plane_stride = t.w * t.h;
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const int warp = static_cast<int>(threadIdx.x) >> 5;
             float sums[4][5]{};
             bool differs = false;
-            for (int j = threadIdx.x; j < chunk; j += threads) {
-                const int idx = chunk * blockIdx.x + j;
-                if (idx >= (x1 - x0) * (y1 - y0))
-                    break;
-                const int x = x0 + idx % (x1 - x0), y = y0 + idx / (x1 - x0);
-                const int xx = x - t.x, yy = y - t.y;
-                if (xx < 0 || yy < 0 || xx >= t.w || yy >= t.h)
-                    continue;
-                const int a = yy * t.w + xx;
-                const auto p = locate(t, x, y, row);
-                Source s{};
-                if (!source(p, t, s))
-                    continue;
-                if ((!seam && (xx == 0 || xx == t.w - 1)) || yy == 0 || yy == t.h - 1)
-                    continue;
-                float w = 1;
-                if (weight) {
-                    w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
-                    if (!(w > 0))
+
+            if constexpr (!Mapped) {
+                const int cell = static_cast<int>(blockIdx.y);
+                const int col = cell % cells;
+                const int r = cell / cells;
+                const int x0 = (2 * col * t.width + cells - 1) / (2 * cells);
+                const int x1 = (2 * (col + 1) * t.width + cells - 1) / (2 * cells);
+                const int y0 = (2 * r * t.height + cells - 1) / (2 * cells);
+                const int y1 = (2 * (r + 1) * t.height + cells - 1) / (2 * cells);
+
+                for (int y = y0 + static_cast<int>(blockIdx.x); y < y1; y += chunks) {
+                    const int yy = y - t.y;
+                    if (yy <= 0 || yy >= t.h - 1)
                         continue;
+                    const float gy = __fdiv_rn((y + .5f) * cells, static_cast<float>(t.height));
+                    const int j = min(static_cast<int>(gy), cells - 1);
+                    const float v = gy - j;
+                    const float v0 = 1.f - v;
+                    const int row_base = j * side;
+
+                    for (int x = x0 + static_cast<int>(threadIdx.x); x < x1; x += accum_threads) {
+                        const int xx = x - t.x;
+                        if (xx < 0 || xx >= t.w || (!seam && (xx == 0 || xx == t.w - 1)))
+                            continue;
+                        const int a = yy * t.w + xx;
+                        float w = 1.f;
+                        if (weight)
+                            w = float_weight ? static_cast<const float*>(weight)[a]
+                                             : static_cast<float>(static_cast<const uint8_t*>(weight)[a] > 0);
+                        if (!(w > 0.f))
+                            continue;
+                        const int left = xx == 0 ? t.w - 1 : -1;
+                        const int right = xx == t.w - 1 ? 1 - t.w : 1;
+                        if (valid && !(valid[a] && valid[a + left] && valid[a + right] &&
+                                       valid[a - t.w] && valid[a + t.w]))
+                            continue;
+
+                        const float gx = __fdiv_rn((x + .5f) * cells, static_cast<float>(t.width));
+                        const int ci_cell = min(static_cast<int>(gx), cells - 1);
+                        const float u = gx - ci_cell;
+                        const float u0 = 1.f - u;
+                        const int cell_idx = ci_cell + row_base;
+                        const float w00 = u0 * v0;
+                        const float w10 = u * v0;
+                        const float w01 = u0 * v;
+                        const float w11 = u * v;
+                        const float2 d00 = s_row[cell_idx];
+                        const float2 d10 = s_row[cell_idx + 1];
+                        const float2 d01 = s_row[cell_idx + side];
+                        const float2 d11 = s_row[cell_idx + side + 1];
+                        const Location p{
+                            cell_idx, u, v,
+                            static_cast<float>(x) + (w00 * d00.x + w10 * d10.x + w01 * d01.x + w11 * d11.x) * t.sx,
+                            static_cast<float>(y) + (w00 * d00.y + w10 * d10.y + w01 * d01.y + w11 * d11.y) * t.sy};
+                        Source s{};
+                        if (!source(p, t, s))
+                            continue;
+
+                        float q0 = 0.f, q1 = 0.f, q2 = 0.f, q3 = 0.f, q4 = 0.f, ss = 0.f;
+#pragma unroll
+                        for (int c = 0; c < 3; ++c) {
+                            const int i = c * plane_stride + a;
+                            const float img_c = __ldg(&image[i]);
+                            const float ix = .5f * (__ldg(&image[i + right]) - __ldg(&image[i + left]));
+                            const float iy = .5f * (__ldg(&image[i + t.w]) - __ldg(&image[i - t.w]));
+                            const float dx = t.sx * ix;
+                            const float dy = t.sy * iy;
+                            const float residual = img_c - rendered.load(static_cast<size_t>(i));
+                            ss += residual * residual;
+                            const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
+                            q0 += dx * g;
+                            q1 += dy * g;
+                            q2 += dx * dx;
+                            q3 += dx * dy;
+                            q4 += dy * dy;
+                        }
+                        if (!isfinite(ss))
+                            continue;
+                        const float rho = epsilon * rsqrtf(ss * (1.f / 3.f) + epsilon * epsilon);
+                        const bool counted = xx >= mx && yy >= my && xx < t.w - mx && yy < t.h - my;
+                        const float curvature = counted ? rho * w : 0.f;
+                        q2 *= curvature;
+                        q3 *= curvature;
+                        q4 *= curvature;
+                        if (!grad) {
+                            const float gw = rho * w;
+                            q0 *= gw;
+                            q1 *= gw;
+                        }
+                        if (isfinite(q0) && isfinite(q1) && isfinite(q2) && isfinite(q3) && isfinite(q4)) {
+                            differs |= (ss > 0.f);
+                            sums[0][0] += w00 * q0;
+                            sums[0][1] += w00 * q1;
+                            sums[0][2] += w00 * q2;
+                            sums[0][3] += w00 * q3;
+                            sums[0][4] += w00 * q4;
+                            sums[1][0] += w10 * q0;
+                            sums[1][1] += w10 * q1;
+                            sums[1][2] += w10 * q2;
+                            sums[1][3] += w10 * q3;
+                            sums[1][4] += w10 * q4;
+                            sums[2][0] += w01 * q0;
+                            sums[2][1] += w01 * q1;
+                            sums[2][2] += w01 * q2;
+                            sums[2][3] += w01 * q3;
+                            sums[2][4] += w01 * q4;
+                            sums[3][0] += w11 * q0;
+                            sums[3][1] += w11 * q1;
+                            sums[3][2] += w11 * q2;
+                            sums[3][3] += w11 * q3;
+                            sums[3][4] += w11 * q4;
+                        }
+                    }
                 }
-                const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
-                float q[5]{}, ss = 0;
-                for (int c = 0; c < 3; ++c) {
-                    const int i = c * t.w * t.h + a;
-                    const float dx = .5f * t.sx * (image[i + right] - image[i + left]);
-                    const float dy = .5f * t.sy * (image[i + t.w] - image[i - t.w]);
-                    const float residual = image[i] - rendered[i];
-                    ss += residual * residual;
-                    const float g = grad ? -epsilon * values * grad[i] : residual;
-                    q[0] += dx * g;
-                    q[1] += dy * g;
-                    q[2] += dx * dx;
-                    q[3] += dx * dy;
-                    q[4] += dy * dy;
+                __shared__ float warps[accum_threads / 32][20];
+                reduce_warps_20(sums, warps);
+                const bool any_difference = __syncthreads_or(differs);
+                auto* block = partials + (cell * chunks + static_cast<int>(blockIdx.x)) * partial_size;
+                if (threadIdx.x == 20)
+                    block[20] = static_cast<float>(any_difference || (!first && block[20]));
+                if (threadIdx.x < 20) {
+                    float sum = 0.f;
+#pragma unroll
+                    for (int w_idx = 0; w_idx < accum_threads / 32; ++w_idx)
+                        sum += warps[w_idx][threadIdx.x];
+                    float& dst = block[threadIdx.x];
+                    dst = first ? sum : dst + sum;
                 }
-                if (!isfinite(ss))
-                    continue;
-                const float rho = epsilon * rsqrtf(ss / 3 + epsilon * epsilon);
-                // Weighted least squares: a loss gradient already carries the pixel's weight, the curvature needs it too.
-                const bool counted = xx >= mx && yy >= my && xx < t.w - mx && yy < t.h - my;
-                const float curvature = counted ? rho * w : 0.f;
-                for (int f = 2; f < 5; ++f)
-                    q[f] *= curvature;
-                if (!grad)
-                    for (int f = 0; f < 2; ++f)
-                        q[f] *= rho * w;
-                if (!(isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]) && isfinite(q[4])))
-                    continue;
-                differs |= ss > 0;
-                for (int k = 0; k < 4; ++k)
-                    for (int f = 0; f < 5; ++f)
-                        sums[k][f] += p.weight(k) * q[f];
-            }
-            __shared__ float warps[threads / 32][20];
-            for (int k = 0; k < 4; ++k)
-                for (int f = 0; f < 5; ++f) {
-                    float v = sums[k][f];
-                    for (int offset = 16; offset; offset /= 2)
-                        v += __shfl_down_sync(0xffffffff, v, offset);
-                    if (threadIdx.x % 32 == 0)
-                        warps[threadIdx.x / 32][k * 5 + f] = v;
+                return;
+            } else {
+                const int x1 = t.x + t.w;
+                const int y1 = t.y + t.h;
+                int cur_bin = -1;
+                // 8 warps * 2 rows = 16 rows per 32x16 block
+                for (int step = 0; step < 2; ++step) {
+                    const int x = t.x + static_cast<int>(blockIdx.x) * 32 + lane;
+                    const int y = t.y + static_cast<int>(blockIdx.y) * 16 + warp * 2 + step;
+                    int bin = -1;
+                    bool px_differs = false;
+                    Location p{};
+                    float q[5]{};
+                    if (x < x1 && y < y1) {
+                        const int xx = x - t.x, yy = y - t.y;
+                        if (xx >= 0 && yy >= 0 && xx < t.w && yy < t.h &&
+                            (seam || (xx > 0 && xx < t.w - 1)) && yy > 0 && yy < t.h - 1) {
+                            const int a = yy * t.w + xx;
+                            p = locate<true>(t, x, y, s_row);
+                            Source s{};
+                            float w = 1.f;
+                            if (weight)
+                                w = float_weight ? static_cast<const float*>(weight)[a]
+                                                 : static_cast<float>(static_cast<const uint8_t*>(weight)[a] > 0);
+                            const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                            const bool valid_stencil = !valid || (valid[a] && valid[a + left] && valid[a + right] &&
+                                                                  valid[a - t.w] && valid[a + t.w]);
+                            if (w > 0.f && valid_stencil && source(p, t, s)) {
+                                const float4 jac = control_jacobian(t.view, p.x, p.y);
+                                float ss = 0.f;
+#pragma unroll 1
+                                for (int c = 0; c < 3; ++c) {
+                                    const int i = c * plane_stride + a;
+                                    const float img_c = __ldg(&image[i]);
+                                    const float ix = .5f * (__ldg(&image[i + right]) - __ldg(&image[i + left]));
+                                    const float iy = .5f * (__ldg(&image[i + t.w]) - __ldg(&image[i - t.w]));
+                                    const float dx = jac.x * ix + jac.y * iy;
+                                    const float dy = jac.z * ix + jac.w * iy;
+                                    const float residual = img_c - rendered.load(static_cast<size_t>(i));
+                                    ss += residual * residual;
+                                    const float g = grad ? -epsilon * values * (grad[i] + (raw_grad ? raw_grad[i] : 0.f)) : residual;
+                                    q[0] += dx * g;
+                                    q[1] += dy * g;
+                                    q[2] += dx * dx;
+                                    q[3] += dx * dy;
+                                    q[4] += dy * dy;
+                                }
+                                if (isfinite(ss)) {
+                                    const float rho = epsilon * rsqrtf(ss * (1.f / 3.f) + epsilon * epsilon);
+                                    const bool counted = xx >= mx && yy >= my && xx < t.w - mx && yy < t.h - my;
+                                    const float curvature = counted ? rho * w : 0.f;
+                                    for (int f = 2; f < 5; ++f)
+                                        q[f] *= curvature;
+                                    if (!grad)
+                                        for (int f = 0; f < 2; ++f)
+                                            q[f] *= rho * w;
+                                    if (isfinite(q[0]) && isfinite(q[1]) && isfinite(q[2]) && isfinite(q[3]) && isfinite(q[4])) {
+                                        px_differs = ss > 0.f;
+                                        bin = p.cell - p.cell / side;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (__any_sync(0xffffffffu, bin >= 0 && cur_bin >= 0 && bin != cur_bin)) {
+                        flush_warp_bins(partials, cur_bin, sums, differs, lane);
+                        cur_bin = -1;
+                        differs = false;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+#pragma unroll
+                            for (int f = 0; f < 5; ++f)
+                                sums[k][f] = 0.f;
+                    }
+                    if (bin >= 0) {
+                        cur_bin = bin;
+                        differs |= px_differs;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k)
+#pragma unroll
+                            for (int f = 0; f < 5; ++f)
+                                sums[k][f] += p.weight(k) * q[f];
+                    }
                 }
-            const bool any_difference = __syncthreads_or(differs);
-            auto* block = partials + (cell * chunks + blockIdx.x) * partial_size;
-            if (threadIdx.x == 20)
-                block[20] = float(any_difference || (!first && block[20]));
-            if (threadIdx.x < 20) {
-                float sum = 0;
-                for (int w = 0; w < threads / 32; ++w)
-                    sum += warps[w][threadIdx.x];
-                float& dst = block[threadIdx.x];
-                dst = first ? sum : dst + sum;
+                __shared__ float warps[accum_threads / 32][20];
+                __shared__ int warp_bin[accum_threads / 32];
+                const unsigned active = __ballot_sync(0xffffffffu, cur_bin >= 0);
+                const int first_bin = active ? __shfl_sync(0xffffffffu, cur_bin, __ffs(active) - 1) : -1;
+                if (lane == 0)
+                    warp_bin[warp] = first_bin;
+                __syncthreads();
+                int common = -1;
+                for (int w_idx = 0; w_idx < accum_threads / 32; ++w_idx)
+                    if (warp_bin[w_idx] >= 0) {
+                        common = warp_bin[w_idx];
+                        break;
+                    }
+                if (__syncthreads_and(common >= 0 && (cur_bin < 0 || cur_bin == common))) {
+                    reduce_warps_20(sums, warps);
+                    const bool any_difference = __syncthreads_or(differs);
+                    auto* dst = partials + common * partial_size;
+                    if (threadIdx.x == 20 && any_difference)
+                        atomicExch(dst + 20, 1.f);
+                    if (threadIdx.x < 20) {
+                        float sum = 0.f;
+#pragma unroll
+                        for (int w_idx = 0; w_idx < accum_threads / 32; ++w_idx)
+                            sum += warps[w_idx][threadIdx.x];
+                        if (sum != 0.f)
+                            atomicAdd(dst + threadIdx.x, sum);
+                    }
+                } else {
+                    flush_warp_bins(partials, cur_bin, sums, differs, lane);
+                }
             }
         }
         __global__ void update_row(float2* row, const float* partials, int chunks, Tile t, Solver solver, float step) {
@@ -312,9 +743,9 @@ namespace lfs::training {
                 int cx = x - (k & 1);
                 const int cy = y - (k >> 1);
                 // A panorama's first and last control column are one longitude: both gather the cells on either side.
-                if (t.wrap && cx < 0)
+                if ((t.wrap || parent::periodic(t.view)) && cx < 0)
                     cx = cells - 1;
-                if (t.wrap && cx == cells)
+                if ((t.wrap || parent::periodic(t.view)) && cx == cells)
                     cx = 0;
                 if (cx < 0 || cx >= cells || cy < 0 || cy >= cells)
                     continue;
@@ -340,7 +771,7 @@ namespace lfs::training {
             float2 lap{};
             int degree = 0;
             // A panorama's seam column has the column across the seam as its outer neighbour.
-            const int seam = t.wrap ? cells - 1 : 0;
+            const int seam = t.wrap || parent::periodic(t.view) ? cells - 1 : 0;
             const int offsets[4] = {x > 0 ? -1 : seam, x < cells ? 1 : -seam, y > 0 ? -side : 0, y < cells ? side : 0};
             for (int offset : offsets)
                 if (offset) {
@@ -366,84 +797,246 @@ namespace lfs::training {
             }
         }
         const float2* row_ptr(In field, const Tile& t, int slot) {
-            return reinterpret_cast<const float2*>(field.ptr<float>()) + slot * t.side * t.side;
+            return reinterpret_cast<const float2*>(field.ptr<float>()) + static_cast<size_t>(slot) * t.side * t.side;
         }
-        void sample_image(const Tile& t, In field, int slot, In photo, In render, Out output, const CalibrationMaps& m) {
-            auto stream = getCurrentCUDAStream();
-            auto input = [stream](const Tensor& in) { in.sync_to_stream(stream); return in.data_ptr(); };
-            auto write = [stream](Tensor& out) { out.set_stream(stream); return out.data_ptr(); };
+
+        // Orders `stream` after the producers of the inputs, and those producers after this work once it is queued.
+        class Inputs {
+        public:
+            explicit Inputs(cudaStream_t stream) : stream_(stream) {}
+            void add(const Tensor& input) {
+                if (!input.is_valid())
+                    return;
+                (void)input.data_ptr();
+                LFS_ASSERT(input.device() == Device::GPU && input.is_contiguous() && used_ < inputs_.size());
+                inputs_[used_++] = {&input, input.stream()};
+                input.sync_to_stream(stream_);
+            }
+            void release() const {
+                for (size_t i = 0; i < used_; ++i)
+                    kernels::record_borrowed_loss_view_use(*inputs_[i].tensor, stream_, inputs_[i].producer);
+            }
+
+        private:
+            struct Entry {
+                const Tensor* tensor;
+                cudaStream_t producer;
+            };
+            cudaStream_t stream_;
+            std::array<Entry, 12> inputs_{};
+            size_t used_ = 0;
+        };
+        void write_on(Tensor& output, cudaStream_t stream) {
+            (void)output.data_ptr();
+            output.sync_to_stream(stream);
+            if (output.stream() != stream)
+                output.set_stream(stream);
+        }
+
+        void sample_lens(const CalibrationTile& tile, const CalibrationLens& lens, In field, int slot, In photo, In render,
+                         Out output, Out validity, const CalibrationMaps& m) {
+            const auto stream = getCurrentCUDAStream();
+            const Tile t = make_tile(tile, lens);
+            LFS_ASSERT(photo.is_valid() && render.is_valid() && photo.ndim() == 3 && photo.shape()[0] == 3 &&
+                       render.ndim() == 3 && render.shape()[0] == 3 &&
+                       (photo.dtype() == DataType::Float32 || photo.dtype() == DataType::UInt8) &&
+                       (render.dtype() == DataType::Float32 || render.dtype() == DataType::Float16));
+            Inputs inputs(stream);
+            for (const Tensor* input : std::initializer_list<const Tensor*>{&field, &photo, &render, &m.mask, &m.structure, &m.edge})
+                inputs.add(*input);
+            write_on(output, stream);
             Maps maps{};
+            if (validity.is_valid()) {
+                write_on(validity, stream);
+                maps.out_valid = validity.ptr<uint8_t>();
+            }
             if (m.mask.is_valid()) {
-                maps.mask = input(m.mask);
-                maps.out_mask = write(m.out_mask);
+                write_on(m.out_mask, stream);
+                maps.mask = m.mask.data_ptr();
+                maps.out_mask = m.out_mask.data_ptr();
                 maps.mask_float = m.mask.dtype() == DataType::Float32;
             }
             if (m.structure.is_valid()) {
-                maps.structure = static_cast<const float*>(input(m.structure));
-                maps.out_structure = static_cast<float*>(write(m.out_structure));
+                write_on(m.out_structure, stream);
+                maps.structure = m.structure.ptr<float>();
+                maps.out_structure = m.out_structure.ptr<float>();
             }
             if (m.edge.is_valid()) {
-                maps.edge = static_cast<const float*>(input(m.edge));
-                maps.out_edge = static_cast<float*>(write(m.out_edge));
+                write_on(m.out_edge, stream);
+                maps.edge = m.edge.ptr<float>();
+                maps.out_edge = m.out_edge.ptr<float>();
             }
             if (m.alpha) {
-                maps.alpha = static_cast<const float*>(input(*m.alpha));
-                maps.background = static_cast<const float*>(input(*m.background));
+                inputs.add(*m.alpha);
+                inputs.add(*m.background);
+                maps.alpha = m.alpha->ptr<float>();
+                maps.background = m.background->ptr<float>();
                 maps.background_image = m.background->numel() != 3;
                 if (m.stable) {
-                    maps.stable_background = static_cast<const float*>(input(*m.stable_background));
-                    maps.stable = static_cast<float*>(write(*m.stable));
+                    inputs.add(*m.stable_background);
+                    write_on(*m.stable, stream);
+                    maps.stable_background = m.stable_background->ptr<float>();
+                    maps.stable = m.stable->ptr<float>();
                 }
             }
-            field.sync_to_stream(stream);
-            photo.sync_to_stream(stream);
-            render.sync_to_stream(stream);
-            output.set_stream(stream);
-            auto launch = [&](auto src) {
-                sample<<<(t.w * t.h + 255) / 256, 256, 0, stream>>>(t, src, render.ptr<float>(), row_ptr(field, t, slot), output.ptr<float>(), maps);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.sample");
+            const float2* row = row_ptr(field, t, slot);
+            const dim3 sample_block(32, 8);
+            const dim3 sample_grid(static_cast<unsigned>((t.w + 31) / 32), static_cast<unsigned>((t.h + 7) / 8));
+            const size_t row_smem = static_cast<size_t>(t.side) * t.side * sizeof(float2);
+            const auto launch_sample = [&]<bool HasAlpha>(auto src) {
+                if (t.view.view) {
+                    sample<true, HasAlpha><<<sample_grid, sample_block, row_smem, stream>>>(
+                        t, src, kernels::FloatImageView(render), row, output.ptr<float>(), maps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.sample");
+                } else {
+                    sample<false, HasAlpha><<<sample_grid, sample_block, row_smem, stream>>>(
+                        make_unmapped(t), src, kernels::FloatImageView(render), row, output.ptr<float>(), maps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.sample");
+                }
+            };
+            const auto dispatch = [&](auto src) {
+                if (maps.alpha)
+                    launch_sample.template operator()<true>(src);
+                else
+                    launch_sample.template operator()<false>(src);
             };
             if (photo.dtype() == DataType::UInt8)
-                launch(photo.ptr<uint8_t>());
+                dispatch(photo.ptr<uint8_t>());
             else
-                launch(photo.ptr<float>());
+                dispatch(photo.ptr<float>());
+            inputs.release();
         }
-        void accumulate(const Tile& t, In field, int slot, In image, In render, In grad, In weight, float values, int margin, int chunks, bool first, Out partials) {
+
+        void accumulate_lens(const CalibrationTile& tile, const CalibrationLens& lens, In field, int slot, In image, In render,
+                             In grad, In weight, In validity, float values, In gpu_values, int margin, int chunks, bool first,
+                             Out partials) {
             const auto stream = getCurrentCUDAStream();
-            for (auto in : {&field, &image, &render, &grad, &weight})
-                if (in->is_valid())
-                    in->sync_to_stream(stream);
-            partials.set_stream(stream);
-            accumulate_tile<<<dim3(chunks, (t.side - 1) * (t.side - 1)), threads, 0, stream>>>(t, row_ptr(field, t, slot), image.ptr<float>(), render.ptr<float>(),
-                                                                                               grad.is_valid() ? grad.ptr<float>() : nullptr, weight.is_valid() ? weight.data_ptr() : nullptr, weight.is_valid() && weight.dtype() == DataType::Float32, values, margin, partials.ptr<float>(), chunks, first);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
+            const Tile t = make_tile(tile, lens);
+            const size_t pixels = static_cast<size_t>(t.w) * t.h;
+            LFS_ASSERT(render.is_valid() && render.ndim() == 3 && render.shape()[0] == 3 &&
+                       render.shape()[1] == size_t(t.h) && render.shape()[2] == size_t(t.w) &&
+                       (render.dtype() == DataType::Float32 || render.dtype() == DataType::Float16));
+            LFS_ASSERT(!grad.is_valid() || (grad.dtype() == DataType::Float32 && grad.numel() == 3 * pixels));
+            LFS_ASSERT(!weight.is_valid() || ((weight.dtype() == DataType::Float32 || weight.dtype() == DataType::UInt8 ||
+                                               weight.dtype() == DataType::Bool) &&
+                                              weight.numel() == pixels));
+            LFS_ASSERT(!validity.is_valid() || (validity.dtype() == DataType::UInt8 && validity.numel() == pixels));
+            Inputs inputs(stream);
+            for (const Tensor* input : std::initializer_list<const Tensor*>{&field, &image, &render, &grad, &weight, &validity, &gpu_values})
+                inputs.add(*input);
+            write_on(partials, stream);
+            const float2* row = row_ptr(field, t, slot);
+            const float* grad_ptr = grad.is_valid() ? grad.ptr<float>() : nullptr;
+            const void* weight_ptr = weight.is_valid() ? weight.data_ptr() : nullptr;
+            const bool float_weight = weight.is_valid() && weight.dtype() == DataType::Float32;
+            const uint8_t* valid_ptr = validity.is_valid() ? validity.ptr<uint8_t>() : nullptr;
+            const float* values_ptr = gpu_values.is_valid() ? gpu_values.ptr<float>() : nullptr;
+            const int cells = t.side - 1;
+            const size_t row_smem = static_cast<size_t>(t.side) * t.side * sizeof(float2);
+            if (t.view.view) {
+                LFS_ASSERT(chunks == 1);
+                if (first)
+                    partials.zero_();
+                accumulate_tile<true><<<dim3((t.w + 31) / 32, (t.h + 15) / 16), accum_threads, row_smem, stream>>>(
+                    t, row, image.ptr<float>(), kernels::FloatImageView(render), grad_ptr, nullptr, weight_ptr, float_weight,
+                    valid_ptr, values, values_ptr, margin, partials.ptr<float>(), chunks, first);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
+            } else {
+                accumulate_tile<false><<<dim3(chunks, cells * cells), accum_threads, row_smem, stream>>>(
+                    make_unmapped(t), row, image.ptr<float>(), kernels::FloatImageView(render), grad_ptr, nullptr, weight_ptr,
+                    float_weight, valid_ptr, values, values_ptr, margin, partials.ptr<float>(), chunks, first);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
+            }
+            inputs.release();
         }
-        void update(const Tile& t, Out field, int slot, In partials, int chunks, float step) {
+
+        void update_lens(const CalibrationTile& tile, const CalibrationLens& lens, Out field, int slot, In partials, int chunks,
+                         float step) {
             const auto stream = getCurrentCUDAStream();
-            field.set_stream(stream);
-            partials.sync_to_stream(stream);
+            const Tile t = make_tile(tile, lens);
+            Inputs inputs(stream);
+            inputs.add(partials);
+            write_on(field, stream);
             const int points = t.side * t.side;
-            update_row<<<1, points, 3 * points * sizeof(float), stream>>>(reinterpret_cast<float2*>(field.ptr<float>()) + slot * points, partials.ptr<float>(), chunks, t, constants, step);
+            update_row<<<1, points, 3 * points * sizeof(float), stream>>>(
+                const_cast<float2*>(row_ptr(field, t, slot)), partials.ptr<float>(), chunks, t, constants, step);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.update");
+            inputs.release();
         }
-        void clear(const Tile& t, In field, int slot, Out gradient) {
+
+        void clear_invalid(In validity, Out gradient) {
             const auto stream = getCurrentCUDAStream();
-            field.sync_to_stream(stream);
-            gradient.set_stream(stream);
-            clear_outside_tile<<<(t.w * t.h + 255) / 256, 256, 0, stream>>>(t, row_ptr(field, t, slot), gradient.ptr<float>());
+            const auto n = static_cast<int>(validity.numel());
+            const int channels = gradient.numel() == validity.numel() ? 1 : 3;
+            LFS_ASSERT(validity.is_valid() && validity.dtype() == DataType::UInt8 && gradient.is_contiguous() &&
+                       gradient.dtype() == DataType::Float32 && gradient.numel() == validity.numel() * channels);
+            Inputs inputs(stream);
+            inputs.add(validity);
+            write_on(gradient, stream);
+            const int vec_n = (n + 3) / 4;
+            clear_outside_valid<<<(vec_n + 255) / 256, 256, 0, stream>>>(
+                validity.ptr<uint8_t>(), gradient.ptr<float>(), n, channels);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
+            inputs.release();
         }
-        void follow(const Tile& t, In field, int slot, In prior, Out output, int channels) {
+
+        void follow_lens(const CalibrationTile& tile, const CalibrationLens& lens, In field, int slot, In prior, Out output,
+                         int channels) {
             const auto stream = getCurrentCUDAStream();
-            field.sync_to_stream(stream);
-            prior.sync_to_stream(stream);
-            output.set_stream(stream);
-            follow_prior<<<(t.w * t.h + 255) / 256, 256, 0, stream>>>(t, row_ptr(field, t, slot), prior.ptr<float>(), output.ptr<float>(), channels);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.follow_prior");
+            const Tile t = make_tile(tile, lens);
+            Inputs inputs(stream);
+            inputs.add(field);
+            inputs.add(prior);
+            write_on(output, stream);
+            const auto blocks = (t.w * t.h + 255) / 256;
+            const float2* row = row_ptr(field, t, slot);
+            if (t.view.view) {
+                follow_prior<true><<<blocks, 256, 0, stream>>>(t, row, prior.ptr<float>(), output.ptr<float>(), channels);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.follow_prior");
+            } else {
+                follow_prior<false><<<blocks, 256, 0, stream>>>(
+                    make_unmapped(t), row, prior.ptr<float>(), output.ptr<float>(), channels);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.follow_prior");
+            }
+            inputs.release();
+        }
+
+        // The family table: photographs that are their own sensor, without a validity map.
+        void sample_image(const CalibrationTile& t, In field, int slot, In photo, In render, Out output,
+                          const CalibrationMaps& maps) {
+            Tensor unused;
+            sample_lens(t, {}, field, slot, photo, render, output, unused, maps);
+        }
+        void accumulate(const CalibrationTile& t, In field, int slot, In image, In render, In grad, In weight, float values,
+                        In gpu_values, int margin, int chunks, bool first, Out partials) {
+            accumulate_lens(t, {}, field, slot, image, render, grad, weight, {}, values, gpu_values, margin, chunks, first, partials);
+        }
+        void update(const CalibrationTile& t, Out field, int slot, In partials, int chunks, float step) {
+            update_lens(t, {}, field, slot, partials, chunks, step);
+        }
+        void clear(const CalibrationTile& tile, In field, int slot, Out gradient) {
+            const auto stream = getCurrentCUDAStream();
+            const Tile t = make_tile(tile, {});
+            Inputs inputs(stream);
+            inputs.add(field);
+            write_on(gradient, stream);
+            clear_outside_tile<<<(t.w * t.h + 255) / 256, 256, 0, stream>>>(
+                make_unmapped(t), row_ptr(field, t, slot), gradient.ptr<float>());
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
+            inputs.release();
+        }
+        void follow(const CalibrationTile& t, In field, int slot, In prior, Out output, int channels) {
+            follow_lens(t, {}, field, slot, prior, output, channels);
         }
     } // namespace
+
     const gpu_ops::CalibrationOps& cuda_calibration_ops() {
         static const gpu_ops::CalibrationOps ops{sample_image, accumulate, update, clear, follow};
+        return ops;
+    }
+
+    const gpu_ops::CalibrationLensOps& cuda_calibration_lens_ops() {
+        static const gpu_ops::CalibrationLensOps ops{sample_lens, accumulate_lens, update_lens, clear_invalid, follow_lens};
         return ops;
     }
 } // namespace lfs::training

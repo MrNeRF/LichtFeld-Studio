@@ -31,6 +31,11 @@
 struct SDL_Window;
 struct SDL_Cursor;
 
+namespace lfs::core {
+    class Scene;
+    class SceneNode;
+} // namespace lfs::core
+
 namespace lfs::vis {
 
     namespace input {
@@ -141,6 +146,8 @@ namespace lfs::vis {
         [[nodiscard]] bool isPanDrag(input::MouseButton button, int modifiers) const {
             return bindings_.getActionForDrag(getCurrentToolMode(), button, modifiers, held_keys_) == input::Action::CAMERA_PAN;
         }
+        [[nodiscard]] input::Action dragActionForPointer(input::MouseButton button, int modifiers) const;
+        [[nodiscard]] input::Action scrollActionForPointer(int modifiers) const;
         void loadInputProfile(const std::string& name) { bindings_.loadProfile(name); }
         [[nodiscard]] CameraNavigationMode cameraNavigationMode() const { return camera_navigation_mode_; }
         bool setCameraNavigationMode(CameraNavigationMode mode);
@@ -249,6 +256,10 @@ namespace lfs::vis {
         void handleFileDrop(const std::vector<std::string>& paths);
         void onWindowFocusLost();
         bool focusSelection();
+        [[nodiscard]] bool beginFocusPick();
+        [[nodiscard]] bool focusPickPending() const { return focus_pick_pending_; }
+        bool frameVisibleNode(Viewport& viewport, const core::Scene& scene, const core::SceneNode& node,
+                              const glm::mat4& preview_transform = glm::mat4(1.0f));
         // Moves the active viewport to its home.
         void goHome();
         // Makes the active viewport's current view its home.
@@ -271,19 +282,27 @@ namespace lfs::vis {
         uint64_t gamepad_dialog_epoch_ = 0;
         SDL_JoystickID gamepad_profile_device_ = 0;
         uint64_t gamepad_profile_generation_ = 0;
+        // A 3D view's camera, or the right panel's camera while models are aligned.
+        struct RememberedCamera {
+            ViewId view = kNoView;
+            bool secondary = false;
+            [[nodiscard]] bool valid() const { return view != kNoView; }
+            friend bool operator==(const RememberedCamera&, const RememberedCamera&) = default;
+        };
         // Remembered like the drag and coast views below: an area/layout change revokes them.
-        ViewId gamepad_view_ = kNoView;
-        ViewId gamepad_motion_view_ = kNoView;
+        RememberedCamera gamepad_view_;
+        RememberedCamera gamepad_motion_view_;
         bool gamepad_owned_ = false;
         bool gamepad_frame_demand_ = false;
         bool gamepad_click_candidate_ = false;
         glm::dvec2 gamepad_press_pos_{0};
         core::WalkState walk_state_;
-        ViewId walk_view_ = kNoView;
+        RememberedCamera walk_view_;
         [[nodiscard]] Viewport* walkViewport() const { return rememberedViewport(walk_view_); }
         void ensureWalkViewport(Viewport& target);
         core::CapsuleQuery walkQuery() const;
         struct PanelInteractionState {
+            ViewId view = kNoView;
             SplitViewPanelId panel = SplitViewPanelId::Left;
             Viewport* viewport = nullptr;
             float local_x = 0.0f;
@@ -344,18 +363,22 @@ namespace lfs::vis {
         // Middle-drag style orbit/look by drag pixels, without release momentum.
         void orbitViewport(Viewport& target_viewport, const glm::vec2& drag);
         void publishCameraMove(Viewport* target_viewport = nullptr, bool preserve_gt_comparison = false);
-        // Suppress shared transform/x-y re-anchoring only for an explicitly
-        // that panel's camera; this predicate neither selects a viewport nor changes
-        // focus.
+        void setFocusPickPending(bool pending);
+        static void publishFocusDisplayChange();
+        void updateLockedFocusDisplay();
         bool isNearSplitter(double x, double y) const;
         int getModifierKeys() const;
         bool isKeyPressed(int app_key) const;
         bool isMouseButtonPressed(int app_button) const;
         [[nodiscard]] SplitViewPanelId splitPanelForScreenX(double x) const;
         [[nodiscard]] std::optional<PanelInteractionState> resolvePanelInteraction(double x, double y);
+        // Aligning models shows two cameras in one 3D view; keys act on the focused panel.
+        void focusSplitPanel(ViewId view, SplitViewPanelId panel);
+        [[nodiscard]] Viewport& panelCamera(const ViewTarget& view) const;
         [[nodiscard]] Viewport& activeKeyboardViewport();
         [[nodiscard]] const Viewport& activeKeyboardViewport() const;
-        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f) const;
+        glm::vec3 unprojectScreenPoint(double x, double y, float fallback_distance = 5.0f,
+                                       bool use_visible_depth = false) const;
         std::pair<glm::vec3, glm::vec3> computePickRay(double x, double y) const;
         input::ToolMode getCurrentToolMode() const;
         // Focus loss passes false so a locked look pointer stays where it is.
@@ -397,6 +420,10 @@ namespace lfs::vis {
         ToolContext* tool_context_ = nullptr;
         Visualizer* viewer_ = nullptr;
 
+        bool focus_pick_pending_ = false;
+        glm::mat4 last_focus_view_{1.0f};
+        bool focus_pick_consumed_press_ = false;
+
         // Viewport bounds for focus detection
         struct {
             float x, y, width, height;
@@ -432,15 +459,15 @@ namespace lfs::vis {
         float splitter_start_pos_ = 0.5f;
         double splitter_start_x_ = 0.0;
         std::uint64_t camera_view_epoch_ = 0;
-        Viewport* rememberedViewport(ViewId id) const;
-        ViewId rememberViewport(Viewport* camera);
-        ViewId drag_view_ = kNoView;
+        Viewport* rememberedViewport(const RememberedCamera& camera) const;
+        RememberedCamera rememberViewport(Viewport* camera);
+        RememberedCamera drag_view_;
         Viewport* dragViewport() const { return rememberedViewport(drag_view_); }
-        ViewId orbit_coast_view_ = kNoView;
+        RememberedCamera orbit_coast_view_;
         Viewport* orbitCoastViewport() const { return rememberedViewport(orbit_coast_view_); }
-        ViewId pan_coast_view_ = kNoView;
+        RememberedCamera pan_coast_view_;
         Viewport* panCoastViewport() const { return rememberedViewport(pan_coast_view_); }
-        ViewId wasd_momentum_view_ = kNoView;
+        RememberedCamera wasd_momentum_view_;
         Viewport* wasdMomentumViewport() const { return rememberedViewport(wasd_momentum_view_); }
         glm::dvec2 gt_image_pan_start_mouse_{0.0, 0.0};
         glm::ivec2 gt_image_pan_start_origin_{0, 0};
@@ -448,7 +475,7 @@ namespace lfs::vis {
         std::chrono::steady_clock::time_point drag_momentum_updated_at_ = std::chrono::steady_clock::now();
         void decayHeldDragMomentum();
 
-        // Cached whole-scene radius (half the bounds diagonal) that caps pan
+        // Cached whole-scene radius (half the bounds diagonal) that caps analog pan
         // distance by splat size; 0 means "recompute" (after scene load/clear).
         float scene_extent_ = 0.0f;
         // One-shot guard: the depth-view range is seeded from the trimmed scene
@@ -511,7 +538,7 @@ namespace lfs::vis {
 
         // Throttling for camera events
         std::chrono::steady_clock::time_point last_camera_publish_;
-        static constexpr auto camera_publish_interval_ = std::chrono::milliseconds(100);
+        static constexpr auto camera_publish_interval_ = std::chrono::milliseconds(16);
 
         // Camera movement tracking (motion flag + idle timeout; does not pause training)
         bool camera_is_moving_ = false;

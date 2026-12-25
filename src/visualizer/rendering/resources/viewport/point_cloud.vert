@@ -14,6 +14,10 @@
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VertexValues {
     float values[];
 };
+// RGBA8 colors, one word per point.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer VertexColors {
+    uint values[];
+};
 layout(set = 0, binding = 7) readonly buffer VertexAddresses {
     uint64_t positions_address;
     uint64_t colors_address;
@@ -52,13 +56,26 @@ layout(set = 0, binding = 8) readonly buffer CropPolygon {
     vec2 crop_polygon[];
 };
 
+// Optional original-vertex index map when points are spatially reordered into chunks.
+layout(set = 0, binding = 9) readonly buffer PointOrder {
+    uint point_order[];
+};
+
+// Depth filter, read only with FLAG_VIEW_VOLUME. Box: world -> box columns in
+// [0..3], min in [4], max in [5]. With FLAG_VIEW_VOLUME_WINDOW it is a screen
+// window instead: [0] = NDC half extent (xy) and center (zw), and the view
+// depth runs from -[5].z to -[4].z.
+layout(set = 0, binding = 10) readonly buffer ViewVolume {
+    vec4 view_volume[];
+};
+
 layout(push_constant) uniform PushConstants {
     mat4 view_proj;
     mat4 view;
     mat4 crop_to_local;
     vec4 crop_min;             // xyz = min (polygon: x = half depth, y = vertex count), w = depth view min
     vec4 crop_max;             // xyz = max, w unused
-    vec4 voxel_focal_ortho;    // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels_per_world, w = depth_view
+    vec4 voxel_focal_ortho;    // x = voxel_size * scaling_modifier, y = focal_y, z = ortho pixels per world unit (ortho_scale), w = depth_view
     ivec4 counts;              // x = n_transforms, y = n_visibility, z = flags, w = max_point_size
 } pc;
 
@@ -74,6 +91,10 @@ const int FLAG_HAS_DELETED     = 1 << 9;
 const int FLAG_CROP_ELLIPSOID  = 1 << 10;
 const int FLAG_EQUIRECTANGULAR = 1 << 11;
 const int FLAG_CROP_POLYGON    = 1 << 12;
+const int FLAG_HAS_POINT_ORDER = 1 << 13;
+const int FLAG_VIEW_VOLUME     = 1 << 16;
+const int FLAG_VIEW_VOLUME_CULL = 1 << 17;
+const int FLAG_VIEW_VOLUME_WINDOW = 1 << 18;
 const uint SELECTION_GROUP_MAX = 255u;
 const uint SELECTION_PREVIEW_COLOR_INDEX = 256u;
 const float SELECTION_COMMITTED_BLEND = 0.75;
@@ -81,6 +102,8 @@ const float SELECTION_PREVIEW_BLEND = 0.9;
 const float SELECTION_COMMITTED_SCALE = 1.35;
 const float SELECTION_PREVIEW_SCALE = 1.6;
 const float DESATURATE_BLEND = 0.75;
+// Matches the splat overlay's dimming outside the depth filter.
+const float DEPTH_FILTER_BRIGHTNESS = 0.25;
 
 #define PC_N_TRANSFORMS    pc.counts.x
 #define PC_N_VISIBILITY    pc.counts.y
@@ -100,13 +123,22 @@ void reject() {
 }
 
 void main() {
-    VertexValues positions = VertexValues(positions_address);
-    VertexValues colors = VertexValues(colors_address);
     uint first = uint(gl_VertexIndex) * 3u;
+    VertexValues positions = VertexValues(positions_address);
     vec3 in_position = vec3(positions.values[first], positions.values[first + 1u], positions.values[first + 2u]);
-    vec3 in_color = vec3(colors.values[first], colors.values[first + 1u], colors.values[first + 2u]);
+    if (any(isnan(in_position))) {
+        reject();
+        return;
+    }
+
+    uint mask_idx = uint(gl_VertexIndex);
+    if ((PC_FLAGS & FLAG_HAS_POINT_ORDER) != 0 &&
+        (PC_FLAGS & (FLAG_HAS_DELETED | FLAG_HAS_SELECTION | FLAG_HAS_PREVIEW)) != 0) {
+        mask_idx = point_order[gl_VertexIndex];
+    }
+
     if ((PC_FLAGS & FLAG_HAS_DELETED) != 0 &&
-        deleted_mask[gl_VertexIndex] != 0u) {
+        ((deleted_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u) {
         reject();
         return;
     }
@@ -206,43 +238,72 @@ void main() {
         return;
     }
 
+    // The depth filter composes with the crop: outside points dim, or drop when culling.
+    bool dim = false;
+    if ((PC_FLAGS & FLAG_VIEW_VOLUME) != 0) {
+        bool inside;
+        if ((PC_FLAGS & FLAG_VIEW_VOLUME_WINDOW) != 0) {
+            vec2 ndc = clip.xy / clip.w;
+            inside = all(lessThanEqual(abs(ndc - view_volume[0].zw), view_volume[0].xy)) &&
+                     view_z_positive >= -view_volume[5].z && view_z_positive <= -view_volume[4].z;
+        } else {
+            mat4 to_local = mat4(view_volume[0], view_volume[1], view_volume[2], view_volume[3]);
+            vec3 local = (to_local * vec4(ws, 1.0)).xyz;
+            inside = all(greaterThanEqual(local, view_volume[4].xyz)) &&
+                     all(lessThanEqual(local, view_volume[5].xyz));
+        }
+        if (!inside) {
+            if ((PC_FLAGS & FLAG_VIEW_VOLUME_CULL) != 0) {
+                reject();
+                return;
+            }
+            dim = true;
+        }
+    }
+
     float voxel = max(pc.voxel_focal_ortho.x, 1e-5);
     float radius_px;
     if (orthographic && !equirectangular) {
         float pixels_per_world = max(pc.voxel_focal_ortho.z, 1e-5);
-        radius_px = max(1.0, ceil(voxel * pixels_per_world * 0.5));
+        radius_px = max(0.75, voxel * pixels_per_world * 0.5);
     } else {
         float focal_y = max(pc.voxel_focal_ortho.y, 1.0);
-        radius_px = max(1.0, ceil(voxel * focal_y / max(view_z_positive, 1e-4)));
+        radius_px = max(0.75, voxel * focal_y / max(view_z_positive, 1e-4));
     }
 
     float max_size = float(PC_MAX_POINT_SIZE > 0 ? PC_MAX_POINT_SIZE : 64);
-    float diameter_px = clamp(2.0 * radius_px, 1.0, max_size);
+    // Floor at 1.5 px (radius 0.75 > sqrt(0.5)) so circular point discs never drop out at pixel corners.
+    float diameter_px = clamp(2.0 * radius_px, 1.5, max_size);
 
-    vec3 color = clamp(in_color, vec3(0.0), vec3(1.0));
+    vec3 color = unpackUnorm4x8(VertexColors(colors_address).values[gl_VertexIndex]).rgb;
     if (desaturate) {
         float gray = dot(color, vec3(0.299, 0.587, 0.114));
         color = mix(color, vec3(gray), DESATURATE_BLEND);
     }
+    if (dim) {
+        color = vec3(dot(color, vec3(0.2126, 0.7152, 0.0722)) * DEPTH_FILTER_BRIGHTNESS);
+    }
 
-    uint selection_group = 0u;
-    if ((PC_FLAGS & FLAG_HAS_SELECTION) != 0) {
-        selection_group = min(selection_mask[gl_VertexIndex], SELECTION_GROUP_MAX);
-    }
-    bool is_committed = selection_group > 0u;
-    bool is_preview = false;
-    if ((PC_FLAGS & FLAG_HAS_PREVIEW) != 0) {
-        bool in_preview = preview_selection_mask[gl_VertexIndex] != 0u;
-        bool add_preview = (PC_FLAGS & FLAG_PREVIEW_ADD) != 0;
-        is_preview = (in_preview && !is_committed && add_preview) ||
-                     (in_preview && is_committed && !add_preview);
-    }
-    if (is_preview) {
-        color = mix(color, selection_colors[SELECTION_PREVIEW_COLOR_INDEX].xyz, SELECTION_PREVIEW_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.0, max_size);
-    } else if (is_committed) {
-        color = mix(color, selection_colors[selection_group].xyz, SELECTION_COMMITTED_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.0, max_size);
+    if (!dim) {
+        uint selection_group = 0u;
+        if ((PC_FLAGS & FLAG_HAS_SELECTION) != 0) {
+            selection_group = min((selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu, SELECTION_GROUP_MAX);
+        }
+        bool is_committed = selection_group > 0u;
+        bool is_preview = false;
+        if ((PC_FLAGS & FLAG_HAS_PREVIEW) != 0) {
+            bool in_preview = ((preview_selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u;
+            bool add_preview = (PC_FLAGS & FLAG_PREVIEW_ADD) != 0;
+            is_preview = (in_preview && !is_committed && add_preview) ||
+                         (in_preview && is_committed && !add_preview);
+        }
+        if (is_preview) {
+            color = mix(color, selection_colors[SELECTION_PREVIEW_COLOR_INDEX].xyz, SELECTION_PREVIEW_BLEND);
+            diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.5, max_size);
+        } else if (is_committed) {
+            color = mix(color, selection_colors[selection_group].xyz, SELECTION_COMMITTED_BLEND);
+            diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.5, max_size);
+        }
     }
 
     gl_Position = clip;

@@ -11,6 +11,8 @@ namespace lfs::training {
         static const TrainingOps table{
             .backend = core::GpuBackend::Metal,
 
+            .calibration = &portable_calibration_ops(),
+
             .photometric = &metal_photometric_ops(),
 
             .adam = &metal_adam_ops(),
@@ -36,8 +38,6 @@ namespace lfs::training {
             .sh = &metal_sh_ops(),
 
             .ppisp = &metal_ppisp_ops(),
-
-            .calibration = &portable_calibration_ops(),
 
             .controller = &metal_controller_ops(),
 

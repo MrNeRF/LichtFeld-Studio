@@ -81,6 +81,11 @@ NUMBER_PROPS = (
     "scale_reg",
     "tv_loss_weight",
     "init_scaling",
+    "flat_init_ratio",
+    "flat_init_tangent_scale",
+    "max_flatness_ratio",
+    "max_elongation_ratio",
+    "lidar_solid_opacity",
     "init_num_pts",
     "init_extent",
     "init_origin_x",
@@ -96,18 +101,23 @@ NUMBER_PROPS = (
 
 BOOL_PROPS = (
     "keep_all_checkpoints",
+    "session_colors",
     "use_exposure_correction",
     "use_bilateral_grid",
     "invert_masks",
     "use_alpha_as_mask",
     "use_depth_loss",
+    "use_lidar_priors",
+    "lidar_solid_field",
     "depth_auto_generate",
     "use_normal_loss",
     "normal_auto_generate",
+    "flat_init",
     "enable_sparsity",
     "gut",
     "undistort",
     "mip_filter",
+    "export_sky_shell",
     "ppisp",
     "ppisp_exposure_from_exif",
     "ppisp_use_controller",
@@ -133,6 +143,8 @@ BESPOKE_OR_HIDDEN = {
     "lambda_dssim": "scrub slider",
     "init_opacity": "scrub slider",
     "depth_loss_mode": "bespoke fixed-value string select",
+    "training_profile": "bespoke profile preset select",
+    "training_schedule": "bespoke schedule preset select",
     "strategy": "strategy conflict-confirmation select",
     "ppisp_controller_activation_step": "derived -1 schedule semantics",
     "bg_modulation": "legacy mirror controlled by bg_mode",
@@ -197,6 +209,9 @@ BASIC_RUNS = (
     _run("basic_depth_toggle", "use_depth_loss"),
     _run(
         "basic_depth_weight",
+        "use_lidar_priors",
+        "lidar_solid_field",
+        "lidar_solid_opacity",
         "depth_auto_generate",
         "depth_loss_weight",
         visibility_condition_id="dep_depth_loss",
@@ -222,6 +237,11 @@ BASIC_RUNS = (
     ),
     _run("basic_mip_filter", "mip_filter", disabled_condition_id="gut_mip_filter_disabled"),
     _run("bg_mode", "bg_mode"),
+    _run(
+        "bg_skysphere_shell",
+        "export_sky_shell",
+        visibility_condition_id="dep_bg_skysphere",
+    ),
 )
 
 APPEARANCE_RUNS = (
@@ -307,7 +327,16 @@ LOSS_RUNS = (
 )
 
 INIT_RUNS = (
-    _run("init_main", "init_scaling", "random"),
+    _run(
+        "init_main",
+        "init_scaling",
+        "flat_init",
+        "flat_init_ratio",
+        "flat_init_tangent_scale",
+        "max_flatness_ratio",
+        "max_elongation_ratio",
+        "random",
+    ),
     _run(
         "init_random",
         "init_num_pts",
@@ -397,7 +426,7 @@ SECTIONS = (
     SectionSpec("losses", "training.section.losses", LOSS_RUNS),
     SectionSpec("init", "training.section.initialization", INIT_RUNS),
     SectionSpec("evaluation", "training.section.evaluation", EVALUATION_RUNS),
-    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints"),)),
+    SectionSpec("save_steps", "training_panel.save_eval_steps", (_run("save_retention", "keep_all_checkpoints", "session_colors"),)),
     SectionSpec("advanced_registry", "training.section.advanced_registry", (_run(AUTO_ADVANCED_RUN_ID),)),
 )
 
@@ -431,6 +460,7 @@ _ENUM_OPTION_TOOLTIP_KEYS = {
     ("bg_mode", 1): "training.tooltip.opt.bg_mode.modulation",
     ("bg_mode", 2): "training.tooltip.opt.bg_mode.image",
     ("bg_mode", 3): "training.tooltip.opt.bg_mode.random",
+    ("bg_mode", 4): "training.tooltip.opt.bg_mode.skybox",
 }
 
 _INT_INPUT_RE = re.compile(r"^\s*[+-]?\d[\d,]*\s*$")

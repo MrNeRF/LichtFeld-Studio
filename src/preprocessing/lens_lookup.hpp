@@ -12,4 +12,6 @@
 namespace lfs::preprocessing {
     [[nodiscard]] std::optional<LensCamera> lookup_lens_source(const core::param::PreprocessParameters& params,
                                                                const std::filesystem::path& image_path);
+    [[nodiscard]] std::optional<LensCamera> lookup_pinhole_source(const core::param::PreprocessParameters& params,
+                                                                  const std::filesystem::path& image_path);
 } // namespace lfs::preprocessing

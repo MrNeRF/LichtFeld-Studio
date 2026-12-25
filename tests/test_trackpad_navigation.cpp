@@ -6,6 +6,7 @@
 // the trackpad, and pinch zooms in every mode. Drives the controller without a
 // window, so the pointer sits at the viewport origin.
 
+#include "gui/gui_focus_state.hpp"
 #include "input/input_controller.hpp"
 #include "input/key_codes.hpp"
 #include "internal/viewport.hpp"
@@ -73,6 +74,7 @@ namespace lfs::vis {
         protected:
             void SetUp() override {
                 SDL_SetModState(SDL_KMOD_NONE);
+                gui::guiFocusState().reset();
                 // The Viewport constructor reads the user's zoom speed.
                 viewport.camera.setZoomSpeed(11.0f);
                 viewport.camera.R = glm::mat3(1.0f);
@@ -111,6 +113,7 @@ namespace lfs::vis {
     }
 
     TEST(TrackpadNavigationViews, WheelZoomUsesTheNonActiveViewsProjectionSettings) {
+        gui::guiFocusState().reset();
         screen::ScreenService screens;
         const auto primary = screens.screen().activeView();
         const auto secondary = screens.screen().split(primary, screen::SplitAxis::Columns, 0.5f);

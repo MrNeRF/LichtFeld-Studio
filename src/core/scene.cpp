@@ -4,6 +4,8 @@
 
 #include "core/scene.hpp"
 #include "core/camera.hpp"
+#include "core/camera_training.hpp"
+#include "core/camera_views.hpp"
 #include "core/collision.hpp"
 #if LFS_HAS_CUDA
 #include "core/cuda/memory_arena.hpp"
@@ -170,6 +172,27 @@ namespace lfs::core {
                 }
             }
         }
+
+        // Mirrors the camera's image/mask/depth paths onto its node; returns whether any changed.
+        bool syncCameraNodeAssetPaths(SceneNode& node) {
+            std::string next_image = lfs::core::path_to_utf8(node.camera->image_path());
+            std::string next_mask = lfs::core::path_to_utf8(node.camera->mask_path());
+            std::string next_depth = lfs::core::path_to_utf8(node.camera->depth_path());
+            bool changed = false;
+            if (node.image_path != next_image) {
+                node.image_path = std::move(next_image);
+                changed = true;
+            }
+            if (node.mask_path != next_mask) {
+                node.mask_path = std::move(next_mask);
+                changed = true;
+            }
+            if (node.depth_path != next_depth) {
+                node.depth_path = std::move(next_depth);
+                changed = true;
+            }
+            return changed;
+        }
     } // namespace
 
     SceneNode::SceneNode(Scene* scene) : scene_(scene) {
@@ -276,6 +299,8 @@ namespace lfs::core {
             break;
         case MutationType::SELECTION_CHANGED:
             ++selection_generation_;
+            break;
+        case MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED:
             break;
         default:
             invalidateCache();
@@ -437,12 +462,21 @@ namespace lfs::core {
         return id;
     }
 
+    std::optional<std::string_view> Scene::cameraRemovalError(const NodeId id) const {
+        const auto* node = getNodeById(id);
+        if (node && node->camera && node->camera->capture_seconds())
+            return "Remove the camera group to remove its temporal observations.";
+        return std::nullopt;
+    }
+
     void Scene::removeNode(std::string name, const bool keep_children) {
         removeNodeById(getNodeIdByName(name), keep_children);
     }
 
     void Scene::removeNodeById(const NodeId id, const bool keep_children) {
         if (id != NULL_NODE && hasExternalPreview(id))
+            return;
+        if (cameraRemovalError(id))
             return;
         if (!getNodeById(id)) {
             return;
@@ -1039,6 +1073,7 @@ namespace lfs::core {
             events::state::SceneReplacing{.scene = this}.emit();
         Transaction txn(*this);
         preserve_source_models_ = false;
+        setTemporalCameraFrame(std::nullopt);
 
         for (auto& node : nodes_) {
             if (node && node->model) {
@@ -1049,6 +1084,11 @@ namespace lfs::core {
         id_to_index_.clear();
         name_to_id_.clear();
         uuid_to_id_.clear();
+        {
+            std::lock_guard lock(camera_cache_mutex_);
+            cached_all_cameras_.reset();
+            cached_visible_cameras_.reset();
+        }
 
         cached_combined_.reset();
         cached_combined_includes_hidden_ = false;
@@ -1156,6 +1196,10 @@ namespace lfs::core {
             return nullptr; // Never pair stale geometry with current transform/mask metadata.
         }
         if (!model_cache_valid_.load(std::memory_order_acquire)) {
+            if (liveModelMutex() != nullptr && !training_model_node_.empty()) {
+                rebuildModelCacheIfNeeded();
+                return single_node_model_ ? single_node_model_ : cached_combined_.get();
+            }
             requestCombinedModelBuildIfNeeded();
             size_t visible_count = 0;
             size_t visible_node_count = 0;
@@ -1557,12 +1601,29 @@ namespace lfs::core {
         if (banded_q16) {
             result.model->set_active_sh_degree(stats.max_active_sh_degree, std::move(shN_bounds));
             result.model->set_tensor_allocator(allocator);
+            result.needs_memory_pool_trim = true;
         } else {
             result.model->set_active_sh_degree(stats.max_active_sh_degree);
             result.needs_memory_pool_trim = commit_combined_model_q16(*result.model, allocator);
         }
+        bool combined_antialiased = false;
+        bool saw_visible_input = false;
+        for (const auto& model_ptr : models) {
+            const size_t total_rows = static_cast<size_t>(model_ptr->size());
+            const size_t deleted_rows = model_ptr->has_deleted_mask()
+                                            ? std::min(model_ptr->deleted_count(), total_rows)
+                                            : 0;
+            if (total_rows > deleted_rows) {
+                combined_antialiased = saw_visible_input
+                                           ? (combined_antialiased && model_ptr->is_antialiased())
+                                           : model_ptr->is_antialiased();
+                saw_visible_input = true;
+            }
+        }
+        result.model->set_antialiased(combined_antialiased);
         if (has_any_deleted) {
             result.model->deleted() = std::move(deleted);
+            result.model->refresh_deleted_count();
         }
         result.inputs = std::move(inputs);
         return result;
@@ -1703,6 +1764,9 @@ namespace lfs::core {
     }
 
     void Scene::requestCombinedModelBuildIfNeeded(const bool include_hidden_splats) const {
+        if (!include_hidden_splats && liveModelMutex() != nullptr && !training_model_node_.empty()) {
+            return;
+        }
         if (combined_model_build_failure_ &&
             combined_model_build_failure_->first == render_generation_.load(std::memory_order_acquire))
             return;
@@ -1776,8 +1840,10 @@ namespace lfs::core {
         pollCombinedModelBuild();
         if (preserve_source_models_)
             return 0;
+        // Consolidation releases the per-node models with their motion rows and any evaluated copies.
         if (std::ranges::any_of(nodes_, [](const auto& node) {
-                return node->evaluated_model || node->evaluated_point_cloud || node->evaluated_mesh;
+                return node->evaluated_model || node->evaluated_point_cloud || node->evaluated_mesh ||
+                       (node->model && node->model->has_temporal_motion());
             }))
             return 0;
         const size_t loaded_splat_count = std::count_if(
@@ -1813,7 +1879,8 @@ namespace lfs::core {
                 const size_t gaussian_count = static_cast<size_t>(node->model->size());
                 consolidated_node_slots_.push_back({.id = node->id,
                                                     .gaussian_count = gaussian_count,
-                                                    .active_sh_degree = node->model->get_active_sh_degree()});
+                                                    .active_sh_degree = node->model->get_active_sh_degree(),
+                                                    .antialiased = node->model->is_antialiased()});
                 consolidated_gaussians += gaussian_count;
                 (void)retireCombinedModelIfInFlight(std::move(node->model));
                 ++consolidated;
@@ -1858,12 +1925,14 @@ namespace lfs::core {
         bool found = false;
         size_t count = 0;
         int active_sh_degree = combined.get_active_sh_degree();
+        bool slot_antialiased = combined.is_antialiased();
         for (const auto& slot : consolidated_node_slots_) {
             if (slot.id == node->id) {
                 found = true;
                 count = slot.gaussian_count;
                 if (slot.active_sh_degree >= 0)
                     active_sh_degree = slot.active_sh_degree;
+                slot_antialiased = slot.antialiased;
                 break;
             }
             start += slot.gaussian_count;
@@ -1888,6 +1957,7 @@ namespace lfs::core {
 
         auto extracted = extract_by_mask(combined, keep);
         extracted.set_active_sh_degree(std::clamp(active_sh_degree, 0, extracted.get_max_sh_degree()));
+        extracted.set_antialiased(slot_antialiased);
         const size_t kept = static_cast<size_t>(keep.count_nonzero());
         assert(static_cast<size_t>(extracted.size()) == kept);
         assert(kept <= count);
@@ -1947,13 +2017,58 @@ namespace lfs::core {
             return std::nullopt;
         }
 
+        Tensor deleted_mask_snapshot;
+        if (cached_combined_->has_deleted_mask() &&
+            cached_combined_->deleted().numel() == static_cast<size_t>(cached_combined_->size())) {
+            deleted_mask_snapshot = cached_combined_->deleted().clone();
+        }
+
         return ConsolidatedCompactionSnapshot{
             .model = cached_combined_,
             .slots = std::move(slots),
             .generation = consolidated_generation_,
+            .deleted_mask_version = cached_combined_->deleted_mask_version(),
+            .deleted_mask = std::move(deleted_mask_snapshot),
             .allocator = combined_model_allocator_,
         };
     }
+
+    namespace {
+        [[nodiscard]] bool compute_slot_antialiased(
+            const std::vector<Scene::ConsolidatedNodeSlot>& slots,
+            const std::vector<bool>& deleted_host,
+            const size_t total_rows,
+            const bool skip_null_slots) {
+            bool result = false;
+            bool saw_visible = false;
+            size_t offset = 0;
+            for (const auto& slot : slots) {
+                if (offset >= total_rows) {
+                    break;
+                }
+                const size_t count = std::min(slot.gaussian_count, total_rows - offset);
+                if ((!skip_null_slots || slot.id != NULL_NODE) && count > 0) {
+                    bool has_visible = true;
+                    if (!deleted_host.empty()) {
+                        has_visible = false;
+                        const size_t end = std::min(offset + count, deleted_host.size());
+                        for (size_t row = offset; row < end; ++row) {
+                            if (!deleted_host[row]) {
+                                has_visible = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (has_visible) {
+                        result = saw_visible ? (result && slot.antialiased) : slot.antialiased;
+                        saw_visible = true;
+                    }
+                }
+                offset += slot.gaussian_count;
+            }
+            return result;
+        }
+    } // namespace
 
     std::shared_ptr<lfs::core::SplatData> Scene::compactConsolidatedSnapshot(
         const ConsolidatedCompactionSnapshot& snapshot,
@@ -1987,7 +2102,10 @@ namespace lfs::core {
                 live_ranges.push_back({.src_start = src_offset,
                                        .count = count,
                                        .dst_start = dst_offset});
-                compacted_slots.push_back({.id = slot.id, .gaussian_count = count, .active_sh_degree = slot.active_sh_degree});
+                compacted_slots.push_back({.id = slot.id,
+                                           .gaussian_count = count,
+                                           .active_sh_degree = slot.active_sh_degree,
+                                           .antialiased = slot.antialiased});
                 dst_offset += count;
             }
             src_offset += slot.gaussian_count;
@@ -2016,10 +2134,11 @@ namespace lfs::core {
         };
 
         Tensor deleted;
-        if (source->has_deleted_mask() && source->deleted().numel() == old_size) {
+        if (snapshot.deleted_mask.is_valid() && snapshot.deleted_mask.numel() == old_size) {
             deleted = Tensor::empty({new_size}, device, DataType::Bool);
             for (const auto& range : live_ranges) {
-                deleted.slice(0, range.dst_start, range.dst_start + range.count).copy_from(source->deleted().slice(0, range.src_start, range.src_start + range.count));
+                deleted.slice(0, range.dst_start, range.dst_start + range.count)
+                    .copy_from(snapshot.deleted_mask.slice(0, range.src_start, range.src_start + range.count));
             }
         }
 
@@ -2063,12 +2182,18 @@ namespace lfs::core {
             source->get_scene_scale(),
             shN_layout);
         compacted->set_active_sh_degree(source->get_active_sh_degree());
+        const auto deleted_host = deleted.is_valid()
+                                      ? deleted.cpu().to_vector_bool()
+                                      : std::vector<bool>{};
+        compacted->set_antialiased(
+            compute_slot_antialiased(compacted_slots, deleted_host, new_size, false));
         if (commit_combined_model_q16(*compacted, snapshot.allocator)) {
             Tensor::trim_memory_pool();
         }
 
         if (deleted.is_valid()) {
             compacted->deleted() = std::move(deleted);
+            compacted->refresh_deleted_count();
         }
 
         const auto& frozen_ranges = source->frozen_ranges();
@@ -2116,9 +2241,12 @@ namespace lfs::core {
 
     bool Scene::installConsolidatedCompaction(const std::shared_ptr<lfs::core::SplatData>& model,
                                               std::vector<ConsolidatedNodeSlot> slots,
-                                              const uint64_t generation) {
+                                              const uint64_t generation,
+                                              const std::optional<uint64_t> expected_deleted_mask_version) {
         std::lock_guard<std::mutex> lock(combined_model_mutex_);
-        if (!consolidated_ || generation != consolidated_generation_) {
+        if (!consolidated_ || generation != consolidated_generation_ ||
+            (expected_deleted_mask_version.has_value() && cached_combined_ &&
+             cached_combined_->deleted_mask_version() != *expected_deleted_mask_version)) {
             return false;
         }
 
@@ -2681,6 +2809,12 @@ namespace lfs::core {
         return result;
     }
 
+    bool Scene::hasVisibleTemporalSplats() const {
+        return std::ranges::any_of(nodes_, [&](const auto& node) {
+            return node->model && node->model->temporal_time_range.has_value() && isNodeEffectivelyVisible(node->id);
+        });
+    }
+
     std::vector<const SceneNode*> Scene::getVisibleNodes() const {
         std::vector<const SceneNode*> visible;
         for (const auto& node : nodes_) {
@@ -2733,7 +2867,9 @@ namespace lfs::core {
         return visible;
     }
 
-    std::vector<Scene::VisibleSplatNodeSlot> Scene::getCombinedSplatNodeSlots() const {
+    std::vector<Scene::VisibleSplatNodeSlot> Scene::getCombinedSplatNodeSlots(const SplatData* expected_model) const {
+        if (expected_model && expected_model != (single_node_model_ ? single_node_model_ : cached_combined_.get()))
+            return {};
         if (consolidated_ && !consolidated_node_slots_.empty()) {
             std::vector<VisibleSplatNodeSlot> slots;
             slots.reserve(consolidated_node_slots_.size());
@@ -2755,7 +2891,7 @@ namespace lfs::core {
             }
             return slots;
         }
-        return getVisibleSplatNodeSlots();
+        return expected_model ? std::vector<VisibleSplatNodeSlot>{} : getVisibleSplatNodeSlots();
     }
 
     std::shared_ptr<SplatData> Scene::SplatSnapshot::materialize() const {
@@ -2769,9 +2905,12 @@ namespace lfs::core {
                 throw std::runtime_error(std::format("Cannot capture the LOD model: {}", lfs::format_for_developer(leaves.error())));
             auto flat = std::make_shared<SplatData>(std::move(*leaves));
             flat->set_active_sh_degree(std::clamp(active_sh_degree, 0, flat->get_max_sh_degree()));
+            flat->set_antialiased(antialiased);
             return flat;
         }
-        if (row_offset == 0 && row_count == data->size() && active_sh_degree == data->get_active_sh_degree())
+        if (row_offset == 0 && row_count == data->size() &&
+            active_sh_degree == data->get_active_sh_degree() &&
+            antialiased == data->is_antialiased())
             return data;
         std::optional<GpuBackendScope> backend_scope;
         if (const auto backend = gpu_backend_of(data->means_raw()))
@@ -2802,6 +2941,7 @@ namespace lfs::core {
                                                       std::move(sh), slice(data->scaling_raw()), slice(data->rotation_raw()), slice(data->opacity_raw()),
                                                       data->get_scene_scale(), SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh_degree, std::move(bounds));
+            result->set_antialiased(antialiased);
             return result;
         }
         auto keep = Tensor::zeros_bool({static_cast<size_t>(data->size())}, data->means_raw().device());
@@ -2811,6 +2951,7 @@ namespace lfs::core {
             keep = keep.logical_and(data->deleted().logical_not());
         auto extracted = std::make_shared<SplatData>(extract_by_mask(*data, keep));
         extracted->set_active_sh_degree(std::clamp(active_sh_degree, 0, extracted->get_max_sh_degree()));
+        extracted->set_antialiased(antialiased);
         return extracted;
     }
 
@@ -2889,13 +3030,15 @@ namespace lfs::core {
             if (combined_copy) {
                 const auto& slot = consolidated_node_slots_[visible_slot.slot_index];
                 result.push_back({combined_copy, getWorldTransform(node.id), offsets[visible_slot.slot_index],
-                                  slot.gaussian_count, slot.active_sh_degree >= 0 ? slot.active_sh_degree : combined->get_active_sh_degree()});
+                                  slot.gaussian_count, slot.active_sh_degree >= 0 ? slot.active_sh_degree : combined->get_active_sh_degree(),
+                                  slot.antialiased});
             } else {
                 const auto* model = effectiveModel(node);
                 auto copy = copy_model(*model);
                 copy->set_frozen_ranges(model->frozen_ranges());
                 result.push_back({std::move(copy), getWorldTransform(node.id), 0,
-                                  static_cast<size_t>(model->size()), model->get_active_sh_degree()});
+                                  static_cast<size_t>(model->size()), model->get_active_sh_degree(),
+                                  model->is_antialiased()});
             }
         }
         // Also drains partial copies on failure before editing/training resumes.
@@ -2905,6 +3048,14 @@ namespace lfs::core {
 
     std::vector<std::shared_ptr<const lfs::core::Camera>> Scene::getVisibleCameras() const {
         return *getVisibleCamerasCached();
+    }
+
+    bool Scene::isCameraVisibleInViewport(const SceneNode& node) const {
+        if (node.type != NodeType::CAMERA || !node.camera)
+            return false;
+        const auto seconds = node.camera->capture_seconds();
+        return (!seconds || !temporal_camera_frame_ || seconds == temporal_camera_frame_) &&
+               isNodeEffectivelyVisible(node.id);
     }
 
     std::shared_ptr<const std::vector<std::shared_ptr<const lfs::core::Camera>>>
@@ -2920,8 +3071,7 @@ namespace lfs::core {
         auto cameras = std::make_shared<std::vector<std::shared_ptr<const lfs::core::Camera>>>();
         cameras->reserve(nodes_.size());
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera &&
-                isNodeEffectivelyVisible(node->id)) {
+            if (isCameraVisibleInViewport(*node)) {
                 cameras->push_back(node->camera);
             }
         }
@@ -2931,11 +3081,24 @@ namespace lfs::core {
         return cached_visible_cameras_;
     }
 
+    void Scene::setTemporalCameraFrame(const std::optional<double> seconds) {
+        std::lock_guard lock(camera_cache_mutex_);
+        if (temporal_camera_frame_ != seconds) {
+            temporal_camera_frame_ = seconds;
+            cached_visible_cameras_.reset();
+        }
+    }
+
+    std::optional<double> Scene::temporalCameraFrame() const {
+        std::lock_guard lock(camera_cache_mutex_);
+        return temporal_camera_frame_;
+    }
+
     std::vector<glm::mat4> Scene::getVisibleCameraSceneTransforms() const {
+        std::lock_guard lock(camera_cache_mutex_);
         std::vector<glm::mat4> result;
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera &&
-                isNodeEffectivelyVisible(node->id)) {
+            if (isCameraVisibleInViewport(*node)) {
                 result.push_back(getWorldTransform(node->id));
             }
         }
@@ -3043,6 +3206,12 @@ namespace lfs::core {
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
             rebuildConsolidatedTransformIndices();
+            const bool has_deleted =
+                cached_combined_->has_deleted_mask() && cached_combined_->deleted_count() > 0;
+            const auto deleted_host =
+                has_deleted ? cached_combined_->deleted().cpu().to_vector_bool() : std::vector<bool>{};
+            cached_combined_->set_antialiased(compute_slot_antialiased(
+                consolidated_node_slots_, deleted_host, static_cast<size_t>(cached_combined_->size()), true));
             model_cache_valid_.store(true, std::memory_order_release);
             return;
         }
@@ -3261,6 +3430,30 @@ namespace lfs::core {
             }
         }
         return degrees;
+    }
+
+    std::vector<uint8_t> Scene::getVisibleNodeAntialiased() const {
+        std::vector<uint8_t> flags;
+        // Same slot ordering as getVisibleNodeTransforms / getVisibleNodeActiveShDegrees.
+        if (const auto slot_ids = retainedModelSlotIds(); !slot_ids.empty()) {
+            flags.reserve(slot_ids.size());
+            for (const NodeId id : slot_ids) {
+                const auto* node = getNodeById(id);
+                flags.push_back(node && node->model && node->model->is_antialiased() ? 1u : 0u);
+            }
+        } else if (consolidated_ && !consolidated_node_slots_.empty()) {
+            flags.reserve(consolidated_node_slots_.size());
+            for (const auto& slot : consolidated_node_slots_) {
+                flags.push_back(slot.antialiased ? 1u : 0u);
+            }
+        } else {
+            for (const auto& node : nodes_) {
+                if (node->model && isNodeEffectivelyVisible(node->id)) {
+                    flags.push_back(node->model->is_antialiased() ? 1u : 0u);
+                }
+            }
+        }
+        return flags;
     }
 
     std::shared_ptr<lfs::core::Tensor> Scene::getTransformIndices() const {
@@ -3504,15 +3697,22 @@ namespace lfs::core {
         }
 
         if (!selected_count_valid_) {
+            const auto count_selected = [](const Tensor& mask) {
+#if defined(_WIN32) && defined(LFS_BUILD_CUDA_PTX_ONLY)
+                if (mask.device() == Device::CUDA)
+                    return mask.to_pageable_host().count_nonzero();
+#endif
+                return mask.count_nonzero();
+            };
             selected_count_ = 0;
             if (selection_mask_ && selection_mask_->is_valid() && selection_mask_->ndim() == 1 &&
                 selection_mask_->numel() == splat_capacity) {
-                selected_count_ += selection_mask_->count_nonzero();
+                selected_count_ += count_selected(*selection_mask_);
             }
             if (point_cloud_selection_mask_ && point_cloud_selection_mask_->is_valid() &&
                 point_cloud_selection_mask_->ndim() == 1 &&
                 point_cloud_selection_mask_->numel() == point_cloud_capacity) {
-                selected_count_ += point_cloud_selection_mask_->count_nonzero();
+                selected_count_ += count_selected(*point_cloud_selection_mask_);
             }
             selected_count_valid_ = true;
         }
@@ -3901,6 +4101,30 @@ namespace lfs::core {
         }
     }
 
+    void Scene::setConsolidatedAntialiased(const bool antialiased) {
+        bool mutated = false;
+        {
+            std::lock_guard<std::mutex> lock(combined_model_mutex_);
+            if (!consolidated_ || !cached_combined_) {
+                return;
+            }
+            for (auto& slot : consolidated_node_slots_) {
+                if (slot.id != NULL_NODE && slot.antialiased != antialiased) {
+                    slot.antialiased = antialiased;
+                    markPayloadDiverged(slot.id);
+                    mutated = true;
+                }
+            }
+            if (mutated) {
+                cached_combined_->set_antialiased(antialiased);
+                ++consolidated_generation_;
+            }
+        }
+        if (mutated) {
+            notifyMutation(MutationType::MODEL_CHANGED);
+        }
+    }
+
     size_t Scene::applyDeleted() {
         // SplatData::apply_deleted() restores one model when its own gather
         // fails. Validate every model first as well, so a later invalid mask
@@ -3937,7 +4161,7 @@ namespace lfs::core {
 
             try {
                 const auto keep_mask = mask.logical_not();
-                if (keep_mask.sum_scalar() == 0) {
+                if (keep_mask.count_nonzero() == 0) {
                     LOG_WARN("applyDeleted: node '{}' would lose all gaussians, aborting", node->name);
                     return 0;
                 }
@@ -4395,28 +4619,107 @@ namespace lfs::core {
         }
 
         const size_t point_count = point_cloud->size();
-        const glm::vec3 centroid = [&]() {
-            if (point_count == 0)
-                return glm::vec3(0.0f);
-            auto means_cpu = point_cloud->means.cpu();
-            auto acc = means_cpu.accessor<float, 2>();
-            glm::vec3 sum(0.0f);
-            for (size_t i = 0; i < point_count; ++i) {
-                sum.x += acc(i, 0);
-                sum.y += acc(i, 1);
-                sum.z += acc(i, 2);
+        glm::vec3 centroid(0.0f);
+        glm::vec3 pc_min(0.0f);
+        glm::vec3 pc_max(0.0f);
+        bool have_bounds = false;
+        if (point_count > 0 && point_cloud->means.is_valid() && point_cloud->means.ndim() == 2 &&
+            point_cloud->means.size(1) == 3) {
+            if (point_cloud->means.device() == Device::CPU &&
+                point_cloud->means.dtype() == DataType::Float32) {
+                const Tensor means_contig = point_cloud->means.is_contiguous()
+                                                ? point_cloud->means
+                                                : point_cloud->means.contiguous();
+                const float* const data = means_contig.ptr<float>();
+                double sx = 0.0, sy = 0.0, sz = 0.0;
+                float lo_x = std::numeric_limits<float>::max();
+                float lo_y = std::numeric_limits<float>::max();
+                float lo_z = std::numeric_limits<float>::max();
+                float hi_x = std::numeric_limits<float>::lowest();
+                float hi_y = std::numeric_limits<float>::lowest();
+                float hi_z = std::numeric_limits<float>::lowest();
+#pragma omp parallel reduction(+ : sx, sy, sz) if (point_count >= 65536)
+                {
+                    float local_lo_x = std::numeric_limits<float>::max();
+                    float local_lo_y = std::numeric_limits<float>::max();
+                    float local_lo_z = std::numeric_limits<float>::max();
+                    float local_hi_x = std::numeric_limits<float>::lowest();
+                    float local_hi_y = std::numeric_limits<float>::lowest();
+                    float local_hi_z = std::numeric_limits<float>::lowest();
+#pragma omp for schedule(static)
+                    for (int64_t i = 0; i < static_cast<int64_t>(point_count); ++i) {
+                        const float x = data[static_cast<size_t>(i) * 3 + 0];
+                        const float y = data[static_cast<size_t>(i) * 3 + 1];
+                        const float z = data[static_cast<size_t>(i) * 3 + 2];
+                        sx += static_cast<double>(x);
+                        sy += static_cast<double>(y);
+                        sz += static_cast<double>(z);
+                        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                            if (x < local_lo_x)
+                                local_lo_x = x;
+                            if (y < local_lo_y)
+                                local_lo_y = y;
+                            if (z < local_lo_z)
+                                local_lo_z = z;
+                            if (x > local_hi_x)
+                                local_hi_x = x;
+                            if (y > local_hi_y)
+                                local_hi_y = y;
+                            if (z > local_hi_z)
+                                local_hi_z = z;
+                        }
+                    }
+#pragma omp critical(lfs_point_cloud_bounds)
+                    {
+                        lo_x = std::min(lo_x, local_lo_x);
+                        lo_y = std::min(lo_y, local_lo_y);
+                        lo_z = std::min(lo_z, local_lo_z);
+                        hi_x = std::max(hi_x, local_hi_x);
+                        hi_y = std::max(hi_y, local_hi_y);
+                        hi_z = std::max(hi_z, local_hi_z);
+                    }
+                }
+                const double inv_n = 1.0 / static_cast<double>(point_count);
+                centroid = {static_cast<float>(sx * inv_n),
+                            static_cast<float>(sy * inv_n),
+                            static_cast<float>(sz * inv_n)};
+                if (lo_x <= hi_x) {
+                    pc_min = {lo_x, lo_y, lo_z};
+                    pc_max = {hi_x, hi_y, hi_z};
+                    have_bounds = true;
+                }
+            } else {
+                const auto mean_cpu = point_cloud->means.mean({0}, false).cpu();
+                const float* const m = mean_cpu.ptr<float>();
+                centroid = {m[0], m[1], m[2]};
+                have_bounds = lfs::core::compute_bounds(*point_cloud, pc_min, pc_max, 0.0f, false);
             }
-            return sum / static_cast<float>(point_count);
-        }();
+        }
 
         auto node = std::make_unique<SceneNode>();
         node->parent_id = parent;
         node->type = NodeType::POINTCLOUD;
         node->name = name;
+        const auto* const pc_ptr = point_cloud.get();
+        const void* const means_ptr = point_cloud->means.is_valid() ? point_cloud->means.data_ptr() : nullptr;
+        const uint64_t pc_rev = point_cloud->render_cache_revision;
         node->point_cloud = std::move(point_cloud);
         node->gaussian_count.store(point_count, std::memory_order_release);
         node->centroid = centroid;
         node->payload_hydration = PayloadHydrationState::Loaded;
+        if (have_bounds && pc_rev != 0) {
+            node->point_cloud_bounds_cache_ = SceneNode::PointCloudBoundsCache{
+                .point_cloud = pc_ptr,
+                .means = means_ptr,
+                .count = point_count,
+                .content_generation = bounds_generation_.load(std::memory_order_acquire),
+                .revision = pc_rev,
+                .min = pc_min,
+                .max = pc_max,
+                .valid = true,
+                .has_bounds = true,
+            };
+        }
 
         const NodeId id = insertNode(std::move(node));
         if (id != NULL_NODE)
@@ -4522,7 +4825,7 @@ namespace lfs::core {
         return core::captureCollisionSource(*model, captured_identity->world_transform, begin, count);
     }
 
-    NodeId Scene::addCropBox(const std::string& name, const NodeId parent_id) {
+    NodeId Scene::addCropBox(const std::string& name, const NodeId parent_id, const CropRole role) {
         assert(parent_id != NULL_NODE && "CropBox must have a parent splat node");
 
         const auto* parent = getNodeById(parent_id);
@@ -4534,11 +4837,8 @@ namespace lfs::core {
             LOG_WARN("Cannot add cropbox '{}': parent is incompatible", name);
             return NULL_NODE;
         }
-        for (const NodeId child_id : parent->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROPBOX) {
-                return child_id;
-            }
+        if (const NodeId existing = getCropForRole(parent_id, role, NodeType::CROPBOX); existing != NULL_NODE) {
+            return existing;
         }
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4548,6 +4848,7 @@ namespace lfs::core {
         node->type = NodeType::CROPBOX;
         node->name = unique_name;
         node->cropbox = std::make_unique<CropBoxData>();
+        node->cropbox->role = role;
 
         glm::vec3 bounds_min, bounds_max;
         if (getNodeBounds(parent_id, bounds_min, bounds_max)) {
@@ -4564,7 +4865,7 @@ namespace lfs::core {
         return id;
     }
 
-    NodeId Scene::addEllipsoid(const std::string& name, const NodeId parent_id) {
+    NodeId Scene::addEllipsoid(const std::string& name, const NodeId parent_id, const CropRole role) {
         assert(parent_id != NULL_NODE && "Ellipsoid must have a parent splat node");
 
         const auto* parent = getNodeById(parent_id);
@@ -4576,11 +4877,8 @@ namespace lfs::core {
             LOG_WARN("Cannot add ellipsoid '{}': parent is incompatible", name);
             return NULL_NODE;
         }
-        for (const NodeId child_id : parent->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::ELLIPSOID) {
-                return child_id;
-            }
+        if (const NodeId existing = getCropForRole(parent_id, role, NodeType::ELLIPSOID); existing != NULL_NODE) {
+            return existing;
         }
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4590,6 +4888,7 @@ namespace lfs::core {
         node->type = NodeType::ELLIPSOID;
         node->name = unique_name;
         node->ellipsoid = std::make_unique<EllipsoidData>();
+        node->ellipsoid->role = role;
 
         glm::vec3 bounds_min, bounds_max;
         if (getNodeBounds(parent_id, bounds_min, bounds_max)) {
@@ -4616,7 +4915,7 @@ namespace lfs::core {
             LOG_WARN("Cannot add crop polygon '{}': parent is not a splat or point cloud", name);
             return NULL_NODE;
         }
-        if (const NodeId existing = getCropPolygonForSplat(parent_id); existing != NULL_NODE) {
+        if (const NodeId existing = getCropForRole(parent_id, data.role, NodeType::CROP_POLYGON); existing != NULL_NODE) {
             return existing;
         }
         if (!crop_polygon::isValidOutline(data.vertices) || !crop_polygon::isValidHalfDepth(data.half_depth)) {
@@ -4664,7 +4963,9 @@ namespace lfs::core {
         return id;
     }
 
-    NodeId Scene::addCamera(const std::string& name, const NodeId parent, std::shared_ptr<lfs::core::Camera> camera) {
+    NodeId Scene::addCamera(const std::string& name, const NodeId parent,
+                            std::shared_ptr<lfs::core::Camera> camera,
+                            const bool training_enabled) {
         assert(camera && "Camera object cannot be null");
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4675,9 +4976,8 @@ namespace lfs::core {
         node->name = unique_name;
         node->camera = std::move(camera);
         node->camera_uid = node->camera->uid();
-        node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-        node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-        node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+        node->training_enabled = training_enabled;
+        syncCameraNodeAssetPaths(*node);
 
         const NodeId id = insertNode(std::move(node));
         return id;
@@ -4815,9 +5115,7 @@ namespace lfs::core {
             }
             node->camera = std::move(desc.camera);
             node->camera_uid = node->camera->uid();
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             break;
         case NodeType::KEYFRAME:
             if (!desc.keyframe) {
@@ -4975,6 +5273,7 @@ namespace lfs::core {
         pending_selection_resize_ = false;
         transient_transaction_depth_ = 0;
         ++camera_list_generation_;
+        ++camera_training_generation_;
         return staged;
     }
 
@@ -5165,7 +5464,9 @@ namespace lfs::core {
         }
     }
 
-    std::string Scene::duplicateNode(const std::string& name) {
+    std::string Scene::duplicateNode(const std::string& name,
+                                     std::unordered_map<NodeId, NodeId>* duplicated_nodes,
+                                     const std::unordered_set<NodeId>& streamed_frames) {
         const auto* src_node = getNode(name);
         if (!src_node)
             return "";
@@ -5184,6 +5485,8 @@ namespace lfs::core {
                 LOG_WARN("Cannot duplicate '{}': node is locked", current->name);
                 return "";
             }
+            if (current->type == NodeType::PLY_SEQUENCE && !duplicated_nodes)
+                return {};
             if (current->type == NodeType::SPLAT &&
                 current->gaussian_count.load(std::memory_order_acquire) > 0) {
                 duplicates_splat_range = true;
@@ -5253,6 +5556,7 @@ namespace lfs::core {
             }
 
             const std::string new_name = generate_unique_name(src_name_copy);
+            const bool sequence_frame = streamed_frames.contains(src_id) && src_id != src_node->id;
 
             NodeId new_id = NULL_NODE;
             if (src_type == NodeType::GROUP) {
@@ -5261,12 +5565,22 @@ namespace lfs::core {
                 new_id = addKeyframeGroup(new_name, parent_id);
             } else if (src_type == NodeType::PLY_SEQUENCE) {
                 new_id = addPlySequence(new_name, parent_id, src->gaussian_count.load(std::memory_order_acquire));
+            } else if (sequence_frame) {
+                // Source-backed frames remain lazy unless they carry edits or a selection.
+                const bool edited = src->payload_diverged || (src->model && src->model->has_deleted_mask());
+                if (src->model && (edited || (selection_slices && selection_slices->contains(src_uuid)))) {
+                    new_id = addSplat(new_name, std::make_unique<SplatData>(src->model->clone()), parent_id);
+                    if (edited)
+                        markPayloadDiverged(new_id);
+                } else {
+                    new_id = addSplatPlaceholder(new_name, parent_id);
+                }
             } else if (src_type == NodeType::KEYFRAME && src->keyframe) {
                 new_id = addKeyframe(new_name, parent_id, std::make_unique<KeyframeData>(*src->keyframe));
             } else if (src_type == NodeType::CROPBOX) {
                 const auto* src_for_cropbox = getNodeById(src_id);
                 if (src_for_cropbox && src_for_cropbox->cropbox && parent_id != NULL_NODE) {
-                    new_id = addCropBox(new_name, parent_id);
+                    new_id = addCropBox(new_name, parent_id, src_for_cropbox->cropbox->role);
                     if (auto* new_node = getNodeById(new_id)) {
                         if (new_node->cropbox) {
                             *new_node->cropbox = *src_for_cropbox->cropbox;
@@ -5276,7 +5590,7 @@ namespace lfs::core {
             } else if (src_type == NodeType::ELLIPSOID) {
                 const auto* src_for_ellipsoid = getNodeById(src_id);
                 if (src_for_ellipsoid && src_for_ellipsoid->ellipsoid && parent_id != NULL_NODE) {
-                    new_id = addEllipsoid(new_name, parent_id);
+                    new_id = addEllipsoid(new_name, parent_id, src_for_ellipsoid->ellipsoid->role);
                     if (auto* new_node = getNodeById(new_id)) {
                         if (new_node->ellipsoid) {
                             *new_node->ellipsoid = *src_for_ellipsoid->ellipsoid;
@@ -5289,8 +5603,8 @@ namespace lfs::core {
             } else if (src_type == NodeType::POINTCLOUD && src->point_cloud) {
                 auto cloned = std::make_shared<PointCloud>(*src->point_cloud);
                 for (auto member : {&PointCloud::means, &PointCloud::colors, &PointCloud::normals,
-                                    &PointCloud::sh0, &PointCloud::shN, &PointCloud::opacity,
-                                    &PointCloud::scaling, &PointCloud::rotation}) {
+                                    &PointCloud::reflectivity, &PointCloud::sh0, &PointCloud::shN,
+                                    &PointCloud::opacity, &PointCloud::scaling, &PointCloud::rotation}) {
                     auto& tensor = cloned.get()->*member;
                     if (tensor.is_valid())
                         tensor = tensor.clone();
@@ -5322,7 +5636,9 @@ namespace lfs::core {
                 const auto* src_for_model = getNodeById(src_id);
                 if (src_for_model && src_for_model->model) {
                     const auto& model = *src_for_model->model;
-                    auto cloned = mergeSplatsWithTransforms({{&model, glm::mat4{1.0f}}}, MergeStorageMode::Clone);
+                    auto cloned = model.has_temporal_motion()
+                                      ? std::make_unique<SplatData>(model.clone())
+                                      : mergeSplatsWithTransforms({{&model, glm::mat4{1.0f}}}, MergeStorageMode::Clone);
                     if (cloned) {
                         new_id = addSplat(new_name, std::move(cloned), parent_id);
                         markPayloadDiverged(new_id);
@@ -5342,14 +5658,17 @@ namespace lfs::core {
                 return NULL_NODE;
             }
 
+            if (duplicated_nodes)
+                duplicated_nodes->emplace(src_id, new_id);
+
             if (src_type == NodeType::SPLAT && selection_slices) {
                 const auto source_slice = selection_slices->find(src_uuid);
                 if (source_slice != selection_slices->end()) {
                     const auto* duplicated = getNodeById(new_id);
                     assert(duplicated && !duplicated->uuid.is_nil());
                     const auto& source_model = *getNodeById(src_id)->model;
-                    // Match the live-row order used by the model clone.
-                    auto cloned_slice = source_model.has_deleted_mask()
+                    // The static merge compacts masks. Exact clones retain the original row order.
+                    auto cloned_slice = !sequence_frame && !source_model.has_temporal_motion() && source_model.has_deleted_mask()
                                             ? source_slice->second.index_select(
                                                   0, source_model.deleted().logical_not().to(source_slice->second.device()))
                                             : source_slice->second.clone();
@@ -5369,7 +5688,12 @@ namespace lfs::core {
 
         const NodeId src_id = src_node->id;
         const NodeId src_parent_id = src_node->parent_id;
-        const NodeId result_id = duplicate_recursive(src_id, src_parent_id, nullptr, true);
+        const auto* src_parent = getNodeById(src_parent_id);
+        const bool duplicate_as_still = src_parent && streamed_frames.contains(src_id);
+        const glm::mat4 parent_transform = duplicate_as_still ? src_parent->local_transform.get() : glm::mat4{1.0f};
+        const NodeId result_id = duplicate_as_still
+                                     ? duplicate_recursive(src_id, src_parent->parent_id, &parent_transform, src_parent->visible)
+                                     : duplicate_recursive(src_id, src_parent_id, nullptr, true);
         if (result_id == NULL_NODE) {
             return "";
         }
@@ -5404,34 +5728,18 @@ namespace lfs::core {
         }
 
         const bool group_visible = group_node->visible;
-        bool contains_locked_node = false;
-        std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>> splats;
-        const std::function<void(NodeId, const glm::mat4&)> collect = [&](const NodeId id, const glm::mat4& parent_transform) {
-            const auto* const node = getNodeById(id);
-            if (!node)
-                return;
-            const glm::mat4 transform = parent_transform * node->local_transform.get();
-            contains_locked_node = contains_locked_node || static_cast<bool>(node->locked);
-            if (node->type == NodeType::SPLAT && node->model) {
-                splats.emplace_back(node->model.get(), transform);
-            }
-            for (const NodeId cid : node->children)
-                collect(cid, transform);
-        };
-
-        const NodeId parent_id = group_node->parent_id;
-        collect(group_id, glm::mat4{1.f});
-        if (contains_locked_node) {
-            LOG_WARN("Cannot merge '{}': node is locked", group_name);
-            return "";
+        const auto splats = collectGroupMergeInputs(*this, group_id);
+        if (!splats) {
+            LOG_WARN("Cannot merge '{}': {}", group_name, splats.error());
+            return {};
         }
-
-        auto merged = mergeSplatsWithTransforms(splats);
+        const auto removal_plan = planGroupMergeRemoval(*this, group_id);
+        const NodeId parent_id = group_node->parent_id;
+        auto merged = mergeSplatsWithTransforms(*splats, MergeStorageMode::CloneGroupPlayback);
         if (!merged) {
             return "";
         }
 
-        const auto removal_plan = planGroupMergeRemoval(*this, group_id);
         Transaction txn(*this);
         removeGroupForMerge(*this, removal_plan);
         const NodeId merged_id = addSplat(group_name, std::move(merged), parent_id);
@@ -5459,7 +5767,8 @@ namespace lfs::core {
         const std::vector<std::pair<const lfs::core::SplatData*, glm::mat4>>& splats,
         const MergeStorageMode storage_mode,
         const int sh_degree_limit) {
-        if (splats.empty()) {
+        if (splats.empty() ||
+            (storage_mode == MergeStorageMode::CloneGroupPlayback && !validateGroupMergePlayback(splats))) {
             return nullptr;
         }
 
@@ -5511,8 +5820,7 @@ namespace lfs::core {
         }
 
         const auto storage_degree = [sh_degree_limit](const lfs::core::SplatData& model) {
-            return sh_degree_limit < 0 ? model.get_max_sh_degree()
-                                       : std::min({sh_degree_limit, model.get_active_sh_degree(), model.get_max_sh_degree()});
+            return model.sh_degree_for_export(sh_degree_limit);
         };
         const auto limit_degree = [sh_degree_limit, &storage_degree](std::unique_ptr<lfs::core::SplatData> result) {
             if (result && sh_degree_limit >= 0) {
@@ -5531,12 +5839,42 @@ namespace lfs::core {
                     src.shN_value_quantized() || src.shN_ieee_f16());
         };
 
+        const auto temporal = std::ranges::find_if(splats, [](const auto& entry) { return entry.first->has_temporal_motion(); });
+        if (temporal != splats.end() && (splats.size() == 1 || storage_mode != MergeStorageMode::CloneGroupPlayback)) {
+            if (splats.size() != 1)
+                throw std::invalid_argument("Merging temporal splats is unsupported; export the selected asset separately");
+            const auto& [source, world] = splats.front();
+            if (source->has_deleted_mask() && source->visible_count() == 0)
+                return nullptr;
+            if (storage_mode == MergeStorageMode::BorrowSingleIdentity && world == glm::mat4(1.0f) &&
+                !source->has_deleted_mask()) {
+                auto result = std::make_unique<SplatData>(
+                    source->render_pose(source->means_raw(), source->rotation_raw(), source->opacity_raw()));
+                result->temporal_rows = source->temporal_rows;
+                result->playback_timeline = source->playback_timeline;
+                result->temporal_time_range = source->temporal_time_range;
+                return limit_degree(std::move(result));
+            }
+            auto result = std::make_unique<SplatData>(source->clone());
+            if (result->has_deleted_mask() && result->visible_count() < result->size() && result->apply_deleted() == 0)
+                throw std::runtime_error("Could not compact deleted rows in the temporal splat");
+            if (world != glm::mat4(1.0f))
+                transform(*result, world);
+            return limit_degree(std::move(result));
+        }
+
         int max_sh = 0;
         int max_active_sh = 0;
         for (const auto& [model, _] : splats) {
             max_sh = std::max(max_sh, storage_degree(*model));
             max_active_sh = std::max(max_active_sh, std::min(model->get_active_sh_degree(), storage_degree(*model)));
         }
+        bool merged_antialiased = false;
+        bool saw_visible_input = false;
+        const auto record_antialiased = [&](const bool antialiased) {
+            merged_antialiased = saw_visible_input ? (merged_antialiased && antialiased) : antialiased;
+            saw_visible_input = true;
+        };
 
         static const glm::mat4 IDENTITY{1.0f};
         const bool all_identity = std::all_of(
@@ -5545,6 +5883,8 @@ namespace lfs::core {
 
         const auto clone_filtered_swizzled = [&](const lfs::core::SplatData& src)
             -> std::unique_ptr<lfs::core::SplatData> {
+            if (src.has_temporal_motion())
+                return mergeSplatsWithTransforms({{&src, IDENTITY}}, MergeStorageMode::Clone, sh_degree_limit);
             if (!src.has_deleted_mask()) {
                 const int active_sh = src.get_active_sh_degree();
                 auto result = std::make_unique<lfs::core::SplatData>(
@@ -5562,27 +5902,29 @@ namespace lfs::core {
                     (src.shN_value_quantized() && src.shN_value_bounds().is_valid())
                         ? src.shN_value_bounds().clone()
                         : lfs::core::Tensor{});
+                result->set_antialiased(src.is_antialiased());
                 return limit_degree(std::move(result));
             }
 
-            const auto keep_mask = src.deleted().logical_not();
-            const size_t visible = static_cast<size_t>(src.size()) - src.deleted().count_nonzero();
+            const auto layout_rest = static_cast<std::uint32_t>(src.max_sh_coeffs_rest());
+            const bool shN_through_host = layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0 &&
+                                          shN_requires_float_materialize(src);
+            // The host path needs the row list there anyway, so it takes no device scratch to find the rows.
+            const auto deleted = shN_through_host ? src.deleted().cpu() : src.deleted();
+            auto kept_rows = deleted.logical_not().nonzero();
+            if (kept_rows.ndim() == 2)
+                kept_rows = kept_rows.squeeze(1);
+            kept_rows = kept_rows.to(lfs::core::DataType::Int32);
+            const size_t visible = kept_rows.numel();
             if (visible == 0) {
                 return nullptr;
             }
-
+            const auto rows_device = src.means_raw().device();
+            const auto kept_indices = kept_rows.device() == rows_device ? kept_rows : kept_rows.to(rows_device);
             const int active_sh = src.get_active_sh_degree();
-            const auto layout_rest = static_cast<std::uint32_t>(src.max_sh_coeffs_rest());
 
-            if (layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0 &&
-                shN_requires_float_materialize(src)) {
-                auto kept_indices = keep_mask.nonzero();
-                if (kept_indices.ndim() == 2) {
-                    kept_indices = kept_indices.squeeze(1);
-                }
-                kept_indices = kept_indices.to(lfs::core::Device::CPU)
-                                   .to(lfs::core::DataType::Int32);
-                auto shN_canonical = src.shN_canonical_cpu_rows(kept_indices);
+            if (shN_through_host) {
+                auto shN_canonical = src.shN_canonical_cpu_rows(kept_rows);
                 auto shN_cpu_swizzled = lfs::core::Tensor::empty_pageable_host(
                     {lfs::core::sh_swizzled_float_count(visible, layout_rest)},
                     lfs::core::DataType::Float32);
@@ -5597,25 +5939,21 @@ namespace lfs::core {
                 auto shN = shN_cpu_swizzled.to(src.means_raw().device());
                 auto result = std::make_unique<lfs::core::SplatData>(
                     src.get_max_sh_degree(),
-                    src.means_raw().index_select(0, keep_mask).contiguous(),
-                    src.sh0_raw().index_select(0, keep_mask).contiguous(),
+                    src.means_raw().index_select(0, kept_indices).contiguous(),
+                    src.sh0_raw().index_select(0, kept_indices).contiguous(),
                     std::move(shN),
-                    src.scaling_raw().index_select(0, keep_mask).contiguous(),
-                    src.rotation_raw().index_select(0, keep_mask).contiguous(),
-                    src.opacity_raw().index_select(0, keep_mask).contiguous(),
+                    src.scaling_raw().index_select(0, kept_indices).contiguous(),
+                    src.rotation_raw().index_select(0, kept_indices).contiguous(),
+                    src.opacity_raw().index_select(0, kept_indices).contiguous(),
                     src.get_scene_scale(),
                     lfs::core::SplatData::ShNLayout::Swizzled);
                 result->set_active_sh_degree(active_sh);
+                result->set_antialiased(src.is_antialiased());
                 return limit_degree(std::move(result));
             }
 
             lfs::core::Tensor shN;
             if (layout_rest > 0 && src.shN_raw().is_valid() && src.shN_raw().numel() > 0) {
-                auto kept_indices = keep_mask.nonzero();
-                if (kept_indices.ndim() == 2) {
-                    kept_indices = kept_indices.squeeze(1);
-                }
-                kept_indices = kept_indices.to(lfs::core::DataType::Int32).to(src.shN_raw().device());
                 shN = lfs::core::Tensor::zeros_direct(
                     lfs::core::TensorShape({lfs::core::sh_swizzled_float_count(visible, layout_rest)}),
                     lfs::core::sh_swizzled_float_count(visible, layout_rest),
@@ -5632,15 +5970,69 @@ namespace lfs::core {
 
             auto result = std::make_unique<lfs::core::SplatData>(
                 src.get_max_sh_degree(),
-                src.means_raw().index_select(0, keep_mask).contiguous(),
-                src.sh0_raw().index_select(0, keep_mask).contiguous(),
+                src.means_raw().index_select(0, kept_indices).contiguous(),
+                src.sh0_raw().index_select(0, kept_indices).contiguous(),
                 std::move(shN),
-                src.scaling_raw().index_select(0, keep_mask).contiguous(),
-                src.rotation_raw().index_select(0, keep_mask).contiguous(),
-                src.opacity_raw().index_select(0, keep_mask).contiguous(),
+                src.scaling_raw().index_select(0, kept_indices).contiguous(),
+                src.rotation_raw().index_select(0, kept_indices).contiguous(),
+                src.opacity_raw().index_select(0, kept_indices).contiguous(),
                 src.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh);
+            result->set_antialiased(src.is_antialiased());
+            return limit_degree(std::move(result));
+        };
+
+        std::shared_ptr<std::vector<TemporalSplatRow>> motion;
+        std::shared_ptr<TemporalPlaybackTimeline> playback;
+        size_t motion_capacity = 0;
+        if (temporal != splats.end()) {
+            motion = std::make_shared<std::vector<TemporalSplatRow>>();
+            const auto timed = std::ranges::find_if(splats, [](const auto& entry) { return entry.first->playback_timeline != nullptr; });
+            if (timed != splats.end()) {
+                const auto& source = *timed->first->playback_timeline;
+                playback = std::make_shared<TemporalPlaybackTimeline>();
+                playback->fps = source.fps;
+                playback->frames = source.frames;
+                playback->opacity_cutoff = source.opacity_cutoff;
+            }
+        }
+        const auto append_playback = [&](const SplatData& piece, const size_t row_offset) {
+            if (!motion)
+                return;
+            TemporalSplatRow still{};
+            still[temporal_row::motion_tag] = 1.0;
+            if (piece.temporal_rows) {
+                // Materialize the static prefix only when the first animated row survives.
+                if (motion->empty()) {
+                    motion->reserve(motion_capacity);
+                    motion->resize(row_offset, still);
+                }
+                motion->insert(motion->end(), piece.temporal_rows->begin(), piece.temporal_rows->end());
+            } else if (!motion->empty()) {
+                motion->insert(motion->end(), piece.size(), still);
+            }
+            if (!playback)
+                return;
+            if (const auto& source = piece.playback_timeline) {
+                const int offset = static_cast<int>(playback->clips.size());
+                playback->clips.insert(playback->clips.end(), source->clips.begin(), source->clips.end());
+                for (const auto& group : source->groups)
+                    playback->groups.push_back({group.rows, group.clip < 0 ? -1 : group.clip + offset});
+            } else {
+                playback->groups.push_back({piece.size(), -1});
+            }
+        };
+        const auto finish_merge = [&](std::unique_ptr<SplatData> result) {
+            if (result) {
+                result->set_antialiased(merged_antialiased);
+            }
+            if (motion && !motion->empty()) {
+                result->temporal_rows = std::move(motion);
+                result->temporal_time_range = temporal->first->temporal_time_range;
+                if (playback && !playback->clips.empty())
+                    result->playback_timeline = std::move(playback);
+            }
             return limit_degree(std::move(result));
         };
 
@@ -5665,6 +6057,7 @@ namespace lfs::core {
                         (src->shN_value_quantized() && src->shN_value_bounds().is_valid())
                             ? src->shN_value_bounds()
                             : lfs::core::Tensor{});
+                    result->set_antialiased(src->is_antialiased());
                     if (src->lod_tree) {
                         result->lod_tree =
                             std::make_unique<lfs::core::SplatLodTree>(
@@ -5687,6 +6080,9 @@ namespace lfs::core {
                 const size_t visible = model->has_deleted_mask()
                                            ? static_cast<size_t>(model->visible_count())
                                            : static_cast<size_t>(model->size());
+                if (visible > 0) {
+                    record_antialiased(model->is_antialiased());
+                }
                 total_visible += visible;
                 total_scale += model->get_scene_scale();
                 max_active_sh_identity = std::max(max_active_sh_identity, std::min(model->get_active_sh_degree(), storage_degree(*model)));
@@ -5698,6 +6094,8 @@ namespace lfs::core {
             if (total_visible == 0) {
                 return nullptr;
             }
+            if (motion)
+                motion_capacity = total_visible;
 
             const auto dst_layout_rest = sh_rest_coefficients_for_degree(max_storage_sh);
             lfs::core::Tensor means = lfs::core::Tensor::empty({total_visible, 3}, device);
@@ -5718,6 +6116,7 @@ namespace lfs::core {
                 if (!piece || piece->size() == 0) {
                     continue;
                 }
+                append_playback(*piece, offset);
                 const size_t visible = static_cast<size_t>(piece->size());
 
                 means.slice(0, offset, offset + visible).copy_from(piece->means_raw());
@@ -5746,7 +6145,7 @@ namespace lfs::core {
                 total_scale / static_cast<float>(splats.size()),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(max_active_sh_identity);
-            return limit_degree(std::move(result));
+            return finish_merge(std::move(result));
         }
 
         const int shN_coeffs = static_cast<int>(sh_rest_coefficients_for_degree(max_sh));
@@ -5768,6 +6167,13 @@ namespace lfs::core {
 
         float total_scale = 0.0f;
         size_t total_count = 0;
+        if (motion) {
+            size_t total_rows = 0;
+            for (const auto& [model, _] : splats) {
+                total_rows += model->has_deleted_mask() ? model->visible_count() : model->size();
+            }
+            motion_capacity = total_rows;
+        }
 
         for (const auto& [model, world_transform] : splats) {
             auto transformed = clone_filtered_swizzled(*model);
@@ -5775,6 +6181,7 @@ namespace lfs::core {
                 total_scale += model->get_scene_scale();
                 continue;
             }
+            record_antialiased(transformed->is_antialiased());
 
             try {
                 lfs::core::transform(*transformed, world_transform);
@@ -5782,6 +6189,8 @@ namespace lfs::core {
                 LOG_ERROR("Failed to transform splat data while merging scene nodes: {}", e.what());
                 return nullptr;
             }
+
+            append_playback(*transformed, total_count);
 
             means_list.push_back(transformed->means_raw().clone());
             sh0_list.push_back(transformed->sh0_raw().clone());
@@ -5844,10 +6253,15 @@ namespace lfs::core {
             lfs::core::SplatData::ShNLayout::Swizzled);
         result->set_active_sh_degree(max_active_sh);
 
-        return limit_degree(std::move(result));
+        return finish_merge(std::move(result));
     }
 
     bool Scene::reparent(const NodeId node_id, const NodeId new_parent) {
+        return reparent(node_id, new_parent, ReparentLockPolicy::Respect);
+    }
+
+    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy, const size_t index,
+                         const std::optional<glm::mat4> replacement_local_transform) {
         if (hasExternalPreview(node_id))
             return false;
         if (const auto* parent = getNodeById(new_parent); parent && parent->isExternalPreview())
@@ -5855,7 +6269,7 @@ namespace lfs::core {
         auto* node = getNodeById(node_id);
         if (!node)
             return false;
-        if (static_cast<bool>(node->locked)) {
+        if (lock_policy == ReparentLockPolicy::Respect && static_cast<bool>(node->locked)) {
             LOG_WARN("Cannot reparent '{}': node is locked", node->name);
             return false;
         }
@@ -5884,14 +6298,25 @@ namespace lfs::core {
         if (node->parent_id == new_parent)
             return false;
 
-        const glm::mat4 old_world = getWorldTransform(node_id);
-        const glm::mat4 new_parent_world =
-            new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
-        const auto new_local = finiteLocalTransform(new_parent_world, old_world);
+        auto new_local = lock_policy == ReparentLockPolicy::PreserveForReplacement
+                             ? replacement_local_transform
+                             : std::nullopt;
+        if (!new_local) {
+            const glm::mat4 new_parent_world =
+                new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
+            new_local = finiteLocalTransform(new_parent_world, getWorldTransform(node_id));
+        }
         if (!new_local) {
             LOG_WARN("Cannot reparent '{}': destination transform cannot preserve a finite world transform",
                      node->name);
             return false;
+        }
+
+        // Grow the destination list before changing the current parent.
+        if (auto* parent = getNodeById(new_parent)) {
+            auto& destination = parent->children;
+            const auto position = std::min(index, destination.size());
+            destination.insert(destination.begin() + static_cast<ptrdiff_t>(position), node_id);
         }
 
         if (node->parent_id != NULL_NODE) {
@@ -5902,11 +6327,6 @@ namespace lfs::core {
         }
 
         node->parent_id = new_parent;
-        if (new_parent != NULL_NODE) {
-            if (auto* p = getNodeById(new_parent)) {
-                p->children.push_back(node_id);
-            }
-        }
 
         // Keep the node visually in place: re-express its world pose in the new parent's frame.
         node->local_transform.set(*new_local, false);
@@ -6365,19 +6785,37 @@ namespace lfs::core {
 
         const auto* point_cloud = effectivePointCloud(*node);
         if (point_cloud && point_cloud->size() > 0) {
-            auto means_cpu = point_cloud->means.cpu();
-            auto acc = means_cpu.accessor<float, 2>();
-            glm::vec3 pc_min(std::numeric_limits<float>::max());
-            glm::vec3 pc_max(std::numeric_limits<float>::lowest());
-            for (int64_t i = 0; i < point_cloud->size(); ++i) {
-                pc_min.x = std::min(pc_min.x, acc(i, 0));
-                pc_min.y = std::min(pc_min.y, acc(i, 1));
-                pc_min.z = std::min(pc_min.z, acc(i, 2));
-                pc_max.x = std::max(pc_max.x, acc(i, 0));
-                pc_max.y = std::max(pc_max.y, acc(i, 1));
-                pc_max.z = std::max(pc_max.z, acc(i, 2));
+            const auto generation = bounds_generation_.load(std::memory_order_acquire);
+            const auto* const pc_ptr = point_cloud;
+            const void* const means_ptr =
+                point_cloud->means.is_valid() ? point_cloud->means.data_ptr() : nullptr;
+            const auto count = static_cast<size_t>(point_cloud->size());
+            const auto pc_rev = point_cloud->render_cache_revision;
+            if (pc_rev != 0) {
+                std::lock_guard lock(node->model_bounds_mutex_);
+                auto& cached = node->point_cloud_bounds_cache_;
+                if (!cached.valid || cached.point_cloud != pc_ptr ||
+                    cached.means != means_ptr || cached.count != count ||
+                    cached.content_generation != generation || cached.revision != pc_rev) {
+                    cached.valid = false;
+                    cached.has_bounds =
+                        lfs::core::compute_bounds(*point_cloud, cached.min, cached.max, 0.0f, false);
+                    cached.point_cloud = pc_ptr;
+                    cached.means = means_ptr;
+                    cached.count = count;
+                    cached.content_generation = generation;
+                    cached.revision = pc_rev;
+                    cached.valid = true;
+                }
+                if (cached.has_bounds) {
+                    expand_bounds(cached.min, cached.max);
+                }
+            } else {
+                glm::vec3 pc_min(0.0f), pc_max(0.0f);
+                if (lfs::core::compute_bounds(*point_cloud, pc_min, pc_max, 0.0f, false)) {
+                    expand_bounds(pc_min, pc_max);
+                }
             }
-            expand_bounds(pc_min, pc_max);
         }
 
         const auto* mesh = effectiveMesh(*node);
@@ -6445,23 +6883,20 @@ namespace lfs::core {
         return glm::vec3(0.0f);
     }
 
-    NodeId Scene::getCropBoxForSplat(const NodeId splat_id) const {
-        if (splat_id == NULL_NODE) {
+    NodeId Scene::getCropForRole(const NodeId owner_id, const CropRole role, const NodeType type) const {
+        const auto* owner = getNodeById(owner_id);
+        if (!owner)
             return NULL_NODE;
-        }
-
-        const auto* splat = getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROPBOX) {
-                return child_id;
-            }
+        for (const NodeId id : owner->children) {
+            const auto* child = getNodeById(id);
+            if (child && child->type == type && child->cropRole() == role)
+                return id;
         }
         return NULL_NODE;
+    }
+
+    NodeId Scene::getCropBoxForSplat(const NodeId splat_id) const {
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::CROPBOX);
     }
 
     NodeId Scene::getOrCreateCropBoxForSplat(const NodeId splat_id) {
@@ -6500,7 +6935,10 @@ namespace lfs::core {
         if (!node || node->type != NodeType::CROPBOX || !node->cropbox) {
             return;
         }
+        // The role is the volume's identity; data updates never change it.
+        const CropRole role = node->cropbox->role;
         *node->cropbox = data;
+        node->cropbox->role = role;
     }
 
     std::vector<Scene::RenderableCropBox> Scene::getRenderableCropBoxes() const {
@@ -6532,22 +6970,7 @@ namespace lfs::core {
     }
 
     NodeId Scene::getEllipsoidForSplat(const NodeId splat_id) const {
-        if (splat_id == NULL_NODE) {
-            return NULL_NODE;
-        }
-
-        const auto* splat = getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::ELLIPSOID) {
-                return child_id;
-            }
-        }
-        return NULL_NODE;
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::ELLIPSOID);
     }
 
     EllipsoidData* Scene::getEllipsoidData(const NodeId ellipsoid_id) {
@@ -6571,7 +6994,10 @@ namespace lfs::core {
         if (!node || node->type != NodeType::ELLIPSOID || !node->ellipsoid) {
             return;
         }
+        // The role is the volume's identity; data updates never change it.
+        const CropRole role = node->ellipsoid->role;
         *node->ellipsoid = data;
+        node->ellipsoid->role = role;
     }
 
     std::vector<Scene::RenderableEllipsoid> Scene::getRenderableEllipsoids() const {
@@ -6603,18 +7029,7 @@ namespace lfs::core {
     }
 
     NodeId Scene::getCropPolygonForSplat(const NodeId splat_id) const {
-        const auto* splat = splat_id == NULL_NODE ? nullptr : getNodeById(splat_id);
-        if (!splat) {
-            return NULL_NODE;
-        }
-
-        for (const NodeId child_id : splat->children) {
-            const auto* child = getNodeById(child_id);
-            if (child && child->type == NodeType::CROP_POLYGON) {
-                return child_id;
-            }
-        }
-        return NULL_NODE;
+        return getCropForRole(splat_id, CropRole::Primary, NodeType::CROP_POLYGON);
     }
 
     CropPolygonData* Scene::getCropPolygonData(const NodeId polygon_id) {
@@ -6642,7 +7057,9 @@ namespace lfs::core {
             LOG_WARN("Rejected invalid crop polygon data for '{}'", node->name);
             return false;
         }
+        const CropRole role = node->crop_polygon->role;
         *node->crop_polygon = data;
+        node->crop_polygon->role = role;
         return true;
     }
 
@@ -6671,9 +7088,9 @@ namespace lfs::core {
         return result;
     }
 
-    bool Scene::hasTrainingData() const {
+    bool Scene::hasTrainingData(bool include_temporal) const {
         for (const auto& node : nodes_) {
-            if (node->type == NodeType::CAMERA && node->camera) {
+            if (node->type == NodeType::CAMERA && node->camera && (include_temporal || !node->camera->capture_seconds())) {
                 return true;
             }
         }
@@ -6798,14 +7215,16 @@ namespace lfs::core {
         LOG_INFO("Created training model node '{}' from checkpoint", name);
     }
 
-    void Scene::syncTrainingModelTopology(const size_t gaussian_count) {
+    void Scene::syncTrainingModelTopology(const size_t gaussian_count, const bool notify_viewport) {
         if (auto* const node = getNodeByUuid(training_model_uuid_)) {
             node->gaussian_count.store(gaussian_count, std::memory_order_release);
         }
 
         // Densification/pruning changes invalidate cached merged-model state and
         // per-gaussian transform indices derived from the previous topology.
-        invalidateCache();
+        // Live training step refines pass notify_viewport=false so viewport refresh
+        // stays on its scheduled training preview cadence instead of firing on every refine.
+        invalidateCache(notify_viewport);
     }
 
     lfs::core::SplatData* Scene::getTrainingModel() {
@@ -6997,6 +7416,10 @@ namespace lfs::core {
         return result;
     }
 
+    bool Scene::contributesTrainingImage(const SceneNode& node, const bool training_enabled) noexcept {
+        return node.type == NodeType::CAMERA && node.camera && training_enabled && node.camera->has_image();
+    }
+
     size_t Scene::rebaseCameraAssetPaths(const std::filesystem::path& old_root,
                                          const std::filesystem::path& new_root) {
         size_t touched = 0;
@@ -7005,16 +7428,31 @@ namespace lfs::core {
                 continue;
             }
             node->camera->rebase_asset_paths(old_root, new_root);
-            node->image_path = lfs::core::path_to_utf8(node->camera->image_path());
-            node->mask_path = lfs::core::path_to_utf8(node->camera->mask_path());
-            node->depth_path = lfs::core::path_to_utf8(node->camera->depth_path());
+            syncCameraNodeAssetPaths(*node);
             ++touched;
         }
         return touched;
     }
 
+    size_t Scene::syncCameraAssetPaths(const bool emit_mask_mutation, const bool transient) {
+        size_t updated = 0;
+        for (const auto& node : nodes_) {
+            if (node->type != NodeType::CAMERA || !node->camera) {
+                continue;
+            }
+            if (syncCameraNodeAssetPaths(*node)) {
+                ++updated;
+            }
+        }
+        if (updated > 0 && emit_mask_mutation) {
+            notifyMutation(MutationType::CAMERA_MASK_CHANGED, transient);
+        }
+        return updated;
+    }
+
     std::vector<std::string> Scene::revalidateCameraImagePresence() {
         std::vector<std::string> missing;
+        bool availability_changed = false;
         for (const auto& node : nodes_) {
             if (node->type != NodeType::CAMERA || !node->camera) {
                 continue;
@@ -7026,14 +7464,47 @@ namespace lfs::core {
             }
             std::error_code exists_error;
             const bool exists = lfs::core::native_fs::is_regular_file(image_path, exists_error);
-            camera.set_has_image(exists);
+            if (camera.has_image() != exists) {
+                camera.set_has_image(exists);
+                availability_changed = true;
+            }
             if (!exists) {
                 missing.push_back(camera.image_name().empty()
                                       ? path_to_utf8(image_path.filename())
                                       : camera.image_name());
             }
         }
+        if (availability_changed) {
+            ++camera_training_generation_;
+            notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        }
         return missing;
+    }
+
+    bool Scene::setCameraImageAvailable(const NodeId camera_id, const bool available) {
+        auto* const node = getNodeById(camera_id);
+        if (!node || node->type != NodeType::CAMERA || !node->camera ||
+            node->camera->has_image() == available) {
+            return false;
+        }
+        node->camera->set_has_image(available);
+        ++camera_training_generation_;
+        notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        return true;
+    }
+
+    void Scene::setCameraImageSource(const NodeId camera_id, std::filesystem::path image_path) {
+        auto* const node = getNodeById(camera_id);
+        if (!node || node->type != NodeType::CAMERA || !node->camera)
+            return;
+        const bool available = !image_path.empty();
+        const bool availability_changed = node->camera->has_image() != available;
+        node->image_path = path_to_utf8(image_path);
+        node->camera->set_image_source(std::move(image_path), available);
+        if (availability_changed) {
+            ++camera_training_generation_;
+            notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        }
     }
 
     size_t Scene::getActiveCameraCount() const {
@@ -7046,20 +7517,139 @@ namespace lfs::core {
         return count;
     }
 
-    Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id) const {
+    namespace {
+        struct CameraLensViewSignature {
+            CameraModelType model = CameraModelType::PINHOLE;
+            int width = 0;
+            int height = 0;
+            float fx = 0.0f;
+            float fy = 0.0f;
+            float cx = 0.0f;
+            float cy = 0.0f;
+            std::vector<float> radial;
+            std::vector<float> tangential;
+            bool operator==(const CameraLensViewSignature&) const = default;
+        };
+
+        [[nodiscard]] size_t cachedCameraViewCount(
+            const Camera& cam,
+            const bool undistort,
+            std::vector<std::pair<CameraLensViewSignature, size_t>>& lens_cache) {
+            if (!undistort)
+                return 1;
+            const auto model = cam.camera_model_type();
+            if (model == CameraModelType::EQUIRECTANGULAR)
+                return static_cast<size_t>(kPanoramaViewCount);
+            if (model != CameraModelType::FISHEYE && model != CameraModelType::THIN_PRISM_FISHEYE)
+                return 1;
+            auto copy_vec = [](const Tensor& t) {
+                if (!t.is_valid() || t.numel() == 0)
+                    return std::vector<float>{};
+                const auto host = t.cpu().contiguous();
+                return std::vector<float>(host.ptr<float>(), host.ptr<float>() + host.numel());
+            };
+            CameraLensViewSignature sig{};
+            if (cam.is_undistort_precomputed()) {
+                const auto& p = cam.undistort_params();
+                sig.model = p.model_type;
+                sig.width = p.src_width;
+                sig.height = p.src_height;
+                sig.fx = p.src_fx;
+                sig.fy = p.src_fy;
+                sig.cx = p.src_cx;
+                sig.cy = p.src_cy;
+                sig.radial.assign(p.distortion, p.distortion + std::min(p.num_distortion, 12));
+            } else {
+                sig.model = model;
+                sig.width = cam.camera_width();
+                sig.height = cam.camera_height();
+                sig.fx = cam.focal_x();
+                sig.fy = cam.focal_y();
+                sig.cx = cam.center_x();
+                sig.cy = cam.center_y();
+                sig.radial = copy_vec(cam.radial_distortion());
+                sig.tangential = copy_vec(cam.tangential_distortion());
+            }
+            for (const auto& [cached_sig, cached_views] : lens_cache) {
+                if (cached_sig == sig)
+                    return cached_views;
+            }
+            const size_t view_count = count_camera_views(cam);
+            lens_cache.emplace_back(std::move(sig), view_count);
+            return view_count;
+        }
+    } // namespace
+
+    namespace {
+        std::unordered_map<NodeId, bool> camera_training_overrides(
+            const std::span<const Scene::CameraTrainingFlag> overrides) {
+            std::unordered_map<NodeId, bool> result;
+            result.reserve(overrides.size());
+            for (const auto& override : overrides)
+                result.insert_or_assign(override.camera_id, override.enabled);
+            return result;
+        }
+
+        bool prospective_training_enabled(const SceneNode& node,
+                                          const std::unordered_map<NodeId, bool>& overrides) {
+            const auto it = overrides.find(node.id);
+            return it == overrides.end() ? node.training_enabled : it->second;
+        }
+    } // namespace
+
+    size_t Scene::getActiveTrainingViewCount(const bool undistort) const {
+        return getProspectiveTrainingViewCount(undistort, {});
+    }
+
+    size_t Scene::getProspectiveTrainingViewCount(
+        const bool undistort, const std::span<const CameraTrainingFlag> overrides) const {
+        const auto mask = camera_training_overrides(overrides);
+        std::vector<std::pair<CameraLensViewSignature, size_t>> lens_cache;
+        size_t total_views = 0;
+        for (const auto& node : nodes_) {
+            if (!contributesTrainingImage(*node, prospective_training_enabled(*node, mask))) {
+                continue;
+            }
+            total_views += cachedCameraViewCount(*node->camera, undistort, lens_cache);
+        }
+        return total_views;
+    }
+
+    lfs::Result<std::unordered_set<double>>
+    Scene::getProspectiveTrainingCaptureTimes(
+        const std::span<const CameraTrainingFlag> overrides) const {
+        const auto mask = camera_training_overrides(overrides);
+        std::unordered_set<double> times;
+        for (const auto& node : nodes_) {
+            if (!contributesTrainingImage(*node, prospective_training_enabled(*node, mask)))
+                continue;
+            const auto seconds = temporalObservationTime(node->camera.get());
+            if (!seconds)
+                return seconds.error();
+            times.insert(*seconds);
+        }
+        return times;
+    }
+
+    Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id, const bool undistort) const {
         const SceneNode* const group = getNodeById(camera_group_id);
         if (!group || group->type != NodeType::CAMERA_GROUP)
             return {};
 
+        std::vector<std::pair<CameraLensViewSignature, size_t>> lens_cache;
         CameraTrainingCounts counts;
         for (const NodeId child_id : group->children) {
             const SceneNode* const child = getNodeById(child_id);
             if (!child || child->type != NodeType::CAMERA || !child->camera)
                 continue;
 
+            const size_t views = cachedCameraViewCount(*child->camera, undistort, lens_cache);
             ++counts.total;
-            if (child->training_enabled)
+            counts.total_views += views;
+            if (child->training_enabled) {
                 ++counts.enabled;
+                counts.enabled_views += views;
+            }
         }
         return counts;
     }
@@ -7072,15 +7662,32 @@ namespace lfs::core {
     }
 
     void Scene::setCameraTrainingEnabled(const NodeId id, const bool enabled) {
-        auto* node = getNodeById(id);
-        if (node && node->isExternalPreview())
-            return;
-        if (node && node->type == NodeType::CAMERA && node->training_enabled != enabled) {
-            node->training_enabled = enabled;
-            if (!restore_staging_)
-                pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
-            notifyMutation(MutationType::VISIBILITY_CHANGED);
+        const auto flags = getCameraTrainingToggleFlags(id, enabled);
+        if (!flags.empty())
+            static_cast<void>(setCameraTrainingFlags(flags));
+    }
+
+    std::vector<Scene::CameraTrainingFlag>
+    Scene::getCameraTrainingToggleFlags(const NodeId camera_id, const bool enabled) const {
+        const auto* const camera = getNodeById(camera_id);
+        if (!camera || camera->type != NodeType::CAMERA || camera->isExternalPreview())
+            return {};
+        const auto* const group = getNodeById(camera->parent_id);
+        const auto* const dataset = group ? getNodeById(group->parent_id) : nullptr;
+        if (!camera->camera || !camera->camera->capture_seconds() || !group ||
+            group->type != NodeType::CAMERA_GROUP || !dataset ||
+            dataset->type != NodeType::DATASET) {
+            return {{.camera_id = camera_id, .enabled = enabled}};
         }
+
+        std::vector<CameraTrainingFlag> flags;
+        flags.reserve(group->children.size());
+        for (const auto child_id : group->children) {
+            const auto* const child = getNodeById(child_id);
+            if (child && child->type == NodeType::CAMERA)
+                flags.push_back({.camera_id = child_id, .enabled = enabled});
+        }
+        return flags;
     }
 
     bool Scene::setCameraTrainingSelection(const std::unordered_set<NodeId>& enabled_camera_ids) {
@@ -7097,6 +7704,7 @@ namespace lfs::core {
         }
         if (!changed)
             return false;
+        ++camera_training_generation_;
         if (!restore_staging_)
             pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
         notifyMutation(MutationType::VISIBILITY_CHANGED);
@@ -7118,6 +7726,45 @@ namespace lfs::core {
         }
         if (!changed)
             return false;
+        ++camera_training_generation_;
+        if (!restore_staging_)
+            pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
+        notifyMutation(MutationType::VISIBILITY_CHANGED);
+        return true;
+    }
+
+    std::expected<void, Scene::CameraTrainingMaskError>
+    Scene::validateCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) const {
+        std::unordered_set<NodeId> seen;
+        seen.reserve(flags.size());
+        for (const auto& flag : flags) {
+            if (!seen.insert(flag.camera_id).second)
+                return std::unexpected(CameraTrainingMaskError::DuplicateCamera);
+            const auto* const node = getNodeById(flag.camera_id);
+            if (!node || node->type != NodeType::CAMERA)
+                return std::unexpected(CameraTrainingMaskError::InvalidCamera);
+            if (node->isExternalPreview())
+                return std::unexpected(CameraTrainingMaskError::ExternalPreview);
+        }
+        return {};
+    }
+
+    std::expected<bool, Scene::CameraTrainingMaskError>
+    Scene::setCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) {
+        if (auto valid = validateCameraTrainingFlags(flags); !valid)
+            return std::unexpected(valid.error());
+
+        bool changed = false;
+        for (const auto& flag : flags) {
+            auto* const node = getNodeById(flag.camera_id);
+            if (node->training_enabled == flag.enabled)
+                continue;
+            node->training_enabled = flag.enabled;
+            changed = true;
+        }
+        if (!changed)
+            return false;
+        ++camera_training_generation_;
         if (!restore_staging_)
             pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
         notifyMutation(MutationType::VISIBILITY_CHANGED);

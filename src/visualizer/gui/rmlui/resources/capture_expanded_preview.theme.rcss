@@ -1,0 +1,11 @@
+.capture-expanded-media { background-color: @{background}; }
+.capture-expanded-lens-badge { color: @{text}; background-color: @{alpha(surface,0.78)}; border-color: @{border}; }
+.capture-expanded-toolbar button.active { background-color: @{alpha(primary,0.35)}; border-color: @{primary}; }
+
+.capture-brush-cursor { border-color: @{primary}; }
+.capture-brush-cursor.is-erasing { border-color: @{error}; }
+
+.capture-mask-tools .btn.is-selected { color: @{text}; background-color: @{blend(surface,primary,button.tint_active)}; border-color: @{primary}; }
+.capture-mask-status { color: @{text_dim}; }
+.capture-mask-spinner > progress, .capture-mask-spinner > progress fill { image-color: @{primary}; background-color: transparent; border-width: 0; decorator: none; }
+.capture-expanded-body .capture-mask-tools > div { border-right-color: @{border}; }

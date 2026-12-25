@@ -131,6 +131,33 @@ def test_remount_populates_the_new_filmstrip_model_without_navigation(panel_modu
     panel._metadata.close()
 
 
+def test_thumbnails_mark_frames_that_have_a_mask(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=3)
+    panel._mask_paths = [module.Path("mask_0.png"), None, module.Path("mask_2.png")]
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [True, False, True]
+    assert not any(row["mask_inverted"] for row in records[-1])
+
+    panel._mask_paths[1] = module.Path("mask_1.png")  # e.g. a mask applied from the editor
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [True, True, True]
+
+    panel._mask_inverted = True
+    panel._update_filmstrip(doc, True)
+    assert all(row["mask_inverted"] for row in records[-1])
+    panel._metadata.close()
+
+
+def test_thumbnails_without_mask_paths_show_no_mask(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=2)
+    panel._mask_paths = []
+    panel._update_filmstrip(doc, True)
+    assert [row["has_mask"] for row in records[-1]] == [False, False]
+    panel._metadata.close()
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.5, 2.0])
 def test_navigation_retries_clamped_scroll_after_layout(panel_modules, monkeypatch, scale):
     module, _ = panel_modules
@@ -624,3 +651,162 @@ def test_fit_percentage_follows_the_final_viewport_after_chrome_reflows(panel_mo
     panel._update_filmstrip = lambda *args: None
     assert panel.on_update(doc)
     assert expected in zoom.text
+
+
+def test_thumbnail_rows_keep_their_size_by_default_and_grow_with_the_filmstrip():
+    from lfs_plugins.preview_geometry import (FILMSTRIP_MAX_WIDTH_DP, FILMSTRIP_WIDTH_DP, THUMB_ROW_DP,
+                                              clamp_filmstrip_width, thumbnail_row_dp)
+    assert thumbnail_row_dp(FILMSTRIP_WIDTH_DP) == THUMB_ROW_DP
+    assert thumbnail_row_dp(FILMSTRIP_WIDTH_DP + 83) == 2 * THUMB_ROW_DP - 10
+    assert clamp_filmstrip_width(10) == FILMSTRIP_WIDTH_DP, "the default width is the minimum"
+    assert clamp_filmstrip_width(10000) == FILMSTRIP_MAX_WIDTH_DP
+    assert thumbnail_row_dp(10) == THUMB_ROW_DP
+
+
+@pytest.mark.parametrize("scale", [1.0, 2.0])
+def test_dragging_the_filmstrip_edge_resizes_rows_and_keeps_selection_visible(panel_modules, monkeypatch, scale):
+    module, _ = panel_modules
+    monkeypatch.setattr(module.lf.ui, "get_ui_scale", lambda: scale)
+    panel, film, doc, records = browsing_panel(module)
+    panel._current_index = 5000
+    panel._update_filmstrip(doc, True)
+    panel._update_filmstrip(doc, True)
+    assert film.scroll_top <= 5000 * 64 * scale < film.scroll_top + film.client_height
+
+    panel._on_filmstrip_resize_start(event(film, mouse_x=100))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100 + 83 * scale))
+    panel._on_filmstrip_resize_end(event(film))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=900))  # released: no more resizing
+    assert panel._filmstrip_width == 96 + 83
+    row = panel._thumb_row_dp()
+    assert row == 118
+    panel._update_filmstrip(doc, True)
+    panel._update_filmstrip(doc, True)
+    assert 5000 in [r["index"] for r in records[-1]]
+    assert film.scroll_top <= 5000 * row * scale < film.scroll_top + film.client_height
+    assert panel._filmstrip_bottom_spacer == (10000 - (records[-1][-1]["index"] + 1)) * row
+    panel._metadata.close()
+
+
+def test_filmstrip_width_is_clamped_reset_by_double_click_and_restored_with_the_view(panel_modules):
+    module, _ = panel_modules
+    panel, film, doc, records = browsing_panel(module, count=3)
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=-500))
+    assert panel._filmstrip_width == 96
+    panel._on_filmstrip_resize_move(event(film, mouse_x=5000))
+    assert panel._filmstrip_width == 320
+    panel._on_filmstrip_resize_end(event(film))
+
+    saved = panel.capture_chrome()
+    assert saved["filmstrip_width"] == 320
+    panel._on_filmstrip_resize_reset(event(film))
+    assert panel._filmstrip_width == 96
+    panel.apply_chrome(saved)
+    assert panel._filmstrip_width == 320
+    panel.apply_chrome({})
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+def test_wide_thumbnails_are_decoded_larger(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, records = browsing_panel(module, count=2)
+    panel._update_filmstrip(doc, True)
+    assert "thumb=256&" in records[-1][0]["decorator"]
+    panel._set_filmstrip_width(320)
+    panel._update_filmstrip(doc, True)
+    assert "thumb=512&" in records[-1][0]["decorator"]
+    panel._metadata.close()
+
+
+def test_resize_handle_hides_with_the_filmstrip(panel_modules):
+    module, _ = panel_modules
+    panel, _, doc, _ = browsing_panel(module, count=2)
+    handle = Element()
+    doc._elements["filmstrip-resize"] = handle
+    panel._update_filmstrip(doc, True)
+    assert handle.attributes["class"] == ""
+    panel._show_filmstrip = False
+    panel._update_filmstrip(doc, True)
+    assert handle.attributes["class"] == "hidden"
+    panel._metadata.close()
+
+
+def _recording_handle(panel):
+    dirtied = []
+    records = []
+    panel._handle = SimpleNamespace(update_record_list=lambda _, rows: records.append(rows),
+                                    dirty=dirtied.append, dirty_all=lambda: None)
+    return dirtied, records
+
+
+def test_restoring_the_view_on_a_mounted_panel_updates_the_filmstrip_size(panel_modules):
+    module, _ = panel_modules
+    panel, _, _, _ = browsing_panel(module, count=3)
+    dirtied, _ = _recording_handle(panel)
+    panel.apply_chrome({"filmstrip_width": 200.0})
+    assert panel._filmstrip_width == 200
+    assert {"filmstrip_width", "thumb_row_height", "thumb_item_height"} <= set(dirtied)
+
+    dirtied.clear()
+    panel.apply_chrome({})  # back to the default width
+    assert panel._filmstrip_width == 96
+    assert {"filmstrip_width", "thumb_row_height", "thumb_item_height"} <= set(dirtied)
+    panel._metadata.close()
+
+
+@pytest.mark.parametrize("width", [float("nan"), float("inf"), float("-inf"), True, "200"])
+def test_restoring_an_invalid_filmstrip_width_keeps_the_default(panel_modules, width):
+    module, _ = panel_modules
+    panel = module.ImagePreviewPanel()
+    panel.apply_chrome({"filmstrip_width": width})
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+@pytest.mark.parametrize("button", [1, 2])
+def test_only_the_left_button_drags_the_filmstrip_edge(panel_modules, button):
+    module, _ = panel_modules
+    panel, film, _, _ = browsing_panel(module, count=3)
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=button))
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100))
+    assert panel._filmstrip_resize is None
+    assert panel._filmstrip_width == 96
+    panel._metadata.close()
+
+
+def test_releasing_outside_the_window_ends_the_drag_and_hand_cursor_waits(panel_modules, monkeypatch):
+    module, _ = panel_modules
+    held = {"left": True}
+    cursor = []
+    monkeypatch.setattr(module.lf.ui, "is_mouse_button_down", lambda _button=0: held["left"], raising=False)
+    monkeypatch.setattr(module.lf.ui, "set_mouse_cursor_hand", lambda: cursor.append("hand"), raising=False)
+    panel, film, doc, _ = browsing_panel(module, count=3)
+    panel._fit_to_window = False
+    panel._hover_image = True
+    for name in ("_service_sample", "_service_metadata", "_service_sam", "_update_filmstrip",
+                 "_get_training_params", "_refresh_ui"):
+        monkeypatch.setattr(panel, name, lambda *args: (0, 0, 0, False))
+
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=0))
+    panel.on_update(doc)
+    assert panel._filmstrip_resize is not None, "still dragging while the button is held"
+    assert not cursor, "no hand cursor while the filmstrip edge is dragged over the image"
+
+    held["left"] = False  # released outside the window: the document never sees mouseup
+    panel.on_update(doc)
+    assert panel._filmstrip_resize is None
+    panel._on_filmstrip_resize_move(event(film, mouse_x=100))
+    assert panel._filmstrip_width == 96
+    assert cursor == ["hand"]
+    panel._metadata.close()
+
+
+def test_unmount_ends_a_filmstrip_drag(panel_modules):
+    module, _ = panel_modules
+    panel, film, doc, _ = browsing_panel(module, count=3)
+    doc.remove_data_model = lambda _name: None
+    panel._on_filmstrip_resize_start(event(film, mouse_x=0, button=0))
+    panel.on_unmount(doc)
+    assert panel._filmstrip_resize is None

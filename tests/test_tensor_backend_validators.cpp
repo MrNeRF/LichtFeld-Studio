@@ -5,6 +5,7 @@
 #include "core/tensor/backend/cuda/runtime/cuda_stream_context.hpp"
 #include "core/tensor/backend/vulkan/vk_context.hpp"
 #include "core/tensor_backend.hpp"
+#include "core/tensor_cuda_interop.hpp"
 #include "cuda_backend_test.hpp"
 
 #include <cuda_runtime.h>
@@ -204,6 +205,7 @@ namespace {
             // Eight eager adds and one readback stay within a couple of submits.
             EXPECT_LE(internal::vulkan_completed_timeline_for_testing() - completed_before, 3u);
         }
+        lfs::core::release_cuda_stream(stream);
         ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
     }
 

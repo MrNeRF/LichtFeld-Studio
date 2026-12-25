@@ -8,6 +8,7 @@
 #include "core/export.hpp"
 #include "core/nn/weight_file.hpp"
 #include "io/project_chapters.hpp"
+#include "visualizer/gpu_progress.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +24,8 @@
 
 namespace lfs::core {
     class Scene;
-}
+    class Tensor;
+} // namespace lfs::core
 
 namespace lfs::core::param {
     struct TrainingParameters;
@@ -32,6 +34,7 @@ namespace lfs::core::param {
 namespace lfs::vis {
     class SceneManager;
     class RenderingManager;
+    struct ExportImageRequest;
 
     enum class ProjectSwitchDisposition {
         RequireClean,
@@ -153,6 +156,7 @@ namespace lfs::vis {
         bool auto_save_on_close = false;
         bool embed_dataset_by_default = false;
         bool dataset_external_available = false;
+        bool dataset_embedding_supported = true;
         bool embedded_dataset_complete = false;
         std::uint64_t embedded_dataset_entries = 0;
         std::uint64_t autosave_interval_seconds =
@@ -193,6 +197,21 @@ namespace lfs::vis {
         // platform user-config directory.
         std::optional<std::filesystem::path>
             project_lifecycle_settings_path;
+        struct DeferredStartup {
+            enum class GpuStatus { Pending,
+                                   Ready,
+                                   Failed };
+            std::function<void()> prepare_gpu;
+            std::function<GpuStatus()> gpu_status;
+            // Polled on the UI thread while the GPU is prepared; nullopt when
+            // there is no measurable work (warm cache, native builds).
+            std::function<std::optional<GpuProgress>()> gpu_progress;
+            std::function<void()> cancel_gpu;
+            std::function<void(bool)> on_finished;
+            bool defer_first_training_preview = false;
+            bool block_input_during_gpu_preparation = true;
+        };
+        std::optional<DeferredStartup> deferred_startup;
     };
 
     class PointCloudUpdateManager;
@@ -207,6 +226,7 @@ namespace lfs::vis {
         static std::unique_ptr<Visualizer> create(const ViewerOptions& options = {});
 
         virtual void run() = 0;
+        [[nodiscard]] virtual std::string lastStartupError() const { return {}; }
         virtual void setParameters(const lfs::core::param::TrainingParameters& params) = 0;
         virtual std::expected<void, std::string> loadPLY(const std::filesystem::path& path) = 0;
         virtual std::expected<void, std::string> addSplatFile(const std::filesystem::path& path) = 0;
@@ -220,6 +240,8 @@ namespace lfs::vis {
 
         virtual std::shared_ptr<PointCloudUpdateManager> pointCloudUpdates() { return {}; }
         virtual bool postWork(WorkItem work) = 0;
+        // Viewer-thread capture. An empty result means the composited path is ineligible.
+        virtual std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest&, int) { return {}; }
         // Drain viewer-owned work while an explicit project operation waits
         // for a worker. Normal frames drain this queue from update().
         virtual bool pumpPostedWorkForProjectWrite() { return false; }

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
@@ -12,12 +13,17 @@
 #include "core/scene.hpp"
 #include "core/services.hpp"
 #include "core/splat_data_mirror.hpp"
+#include "core/tensor_image.hpp"
 #include "geometry/bounding_box.hpp"
+#include "io/camera_mask_resolver.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
+#include "io/sidecar_discovery.hpp"
 #include "scene/scene_render_state.hpp"
 #include "scene/selection_state.hpp"
 #include "scene/splat_tile_streamer.hpp"
 #include "selection/selection_service.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -25,10 +31,12 @@
 #include <glm/vec2.hpp>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace lfs::training {
     class PPISP;
@@ -44,6 +52,8 @@ namespace lfs::vis {
         class SceneSnapshot;
         struct CameraMaskAssetSnapshot;
     } // namespace op
+
+    struct PreparedTrainingReset;
 
     class LFS_VIS_API SceneManager {
     public:
@@ -72,6 +82,11 @@ namespace lfs::vis {
         }
 
         [[nodiscard]] bool canClearScene() const;
+        [[nodiscard]] bool hasVisibleTemporalSplats() const;
+        [[nodiscard]] bool hasVisiblePointCloud() const;
+        [[nodiscard]] bool hasVisibleSplatModelForRendering() const;
+        [[nodiscard]] std::string temporalSplatExportError(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
+        [[nodiscard]] bool isTemporalSplatExportBlocked(core::ExportFormat format, std::span<const std::string> node_names, const core::TemporalExportOptions& temporal = {}) const;
         [[nodiscard]] bool canApplyCropToNode(core::NodeId id) const;
 
         bool hasDataset() const {
@@ -84,6 +99,22 @@ namespace lfs::vis {
             std::lock_guard<std::mutex> lock(state_mutex_);
             return dataset_path_;
         }
+
+        struct ColmapExportSource {
+            std::filesystem::path folder;
+            bool from_scene = false;
+            bool binary = true;
+            std::shared_ptr<const core::PointCloud> original_points;
+        };
+
+        [[nodiscard]] std::optional<ColmapExportSource> getColmapExportSource() const;
+        struct ColmapExportSnapshot {
+            std::vector<io::ColmapCameraWriteData> cameras;
+            std::shared_ptr<const core::PointCloud> point_cloud;
+            glm::mat4 point_cloud_transform{1.0f};
+        };
+        [[nodiscard]] ColmapExportSnapshot captureColmapExportSnapshot(
+            std::shared_ptr<const core::PointCloud> original_points = {}) const;
 
         std::filesystem::path getColmapSparsePath() const {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -102,7 +133,7 @@ namespace lfs::vis {
         void setPlyPath(const core::Uuid& uuid, const std::filesystem::path& path);
         void clearPlyPath(core::NodeId id);
         void clearPlyPath(const core::Uuid& uuid);
-        void setDatasetPath(const std::filesystem::path& path);
+        void setDatasetPath(const std::filesystem::path& path, bool colmap_from_scene = false);
 
         // Scene access
         core::Scene& getScene() { return scene_; }
@@ -136,14 +167,14 @@ namespace lfs::vis {
                                                         bool is_visible,
                                                         lfs::io::LoadResult load_result,
                                                         bool replace_scene,
-                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool internal_import = false);
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool internal_import = false, bool defer_mip_sync = false);
         [[nodiscard]] std::string attachLoadedSplatNode(const std::filesystem::path& path,
                                                         const std::string& name_hint,
                                                         bool is_visible,
                                                         lfs::io::LoadResult load_result,
                                                         bool preserve_raw = false,
                                                         core::NodeId parent = core::NULL_NODE,
-                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr);
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool defer_mip_sync = false);
         // A camera that view-dependent tile selection serves, with its actual projection.
         struct TileStreamCamera {
             glm::mat4 view{1.0f};
@@ -179,6 +210,9 @@ namespace lfs::vis {
             import_license_callback_ = std::move(callback);
         }
         std::string addSplatFile(const std::filesystem::path& path, const std::string& name = "", bool is_visible = true);
+        // Adds the skybox an import brought along as a hidden "<scan>_env" node beside its scan.
+        // The scan is already in the scene, so a failure is only logged.
+        void addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment);
         std::string addGeneratedSplatNode(std::unique_ptr<core::SplatData> model,
                                           const std::string& source_name,
                                           const std::string& desired_name,
@@ -196,6 +230,23 @@ namespace lfs::vis {
                                                                         bool keep_children = false);
         using DisabledCameraRemovalResult = lfs::Result<size_t>;
         [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
+        enum class CameraTrainingCommitOutcome : uint8_t {
+            Changed,
+            NoChange,
+        };
+        using CameraTrainingCommitResult = lfs::Result<CameraTrainingCommitOutcome>;
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingEnabledWithHistory(
+            core::NodeId camera_id, bool enabled);
+        [[nodiscard]] CameraTrainingCommitResult setCameraGroupTrainingSelectionWithHistory(
+            core::NodeId camera_group_id,
+            const std::unordered_set<core::NodeId>& enabled_camera_ids);
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingFlagsWithHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags);
+        [[nodiscard]] CameraTrainingCommitResult restoreCameraTrainingFlagsFromHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            const ParameterManager::StepScheduleState* expected_schedule = nullptr,
+            const ParameterManager::StepScheduleState* target_schedule = nullptr,
+            const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);
@@ -225,8 +276,29 @@ namespace lfs::vis {
         [[nodiscard]] const SelectionState& selectionState() const { return selection_; }
         void invalidateNodeSelectionMask();
 
+        // Optional axial clip interval along the camera forward direction so ray picking
+        // matches the frame's configured near/far clip planes.
+        struct RayClipBounds {
+            glm::vec3 camera_position{0.0f};
+            glm::vec3 camera_forward{0.0f, 0.0f, -1.0f};
+            float near_clip = -std::numeric_limits<float>::infinity();
+            float far_clip = std::numeric_limits<float>::infinity();
+        };
+
         // Node picking
-        [[nodiscard]] std::string pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const;
+        [[nodiscard]] std::string pickNodeByRay(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
+        [[nodiscard]] std::optional<glm::vec3> pickMeshPointByRay(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
+        [[nodiscard]] bool computeVisibleMeshWorldBounds(
+            glm::vec3& out_min, glm::vec3& out_max,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt) const;
         [[nodiscard]] std::vector<std::string> pickNodesInScreenRect(
             const glm::vec2& rect_min, const glm::vec2& rect_max,
             const glm::mat4& view, const glm::mat4& proj,
@@ -258,8 +330,10 @@ namespace lfs::vis {
         core::NodeId getSelectedNodeCropPolygonId() const;
         core::NodeId getActiveSelectionCropPolygonId() const;
 
+        // The current scene and trainer stay intact until the replacement is built.
         std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
-                                                     const lfs::core::param::TrainingParameters& params);
+                                                     lfs::core::param::TrainingParameters& params,
+                                                     const core::CameraSplitByIdentity* split = nullptr, PreparedTrainingReset* reset = nullptr);
 
         // Import COLMAP cameras only (no images required)
         // Loads cameras from sparse folder and displays frustums without needing image files
@@ -267,17 +341,79 @@ namespace lfs::vis {
 
         void prepareTrainingFromScene();
 
+        // Rescans dataset mask folders for cameras missing masks
+        // and synchronizes scene camera node mirrors.
+        size_t refreshDatasetSidecars();
+
+        // Summarizes the per-camera mask target groups in the currently loaded dataset.
+        [[nodiscard]] std::vector<lfs::io::DatasetCameraGroup> getDatasetCameraGroups() const;
+
+        // Names the physical camera of each image: its folder when the images lie in several
+        // folders, else its camera id.
+        [[nodiscard]] std::vector<std::string> cameraGroupKeys(
+            std::span<const std::shared_ptr<core::Camera>> cameras) const;
+
+        // Atomically validates and reconciles dataset-level static per-camera masks (--camera-mask)
+        // on the live scene cameras, ParameterManager, and automatic MaskMode state.
+        lfs::Status setDatasetCameraMasks(
+            std::vector<lfs::core::param::CameraMaskSpec> specs,
+            bool tolerate_invalid_specs = false);
+
+        [[nodiscard]] std::vector<lfs::core::param::CameraMaskSpec> getDatasetCameraMasks() const;
+
+        // Undo and redo repeat what the recorded edit did to the mask list, so masks added or
+        // removed since then stay as they are.
+        void replayDatasetCameraMaskEdit(
+            const std::vector<lfs::core::param::CameraMaskSpec>& from,
+            const std::vector<lfs::core::param::CameraMaskSpec>& to);
+
+        // Atomically validates and reconciles live scene camera masks for an incoming config file
+        // import before ParameterManager commits the imported training configuration.
+        lfs::Status reconcileCameraMasksForConfigImport(
+            const std::vector<lfs::core::param::CameraMaskSpec>& specs,
+            const std::string& images_folder,
+            bool tolerate_invalid_specs = false);
+
+        // Reconciles automatic MaskMode across strategy roles after committing a config file import.
+        void reconcileAutoMaskModeAfterConfigImport() const;
+
         // Apply pre-loaded dataset to scene (for async loading)
         // The LoadResult comes from background thread, scene modification happens on main thread
+        // The current scene and trainer stay intact until the replacement is built.
         std::expected<void, std::string> applyLoadedDataset(
             const std::filesystem::path& path,
-            const lfs::core::param::TrainingParameters& params,
-            lfs::io::LoadResult&& load_result);
+            lfs::core::param::TrainingParameters& params,
+            lfs::io::LoadResult&& load_result,
+            bool* storage_adopted = nullptr, const core::CameraSplitByIdentity* split = nullptr, PreparedTrainingReset* reset = nullptr);
 
-        void loadCheckpointForTraining(const std::filesystem::path& path,
-                                       const lfs::core::param::TrainingParameters& params);
+        struct PreparedTrainingCheckpoint {
+            std::unique_ptr<core::Scene> scene;
+            std::shared_ptr<lfs::training::Trainer> trainer;
+            lfs::core::param::TrainingParameters params;
+            int iteration = 0;
+            size_t num_gaussians = 0;
+        };
+        static PreparedTrainingCheckpoint prepareTrainingCheckpoint(
+            std::unique_ptr<core::Scene> stage, const std::filesystem::path& path,
+            const lfs::core::param::TrainingParameters& overrides, std::stop_token stop);
+        lfs::core::param::TrainingParameters loadCheckpointForTraining(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides);
+        void commitTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint prepared);
+
+    private:
+        static PreparedTrainingCheckpoint restoreTrainingCheckpoint(
+            const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides,
+            const std::function<core::Scene&()>& acquire_scene, bool staged, std::stop_token stop = {});
+        void installTrainingCheckpoint(const std::filesystem::path& path, PreparedTrainingCheckpoint& prepared);
+
+    public:
         [[nodiscard]] bool clear(bool internal_import = false);
+        [[nodiscard]] bool hasTemporalCapture() const;
+        [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
+        void syncLearnedSkyboxNode();
+        void showDatasetPointCloud();
+        [[nodiscard]] bool learnedSkyboxVisible() const;
 
         // For rendering - gets appropriate model
         const lfs::core::SplatData* getModelForRendering() const;
@@ -287,6 +423,18 @@ namespace lfs::vis {
         // metadata_only skips combined-model concatenation and per-gaussian
         // transform/selection aggregates; the two caches are distinct.
         SceneRenderState buildRenderState(SceneRenderStateOptions options = {}) const;
+
+        struct PointCloudRenderCacheStats {
+            size_t merge_builds = 0;
+            size_t cache_hits = 0;
+            double merge_build_seconds = 0;
+            size_t device_bytes_moved = 0;
+            size_t append_device_bytes = 0;
+            size_t pose_device_bytes = 0;
+            size_t visibility_device_bytes = 0;
+            size_t deletion_rebuild_bytes = 0;
+        };
+        [[nodiscard]] PointCloudRenderCacheStats pointCloudRenderCacheStats() const;
 
         // Direct info queries
         struct SceneInfo {
@@ -365,6 +513,8 @@ namespace lfs::vis {
         void initSelectionService();
         [[nodiscard]] SelectionService* getSelectionService() { return selection_service_.get(); }
         void completePendingSelectionCounts() const;
+        // True while removeNodeImpl clears an emptied scene that will be pushed onto undo history.
+        [[nodiscard]] bool isUndoableSceneClearInProgress() const { return undoable_scene_clear_in_progress_; }
 
         void setAppearanceModel(std::unique_ptr<AppearanceTensorModel> model);
 #if LFS_BUILD_TRAINER
@@ -393,6 +543,15 @@ namespace lfs::vis {
         void drainGpuForTensorRelease();
 
     private:
+        [[nodiscard]] std::pair<std::filesystem::path, std::filesystem::path> cameraMaskLookupRoots() const;
+        void commitDatasetCameraMasks(std::vector<lfs::core::param::CameraMaskSpec> specs);
+        void setDatasetCameraMasksAfterCameraEdit(std::vector<lfs::core::param::CameraMaskSpec> specs);
+        void pruneMasksOfRemovedCameras();
+        [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
+            const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
+            bool allow_uncached_download = true,
+            const std::optional<RayPickScope>& scope = std::nullopt,
+            const std::optional<RayClipBounds>& clip_bounds = std::nullopt) const;
         enum class HistoryMode : uint8_t {
             Record,
             RecordFull,
@@ -416,7 +575,11 @@ namespace lfs::vis {
             std::vector<std::string> removed_node_names;
         };
 
-        [[nodiscard]] bool resetToEmptyState(bool trainer_already_cleared = false, bool internal_import = false);
+        void forgetTileStreams();
+
+        struct PreparedDataset;
+        [[nodiscard]] bool replaceScene(bool trainer_already_cleared = false, bool internal_import = false,
+                                        PreparedDataset* replacement = nullptr);
         enum class TrainingRemovalImpact {
             None,
             TrainingModel,
@@ -434,13 +597,15 @@ namespace lfs::vis {
                                                                       HistoryMode history_mode,
                                                                       TrainingRemovalImpact impact, bool internal_import = false);
         void setupEventHandlers();
-        [[nodiscard]] lfs::Status prepareDatasetTrainer(
-            const lfs::core::param::TrainingParameters& params);
+        [[nodiscard]] CameraTrainingCommitResult commitCameraTrainingFlags(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            bool prepare_schedule, bool record_history);
         void finalizeDatasetSceneLoad(const std::filesystem::path& dataset_path,
                                       const std::filesystem::path& scene_path,
                                       lfs::core::events::state::SceneLoaded::Type type,
                                       size_t num_gaussians,
-                                      int checkpoint_iteration = 0);
+                                      int checkpoint_iteration = 0,
+                                      bool colmap_from_scene = false);
         void syncDatasetCameraFrustumsToRenderSettings();
         void syncCropToolRenderSettings(const core::SceneNode* node);
         void loadPPISPCompanion(const std::filesystem::path& ppisp_path);
@@ -448,7 +613,7 @@ namespace lfs::vis {
         void handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, bool inverse, core::NodeId target_node_id = core::NULL_NODE);
         void handleCropByPolygon(const glm::mat4& world_transform, const core::CropPolygonData& polygon, core::NodeId target_node_id);
         void cropPointCloudByPolygon(core::NodeId node_id, const glm::mat4& world_transform,
-                                     const core::CropPolygonData& polygon);
+                                     const core::CropPolygonData& polygon, core::NodeId source_volume_id);
         void handleRenamePly(const lfs::core::events::cmd::RenamePLY& event);
         void handleAddCropBox(std::string node_name);
         void handleAddCropBox(core::NodeId node_id);
@@ -466,6 +631,7 @@ namespace lfs::vis {
         core::Scene scene_;
         // Lock ordering: state_mutex_ before selection_.mutex() when both needed
         mutable std::mutex state_mutex_;
+        bool undoable_scene_clear_in_progress_ = false;
 
         ContentType content_type_ = ContentType::Empty;
         // Durable splat identity to source path. Display-name adapters above
@@ -479,11 +645,63 @@ namespace lfs::vis {
         std::unordered_set<core::Uuid> flat_tile_nodes_; // tilesets small enough to load flat
         SplatTileStreamSettings tile_stream_settings_;
         std::filesystem::path dataset_path_;
+        std::optional<ColmapExportSource> colmap_export_source_;
         std::filesystem::path colmap_sparse_path_;
         std::filesystem::path ppisp_path_;
 
         // Cache for parameters
         std::optional<lfs::core::param::TrainingParameters> cached_params_;
+
+        // Snapshot of an in-memory dataset (such as a zero-copy SLAM handoff whose staging
+        // directory contains extracted images/masks without disk COLMAP sparse files) so
+        // Reset Training can cleanly rebuild the initial scene and trainer without disk reload.
+        struct InMemoryCameraSnapshot {
+            lfs::core::Tensor R;
+            lfs::core::Tensor T;
+            float focal_x = 0.0f;
+            float focal_y = 0.0f;
+            float center_x = 0.0f;
+            float center_y = 0.0f;
+            lfs::core::Tensor radial_distortion;
+            lfs::core::Tensor tangential_distortion;
+            lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+            std::string image_name;
+            std::filesystem::path image_path;
+            std::filesystem::path mask_path;
+            std::vector<std::filesystem::path> extra_mask_paths;
+            int camera_width = 0;
+            int camera_height = 0;
+            int uid = 0;
+            int camera_id = 0;
+            std::filesystem::path depth_path;
+            std::filesystem::path normal_path;
+            bool has_alpha = false;
+            bool has_image = true;
+            std::optional<double> capture_seconds;
+            bool undistort_precomputed = false;
+            bool undistort_prepared = false;
+            lfs::core::UndistortParams undistort_params{};
+        };
+        struct InMemoryDatasetBackup {
+            std::filesystem::path staging_root;
+            std::vector<InMemoryCameraSnapshot> cameras;
+            std::shared_ptr<lfs::core::PointCloud> point_cloud;
+            lfs::core::Tensor scene_center;
+            std::optional<lfs::io::ImportGeoreference> georeference;
+            bool images_have_alpha = false;
+            std::string loader_used;
+        };
+        std::optional<InMemoryDatasetBackup> in_memory_dataset_backup_;
+
+        struct CameraGroupsCache {
+            std::uint64_t camera_list_generation = 0;
+            size_t camera_count = 0;
+            std::filesystem::path norm_root;
+            std::filesystem::path norm_images;
+            std::vector<lfs::io::DatasetCameraGroup> groups;
+            bool valid = false;
+        };
+        mutable CameraGroupsCache cached_camera_groups_;
 
         SelectionState selection_;
 
@@ -517,9 +735,6 @@ namespace lfs::vis {
         };
         ClipboardKind clipboard_kind_ = ClipboardKind::None;
 
-        // Gaussian-level clipboard (selected Gaussians only)
-        std::unique_ptr<lfs::core::SplatData> gaussian_clipboard_;
-
         ClipboardEntry::HierarchyNode copyNodeHierarchy(const core::SceneNode* node);
         void pasteNodeHierarchy(const ClipboardEntry::HierarchyNode& src, core::NodeId parent_id);
 
@@ -543,11 +758,68 @@ namespace lfs::vis {
         bool consolidated_compaction_running_ = false;
         bool consolidated_compaction_pending_ = false;
 
+        [[nodiscard]] bool shouldUseCombinedModelForDataset() const;
+        [[nodiscard]] bool usesCombinedModelForRendering() const;
+        [[nodiscard]] const core::SceneNode* temporalTrainingModelNode() const;
+        mutable std::optional<std::uint64_t> visible_temporal_generation_;
+        mutable bool visible_temporal_model_ = false;
+
+        struct MergedPointCloudCachePart {
+            core::Uuid node_uuid;
+            std::shared_ptr<const core::PointCloud> source;
+            core::Tensor means;
+            core::Tensor colors;
+            uint64_t revision = 0;
+            const void* means_ptr = nullptr;
+            const void* colors_ptr = nullptr;
+            core::TensorShape means_shape;
+            core::TensorShape colors_shape;
+            core::DataType means_dtype = core::DataType::Float32;
+            core::DataType colors_dtype = core::DataType::Float32;
+            glm::mat4 world_transform{1.0f};
+            size_t offset = 0;
+            size_t count = 0;
+            bool visible = false;
+        };
+        struct MergedPointCloudCache {
+            std::vector<MergedPointCloudCachePart> parts;
+            std::shared_ptr<core::PointCloud> merged;
+            core::Tensor means_storage;
+            core::Tensor colors_storage;
+            core::Tensor transform_indices_storage;
+            std::shared_ptr<core::Tensor> transform_indices;
+            std::vector<glm::mat4> transforms;
+            std::vector<bool> visibility;
+            std::vector<std::pair<size_t, size_t>> dirty_ranges;
+            uint64_t revision = 0;
+            bool force_full_upload = false;
+            size_t logical_points = 0;
+            size_t data_capacity = 0;
+            void reset() {
+                parts.clear();
+                merged.reset();
+                means_storage = {};
+                colors_storage = {};
+                transform_indices_storage = {};
+                transform_indices.reset();
+                transforms.clear();
+                visibility.clear();
+                dirty_ranges.clear();
+                revision = 0;
+                force_full_upload = false;
+                logical_points = 0;
+                data_capacity = 0;
+            }
+        };
+        mutable MergedPointCloudCache merged_point_cloud_cache_;
+        mutable PointCloudRenderCacheStats point_cloud_render_cache_stats_;
+
         mutable std::shared_ptr<const SceneRenderState> cached_render_state_;
         mutable std::uint64_t cached_render_scene_generation_ = 0;
         mutable std::uint64_t cached_render_selection_generation_ = 0;
         mutable std::uint64_t cached_render_gaussian_selection_generation_ = 0;
         mutable std::uint64_t cached_render_scene_generation_local_ = 0;
+        mutable std::optional<double> cached_render_temporal_camera_frame_;
         mutable const lfs::core::SplatData* cached_render_model_ = nullptr;
         mutable ContentType cached_render_content_type_ = ContentType::Empty;
         mutable bool cached_render_metadata_only_ = false;
@@ -556,6 +828,10 @@ namespace lfs::vis {
         std::optional<core::Tensor> modifier_preview_selection_;
         std::uint64_t modifier_preview_generation_ = 0;
         mutable std::uint64_t cached_render_modifier_preview_generation_ = 0;
+        lfs::io::MaskDiscoveryCache mask_discovery_cache_;
+        mutable bool cached_render_use_combined_ = false;
+        const void* last_skybox_sync_trainer_ = nullptr;
+        std::uint64_t last_skybox_sync_revision_ = 0;
 
         lfs::event::ScopedHandler event_handlers_;
     };

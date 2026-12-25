@@ -35,8 +35,14 @@ def test_file_menu_groups_preserve_existing_operators(monkeypatch):
         "tr:menu.tools.gallery", "tr:menu.file.project_maintenance",
     ]
     exports = submenus["tr:menu.file.export_menu"]
-    assert [item["operator_id"].split(".")[-1] for item in exports] == [
-        "CollisionOperator", "ExportOperator", "ExportConfigOperator",
+    assert [item["operator_id"].split(".")[-1] for item in exports if "operator_id" in item] == [
+        "ExportOperator", "CollisionOperator", "ExportConfigOperator",
+    ]
+    assert [item["label"] for item in exports] == [
+        "tr:menu.file.export_scene",
+        "tr:menu.file.export_collision",
+        "tr:menu.file.export_video",
+        "tr:menu.file.configuration",
     ]
     maintenance = submenus["tr:menu.file.project_maintenance"]
     assert [item["operator_id"].split(".")[-1] for item in maintenance if "operator_id" in item] == [
@@ -46,6 +52,25 @@ def test_file_menu_groups_preserve_existing_operators(monkeypatch):
     assert [item["label"] for item in submenus["tr:menu.tools.gallery"]] == [
         "tr:menu.file.open_gallery", "tr:menu.file.publish_to_gallery", "tr:menu.tools.gallery_transfers",
     ]
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_file_menu_export_video_opens_sequencer_export(monkeypatch, available):
+    module = _load_file_menu(monkeypatch)
+    calls = []
+
+    def show_sequencer_export():
+        calls.append(True)
+        return available
+
+    monkeypatch.setattr(module.lf.ui, "show_sequencer_export", show_sequencer_export, raising=False)
+    video = next(item for item in _export_items(module) if item.get("label") == "tr:menu.file.export_video")
+    video["callback"]()
+    assert calls == [True]
+    expected = [] if available else [(
+        "tr:menu.file.export_menu", "tr:scene.temporal_operation_unavailable", "warning",
+    )]
+    assert module.lf.message_dialogs == expected
 
 
 def _load_file_menu(monkeypatch, recent_paths=()):
@@ -148,10 +173,12 @@ def _load_file_menu(monkeypatch, recent_paths=()):
     lf_stub.project_embed_dataset = lambda: embed_calls.append(True)
     lf_stub.load_config_file = lambda *_args, **_kwargs: None
     lf_stub.is_dataset_path = lambda _path: True
+    lf_stub._has_temporal_capture_manifest = lambda _path: False
     lf_stub.read_checkpoint_header = lambda _path: object()
     lf_stub.read_checkpoint_params = lambda _path: object()
     lf_stub.scene = SimpleNamespace(NodeType=SimpleNamespace(SPLAT="splat"))
     lf_stub.get_scene = lambda: SimpleNamespace(get_nodes=lambda: [], is_node_effectively_visible=lambda _node: True)
+    lf_stub.get_collision_state = lambda: {"has_collision": False}
     monkeypatch.setitem(sys.modules, "lichtfeld", lf_stub)
 
     class Operator:
@@ -969,6 +996,23 @@ def test_unrecognized_dataset_reports_modal_and_warning(monkeypatch):
     ]
 
 
+def test_import_dataset_routes_a_temporal_folder_to_the_existing_panel(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    file_menu = _load_file_menu(monkeypatch)
+    file_menu.lf.ui.open_dataset_folder_dialog = lambda: str(tmp_path)
+    file_menu.lf._has_temporal_capture_manifest = lambda path: path == str(tmp_path)
+    file_menu.lf.is_dataset_path = lambda _path: False
+    opened = []
+    monkeypatch.setitem(sys.modules, "lfs_plugins.import_panels",
+                        SimpleNamespace(open_new_project_panel=lambda path: opened.append(path) or True))
+
+    assert file_menu.ImportDatasetOperator().execute(None) == {"FINISHED"}
+    assert opened == [str(tmp_path)]
+    assert not file_menu.lf.message_dialogs
+
+
 def test_unrecognized_checkpoint_reports_modal_and_warning(monkeypatch):
     file_menu = _load_file_menu(monkeypatch)
     selected = "/tmp/not-a-checkpoint.ckpt"
@@ -1229,6 +1273,19 @@ def test_load_file_confirmation_preserves_one_ordered_batch(monkeypatch, paths):
     ]
 
 
+def test_load_file_confirmation_resumes_native_sequence_command(monkeypatch):
+    file_menu = _load_file_menu(monkeypatch)
+    file_menu.lf.project_is_dirty = lambda: True
+    file_menu.lf.project_has_path = lambda: True
+    calls = []
+    file_menu.lf.load_files = lambda *args, **kwargs: pytest.fail("sequence lost its native import settings")
+    file_menu._show_load_file_confirmation(["/tmp/frame_1.ply"], False, True, True, calls.append)
+    assert calls == []
+    _, _, buttons, callback = file_menu.lf.confirm_dialogs[0]
+    callback(buttons[1])
+    assert calls == [False]
+
+
 def test_splat_picker_imports_ssog_as_splat(monkeypatch):
     file_menu = _load_file_menu(monkeypatch)
     selected = "/tmp/garden.ssog"
@@ -1294,3 +1351,32 @@ def test_registered_load_confirmation_keeps_batch_after_prompt(monkeypatch, path
          {"discard_changes": True, "replace": True,
           "stop_training": False, "_user_batch": True})
     ]
+
+
+def _export_items(file_menu):
+    items = file_menu.FileMenu().menu_items()
+    submenus = {item["label"]: item["items"] for item in items if item["type"] == "submenu"}
+    return submenus["tr:menu.file.export_menu"]
+
+
+def test_file_export_menu_lists_scene_before_collision(monkeypatch):
+    """Scene comes first in File > Export, then Collision, Video and Configuration."""
+    module = _load_file_menu(monkeypatch)
+    exports = _export_items(module)
+    assert [item.get("operator_id", item["label"]).split(".")[-1] for item in exports] == [
+        "ExportOperator", "CollisionOperator", "export_video", "ExportConfigOperator",
+    ]
+
+
+def test_file_export_collision_is_disabled_when_there_is_nothing_to_export(monkeypatch):
+    """fixes #4108. Collision export stays disabled until a collision exists."""
+    module = _load_file_menu(monkeypatch)
+    exports = _export_items(module)
+    collision = next(item for item in exports if item["operator_id"].endswith("CollisionOperator"))
+    assert collision["label"] == "tr:menu.file.export_collision"
+    assert collision.get("enabled", True) is False
+
+    module.lf.get_collision_state = lambda: {"has_collision": True}
+    exports = _export_items(module)
+    collision = next(item for item in exports if item["operator_id"].endswith("CollisionOperator"))
+    assert collision.get("enabled", True) is True

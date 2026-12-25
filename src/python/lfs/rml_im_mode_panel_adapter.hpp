@@ -22,7 +22,7 @@ namespace lfs::vis::gui {
 
     class RmlImModePanelAdapter : public IPanel {
     public:
-        RmlImModePanelAdapter(void* manager, nb::object panel_instance, bool has_poll,
+        RmlImModePanelAdapter(void* manager, nb::object panel_instance, const std::string& panel_id, bool has_poll,
                               const std::string& rml_path = "rmlui/im_mode_panel.rml");
         ~RmlImModePanelAdapter() override;
 
@@ -56,12 +56,15 @@ namespace lfs::vis::gui {
 
         void* host_ = nullptr;
         void* manager_;
+        std::string panel_id_;
         std::string rml_path_;
         nb::object panel_instance_;
         bool has_poll_;
         bool floating_ = false;
         lfs::python::RmlImModeLayout layout_;
         uint64_t last_layout_frame_ = 0;
+        uint64_t last_scene_gen_ = 0;
+        uint64_t last_selection_gen_ = 0;
         std::optional<PanelInputState> current_input_;
         float prev_mouse_x_ = 0.0f;
         float prev_mouse_y_ = 0.0f;

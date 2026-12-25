@@ -6,12 +6,14 @@
 #include "core/gpu_backend_fwd.hpp"
 #include "core/shared_image_ops.hpp"
 #include "lfs/training/ops/adam.hpp"
+#include "lfs/training/ops/background.hpp"
 #include "lfs/training/ops/bilateral.hpp"
 #include "lfs/training/ops/blob.hpp"
 #include "lfs/training/ops/calibration.hpp"
 #include "lfs/training/ops/extra_loss.hpp"
 #include "lfs/training/ops/geometry.hpp"
 #include "lfs/training/ops/gsplat.hpp"
+#include "lfs/training/ops/lidar.hpp"
 #include "lfs/training/ops/loss.hpp"
 #include "lfs/training/ops/lpips.hpp"
 #include "lfs/training/ops/masks.hpp"
@@ -26,6 +28,7 @@
 #include "lfs/training/ops/session.hpp"
 #include "lfs/training/ops/sh.hpp"
 #include "lfs/training/ops/structure.hpp"
+#include "lfs/training/ops/temporal.hpp"
 #include "lfs/training/ops/training_image.hpp"
 
 #include <bitset>
@@ -68,6 +71,9 @@ namespace lfs::training {
         const ops::StructureOps* structure = nullptr;
         const ops::BlobOps* blob = nullptr;
         const ops::PopspaOps* popspa = nullptr;
+        const ops::BackgroundOps* background = nullptr;
+        const ops::LidarOps* lidar = nullptr;
+        const ops::TemporalOps* temporal = nullptr;
     };
 
     enum class Family {
@@ -93,6 +99,9 @@ namespace lfs::training {
         Blob,
         Structure,
         Popspa,
+        Background,
+        Lidar,
+        Temporal,
         Count
     };
 

@@ -8,6 +8,7 @@
 #include "core/export.hpp"
 #include "generic_output_slot_ring.hpp"
 #include "render_target_id.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "window/vulkan_context.hpp"
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,8 @@ namespace lfs::vis {
         std::uint64_t completion_value = 0;
         // Coverage belongs to this published image, including cached-frame reuse.
         bool full_exact_depth = false;
+        lfs::rendering::ArtifactPixelGeometry pixel_geometry;
+        bool orthographic = false;
     };
 
     using OutputSlotRing = BasicOutputSlotRing<OutputImageSlot>;

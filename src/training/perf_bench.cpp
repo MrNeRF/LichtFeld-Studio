@@ -449,6 +449,9 @@ namespace lfs::training {
                 row.label.find("sort_workspace_arena") != std::string::npos) {
                 raster_live += row.live_bytes;
             }
+            if (row.live_bytes == 0) {
+                continue;
+            }
             diagnostics::PeakSubsystemLine line;
             line.name = row.scope.empty() ? row.label : (row.scope + "." + row.label);
             line.owner = "vram_profiler";
@@ -1109,6 +1112,7 @@ namespace lfs::training {
             }
         }
         LOG_INFO("{}", phase_line.str());
+        destroy_phase_event_pool();
     }
 
 } // namespace lfs::training

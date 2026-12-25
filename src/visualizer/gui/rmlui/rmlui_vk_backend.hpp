@@ -171,6 +171,9 @@ public:
     void setPreviewMemoryProvider(lfs::vis::gui::PreviewMemoryProvider provider) override {
         m_preview_textures.setMemoryProvider(std::move(provider));
     }
+    void setPreviewCameraUndistortResolver(lfs::vis::gui::PreviewCameraUndistortResolver resolver) override {
+        m_preview_textures.setCameraUndistortResolver(std::move(resolver));
+    }
     [[nodiscard]] bool currentContextUsedPreviewTexture() const override {
         return m_current_context_used_preview_texture;
     }
@@ -536,10 +539,14 @@ private:
                               uint32_t descriptor_count_for_creation = 1) noexcept {
             RMLUI_VK_ASSERTMSG(p_layouts, "you have to pass a valid and initialized VkDescriptorSetLayout (probably you must create it)");
             RMLUI_VK_ASSERTMSG(p_device, "you must pass a valid VkDevice here");
+            if (m_pools.empty())
+                return false;
 
             VkResult status = TryAlloc(p_device, p_layouts, p_sets, descriptor_count_for_creation);
             if (status == VK_ERROR_OUT_OF_POOL_MEMORY || status == VK_ERROR_FRAGMENTED_POOL) {
                 CreatePool(p_device);
+                if (m_pools.empty())
+                    return false;
                 status = TryAlloc(p_device, p_layouts, p_sets, descriptor_count_for_creation);
             }
             RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkAllocateDescriptorSets");
@@ -631,18 +638,18 @@ private:
     void ProcessAsyncPreviewUploads();
     void QueueTextureForDeferredDeletion(texture_data_t* texture);
 
-    void Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept;
+    [[nodiscard]] bool Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept;
     void Initialize_Allocator() noexcept;
 
     void Destroy_Resources() noexcept;
     void Destroy_Allocator() noexcept;
 
-    void CreateShaders() noexcept;
-    void CreateDescriptorSetLayout() noexcept;
-    void CreatePipelineLayout() noexcept;
-    void CreateDescriptorSets() noexcept;
-    void CreateSamplers() noexcept;
-    void Create_Pipelines() noexcept;
+    [[nodiscard]] bool CreateShaders() noexcept;
+    [[nodiscard]] bool CreateDescriptorSetLayout() noexcept;
+    [[nodiscard]] bool CreatePipelineLayout() noexcept;
+    [[nodiscard]] bool CreateDescriptorSets() noexcept;
+    [[nodiscard]] bool CreateSamplers() noexcept;
+    [[nodiscard]] bool Create_Pipelines() noexcept;
 
     void UpdateViewportState(const VkExtent2D& real_render_image_size) noexcept;
 
@@ -773,10 +780,6 @@ private:
     int m_frosted_glass_quad_width = 0;
     int m_frosted_glass_quad_height = 0;
     Rml::CompiledGeometryHandle m_texture_quad_geometry = {};
-    float m_texture_quad_x = 0.0f;
-    float m_texture_quad_y = 0.0f;
-    float m_texture_quad_w = 0.0f;
-    float m_texture_quad_h = 0.0f;
     Rml::Array<Rml::Vector<pool_allocation_t>, kSwapchainBackBufferCount> m_transient_shader_allocations_by_frame;
     VkImage m_external_swapchain_image = VK_NULL_HANDLE;
     VkImageView m_external_swapchain_image_view = VK_NULL_HANDLE;

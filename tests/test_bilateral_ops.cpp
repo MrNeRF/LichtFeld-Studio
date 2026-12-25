@@ -60,19 +60,18 @@ namespace {
                     auto grad_rgb = output.clone();
                     auto direct_rgb = output.clone();
                     const ops::GridSliceParams params{chw ? ops::Layout::CHW : ops::Layout::HWC, chroma ? ops::GridTransform::ExposureChroma : ops::GridTransform::Affine, warp};
-                    const auto forward = chroma
-                                             ? (chw ? kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw : kernels::launch_bilateral_grid_slice_forward_exposure_chroma)
-                                             : (chw ? kernels::launch_bilateral_grid_slice_forward_chw : kernels::launch_bilateral_grid_slice_forward);
-                    const auto backward = chroma
-                                              ? (chw ? kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw : kernels::launch_bilateral_grid_slice_backward_exposure_chroma)
-                                              : (chw ? kernels::launch_bilateral_grid_slice_backward_chw : kernels::launch_bilateral_grid_slice_backward);
+                    const kernels::BilateralSliceMode mode{.chw = chw, .exposure_chroma = chroma};
                     const auto before = bytes(output);
                     table().slice_forward(grid, rgb, offset, output, params);
-                    forward(grid.ptr<float>(), rgb.ptr<float>(), expected.ptr<float>(), 2, 2, 2, 5, 7, offset.ptr<float>(), nullptr);
+                    kernels::launch_bilateral_grid_slice_forward(
+                        grid.ptr<float>(), kernels::FloatImageView(rgb), kernels::MutableFloatImageView(expected),
+                        2, 2, 2, 5, 7, offset.ptr<float>(), mode, nullptr);
                     same(output, expected);
                     EXPECT_NE(bytes(output), before);
                     table().slice_backward(grid, rgb, grad_output, offset, grad_grid, grad_rgb, params);
-                    backward(grid.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), direct_grid.ptr<float>(), direct_rgb.ptr<float>(), 2, 2, 2, 5, 7, offset.ptr<float>(), nullptr);
+                    kernels::launch_bilateral_grid_slice_backward(
+                        grid.ptr<float>(), kernels::FloatImageView(rgb), grad_output.ptr<float>(), direct_grid.ptr<float>(),
+                        direct_rgb.ptr<float>(), 2, 2, 2, 5, 7, offset.ptr<float>(), mode, nullptr);
                     same(grad_grid, direct_grid);
                     same(grad_rgb, direct_rgb);
                     EXPECT_NE(bytes(grad_rgb), before);

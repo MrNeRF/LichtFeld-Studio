@@ -16,14 +16,22 @@ namespace lfs::training {
     // again when not decoupled.
     struct BlurSsimImages {
         core::Tensor corrected, raw, photo, mask;
+        core::Tensor gpu_denominator; // masked: one float on the GPU in place of the host denominator
     };
 
     // What the passes write, each contiguous on the images' backend: both maps [N,1,H,W] Float32; sharp and blurred 8
     // bytes and vu 4 bytes per image element; partials 1024 floats (2048 masked); loss and, masked, mask_sum one float;
     // grad (and grad_raw when decoupled, else invalid) like the images. grad and grad_raw may share blurred's storage:
     // the last pass writes them once the branch pass has read it.
+    // An invalid map is not written; error_map is [H,W] and needs one image.
     struct BlurSsimWorkspace {
-        core::Tensor ssim_map, cs_map, sharp, blurred, vu, partials, loss, mask_sum, grad, grad_raw;
+        core::Tensor ssim_map, cs_map, sharp, blurred, vu, partials, loss, mask_sum, grad, grad_raw, error_map;
+    };
+
+    // What error_map holds: max(0, 1 - SSIM), or of the contrast-structure map, squared on request.
+    struct BlurSsimError {
+        bool contrast = false;
+        bool square = false;
     };
 
     // Centre-first normalised taps of a blur sigma in (0, 1.5]: radius ceil(3 sigma) <= 5.
@@ -43,6 +51,7 @@ namespace lfs::training {
     // The loss goes to workspace.loss: over the valid crop unmasked; masked over the denominator, the caller's when
     // above zero, else the mask sum times N * C, which the reduction also leaves in workspace.mask_sum on the GPU.
     void blur_tolerant_ssim(BlurSsimPrograms& programs, const BlurSsimImages& images,
-                            const BlurSsimWorkspace& workspace, float sigma, float ssim_weight, float denominator);
+                            const BlurSsimWorkspace& workspace, float sigma, float ssim_weight, float denominator,
+                            const BlurSsimError& error = {});
 
 } // namespace lfs::training

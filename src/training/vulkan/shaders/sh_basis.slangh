@@ -1,0 +1,56 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_SH_BASIS_SLANGH
+#define LFS_SH_BASIS_SLANGH
+float3 direction(float3 v) {
+    float q = fma(v.z, v.z, fma(v.y, v.y, v.x * v.x));
+    return q < 1e-12f ? float3(0, 0, 1) : v * rsqrt(q);
+}
+void shBasis(float3 v, out float basis[16]) {
+    float x = v.x, y = v.y, z = v.z, xx = x * x, yy = y * y, zz = z * z;
+    basis[0] = 0.28209479177387814f;
+    basis[1] = -0.48860251190291987f * y;
+    basis[2] = 0.48860251190291987f * z;
+    basis[3] = -0.48860251190291987f * x;
+    basis[4] = 1.0925484305920792f * x * y;
+    basis[5] = -1.0925484305920792f * y * z;
+    basis[6] = fma(0.94617469575755997f, zz, -0.31539156525251999f);
+    basis[7] = -1.0925484305920792f * x * z;
+    basis[8] = fma(0.54627421529603959f, xx, -(0.54627421529603959f * yy));
+    basis[9] = 0.59004358992664352f * y * fma(-3.0f, xx, yy);
+    basis[10] = 2.8906114426405538f * x * y * z;
+    basis[11] = 0.45704579946446572f * y * fma(-5.0f, zz, 1.0f);
+    basis[12] = 0.3731763325901154f * z * fma(5.0f, zz, -3.0f);
+    basis[13] = 0.45704579946446572f * x * fma(-5.0f, zz, 1.0f);
+    basis[14] = 1.4453057213202769f * z * (xx - yy);
+    basis[15] = 0.59004358992664352f * x * fma(3.0f, yy, -xx);
+}
+// Basis function `index` + 1 of a unit direction (x), and its derivative by the direction (yzw).
+float4 shBasisSlope(uint index, float3 v) {
+    const float x = v.x, y = v.y, z = v.z;
+    switch (index) {
+    case 0: return float4(-0.48860251190291987f * y, 0, -0.48860251190291987f, 0);
+    case 1: return float4(0.48860251190291987f * z, 0, 0, 0.48860251190291987f);
+    case 2: return float4(-0.48860251190291987f * x, -0.48860251190291987f, 0, 0);
+    case 3: return float4(1.0925484305920792f * x * y, 1.0925484305920792f * y, 1.0925484305920792f * x, 0);
+    case 4: return float4(-1.0925484305920792f * y * z, 0, -1.0925484305920792f * z, -1.0925484305920792f * y);
+    case 5: return float4(fma(0.94617469575755997f, z * z, -0.31539156525251999f), 0, 0, 1.8923493915151202f * z);
+    case 6: return float4(-1.0925484305920792f * x * z, -1.0925484305920792f * z, 0, -1.0925484305920792f * x);
+    case 7: return float4(0.54627421529603959f * (x * x - y * y), 1.0925484305920792f * x, -1.0925484305920792f * y, 0);
+    case 8: return float4(0.59004358992664352f * y * fma(-3.0f, x * x, y * y), -3.5402615395598609f * x * y,
+                          -1.7701307697799304f * (x * x - y * y), 0);
+    case 9: return float4(2.8906114426405538f * x * y * z, 2.8906114426405538f * y * z, 2.8906114426405538f * x * z,
+                          2.8906114426405538f * x * y);
+    case 10: return float4(0.45704579946446572f * y * fma(-5.0f, z * z, 1.0f), 0,
+                           fma(-2.2852289973223288f, z * z, 0.45704579946446572f), -4.5704579946446566f * y * z);
+    case 11: return float4(0.3731763325901154f * z * fma(5.0f, z * z, -3.0f), 0, 0,
+                           fma(5.597644988851731f, z * z, -1.1195289977703462f));
+    case 12: return float4(0.45704579946446572f * x * fma(-5.0f, z * z, 1.0f), fma(-2.2852289973223288f, z * z, 0.45704579946446572f),
+                           0, -4.5704579946446566f * x * z);
+    case 13: return float4(1.4453057213202769f * z * (x * x - y * y), 2.8906114426405538f * x * z, -2.8906114426405538f * y * z,
+                           1.4453057213202769f * (x * x - y * y));
+    default: return float4(0.59004358992664352f * x * fma(3.0f, y * y, -(x * x)), -1.7701307697799304f * (x * x - y * y),
+                           3.5402615395598609f * x * y, 0);
+    }
+}
+#endif

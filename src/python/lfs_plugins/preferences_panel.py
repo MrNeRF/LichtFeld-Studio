@@ -10,6 +10,7 @@ import shutil
 from .asset_index import AssetIndex, resolve_asset_manager_storage_path, resolve_default_asset_directory
 from .asset_watch import scan_all_asset_folders, scan_asset_folder
 
+from . import blender_extension
 from .keymap_bindings import KeymapBindingsSection
 from .model_preferences import ModelPreferencesSection
 from .gamepad_preferences import GamepadTestSection
@@ -18,6 +19,7 @@ from .types import Panel
 from .rendering_defaults import RenderingDefaultsSection, vignette_value, set_vignette_value
 from .ui import PanelStateBinding, RuntimeState
 from .panels import panel_class
+from . import mask_overlay_preferences
 from .marketplace_preferences import (
     read_preferences as read_marketplace_preferences,
     reset_preferences as reset_marketplace_preferences,
@@ -143,6 +145,7 @@ class PreferencesPanel(Panel):
         self._vr_runtime_selected = ""
         self._last_state = None
         self._marketplace_git_available = shutil.which("git") is not None
+        self._blender = blender_extension.PanelSection()
         self._section = "general"
         self._input_page = "navigation"
         self._input_expanded = False
@@ -196,6 +199,9 @@ class PreferencesPanel(Panel):
         model.bind_func("show_viewport", lambda: self._section == "viewport")
         model.bind_event("show_viewport", lambda *_: self._set_section("viewport"))
         model.bind_func("panel_label", lambda: lf.ui.tr("preferences.title"))
+        self._blender.bind(model)
+        model.bind_func("show_integrations", lambda: self._section == "integrations")
+        model.bind_event("show_integrations", lambda *_: self._set_section("integrations"))
         model.bind_func("marketplace_git_available", lambda: self._marketplace_git_available)
         model.bind_func("show_marketplace", lambda: self._section == "marketplace")
         model.bind_event("show_marketplace", lambda *_: self._set_section("marketplace"))
@@ -290,8 +296,16 @@ class PreferencesPanel(Panel):
             self._set_viewport_toolbar_position_index,
         )
         model.bind("scale_idx", self._scale_index, self._set_scale_index)
+        model.bind("mask_overlay_color_idx", self._mask_overlay_color_index,
+                   self._set_mask_overlay_color_index)
         model.bind("native_floating_windows", lf.ui.get_native_floating_windows,
                    lambda value: lf.ui.set_native_floating_windows(bool(value)))
+        from .capture import preferences as capture_prefs
+        model.bind_func("slam_work_directory", capture_prefs.slam_work_directory)
+        model.bind_event("browse_slam_work_directory", lambda *_: self._choose_slam_work_directory())
+        model.bind_event("reset_slam_work_directory", lambda *_: self._choose_slam_work_directory(reset=True))
+        model.bind("use_legacy_capture_windows", capture_prefs.use_legacy_windows,
+                   lambda value: capture_prefs.set_use_legacy_windows(bool(value)))
         model.bind(
             "scene_upscaler_idx",
             self._scene_upscaler_index,
@@ -442,6 +456,7 @@ class PreferencesPanel(Panel):
         model.bind_record_list("viewport_chrome_styles")
         model.bind_record_list("viewport_toolbar_positions")
         model.bind_record_list("scales")
+        model.bind_record_list("mask_overlay_colors")
         model.bind_record_list("scene_upscalers")
         model.bind_record_list("scene_upscaler_presets")
         model.bind_record_list("languages")
@@ -450,6 +465,7 @@ class PreferencesPanel(Panel):
         model.bind_record_list("file_associations")
         self._handle = model.get_handle()
         self._update_gpu_records()
+        self._blender.set_handle(self._handle)
         self._models.handle = self._handle
         self._portal_state_binding.set_handle(self._handle)
         self._keymap.bind(model)
@@ -508,6 +524,7 @@ class PreferencesPanel(Panel):
 
     def on_unmount(self, doc):
         self._scene_state_binding.close()
+        self._blender.set_handle(None)
         self._models.handle = None
         self._models.cancel_pending_confirmation()
         self._gamepad_test.close()
@@ -743,6 +760,13 @@ class PreferencesPanel(Panel):
             ],
         )
         self._handle.update_record_list(
+            "mask_overlay_colors",
+            [
+                {"index": str(index), "label": lf.ui.tr(f"preferences.mask_overlay_color_{color}")}
+                for index, color in enumerate(mask_overlay_preferences.COLORS)
+            ],
+        )
+        self._handle.update_record_list(
             "scales",
             [
                 {
@@ -909,6 +933,19 @@ class PreferencesPanel(Panel):
             lf.ui.set_viewport_toolbar_position(
                 self.VIEWPORT_TOOLBAR_POSITION_OPTIONS[index][0]
             )
+            self._refresh_selection()
+
+    @staticmethod
+    def _mask_overlay_color_index():
+        return str(mask_overlay_preferences.COLORS.index(mask_overlay_preferences.get_color()))
+
+    def _set_mask_overlay_color_index(self, value):
+        try:
+            index = int(value)
+        except (TypeError, ValueError):
+            return
+        if 0 <= index < len(mask_overlay_preferences.COLORS):
+            mask_overlay_preferences.set_color(mask_overlay_preferences.COLORS[index])
             self._refresh_selection()
 
     def _scale_index(self):
@@ -1469,6 +1506,16 @@ class PreferencesPanel(Panel):
         self._notify_project_manager_preferences_changed()
         self._refresh_selection()
 
+    def _choose_slam_work_directory(self, reset=False):
+        from .capture import preferences as capture_prefs
+
+        directory = "" if reset else lf.ui.open_folder_dialog(
+            lf.ui.tr("capture.slam_work_directory"), capture_prefs.slam_work_directory(),
+        )
+        if reset or directory:
+            capture_prefs.set_slam_work_directory(directory)
+            self._handle.dirty("slam_work_directory")
+
     def _on_browse_project_location(self, _handle, _event, _args):
         start = self._project_location or lf.ui.get_default_project_location()
         chosen = lf.ui.open_folder_dialog(
@@ -1766,7 +1813,7 @@ class PreferencesPanel(Panel):
 
     def _consume_section_request(self):
         section = lf.ui.take_preferences_section_request()
-        if section in ("general", "hardware", "appearance", "viewport", "input", "interface", "file_associations", "mcp", "marketplace", "models"):
+        if section in ("general", "hardware", "appearance", "viewport", "input", "interface", "file_associations", "mcp", "marketplace", "models", "integrations"):
             if section == "file_associations" and not self._has_file_associations():
                 return
             self._set_section(section)
@@ -1861,6 +1908,7 @@ class PreferencesPanel(Panel):
                 "show_mcp",
                 "show_portal",
                 "show_marketplace",
+                "show_integrations",
                 "show_section_reset",
                 "reset_section_label",
             ):
@@ -1931,7 +1979,7 @@ class PreferencesPanel(Panel):
         return connection_action(self._portal_connection_state())[0]
 
     def _show_section_reset(self):
-        return self._section not in ("portal", "file_associations", "models") and not (
+        return self._section not in ("portal", "file_associations", "models", "integrations") and not (
             self._section == "mcp" and self._mcp_safe_mode) and not (
             self._section == "input" and self._input_page == "gamepad" and self._gamepad_page != "controls")
 
@@ -2097,6 +2145,8 @@ class PreferencesPanel(Panel):
                 set_preference(key, value)
             lf.ui.set_language("en")
             lf.ui.clear_project_location()
+            from .capture import preferences as capture_prefs
+            capture_prefs.set_slam_work_directory("")
             setter = getattr(lf.ui, "set_embed_dataset_by_default", None)
             if setter:
                 setter(False)
@@ -2115,6 +2165,7 @@ class PreferencesPanel(Panel):
             lf.ui.set_viewport_chrome_style("translucent")
             lf.ui.set_viewport_toolbar_position("centered")
             lf.ui.set_ui_scale(0.0)
+            mask_overlay_preferences.set_color(mask_overlay_preferences.DEFAULT)
             lf.ui.set_scene_reconstruction("native", "native")
             lf.ui.reset_scene_reconstruction_preferences()
             self._sync_scene_upscaler_preset_records()
@@ -2146,6 +2197,8 @@ class PreferencesPanel(Panel):
         elif section == "interface":
             lf.ui.clear_startup_sidebar()
             lf.ui.set_native_floating_windows(False)
+            from .capture import preferences as capture_prefs
+            capture_prefs.set_use_legacy_windows(False)
             if not self._mcp_safe_mode:
                 lf.ui.set_scene_graph_selection_markers(False)
                 lf.ui.set_splat_drag_preferences({"format": "ply", "sh_degree": 3, "up_axis": -2})
@@ -2173,7 +2226,10 @@ class PreferencesPanel(Panel):
             self._handle.dirty("viewport_chrome_idx")
             self._handle.dirty("viewport_toolbar_position_idx")
             self._handle.dirty("scale_idx")
+            self._handle.dirty("mask_overlay_color_idx")
             self._handle.dirty("native_floating_windows")
+            self._handle.dirty("use_legacy_capture_windows")
+            self._handle.dirty("slam_work_directory")
             self._handle.dirty("scene_upscaler_idx")
             self._handle.dirty("scene_upscaler_preset_idx")
             self._handle.dirty("scene_upscaler_has_preset")

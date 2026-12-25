@@ -8,6 +8,8 @@
 #include "core/point_cloud.hpp"
 #include "core/provenance.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_export_options.hpp"
+#include "core/temporal_splat_row.hpp"
 #include "io/error.hpp"
 #include "io/export_progress.hpp"
 #include <cmath>
@@ -49,7 +51,11 @@ namespace lfs::io {
         ExportProgressCallback progress_callback = nullptr;
         // Additional per-vertex float properties appended after the built-in PLY schema.
         std::vector<PlyAttributeBlock> extra_attributes = {};
+        std::optional<core::TemporalSplatTimeRange> temporal_time_range;
         std::optional<core::ProvenanceStamp> provenance{}; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
+        // When true, writes `comment SplatRenderMode: mip` in the PLY header.
+        // Defaults to splat_data.is_antialiased() in save_ply(const SplatData&, ...).
+        std::optional<bool> antialiased{};
     };
 
     /**
@@ -58,6 +64,12 @@ namespace lfs::io {
      * @note When async=true, returns immediately. Use returned future to check result.
      */
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const SplatData& splat_data, const PlySaveOptions& options);
+    [[nodiscard]] LFS_IO_API Result<void> save_asog(const SplatData& splat_data, const std::filesystem::path& output,
+                                                    std::optional<double> fps = {}, const ExportProgressCallback& progress = {},
+                                                    const core::TemporalExportOptions& precision = {},
+                                                    const std::function<bool()>& cancelled = {});
+    [[nodiscard]] LFS_IO_API Result<void> save_trigsbin(const SplatData& splat_data, const std::filesystem::path& output,
+                                                        std::optional<double> fps = {}, const ExportProgressCallback& progress = {});
     [[nodiscard]] LFS_IO_API Result<void> save_ply(const PointCloud& point_cloud, const PlySaveOptions& options);
 
     LFS_IO_API std::vector<std::string> get_ply_attribute_names(const SplatData& splat_data);

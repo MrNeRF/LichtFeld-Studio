@@ -1,15 +1,17 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "core/cuda/undistort/undistort.hpp"
 #include "core/image_codecs.hpp"
 #include "core/image_exr.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/shared_image_ops.hpp"
+#include "core/tensor_image.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "masked_image_fill.hpp"
+#include "pipelined_image_loader_detail.hpp"
+#include "video/cube_lut_tensor.hpp"
 
 #include <stb_image.h>
 #include <zstd.h>
@@ -31,6 +33,8 @@
 
 namespace lfs::io {
 
+    using namespace loader_detail;
+
     namespace {
 
         using lfs::core::DataType;
@@ -42,38 +46,6 @@ namespace lfs::io {
         constexpr float UINT16_SCALE = 1.0f / 65535.0f;
 
         using ReleaseFn = void (*)(void*);
-
-        // stb's filename API copies the path into a fixed buffer and opens it plainly, so long paths go
-        // through lfs::core::open_file and stb's FILE readers instead.
-        class StbFile {
-        public:
-            explicit StbFile(const std::filesystem::path& path) : file_(lfs::core::open_file(path, "rb")) {}
-            ~StbFile() {
-                if (file_)
-                    std::fclose(file_);
-            }
-            StbFile(const StbFile&) = delete;
-            StbFile& operator=(const StbFile&) = delete;
-            std::FILE* get() const { return file_; }
-
-        private:
-            std::FILE* file_;
-        };
-
-        bool stb_is_16_bit(const std::filesystem::path& path) {
-            const StbFile file(path);
-            return file.get() && stbi_is_16_bit_from_file(file.get());
-        }
-
-        stbi_uc* stb_load(const std::filesystem::path& path, int* w, int* h, int* channels, const int desired) {
-            const StbFile file(path);
-            return file.get() ? stbi_load_from_file(file.get(), w, h, channels, desired) : nullptr;
-        }
-
-        stbi_us* stb_load_16(const std::filesystem::path& path, int* w, int* h, int* channels, const int desired) {
-            const StbFile file(path);
-            return file.get() ? stbi_load_from_file_16(file.get(), w, h, channels, desired) : nullptr;
-        }
 
         TensorShape image_shape(const int height, const int width, const int channels) {
             if (channels == 1)
@@ -127,6 +99,28 @@ namespace lfs::io {
 
         Tensor float_to_uint8(const Tensor& image) {
             return image.clamp(0.0f, 1.0f).mul(255.0f).add(0.5f).to(DataType::UInt8).contiguous();
+        }
+
+        // The Int32 samples a 16-bit image is rounded to.
+        Tensor to_uint16_grid(const Tensor& image) {
+            return image.clamp(0.0f, 1.0f).mul(65535.0f).add(0.5f).to(DataType::Int32);
+        }
+
+        // Converts a float image decoded with decode_params_for(params) and only then rounds it to the
+        // requested format. Returns the 16-bit grid of a rounded float image, for a lossless cache.
+        Tensor apply_requested_input_lut(Tensor& image, const LoadParams& params) {
+            if (!params.input_lut)
+                return {};
+            video::applyCubeLut(image, *params.input_lut);
+            if (params.output_uint8) {
+                image = float_to_uint8(image);
+                return {};
+            }
+            if (params.decode_float)
+                return {};
+            auto grid = to_uint16_grid(image);
+            image = grid.to(DataType::Float32).div(65535.0f);
+            return grid;
         }
 
         lfs::core::UndistortParams undistort_for(const lfs::core::UndistortParams& params,
@@ -202,28 +196,34 @@ namespace lfs::io {
             Tensor alpha_grid; // whose Int32 samples a lossless cache keeps.
         };
 
+        // `source` is decode_params_for(params): an input LUT gets the colors at full precision.
         // A fill classifies the source alpha, then the resized alpha, and the warped alpha after a warp.
         DecodedRgba decode_rgba(const std::filesystem::path& path,
                                 const LoadParams& params,
+                                const LoadParams& source,
                                 const bool decode_16bit,
+                                const bool decode_float,
+                                const lfs::core::MaskSampling alpha_sampling,
                                 const bool alpha_is_transparency,
                                 const MaskedImageFill* const fill = nullptr) {
             if (params.sharpen.enabled())
                 throw std::invalid_argument("Sharpening training images needs the CUDA image loader");
             const auto rgba = load_rgba_image_cpu_decoded(path, params.undistort ? 1 : params.resize_factor,
                                                           params.undistort ? 0 : params.max_width, nullptr,
-                                                          decode_16bit, !alpha_is_transparency, fill);
+                                                          decode_16bit, !alpha_is_transparency, fill,
+                                                          params.undistort ? lfs::core::MaskSampling::Continuous : alpha_sampling,
+                                                          false, decode_float);
             Tensor rgb = rgba.slice(0, 0, 3).contiguous();
-            if (params.output_uint8)
+            if (source.output_uint8)
                 rgb = float_to_uint8(rgb);
             Tensor alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
             if (params.undistort) {
-                if (params.output_uint8)
+                if (source.output_uint8)
                     rgb = rgb.to(DataType::Float32).div(255.0f);
                 const auto scaled = undistort_for(*params.undistort, alpha, params.resize_factor, params.max_width);
                 rgb = lfs::core::undistort_image(rgb.contiguous(), scaled, nullptr);
-                alpha = lfs::core::undistort_mask(alpha.contiguous(), scaled, nullptr);
-                if (params.output_uint8)
+                alpha = lfs::core::undistort_mask_area(alpha.contiguous(), scaled, nullptr, alpha_sampling);
+                if (source.output_uint8)
                     rgb = float_to_uint8(rgb);
                 if (fill) {
                     MaskedImageFill warped = *fill;
@@ -234,7 +234,8 @@ namespace lfs::io {
                     fill_masked_planar_image(rgb, warped);
                 }
             }
-            auto alpha_grid = alpha.clamp(0.0f, 1.0f).mul(65535.0f).add(0.5f).to(DataType::Int32);
+            apply_requested_input_lut(rgb, params);
+            auto alpha_grid = to_uint16_grid(alpha);
             alpha = alpha_grid.to(DataType::Float32).div(65535.0f);
             return {rgb.contiguous(), alpha, alpha_grid};
         }
@@ -317,7 +318,7 @@ namespace lfs::io {
     bool PipelinedImageLoader::uses_portable_prepared_cache(const LoadParams& params) const {
         if (!params.undistort || params.skip_blob_cache || params.masked_fill)
             return false;
-        if (!(decodes_16bit(params) || params.decode_float))
+        if (!caches_losslessly(params) && !params.decode_float)
             return true;
         if (params.output_uint8)
             return false;
@@ -442,21 +443,15 @@ namespace lfs::io {
         }
     }
 
-    // The prepared-image policy: lossy JPEG for 8-bit, PNG16 for 16-bit samples, nothing for
-    // float decodes, 16-bit decodes converted to bytes, or requests that skip the blob cache.
+    // The prepared-image policy: lossy JPEG for 8-bit, PNG16 for 16-bit samples and input LUT results, nothing
+    // for float decodes, the bytes of either of those, or requests that skip the blob cache.
     bool PipelinedImageLoader::caches_portable_filled_rgb(const LoadParams& params) const {
-        return !params.skip_blob_cache && !params.decode_float && !(decodes_16bit(params) && params.output_uint8);
-    }
-
-    // The key CUDA reads an alpha mask's cached alpha from.
-    std::string PipelinedImageLoader::portable_alpha_cache_key(const std::filesystem::path& path, const LoadParams& params,
-                                                               const bool alpha_is_transparency) const {
-        return make_mask_cache_key(path, params) + (alpha_is_transparency ? "_transparency" : "");
+        return !params.skip_blob_cache && !params.decode_float && !(caches_losslessly(params) && params.output_uint8);
     }
 
     void PipelinedImageLoader::cache_portable_filled_rgb(const std::string& key, const Tensor& image,
                                                          const LoadParams& params) {
-        if (!decodes_16bit(params)) {
+        if (!caches_losslessly(params)) {
             cache_portable_prepared_image(key, image);
             return;
         }
@@ -465,7 +460,7 @@ namespace lfs::io {
             return;
         Tensor grid;
         try {
-            grid = image.clamp(0.0f, 1.0f).mul(65535.0f).add(0.5f).to(DataType::Int32);
+            grid = to_uint16_grid(image);
         } catch (const std::exception& e) {
             LOG_DEBUG("[PipelinedImageLoader] Optional prepared image cache store failed for {}: {}", key, e.what());
             warn_portable_cache_failure(e.what());
@@ -517,11 +512,11 @@ namespace lfs::io {
         // Preserve the existing lossy JPEG policy for 8-bit RGB. High-precision
         // Quantized results use PNG16, explicit floats EXR; evaluation and mask filling bypass.
         std::string prepared_key;
-        const bool lossless_cache = decodes_16bit(params) || params.decode_float;
+        const bool lossless_cache = caches_losslessly(params) || params.decode_float;
         if (uses_portable_prepared_cache(params)) {
             try {
                 prepared_key = make_cache_key(path, params);
-                const auto cached = prepared_key.empty() ? nullptr : load_cached_jpeg_blob(prepared_key);
+                const auto cached = prepared_key.empty() ? nullptr : load_cached_jpeg_blob(prepared_key, params);
                 if (cached) {
                     const auto grid = lfs::core::compute_undistort_grid(*params.undistort, params.resize_factor, params.max_width);
                     Tensor host;
@@ -577,12 +572,22 @@ namespace lfs::io {
                 warn_portable_cache_failure(e.what());
             }
         }
-        const bool float_decode = decodes_float(path, params);
+        if (params.input_lut)
+            warn_about_8bit_input_lut(path, warned_8bit_input_lut_);
+        // An input LUT gets the image at full precision. The bytes of a JPEG hold all of its precision.
+        auto source = decode_params_for(params);
+        if (params.input_lut && encoded && !params.masked_fill)
+            source.decode_16bit = params.decode_16bit;
+        const auto finished = [&](Tensor image) {
+            apply_requested_input_lut(image, params);
+            return image;
+        };
+        const bool float_decode = decodes_float(path, source);
         // A masked fill must be applied to the original samples before any resize.
-        if (!params.undistort && !float_decode && (!encoded || params.masked_fill))
-            return load_rgb_decoded_ahead(path, params, decodes_16bit(params));
+        if (!source.undistort && !float_decode && (!encoded || source.masked_fill))
+            return finished(load_rgb_decoded_ahead(path, source, decodes_16bit(source)));
         Tensor host;
-        if (float_decode || (params.undistort && decodes_16bit(params))) {
+        if (float_decode || (source.undistort && decodes_16bit(source))) {
             auto ahead = take_decoded_ahead(path, HostDecodeKind::Float32);
             auto [data, width, height, channels] = ahead
                                                        ? std::tuple{static_cast<float*>(ahead->data.release()), ahead->width, ahead->height, ahead->channels}
@@ -597,20 +602,20 @@ namespace lfs::io {
             } else if (channels == 4) {
                 host = host.slice(2, 0, 3);
             }
-            if (params.masked_fill) {
+            if (source.masked_fill) {
                 host = host.contiguous();
-                fill_masked_image_host(host, false, *params.masked_fill);
+                fill_masked_image_host(host, false, *source.masked_fill);
             }
             host = host.permute({2, 0, 1}).contiguous();
-        } else if (decodes_16bit(params)) {
-            auto [data, width, height, channels] = lfs::core::load_image_u16(path, params.resize_factor, params.max_width);
+        } else if (decodes_16bit(source)) {
+            auto [data, width, height, channels] = lfs::core::load_image_u16(path, source.resize_factor, source.max_width);
             if (!data)
                 throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
             host = host_uint16(data, image_shape(height, width, channels), lfs::core::free_image)
                        .permute({2, 0, 1})
                        .contiguous();
         } else {
-            auto ahead = params.undistort ? take_decoded_ahead(path, HostDecodeKind::UInt8) : std::nullopt;
+            auto ahead = source.undistort ? take_decoded_ahead(path, HostDecodeKind::UInt8) : std::nullopt;
             auto [data, width, height, channels] =
                 ahead ? std::tuple{static_cast<unsigned char*>(ahead->data.release()), ahead->width, ahead->height, ahead->channels}
                 : encoded != nullptr
@@ -620,19 +625,19 @@ namespace lfs::io {
                 throw std::runtime_error("Failed to decode image: " + lfs::core::path_to_utf8(path));
             std::unique_ptr<void, ReleaseFn> owner(data, lfs::core::free_image);
             // Only a full-resolution warp source gets here with a fill.
-            if (params.masked_fill)
-                fill_masked_image_host(data, width, height, channels, false, *params.masked_fill);
+            if (source.masked_fill)
+                fill_masked_image_host(data, width, height, channels, false, *source.masked_fill);
 
-            if (!params.undistort) {
-                const auto [target_w, target_h] = lfs::core::resized_image_dimensions(width, height, params.resize_factor, params.max_width);
+            if (!source.undistort) {
+                const auto [target_w, target_h] = lfs::core::resized_image_dimensions(width, height, source.resize_factor, source.max_width);
                 if (target_w != width || target_h != height) {
                     // A JPEG served from the compressed source cache follows the same
                     // Lanczos-2 filter and byte rounding as a freshly decoded image.
-                    auto source = to_device(upload, host_uint8(owner.release(), image_shape(height, width, channels), lfs::core::free_image));
+                    auto pixels = to_device(upload, host_uint8(owner.release(), image_shape(height, width, channels), lfs::core::free_image));
                     const auto* ops = lfs::core::shared_image_ops(config_.backend);
-                    auto resized = ops->resize(source, target_h, target_w, lfs::gpu_ops::Resample::LanczosRGB, 2);
-                    if (!params.output_uint8)
-                        return resized;
+                    auto resized = ops->resize(pixels, target_h, target_w, lfs::gpu_ops::Resample::LanczosRGB, 2);
+                    if (!source.output_uint8)
+                        return finished(std::move(resized));
                     auto result = Tensor::empty(resized.shape(), Device::GPU, DataType::UInt8);
                     ops->convert(resized, result, lfs::gpu_ops::ImageConversion::F32CHWToU8CHW,
                                  target_h, target_w, channels, {});
@@ -646,37 +651,39 @@ namespace lfs::io {
         // for a second or more, and everything submitted later, the viewer's frames
         // included, waits behind all queued warps. CPU decoding stays parallel.
         std::unique_lock<std::mutex> warp_lock;
-        if (params.undistort)
+        if (source.undistort)
             warp_lock = std::unique_lock(portable_warp_mutex_);
         Tensor image = to_device(upload, host);
-        if (!params.undistort && float_decode) {
-            const auto [target_width, target_height] = lfs::core::resized_image_dimensions(static_cast<int>(image.shape()[2]), static_cast<int>(image.shape()[1]), params.resize_factor, params.max_width);
+        if (!source.undistort && float_decode) {
+            const auto [target_width, target_height] = lfs::core::resized_image_dimensions(static_cast<int>(image.shape()[2]), static_cast<int>(image.shape()[1]), source.resize_factor, source.max_width);
             if (target_width != static_cast<int>(image.shape()[2]) || target_height != static_cast<int>(image.shape()[1]))
                 image = lfs::core::shared_image_ops(config_.backend)->resize(image, target_height, target_width, lfs::gpu_ops::Resample::LanczosFloatCHW, 2);
-            if (params.output_uint8)
+            if (source.output_uint8)
                 image = float_to_uint8(image);
-        } else if (!params.undistort && decodes_16bit(params)) {
+        } else if (!source.undistort && decodes_16bit(source)) {
             image = image.to(DataType::Float32).mul(UINT16_SCALE);
-            if (params.output_uint8)
+            if (source.output_uint8)
                 image = float_to_uint8(image);
-        } else if (!params.undistort && !params.output_uint8) {
+        } else if (!source.undistort && !source.output_uint8) {
             image = image.to(DataType::Float32).mul(UINT8_SCALE);
         }
 
         Tensor cache_grid;
-        if (params.undistort) {
-            const bool restore_uint8 = params.output_uint8;
+        if (source.undistort) {
+            const bool restore_uint8 = source.output_uint8;
             image = lfs::core::undistort_image(
-                image.contiguous(), undistort_for(*params.undistort, image, params.resize_factor, params.max_width), nullptr);
+                image.contiguous(), undistort_for(*source.undistort, image, source.resize_factor, source.max_width), nullptr);
             if (restore_uint8)
                 image = float_to_uint8(image);
-            else if (!params.decode_float) {
-                const auto quantized = image.clamp(0.0f, 1.0f).mul(65535.0f).add(0.5f).to(DataType::Int32);
+            else if (!source.decode_float) {
+                const auto quantized = to_uint16_grid(image);
                 if (!prepared_key.empty() && lossless_cache)
                     cache_grid = quantized;
                 image = quantized.to(DataType::Float32).div(65535.0f);
             }
         }
+        if (auto grid = apply_requested_input_lut(image, params); grid.is_valid() && !prepared_key.empty())
+            cache_grid = std::move(grid);
         image = image.contiguous();
         if (warp_lock.owns_lock()) {
             // Hold the permit until the warp and its full-resolution source retire
@@ -698,6 +705,82 @@ namespace lfs::io {
         return image;
     }
 
+    lfs::core::Tensor PipelinedImageLoader::upload_portable_decoded_u8(
+        const std::shared_ptr<const DecodedU8Frame>& frame, lfs::core::TensorUpload& upload) {
+        // The upload reads the cached bytes and keeps the frame until it has completed.
+        return to_device(upload, Tensor::from_external_owner(
+                                     const_cast<uint8_t*>(frame->pixels.get()), frame->shape(), Device::CPU,
+                                     DataType::UInt8, std::const_pointer_cast<DecodedU8Frame>(frame)));
+    }
+
+    void PipelinedImageLoader::capture_portable_decoded_u8(const PrefetchedImage& item, const Tensor& image) {
+        if (!item.keeps_decoded_u8 || image.dtype() != DataType::UInt8 || image.ndim() != 3 || image.shape()[0] != 3 ||
+            !admits_decoded_u8_frame(item.cache_key, item.params, image.bytes(), item.loader_generation))
+            return;
+        try {
+            const auto host = std::make_shared<const Tensor>(image.contiguous().to_pageable_host());
+            put_in_decoded_u8_cache(
+                item.cache_key,
+                std::make_shared<DecodedU8Frame>(DecodedU8Frame{
+                    .height = host->shape()[1],
+                    .width = host->shape()[2],
+                    .pixels = std::shared_ptr<const uint8_t[]>(host, host->ptr<uint8_t>())}),
+                item.loader_generation);
+        } catch (const std::exception& e) {
+            LOG_DEBUG("[PipelinedImageLoader] Decoded uint8 cache capture skipped for {}: {}", item.cache_key, e.what());
+        }
+    }
+
+    // The prepared mask on its byte grid, as Float32 [H, W].
+    lfs::core::Tensor PipelinedImageLoader::load_portable_mask(const PrefetchedImage& item, const LoadParams& params) {
+        const auto* const ops = lfs::core::shared_image_ops(config_.backend);
+        const bool three_class = item.mask_params.sampling == lfs::core::MaskSampling::ThreeClass;
+        Tensor mask = load_mask_image_cpu_decoded(item.path, {}).squeeze(0);
+        mask = combine_extra_masks(std::move(mask), item.extra_mask_paths, item.mask_params, nullptr);
+        const int height = static_cast<int>(mask.shape()[0]);
+        const int width = static_cast<int>(mask.shape()[1]);
+        if (item.undistort) {
+            // The warp classifies three-class source samples itself.
+            const auto scaled = undistort_for(*item.undistort, mask, params.resize_factor, params.max_width);
+            mask = lfs::core::undistort_mask_area(mask.contiguous(), scaled, nullptr, item.mask_params.sampling);
+        } else if (const auto [target_w, target_h] = sidecar_target_size(item, width, height); three_class) {
+            mask = lfs::core::resize_three_class_mask(mask.contiguous(), target_h, target_w, nullptr);
+        } else if (target_w != width || target_h != height) {
+            mask = ops->resize(mask.contiguous(), target_h, target_w, lfs::gpu_ops::Resample::LanczosGray, 2);
+        }
+        mask = mask.contiguous();
+        ops->mask(mask, lfs::gpu_ops::MaskTransform::QuantizeByteGrid, 0.0f);
+        return mask;
+    }
+
+    // The source-grid mask of a masked fill, on the host: a mask file before an in-memory mask,
+    // combined with the camera's extra masks.
+    lfs::core::Tensor PipelinedImageLoader::load_portable_fill_mask(const PrefetchedImage& item,
+                                                                    lfs::core::TensorUpload& upload) {
+        Tensor mask = item.rgb_mask_path ? load_fill_mask(*item.rgb_mask_path) : *item.rgb_mask;
+        if (!mask.is_valid() || item.extra_mask_paths.empty())
+            return mask;
+        if (mask.ndim() == 3)
+            mask = mask.squeeze(mask.shape()[0] == 1 ? 0 : 2);
+        const auto* const ops = lfs::core::shared_image_ops(config_.backend);
+        const size_t height = mask.shape()[0], width = mask.shape()[1];
+        if (mask.device() == Device::CPU)
+            mask = to_device(upload, mask.contiguous());
+        if (mask.dtype() == DataType::UInt8) {
+            auto normalized = Tensor::empty(mask.shape(), Device::GPU, DataType::Float32);
+            ops->convert(mask.contiguous(), normalized, lfs::gpu_ops::ImageConversion::MaskU8HWToF32HW, height, width, 1, {});
+            mask = std::move(normalized);
+        } else if (mask.dtype() != DataType::Float32) {
+            mask = mask.to(DataType::Float32);
+        }
+        mask = combine_extra_masks(std::move(mask), item.extra_mask_paths, item.mask_params, nullptr).contiguous();
+        // A TIFF keeps more precision than the byte grid of the prepared sidecar mask.
+        if ((item.rgb_mask_path && is_tiff_mask_path(*item.rgb_mask_path)) ||
+            std::ranges::any_of(item.extra_mask_paths, is_tiff_mask_path))
+            ops->mask(mask, lfs::gpu_ops::MaskTransform::QuantizeByteGrid, 0.0f);
+        return mask.cpu();
+    }
+
     void PipelinedImageLoader::portable_process_thread_func() {
         const lfs::core::GpuBackendScope backend(config_.backend);
         // A worker upload must not order unrelated prefetched images against
@@ -715,12 +798,15 @@ namespace lfs::io {
         struct ImageDecodeTimer {
             explicit ImageDecodeTimer(PipelinedImageLoader& owner)
                 : loader(owner),
-                  decoding(owner.host_image_decodes_.fetch_add(1, std::memory_order_relaxed) + 1) {}
+                  decoding(owner.host_image_decodes_.fetch_add(1, std::memory_order_relaxed) + 1) {
+                output_queue_wait = {};
+            }
             ~ImageDecodeTimer() {
                 loader.host_image_decodes_.fetch_sub(1, std::memory_order_relaxed);
-                loader.record_decode_latency(
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() /
-                    static_cast<double>(decoding));
+                // Waiting for training to take an image says nothing about decode speed.
+                const auto busy = std::chrono::steady_clock::now() - start - output_queue_wait;
+                loader.record_decode_latency(std::chrono::duration<double, std::milli>(busy).count() /
+                                             static_cast<double>(decoding));
             }
             PipelinedImageLoader& loader;
             const size_t decoding;
@@ -739,6 +825,9 @@ namespace lfs::io {
             LoadParams params = item.params;
             params.undistort = item.undistort;
             std::optional<MaskedImageFill> fill;
+            const auto alpha_key = [&] {
+                return alpha_cache_key(item.path, item.params, item.alpha_mask_params.sampling, item.alpha_is_transparency);
+            };
 
             const auto fail = [&](const std::string& failure) {
                 if (item.alpha_as_mask) {
@@ -793,23 +882,29 @@ namespace lfs::io {
                         warn_portable_cache_failure(e.what());
                     }
                 } else if (item.is_cache_hit) {
-                    // Masked RGB prepared on an earlier visit, with its alpha for an alpha mask.
+                    // Finished uint8 RGB, or masked RGB prepared on an earlier visit, with its alpha for an alpha mask.
                     Tensor rgb, alpha;
                     try {
-                        rgb = decode_portable_filled_rgb(*item.jpeg_data, params, upload);
+                        rgb = item.decoded_u8 ? upload_portable_decoded_u8(item.decoded_u8, upload)
+                                              : decode_portable_filled_rgb(*item.jpeg_data, params, upload);
                         if (item.alpha_as_mask)
                             alpha = decode_portable_alpha(*item.alpha_data, rgb.shape()[2], rgb.shape()[1], upload);
                     } catch (const std::exception& e) {
                         // A damaged entry is dropped, and the source is prepared again below.
                         LOG_DEBUG("[PipelinedImageLoader] Optional prepared image cache read failed for {}: {}",
                                   lfs::core::path_to_utf8(item.path), e.what());
-                        invalidate_cache_entry(item.cache_key);
+                        decoded_u8_cache_.erase(item.cache_key);
+                        item.decoded_u8.reset();
+                        if (item.jpeg_data)
+                            invalidate_cache_entry(item.cache_key);
+                        item.jpeg_data.reset();
                         if (item.alpha_as_mask)
-                            invalidate_cache_entry(portable_alpha_cache_key(item.path, item.params, item.alpha_is_transparency));
+                            invalidate_cache_entry(alpha_key());
                         warn_portable_cache_failure(e.what());
                         rgb = {};
                     }
                     if (rgb.is_valid()) {
+                        capture_portable_decoded_u8(item, rgb);
                         try_complete_pair(item.sequence_id, item.loader_generation, std::move(rgb),
                                           item.alpha_as_mask ? std::optional{finish_mask(std::move(alpha), item.alpha_mask_params)}
                                                              : std::nullopt);
@@ -822,40 +917,22 @@ namespace lfs::io {
                                                      .invert = item.alpha_mask_params.invert,
                                                      .threshold = item.alpha_mask_params.threshold,
                                                      .keep_high_band = item.mask_keep_high_band});
-                    auto rgba = decode_rgba(item.path, params, config_.use_16bit_color, item.alpha_is_transparency,
+                    if (params.input_lut)
+                        warn_about_8bit_input_lut(item.path, warned_8bit_input_lut_);
+                    const auto source = decode_params_for(params);
+                    auto rgba = decode_rgba(item.path, params, source, decodes_16bit(source), decodes_float(item.path, source),
+                                            item.alpha_mask_params.sampling, item.alpha_is_transparency,
                                             fill ? &*fill : nullptr);
                     if (item.caches_filled_rgb) {
                         cache_portable_filled_rgb(item.cache_key, rgba.rgb, params);
-                        cache_portable_prepared_image(portable_alpha_cache_key(item.path, item.params, item.alpha_is_transparency),
-                                                      rgba.alpha_grid.unsqueeze(0), PORTABLE_PNG_CACHE_MAX_BYTES, true);
+                        cache_portable_prepared_image(alpha_key(), rgba.alpha_grid.unsqueeze(0),
+                                                      PORTABLE_PNG_CACHE_MAX_BYTES, true);
                     }
+                    capture_portable_decoded_u8(item, rgba.rgb);
                     try_complete_pair(item.sequence_id, item.loader_generation, std::move(rgba.rgb),
                                       finish_mask(std::move(rgba.alpha), item.alpha_mask_params));
                 } else if (item.is_mask) {
-                    int width = 0, height = 0, channels = 0;
-                    stbi_uc* const gray = stb_load(item.path, &width, &height, &channels, 1);
-                    if (!gray)
-                        throw std::runtime_error("Failed to decode mask");
-                    const auto [target_w, target_h] = sidecar_target_size(item, width, height);
-                    Tensor mask;
-                    if (target_w == width && target_h == height) {
-                        auto bytes = to_device(upload, host_uint8(gray, image_shape(height, width, 1), stbi_image_free));
-                        mask = Tensor::empty(bytes.shape(), Device::GPU, DataType::Float32);
-                        lfs::core::shared_image_ops(config_.backend)->convert(bytes, mask, lfs::gpu_ops::ImageConversion::MaskU8HWToF32HW, static_cast<size_t>(height), static_cast<size_t>(width), 1, {});
-                    } else {
-                        auto bytes = to_device(upload, host_uint8(gray, image_shape(height, width, 1), stbi_image_free));
-                        Tensor source = Tensor::empty(bytes.shape(), Device::GPU, DataType::Float32);
-                        lfs::core::shared_image_ops(config_.backend)->convert(bytes, source, lfs::gpu_ops::ImageConversion::MaskU8HWToF32HW, static_cast<size_t>(height), static_cast<size_t>(width), 1, {});
-                        mask = lfs::core::shared_image_ops(config_.backend)->resize(source, target_h, target_w, lfs::gpu_ops::Resample::LanczosGray, 2);
-                    }
-                    if (item.undistort) {
-                        const auto scaled = undistort_for(*item.undistort, mask, params.resize_factor, params.max_width);
-                        const auto* const ops = lfs::core::shared_image_ops(config_.backend);
-                        mask = ops && ops->undistort ? ops->undistort(mask.contiguous(), scaled, true)
-                                                     : lfs::core::undistort_mask(mask.contiguous(), scaled, nullptr);
-                    }
-                    if (const auto* const ops = lfs::core::shared_image_ops(config_.backend); ops && ops->mask)
-                        ops->mask(mask, lfs::gpu_ops::MaskTransform::QuantizeByteGrid, 0.0f);
+                    Tensor mask = load_portable_mask(item, params);
                     // The waiting RGB refills its output grid with these byte-grid values.
                     if (item.mask_source_promise)
                         item.mask_source_promise->set_value(mask.cpu());
@@ -863,34 +940,15 @@ namespace lfs::io {
                                       finish_mask(std::move(mask), item.mask_params));
                 } else if (item.is_depth || item.is_normal) {
                     const int channels = item.is_depth ? 1 : 3;
-                    const bool sixteen_bit = stb_is_16_bit(item.path);
-                    int width = 0, height = 0, source_channels = 0;
-                    Tensor samples;
-                    if (sixteen_bit) {
-                        stbi_us* const data = stb_load_16(item.path, &width, &height, &source_channels, channels);
-                        if (!data)
-                            throw std::runtime_error(item.is_depth ? "Failed to decode 16-bit depth"
-                                                                   : "Failed to decode 16-bit normal map");
-                        samples = host_uint16(data, image_shape(height, width, channels), stbi_image_free);
-                    } else {
-                        stbi_uc* const data = stb_load(item.path, &width, &height, &source_channels, channels);
-                        if (data) {
-                            samples = host_uint8(data, image_shape(height, width, channels), stbi_image_free);
-                        } else {
-                            auto [pixels, w, h, count] = lfs::core::load_image_float(item.path);
-                            if (!pixels || count != channels) {
-                                if (pixels)
-                                    lfs::core::free_image_float(pixels);
-                                throw std::runtime_error(item.is_depth ? "Failed to decode depth" : "Failed to decode normal map");
-                            }
-                            width = w;
-                            height = h;
-                            samples = Tensor::from_blob(pixels, image_shape(height, width, channels),
-                                                        Device::CPU, DataType::Float32)
-                                          .clone();
-                            lfs::core::free_image_float(pixels);
-                        }
-                    }
+                    const auto file = load_prior_samples(item.path, channels);
+                    const bool sixteen_bit = file.type == PriorSamples::Type::UInt16;
+                    const int width = file.width, height = file.height;
+                    const auto shape = image_shape(height, width, channels);
+                    Tensor samples = sixteen_bit ? host_uint16(file.data.get(), shape, [](void*) {})
+                                                 : Tensor::from_external_owner(
+                                                       file.data.get(), shape, Device::CPU,
+                                                       file.type == PriorSamples::Type::UInt8 ? DataType::UInt8 : DataType::Float32,
+                                                       file.data);
                     samples = to_device(upload, samples);
 
                     const auto [target_w, target_h] = sidecar_target_size(item, width, height);
@@ -929,7 +987,8 @@ namespace lfs::io {
                     try {
                         const bool quantize = !item.prior_own_size &&
                                               (item.is_normal || samples.dtype() != DataType::Float32 || lfs::core::image_quantization_step(item.path) != 0.0f);
-                        put_in_jpeg_cache(item.cache_key, encode_prior_cache(prior, quantize, item.is_normal));
+                        if (!item.skip_sidecar_cache && !item.params.skip_blob_cache)
+                            put_in_jpeg_cache(item.cache_key, encode_prior_cache(prior, quantize, item.is_normal));
                     } catch (const std::exception& e) {
                         LOG_DEBUG("Prepared prior cache write failed for {}: {}", item.cache_key, e.what());
                         warn_portable_cache_failure(e.what());
@@ -942,9 +1001,8 @@ namespace lfs::io {
                                           std::nullopt, std::nullopt, std::move(prior));
                     }
                 } else {
-                    // The source mask of the CUDA cold path: a mask file before an in-memory mask.
                     if (item.fill_masked_rgb && (item.rgb_mask_path || item.rgb_mask)) {
-                        auto source_mask = item.rgb_mask_path ? load_fill_mask(*item.rgb_mask_path) : *item.rgb_mask;
+                        auto source_mask = load_portable_fill_mask(item, upload);
                         if (source_mask.is_valid()) {
                             fill.emplace(MaskedImageFill{.mask = std::move(source_mask),
                                                          .invert = item.mask_params.invert,
@@ -953,9 +1011,8 @@ namespace lfs::io {
                             params.masked_fill = &*fill;
                         }
                     }
-                    // jpeg_data holds the source's own bytes unless it was a prepared image.
-                    auto image = decode_portable_rgb(item.path, params, upload,
-                                                     item.is_cache_hit ? nullptr : item.jpeg_data.get());
+                    // jpeg_data holds the source's own bytes: prepared images were delivered above.
+                    auto image = decode_portable_rgb(item.path, params, upload, item.jpeg_data.get());
                     if (fill) {
                         // As CUDA, refill the output grid: with the sidecar's prepared mask when it
                         // was decoded alongside, else with the source mask where the grids agree.
@@ -972,6 +1029,7 @@ namespace lfs::io {
                     }
                     if (item.caches_filled_rgb)
                         cache_portable_filled_rgb(item.cache_key, image, params);
+                    capture_portable_decoded_u8(item, image);
                     try_complete_pair(item.sequence_id, item.loader_generation, std::move(image),
                                       std::nullopt);
                 }

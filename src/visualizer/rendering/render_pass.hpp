@@ -9,6 +9,7 @@
 #include "internal/viewport.hpp"
 #include "rendering_types.hpp"
 #include "scene/scene_render_state.hpp"
+#include <cassert>
 #include <chrono>
 #include <optional>
 #include <rendering/frame_contract.hpp>
@@ -46,11 +47,14 @@ namespace lfs::vis {
         glm::mat4 cropbox_transform{1};
         bool cropbox_affects_render = true;
         int cropbox_parent_node_index = -1;
+        // The volume being previewed. NULL_NODE when the preview has no scene volume.
+        core::NodeId cropbox_node_id = core::NULL_NODE;
         bool ellipsoid_active = false;
         glm::vec3 ellipsoid_radii{1};
         glm::mat4 ellipsoid_transform{1};
         bool ellipsoid_affects_render = true;
         int ellipsoid_parent_node_index = -1;
+        core::NodeId ellipsoid_node_id = core::NULL_NODE;
         bool node_box_active = false;
         glm::mat4 node_box_transform{1};
         glm::mat4 node_box_falloff_transform{1};
@@ -60,15 +64,16 @@ namespace lfs::vis {
         glm::mat4 node_ellipsoid_falloff_transform{1};
         bool node_ellipsoid_has_falloff = false;
         bool crop_polygon_active = false;
-        std::vector<glm::vec2> crop_polygon_vertices;
+        std::vector<glm::vec2> crop_polygon_vertices{};
         float crop_polygon_half_depth = 1.0f;
         glm::mat4 crop_polygon_transform{1};
         bool crop_polygon_affects_render = true;
         int crop_polygon_parent_node_index = -1;
+        core::NodeId crop_polygon_node_id = core::NULL_NODE;
         // Outline being drawn, in visualizer world space; the cursor point
         // lies on the drawing plane and trails the last placed vertex.
-        std::vector<glm::vec3> crop_polygon_draft;
-        std::optional<glm::vec3> crop_polygon_draft_cursor;
+        std::vector<glm::vec3> crop_polygon_draft{};
+        std::optional<glm::vec3> crop_polygon_draft_cursor{};
     };
 
     struct FrameViewPanel {
@@ -97,9 +102,20 @@ namespace lfs::vis {
         RenderSettings settings;
         glm::ivec2 render_size;
         glm::ivec2 viewport_pos;
+        // On-screen viewport height the stored orthographic zoom refers to. The raster
+        // target may be smaller or larger (render scale, upscaling, interactive resize,
+        // memory pressure, HiDPI); makeFrameView rescales the zoom so the displayed world
+        // extent, and with it gizmos and picking, does not change with the raster
+        // resolution. Zero when the settings already hold the scale of the raster target
+        // (previews and exports resolve it themselves).
+        int ortho_reference_height = 0;
+        std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in pixels of render_size.
+        glm::vec2 ortho_shear{0.0f};
+        float ortho_focus_distance = 0.0f;
         DirtyMask frame_dirty = 0;
         bool training_active = false;
         bool depth_window_drag_preview = false;
+        bool has_learned_skybox = false;
         bool deterministic_export = false;
         bool gaussian_selection_visible = true;
         // Surface tools must not unproject HiGS batch-approximate depth.
@@ -109,34 +125,45 @@ namespace lfs::vis {
         GizmoState gizmo;
         int hovered_camera_id = -1;
         int current_camera_id = -1;
+        int current_camera_view_index = -1;
         int hovered_gaussian_id = -1;
         std::vector<FrameViewPanel> view_panels;
         glm::vec2 scene_jitter_pixels{0.0f};
 
+        // Orthographic pixels per world unit of a raster target of the given height.
+        [[nodiscard]] float rasterOrthoScale(const Viewport& source, const int raster_height) const {
+            return source.rasterOrthoScale(
+                settings.ortho_scale, raster_height, static_cast<float>(ortho_reference_height));
+        }
+
         [[nodiscard]] lfs::rendering::FrameView makeFrameView(const Viewport& source,
                                                               const glm::ivec2 size) const {
+            assert(!intrinsics_override || size == render_size);
+            // The screen window of the depth filter ignores temporal jitter, not the lens.
             std::optional<lfs::rendering::CameraIntrinsics> containment_intrinsics;
             if (!settings.orthographic) {
                 const auto [fx, fy] =
                     lfs::rendering::computePixelFocalLengths(size, settings.focal_length_mm);
-                containment_intrinsics = lfs::rendering::CameraIntrinsics{
+                containment_intrinsics = intrinsics_override.value_or(lfs::rendering::CameraIntrinsics{
                     .focal_x = fx,
                     .focal_y = fy,
                     .center_x = 0.5f * static_cast<float>(size.x),
                     .center_y = 0.5f * static_cast<float>(size.y),
-                };
+                });
             }
             return {.rotation = source.getRotationMatrix(),
                     .translation = source.getTranslation(),
                     .size = size,
                     .focal_length_mm = settings.focal_length_mm,
-                    .intrinsics_override = std::nullopt,
+                    .intrinsics_override = intrinsics_override,
                     .containment_intrinsics = containment_intrinsics,
-                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
-                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
-                                                             : lfs::rendering::DEFAULT_FAR_PLANE,
+                    .near_plane = lfs::rendering::defaultNearPlane(settings.orthographic),
+                    .far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                   settings.depth_clip_far),
                     .orthographic = settings.orthographic,
-                    .ortho_scale = settings.ortho_scale,
+                    .ortho_scale = rasterOrthoScale(source, size.y),
+                    .ortho_shear = settings.orthographic && size == render_size ? ortho_shear : glm::vec2(0.0f),
+                    .ortho_focus_distance = ortho_focus_distance,
                     .background_color = settings.background_color};
         }
 
@@ -156,7 +183,9 @@ namespace lfs::vis {
                     .size = frame_view.size,
                     .focal_length_mm = frame_view.focal_length_mm,
                     .orthographic = frame_view.orthographic,
-                    .ortho_scale = frame_view.ortho_scale};
+                    .ortho_scale = frame_view.ortho_scale,
+                    .near_plane = frame_view.near_plane,
+                    .far_plane = frame_view.far_plane};
         }
 
         [[nodiscard]] lfs::rendering::ViewportData makeViewportData() const {
@@ -172,6 +201,12 @@ namespace lfs::vis {
         std::shared_ptr<lfs::core::Tensor> depth;
         float start_position = 0.0f;
         float end_position = 1.0f;
+        lfs::rendering::ArtifactPixelGeometry pixel_geometry;
+        float near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+        float far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+        bool orthographic = false;
+        bool depth_is_ndc = false;
+        bool exact_depth = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;
@@ -208,6 +243,12 @@ namespace lfs::vis {
                 .depth = result.depth_panels[i].depth,
                 .start_position = result.depth_panels[i].start_position,
                 .end_position = result.depth_panels[i].end_position,
+                .pixel_geometry = result.depth_panels[i].pixel_geometry,
+                .near_plane = result.depth_panels[i].near_plane,
+                .far_plane = result.depth_panels[i].far_plane,
+                .orthographic = result.depth_panels[i].orthographic,
+                .depth_is_ndc = result.depth_panels[i].depth_is_ndc,
+                .exact_depth = result.depth_panels[i].exact_depth,
             };
         }
         return metadata;

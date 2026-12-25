@@ -11,7 +11,9 @@
 #include "training/strategies/strategy_factory.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -62,7 +64,7 @@ namespace {
     }
 
     float expect_loss_contract(PPISP& ppisp) {
-        const auto loss = ppisp.reg_loss_gpu();
+        const auto loss = ppisp.reg_forward_and_backward();
         EXPECT_TRUE(loss.is_valid());
         EXPECT_EQ(loss.device(), Device::GPU);
         EXPECT_EQ(loss.ndim(), 1u);
@@ -182,10 +184,10 @@ namespace {
         EXPECT_EQ(live.get_step(), source.get_step());
 
         float restored = 0.0f;
+        live.zero_grad();
         EXPECT_NO_THROW(restored = expect_loss_contract(live));
         EXPECT_NEAR(restored, expected, 1e-5f);
 
-        EXPECT_NO_THROW(live.reg_backward());
         live.optimizer_step();
         const float after_step = expect_loss_contract(live);
         EXPECT_TRUE(std::isfinite(after_step));
@@ -271,6 +273,117 @@ namespace {
         PPISP absent_loaded(1);
         absent_loaded.deserialize(absent_blob);
         EXPECT_FALSE(absent_loaded.exif_exposure_mean().has_value());
+    }
+
+    TEST_F(PPISPCheckpointRoundtripTest, LateEnabledVignettingStepCountRoundTripsThroughCheckpoint) {
+        using namespace lfs::training;
+        auto make_env = [&]() {
+            auto model = lfs::test::licht::make_splat(8);
+            for (auto* tensor : {&model->means(), &model->sh0(), &model->scaling_raw(),
+                                 &model->rotation_raw(), &model->opacity_raw()}) {
+                *tensor = tensor->cuda();
+            }
+            auto strategy = StrategyFactory::instance().create("mcmc", *model);
+            lfs::core::param::TrainingParameters params;
+            params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.iterations = 1000;
+            params.optimization.max_cap = 16;
+            params.optimization.sh_degree = 0;
+            params.optimization.use_ppisp = true;
+            (*strategy)->initialize(params.optimization);
+            return std::tuple{std::move(model), std::move(strategy), params};
+        };
+
+        auto [src_model, src_strategy, src_params] = make_env();
+        ASSERT_TRUE(src_strategy);
+        PPISPConfig config;
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.lr = 0.01;
+
+        PPISP source(1000, config);
+        register_test_frames(source);
+        source.set_train_vignetting(false);
+        for (int64_t i = 0; i < source.vignetting_start_step() + 200; ++i)
+            source.scheduler_step();
+        ASSERT_EQ(source.vignetting_update_count(), 0);
+
+        source.set_train_vignetting(true);
+        update_ppisp(source, 20, 101, 0.25f, 0.50f, 1);
+        ASSERT_EQ(source.vignetting_update_count(), 1);
+        ASSERT_EQ(source.get_step(), source.vignetting_start_step() + 201);
+
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        auto saved = serialize_checkpoint(
+            stream, static_cast<int>(source.get_step()), **src_strategy, src_params, nullptr, &source, nullptr);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+        const auto bytes = stream.str();
+        std::istringstream input(bytes, std::ios::binary);
+        auto [dst_model, dst_strategy, dst_params] = make_env();
+        ASSERT_TRUE(dst_strategy);
+        PPISP restored(1000, config);
+        register_test_frames(restored);
+        auto loaded = load_checkpoint(
+            input, bytes.size(), **dst_strategy, dst_params, nullptr, &restored, nullptr);
+        ASSERT_TRUE(loaded) << loaded.error();
+        EXPECT_EQ(restored.vignetting_update_count(), 1);
+        EXPECT_EQ(restored.get_step(), source.get_step());
+
+        restored.set_train_vignetting(true);
+        update_ppisp(source, 20, 101, 0.30f, 0.40f, 1);
+        update_ppisp(restored, 20, 101, 0.30f, 0.40f, 1);
+        EXPECT_EQ(restored.vignetting_update_count(), 2);
+        const auto expected = source.vignetting_params().cpu().contiguous().to_vector();
+        const auto actual = restored.vignetting_params().cpu().contiguous().to_vector();
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(actual[i], expected[i], 1e-6f) << i;
+        }
+    }
+
+    TEST_F(PPISPCheckpointRoundtripTest, DeserializeVignettingStepsRejectsOverflowAndNegativeCounts) {
+        PPISP source(100);
+        register_test_frames(source);
+        std::stringstream valid_block(std::ios::in | std::ios::out | std::ios::binary);
+        source.serialize_vignetting_steps(valid_block);
+        const std::string base = valid_block.str();
+        ASSERT_EQ(base.size(), sizeof(uint32_t) * 2 + sizeof(int64_t));
+
+        for (const int64_t bad_count : {
+                 int64_t{-1},
+                 PPISP::kMaxOptimizerSteps + 1,
+                 std::numeric_limits<int64_t>::max(),
+             }) {
+            std::string corrupted = base;
+            std::memcpy(corrupted.data() + sizeof(uint32_t) * 2, &bad_count, sizeof(bad_count));
+            std::istringstream in(corrupted, std::ios::binary);
+            PPISP target(100);
+            register_test_frames(target);
+            EXPECT_THROW(target.deserialize_vignetting_steps(in), std::runtime_error) << bad_count;
+        }
+
+        // Main PPISP checkpoint step_ must enforce the same upper bound to prevent step_ + 1 overflow.
+        std::stringstream full_ckpt(std::ios::in | std::ios::out | std::ios::binary);
+        source.serialize(full_ckpt);
+        const std::string full_bytes = full_ckpt.str();
+        // Header: magic(4) + version(4) + num_cameras(4) + num_frames(4) + config_schema(4) + config_size(4) + config_v3(100)
+        constexpr size_t kStepOffset = 4 * 6 + 100;
+        ASSERT_GT(full_bytes.size(), kStepOffset + sizeof(int64_t));
+        for (const int64_t bad_step : {
+                 int64_t{-1},
+                 PPISP::kMaxOptimizerSteps + 1,
+                 std::numeric_limits<int64_t>::max(),
+             }) {
+            std::string corrupted = full_bytes;
+            std::memcpy(corrupted.data() + kStepOffset, &bad_step, sizeof(bad_step));
+            std::istringstream in(corrupted, std::ios::binary);
+            PPISP target(100);
+            EXPECT_THROW(target.deserialize(in), std::runtime_error) << bad_step;
+        }
     }
 
 } // namespace

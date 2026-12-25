@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "scene/scene_manager.hpp"
+#include "core/camera_lens_geometry.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/editor_context.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/localization_manager.hpp"
+#include "core/gpu_device_runtime.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/mesh_data.hpp"
@@ -17,15 +19,19 @@
 #include "core/scene_merge.hpp"
 #include "core/services.hpp"
 #include "core/sh_value_quant.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor_backend.hpp"
 #include "geometry/bounding_box.hpp"
 #include "geometry/euclidean_transform.hpp"
 #include "gui/gui_manager.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "io/splat_path.hpp"
+#include "io/temporal_export.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "operator/operator_registry.hpp"
@@ -38,6 +44,7 @@
 #include "scene/splat_tile_streamer.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/camera_training_notice.hpp"
 #include "training/checkpoint.hpp"
 #include <sstream>
 #if LFS_BUILD_TRAINER
@@ -47,6 +54,7 @@
 #endif
 #include "core/camera_metrics.hpp"
 #include "io/ppisp_file.hpp"
+#include "training/components/temporal_capture.hpp"
 #if LFS_BUILD_TRAINER
 #include "training/trainer.hpp"
 #endif
@@ -63,6 +71,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <format>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_access.hpp>
@@ -79,7 +88,106 @@
 namespace lfs::vis {
 
     namespace {
+        constexpr std::string_view kSlamInMemoryLoader = "slam_in_memory";
+
         constexpr float DEFAULT_VOXEL_SIZE = 0.01f;
+
+        [[nodiscard]] float computeRobustPointSpan(const core::Tensor& means) {
+            if (!means.is_valid() || means.ndim() != 2 || means.shape()[1] != 3 ||
+                means.shape()[0] == 0 || means.dtype() != core::DataType::Float32) {
+                return 0.0f;
+            }
+            const size_t total = means.shape()[0];
+            const size_t stride = std::max<size_t>(1, total / 4096);
+            core::Tensor sampled_cpu;
+            if (means.device() == core::Device::CPU && means.is_contiguous()) {
+                sampled_cpu = means;
+            } else if (stride > 1) {
+                const size_t k = (total + stride - 1) / stride;
+                std::vector<int> idx(k);
+                for (size_t i = 0; i < k; ++i)
+                    idx[i] = static_cast<int>(i * stride);
+                const auto idx_t = core::Tensor::from_vector(idx, {k}, means.device());
+                sampled_cpu = means.index_select(0, idx_t).cpu().contiguous();
+            } else {
+                sampled_cpu = means.cpu().contiguous();
+            }
+            const float* p = sampled_cpu.ptr<float>();
+            const size_t n = sampled_cpu.shape()[0];
+            const size_t step = (means.device() == core::Device::CPU && means.is_contiguous()) ? stride : 1;
+            std::array<std::vector<float>, 3> axes;
+            for (int a = 0; a < 3; ++a)
+                axes[a].reserve(n / step + 1);
+            for (size_t i = 0; i < n; i += step) {
+                const float x = p[3 * i + 0];
+                const float y = p[3 * i + 1];
+                const float z = p[3 * i + 2];
+                if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+                    continue;
+                axes[0].push_back(x);
+                axes[1].push_back(y);
+                axes[2].push_back(z);
+            }
+            if (axes[0].size() < 16)
+                return 0.0f;
+            glm::vec3 ext(0.0f);
+            for (int a = 0; a < 3; ++a) {
+                auto& v = axes[a];
+                const size_t lo = (v.size() * 10) / 100;
+                const size_t hi = (v.size() * 90) / 100;
+                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(lo), v.end());
+                const float q10 = v[lo];
+                std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(hi), v.end());
+                const float q90 = v[hi];
+                ext[a] = std::max(0.0f, q90 - q10);
+            }
+            const float len = glm::length(ext);
+            return (std::isfinite(len) && len > 1e-4f) ? len : 0.0f;
+        }
+
+        [[nodiscard]] float computePointCloudVoxelSizeForSpan(const float span, const size_t num_points) {
+            if (!(span > 1e-4f) || num_points == 0)
+                return 0.0025f;
+            const float inv_sqrt_n = 1.0f / std::sqrt(static_cast<float>(std::max<size_t>(num_points, 1000)));
+            if (num_points >= 150000) {
+                return std::clamp(0.50f * span * inv_sqrt_n, 0.0004f, 0.0040f);
+            }
+            return std::clamp(0.65f * span * inv_sqrt_n, 0.0008f, 0.0075f);
+        }
+
+        [[nodiscard]] float computePointCloudVoxelSizeForNode(const core::Scene& scene,
+                                                              const core::NodeId node_id,
+                                                              const size_t num_points) {
+            float span = 0.0f;
+            if (const auto* node = (node_id != core::NULL_NODE) ? scene.getNodeById(node_id) : nullptr) {
+                if (node->point_cloud)
+                    span = computeRobustPointSpan(node->point_cloud->means);
+                else if (node->model)
+                    span = computeRobustPointSpan(node->model->means());
+                if (!(span > 1e-4f)) {
+                    glm::vec3 bmin(0.0f), bmax(0.0f);
+                    if (scene.getNodeBounds(node_id, bmin, bmax)) {
+                        const float len = glm::length(bmax - bmin);
+                        if (std::isfinite(len) && len > 1e-4f)
+                            span = len;
+                    }
+                }
+            }
+            return computePointCloudVoxelSizeForSpan(span, num_points);
+        }
+
+        [[nodiscard]] float computeDatasetPointCloudVoxelSize(const core::Scene& scene, const size_t num_points) {
+            // Use robust p10..p90 core extent rather than raw min/max AABB so distant background
+            // anchors do not inflate foreground point sizes into oversized blobs.
+            if (const auto* pc_node = scene.getDatasetPointCloudNode()) {
+                return computePointCloudVoxelSizeForNode(scene, pc_node->id, num_points);
+            }
+            const auto training_id = scene.getTrainingModelNodeId();
+            if (training_id != core::NULL_NODE) {
+                return computePointCloudVoxelSizeForNode(scene, training_id, num_points);
+            }
+            return computePointCloudVoxelSizeForSpan(0.0f, num_points);
+        }
 
         void quantizeViewerLoadedPlyShN(const std::filesystem::path& path,
                                         lfs::io::LoadResult& load_result) {
@@ -100,14 +208,29 @@ namespace lfs::vis {
             });
         }
 
-        void activateCropToolShape(const char* shape) {
+        void activateCropToolShape(const char* shape, const core::CropRole role = core::CropRole::Primary) {
             if (auto* editor = services().editorOrNull()) {
-                editor->setActiveOperator("builtin.cropbox", "translate");
+                editor->setActiveOperator(cropToolIdForRole(role), "translate");
             }
-            UnifiedToolRegistry::instance().setActiveTool("builtin.cropbox");
+            UnifiedToolRegistry::instance().setActiveTool(cropToolIdForRole(role));
             if (auto* gui = services().guiOrNull()) {
                 gui->gizmo().setCropToolShape(shape);
             }
+        }
+        // A pre-training ROI bounds training and never removes points, whatever asks it to crop.
+        [[nodiscard]] bool rejectsRoiCrop(const core::Scene& scene, const core::NodeId target_node_id) {
+            const auto* target = scene.getNodeById(target_node_id);
+            if (!target || !isPointCloudRoi(scene, *target))
+                return false;
+            LOG_WARN("'{}' is the training ROI and cannot crop the point cloud", target->name);
+            return true;
+        }
+
+        // The crop role an add command edits: a selected volume's own role, else the active tool's.
+        [[nodiscard]] core::CropRole requestedCropRole(const core::SceneNode& target, const core::SceneNode* owner) {
+            if (const auto role = target.cropRole())
+                return *role;
+            return activeCropRole(owner);
         }
         [[nodiscard]] op::SceneGraphCaptureOptions sceneGraphCaptureOptions(
             const bool include_selected_nodes = true,
@@ -176,7 +299,51 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
             return result;
+        }
+
+        [[nodiscard]] std::unique_ptr<lfs::core::SplatData> cloneSplatDataToGpu(
+            const lfs::core::SplatData& src) {
+            auto result = std::make_unique<lfs::core::SplatData>(
+                src.get_max_sh_degree(),
+                src.means_raw().gpu(),
+                src.sh0_raw().gpu(),
+                src.shN_raw().is_valid() ? src.shN_raw().gpu() : lfs::core::Tensor{},
+                src.scaling_raw().gpu(),
+                src.rotation_raw().gpu(),
+                src.opacity_raw().gpu(),
+                src.get_scene_scale(),
+                lfs::core::SplatData::ShNLayout::Swizzled);
+            result->set_active_sh_degree(
+                src.get_active_sh_degree(),
+                src.shN_value_quantized() ? src.shN_value_bounds().gpu() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
+            result->temporal_rows = src.temporal_rows;
+            result->temporal_time_range = src.temporal_time_range;
+            result->playback_timeline = src.playback_timeline;
+            return result;
+        }
+
+        void publishSceneOperationToast(const std::string& message, const lfs::core::SourceSite site) {
+            try {
+                lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                    .error = lfs::make_error({
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = message,
+                        .detection = site,
+                    }),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+            } catch (...) {
+                LOG_ERROR("Unable to publish scene operation notification: {}", message);
+            }
         }
 
         [[nodiscard]] bool prepareSplatDataForEditMode(lfs::core::SplatData& model) {
@@ -228,6 +395,99 @@ namespace lfs::vis {
                                                            std::move(before), std::move(after)));
         }
 
+        [[nodiscard]] bool isSequenceFrame(const core::Scene& scene, const core::NodeId id) {
+            const auto* node = scene.getNodeById(id);
+            const auto* parent = node ? scene.getNodeById(node->parent_id) : nullptr;
+            return node && node->type == core::NodeType::SPLAT &&
+                   parent && parent->type == core::NodeType::PLY_SEQUENCE;
+        }
+
+        bool registerDuplicatedPlyClips(gui::SequencerUIManager& sequencer, const std::vector<PlySequenceClip>& clips) {
+            size_t registered = 0;
+            try {
+                for (; registered < clips.size(); ++registered) {
+                    if (!sequencer.restoreAppendedPlyClip(clips[registered]))
+                        break;
+                }
+            } catch (...) {
+                for (size_t i = 0; i < registered; ++i)
+                    sequencer.removeAppendedPlyClip(clips[i].node_uuid);
+                throw;
+            }
+            if (registered == clips.size())
+                return true;
+            for (size_t i = 0; i < registered; ++i)
+                sequencer.removeAppendedPlyClip(clips[i].node_uuid);
+            return false;
+        }
+
+        class DuplicatePlySequenceEntry final : public op::SceneGraphPatchEntry {
+        public:
+            DuplicatePlySequenceEntry(SceneManager& scene,
+                                      op::SceneGraphStateSnapshot before,
+                                      op::SceneGraphStateSnapshot after,
+                                      std::vector<PlySequenceClip> clips)
+                : SceneGraphPatchEntry(scene, "Duplicate Node", std::move(before), std::move(after)),
+                  scene_(scene),
+                  clips_(std::move(clips)) {
+                clip_bytes_ = clips_.capacity() * sizeof(PlySequenceClip);
+                const auto string_bytes = [](const auto& value) {
+                    return value.capacity() * sizeof(typename std::decay_t<decltype(value)>::value_type);
+                };
+                for (const auto& clip : clips_) {
+                    clip_bytes_ += string_bytes(clip.directory.native()) + string_bytes(clip.node_name);
+                    clip_bytes_ += clip.frames.capacity() * sizeof(PlySequenceFrame);
+                    for (const auto& frame : clip.frames)
+                        clip_bytes_ += string_bytes(frame.path.native()) + string_bytes(frame.node_name);
+                }
+            }
+
+            void undo() override {
+                auto& sequencer = requireSequencer();
+                SceneGraphPatchEntry::undo();
+                unregisterClips(sequencer);
+            }
+
+            void redo() override {
+                auto& sequencer = requireSequencer();
+                if (!registerDuplicatedPlyClips(sequencer, clips_))
+                    throw op::HistoryCorruptionError("Could not restore duplicated PLY playback sources");
+                try {
+                    SceneGraphPatchEntry::redo();
+                } catch (...) {
+                    unregisterClips(sequencer);
+                    throw;
+                }
+            }
+
+            [[nodiscard]] size_t estimatedBytes() const override {
+                return SceneGraphPatchEntry::estimatedBytes() + clip_bytes_;
+            }
+
+            [[nodiscard]] op::UndoMemoryBreakdown memoryBreakdown() const override {
+                auto memory = SceneGraphPatchEntry::memoryBreakdown();
+                memory.cpu_bytes += clip_bytes_;
+                return memory;
+            }
+
+        private:
+            gui::SequencerUIManager& requireSequencer() const {
+                auto* gui = services().sceneOrNull() == &scene_ ? services().guiOrNull() : nullptr;
+                if (!gui)
+                    throw op::HistoryStaleEntryError("The duplicated PLY sequences no longer have a player");
+                return gui->sequencerUI();
+            }
+
+            void unregisterClips(gui::SequencerUIManager& sequencer) const {
+                for (const auto& clip : clips_)
+                    sequencer.removeAppendedPlyClip(clip.node_uuid);
+            }
+
+            SceneManager& scene_;
+            std::vector<PlySequenceClip> clips_;
+            size_t clip_bytes_ = 0;
+        };
+
         // Keep exact resident values on the CPU: reflecting again is not an
         // inverse in floating point, and quantized SH must retain its codes/bounds.
         class MirrorUndoEntry final : public op::UndoEntry {
@@ -244,9 +504,12 @@ namespace lfs::vis {
             [[nodiscard]] DirtyMask dirtyFlags() const override { return DirtyFlag::SPLATS; }
             [[nodiscard]] size_t estimatedBytes() const override {
                 size_t bytes = 0;
-                for (const auto& state : states_)
+                for (const auto& state : states_) {
+                    if (state.motion)
+                        bytes += state.motion->size() * sizeof(core::TemporalSplatRow);
                     for (const auto& field : state.fields)
                         bytes += field.is_valid() ? field.bytes() : 0;
+                }
                 return bytes;
             }
 
@@ -259,6 +522,7 @@ namespace lfs::vis {
                 bool point_cloud_source = false;
                 std::array<core::Tensor, 4> fields;
                 std::array<size_t, 4> capacities;
+                std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion;
             };
 
             static auto fields(core::SplatData& model) {
@@ -273,7 +537,8 @@ namespace lfs::vis {
                             .payload_diverged = node.payload_diverged,
                             .point_cloud_source = node.point_cloud_source,
                             .fields = {},
-                            .capacities = {}};
+                            .capacities = {},
+                            .motion = node.model->temporal_rows};
                 const auto tensors = fields(*node.model);
                 for (size_t i = 0; i < tensors.size(); ++i) {
                     if (tensors[i]->is_valid()) {
@@ -316,6 +581,7 @@ namespace lfs::vis {
                             }
                             target.copy_from(saved);
                         }
+                        model.temporal_rows = state.motion;
                         node.payload_diverged = state.payload_diverged;
                         node.point_cloud_source = state.point_cloud_source;
                     }
@@ -473,6 +739,76 @@ namespace lfs::vis {
             }
         }
 
+        [[nodiscard]] bool subtreeHasCamera(const core::Scene& scene, const core::NodeId root_id) {
+            const auto* node = scene.getNodeById(root_id);
+            return node && (node->type == core::NodeType::CAMERA ||
+                            std::ranges::any_of(node->children, [&](const core::NodeId child_id) {
+                                return subtreeHasCamera(scene, child_id);
+                            }));
+        }
+
+        class SplatCropHistory {
+        public:
+            SplatCropHistory(SceneManager& manager, const char* label, std::vector<core::NodeId> targets)
+                : manager_(manager), label_(label), targets_(std::move(targets)) {
+                if (std::ranges::any_of(targets_, [&](auto id) { return isSequenceFrame(manager_.getScene(), id); })) {
+                    // A clean frame can be evicted after Undo. Keep its payload for Redo.
+                    before_ = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, options_);
+                } else {
+                    masks_ = std::make_unique<op::SceneSnapshot>(manager_, label_);
+                    masks_->captureTopology();
+                }
+            }
+
+            void finish(const bool changed) {
+                if (masks_) {
+                    masks_->captureAfter();
+                    op::pushSceneSnapshotIfChanged(std::move(masks_));
+                } else if (changed) {
+                    auto after_options = options_;
+                    auto& child_payloads = after_options.payload_uuids.emplace();
+                    const auto& scene = manager_.getScene();
+                    for (const auto& root : before_.roots) {
+                        if (const auto* node = scene.getNodeByUuid(root.uuid)) {
+                            for (const auto child : node->children)
+                                collectSubtreeUuids(scene, child, child_payloads);
+                        }
+                    }
+                    auto after = op::SceneGraphPatchEntry::captureStateByIds(manager_, targets_, after_options);
+                    for (auto& root : after.roots) {
+                        const auto original = std::ranges::find(before_.roots, root.uuid, &op::SceneGraphNodeSnapshot::uuid);
+                        const auto* node = scene.getNodeByUuid(root.uuid);
+                        if (original == before_.roots.end() || !original->shared_model || !node || !node->model)
+                            continue;
+
+                        root.shared_model = original->shared_model;
+                        root.payload_device = original->payload_device;
+                        root.payload_hydration = node->payload_hydration;
+                        root.deleted_mask_override = node->model->has_deleted_mask()
+                                                         ? node->model->deleted().to(core::Device::CPU)
+                                                         : core::Tensor{};
+                    }
+                    op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                        manager_, label_, std::move(before_), std::move(after)));
+                }
+            }
+
+        private:
+            static constexpr op::SceneGraphCaptureOptions options_{
+                .mode = op::SceneGraphCaptureMode::FULL,
+                .include_selected_nodes = false,
+                .include_scene_context = false,
+                .scoped_topology = true,
+                .preserve_stream_frame_visibility = true,
+                .capture_splat_payload_on_cpu = true,
+            };
+            SceneManager& manager_;
+            const char* label_;
+            std::vector<core::NodeId> targets_;
+            op::SceneGraphStateSnapshot before_;
+            std::unique_ptr<op::SceneSnapshot> masks_;
+        };
+
         // Transient nodes are not part of the document, so removing a subtree
         // of nothing but transient nodes leaves nothing to undo.
         [[nodiscard]] bool isTransientSubtree(const core::Scene& scene, const core::NodeId root_id) {
@@ -536,12 +872,51 @@ namespace lfs::vis {
             return visible_nodes;
         }
 
+        [[nodiscard]] std::vector<const core::SceneNode*> collectPointCloudNodes(const core::Scene& scene) {
+            std::vector<const core::SceneNode*> nodes;
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::POINTCLOUD && scene.effectivePointCloud(*node)) {
+                    nodes.push_back(node);
+                }
+            }
+            return nodes;
+        }
+
         [[nodiscard]] size_t visiblePointCloudPointCount(const core::Scene& scene) {
             size_t point_count = 0;
             for (const auto* node : collectVisiblePointCloudNodes(scene)) {
                 point_count += static_cast<size_t>(scene.effectivePointCloud(*node)->size());
             }
             return point_count;
+        }
+
+        bool prepareDatasetMaskDefault(const core::Scene& scene, core::param::TrainingParameters& params,
+                                       ParameterManager* manager) {
+            if (params.overrides.has_optimization_key("mask_mode") ||
+                params.optimization.mask_mode != core::param::MaskMode::None ||
+                !std::ranges::any_of(scene.getAllCameras(), [](const auto& camera) {
+                    return detail::camera_has_training_mask(camera);
+                }) ||
+                (manager && !manager->applyDatasetMaskDefault(true, /*preview=*/true)))
+                return false;
+            params.optimization.mask_mode = core::param::MaskMode::Ignore;
+            return true;
+        }
+
+        // Masks that came with the images, unlike the static ones in dataset.camera_masks.
+        struct ImageMasks {
+            bool file = false;
+            bool alpha = false;
+        };
+        ImageMasks findImageMasks(const core::Scene& scene) {
+            ImageMasks found;
+            for (const auto& camera : scene.getAllCameras()) {
+                if (!camera)
+                    continue;
+                found.file |= !camera->mask_path().empty() || camera->has_in_memory_mask();
+                found.alpha |= camera->has_alpha();
+            }
+            return found;
         }
 
         [[nodiscard]] std::shared_ptr<core::PointCloud> buildMergedVisiblePointCloud(
@@ -586,7 +961,8 @@ namespace lfs::vis {
                     {total_points, size_t{3}},
                     core::Device::CPU);
             }
-            merged->attribute_names = scene.effectivePointCloud(*visible_nodes.front())->attribute_names;
+            if (!visible_nodes.empty())
+                merged->attribute_names = scene.effectivePointCloud(*visible_nodes.front())->attribute_names;
             return merged;
         }
 
@@ -812,12 +1188,12 @@ namespace lfs::vis {
             prepareTrainingFromScene();
         });
 
-        // Handle PLY cycling with proper event emission for UI updates
+        // Handle node cycling with proper event emission for UI updates
         event_handlers_.subscribe<cmd::CyclePLY>([this](const auto&) {
-            // Check if rendering manager has split view enabled (in PLY comparison mode)
+            // Check if rendering manager has split view enabled (in node comparison mode)
             if (services().renderingOrNull()) {
                 auto settings = services().renderingOrNull()->getSettings();
-                if (lfs::vis::splitViewUsesPLYComparison(settings.split_view_mode)) {
+                if (lfs::vis::splitViewUsesNodeComparison(settings.split_view_mode)) {
                     // In split mode: advance the offset
                     services().renderingOrNull()->advanceSplitOffset();
                     LOG_DEBUG("Advanced split view offset");
@@ -1084,9 +1460,22 @@ namespace lfs::vis {
         }
     }
 
-    void SceneManager::setDatasetPath(const std::filesystem::path& path) {
+    static std::optional<SceneManager::ColmapExportSource> colmapExportSource(
+        const std::filesystem::path& path, const bool from_scene) {
+        if (from_scene && !path.empty())
+            return SceneManager::ColmapExportSource{.folder = path, .from_scene = true};
+        bool binary = false;
+        auto folder = lfs::io::find_colmap_sparse_model_path(path, &binary);
+        if (!folder)
+            return std::nullopt;
+        return SceneManager::ColmapExportSource{.folder = std::move(*folder), .binary = binary};
+    }
+
+    void SceneManager::setDatasetPath(const std::filesystem::path& path, const bool colmap_from_scene) {
+        auto source = colmapExportSource(path, colmap_from_scene);
         std::lock_guard<std::mutex> lock(state_mutex_);
         dataset_path_ = path;
+        colmap_export_source_ = std::move(source);
     }
 
     void SceneManager::loadSplatFile(const std::filesystem::path& path) {
@@ -1096,7 +1485,10 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true, false, &scan));
+        addEnvironmentNode(scan, std::move(environment));
     }
 
     bool SceneManager::canClearScene() const {
@@ -1153,9 +1545,8 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool replace_scene,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import, const bool defer_mip_sync) {
         LOG_TIMER("SceneManager::attachLoadedSplatFile");
-        (void)is_visible;
 
         try {
             core::Scene::Transaction txn(scene_);
@@ -1196,6 +1587,9 @@ namespace lfs::vis {
                 file_type = state::SceneLoaded::Type::RAD;
             }
 
+            core::NodeId attached_node_id = core::NULL_NODE;
+            size_t attached_point_count = 0;
+
             auto* mesh_data = std::get_if<std::shared_ptr<lfs::core::MeshData>>(&load_result.data);
             if (mesh_data && *mesh_data) {
                 LOG_INFO("Adding mesh '{}' ({} vertices, {} faces)", name,
@@ -1204,6 +1598,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add mesh node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
                 const std::string added_name = added ? added->name : name;
@@ -1229,13 +1624,14 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = 0,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::MESH)}
                     .emit();
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 attached_name = added_name;
             } else {
@@ -1254,6 +1650,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add splat node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 scene_.getNodeById(node_id)->point_cloud_source = load_result.point_cloud_source;
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
@@ -1284,7 +1681,7 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = gaussian_count,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::SPLAT)}
@@ -1301,6 +1698,18 @@ namespace lfs::vis {
                     if (auto* rm = services().renderingOrNull()) {
                         rm->setLodAvailable(has_lod_tree);
                         rm->setLodEnabled(is_rad);
+                        if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                            splat_for_cropbox->model) {
+                            const bool loaded_antialiased = splat_for_cropbox->model->is_antialiased();
+                            auto settings = rm->getSettings();
+                            if ((replace_scene && settings.mip_filter != loaded_antialiased) ||
+                                (!replace_scene && loaded_antialiased && !settings.mip_filter)) {
+                                settings.mip_filter = loaded_antialiased;
+                                rm->updateSettings(settings);
+                                LOG_INFO("Synced viewer mip filter with loaded splat: {}",
+                                         loaded_antialiased ? "enabled" : "disabled");
+                            }
+                        }
                     }
                     if (is_rad) {
                         LOG_INFO("RAD file loaded; LOD viewer mode auto-enabled (tree: {})",
@@ -1331,7 +1740,8 @@ namespace lfs::vis {
                     updateCropBoxToFitScene(true);
                 }
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 // Check for companion PPISP file
                 auto ppisp_path = lfs::training::find_ppisp_companion(path);
@@ -1341,16 +1751,24 @@ namespace lfs::vis {
                 }
 
                 attached_name = added_name;
+                attached_node_id = node_id;
+                attached_point_count = gaussian_count;
             }
 
-            // Dataset loading enables point-cloud rendering by default. A later
-            // standalone asset load replaces that dataset, so do not carry the
-            // dataset-specific render mode into the new scene. Emit only after the
-            // mesh or splat was loaded successfully.
-            ui::PointCloudModeChanged{
-                .enabled = false,
-                .voxel_size = DEFAULT_VOXEL_SIZE}
-                .emit();
+            // Standalone point-cloud PLYs (non-Gaussian PLY files) have no trained scales or
+            // opacities and should render crisp points with a scale-appropriate point size.
+            // Standalone Gaussian splats and meshes reset to standard splat rendering.
+            if (load_result.point_cloud_source && attached_node_id != core::NULL_NODE) {
+                ui::PointCloudModeChanged{
+                    .enabled = true,
+                    .voxel_size = computePointCloudVoxelSizeForNode(scene_, attached_node_id, attached_point_count)}
+                    .emit();
+            } else {
+                ui::PointCloudModeChanged{
+                    .enabled = false,
+                    .voxel_size = DEFAULT_VOXEL_SIZE}
+                    .emit();
+            }
 
             if (!defer_import_license && load_result.license_bytes && import_license_callback_)
                 import_license_callback_(load_result.license_bytes);
@@ -1386,7 +1804,7 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool preserve_raw, const core::NodeId parent,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool defer_mip_sync) {
         LOG_TIMER_TRACE("SceneManager::attachLoadedSplatNode");
 
         try {
@@ -1484,6 +1902,15 @@ namespace lfs::vis {
                 if (auto* rm = services().renderingOrNull()) {
                     rm->setLodAvailable(has_lod_tree);
                     rm->setLodEnabled(is_rad);
+                    if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                        splat_for_cropbox->model && splat_for_cropbox->model->is_antialiased()) {
+                        auto settings = rm->getSettings();
+                        if (!settings.mip_filter) {
+                            settings.mip_filter = true;
+                            rm->updateSettings(settings);
+                            LOG_INFO("Synced viewer mip filter with added splat: enabled");
+                        }
+                    }
                 }
                 if (is_rad) {
                     LOG_INFO("RAD file added; LOD viewer mode auto-enabled (tree: {})",
@@ -1504,6 +1931,22 @@ namespace lfs::vis {
 
             if (is_visible)
                 selectNode(node_id, import_selection_generation);
+
+            if (load_result.point_cloud_source && is_visible) {
+                bool has_gaussian_splat = false;
+                for (const auto* n : scene_.getNodes()) {
+                    if (n && n->visible && n->type == core::NodeType::SPLAT && !n->point_cloud_source && n->model && n->model->size() > 0) {
+                        has_gaussian_splat = true;
+                        break;
+                    }
+                }
+                if (!has_gaussian_splat) {
+                    ui::PointCloudModeChanged{
+                        .enabled = true,
+                        .voxel_size = computePointCloudVoxelSizeForNode(scene_, node_id, gaussian_count)}
+                        .emit();
+                }
+            }
 
             auto ppisp_path = preserve_raw ? std::filesystem::path{} : lfs::training::find_ppisp_companion(path);
             if (!ppisp_path.empty()) {
@@ -1534,7 +1977,49 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        return attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        auto name = attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result),
+                                          false, core::NULL_NODE, false, &scan);
+        addEnvironmentNode(scan, std::move(environment));
+        return name;
+    }
+
+    void SceneManager::addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment) {
+        const auto* const scan_node = scene_.getNodeByUuid(scan);
+        if (!environment || environment->size() == 0 || !scan_node)
+            return;
+        try {
+            if (auto allocator = makeViewerSplatTensorAllocator();
+                allocator && !lfs::io::splatTensorsRendererReady(*environment)) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*environment, allocator); !migrated)
+                    throw std::runtime_error(migrated.error().format());
+            }
+            const std::string name = makeUniqueNodeName(scene_, scan_node->name + "_env");
+            const size_t gaussian_count = environment->size();
+            core::Uuid uuid;
+            {
+                core::Scene::Transaction txn(scene_);
+                const core::NodeId id = scene_.addSplat(
+                    name, std::make_unique<core::SplatData>(std::move(*environment)), scan_node->parent_id, &uuid);
+                if (id == core::NULL_NODE)
+                    throw std::runtime_error("Failed to add splat node '" + name + "'");
+                scene_.setNodeVisibility(id, false);
+            }
+            state::PLYAdded{
+                .name = name,
+                .uuid = uuid,
+                .node_gaussians = gaussian_count,
+                .total_gaussians = scene_.getTotalGaussianCount(),
+                .is_visible = false,
+                .parent_name = "",
+                .is_group = false,
+                .node_type = static_cast<int>(core::NodeType::SPLAT)}
+                .emit();
+            LOG_INFO("Added environment '{}' ({} gaussians), hidden", name, gaussian_count);
+        } catch (const std::exception& e) {
+            LOG_WARN("Environment not added: {}", e.what());
+        }
     }
 
     size_t SceneManager::consolidateNodeModels() {
@@ -1586,12 +2071,14 @@ namespace lfs::vis {
 
                 struct PendingPublish {
                     uint64_t generation = 0;
+                    uint64_t deleted_mask_version = 0;
                     std::shared_ptr<const core::SplatData> old_model;
                     std::shared_ptr<core::SplatData> compacted_model;
                     std::vector<core::Scene::ConsolidatedNodeSlot> compacted_slots;
                 };
                 auto state = std::make_shared<PendingPublish>(PendingPublish{
                     .generation = snapshot.generation,
+                    .deleted_mask_version = snapshot.deleted_mask_version,
                     .old_model = std::move(snapshot.model),
                     .compacted_model = std::move(compacted_model),
                     .compacted_slots = std::move(compacted_slots),
@@ -1607,7 +2094,8 @@ namespace lfs::vis {
                         installed = scene_.installConsolidatedCompaction(
                             state->compacted_model,
                             std::move(state->compacted_slots),
-                            state->generation);
+                            state->generation,
+                            state->deleted_mask_version);
                         if (installed) {
                             scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
                             if (auto* rendering = services().renderingOrNull()) {
@@ -1678,59 +2166,106 @@ namespace lfs::vis {
         }
     }
 
-    bool SceneManager::resetToEmptyState(const bool trainer_already_cleared, const bool internal_import) {
+    void SceneManager::forgetTileStreams() {
+        tile_streamers_.clear();
+        tile_stream_models_.clear();
+        tile_stream_paths_.clear();
+        flat_tile_nodes_.clear();
+    }
+
+    // Members destruct in reverse order. A refused trainer still points at its private scene.
+    struct SceneManager::PreparedDataset {
+        std::unique_ptr<core::Scene> scene;
+        std::optional<TrainerManager::PreparedTrainer> trainer;
+        core::param::TrainingParameters params;
+        std::filesystem::path root;
+        std::optional<ColmapExportSource> source;
+        std::optional<InMemoryDatasetBackup> backup;
+    };
+
+    bool SceneManager::replaceScene(const bool trainer_already_cleared, const bool internal_import, PreparedDataset* replacement) {
         if (auto* gui = services().guiOrNull();
             gui && services().sceneOrNull() == this && gui->asyncTasks().collisionWorkerActive()) {
             gui->asyncTasks().cancelCollision();
             LOG_WARN("Scene reset deferred while the collision worker is stopping");
             return false;
         }
-        if (!trainer_already_cleared) {
-            if (auto* trainer = services().trainerOrNull()) {
-                if (!trainer->clearTrainer()) {
-                    LOG_ERROR("Scene reset deferred while the training worker is still stopping");
-                    return false;
-                }
+        auto* const trainer = services().trainerOrNull();
+        if (replacement && ((replacement->trainer && !trainer) || !canClearScene()))
+            return false;
+        // Drain before any outgoing tensor can be freed by a synchronous GUI callback.
+        drainGpuForTensorRelease();
+        if (!trainer_already_cleared && trainer) {
+            auto* next = replacement && replacement->trainer ? &*replacement->trainer : nullptr;
+            if (!trainer->retireTrainer(next))
+                return false;
+        }
+        modifier_manager_->clear();
+
+        const auto invalidate = [&] {
+            if (services().sceneOrNull() == this &&
+                op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint))
+                op::operators().cancelModalOperator();
+            if (!internal_import)
+                state::SceneReplacing{.scene = &scene_}.emit();
+            selection_.clearNodeSelection();
+            selection_.invalidateNodeMask();
+            clearAppearanceModel();
+            clearMeshCpuCache();
+            mask_discovery_cache_.clear();
+        };
+        // The old dataset graph stays alive through observer dispatch.
+        if (replacement) {
+            replacement->scene = scene_.commitRestoreStage(std::move(replacement->scene));
+#if LFS_BUILD_TRAINER
+            if (replacement->trainer)
+                replacement->trainer->trainer->adoptRestoredScene(scene_);
+#endif
+        } else {
+            invalidate();
+            scene_.clear(true);
+        }
+        {
+            std::lock_guard lock(state_mutex_);
+            content_type_ = replacement ? ContentType::Dataset : ContentType::Empty;
+            cached_render_state_.reset();
+            splat_paths_.clear();
+            colmap_sparse_path_.clear();
+            ppisp_path_.clear();
+            merged_point_cloud_cache_.reset();
+            cached_camera_groups_ = {};
+            if (replacement) {
+                dataset_path_ = std::move(replacement->root);
+                colmap_export_source_ = std::move(replacement->source);
+                in_memory_dataset_backup_ = std::move(replacement->backup);
+                cached_params_ = std::move(replacement->params);
+            } else {
+                dataset_path_.clear();
+                colmap_export_source_.reset();
+                in_memory_dataset_backup_.reset();
+                cached_params_.reset();
             }
         }
 
-        if (services().sceneOrNull() == this &&
-            op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint)) {
-            op::operators().cancelModalOperator();
+        if (replacement && trainer) {
+            trainer->setScene(&scene_);
+            if (replacement->trainer)
+                trainer->installTrainer(std::move(*replacement->trainer));
         }
-
-        if (!internal_import)
-            state::SceneReplacing{.scene = &scene_}.emit();
-        selection_.clearNodeSelection();
-        selection_.invalidateNodeMask();
-        clearAppearanceModel();
-        // Scene clear can fire from a synchronous menu callback inside the current
-        // GUI render iteration; drain before scene_.clear() frees the backing memory,
-        // otherwise this same iteration's prepareVulkanSceneInterop dispatches a CUDA
-        // copy from freed memory and the device faults asynchronously.
-        drainGpuForTensorRelease();
-        clearMeshCpuCache();
-        modifier_manager_->clear();
-        scene_.clear(true);
-        python::set_application_scene(&scene_);
-
-        if (lfs::io::CacheLoader::hasInstance()) {
-            lfs::io::CacheLoader::getInstance().reset_cache();
+        try {
+            if (replacement) {
+                op::undoHistory().clear();
+                forgetTileStreams();
+                invalidate();
+            }
+            lfs::core::Tensor::trim_memory_pool();
+            python::set_application_scene(&scene_);
+            if (lfs::io::CacheLoader::hasInstance())
+                lfs::io::CacheLoader::getInstance().reset_cache();
+            state::SceneCleared{}.emit();
+        } catch (const std::exception& error) {
+            LOG_ERROR("Scene committed but cleanup failed: {}", error.what());
         }
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            content_type_ = ContentType::Empty;
-            cached_render_state_.reset();
-            splat_paths_.clear();
-            dataset_path_.clear();
-            colmap_sparse_path_.clear();
-            ppisp_path_.clear();
-            cached_params_.reset();
-        }
-
-        state::SceneCleared{}.emit();
-
         return true;
     }
 
@@ -1779,6 +2314,15 @@ namespace lfs::vis {
         const auto* node = scene_.getNodeById(id);
         if (!node) {
             return {};
+        }
+
+        if (scene_.cameraRemovalError(id))
+            return std::unexpected(std::string(LOC("scene.remove_temporal_camera_group")));
+
+        if (lfs::core::is_skybox_handle(*node)) {
+            if (const auto* trainer = services().trainerOrNull(); trainer && trainer->hasTrainer()) {
+                return std::unexpected("Cannot delete the learned skysphere while training is attached");
+            }
         }
 
         if (const auto* locked = firstLockedNode(scene_, id)) {
@@ -1834,10 +2378,15 @@ namespace lfs::vis {
 
         bool trainer_cleared = false;
         const bool record_history = history_mode != HistoryMode::Skip && !isTransientSubtree(scene_, id);
-        const bool capture_full_scene = history_mode != HistoryMode::Record;
+        const bool removes_sequence_crop = node_to_remove->cropRole() &&
+                                           isSequenceFrame(scene_, node_to_remove->parent_id);
+        const bool capture_full_scene = history_mode != HistoryMode::Record && !removes_sequence_crop;
         const bool preserve_node_ids = history_mode == HistoryMode::RecordPreserveIds;
         auto history_options = sceneGraphCaptureOptions(true, true);
         history_options.preserve_node_ids = preserve_node_ids;
+        if (removes_sequence_crop) {
+            history_options.scoped_topology = true;
+        }
         std::optional<op::SceneGraphStateSnapshot> history_before;
         if (record_history) {
             std::vector<core::Uuid> payload_uuids;
@@ -1991,10 +2540,23 @@ namespace lfs::vis {
 
         if (removes_camera_nodes) {
             publishLiveCameraCount();
+            // A batch prunes once, after its last removal.
+            if (record_history)
+                pruneMasksOfRemovedCameras();
         }
 
         if (scene_.getNodeCount() == 0) {
-            if (!resetToEmptyState(trainer_cleared, internal_import)) {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                explicit ScopedUndoableClear(bool& target, const bool active)
+                    : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, history_before.has_value());
+            if (!replaceScene(trainer_cleared, internal_import)) {
                 return std::unexpected("Cannot finish scene reset while the training worker is still stopping");
             }
         }
@@ -2093,8 +2655,6 @@ namespace lfs::vis {
             return {};
         }
 
-        auto history_options = sceneGraphCaptureOptions(true, true);
-        history_options.scoped_topology = true;
         std::vector<core::Uuid> payload_uuids;
         for (const auto& [id, impact] : planned_removals) {
             (void)impact;
@@ -2104,6 +2664,61 @@ namespace lfs::vis {
                 collectSubtreeUuids(scene_, id, payload_uuids);
             }
         }
+        if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+            std::vector<core::Uuid> planned_uuids;
+            planned_uuids.reserve(planned_removals.size());
+            for (const auto& [id, impact] : planned_removals) {
+                (void)impact;
+                if (const auto* n = scene_.getNodeById(id))
+                    planned_uuids.push_back(n->uuid);
+            }
+            auto expected_payload_uuids = payload_uuids;
+            std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+            if (gui->asyncTasks().deferSceneReplacement([this, planned_uuids = std::move(planned_uuids),
+                                                         expected_payload_uuids = std::move(expected_payload_uuids),
+                                                         keep_children] {
+                    std::vector<core::NodeId> live_ids;
+                    live_ids.reserve(planned_uuids.size());
+                    std::unordered_set<core::NodeId> live_id_set;
+                    live_id_set.reserve(planned_uuids.size());
+                    std::vector<core::Uuid> live_payload_uuids;
+                    live_payload_uuids.reserve(expected_payload_uuids.size());
+                    for (const auto& uuid : planned_uuids) {
+                        const auto* n = scene_.getNodeByUuid(uuid);
+                        if (!n)
+                            return;
+                        live_ids.push_back(n->id);
+                        live_id_set.insert(n->id);
+                        if (keep_children) {
+                            live_payload_uuids.push_back(n->uuid);
+                        } else {
+                            collectSubtreeUuids(scene_, n->id, live_payload_uuids);
+                        }
+                    }
+                    for (const core::NodeId id : live_ids) {
+                        for (auto parent_id = scene_.getNodeById(id)->parent_id;
+                             parent_id != core::NULL_NODE;) {
+                            if (live_id_set.contains(parent_id))
+                                return;
+                            const auto* parent = scene_.getNodeById(parent_id);
+                            if (!parent)
+                                break;
+                            parent_id = parent->parent_id;
+                        }
+                    }
+                    std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                    if (live_payload_uuids != expected_payload_uuids)
+                        return;
+                    if (!live_ids.empty()) {
+                        if (const auto result = removeNodesByIdsWithResult(live_ids, keep_children); !result)
+                            LOG_ERROR("Deferred node removal failed: {}", result.error());
+                    }
+                })) {
+                return {};
+            }
+        }
+        auto history_options = sceneGraphCaptureOptions(true, true);
+        history_options.scoped_topology = true;
         history_options.payload_uuids = std::move(payload_uuids);
         const bool preserve_node_ids = planned_removals.size() == 1 &&
                                        scene_.getNodeById(planned_removals.front().first)->type ==
@@ -2112,12 +2727,32 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
             *this, scene_.getRootNodes(), history_options);
 
+        const bool removes_cameras = std::ranges::any_of(planned_removals, [&](const auto& planned) {
+            return keep_children ? scene_.getNodeById(planned.first)->type == core::NodeType::CAMERA
+                                 : subtreeHasCamera(scene_, planned.first);
+        });
+        BatchNodeRemovalResult removal;
         op::TransactionGuard transaction("Delete Nodes");
-        for (const auto& [id, impact] : planned_removals) {
-            if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
-                return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, true);
+            for (const auto& [id, impact] : planned_removals) {
+                removal = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact);
+                if (!removal)
+                    break;
             }
         }
+        if (removes_cameras)
+            pruneMasksOfRemovedCameras();
+        if (!removal)
+            return removal;
         transaction.commit();
         pushSceneGraphHistoryEntryByIds(
             *this, "Delete Nodes", std::move(history_before), scene_.getRootNodes(), history_options);
@@ -2161,6 +2796,304 @@ namespace lfs::vis {
             return removal.error();
         }
         return disabled_camera_ids.size();
+    }
+
+    namespace {
+        lfs::Error cameraTrainingMaskError(const lfs::ErrorCode code, std::string message) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = code,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        std::optional<lfs::Error> cameraTrainingMaskThreadError(const SceneManager& manager) {
+            auto* const gui = services().sceneOrNull() == &manager ? services().guiOrNull() : nullptr;
+            auto* const viewer = gui ? gui->getViewer() : nullptr;
+            if (!viewer || viewer->isOnViewerThread())
+                return std::nullopt;
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::FailedPrecondition,
+                LOC("scene.camera_training_viewer_thread"));
+        }
+
+        std::optional<lfs::Error> validateCameraTrainingFlags(
+            const core::Scene& scene,
+            const std::span<const core::Scene::CameraTrainingFlag> flags) {
+            const auto valid = scene.validateCameraTrainingFlags(flags);
+            if (valid)
+                return std::nullopt;
+            switch (valid.error()) {
+            case core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::InvalidArgument,
+                    LOC("scene.camera_training_duplicate_camera"));
+            case core::Scene::CameraTrainingMaskError::InvalidCamera:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::NotFound,
+                    LOC("scene.camera_training_invalid_camera"));
+            case core::Scene::CameraTrainingMaskError::ExternalPreview:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::FailedPrecondition,
+                    LOC("scene.camera_training_external_camera"));
+            }
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::InvalidArgument,
+                LOC("scene.camera_training_invalid_camera"));
+        }
+
+        std::optional<lfs::Error> cameraTrainingStartingError(const SceneManager& manager) {
+            const auto* const trainer = manager.getTrainerManager();
+            if (!trainer || trainer->getState() != TrainingState::Starting)
+                return std::nullopt;
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::FailedPrecondition,
+                LOC("scene.camera_training_starting_blocked"));
+        }
+
+        std::vector<op::CameraTrainingFlagDiff> captureCameraTrainingDiffs(
+            const core::Scene& scene,
+            const std::span<const core::Scene::CameraTrainingFlag> flags) {
+            std::vector<op::CameraTrainingFlagDiff> diffs;
+            diffs.reserve(flags.size());
+            for (const auto& flag : flags) {
+                const auto* const node = scene.getNodeById(flag.camera_id);
+                if (node->training_enabled == flag.enabled)
+                    continue;
+                diffs.push_back({
+                    .camera_uuid = node->uuid,
+                    .before = node->training_enabled,
+                    .after = flag.enabled,
+                });
+            }
+            return diffs;
+        }
+
+        ParameterManager::StepScheduleEligibility captureCameraTrainingScheduleEligibility(
+            const core::Scene& scene,
+            const ParameterManager& parameters,
+            const bool temporal,
+            const std::span<const core::Scene::CameraTrainingFlag> overrides = {}) {
+            const bool effective_undistort = !temporal && parameters.copyActiveParams().undistort;
+            if (temporal) {
+                const size_t view_count = scene.getProspectiveTrainingViewCount(false, overrides);
+                auto times = scene.getProspectiveTrainingCaptureTimes(overrides);
+                std::optional<size_t> count;
+                if (times && view_count > 0 && !times->empty())
+                    count = times->size();
+                return {
+                    .temporal = true,
+                    .undistort = false,
+                    .effective_count = count,
+                };
+            }
+            const size_t view_count = scene.getProspectiveTrainingViewCount(effective_undistort, overrides);
+            return {
+                .temporal = false,
+                .undistort = effective_undistort,
+                .effective_count = view_count > 0 ? std::optional<size_t>(view_count) : std::nullopt,
+            };
+        }
+    } // namespace
+
+    SceneManager::CameraTrainingCommitResult SceneManager::setCameraTrainingFlagsWithHistory(
+        const std::span<const core::Scene::CameraTrainingFlag> flags) {
+        return commitCameraTrainingFlags(flags, true, true);
+    }
+
+    SceneManager::CameraTrainingCommitResult SceneManager::commitCameraTrainingFlags(
+        const std::span<const core::Scene::CameraTrainingFlag> flags,
+        const bool prepare_schedule, const bool record_history) {
+        if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
+        if (auto error = validateCameraTrainingFlags(scene_, flags))
+            return std::move(*error);
+
+        auto diffs = captureCameraTrainingDiffs(scene_, flags);
+        if (diffs.empty())
+            return CameraTrainingCommitOutcome::NoChange;
+
+        auto* const parameters = services().paramsOrNull();
+        auto* const trainer = getTrainerManager();
+        const bool temporal = trainer && trainer->isTemporalTraining();
+        std::optional<ParameterManager::StepScheduleState> before_schedule;
+        std::optional<ParameterManager::StepScheduleEligibility> before_eligibility;
+        if (record_history && parameters && parameters->isLoaded()) {
+            before_schedule = parameters->captureStepScheduleState();
+            before_eligibility = captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal);
+        }
+
+        if (prepare_schedule) {
+            if (trainer) {
+                bool prepared = false;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    auto schedule = trainer->prepareTrainingScheduleForMask(flags, true);
+                    if (schedule.outcome() == AutoSchedulePolicy::Outcome::Failed) {
+                        return cameraTrainingMaskError(
+                            lfs::ErrorCode::InvalidArgument,
+                            schedule.error());
+                    }
+                    if (schedule.outcome() == AutoSchedulePolicy::Outcome::Stale)
+                        continue;
+                    if (schedule.outcome() == AutoSchedulePolicy::Outcome::Applied) {
+                        const auto result = trainer->commitPreparedTrainingSchedule(std::move(schedule));
+                        if (result.outcome == AutoSchedulePolicy::Outcome::Stale)
+                            continue;
+                        if (result.failed()) {
+                            return cameraTrainingMaskError(
+                                lfs::ErrorCode::InvalidArgument,
+                                result.error);
+                        }
+                    }
+                    prepared = true;
+                    break;
+                }
+                if (!prepared) {
+                    return cameraTrainingMaskError(
+                        lfs::ErrorCode::FailedPrecondition,
+                        LOC("scene.camera_training_schedule_changed"));
+                }
+            }
+        }
+
+        {
+            core::Scene::Transaction transaction(scene_);
+            const auto changed = scene_.setCameraTrainingFlags(flags);
+            if (!changed) {
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::FailedPrecondition,
+                    LOC("scene.camera_training_commit_failed"));
+            }
+        }
+
+        if (record_history) {
+            std::optional<op::CameraTrainingScheduleDiff> schedule_diff;
+            if (before_schedule && before_eligibility && parameters && parameters->isLoaded()) {
+                auto after_schedule = parameters->captureStepScheduleState();
+                if (after_schedule != *before_schedule) {
+                    schedule_diff.emplace(op::CameraTrainingScheduleDiff{
+                        .before = std::move(*before_schedule),
+                        .after = std::move(after_schedule),
+                        .before_eligibility = *before_eligibility,
+                        .after_eligibility =
+                            captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal),
+                    });
+                }
+            }
+            op::undoHistory().push(std::make_unique<op::CameraTrainingMaskEntry>(
+                *this, LOC("scene.camera_selection"), std::move(diffs),
+                std::move(schedule_diff)));
+        }
+        return CameraTrainingCommitOutcome::Changed;
+    }
+
+    SceneManager::CameraTrainingCommitResult SceneManager::setCameraGroupTrainingSelectionWithHistory(
+        const core::NodeId camera_group_id,
+        const std::unordered_set<core::NodeId>& enabled_camera_ids) {
+        if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
+        const auto* const group = scene_.getNodeById(camera_group_id);
+        if (!group || group->type != core::NodeType::CAMERA_GROUP) {
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::InvalidArgument,
+                LOC("scene.camera_training_invalid_group"));
+        }
+        if (group->isExternalPreview()) {
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::FailedPrecondition,
+                LOC("scene.camera_training_external_group"));
+        }
+
+        std::vector<core::Scene::CameraTrainingFlag> flags;
+        flags.reserve(group->children.size());
+        for (const auto child_id : group->children) {
+            const auto* const child = scene_.getNodeById(child_id);
+            if (!child || child->type != core::NodeType::CAMERA)
+                continue;
+            flags.push_back({
+                .camera_id = child_id,
+                .enabled = enabled_camera_ids.contains(child_id),
+            });
+        }
+        return commitCameraTrainingFlags(flags, true, true);
+    }
+
+    SceneManager::CameraTrainingCommitResult SceneManager::setCameraTrainingEnabledWithHistory(
+        const core::NodeId camera_id, const bool enabled) {
+        if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
+        const auto* const camera = scene_.getNodeById(camera_id);
+        if (!camera || camera->type != core::NodeType::CAMERA) {
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::NotFound,
+                LOC("scene.camera_training_invalid_camera"));
+        }
+        if (camera->isExternalPreview()) {
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::FailedPrecondition,
+                LOC("scene.camera_training_external_camera"));
+        }
+
+        const auto flags = scene_.getCameraTrainingToggleFlags(camera_id, enabled);
+        return commitCameraTrainingFlags(flags, false, true);
+    }
+
+    SceneManager::CameraTrainingCommitResult SceneManager::restoreCameraTrainingFlagsFromHistory(
+        const std::span<const core::Scene::CameraTrainingFlag> flags,
+        const ParameterManager::StepScheduleState* const expected_schedule,
+        const ParameterManager::StepScheduleState* const target_schedule,
+        const ParameterManager::StepScheduleEligibility* const target_eligibility) {
+        if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
+        if (auto error = validateCameraTrainingFlags(scene_, flags))
+            return std::move(*error);
+
+        const auto diffs = captureCameraTrainingDiffs(scene_, flags);
+        if (diffs.empty())
+            return CameraTrainingCommitOutcome::NoChange;
+
+        auto* const trainer = getTrainerManager();
+        auto* const parameters = services().paramsOrNull();
+        const bool temporal = trainer && trainer->isTemporalTraining();
+        const bool exact_schedule_restore =
+            expected_schedule && target_schedule && target_eligibility &&
+            target_eligibility->effective_count.has_value() &&
+            *expected_schedule != *target_schedule &&
+            trainer && trainer->isDatasetEditable() &&
+            trainer->autoScheduleLocked() &&
+            parameters && parameters->isLoaded() &&
+            (temporal ? !parameters->temporalAutoManual()
+                      : !trainer->autoScheduleStaticManualOverride()) &&
+            captureCameraTrainingScheduleEligibility(scene_, *parameters, temporal, flags) ==
+                *target_eligibility &&
+            parameters->canRestoreStepScheduleState(*expected_schedule, *target_schedule);
+
+        if (exact_schedule_restore) {
+            auto suspension = trainer->suspendAutoScheduleReconciliation();
+            {
+                core::Scene::Transaction transaction(scene_);
+                const auto changed = scene_.setCameraTrainingFlags(flags);
+                if (!changed) {
+                    return cameraTrainingMaskError(
+                        lfs::ErrorCode::FailedPrecondition,
+                        LOC("scene.camera_training_commit_failed"));
+                }
+            }
+            if (parameters->restoreStepScheduleStateIfMatching(*expected_schedule, *target_schedule)) {
+                trainer->syncAutoScheduleMarkerToCurrentScene();
+            }
+            return CameraTrainingCommitOutcome::Changed;
+        }
+        return commitCameraTrainingFlags(flags, false, false);
     }
 
     void SceneManager::removePLY(std::string name, const bool keep_children) {
@@ -2423,11 +3356,293 @@ namespace lfs::vis {
     namespace {
         constexpr size_t MESH_CPU_CACHE_BUDGET_BYTES = size_t{256} * 1024 * 1024;
 
+        struct MeshBvhNode {
+            glm::vec3 aabb_min{0.0f};
+            uint32_t left_or_first = 0; // internal: left child (right = left + 1); leaf: offset in prim_indices
+            glm::vec3 aabb_max{0.0f};
+            uint32_t count = 0; // 0 = internal node; > 0 = leaf triangle count
+        };
+
+        // NaN-free slab AABB ray intersection supporting axis-aligned orthographic rays
+        // (zero direction components) and [min_t, max_t] interval pruning.
+        [[nodiscard]] bool rayAABBEntry(const glm::vec3& origin, const glm::vec3& dir,
+                                        const glm::vec3& aabb_min, const glm::vec3& aabb_max,
+                                        const float min_t, const float max_t, float& t_entry_out) {
+            float t_min = min_t;
+            float t_max = max_t;
+            for (int axis = 0; axis < 3; ++axis) {
+                const float d = dir[axis];
+                const float o = origin[axis];
+                const float lo = aabb_min[axis];
+                const float hi = aabb_max[axis];
+                if (std::abs(d) <= 1e-12f) {
+                    if (o < lo || o > hi) {
+                        return false;
+                    }
+                    continue;
+                }
+                const float inv_d = 1.0f / d;
+                float t0 = (lo - o) * inv_d;
+                float t1 = (hi - o) * inv_d;
+                if (t0 > t1) {
+                    std::swap(t0, t1);
+                }
+                t_min = std::max(t_min, t0);
+                t_max = std::min(t_max, t1);
+                if (t_min > t_max) {
+                    return false;
+                }
+            }
+            t_entry_out = t_min;
+            return true;
+        }
+
+        // Möller-Trumbore ray-triangle intersection, returns distance or -1
+        float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
+                                   const glm::vec3& v0, const glm::vec3& v1, const glm::vec3& v2) {
+            constexpr float EPS = 1e-7f;
+            const glm::vec3 e1 = v1 - v0;
+            const glm::vec3 e2 = v2 - v0;
+            const glm::vec3 h = glm::cross(dir, e2);
+            const float a = glm::dot(e1, h);
+            if (a > -EPS && a < EPS)
+                return -1.0f;
+
+            const float f = 1.0f / a;
+            const glm::vec3 s = origin - v0;
+            const float u = f * glm::dot(s, h);
+            if (u < 0.0f || u > 1.0f)
+                return -1.0f;
+
+            const glm::vec3 q = glm::cross(s, e1);
+            const float v = f * glm::dot(dir, q);
+            if (v < 0.0f || u + v > 1.0f)
+                return -1.0f;
+
+            const float t = f * glm::dot(e2, q);
+            return t > EPS ? t : -1.0f;
+        }
+
+        struct MeshBvh {
+            static constexpr uint32_t kLeafMaxTris = 4;
+            std::vector<MeshBvhNode> nodes;
+            std::vector<int32_t> prim_indices;
+
+            [[nodiscard]] size_t memoryBytes() const {
+                return nodes.capacity() * sizeof(MeshBvhNode) + prim_indices.capacity() * sizeof(int32_t);
+            }
+
+            [[nodiscard]] static std::shared_ptr<const MeshBvh> build(const core::Tensor& verts_cpu,
+                                                                      const core::Tensor& idx_cpu) {
+                if (!verts_cpu.is_valid() || !idx_cpu.is_valid() ||
+                    verts_cpu.size(0) == 0 || idx_cpu.size(0) == 0) {
+                    return nullptr;
+                }
+                const int64_t nv = verts_cpu.size(0);
+                const int64_t nf = idx_cpu.size(0);
+                const float* const vp = verts_cpu.ptr<float>();
+                const int32_t* const ip = idx_cpu.ptr<int32_t>();
+
+                struct PrimInfo {
+                    glm::vec3 bmin;
+                    glm::vec3 bmax;
+                    glm::vec3 centroid;
+                    int32_t face;
+                };
+                std::vector<PrimInfo> prims;
+                prims.reserve(static_cast<size_t>(nf));
+                for (int64_t f = 0; f < nf; ++f) {
+                    const int32_t i0 = ip[f * 3 + 0];
+                    const int32_t i1 = ip[f * 3 + 1];
+                    const int32_t i2 = ip[f * 3 + 2];
+                    if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv) {
+                        continue;
+                    }
+                    const glm::vec3 v0(vp[i0 * 3 + 0], vp[i0 * 3 + 1], vp[i0 * 3 + 2]);
+                    const glm::vec3 v1(vp[i1 * 3 + 0], vp[i1 * 3 + 1], vp[i1 * 3 + 2]);
+                    const glm::vec3 v2(vp[i2 * 3 + 0], vp[i2 * 3 + 1], vp[i2 * 3 + 2]);
+                    const glm::vec3 bmin = glm::min(v0, glm::min(v1, v2));
+                    const glm::vec3 bmax = glm::max(v0, glm::max(v1, v2));
+                    prims.push_back({bmin, bmax, (bmin + bmax) * 0.5f, static_cast<int32_t>(f)});
+                }
+                if (prims.empty()) {
+                    return nullptr;
+                }
+
+                auto bvh = std::make_shared<MeshBvh>();
+                bvh->nodes.reserve(std::min<size_t>(prims.size() * 2, prims.size() + 1024));
+                bvh->prim_indices.reserve(prims.size());
+                bvh->nodes.push_back({});
+
+                const auto build_node = [&](auto&& self, const uint32_t node_idx,
+                                            const size_t begin, const size_t end) -> void {
+                    glm::vec3 bmin(std::numeric_limits<float>::max());
+                    glm::vec3 bmax(std::numeric_limits<float>::lowest());
+                    glm::vec3 cmin(std::numeric_limits<float>::max());
+                    glm::vec3 cmax(std::numeric_limits<float>::lowest());
+                    for (size_t i = begin; i < end; ++i) {
+                        bmin = glm::min(bmin, prims[i].bmin);
+                        bmax = glm::max(bmax, prims[i].bmax);
+                        cmin = glm::min(cmin, prims[i].centroid);
+                        cmax = glm::max(cmax, prims[i].centroid);
+                    }
+                    bvh->nodes[node_idx].aabb_min = bmin;
+                    bvh->nodes[node_idx].aabb_max = bmax;
+
+                    const size_t count = end - begin;
+                    if (count <= kLeafMaxTris) {
+                        bvh->nodes[node_idx].left_or_first = static_cast<uint32_t>(bvh->prim_indices.size());
+                        bvh->nodes[node_idx].count = static_cast<uint32_t>(count);
+                        for (size_t i = begin; i < end; ++i) {
+                            bvh->prim_indices.push_back(prims[i].face);
+                        }
+                        return;
+                    }
+
+                    const glm::vec3 cextent = cmax - cmin;
+                    int axis = 0;
+                    if (cextent.y > cextent.x)
+                        axis = 1;
+                    if (cextent.z > cextent[axis])
+                        axis = 2;
+
+                    size_t mid = begin + count / 2;
+                    if (cextent[axis] > 1e-7f) {
+                        const float split = 0.5f * (cmin[axis] + cmax[axis]);
+                        const auto it = std::partition(
+                            prims.begin() + static_cast<ptrdiff_t>(begin),
+                            prims.begin() + static_cast<ptrdiff_t>(end),
+                            [axis, split](const PrimInfo& p) { return p.centroid[axis] < split; });
+                        mid = static_cast<size_t>(it - prims.begin());
+                    }
+                    if (mid == begin || mid == end) {
+                        mid = begin + count / 2;
+                        std::nth_element(
+                            prims.begin() + static_cast<ptrdiff_t>(begin),
+                            prims.begin() + static_cast<ptrdiff_t>(mid),
+                            prims.begin() + static_cast<ptrdiff_t>(end),
+                            [axis](const PrimInfo& a, const PrimInfo& b) {
+                                return a.centroid[axis] < b.centroid[axis];
+                            });
+                    }
+
+                    const uint32_t left_idx = static_cast<uint32_t>(bvh->nodes.size());
+                    bvh->nodes.push_back({});
+                    bvh->nodes.push_back({});
+                    bvh->nodes[node_idx].left_or_first = left_idx;
+                    bvh->nodes[node_idx].count = 0;
+
+                    self(self, left_idx, begin, mid);
+                    self(self, left_idx + 1, mid, end);
+                };
+
+                build_node(build_node, 0, 0, prims.size());
+                bvh->nodes.shrink_to_fit();
+                bvh->prim_indices.shrink_to_fit();
+                return bvh;
+            }
+
+            [[nodiscard]] float rayIntersect(const core::Tensor& verts_cpu,
+                                             const core::Tensor& idx_cpu,
+                                             const glm::vec3& origin,
+                                             const glm::vec3& dir,
+                                             const float min_t = 0.0f,
+                                             const float max_t = std::numeric_limits<float>::max()) const {
+                if (nodes.empty() || !verts_cpu.is_valid() || !idx_cpu.is_valid() || max_t < min_t) {
+                    return -1.0f;
+                }
+                const float* const vp = verts_cpu.ptr<float>();
+                const int32_t* const ip = idx_cpu.ptr<int32_t>();
+
+                float closest = max_t;
+                bool found_hit = false;
+                float root_t = 0.0f;
+                if (!rayAABBEntry(origin, dir, nodes[0].aabb_min, nodes[0].aabb_max, min_t, closest, root_t)) {
+                    return -1.0f;
+                }
+
+                struct StackEntry {
+                    uint32_t node;
+                    float t_entry;
+                };
+                std::array<StackEntry, 64> fixed_stack{};
+                std::vector<StackEntry> overflow_stack;
+                size_t sp = 0;
+                const auto push_entry = [&](const StackEntry entry) {
+                    if (sp < fixed_stack.size()) {
+                        fixed_stack[sp++] = entry;
+                    } else {
+                        overflow_stack.push_back(entry);
+                    }
+                };
+                const auto pop_entry = [&]() -> StackEntry {
+                    if (!overflow_stack.empty()) {
+                        const StackEntry e = overflow_stack.back();
+                        overflow_stack.pop_back();
+                        return e;
+                    }
+                    return fixed_stack[--sp];
+                };
+
+                push_entry({0u, root_t});
+                while (sp > 0 || !overflow_stack.empty()) {
+                    const StackEntry current = pop_entry();
+                    if (current.t_entry > closest || (found_hit && current.t_entry >= closest)) {
+                        continue;
+                    }
+                    const MeshBvhNode& node = nodes[current.node];
+                    if (node.count > 0) {
+                        const uint32_t first = node.left_or_first;
+                        const uint32_t last = first + node.count;
+                        for (uint32_t p = first; p < last; ++p) {
+                            const int32_t f = prim_indices[p];
+                            const int32_t i0 = ip[f * 3 + 0];
+                            const int32_t i1 = ip[f * 3 + 1];
+                            const int32_t i2 = ip[f * 3 + 2];
+                            const glm::vec3 v0(vp[i0 * 3 + 0], vp[i0 * 3 + 1], vp[i0 * 3 + 2]);
+                            const glm::vec3 v1(vp[i1 * 3 + 0], vp[i1 * 3 + 1], vp[i1 * 3 + 2]);
+                            const glm::vec3 v2(vp[i2 * 3 + 0], vp[i2 * 3 + 1], vp[i2 * 3 + 2]);
+                            const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
+                            if (t > 0.0f && t >= min_t && (found_hit ? t < closest : t <= closest)) {
+                                closest = t;
+                                found_hit = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    const uint32_t left = node.left_or_first;
+                    const uint32_t right = left + 1u;
+                    float t_left = 0.0f;
+                    float t_right = 0.0f;
+                    const bool hit_left =
+                        rayAABBEntry(origin, dir, nodes[left].aabb_min, nodes[left].aabb_max, min_t, closest, t_left);
+                    const bool hit_right =
+                        rayAABBEntry(origin, dir, nodes[right].aabb_min, nodes[right].aabb_max, min_t, closest, t_right);
+                    if (hit_left && hit_right) {
+                        if (t_left <= t_right) {
+                            push_entry({right, t_right});
+                            push_entry({left, t_left});
+                        } else {
+                            push_entry({left, t_left});
+                            push_entry({right, t_right});
+                        }
+                    } else if (hit_left) {
+                        push_entry({left, t_left});
+                    } else if (hit_right) {
+                        push_entry({right, t_right});
+                    }
+                }
+                return found_hit ? closest : -1.0f;
+            }
+        };
+
         struct CachedMeshCpu {
             std::weak_ptr<const core::MeshData> source;
             uint32_t generation = 0;
             core::Tensor verts_cpu;
             core::Tensor idx_cpu;
+            std::shared_ptr<const MeshBvh> bvh;
             glm::vec3 aabb_min{0.0f};
             glm::vec3 aabb_max{0.0f};
             size_t bytes = 0;
@@ -2463,43 +3678,32 @@ namespace lfs::vis {
             }
         }
 
-        // Möller-Trumbore ray-triangle intersection, returns distance or -1
-        float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
-                                   const glm::vec3& v0, const glm::vec3& v1, const glm::vec3& v2) {
-            constexpr float EPS = 1e-7f;
-            const glm::vec3 e1 = v1 - v0;
-            const glm::vec3 e2 = v2 - v0;
-            const glm::vec3 h = glm::cross(dir, e2);
-            const float a = glm::dot(e1, h);
-            if (a > -EPS && a < EPS)
-                return -1.0f;
-
-            const float f = 1.0f / a;
-            const glm::vec3 s = origin - v0;
-            const float u = f * glm::dot(s, h);
-            if (u < 0.0f || u > 1.0f)
-                return -1.0f;
-
-            const glm::vec3 q = glm::cross(s, e1);
-            const float v = f * glm::dot(dir, q);
-            if (v < 0.0f || u + v > 1.0f)
-                return -1.0f;
-
-            const float t = f * glm::dot(e2, q);
-            return t > EPS ? t : -1.0f;
-        }
-
         bool rayAABBIntersect(const glm::vec3& origin, const glm::vec3& dir,
                               const glm::vec3& aabb_min, const glm::vec3& aabb_max,
                               float& t_hit_out) {
-            const glm::vec3 inv_dir = 1.0f / dir;
-            const glm::vec3 t1 = (aabb_min - origin) * inv_dir;
-            const glm::vec3 t2 = (aabb_max - origin) * inv_dir;
-            const glm::vec3 t_min_v = glm::min(t1, t2);
-            const glm::vec3 t_max_v = glm::max(t1, t2);
-            const float t_enter = std::max({t_min_v.x, t_min_v.y, t_min_v.z});
-            const float t_exit = std::min({t_max_v.x, t_max_v.y, t_max_v.z});
-            if (t_enter > t_exit || t_exit < 0.0f)
+            float t_enter = -std::numeric_limits<float>::infinity();
+            float t_exit = std::numeric_limits<float>::infinity();
+            for (int axis = 0; axis < 3; ++axis) {
+                const float d = dir[axis];
+                const float o = origin[axis];
+                const float lo = aabb_min[axis];
+                const float hi = aabb_max[axis];
+                if (std::abs(d) <= 1e-12f) {
+                    if (o < lo || o > hi)
+                        return false;
+                    continue;
+                }
+                const float inv_d = 1.0f / d;
+                float t0 = (lo - o) * inv_d;
+                float t1 = (hi - o) * inv_d;
+                if (t0 > t1)
+                    std::swap(t0, t1);
+                t_enter = std::max(t_enter, t0);
+                t_exit = std::min(t_exit, t1);
+                if (t_enter > t_exit)
+                    return false;
+            }
+            if (t_exit < 0.0f)
                 return false;
             t_hit_out = t_enter >= 0.0f ? t_enter : t_exit;
             return true;
@@ -2508,12 +3712,30 @@ namespace lfs::vis {
         struct CpuMeshAccessor {
             core::Tensor verts_cpu;
             core::Tensor idx_cpu;
+            std::shared_ptr<const MeshBvh> bvh;
             glm::vec3 aabb_min{0.0f};
             glm::vec3 aabb_max{0.0f};
 
+            [[nodiscard]] static size_t estimateCacheBytes(const core::MeshData& mesh) {
+                const size_t vertex_bytes = mesh.vertices.bytes();
+                const size_t index_bytes =
+                    (mesh.indices.is_valid() && mesh.face_count() > 0) ? mesh.indices.bytes() : 0;
+                const size_t faces =
+                    (mesh.indices.is_valid() && mesh.face_count() > 0) ? static_cast<size_t>(mesh.face_count()) : 0;
+                const size_t bvh_bytes = faces * (sizeof(MeshBvhNode) + sizeof(int32_t));
+                const size_t logical_bytes = index_bytes > std::numeric_limits<size_t>::max() - vertex_bytes
+                                                 ? std::numeric_limits<size_t>::max()
+                                                 : vertex_bytes + index_bytes;
+                if (logical_bytes > (std::numeric_limits<size_t>::max() - bvh_bytes) / 2) {
+                    return std::numeric_limits<size_t>::max();
+                }
+                return logical_bytes * 2 + bvh_bytes;
+            }
+
             static std::optional<CpuMeshAccessor> from(
                 const core::NodeId node_id,
-                const std::shared_ptr<const core::MeshData>& mesh) {
+                const std::shared_ptr<const core::MeshData>& mesh,
+                const bool allow_uncached_download = true) {
                 if (!mesh || !mesh->vertices.is_valid() || mesh->vertex_count() == 0)
                     return std::nullopt;
 
@@ -2530,12 +3752,18 @@ namespace lfs::vis {
                             CpuMeshAccessor accessor;
                             accessor.verts_cpu = it->second.verts_cpu;
                             accessor.idx_cpu = it->second.idx_cpu;
+                            accessor.bvh = it->second.bvh;
                             accessor.aabb_min = it->second.aabb_min;
                             accessor.aabb_max = it->second.aabb_max;
                             return accessor;
                         }
                         eraseMeshCpuCacheEntry(cache, it);
                     }
+                }
+
+                // Avoid re-downloading oversized meshes that cannot stay cached on every passive hover.
+                if (!allow_uncached_download && estimateCacheBytes(*mesh) > MESH_CPU_CACHE_BUDGET_BYTES) {
+                    return std::nullopt;
                 }
 
                 CpuMeshAccessor a;
@@ -2559,42 +3787,52 @@ namespace lfs::vis {
                 // Pinned size classes round each request to less than twice its
                 // logical size. Budget that conservative physical upper bound so
                 // allocator rounding cannot exceed the advertised cache ceiling.
-                const size_t cache_bytes = logical_bytes > std::numeric_limits<size_t>::max() / 2
-                                               ? std::numeric_limits<size_t>::max()
-                                               : logical_bytes * 2;
+                const size_t tensor_cache_bytes = logical_bytes > std::numeric_limits<size_t>::max() / 2
+                                                      ? std::numeric_limits<size_t>::max()
+                                                      : logical_bytes * 2;
 
-                // A generation change during the download means this is only a
-                // one-shot snapshot; do not retain it as the current geometry.
-                if (cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
+                // Build and cache a BVH whenever the mesh fits inside the CPU cache budget
+                // so interactive hover and picking stay O(log F) instead of scanning all faces.
+                if (tensor_cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
                     mesh->generation() == source_generation) {
-                    std::lock_guard lock(cache.mutex);
-                    if (mesh->generation() != source_generation) {
-                        return a;
-                    }
-                    if (const auto existing = cache.entries.find(node_id);
-                        existing != cache.entries.end()) {
-                        eraseMeshCpuCacheEntry(cache, existing);
-                    }
-                    while (!cache.entries.empty() &&
-                           cache_bytes > MESH_CPU_CACHE_BUDGET_BYTES - cache.cached_bytes) {
-                        const auto lru = std::min_element(
-                            cache.entries.begin(), cache.entries.end(), [](const auto& left, const auto& right) {
-                                return left.second.last_used < right.second.last_used;
-                            });
-                        eraseMeshCpuCacheEntry(cache, lru);
-                    }
+                    a.bvh = MeshBvh::build(a.verts_cpu, a.idx_cpu);
+                    const size_t bvh_bytes = a.bvh ? a.bvh->memoryBytes() : 0;
+                    const size_t cache_bytes =
+                        bvh_bytes > std::numeric_limits<size_t>::max() - tensor_cache_bytes
+                            ? std::numeric_limits<size_t>::max()
+                            : tensor_cache_bytes + bvh_bytes;
+                    if (cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
+                        mesh->generation() == source_generation) {
+                        std::lock_guard lock(cache.mutex);
+                        if (mesh->generation() != source_generation) {
+                            return a;
+                        }
+                        if (const auto existing = cache.entries.find(node_id);
+                            existing != cache.entries.end()) {
+                            eraseMeshCpuCacheEntry(cache, existing);
+                        }
+                        while (!cache.entries.empty() &&
+                               cache_bytes > MESH_CPU_CACHE_BUDGET_BYTES - cache.cached_bytes) {
+                            const auto lru = std::min_element(
+                                cache.entries.begin(), cache.entries.end(), [](const auto& left, const auto& right) {
+                                    return left.second.last_used < right.second.last_used;
+                                });
+                            eraseMeshCpuCacheEntry(cache, lru);
+                        }
 
-                    CachedMeshCpu entry;
-                    entry.source = mesh;
-                    entry.generation = source_generation;
-                    entry.verts_cpu = a.verts_cpu;
-                    entry.idx_cpu = a.idx_cpu;
-                    entry.aabb_min = a.aabb_min;
-                    entry.aabb_max = a.aabb_max;
-                    entry.bytes = cache_bytes;
-                    entry.last_used = ++cache.clock;
-                    cache.cached_bytes += cache_bytes;
-                    cache.entries.emplace(node_id, std::move(entry));
+                        CachedMeshCpu entry;
+                        entry.source = mesh;
+                        entry.generation = source_generation;
+                        entry.verts_cpu = a.verts_cpu;
+                        entry.idx_cpu = a.idx_cpu;
+                        entry.bvh = a.bvh;
+                        entry.aabb_min = a.aabb_min;
+                        entry.aabb_max = a.aabb_max;
+                        entry.bytes = cache_bytes;
+                        entry.last_used = ++cache.clock;
+                        cache.cached_bytes += cache_bytes;
+                        cache.entries.emplace(node_id, std::move(entry));
+                    }
                 }
                 return a;
             }
@@ -2610,85 +3848,206 @@ namespace lfs::vis {
                 out_max = aabb_max;
             }
 
-            float rayIntersect(const glm::vec3& origin, const glm::vec3& dir) {
-                if (!idx_cpu.is_valid())
+            float rayIntersect(const glm::vec3& origin, const glm::vec3& dir,
+                               const float min_t = 0.0f,
+                               const float max_t = std::numeric_limits<float>::max()) {
+                if (!idx_cpu.is_valid() || max_t < min_t)
                     return -1.0f;
+                if (bvh) {
+                    return bvh->rayIntersect(verts_cpu, idx_cpu, origin, dir, min_t, max_t);
+                }
                 auto va = verts_cpu.accessor<float, 2>();
                 auto ia = idx_cpu.accessor<int32_t, 2>();
+                const int64_t nv = verts_cpu.size(0);
                 const int64_t nf = idx_cpu.size(0);
-                float closest = std::numeric_limits<float>::max();
+                float closest = max_t;
+                bool found_hit = false;
                 for (int64_t f = 0; f < nf; ++f) {
-                    const glm::vec3 v0(va(ia(f, 0), 0), va(ia(f, 0), 1), va(ia(f, 0), 2));
-                    const glm::vec3 v1(va(ia(f, 1), 0), va(ia(f, 1), 1), va(ia(f, 1), 2));
-                    const glm::vec3 v2(va(ia(f, 2), 0), va(ia(f, 2), 1), va(ia(f, 2), 2));
+                    const int32_t i0 = ia(f, 0);
+                    const int32_t i1 = ia(f, 1);
+                    const int32_t i2 = ia(f, 2);
+                    if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv)
+                        continue;
+                    const glm::vec3 v0(va(i0, 0), va(i0, 1), va(i0, 2));
+                    const glm::vec3 v1(va(i1, 0), va(i1, 1), va(i1, 2));
+                    const glm::vec3 v2(va(i2, 0), va(i2, 1), va(i2, 2));
                     const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
-                    if (t > 0.0f && t < closest)
+                    if (t > 0.0f && t >= min_t && (found_hit ? t < closest : t <= closest)) {
                         closest = t;
+                        found_hit = true;
+                    }
                 }
-                return closest < std::numeric_limits<float>::max() ? closest : -1.0f;
+                return found_hit ? closest : -1.0f;
             }
         };
     } // namespace
 
-    std::string SceneManager::pickNodeByRay(const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
-        float closest_world_dist = std::numeric_limits<float>::max();
+    std::string SceneManager::pickNodeByRay(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+        const std::optional<RayPickScope>& scope,
+        const std::optional<RayClipBounds>& clip_bounds) const {
+        return closestNodeRayHit(ray_origin, ray_dir, false, true, scope, clip_bounds).first;
+    }
+
+    std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+        const bool allow_uncached_download,
+        const std::optional<RayPickScope>& scope,
+        const std::optional<RayClipBounds>& clip_bounds) const {
+        if (glm::dot(ray_dir, ray_dir) == 0.0f)
+            return std::nullopt;
+        const auto [name, distance] =
+            closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download, scope, clip_bounds);
+        if (name.empty())
+            return std::nullopt;
+        return ray_origin + glm::normalize(ray_dir) * distance;
+    }
+
+    bool SceneManager::computeVisibleMeshWorldBounds(
+        glm::vec3& out_min, glm::vec3& out_max,
+        const bool allow_uncached_download,
+        const std::optional<RayPickScope>& scope) const {
+        glm::vec3 total_min(std::numeric_limits<float>::max());
+        glm::vec3 total_max(std::numeric_limits<float>::lowest());
+        bool found = false;
+        for (const auto* node : scene_.getNodes()) {
+            if (!node || node->type != core::NodeType::MESH || !node->mesh ||
+                !scene_.isNodeEffectivelyVisible(node->id)) {
+                continue;
+            }
+            if (scope && !scope->allows(node->id)) {
+                continue;
+            }
+            const auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
+            if (!accessor) {
+                continue;
+            }
+            glm::vec3 local_min(0.0f);
+            glm::vec3 local_max(0.0f);
+            accessor->getBounds(local_min, local_max);
+            glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            if (scope) {
+                local_to_world = scope->applyTransformOverride(node->id, local_to_world);
+            }
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 local{
+                    (corner & 1) ? local_max.x : local_min.x,
+                    (corner & 2) ? local_max.y : local_min.y,
+                    (corner & 4) ? local_max.z : local_min.z};
+                const glm::vec3 world = glm::vec3(local_to_world * glm::vec4(local, 1.0f));
+                total_min = glm::min(total_min, world);
+                total_max = glm::max(total_max, world);
+            }
+            found = true;
+        }
+        if (!found) {
+            return false;
+        }
+        out_min = total_min;
+        out_max = total_max;
+        return true;
+    }
+
+    std::pair<std::string, float> SceneManager::closestNodeRayHit(
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
+        const bool allow_uncached_download,
+        const std::optional<RayPickScope>& scope,
+        const std::optional<RayClipBounds>& clip_bounds) const {
+        const float dir_len_sq = glm::dot(ray_dir, ray_dir);
+        if (dir_len_sq <= 0.0f) {
+            return {{}, std::numeric_limits<float>::max()};
+        }
+        const glm::vec3 ray_dir_unit = ray_dir / std::sqrt(dir_len_sq);
+        float min_ray_dist = 0.0f;
+        float max_ray_dist = std::numeric_limits<float>::max();
+        if (clip_bounds) {
+            const float cos_theta = glm::dot(ray_dir_unit, clip_bounds->camera_forward);
+            const float origin_depth = glm::dot(ray_origin - clip_bounds->camera_position, clip_bounds->camera_forward);
+            if (std::abs(cos_theta) <= 1e-6f) {
+                if (origin_depth < clip_bounds->near_clip || origin_depth > clip_bounds->far_clip) {
+                    return {{}, std::numeric_limits<float>::max()};
+                }
+            } else if (cos_theta > 0.0f) {
+                if (std::isfinite(clip_bounds->near_clip)) {
+                    min_ray_dist = std::max(0.0f, (clip_bounds->near_clip - origin_depth) / cos_theta);
+                }
+                if (std::isfinite(clip_bounds->far_clip)) {
+                    max_ray_dist = (clip_bounds->far_clip - origin_depth) / cos_theta;
+                }
+            } else {
+                if (std::isfinite(clip_bounds->far_clip)) {
+                    min_ray_dist = std::max(0.0f, (clip_bounds->far_clip - origin_depth) / cos_theta);
+                }
+                if (std::isfinite(clip_bounds->near_clip)) {
+                    max_ray_dist = (clip_bounds->near_clip - origin_depth) / cos_theta;
+                }
+            }
+            if (max_ray_dist < min_ray_dist) {
+                return {{}, std::numeric_limits<float>::max()};
+            }
+        }
+
+        float closest_world_dist = max_ray_dist;
+        bool found_hit = false;
         std::string closest_name;
 
         for (const auto* node : scene_.getNodes()) {
+            if (!node)
+                continue;
+            if (scope && !scope->allows(node->id))
+                continue;
+            if (mesh_only && (node->type != core::NodeType::MESH || !node->mesh))
+                continue;
             if (node->type != core::NodeType::SPLAT && node->type != core::NodeType::MESH && node->type != core::NodeType::POINTCLOUD)
                 continue;
             if (!scene_.isNodeEffectivelyVisible(node->id))
                 continue;
 
-            const glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            if (scope) {
+                local_to_world = scope->applyTransformOverride(node->id, local_to_world);
+            }
             const glm::mat4 world_to_local = glm::inverse(local_to_world);
             const glm::vec3 local_origin = glm::vec3(world_to_local * glm::vec4(ray_origin, 1.0f));
-            const glm::vec3 local_dir = glm::vec3(world_to_local * glm::vec4(ray_dir, 0.0f));
-
-            auto toWorldDist = [&](float local_t) {
-                const glm::vec3 local_hit = local_origin + local_t * local_dir;
-                const glm::vec3 world_hit = glm::vec3(local_to_world * glm::vec4(local_hit, 1.0f));
-                return glm::length(world_hit - ray_origin);
-            };
+            // Because ray_dir_unit is unit-length, local ray parameter t equals world distance.
+            const glm::vec3 local_dir = glm::vec3(world_to_local * glm::vec4(ray_dir_unit, 0.0f));
 
             const auto effective_mesh = node->evaluated_mesh ? node->evaluated_mesh : node->mesh;
             if (node->type == core::NodeType::MESH && effective_mesh) {
-                auto accessor = CpuMeshAccessor::from(node->id, effective_mesh);
+                auto accessor = CpuMeshAccessor::from(node->id, effective_mesh, allow_uncached_download);
                 if (!accessor)
                     continue;
 
                 glm::vec3 aabb_min, aabb_max;
                 accessor->getBounds(aabb_min, aabb_max);
 
-                float aabb_t;
-                if (!rayAABBIntersect(local_origin, local_dir, aabb_min, aabb_max, aabb_t))
+                float aabb_t = 0.0f;
+                if (!rayAABBEntry(local_origin, local_dir, aabb_min, aabb_max, min_ray_dist, closest_world_dist, aabb_t))
                     continue;
 
-                const float t_hit = accessor->rayIntersect(local_origin, local_dir);
-                if (t_hit > 0.0f) {
-                    const float world_dist = toWorldDist(t_hit);
-                    if (world_dist < closest_world_dist) {
-                        closest_world_dist = world_dist;
-                        closest_name = node->name;
-                    }
+                const float t_hit = accessor->rayIntersect(local_origin, local_dir, min_ray_dist, closest_world_dist);
+                if (t_hit > 0.0f && (!found_hit || t_hit < closest_world_dist)) {
+                    closest_world_dist = t_hit;
+                    closest_name = node->name;
+                    found_hit = true;
                 }
             } else {
                 glm::vec3 local_min, local_max;
                 if (!scene_.getNodeBounds(node->id, local_min, local_max))
                     continue;
 
-                float t_hit;
-                if (!rayAABBIntersect(local_origin, local_dir, local_min, local_max, t_hit))
+                float t_hit = 0.0f;
+                if (!rayAABBEntry(local_origin, local_dir, local_min, local_max, min_ray_dist, closest_world_dist, t_hit))
                     continue;
 
-                const float world_dist = toWorldDist(t_hit);
-                if (world_dist < closest_world_dist) {
-                    closest_world_dist = world_dist;
+                if (!found_hit || t_hit < closest_world_dist) {
+                    closest_world_dist = t_hit;
                     closest_name = node->name;
+                    found_hit = true;
                 }
             }
         }
-        return closest_name;
+        return {std::move(closest_name), found_hit ? closest_world_dist : std::numeric_limits<float>::max()};
     }
 
     std::vector<std::string> SceneManager::pickNodesInScreenRect(
@@ -2840,61 +4199,29 @@ namespace lfs::vis {
 
             const bool is_equirect =
                 node->camera->camera_model_type() == core::CameraModelType::EQUIRECTANGULAR;
+            const bool is_ortho =
+                node->camera->camera_model_type() == core::CameraModelType::ORTHO;
             if (camera_frustum_scale > 0.0f &&
                 node->camera->camera_width() > 0 &&
                 node->camera->camera_height() > 0 &&
-                (is_equirect || node->camera->FoVy() > 0.0f)) {
+                (is_equirect || is_ortho || node->camera->FoVy() > 0.0f)) {
                 // Match selection bounds to the calibrated (or rectified)
-                // frustum independently of the training image resolution.
-                const float aspect = static_cast<float>(node->camera->camera_width()) /
-                                     static_cast<float>(node->camera->camera_height());
-                const float fov_y = is_equirect
-                                        ? glm::radians(60.0f)
-                                        : node->camera->FoVy();
-                const float half_height = std::tan(fov_y * 0.5f);
-                const float half_width = half_height * aspect;
-
-                glm::mat4 frustum_scale(1.0f);
-                frustum_scale[0][0] = half_width * 2.0f * camera_frustum_scale;
-                frustum_scale[1][1] = half_height * 2.0f * camera_frustum_scale;
-                frustum_scale[2][2] = camera_frustum_scale;
-
-                const glm::mat4 frustum_model = visualizer_c2w * frustum_scale;
+                // lens shape independently of the training image resolution.
+                const auto lens_spec = core::computeCameraLensSpec(*node->camera);
+                const glm::mat4 frustum_model =
+                    core::cameraLensModelMatrix(lens_spec, visualizer_c2w, camera_frustum_scale);
 
                 glm::vec2 screen_min(1e10f);
                 glm::vec2 screen_max(-1e10f);
                 bool any_visible = false;
 
-                if (is_equirect) {
-                    for (int i = 0; i < BBOX_CORNERS; ++i) {
-                        const glm::vec3 local_corner(
-                            (i & 1) ? 0.5f : -0.5f,
-                            (i & 2) ? 0.5f : -0.5f,
-                            (i & 4) ? 0.5f : -0.5f);
-                        const glm::vec2 screen_pos = projectToScreen(
-                            glm::vec3(frustum_model * glm::vec4(local_corner, 1.0f)));
-                        if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
-                            screen_min = glm::min(screen_min, screen_pos);
-                            screen_max = glm::max(screen_max, screen_pos);
-                            any_visible = true;
-                        }
-                    }
-                } else {
-                    constexpr glm::vec3 FRUSTUM_POINTS[] = {
-                        {-0.5f, -0.5f, -1.0f},
-                        {0.5f, -0.5f, -1.0f},
-                        {0.5f, 0.5f, -1.0f},
-                        {-0.5f, 0.5f, -1.0f},
-                        {0.0f, 0.0f, 0.0f},
-                    };
-                    for (const auto& local_point : FRUSTUM_POINTS) {
-                        const glm::vec2 screen_pos = projectToScreen(
-                            glm::vec3(frustum_model * glm::vec4(local_point, 1.0f)));
-                        if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
-                            screen_min = glm::min(screen_min, screen_pos);
-                            screen_max = glm::max(screen_max, screen_pos);
-                            any_visible = true;
-                        }
+                for (const auto& local_point : core::cameraLensBoundPointsLocal(lens_spec)) {
+                    const glm::vec2 screen_pos = projectToScreen(
+                        glm::vec3(frustum_model * glm::vec4(local_point, 1.0f)));
+                    if (screen_pos.x > BEHIND_CAMERA + 1e5f) {
+                        screen_min = glm::min(screen_min, screen_pos);
+                        screen_max = glm::max(screen_max, screen_pos);
+                        any_visible = true;
                     }
                 }
 
@@ -3103,9 +4430,10 @@ namespace lfs::vis {
             return node->id;
         }
 
+        // A point cloud's secondary Crop is selected directly, never through its owner.
         for (const core::NodeId child_id : node->children) {
             const auto* const child = scene_.getNodeById(child_id);
-            if (child && child->type == core::NodeType::CROPBOX) {
+            if (child && child->type == core::NodeType::CROPBOX && child->cropRole() == core::CropRole::Primary) {
                 return child_id;
             }
         }
@@ -3171,9 +4499,10 @@ namespace lfs::vis {
             return node->id;
         }
 
+        // A point cloud's secondary Crop is selected directly, never through its owner.
         for (const core::NodeId child_id : node->children) {
             const auto* const child = scene_.getNodeById(child_id);
-            if (child && child->type == core::NodeType::ELLIPSOID) {
+            if (child && child->type == core::NodeType::ELLIPSOID && child->cropRole() == core::CropRole::Primary) {
                 return child_id;
             }
         }
@@ -3277,11 +4606,14 @@ namespace lfs::vis {
         const std::filesystem::path& scene_path,
         const lfs::core::events::state::SceneLoaded::Type type,
         const size_t num_gaussians,
-        const int checkpoint_iteration) {
+        const int checkpoint_iteration,
+        const bool colmap_from_scene) {
+        auto source = colmapExportSource(dataset_path, colmap_from_scene);
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             content_type_ = ContentType::Dataset;
             dataset_path_ = dataset_path;
+            colmap_export_source_ = std::move(source);
         }
 
         state::SceneLoaded{
@@ -3296,86 +4628,218 @@ namespace lfs::vis {
         syncDatasetCameraFrustumsToRenderSettings();
     }
 
-    lfs::Status SceneManager::prepareDatasetTrainer(
-        const lfs::core::param::TrainingParameters& params) {
-        auto* manager = services().trainerOrNull();
-        if (manager) {
-            manager->setScene(&scene_);
+    std::optional<SceneManager::ColmapExportSource> SceneManager::getColmapExportSource() const {
+        std::lock_guard lock(state_mutex_);
+        if (content_type_ != ContentType::Dataset || dataset_path_.empty())
+            return std::nullopt;
+        if (in_memory_dataset_backup_ && in_memory_dataset_backup_->loader_used == kSlamInMemoryLoader &&
+            in_memory_dataset_backup_->staging_root == dataset_path_) {
+            return ColmapExportSource{
+                .folder = dataset_path_,
+                .from_scene = true,
+                .original_points = in_memory_dataset_backup_->point_cloud};
         }
+        return colmap_export_source_;
+    }
+
+    SceneManager::ColmapExportSnapshot SceneManager::captureColmapExportSnapshot(
+        std::shared_ptr<const core::PointCloud> original_points) const {
+        const auto& scene = getScene();
+        const auto cameras = scene.getAllCameras();
+        ColmapExportSnapshot snapshot;
+        snapshot.cameras.reserve(cameras.size());
+        for (const auto& camera : cameras) {
+            if (!camera)
+                continue;
+            snapshot.cameras.push_back(io::ColmapCameraWriteData{
+                .camera = camera,
+                .data_world_transform = scene.getCameraSceneTransformByUid(camera->uid()).value_or(glm::mat4(1.0f)),
+            });
+        }
+
+        if (const auto* node = scene.getDatasetPointCloudNode()) {
+            if (scene.isNodeEffectivelyVisible(node->id)) {
+                snapshot.point_cloud = node->point_cloud;
+                snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+            }
+        }
+        if (!snapshot.point_cloud) {
+            snapshot.point_cloud = std::move(original_points);
+            // Use the dataset transform for the original SLAM or on-disk cloud.
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::DATASET) {
+                    snapshot.point_cloud_transform = scene.getWorldTransform(node->id);
+                    break;
+                }
+            }
+        }
+
+        return snapshot;
+    }
+
+    // Cameras and point clouds can be viewed without a trainer; the training
+    // backend only controls whether training can be prepared. An empty result
+    // means the dataset opens for viewing.
+    static lfs::Result<std::shared_ptr<lfs::training::Trainer>> createDatasetTrainer(
+        [[maybe_unused]] core::Scene& scene,
+        [[maybe_unused]] const lfs::core::param::TrainingParameters& params) {
 #if LFS_BUILD_TRAINER
-        // Cameras and point clouds can be viewed without a trainer; the
-        // training backend only controls whether training can be prepared.
-        if (!lfs::core::gpu_backend_available(lfs::core::default_gpu_backend())) {
+        const auto backend = lfs::core::default_gpu_backend();
+        if (!lfs::core::gpu_backend_available(backend)) {
             LOG_INFO("Dataset ready for viewing; the training GPU backend is unavailable");
-            return {};
+            return nullptr;
         }
         if (const auto unavailable = lfs::training::unavailable_training_reason(
-                params, lfs::core::default_gpu_backend(),
-                lfs::training::training_loader_dependencies(params))) {
+                params, backend, lfs::training::training_loader_dependencies(params))) {
             LOG_INFO("{}", *unavailable);
-            return {};
+            return nullptr;
         }
-        if (!manager) {
-            return lfs::Status::failure(lfs::make_error({
-                .code = lfs::ErrorCode::FailedPrecondition,
-                .domain = lfs::ErrorDomain::App,
-                .detail = "No trainer manager available",
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            }));
-        }
-        auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-        if (auto updated = trainer->setParams(params); !updated) {
-            return updated;
-        }
-        manager->setTrainer(std::move(trainer));
+        auto trainer = std::make_shared<lfs::training::Trainer>(scene);
+        if (auto updated = trainer->setParams(params); !updated)
+            return std::move(updated.error());
+        return trainer;
+#else
+        return nullptr;
 #endif
-        return {};
     }
 
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
         const std::filesystem::path& path,
-        const lfs::core::param::TrainingParameters& params,
-        lfs::io::LoadResult&& load_result) {
+        lfs::core::param::TrainingParameters& params,
+        lfs::io::LoadResult&& load_result,
+        bool* const storage_adopted, const core::CameraSplitByIdentity* split, PreparedTrainingReset* reset) {
         LOG_TIMER("SceneManager::applyLoadedDataset");
 
         try {
-            core::Scene::Transaction txn(scene_);
+            auto cloneCpuTensor = [](const lfs::core::Tensor& t) -> lfs::core::Tensor {
+                return t.is_valid() ? t.cpu().contiguous().clone() : lfs::core::Tensor{};
+            };
 
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    return std::unexpected("Previous training worker is still stopping");
+            std::optional<InMemoryDatasetBackup> captured_backup;
+            const bool is_slam_handoff = load_result.loader_used == kSlamInMemoryLoader;
+            const bool retain_in_memory_backup =
+                !params.temporal_training &&
+                std::holds_alternative<lfs::io::LoadedScene>(load_result.data) &&
+                (is_slam_handoff ||
+                 (!path.empty() && !lfs::io::Loader::isDatasetPath(path)));
+            if (retain_in_memory_backup) {
+                const auto& loaded_scene = std::get<lfs::io::LoadedScene>(load_result.data);
+                InMemoryDatasetBackup backup;
+                backup.staging_root = path;
+                backup.scene_center = cloneCpuTensor(load_result.scene_center);
+                backup.georeference = load_result.georeference;
+                backup.images_have_alpha = load_result.images_have_alpha;
+                backup.loader_used = load_result.loader_used;
+                backup.cameras.reserve(loaded_scene.cameras.size());
+                for (const auto& cam : loaded_scene.cameras) {
+                    if (!cam)
+                        continue;
+                    InMemoryCameraSnapshot snap;
+                    snap.R = cloneCpuTensor(cam->R());
+                    snap.T = cloneCpuTensor(cam->T());
+                    snap.focal_x = cam->focal_x();
+                    snap.focal_y = cam->focal_y();
+                    snap.center_x = cam->center_x();
+                    snap.center_y = cam->center_y();
+                    snap.radial_distortion = cloneCpuTensor(cam->radial_distortion());
+                    snap.tangential_distortion = cloneCpuTensor(cam->tangential_distortion());
+                    snap.camera_model_type = cam->camera_model_type();
+                    snap.image_name = cam->image_name();
+                    snap.image_path = cam->image_path();
+                    snap.mask_path = cam->mask_path();
+                    snap.extra_mask_paths = cam->extra_mask_paths();
+                    snap.camera_width = cam->camera_width();
+                    snap.camera_height = cam->camera_height();
+                    snap.uid = cam->uid();
+                    snap.camera_id = cam->camera_id();
+                    snap.depth_path = cam->depth_path();
+                    snap.normal_path = cam->normal_path();
+                    snap.has_alpha = cam->has_alpha();
+                    snap.has_image = cam->has_image();
+                    snap.capture_seconds = cam->capture_seconds();
+                    snap.undistort_precomputed = cam->is_undistort_precomputed();
+                    snap.undistort_prepared = cam->is_undistort_prepared();
+                    if (snap.undistort_precomputed)
+                        snap.undistort_params = cam->undistort_params();
+                    backup.cameras.push_back(std::move(snap));
                 }
-            }
-            if (!clear()) {
-                return std::unexpected("Failed to clear existing scene");
+                if (loaded_scene.point_cloud) {
+                    auto pc_copy = std::make_shared<lfs::core::PointCloud>();
+                    pc_copy->means = cloneCpuTensor(loaded_scene.point_cloud->means);
+                    pc_copy->colors = cloneCpuTensor(loaded_scene.point_cloud->colors);
+                    pc_copy->normals = cloneCpuTensor(loaded_scene.point_cloud->normals);
+                    pc_copy->emit_zero_normals = loaded_scene.point_cloud->emit_zero_normals;
+                    pc_copy->attribute_names = loaded_scene.point_cloud->attribute_names;
+                    backup.point_cloud = std::move(pc_copy);
+                }
+                captured_backup = std::move(backup);
             }
 
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
-            cached_params_ = dataset_params;
+            dataset_params.dataset.colmap_from_scene = retain_in_memory_backup && is_slam_handoff;
 
-            auto apply_result = lfs::training::applyLoadResultToScene(dataset_params, scene_, std::move(load_result));
-            if (!apply_result) {
-                return std::unexpected(apply_result.error());
+            PreparedDataset stage;
+            std::optional<TrainerManager::AutoScheduleSuspension> publication;
+            if (auto* manager = services().trainerOrNull(); manager && !reset)
+                publication.emplace(manager->suspendAutoScheduleReconciliation(true));
+            stage.scene = core::Scene::createRestoreStage(scene_);
+            if (auto applied = lfs::training::applyLoadResultToScene(dataset_params, *stage.scene, std::move(load_result), split);
+                !applied)
+                return std::unexpected(std::move(applied.error()));
+            stage.scene->installRestoreSelectionState({});
+            if (reset) {
+                if (auto result = reset->prepare_scene(*stage.scene); !result)
+                    return std::unexpected(std::string(result.error().user_message()));
             }
-
-            if (scene_.hasTrainingData()) {
-                if (auto prepared = prepareDatasetTrainer(dataset_params); !prepared) {
-                    return std::unexpected(lfs::format_for_developer(prepared.error()));
+            const bool trainable = stage.scene->hasTrainingData(dataset_params.temporal_training);
+            if (!trainable && reset)
+                return std::unexpected("Reset dataset has no training data");
+            if (trainable && dataset_params.temporal_training)
+                dataset_params.apply_temporal_defaults();
+            const bool default_mask = prepareDatasetMaskDefault(*stage.scene, dataset_params, services().paramsOrNull());
+            if (const auto error = dataset_params.validate(); !error.empty())
+                return std::unexpected(error);
+            if (trainable) {
+                auto trainer = createDatasetTrainer(*stage.scene, dataset_params);
+                if (!trainer)
+                    return std::unexpected(lfs::format_for_developer(trainer.error()));
+                if (!*trainer && reset)
+                    return std::unexpected("Reset dataset cannot be trained on the current GPU backend");
+                if (*trainer) {
+                    stage.trainer.emplace(std::move(*trainer));
+                    stage.trainer->default_mask = default_mask;
+                    if (default_mask && !dataset_params.dataset.camera_masks.empty()) {
+                        const auto image_masks = findImageMasks(*stage.scene);
+                        stage.trainer->default_mask_from_camera_masks =
+                            !image_masks.file &&
+                            !(image_masks.alpha && dataset_params.optimization.use_alpha_as_mask);
+                    }
+                    stage.trainer->reset = reset;
                 }
             }
-
-            const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-            const size_t num_points = visiblePointCloudPointCount(scene_);
-
-            finalizeDatasetSceneLoad(path, path, state::SceneLoaded::Type::Dataset, num_gaussians);
-
-            if (num_gaussians > 0 || num_points > 0) {
-                ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
+            stage.root = dataset_params.temporal_training ? path.parent_path() : path;
+            stage.source = colmapExportSource(stage.root, dataset_params.dataset.colmap_from_scene);
+            stage.backup = std::move(captured_backup);
+            stage.params = dataset_params;
+            const state::SceneLoaded loaded{.scene = nullptr, .path = path, .type = state::SceneLoaded::Type::Dataset, .num_gaussians = stage.scene->getTrainingModelGaussianCount(), .checkpoint_iteration = 0};
+            if (!replaceScene(false, false, &stage))
+                return std::unexpected("Dataset replacement refused while the scene or trainer is busy");
+            if (storage_adopted)
+                *storage_adopted = true;
+            params.optimization.mask_mode = dataset_params.optimization.mask_mode;
+            publication.reset();
+            try {
+                core::Scene::Transaction txn(scene_);
+                scene_.notifyMutation(core::Scene::MutationType::NODE_ADDED);
+                scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+                loaded.emit();
+                syncDatasetCameraFrustumsToRenderSettings();
+                showDatasetPointCloud();
+            } catch (const std::exception& error) {
+                LOG_ERROR("Dataset committed but display notification failed: {}", error.what());
             }
-
             return {};
-
         } catch (const std::exception& e) {
             LOG_ERROR("applyLoadedDataset failed: {}", e.what());
             return std::unexpected(e.what());
@@ -3383,7 +4847,8 @@ namespace lfs::vis {
     }
 
     std::expected<void, std::string> SceneManager::loadDataset(const std::filesystem::path& path,
-                                                               const lfs::core::param::TrainingParameters& params) {
+                                                               lfs::core::param::TrainingParameters& params,
+                                                               const core::CameraSplitByIdentity* const split, PreparedTrainingReset* reset) {
         LOG_TIMER("SceneManager::loadDataset");
 
         // Emit start event for progress tracking
@@ -3395,6 +4860,168 @@ namespace lfs::vis {
             // Setup training parameters
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
+            dataset_params.dataset.colmap_from_scene = false;
+
+            const auto install = [&](io::LoadResult&& data) {
+                auto result = applyLoadedDataset(path, dataset_params, std::move(data), nullptr, split, reset);
+                if (result) {
+                    params.optimization.mask_mode = dataset_params.optimization.mask_mode;
+                    params.dataset.camera_masks = dataset_params.dataset.camera_masks;
+                }
+                try {
+                    const auto gaussians = result ? scene_.getTrainingModelGaussianCount() : 0;
+                    state::DatasetLoadCompleted{
+                        .path = path,
+                        .success = result.has_value(),
+                        .error = result ? std::nullopt : std::optional(result.error()),
+                        .num_images = result ? scene_.getAllCameras().size() : 0,
+                        .num_points = result && !gaussians ? visiblePointCloudPointCount(scene_) : gaussians}
+                        .emit();
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Dataset completion notification failed: {}", error.what());
+                }
+                return result;
+            };
+            const bool explicit_colmap_capture = !dataset_params.temporal_training &&
+                                                 lfs::training::is_synchronized_colmap_capture_manifest(path);
+            dataset_params.temporal_training |= explicit_colmap_capture;
+            if (dataset_params.temporal_training) {
+#if LFS_BUILD_TRAINER
+                auto loaded = lfs::training::loadTemporalDatasetPreview(dataset_params);
+                if (!loaded) {
+                    const auto error = loaded.error().format();
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error, .num_images = 0, .num_points = 0}.emit();
+                    return std::unexpected(error);
+                }
+                auto* const gui = services().guiOrNull();
+                auto* const viewer = gui ? gui->getViewer() : nullptr;
+                // The synchronous caller must validate the capture before replacing the project.
+                if (explicit_colmap_capture && !reset && viewer && !viewer->resetUntitledSessionForReplaceLoad()) {
+                    std::string error = "Failed to reset the project for dataset replacement.";
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error, .num_images = 0, .num_points = 0}.emit();
+                    return std::unexpected(std::move(error));
+                }
+                return install(std::move(*loaded));
+#else
+                std::string error = "Synchronized captures need a build with training";
+                state::DatasetLoadCompleted{.path = path, .success = false, .error = error, .num_images = 0, .num_points = 0}.emit();
+                return std::unexpected(std::move(error));
+#endif
+            }
+
+            if (!dataset_params.temporal_training) {
+                std::optional<InMemoryDatasetBackup> backup_to_replay;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    if (in_memory_dataset_backup_ &&
+                        path.lexically_normal() == in_memory_dataset_backup_->staging_root.lexically_normal()) {
+                        backup_to_replay = in_memory_dataset_backup_;
+                    }
+                }
+                if (backup_to_replay) {
+                    LOG_INFO("Reloading in-memory dataset '{}' from retained handoff snapshot ({} cameras)",
+                             lfs::core::path_to_utf8(path), backup_to_replay->cameras.size());
+                    auto cloneCpuTensor = [](const lfs::core::Tensor& t) -> lfs::core::Tensor {
+                        return t.is_valid() ? t.cpu().contiguous().clone() : lfs::core::Tensor{};
+                    };
+                    std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
+                    cameras.reserve(backup_to_replay->cameras.size());
+                    lfs::io::UndistortionCache undistortions;
+                    for (const auto& snap : backup_to_replay->cameras) {
+                        const auto& undistort = snap.undistort_params;
+                        const bool prepared = snap.undistort_precomputed && snap.undistort_prepared;
+                        // A prepared camera reports its undistorted grid; preparing it again starts from the source lens.
+                        const bool from_source = prepared && undistort.src_width > 0 && undistort.src_height > 0;
+                        auto cam = std::make_shared<lfs::core::Camera>(
+                            cloneCpuTensor(snap.R),
+                            cloneCpuTensor(snap.T),
+                            from_source ? undistort.src_fx : snap.focal_x,
+                            from_source ? undistort.src_fy : snap.focal_y,
+                            from_source ? undistort.src_cx : snap.center_x,
+                            from_source ? undistort.src_cy : snap.center_y,
+                            cloneCpuTensor(snap.radial_distortion),
+                            cloneCpuTensor(snap.tangential_distortion),
+                            snap.camera_model_type,
+                            snap.image_name,
+                            snap.image_path,
+                            snap.mask_path,
+                            from_source ? undistort.src_width : snap.camera_width,
+                            from_source ? undistort.src_height : snap.camera_height,
+                            snap.uid,
+                            snap.camera_id,
+                            snap.depth_path,
+                            snap.normal_path);
+                        if (prepared) {
+                            cam->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
+                            cam->prepare_undistortion();
+                            cam->restore_image_dimensions(cam->camera_width(), cam->camera_height(), false);
+                        } else if (snap.undistort_precomputed) {
+                            cam->adopt_undistortion(undistort);
+                        } else {
+                            undistortions.adopt(*cam);
+                        }
+                        cam->set_has_alpha(snap.has_alpha);
+                        cam->set_has_image(snap.has_image);
+                        cam->set_capture_seconds(snap.capture_seconds);
+                        cam->set_extra_mask_paths(snap.extra_mask_paths);
+                        cameras.push_back(std::move(cam));
+                    }
+                    if (!dataset_params.dataset.camera_masks.empty()) {
+                        const auto norm_root =
+                            lfs::io::normalize_absolute_dir_path(lfs::io::resolve_dataset_root(path));
+                        const auto norm_images =
+                            !dataset_params.dataset.images.empty()
+                                ? lfs::io::normalize_absolute_dir_path(
+                                      norm_root / lfs::core::utf8_to_path(dataset_params.dataset.images))
+                                : std::filesystem::path{};
+                        if (auto synced = lfs::io::sync_camera_masks_on_cameras(
+                                cameras, dataset_params.dataset.camera_masks, norm_root, norm_images,
+                                /*check_dimensions=*/true);
+                            !synced) {
+                            const auto error = std::format("Failed to apply camera masks: {}", synced.error().message);
+                            state::DatasetLoadCompleted{
+                                .path = path,
+                                .success = false,
+                                .error = error,
+                                .num_images = 0,
+                                .num_points = 0}
+                                .emit();
+                            return std::unexpected(error);
+                        }
+                    }
+                    std::shared_ptr<lfs::core::PointCloud> pc_copy;
+                    if (backup_to_replay->point_cloud) {
+                        pc_copy = std::make_shared<lfs::core::PointCloud>();
+                        pc_copy->means = cloneCpuTensor(backup_to_replay->point_cloud->means);
+                        pc_copy->colors = cloneCpuTensor(backup_to_replay->point_cloud->colors);
+                        pc_copy->normals = cloneCpuTensor(backup_to_replay->point_cloud->normals);
+                        pc_copy->emit_zero_normals = backup_to_replay->point_cloud->emit_zero_normals;
+                        pc_copy->attribute_names = backup_to_replay->point_cloud->attribute_names;
+                    }
+                    lfs::io::LoadResult rebuilt{
+                        .data = lfs::io::LoadedScene{
+                            .cameras = std::move(cameras),
+                            .point_cloud = std::move(pc_copy),
+                        },
+                        .scene_center = cloneCpuTensor(backup_to_replay->scene_center),
+                        .images_have_alpha = backup_to_replay->images_have_alpha,
+                        .loader_used = backup_to_replay->loader_used,
+                        .load_time = std::chrono::milliseconds{0},
+                        .warnings = {},
+                        .georeference = backup_to_replay->georeference,
+                    };
+                    return install(std::move(rebuilt));
+                }
+            }
+
+#if LFS_BUILD_TRAINER
+            // A reset keeps the masks of the run it repeats.
+            if (!reset) {
+                if (auto masks = lfs::training::discoverCameraMasks(dataset_params, dataset_params.overrides);
+                    !masks.empty())
+                    dataset_params.dataset.camera_masks = std::move(masks);
+            }
+#endif
 
             // Validate dataset BEFORE clearing scene
             auto validation_result = lfs::training::validateDatasetPath(dataset_params);
@@ -3426,62 +5053,7 @@ namespace lfs::vis {
                 return std::unexpected(error);
             }
 
-            core::Scene::Transaction txn(scene_);
-
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    return std::unexpected("Previous training worker is still stopping");
-                }
-            }
-            if (!clear()) {
-                return std::unexpected("Failed to clear existing scene");
-            }
-
-            cached_params_ = dataset_params;
-
-            auto load_result = lfs::training::applyLoadResultToScene(dataset_params, scene_, std::move(*prepared));
-            if (!load_result) {
-                LOG_ERROR("Failed to load training data: {}", load_result.error());
-                state::DatasetLoadCompleted{
-                    .path = path,
-                    .success = false,
-                    .error = load_result.error(),
-                    .num_images = 0,
-                    .num_points = 0}
-                    .emit();
-                return std::unexpected(load_result.error());
-            }
-
-            if (auto prepared = prepareDatasetTrainer(dataset_params); !prepared) {
-                return std::unexpected(lfs::format_for_developer(prepared.error()));
-            }
-
-            // Get info from scene
-            const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-            const size_t num_points = visiblePointCloudPointCount(scene_);
-            const size_t num_cameras = scene_.getAllCameras().size();
-
-            LOG_INFO("Dataset loaded successfully - {} images, {} initial points/gaussians",
-                     num_cameras, num_gaussians > 0 ? num_gaussians : num_points);
-
-            finalizeDatasetSceneLoad(path, path, state::SceneLoaded::Type::Dataset, num_gaussians);
-
-            state::DatasetLoadCompleted{
-                .path = path,
-                .success = true,
-                .error = std::nullopt,
-                .num_images = num_cameras,
-                .num_points = num_gaussians > 0 ? num_gaussians : num_points}
-                .emit();
-
-            // Switch to point cloud rendering mode by default for datasets
-            if (num_gaussians > 0 || num_points > 0) {
-                ui::PointCloudModeChanged{.enabled = true, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
-                LOG_INFO("Switched to point cloud mode ({} points)", num_gaussians > 0 ? num_gaussians : num_points);
-            }
-
-            return {};
-
+            return install(std::move(*prepared));
         } catch (const std::exception& e) {
             LOG_ERROR("Failed to load dataset: {} (path: {})", e.what(), lfs::core::path_to_utf8(path));
 
@@ -3570,7 +5142,7 @@ namespace lfs::vis {
 
     void SceneManager::prepareTrainingFromScene() {
 #if LFS_BUILD_TRAINER
-        if (!scene_.hasTrainingData()) {
+        if (!scene_.hasTrainingData(false)) {
             LOG_ERROR("Cannot prepare training: scene has no cameras");
             return;
         }
@@ -3582,7 +5154,17 @@ namespace lfs::vis {
         }
 
         try {
+            const auto source = getColmapExportSource();
             auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
+            if (source && source->from_scene) {
+                auto params = trainer->getParams();
+                params.dataset.data_path = source->folder;
+                params.dataset.colmap_from_scene = true;
+                if (auto updated = trainer->setParams(params); !updated) {
+                    LOG_ERROR("Cannot prepare training: {}", lfs::format_for_developer(updated.error()));
+                    return;
+                }
+            }
             trainer_mgr->setScene(&scene_);
             trainer_mgr->setTrainer(std::move(trainer));
 
@@ -3613,161 +5195,625 @@ namespace lfs::vis {
 #endif
     }
 
-    void SceneManager::loadCheckpointForTraining(const std::filesystem::path& path,
-                                                 const lfs::core::param::TrainingParameters& params) {
-#if LFS_BUILD_TRAINER
-        const lfs::core::GpuBackend training_backend = lfs::core::default_gpu_backend();
-        const lfs::core::GpuBackendScope backend(training_backend);
-        LOG_TIMER("SceneManager::loadCheckpointForTraining");
-
-        try {
-            // === Phase 1: Validate checkpoint BEFORE clearing scene ===
-            const auto header_result = lfs::core::load_checkpoint_header(path);
-            if (!header_result) {
-                throw std::runtime_error("Failed to load checkpoint header: " + header_result.error());
-            }
-            const int checkpoint_iteration = header_result->iteration;
-
-            auto params_result = lfs::core::load_checkpoint_params(path);
-            if (!params_result) {
-                throw std::runtime_error("Failed to load checkpoint params: " + params_result.error());
-            }
-            auto checkpoint_params = *params_result;
-
-            // CLI path overrides
-            if (!params.dataset.data_path.empty()) {
-                checkpoint_params.dataset.data_path = params.dataset.data_path;
-            }
-            if (!params.dataset.output_path.empty()) {
-                checkpoint_params.dataset.output_path = params.dataset.output_path;
-            }
-
-            if (checkpoint_params.dataset.data_path.empty()) {
-                throw std::runtime_error("Checkpoint has no dataset path and none provided");
-            }
-            if (!lfs::core::native_fs::exists(checkpoint_params.dataset.data_path)) {
-                throw std::runtime_error("Dataset path does not exist: " +
-                                         lfs::core::path_to_utf8(checkpoint_params.dataset.data_path));
-            }
-
-            if (const auto unavailable = lfs::training::unavailable_training_reason(
-                    checkpoint_params, training_backend,
-                    lfs::training::training_loader_dependencies(checkpoint_params))) {
-                throw std::runtime_error(*unavailable);
-            }
-
-            // Validate dataset structure before clearing
-            const auto validation_result = lfs::training::validateDatasetPath(checkpoint_params);
-            if (!validation_result) {
-                throw std::runtime_error("Failed to load training data: " + validation_result.error());
-            }
-
-            // Parse the checkpoint's dataset before discarding the current scene.
-            // Its model replaces initialization data after the dataset is installed.
-            auto load_params = checkpoint_params;
-            load_params.init_path = std::nullopt;
-            load_params.resume_checkpoint = path;
-            auto prepared = lfs::training::loadTrainingData(load_params);
-            if (!prepared) {
-                throw std::runtime_error("Failed to load training data: Failed to load dataset: " +
-                                         prepared.error().format());
-            }
-
-            // === Phase 2: Clear scene (dataset parsed) ===
-            core::Scene::Transaction txn(scene_);
-
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    throw std::runtime_error("Previous training worker is still stopping");
-                }
-            }
-            if (!clear()) {
-                throw std::runtime_error("Failed to clear existing scene");
-            }
-
-            cached_params_ = checkpoint_params;
-
-            // === Phase 3: Load data ===
-            // Clear init_path to prevent loading the initial PLY again - we use the checkpoint model instead
-            checkpoint_params.init_path = std::nullopt;
-            checkpoint_params.resume_checkpoint = path;
-            const auto load_result = lfs::training::applyLoadResultToScene(checkpoint_params, scene_, std::move(*prepared));
-            if (!load_result) {
-                throw std::runtime_error("Failed to load training data: " + load_result.error());
-            }
-
-            for (const auto* node : scene_.getNodes()) {
-                if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
-                    std::ranges::contains(checkpoint_params.disabled_camera_uids, node->camera->uid())) {
-                    scene_.setCameraTrainingEnabled(node->name, false);
-                }
-            }
-
-            // Remove POINTCLOUD node (checkpoint model replaces it)
-            for (const auto* node : scene_.getNodes()) {
-                if (node->type == lfs::core::NodeType::POINTCLOUD) {
-                    scene_.removeNode(node->name, false);
-                    break;
-                }
-            }
-
-            auto tensor_allocator = makeViewerSplatTensorAllocator();
-            auto splat_result = lfs::core::load_checkpoint_splat_data(path, tensor_allocator);
-            if (!splat_result) {
-                throw std::runtime_error("Failed to load checkpoint SplatData: " + splat_result.error());
-            }
-
-            auto splat_data = std::make_unique<lfs::core::SplatData>(std::move(*splat_result));
-            const size_t num_gaussians = splat_data->size();
-            constexpr const char* MODEL_NAME = "Model";
-
-            scene_.setTrainingModel(std::move(splat_data), MODEL_NAME);
-            selection_.invalidateNodeMask();
-
-            auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-            trainer->setSplatTensorAllocator(tensor_allocator);
-            const auto init_result = trainer->initialize(checkpoint_params);
-            if (!init_result) {
-                throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
-            }
-
-            // initialize() has already restored resume_checkpoint, propagating
-            // load errors. Do not load the same state a second time.
-            const auto effective_checkpoint_params = trainer->getParams();
-
-            if (!services().trainerOrNull()) {
-                throw std::runtime_error("No trainer manager available");
-            }
-            services().trainerOrNull()->setScene(&scene_);
-            services().trainerOrNull()->setTrainerFromCheckpoint(std::move(trainer), checkpoint_iteration);
-
-            // Keep the viewer's editable state aligned with the restored trainer state.
-            if (auto* param_mgr = services().paramsOrNull()) {
-                param_mgr->importTrainingParams(effective_checkpoint_params);
-            }
-
-            LOG_INFO("Checkpoint loaded: {} gaussians, iteration {}", num_gaussians, checkpoint_iteration);
-
-            finalizeDatasetSceneLoad(
-                checkpoint_params.dataset.data_path,
-                path,
-                state::SceneLoaded::Type::Checkpoint,
-                num_gaussians,
-                checkpoint_iteration);
-
-            ui::PointCloudModeChanged{.enabled = false, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
-            selectNode(scene_.getTrainingModelNodeId());
-            ui::FocusTrainingPanel{}.emit();
-
-        } catch (const std::exception& e) {
-            LOG_ERROR("Failed to load checkpoint: {}", e.what());
-            throw;
+    size_t SceneManager::refreshDatasetSidecars() {
+        if (!hasDataset() && !scene_.hasTrainingData()) {
+            return 0;
+        }
+        // Camera instances are shared without locking with an active Trainer
+        // worker and its prefetch threads; never mutate mask paths mid-run.
+        if (const auto* trainer_mgr = services().trainerOrNull();
+            trainer_mgr &&
+            (trainer_mgr->isTrainingActive() ||
+             trainer_mgr->getState() == TrainingState::Stopping ||
+             trainer_mgr->isCompletionPending())) {
+            return 0;
         }
 
-#else
-        throw std::runtime_error("Training is not included in this build; open the checkpoint for viewing instead");
-#endif
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::string images_folder;
+        if (const auto* params = services().paramsOrNull()) {
+            const auto ds = params->copyDatasetConfig();
+            if (dataset_path.empty()) {
+                dataset_path = ds.data_path;
+            }
+            images_folder = ds.images;
+        }
+        if (dataset_path.empty()) {
+            return 0;
+        }
+
+        auto cameras = scene_.getAllCameras();
+        // Synchronized captures carry explicit mask paths in the manifest.
+        std::erase_if(cameras, [](const auto& camera) { return camera && camera->capture_seconds().has_value(); });
+        if (cameras.empty()) {
+            return 0;
+        }
+
+        const auto associated = lfs::io::associate_dataset_masks(
+            cameras,
+            dataset_path,
+            {.fail_on_ambiguous_mask = false, .images_folder = std::move(images_folder)},
+            &mask_discovery_cache_);
+        if (!associated) {
+            LOG_WARN("Mask refresh failed: {}", associated.error().user_message());
+            return 0;
+        }
+
+        if (associated->masks_bound > 0) {
+            const size_t nodes_synced = scene_.syncCameraAssetPaths(true, /*transient=*/true);
+            if (nodes_synced == 0) {
+                scene_.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED,
+                                      /*transient=*/true);
+            }
+            LOG_INFO("Refreshed dataset masks: {} mask(s) bound", associated->masks_bound);
+        }
+        return associated->masks_bound;
     }
+
+    namespace {
+        [[nodiscard]] bool isSynchronizedColmapDatasetPath(const std::filesystem::path& path) {
+            if (path.empty())
+                return false;
+            if (lfs::training::is_synchronized_colmap_capture_manifest(path))
+                return true;
+            return lfs::training::is_synchronized_colmap_capture_manifest(
+                path / lfs::training::COLMAP_CAPTURE_TIMESTAMPS);
+        }
+
+        [[nodiscard]] std::pair<std::filesystem::path, std::filesystem::path>
+        resolveCameraMaskLookupRoots(const std::filesystem::path& scene_dataset_path,
+                                     const std::filesystem::path& config_data_path,
+                                     const std::string& images_folder,
+                                     const bool is_temporal) {
+            const bool is_sync_colmap =
+                isSynchronizedColmapDatasetPath(scene_dataset_path) ||
+                isSynchronizedColmapDatasetPath(config_data_path);
+            if (is_temporal && !is_sync_colmap)
+                return {};
+            const auto& effective_path =
+                !scene_dataset_path.empty() ? scene_dataset_path : config_data_path;
+            if (effective_path.empty())
+                return {};
+            const auto norm_root =
+                lfs::io::normalize_absolute_dir_path(lfs::io::resolve_dataset_root(effective_path));
+            const auto norm_images =
+                (!norm_root.empty() && !images_folder.empty())
+                    ? lfs::io::normalize_absolute_dir_path(
+                          norm_root / lfs::core::utf8_to_path(images_folder))
+                    : std::filesystem::path{};
+            return {norm_root, norm_images};
+        }
+    } // namespace
+
+    std::pair<std::filesystem::path, std::filesystem::path> SceneManager::cameraMaskLookupRoots() const {
+        const auto* trainer_mgr = services().trainerOrNull();
+        const bool is_temporal =
+            hasTemporalCapture() ||
+            (trainer_mgr && trainer_mgr->isTemporalTraining());
+
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::filesystem::path config_data_path;
+        std::string images_folder;
+        if (const auto* params = services().paramsOrNull()) {
+            const auto ds = params->copyDatasetConfig();
+            config_data_path = ds.data_path;
+            images_folder = ds.images;
+        }
+        return resolveCameraMaskLookupRoots(dataset_path, config_data_path, images_folder, is_temporal);
+    }
+
+    std::vector<std::string> SceneManager::cameraGroupKeys(
+        const std::span<const std::shared_ptr<core::Camera>> cameras) const {
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
+        auto keys = lfs::io::detail::resolve_camera_keys(cameras, norm_root, norm_images);
+        keys.use_folders = std::set(keys.folders.begin(), keys.folders.end()).size() > 1;
+        std::vector<std::string> names;
+        names.reserve(cameras.size());
+        for (size_t i = 0; i < cameras.size(); ++i)
+            names.push_back(cameras[i] ? keys.key_for(i, *cameras[i]) : std::string{});
+        return names;
+    }
+
+    std::vector<lfs::io::DatasetCameraGroup> SceneManager::getDatasetCameraGroups() const {
+        if (!hasDataset() && !scene_.hasTrainingData())
+            return {};
+        const auto cameras_ptr = scene_.getAllCamerasCached();
+        if (!cameras_ptr || cameras_ptr->empty())
+            return {};
+        const std::uint64_t camera_list_generation = scene_.cameraListGeneration();
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (cached_camera_groups_.valid &&
+                cached_camera_groups_.camera_list_generation == camera_list_generation &&
+                cached_camera_groups_.camera_count == cameras_ptr->size() &&
+                cached_camera_groups_.norm_root == norm_root &&
+                cached_camera_groups_.norm_images == norm_images) {
+                return cached_camera_groups_.groups;
+            }
+        }
+        auto groups = lfs::io::describe_dataset_camera_groups(*cameras_ptr, norm_root, norm_images);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            cached_camera_groups_ = CameraGroupsCache{
+                .camera_list_generation = camera_list_generation,
+                .camera_count = cameras_ptr->size(),
+                .norm_root = norm_root,
+                .norm_images = norm_images,
+                .groups = groups,
+                .valid = true,
+            };
+        }
+        return groups;
+    }
+
+    lfs::Status SceneManager::reconcileCameraMasksForConfigImport(
+        const std::vector<lfs::core::param::CameraMaskSpec>& specs,
+        const std::string& images_folder,
+        const bool tolerate_invalid_specs) {
+        const auto* trainer_mgr = services().trainerOrNull();
+        if (trainer_mgr && !trainer_mgr->isDatasetEditable()) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::App,
+                .user_message = "Cannot edit camera masks while training is active or started",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const bool is_temporal =
+            hasTemporalCapture() ||
+            (trainer_mgr && trainer_mgr->isTemporalTraining());
+
+        std::filesystem::path dataset_path;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            dataset_path = dataset_path_;
+        }
+        std::filesystem::path config_data_path;
+        if (const auto* params = services().paramsOrNull())
+            config_data_path = params->copyDatasetConfig().data_path;
+        const auto [norm_root, norm_images] = resolveCameraMaskLookupRoots(
+            dataset_path, config_data_path, images_folder, is_temporal);
+        const auto& effective_dataset_path =
+            !dataset_path.empty() ? dataset_path : config_data_path;
+        const bool is_sync_colmap =
+            isSynchronizedColmapDatasetPath(dataset_path) ||
+            isSynchronizedColmapDatasetPath(config_data_path);
+
+        const auto cameras = scene_.getAllCameras();
+        if (is_temporal && !is_sync_colmap && !specs.empty() && !tolerate_invalid_specs) {
+            std::map<double, std::vector<std::shared_ptr<lfs::core::Camera>>> frames_by_time;
+            for (const auto& cam : cameras) {
+                if (cam && cam->capture_seconds().has_value())
+                    frames_by_time[*cam->capture_seconds()].push_back(cam);
+            }
+            for (const auto& [seconds, frame_cameras] : frames_by_time) {
+                const auto frame_keys = lfs::io::detail::resolve_camera_keys(frame_cameras, {}, {});
+                if (const auto valid = lfs::io::detail::validate_camera_mask_selectors(
+                        specs, frame_keys.present_folders, frame_keys.present_camera_ids,
+                        effective_dataset_path);
+                    !valid) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::IO,
+                        .user_message = std::format("Frame at {:.6g}s: {}", seconds, valid.error().message),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+            }
+        }
+        auto synced = lfs::io::sync_camera_masks_on_cameras(
+            cameras, specs, norm_root, norm_images, /*check_dimensions=*/true,
+            tolerate_invalid_specs);
+        if (!synced) {
+            return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = synced.error().message,
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (in_memory_dataset_backup_ &&
+                (effective_dataset_path.empty() ||
+                 lfs::io::paths_equivalent_or_lexically_equal(
+                     in_memory_dataset_backup_->staging_root, effective_dataset_path))) {
+                std::unordered_map<int, std::vector<std::filesystem::path>> extras_by_uid;
+                extras_by_uid.reserve(cameras.size());
+                for (const auto& cam : cameras) {
+                    if (cam)
+                        extras_by_uid.emplace(cam->uid(), cam->extra_mask_paths());
+                }
+                for (auto& snap : in_memory_dataset_backup_->cameras) {
+                    if (const auto it = extras_by_uid.find(snap.uid); it != extras_by_uid.end())
+                        snap.extra_mask_paths = it->second;
+                }
+            }
+        }
+
+        const size_t nodes_synced = scene_.syncCameraAssetPaths(true, /*transient=*/false);
+        if (nodes_synced == 0) {
+            scene_.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED,
+                                  /*transient=*/false);
+        }
+        return {};
+    }
+
+    void SceneManager::reconcileAutoMaskModeAfterConfigImport() const {
+        auto* params = services().paramsOrNull();
+        if (!params)
+            return;
+        const bool has_camera_masks = !params->copyDatasetConfig().camera_masks.empty();
+        const auto image_masks = findImageMasks(scene_);
+        params->syncCameraMaskAutoMode(has_camera_masks, image_masks.file, image_masks.alpha);
+    }
+
+    lfs::Status SceneManager::setDatasetCameraMasks(
+        std::vector<lfs::core::param::CameraMaskSpec> specs,
+        const bool tolerate_invalid_specs) {
+        auto* params = services().paramsOrNull();
+        const std::string images_folder = params ? params->copyDatasetConfig().images : std::string{};
+        if (auto status = reconcileCameraMasksForConfigImport(
+                specs, images_folder, tolerate_invalid_specs);
+            !status) {
+            return status;
+        }
+
+        commitDatasetCameraMasks(std::move(specs));
+        return {};
+    }
+
+    void SceneManager::commitDatasetCameraMasks(std::vector<lfs::core::param::CameraMaskSpec> specs) {
+        if (auto* params = services().paramsOrNull()) {
+            params->setDatasetCameraMasks(std::move(specs));
+            reconcileAutoMaskModeAfterConfigImport();
+            params->markDirty();
+        }
+        scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+    }
+
+    std::vector<lfs::core::param::CameraMaskSpec> SceneManager::getDatasetCameraMasks() const {
+        const auto* params = services().paramsOrNull();
+        return params ? params->copyDatasetConfig().camera_masks
+                      : std::vector<lfs::core::param::CameraMaskSpec>{};
+    }
+
+    void SceneManager::setDatasetCameraMasksAfterCameraEdit(
+        std::vector<lfs::core::param::CameraMaskSpec> specs) {
+        const auto* trainer_mgr = services().trainerOrNull();
+        if (trainer_mgr && !trainer_mgr->isDatasetEditable()) {
+            // The cameras of a started run keep their masks; the next run reads the new list.
+            commitDatasetCameraMasks(std::move(specs));
+            return;
+        }
+        if (const auto status = setDatasetCameraMasks(std::move(specs), /*tolerate_invalid_specs=*/true); !status)
+            LOG_ERROR("Could not update the camera masks: {}", lfs::format_for_developer(status.error()));
+    }
+
+    void SceneManager::pruneMasksOfRemovedCameras() {
+        auto specs = getDatasetCameraMasks();
+        if (specs.empty())
+            return;
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
+        const size_t dropped = lfs::io::prune_orphaned_camera_masks(
+            specs, scene_.getAllCameras(), norm_root, norm_images);
+        if (dropped == 0)
+            return;
+        LOG_INFO("Dropped {} camera mask(s) of deleted cameras", dropped);
+        setDatasetCameraMasksAfterCameraEdit(std::move(specs));
+    }
+
+    void SceneManager::replayDatasetCameraMaskEdit(
+        const std::vector<lfs::core::param::CameraMaskSpec>& from,
+        const std::vector<lfs::core::param::CameraMaskSpec>& to) {
+        auto specs = getDatasetCameraMasks();
+        if (specs == to)
+            return;
+        if (specs == from) {
+            specs = to;
+        } else {
+            std::erase_if(specs, [&](const auto& mask) {
+                return std::ranges::contains(from, mask) && !std::ranges::contains(to, mask);
+            });
+            for (const auto& mask : to) {
+                if (!std::ranges::contains(from, mask) && !std::ranges::contains(specs, mask))
+                    specs.push_back(mask);
+            }
+        }
+        setDatasetCameraMasksAfterCameraEdit(std::move(specs));
+    }
+
+#if LFS_BUILD_TRAINER
+    SceneManager::PreparedTrainingCheckpoint SceneManager::prepareTrainingCheckpoint(
+        std::unique_ptr<core::Scene> stage, const std::filesystem::path& path,
+        const lfs::core::param::TrainingParameters& params, const std::stop_token stop) {
+        auto prepared = restoreTrainingCheckpoint(path, params, [&]() -> core::Scene& { return *stage; }, true, stop);
+        // The scene and trainer join the graphics thread only after worker GPU work settles.
+        lfs::core::gpu_device_barrier(lfs::core::default_gpu_backend());
+        stage->installRestoreSelectionState({});
+        prepared.scene = std::move(stage);
+        return prepared;
+    }
+
+    SceneManager::PreparedTrainingCheckpoint SceneManager::restoreTrainingCheckpoint(
+        const std::filesystem::path& path, const lfs::core::param::TrainingParameters& params,
+        const std::function<core::Scene&()>& acquire_scene, const bool staged, const std::stop_token stop) {
+        LOG_TIMER("SceneManager::restoreTrainingCheckpoint");
+        const lfs::core::GpuBackend training_backend = lfs::core::default_gpu_backend();
+        const lfs::core::GpuBackendScope backend(training_backend);
+        const auto check_cancelled = [&] {
+            if (stop.stop_requested())
+                throw std::runtime_error("Checkpoint restore cancelled");
+        };
+        const auto check_cancelled_after_gpu_work = [&] {
+            if (!stop.stop_requested())
+                return;
+            // Keep the staged tensors alive until their GPU work has settled.
+            try {
+                lfs::core::gpu_device_barrier(training_backend);
+            } catch (const std::exception& error) {
+                LOG_WARN("Checkpoint cancellation GPU drain failed: {}", error.what());
+            }
+            check_cancelled();
+        };
+        check_cancelled();
+
+        const auto header_result = lfs::core::load_checkpoint_header(path);
+        if (!header_result) {
+            throw std::runtime_error("Failed to load checkpoint header: " + header_result.error());
+        }
+        const int checkpoint_iteration = header_result->iteration;
+
+        auto params_result = lfs::core::load_checkpoint_params(path);
+        if (!params_result) {
+            throw std::runtime_error("Failed to load checkpoint params: " + params_result.error());
+        }
+        auto checkpoint_params = *params_result;
+        // Standalone checkpoints load their cameras from a disk dataset.
+        checkpoint_params.dataset.colmap_from_scene = false;
+        const auto saved_dataset_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+        const auto saved_images_folder = checkpoint_params.dataset.images;
+
+        checkpoint_params.no_download = params.no_download;
+
+        // Explicit path and parameter overrides
+        if (!params.dataset.data_path.empty()) {
+            checkpoint_params.dataset.data_path = params.dataset.data_path;
+        }
+        if (!params.dataset.output_path.empty()) {
+            checkpoint_params.dataset.output_path = params.dataset.output_path;
+        }
+        checkpoint_params.overrides = params.overrides;
+        lfs::core::param::apply_explicit_training_overrides(
+            checkpoint_params, checkpoint_params.overrides);
+        if (!checkpoint_params.overrides.has_dataset_key("camera_masks")) {
+            const auto effective_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+            lfs::io::rebase_camera_mask_specs(
+                checkpoint_params.dataset.camera_masks, saved_dataset_root, effective_root);
+            if (!effective_root.empty() && checkpoint_params.dataset.images != saved_images_folder) {
+                lfs::io::rebase_camera_mask_specs(
+                    checkpoint_params.dataset.camera_masks,
+                    effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                    effective_root / lfs::core::utf8_to_path(checkpoint_params.dataset.images));
+            }
+        }
+        if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                checkpoint_params, checkpoint_params.overrides.has_optimization_key("mask_mode"));
+            !cm_error.empty()) {
+            throw std::runtime_error(cm_error);
+        }
+
+        if (checkpoint_params.dataset.data_path.empty()) {
+            throw std::runtime_error("Checkpoint has no dataset path and none provided");
+        }
+        if (!lfs::core::native_fs::exists(checkpoint_params.dataset.data_path)) {
+            throw std::runtime_error("Dataset path does not exist: " +
+                                     lfs::core::path_to_utf8(checkpoint_params.dataset.data_path));
+        }
+
+        if (const auto unavailable = lfs::training::unavailable_training_reason(
+                checkpoint_params, training_backend,
+                lfs::training::training_loader_dependencies(checkpoint_params))) {
+            throw std::runtime_error(*unavailable);
+        }
+
+        // Validate dataset structure before clearing
+        const auto validation_result = lfs::training::validateDatasetPath(checkpoint_params);
+        if (!validation_result) {
+            throw std::runtime_error("Failed to load training data: " + validation_result.error());
+        }
+
+        // Parse the checkpoint's dataset before discarding the current scene.
+        // Its model replaces initialization data after the dataset is installed.
+        auto load_params = checkpoint_params;
+        load_params.init_path = std::nullopt;
+        load_params.resume_checkpoint = path;
+        check_cancelled();
+        auto prepared = lfs::training::loadTrainingData(load_params, stop);
+        if (!prepared) {
+            throw std::runtime_error("Failed to load training data: Failed to load dataset: " +
+                                     prepared.error().format());
+        }
+
+        check_cancelled_after_gpu_work();
+        auto& scene = acquire_scene();
+        const auto load_result = lfs::training::applyLoadResultToScene(load_params, scene, std::move(*prepared));
+        if (!load_result) {
+            throw std::runtime_error("Failed to load training data: " + load_result.error());
+        }
+
+        for (const auto* node : scene.getNodes()) {
+            if (node->type == lfs::core::NodeType::CAMERA && node->camera &&
+                std::ranges::contains(checkpoint_params.disabled_camera_uids, node->camera->uid())) {
+                scene.setCameraTrainingEnabled(node->name, false);
+            }
+        }
+
+        // Remove POINTCLOUD node (checkpoint model replaces it)
+        for (const auto* node : scene.getNodes()) {
+            if (node->type == lfs::core::NodeType::POINTCLOUD) {
+                scene.removeNode(node->name, false);
+                break;
+            }
+        }
+
+        // Staging runs off-thread, so it must not import or destroy Vulkan external buffers.
+        auto tensor_allocator = staged ? core::SplatTensorAllocator{} : makeViewerSplatTensorAllocator();
+        check_cancelled_after_gpu_work();
+        auto splat_result = lfs::core::load_checkpoint_splat_data(path, tensor_allocator);
+        if (!splat_result) {
+            throw std::runtime_error("Failed to load checkpoint SplatData: " + splat_result.error());
+        }
+
+        auto splat_data = std::make_unique<lfs::core::SplatData>(std::move(*splat_result));
+        const size_t num_gaussians = splat_data->size();
+        constexpr const char* MODEL_NAME = "Model";
+
+        scene.setTrainingModel(std::move(splat_data), MODEL_NAME);
+
+        check_cancelled_after_gpu_work();
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        trainer->setSplatTensorAllocator(tensor_allocator);
+        const auto init_result = trainer->initialize(load_params, {}, std::nullopt, staged);
+        if (!init_result) {
+            throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
+        }
+        // initialize() has already restored resume_checkpoint, propagating load
+        // errors. Report the parameters it runs with, but keep the caller's paths.
+        auto effective_params = trainer->getParams();
+        effective_params.init_path = checkpoint_params.init_path;
+        effective_params.resume_checkpoint = checkpoint_params.resume_checkpoint;
+
+        return {nullptr, std::move(trainer), std::move(effective_params), checkpoint_iteration, num_gaussians};
+    }
+
+    lfs::core::param::TrainingParameters SceneManager::loadCheckpointForTraining(
+        const std::filesystem::path& path, const lfs::core::param::TrainingParameters& overrides) {
+        core::Scene::Transaction transaction(scene_);
+        auto prepared = restoreTrainingCheckpoint(path, overrides, [&]() -> core::Scene& {
+            auto* const manager = services().trainerOrNull();
+            if (!manager)
+                throw std::runtime_error("No trainer manager available");
+            if (!manager->clearTrainer())
+                throw std::runtime_error("Previous training worker is still stopping");
+            if (!clear())
+                throw std::runtime_error("Failed to clear existing scene");
+            return scene_; }, false);
+        installTrainingCheckpoint(path, prepared);
+        return std::move(prepared.params);
+    }
+
+    void SceneManager::commitTrainingCheckpoint(
+        const std::filesystem::path& path, PreparedTrainingCheckpoint prepared) {
+        LOG_TIMER("SceneManager::commitTrainingCheckpoint");
+        const lfs::core::GpuBackend training_backend = lfs::core::default_gpu_backend();
+        const lfs::core::GpuBackendScope backend(training_backend);
+
+        auto* const manager = services().trainerOrNull();
+        if (!manager || manager->hasTrainer() || !isEmpty())
+            throw std::runtime_error("Scene changed before the startup checkpoint was ready");
+
+        // The worker prepares ordinary GPU tensors. Import viewer-external storage on
+        // the viewer thread while the scene is still private, so a failed migration
+        // leaves the live scene untouched. Keep float SH in external storage too.
+        auto allocator = makeViewerSplatTensorAllocator(/*preserve_float_shN=*/true);
+        if (allocator) {
+            auto* const model = prepared.scene->getTrainingModel();
+            if (!model)
+                throw std::runtime_error("Checkpoint restore stage has no training model");
+            if (auto result = lfs::training::migrateTrainingModelToAllocator(prepared.params, *model, allocator);
+                !result) {
+                throw std::runtime_error(result.error());
+            }
+            lfs::core::gpu_device_barrier(training_backend);
+        }
+        auto retired = scene_.commitRestoreStage(std::move(prepared.scene));
+        try {
+            core::Scene::Transaction transaction(scene_);
+            scene_.notifyMutation(core::Scene::MutationType::NODE_ADDED);
+            scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+            prepared.trainer->adoptRestoredScene(scene_);
+            prepared.trainer->setSplatTensorAllocator(std::move(allocator));
+            installTrainingCheckpoint(path, prepared);
+        } catch (const std::exception&) {
+            // Admission required an empty scene. Release the trainer before
+            // discarding tensors, including when installation had not moved it yet.
+            prepared.trainer.reset();
+            if (!replaceScene(false, true))
+                LOG_ERROR("Could not clear the scene after a failed startup checkpoint installation");
+            throw;
+        }
+        try {
+            if (auto* const trainer = manager->getTrainer())
+                trainer->publishInitialTrainingState(true);
+        } catch (const std::exception& e) {
+            LOG_WARN("Checkpoint restored, but publishing its initial training state failed: {}", e.what());
+        }
+    }
+
+    void SceneManager::installTrainingCheckpoint(
+        const std::filesystem::path& path, PreparedTrainingCheckpoint& prepared) {
+        selection_.invalidateNodeMask();
+        auto* const manager = services().trainerOrNull();
+        assert(manager);
+        const auto checkpoint_iteration = prepared.iteration;
+        const auto num_gaussians = prepared.num_gaussians;
+        cached_params_ = prepared.params;
+        auto checkpoint_params = prepared.params;
+        checkpoint_params.init_path = std::nullopt;
+        checkpoint_params.resume_checkpoint = path;
+        manager->setScene(&scene_);
+        manager->setTrainerFromCheckpoint(std::move(prepared.trainer), checkpoint_iteration);
+
+        // Keep the viewer's editable state aligned with the restored trainer state.
+        if (auto* param_mgr = services().paramsOrNull()) {
+            param_mgr->importTrainingParams(checkpoint_params);
+        }
+
+        LOG_INFO("Checkpoint loaded: {} gaussians, iteration {}", num_gaussians, checkpoint_iteration);
+
+        finalizeDatasetSceneLoad(
+            checkpoint_params.dataset.data_path,
+            path,
+            state::SceneLoaded::Type::Checkpoint,
+            num_gaussians,
+            checkpoint_iteration);
+
+        ui::PointCloudModeChanged{.enabled = false, .voxel_size = DEFAULT_VOXEL_SIZE}.emit();
+        selectNode(scene_.getTrainingModelNodeId());
+        ui::FocusTrainingPanel{}.emit();
+    }
+#else
+    namespace {
+        constexpr const char* kTrainingNotBuilt =
+            "Training is not included in this build; open the checkpoint for viewing instead";
+    }
+
+    SceneManager::PreparedTrainingCheckpoint SceneManager::prepareTrainingCheckpoint(
+        std::unique_ptr<core::Scene>, const std::filesystem::path&,
+        const lfs::core::param::TrainingParameters&, std::stop_token) {
+        throw std::runtime_error(kTrainingNotBuilt);
+    }
+
+    lfs::core::param::TrainingParameters SceneManager::loadCheckpointForTraining(
+        const std::filesystem::path&, const lfs::core::param::TrainingParameters&) {
+        throw std::runtime_error(kTrainingNotBuilt);
+    }
+
+    void SceneManager::commitTrainingCheckpoint(const std::filesystem::path&, PreparedTrainingCheckpoint) {
+        throw std::runtime_error(kTrainingNotBuilt);
+    }
+#endif
 
     bool SceneManager::clear(const bool internal_import) {
         LOG_DEBUG("Clearing scene");
@@ -3782,15 +5828,31 @@ namespace lfs::vis {
         }
         op::undoHistory().clear();
         // Without history no streamed node can be restored; deleting the last node
-        // resets through resetToEmptyState() directly and keeps them for undo.
-        tile_streamers_.clear();
-        tile_stream_models_.clear();
-        tile_stream_paths_.clear();
-        flat_tile_nodes_.clear();
-        return resetToEmptyState(false, internal_import);
+        // resets through replaceScene() directly and keeps them for undo.
+        forgetTileStreams();
+        return replaceScene(false, internal_import);
+    }
+
+    bool SceneManager::hasTemporalCapture() const {
+        return std::ranges::any_of(*scene_.getAllCamerasCached(), [](const auto& camera) {
+            return camera && camera->capture_seconds().has_value();
+        });
+    }
+
+    bool SceneManager::canDetachTrainingMotion() const {
+#if LFS_BUILD_TRAINER
+        if (const auto* manager = services().trainerOrNull(); manager && manager->getTrainer())
+            return !manager->getTrainer()->isTemporalTraining() || (manager->getTrainer()->isInitialized() && scene_.getTrainingModel());
+#endif
+        const auto* model = scene_.getTrainingModel();
+        return !model || ((!model->temporal_time_range || model->has_temporal_motion()) && !hasTemporalCapture());
     }
 
     void SceneManager::switchToEditMode() {
+        if (!canDetachTrainingMotion()) {
+            LOG_WARN("Cannot detach temporal training motion in Edit Mode");
+            return;
+        }
         if (content_type_ != ContentType::Dataset) {
             LOG_WARN("switchToEditMode: not in dataset mode");
             return;
@@ -3806,6 +5868,8 @@ namespace lfs::vis {
             return;
 
         std::unique_ptr<AppearanceTensorModel> appearance;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> early_stop_skybox;
+        lfs::core::SkyboxShellOptions early_stop_shell_opts;
         auto* trainer_mgr = services().trainerOrNull();
         lfs::training::Trainer* trainer = nullptr;
 #if LFS_BUILD_TRAINER
@@ -3844,6 +5908,12 @@ namespace lfs::vis {
                 }
                 appearance = std::move(*loaded);
             }
+            if (trainer && trainer->skybox_active()) {
+                if (trainer->getParams().optimization.export_sky_shell) {
+                    early_stop_skybox = trainer->skybox_snapshot();
+                    early_stop_shell_opts = trainer->export_shell_options();
+                }
+            }
         }
 #endif
 
@@ -3852,6 +5922,20 @@ namespace lfs::vis {
             LOG_WARN("switchToEditMode: no training model after stopping trainer");
             return;
         }
+
+        std::shared_ptr<const std::vector<core::TemporalSplatRow>> motion;
+        std::optional<core::TemporalSplatTimeRange> range;
+#if LFS_BUILD_TRAINER
+        if (trainer && trainer->isTemporalTraining()) {
+            range = trainer->temporal_observation_range();
+            auto rows = training::captureTemporalSplatRows(*trainer);
+            if (!range || !rows || rows->size() != model_node->model->size()) {
+                LOG_ERROR("Cannot detach temporal training without its motion and capture range");
+                return;
+            }
+            motion = std::make_shared<const std::vector<core::TemporalSplatRow>>(std::move(*rows));
+        }
+#endif
 
         if (trainer && !prepareSplatDataForEditMode(*model_node->model)) {
             return;
@@ -3870,6 +5954,42 @@ namespace lfs::vis {
         const glm::mat4 old_model_world =
             scene_.getWorldTransform(model_node->id);
 
+        struct PreservedSplatNode {
+            std::string name;
+            std::unique_ptr<lfs::core::SplatData> model;
+            glm::mat4 world_transform{1.0f};
+            bool visible = true;
+            bool locked = false;
+        };
+        std::vector<PreservedSplatNode> preserved_extra_splats;
+        bool has_preserved_background = false;
+        bool skybox_handle_visible = true;
+        bool skybox_handle_locked = false;
+        for (const auto* node : scene_.getNodes()) {
+            if (!node || node->id == model_node->id || node->type != core::NodeType::SPLAT) {
+                continue;
+            }
+            if (lfs::core::is_skybox_handle(*node)) {
+                skybox_handle_visible = node->visible;
+                skybox_handle_locked = node->locked;
+                continue;
+            }
+            if (!node->model) {
+                continue;
+            }
+            const bool is_bg = lfs::core::is_skybox_background_node_name(node->name);
+            if (is_bg) {
+                has_preserved_background = true;
+            }
+            preserved_extra_splats.push_back({
+                .name = is_bg ? std::string(lfs::core::kSkysphereNodeName) : node->name,
+                .model = nullptr,
+                .world_transform = scene_.getWorldTransform(node->id),
+                .visible = node->visible,
+                .locked = node->locked,
+            });
+        }
+
         if (trainer_mgr) {
             if (!trainer_mgr->clearTrainer()) {
                 LOG_ERROR("switchToEditMode deferred while the training worker still owns the trainer");
@@ -3880,6 +6000,25 @@ namespace lfs::vis {
         // Keep the model owned by the scene until trainer teardown succeeds:
         // a deferred clear must not destroy it through a local unique_ptr.
         auto splat_data = std::move(model_node->model);
+        const auto edit_splat_allocator = makeViewerSplatTensorAllocator();
+        for (auto& extra : preserved_extra_splats) {
+            auto* node = scene_.getMutableNode(extra.name);
+            if (!node && extra.name == lfs::core::kSkysphereNodeName) {
+                node = scene_.getMutableNode(std::string(lfs::core::kLegacySkyboxBackgroundNodeName));
+            }
+            if (node && node->model) {
+                extra.model = std::move(node->model);
+                if (edit_splat_allocator && !lfs::io::splatTensorsRendererReady(*extra.model)) {
+                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*extra.model, edit_splat_allocator); !migrated) {
+                        LOG_WARN("Preserved splat edit-mode migration skipped for '{}': {}", extra.name, migrated.error().format());
+                    }
+                }
+            }
+        }
+        if (motion) {
+            splat_data->temporal_rows = std::move(motion);
+            splat_data->temporal_time_range = range;
+        }
         // Edit mode has no training left to guide: the noise infill ends here, as in every export.
         try {
             if (auto without_noise = lfs::core::without_noise_infill(*splat_data)) {
@@ -3893,9 +6032,76 @@ namespace lfs::vis {
         } catch (const std::exception& e) {
             LOG_ERROR("Edit mode keeps the noise infill: {}", e.what());
         }
-        const size_t num_gaussians = splat_data->size();
+
+        // Materialize the learned skysphere as a separate Skysphere node alongside the foreground model,
+        // contracting any distant splats smoothly inside the sphere rather than pruning them.
+        if (!has_preserved_background && early_stop_skybox &&
+            lfs::core::skybox_snapshot_is_non_black(*early_stop_skybox)) {
+            try {
+                if (auto bg_shell = lfs::core::build_skybox_shell_splat_data(*early_stop_skybox, splat_data.get(), early_stop_shell_opts)) {
+                    const auto splat_allocator = makeViewerSplatTensorAllocator();
+                    try {
+                        const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*bg_shell);
+                        if (auto inside = bounds ? lfs::core::with_splats_inside_skybox(*splat_data, *bounds) : std::nullopt) {
+                            *splat_data = std::move(*inside);
+                            if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
+                                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
+                                    LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
+                    }
+                    if (splat_allocator && !lfs::io::splatTensorsRendererReady(*bg_shell)) {
+                        if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*bg_shell, splat_allocator); !migrated) {
+                            LOG_WARN("Skysphere edit-mode migration skipped: {}", migrated.error().format());
+                        }
+                    }
+                    preserved_extra_splats.push_back({
+                        .name = std::string(lfs::core::kSkysphereNodeName),
+                        .model = std::move(bg_shell),
+                        .world_transform = old_model_world,
+                        .visible = skybox_handle_visible,
+                        .locked = skybox_handle_locked,
+                    });
+                    has_preserved_background = true;
+                }
+            } catch (const std::exception& e) {
+                LOG_ERROR("Edit mode skipped skysphere materialization: {}", e.what());
+            }
+        } else if (has_preserved_background) {
+            for (const auto& extra : preserved_extra_splats) {
+                if (lfs::core::is_skybox_background_node_name(extra.name) && extra.model) {
+                    try {
+                        if (const auto bounds = lfs::core::compute_skybox_shell_bounds_from_shell(*extra.model)) {
+                            const glm::mat4 model_to_bg = glm::inverse(extra.world_transform) * old_model_world;
+                            if (auto inside = lfs::core::with_splats_inside_skybox(*splat_data, *bounds, model_to_bg)) {
+                                *splat_data = std::move(*inside);
+                                const auto splat_allocator = makeViewerSplatTensorAllocator();
+                                if (splat_allocator && !lfs::io::splatTensorsRendererReady(*splat_data)) {
+                                    if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*splat_data, splat_allocator); !migrated) {
+                                        LOG_WARN("Skysphere-fitted edit-mode migration skipped: {}", migrated.error().format());
+                                    }
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        LOG_ERROR("Edit mode keeps unfitted splats outside skysphere: {}", e.what());
+                    }
+                    break;
+                }
+            }
+        }
+
+        size_t num_gaussians = splat_data->size();
 
         scene_.clear();
+        if (edit_splat_allocator) {
+            scene_.setCombinedModelAllocator(edit_splat_allocator);
+        }
+        last_skybox_sync_trainer_ = nullptr;
+        last_skybox_sync_revision_ = 0;
         {
             std::lock_guard lock(state_mutex_);
             splat_paths_.clear();
@@ -3910,6 +6116,28 @@ namespace lfs::vis {
         // Restore the world transform
         scene_.setNodeTransform(edit_model_id, old_model_world);
 
+        for (auto& extra : preserved_extra_splats) {
+            if (!extra.model) {
+                continue;
+            }
+            const size_t extra_size = extra.model->size();
+            const core::NodeId extra_id = scene_.addSplat(extra.name, std::move(extra.model));
+            if (extra_id != core::NULL_NODE) {
+                scene_.markPayloadDiverged(extra_id);
+                scene_.setNodeTransform(extra_id, extra.world_transform);
+                scene_.setNodeVisibility(extra_id, extra.visible);
+                scene_.setNodeLocked(extra.name, extra.locked);
+                if (extra.visible) {
+                    num_gaussians += extra_size;
+                }
+            }
+        }
+        if (has_preserved_background) {
+            if (auto* rm = services().renderingOrNull()) {
+                rm->deactivateAutoSkyboxMode();
+            }
+        }
+
         if (appearance) {
             setAppearanceModel(std::move(appearance));
         }
@@ -3918,6 +6146,7 @@ namespace lfs::vis {
             std::lock_guard lock(state_mutex_);
             content_type_ = ContentType::SplatFiles;
             dataset_path_.clear();
+            colmap_export_source_.reset();
         }
 
         state::SceneLoaded{
@@ -3931,6 +6160,186 @@ namespace lfs::vis {
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
     }
 
+    void SceneManager::showDatasetPointCloud() {
+        const auto num_points = visiblePointCloudPointCount(scene_);
+        const auto count = num_points > 0 ? num_points : scene_.getTrainingModelGaussianCount();
+        if (count > 0) {
+            ui::PointCloudModeChanged{
+                .enabled = true,
+                .voxel_size = computeDatasetPointCloudVoxelSize(scene_, count)}
+                .emit();
+        }
+    }
+
+    void SceneManager::syncLearnedSkyboxNode() {
+        const auto* trainer_mgr = services().trainerOrNull();
+        const auto* trainer = (trainer_mgr && trainer_mgr->hasTrainer()) ? trainer_mgr->getTrainer() : nullptr;
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snap;
+#if LFS_BUILD_TRAINER
+        if (trainer && trainer->skybox_active()) {
+            snap = trainer->skybox_snapshot();
+        }
+#endif
+        const bool want_handle = snap && lfs::core::skybox_snapshot_is_non_black(*snap);
+        const std::uint64_t snap_revision = want_handle ? snap->revision : 0;
+        const auto* existing = lfs::core::find_skybox_background_node(scene_);
+        const bool has_handle = existing && lfs::core::is_skybox_handle(*existing);
+        const bool has_shell = existing && !has_handle;
+
+        if (trainer == last_skybox_sync_trainer_ &&
+            snap_revision == last_skybox_sync_revision_ &&
+            want_handle == has_handle &&
+            !(trainer && has_shell)) {
+            return;
+        }
+
+        bool mutated = false;
+        if (trainer) {
+            if (want_handle) {
+                if (!has_handle) {
+                    mutated = lfs::core::upsert_skybox_handle_node(scene_) != lfs::core::NULL_NODE;
+                }
+            } else if (has_handle) {
+                scene_.removeNodeById(existing->id, false);
+                mutated = true;
+            }
+        } else if (has_handle) {
+            scene_.removeNodeById(existing->id, false);
+            mutated = true;
+        }
+
+        last_skybox_sync_trainer_ = trainer;
+        last_skybox_sync_revision_ = snap_revision;
+
+        if (mutated) {
+            state::SceneChanged{
+                .mutation_flags = static_cast<std::uint32_t>(core::Scene::MutationType::MODEL_CHANGED)}
+                .emit();
+            if (auto* rm = services().renderingOrNull()) {
+                rm->markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
+            }
+        }
+    }
+
+    bool SceneManager::learnedSkyboxVisible() const {
+        const auto* bg = lfs::core::find_skybox_background_node(scene_);
+        const auto* trainer_mgr = services().trainerOrNull();
+        const bool has_trainer = trainer_mgr && trainer_mgr->hasTrainer();
+        if (has_trainer) {
+            if (bg && lfs::core::is_skybox_handle(*bg)) {
+                return scene_.isNodeEffectivelyVisible(bg->id);
+            }
+            return !(bg && bg->model);
+        }
+        return !(bg && bg->model);
+    }
+
+    const core::SceneNode* SceneManager::temporalTrainingModelNode() const {
+        const auto* manager = getTrainerManager();
+        if (!manager || !manager->isTemporalTraining())
+            return nullptr;
+        return scene_.getNode(scene_.getTrainingModelNodeName());
+    }
+
+    std::string SceneManager::temporalSplatExportError(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        const auto unavailable = [] { return std::string(LOC("scene.temporal_operation_unavailable")); };
+        const bool is_gallery_format = format == core::ExportFormat::GALLERY_SCENE ||
+                                       format == core::ExportFormat::GALLERY_SOG ||
+                                       format == core::ExportFormat::GALLERY_SSOG ||
+                                       format == core::ExportFormat::GALLERY_SPZ;
+        if (is_gallery_format)
+            return hasVisibleTemporalSplats() ? unavailable() : std::string{};
+        if (format == core::ExportFormat::COLMAP)
+            return {};
+        const auto* live = temporalTrainingModelNode();
+        size_t count = 0;
+        bool temporal = false;
+        for (const auto& name : node_names) {
+            const auto* node = scene_.getNode(name);
+            if (node && node->type == core::NodeType::SPLAT && node->model) {
+                if (node == live || (node->model->temporal_time_range && !node->model->has_temporal_motion()))
+                    return unavailable();
+                const auto& timeline = node->model->playback_timeline;
+                if (format == core::ExportFormat::PLY && timeline && timeline->requires_clip_playback() &&
+                    (!options.opacity_tolerance || !io::temporal_ply_can_omit_cutoff(*timeline, *options.opacity_tolerance)))
+                    return unavailable();
+                ++count;
+                temporal |= node->model->has_temporal_motion();
+                if ((format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG) && node->model->has_temporal_motion()) {
+                    if (const auto clock = io::temporal_export_clock(*node->model, options.fps); !clock)
+                        return clock.error().message;
+                    if (format == core::ExportFormat::ASOG) {
+                        if (auto reason = io::asog_clip_rejection(*node->model); !reason.empty())
+                            return reason;
+                        if (auto reason = io::asog_opacity_rejection(*node->model, options.opacity_tolerance.value_or(0.0)); !reason.empty())
+                            return reason;
+                    } else if (timeline) {
+                        if (auto reason = io::trigsbin_clip_rejection(*timeline); !reason.empty())
+                            return reason;
+                    }
+                }
+            }
+        }
+        if (format == core::ExportFormat::TRIGSBIN || format == core::ExportFormat::ASOG)
+            return !temporal || count != 1 ? unavailable() : std::string{};
+        return temporal && (format != core::ExportFormat::PLY || count != 1) ? unavailable() : std::string{};
+    }
+
+    bool SceneManager::isTemporalSplatExportBlocked(const core::ExportFormat format, const std::span<const std::string> node_names, const core::TemporalExportOptions& options) const {
+        return !temporalSplatExportError(format, node_names, options).empty();
+    }
+
+    bool SceneManager::hasVisibleTemporalSplats() const {
+        if (const auto* live = temporalTrainingModelNode(); live && live->model && scene_.isNodeEffectivelyVisible(live->id))
+            return true;
+        std::lock_guard lock(state_mutex_);
+        const auto generation = scene_.renderGeneration();
+        if (visible_temporal_generation_ != generation) {
+            visible_temporal_model_ = scene_.hasVisibleTemporalSplats();
+            visible_temporal_generation_ = generation;
+        }
+        return visible_temporal_model_;
+    }
+
+    bool SceneManager::shouldUseCombinedModelForDataset() const {
+        if (const auto* const trainer = services().trainerOrNull()) {
+            const auto state = trainer->getState();
+            if (state == TrainingState::Starting || state == TrainingState::Running ||
+                state == TrainingState::Stopping) {
+                return false;
+            }
+        }
+        size_t splat_node_count = 0;
+        for (const auto* node : scene_.getNodes()) {
+            if (node && node->type == core::NodeType::SPLAT && node->model && node->model->size() > 0) {
+                if (++splat_node_count > 1 ||
+                    (node->model->has_temporal_motion() && !scene_.getTrainingModel() &&
+                     scene_.isNodeEffectivelyVisible(node->id))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool SceneManager::hasVisiblePointCloud() const {
+        return visiblePointCloudPointCount(scene_) != 0;
+    }
+
+    bool SceneManager::usesCombinedModelForRendering() const {
+        return content_type_ == ContentType::SplatFiles ||
+               (content_type_ == ContentType::Dataset && shouldUseCombinedModelForDataset());
+    }
+
+    bool SceneManager::hasVisibleSplatModelForRendering() const {
+        std::lock_guard lock(state_mutex_);
+        if (usesCombinedModelForRendering())
+            return !scene_.getVisibleSplatNodeSlots().empty();
+        return content_type_ == ContentType::Dataset &&
+               hasRenderableGaussians(scene_.getTrainingModel()) &&
+               scene_.isTrainingModelEffectivelyVisible();
+    }
+
     const lfs::core::SplatData* SceneManager::getModelForRendering() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
 
@@ -3938,7 +6347,7 @@ namespace lfs::vis {
         case ContentType::SplatFiles:
             return scene_.getCombinedModel();
         case ContentType::Dataset:
-            return scene_.getEffectiveTrainingModel();
+            return shouldUseCombinedModelForDataset() ? scene_.getCombinedModel() : scene_.getEffectiveTrainingModel();
         case ContentType::Empty:
             return scene_.hasNodes() ? scene_.getCombinedModel() : nullptr;
         }
@@ -3984,39 +6393,452 @@ namespace lfs::vis {
         const auto selection_generation = static_cast<std::uint64_t>(selection_.generation());
         const auto gaussian_selection_generation = scene_.selectionGeneration();
         const auto local_scene_generation = scene_.renderGeneration();
+        const bool use_combined_model = usesCombinedModelForRendering();
+        const auto temporal_camera_frame = scene_.temporalCameraFrame();
         const auto* current_model = options.metadata_only
                                         ? nullptr
-                                        : (content_type_ == ContentType::Dataset
-                                               ? scene_.getEffectiveTrainingModel()
+                                        : (!use_combined_model
+                                               ? (content_type_ == ContentType::Dataset ? scene_.getEffectiveTrainingModel()
+                                                                                        : nullptr)
                                                : (options.current_geometry ? scene_.getCurrentCombinedModel()
                                                                            : scene_.getCombinedModel()));
-        // PointCloud tensors are public and can be edited in place without a Scene mutation
-        // notification. Keep the small node scan, but do not reuse a state that owns a merged
-        // point cloud unless those tensors acquire an explicit generation in the future.
+        // Public PointCloud tensors can change without a Scene mutation. Keep
+        // scanning nodes and refresh mutable ranges on every frame, while
+        // immutable publisher ranges follow their generations. A mutable sparse
+        // cloud must not force a CPU merge of an entire live dense reconstruction.
+        // Camera and selection state stays fresh.
         const auto visible_point_cloud_nodes = collectVisiblePointCloudNodes(scene_);
-        const auto node_active_sh_degrees = content_type_ == ContentType::SplatFiles
+        const auto point_cloud_nodes = collectPointCloudNodes(scene_);
+        const auto node_active_sh_degrees = use_combined_model
                                                 ? scene_.getVisibleNodeActiveShDegrees()
                                                 : std::vector<int>{};
         const bool point_cloud_fallback = !options.metadata_only &&
                                           !hasRenderableGaussians(current_model) &&
                                           !visible_point_cloud_nodes.empty();
-        // A single visible point cloud is referenced, not copied, so its state stays valid; only a merge owns a copy.
-        const bool point_cloud_shared = point_cloud_fallback && visible_point_cloud_nodes.size() == 1;
+        const auto prepared_point_cloud = visible_point_cloud_nodes.size() > 1
+                                              ? scene_.preparedPointCloudRender()
+                                              : nullptr;
+        std::shared_ptr<core::PointCloud> merged_point_cloud;
+        if (point_cloud_fallback && point_cloud_nodes.size() > 1 && !prepared_point_cloud &&
+            core::gpu_backend_available(core::default_gpu_backend())) {
+            std::vector<MergedPointCloudCachePart> parts;
+            parts.reserve(point_cloud_nodes.size());
+            bool cacheable = true;
+            size_t offset = 0;
+            for (const auto* node : point_cloud_nodes) {
+                const auto& source = node->evaluated_point_cloud ? node->evaluated_point_cloud : node->point_cloud;
+                const auto& point_cloud = *source;
+                const size_t point_count = static_cast<size_t>(point_cloud.size());
+                if (!point_cloud.means.is_valid() || !point_cloud.colors.is_valid() ||
+                    point_cloud.colors.shape().rank() == 0 ||
+                    point_cloud.colors.shape()[0] < point_count) {
+                    cacheable = false;
+                    break;
+                }
+                MergedPointCloudCachePart part;
+                part.node_uuid = node->uuid;
+                part.source = source;
+                part.means = point_cloud.means;
+                part.colors = point_cloud.colors;
+                part.revision = point_cloud.render_cache_revision;
+                part.means_ptr = point_cloud.means.data_ptr();
+                part.colors_ptr = point_cloud.colors.data_ptr();
+                part.means_shape = point_cloud.means.shape();
+                part.colors_shape = point_cloud.colors.shape();
+                part.means_dtype = point_cloud.means.dtype();
+                part.colors_dtype = point_cloud.colors.dtype();
+                part.world_transform = scene_.getWorldTransform(node->id);
+                part.offset = offset;
+                part.count = static_cast<size_t>(point_cloud.size());
+                part.visible = scene_.isNodeEffectivelyVisible(node->id);
+                offset += part.count;
+                parts.push_back(std::move(part));
+            }
+            if (cacheable) {
+                const auto same_matrix = [](const glm::mat4& a, const glm::mat4& b) {
+                    for (int column = 0; column < 4; ++column)
+                        for (int row = 0; row < 4; ++row)
+                            if (a[column][row] != b[column][row])
+                                return false;
+                    return true;
+                };
+                auto& cache = merged_point_cloud_cache_;
+                const auto as_gpu_float = [](const core::Tensor& source) {
+                    core::Tensor result = source.device() == core::Device::GPU ? source : source.gpu();
+                    if (result.dtype() != core::DataType::Float32) {
+                        result = result.to(core::DataType::Float32);
+                    }
+                    return result.contiguous();
+                };
+                const auto as_gpu_u8 = [](const core::Tensor& source) {
+                    core::Tensor result = source.device() == core::Device::GPU ? source : source.gpu();
+                    if (result.dtype() != core::DataType::UInt8) {
+                        result = result.to(core::DataType::UInt8);
+                    }
+                    return result.contiguous();
+                };
+                const bool all_u8_colors = !parts.empty() && std::all_of(
+                                                                 parts.begin(), parts.end(),
+                                                                 [](const MergedPointCloudCachePart& part) {
+                                                                     return part.colors_dtype == core::DataType::UInt8;
+                                                                 });
+                const core::DataType target_color_dtype =
+                    all_u8_colors ? core::DataType::UInt8 : core::DataType::Float32;
+                const size_t target_point_bytes =
+                    3 * sizeof(float) +
+                    (target_color_dtype == core::DataType::UInt8 ? 3 * sizeof(uint8_t) : 3 * sizeof(float));
+                const auto source_identity_matches = [](const MergedPointCloudCachePart& old,
+                                                        const MergedPointCloudCachePart& current) {
+                    return old.node_uuid == current.node_uuid &&
+                           old.means_dtype == current.means_dtype &&
+                           old.colors_dtype == current.colors_dtype;
+                };
+                const auto copy_node = [&](core::Tensor& means_destination,
+                                           core::Tensor& colors_destination,
+                                           const MergedPointCloudCachePart& part,
+                                           size_t source_begin,
+                                           size_t destination_begin,
+                                           size_t count) {
+                    if (count == 0)
+                        return;
+                    const auto means = as_gpu_float(
+                        part.source->means.slice(0, source_begin, source_begin + count));
+                    means_destination.slice(0, destination_begin, destination_begin + count)
+                        .copy_from(means);
+                    const auto src_colors_slice =
+                        part.source->colors.slice(0, source_begin, source_begin + count);
+                    if (colors_destination.dtype() == core::DataType::UInt8 &&
+                        part.source->colors.dtype() == core::DataType::UInt8) {
+                        const auto colors = as_gpu_u8(src_colors_slice);
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
+                    } else {
+                        auto colors = as_gpu_float(src_colors_slice);
+                        if (part.source->colors.dtype() == core::DataType::UInt8) {
+                            colors = colors.mul(1.0f / 255.0f);
+                        }
+                        colors_destination.slice(0, destination_begin, destination_begin + count)
+                            .copy_from(colors);
+                    }
+                };
+                const auto ensure_merged_view = [&] {
+                    if (!cache.merged) {
+                        cache.merged = std::make_shared<core::PointCloud>();
+                    }
+                    if (cache.logical_points == 0) {
+                        cache.merged->means = core::Tensor::zeros(
+                            {size_t{0}, size_t{3}}, core::Device::GPU, core::DataType::Float32);
+                        cache.merged->colors = core::Tensor::zeros(
+                            {size_t{0}, size_t{3}}, core::Device::GPU,
+                            cache.colors_storage.is_valid() ? cache.colors_storage.dtype() : core::DataType::Float32);
+                    } else {
+                        cache.merged->means = cache.means_storage.slice(0, 0, cache.logical_points);
+                        cache.merged->colors = cache.colors_storage.slice(0, 0, cache.logical_points);
+                    }
+                    cache.merged->render_cache_revision = cache.revision;
+                    cache.merged->attribute_names = scene_.effectivePointCloud(*point_cloud_nodes.front())->attribute_names;
+                };
+                const auto full_rebuild = [&](const bool deletion_rebuild) {
+                    const auto merge_begin = std::chrono::steady_clock::now();
+                    const size_t total = offset;
+                    const size_t capacity = std::max<size_t>(total, 1);
+                    cache.means_storage = core::Tensor::zeros_direct(
+                        {capacity, size_t{3}}, capacity, core::Device::GPU, core::DataType::Float32);
+                    cache.colors_storage = core::Tensor::zeros_direct(
+                        {capacity, size_t{3}}, capacity, core::Device::GPU, target_color_dtype);
+                    cache.transform_indices_storage = core::Tensor::zeros_direct(
+                        {capacity}, capacity, core::Device::GPU, core::DataType::Int32);
+                    for (size_t slot = 0; slot < parts.size(); ++slot) {
+                        const auto& part = parts[slot];
+                        copy_node(cache.means_storage, cache.colors_storage, part, 0, part.offset, part.count);
+                        if (part.count > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, part.offset, part.offset + part.count)
+                                .fill_(static_cast<float>(slot));
+                        }
+                    }
+                    cache.logical_points = total;
+                    cache.data_capacity = capacity;
+                    cache.parts = parts;
+                    cache.transforms.clear();
+                    cache.visibility.clear();
+                    for (const auto& part : cache.parts) {
+                        cache.transforms.push_back(part.world_transform);
+                        cache.visibility.push_back(part.visible);
+                    }
+                    cache.transform_indices =
+                        total == 0
+                            ? std::make_shared<core::Tensor>(
+                                  core::Tensor::zeros({size_t{0}}, core::Device::GPU, core::DataType::Int32))
+                            : std::make_shared<core::Tensor>(
+                                  cache.transform_indices_storage.slice(0, 0, total));
+                    ++cache.revision;
+                    cache.force_full_upload = true;
+                    cache.dirty_ranges = total == 0
+                                             ? std::vector<std::pair<size_t, size_t>>{}
+                                             : std::vector<std::pair<size_t, size_t>>{{0, total}};
+                    ensure_merged_view();
+                    ++point_cloud_render_cache_stats_.merge_builds;
+                    point_cloud_render_cache_stats_.merge_build_seconds +=
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - merge_begin).count();
+                    const size_t bytes = total * target_point_bytes;
+                    point_cloud_render_cache_stats_.device_bytes_moved += bytes;
+                    if (deletion_rebuild) {
+                        point_cloud_render_cache_stats_.deletion_rebuild_bytes += bytes;
+                    }
+                };
+
+                bool rebuild = !cache.merged || !cache.transform_indices_storage.is_valid() ||
+                               cache.colors_storage.dtype() != target_color_dtype ||
+                               cache.parts.size() != parts.size();
+                if (!rebuild) {
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        if (!source_identity_matches(cache.parts[i], parts[i])) {
+                            rebuild = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (rebuild) {
+                    const bool deletion_rebuild = cache.merged && cache.parts.size() != parts.size();
+                    full_rebuild(deletion_rebuild);
+                } else {
+                    cache.dirty_ranges.clear();
+                    cache.force_full_upload = false;
+                    bool data_changed = false;
+                    bool layout_changed = false;
+                    size_t operation_bytes = 0;
+                    const size_t prev_logical_points = cache.logical_points;
+                    size_t layout_dirty_begin = cache.logical_points;
+                    std::vector<bool> count_changed(parts.size(), false);
+                    for (size_t i = 0; i < parts.size(); ++i)
+                        parts[i].offset = cache.parts[i].offset;
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        auto& old = cache.parts[i];
+                        auto& current = parts[i];
+                        if (current.count == old.count)
+                            continue;
+                        count_changed[i] = true;
+                        const auto old_count = old.count;
+                        const auto old_logical_points = cache.logical_points;
+                        const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(current.count) -
+                                                     static_cast<std::ptrdiff_t>(old_count);
+                        const size_t suffix_begin = old.offset + old_count;
+                        const size_t suffix_count = old_logical_points - suffix_begin;
+                        if (delta > 0 && old_logical_points + static_cast<size_t>(delta) > cache.data_capacity) {
+                            const size_t new_logical_points = old_logical_points + static_cast<size_t>(delta);
+                            const size_t capacity = std::max(new_logical_points,
+                                                             std::max<size_t>(cache.data_capacity * 2, 1));
+                            core::Tensor new_means = core::Tensor::zeros_direct(
+                                {capacity, size_t{3}}, capacity, core::Device::GPU, core::DataType::Float32);
+                            core::Tensor new_colors = core::Tensor::zeros_direct(
+                                {capacity, size_t{3}}, capacity, core::Device::GPU, target_color_dtype);
+                            core::Tensor new_indices = core::Tensor::zeros_direct(
+                                {capacity}, capacity, core::Device::GPU, core::DataType::Int32);
+                            for (const auto& old_part : cache.parts) {
+                                if (old_part.count == 0)
+                                    continue;
+                                const size_t destination = old_part.offset >= suffix_begin
+                                                               ? old_part.offset + static_cast<size_t>(delta)
+                                                               : old_part.offset;
+                                new_means.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.means_storage.slice(0, old_part.offset,
+                                                                         old_part.offset + old_part.count));
+                                new_colors.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.colors_storage.slice(0, old_part.offset,
+                                                                          old_part.offset + old_part.count));
+                                new_indices.slice(0, destination, destination + old_part.count)
+                                    .copy_from(cache.transform_indices_storage.slice(0, old_part.offset,
+                                                                                     old_part.offset + old_part.count));
+                            }
+                            cache.means_storage = std::move(new_means);
+                            cache.colors_storage = std::move(new_colors);
+                            cache.transform_indices_storage = std::move(new_indices);
+                            cache.data_capacity = capacity;
+                            cache.force_full_upload = true;
+                            operation_bytes += old_logical_points * (target_point_bytes + sizeof(std::int32_t));
+                        } else if (suffix_count > 0) {
+                            const size_t destination = static_cast<size_t>(
+                                static_cast<std::ptrdiff_t>(suffix_begin) + delta);
+                            const auto means_suffix = cache.means_storage
+                                                          .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                          .clone();
+                            const auto colors_suffix = cache.colors_storage
+                                                           .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                           .clone();
+                            const auto indices_suffix = cache.transform_indices_storage
+                                                            .slice(0, suffix_begin, suffix_begin + suffix_count)
+                                                            .clone();
+                            cache.means_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(means_suffix);
+                            cache.colors_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(colors_suffix);
+                            cache.transform_indices_storage.slice(0, destination, destination + suffix_count)
+                                .copy_from(indices_suffix);
+                            operation_bytes += suffix_count * (target_point_bytes + sizeof(std::int32_t));
+                        }
+                        size_t copy_begin = 0;
+                        if (delta > 0 &&
+                            old.means_ptr == current.means_ptr &&
+                            old.colors_ptr == current.colors_ptr &&
+                            old.means_dtype == current.means_dtype &&
+                            old.colors_dtype == current.colors_dtype) {
+                            if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                copy_begin = std::min(*dirty_begin, old_count);
+                            }
+                        }
+                        const size_t copy_count = current.count - copy_begin;
+                        copy_node(cache.means_storage, cache.colors_storage, current,
+                                  copy_begin, old.offset + copy_begin, copy_count);
+                        operation_bytes += copy_count * target_point_bytes;
+                        if (delta > 0) {
+                            cache.transform_indices_storage
+                                .slice(0, old.offset + old_count, old.offset + current.count)
+                                .fill_(static_cast<float>(i));
+                            operation_bytes += static_cast<size_t>(delta) * sizeof(std::int32_t);
+                        }
+                        cache.logical_points = static_cast<size_t>(
+                            static_cast<std::ptrdiff_t>(old_logical_points) + delta);
+                        old.count = current.count;
+                        for (size_t j = i + 1; j < parts.size(); ++j) {
+                            parts[j].offset = static_cast<size_t>(
+                                static_cast<std::ptrdiff_t>(parts[j].offset) + delta);
+                            cache.parts[j].offset = parts[j].offset;
+                        }
+                        layout_dirty_begin = std::min(layout_dirty_begin, old.offset + copy_begin);
+                        data_changed = true;
+                        layout_changed = true;
+                    }
+
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        const auto& old = cache.parts[i];
+                        const auto& current = parts[i];
+                        const bool content_changed = current.revision == 0 ||
+                                                     old.revision != current.revision ||
+                                                     old.means_ptr != current.means_ptr ||
+                                                     old.colors_ptr != current.colors_ptr ||
+                                                     old.means_shape != current.means_shape ||
+                                                     old.colors_shape != current.colors_shape ||
+                                                     old.means_dtype != current.means_dtype ||
+                                                     old.colors_dtype != current.colors_dtype;
+                        if (content_changed && current.count > 0 && !count_changed[i]) {
+                            size_t copy_begin = 0;
+                            if (old.means_ptr == current.means_ptr &&
+                                old.colors_ptr == current.colors_ptr &&
+                                old.means_dtype == current.means_dtype &&
+                                old.colors_dtype == current.colors_dtype) {
+                                if (const auto dirty_begin = current.source->dirtyBeginSince(old.revision)) {
+                                    copy_begin = std::min(*dirty_begin, current.count);
+                                }
+                            }
+                            if (copy_begin < current.count) {
+                                const size_t copy_count = current.count - copy_begin;
+                                copy_node(cache.means_storage, cache.colors_storage, current,
+                                          copy_begin, current.offset + copy_begin, copy_count);
+                                cache.dirty_ranges.emplace_back(current.offset + copy_begin, copy_count);
+                                operation_bytes += copy_count * target_point_bytes;
+                                data_changed = true;
+                            }
+                        }
+                    }
+
+                    if (layout_changed && layout_dirty_begin < cache.logical_points) {
+                        cache.dirty_ranges.emplace_back(layout_dirty_begin,
+                                                        cache.logical_points - layout_dirty_begin);
+                    }
+                    std::sort(cache.dirty_ranges.begin(), cache.dirty_ranges.end());
+                    size_t range_count = 0;
+                    for (size_t i = 0; i < cache.dirty_ranges.size(); ++i) {
+                        const auto range = cache.dirty_ranges[i];
+                        if (range_count && range.first <= cache.dirty_ranges[range_count - 1].first +
+                                                              cache.dirty_ranges[range_count - 1].second) {
+                            auto& previous = cache.dirty_ranges[range_count - 1];
+                            previous.second = std::max(previous.first + previous.second,
+                                                       range.first + range.second) -
+                                              previous.first;
+                        } else {
+                            cache.dirty_ranges[range_count++] = range;
+                        }
+                    }
+                    cache.dirty_ranges.resize(range_count);
+                    if (range_count == 1 && cache.dirty_ranges[0].first == 0 &&
+                        cache.dirty_ranges[0].second >= cache.logical_points) {
+                        cache.force_full_upload = true;
+                    }
+
+                    size_t pose_changes = 0;
+                    size_t visibility_changes = 0;
+                    cache.transforms.resize(parts.size());
+                    cache.visibility.resize(parts.size());
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        if (!same_matrix(cache.parts[i].world_transform, parts[i].world_transform)) {
+                            ++pose_changes;
+                        }
+                        if (cache.parts[i].visible != parts[i].visible) {
+                            ++visibility_changes;
+                        }
+                        cache.transforms[i] = parts[i].world_transform;
+                        cache.visibility[i] = parts[i].visible;
+                    }
+                    if (layout_changed) {
+                        cache.transform_indices =
+                            offset == 0
+                                ? std::make_shared<core::Tensor>(
+                                      core::Tensor::zeros({size_t{0}}, core::Device::GPU, core::DataType::Int32))
+                                : std::make_shared<core::Tensor>(
+                                      cache.transform_indices_storage.slice(0, 0, offset));
+                        if (offset == prev_logical_points) {
+                            // Equal-net-delta boundary shift between parts: force upload so Vulkan refreshes shifted indices.
+                            cache.force_full_upload = true;
+                        }
+                    }
+                    if (data_changed) {
+                        ++cache.revision;
+                        point_cloud_render_cache_stats_.append_device_bytes += operation_bytes;
+                        point_cloud_render_cache_stats_.device_bytes_moved += operation_bytes;
+                    }
+                    if (pose_changes) {
+                        point_cloud_render_cache_stats_.pose_device_bytes += pose_changes * sizeof(glm::mat4);
+                        point_cloud_render_cache_stats_.device_bytes_moved += pose_changes * sizeof(glm::mat4);
+                    }
+                    if (visibility_changes) {
+                        point_cloud_render_cache_stats_.visibility_device_bytes += visibility_changes * sizeof(std::uint32_t);
+                        point_cloud_render_cache_stats_.device_bytes_moved += visibility_changes * sizeof(std::uint32_t);
+                    }
+                    cache.logical_points = offset;
+                    cache.parts = parts;
+                    ensure_merged_view();
+                    if (!data_changed && !pose_changes && !visibility_changes) {
+                        ++point_cloud_render_cache_stats_.cache_hits;
+                    }
+                }
+                merged_point_cloud = merged_point_cloud_cache_.merged;
+            } else {
+                merged_point_cloud_cache_.reset();
+            }
+        } else {
+            merged_point_cloud_cache_.reset();
+        }
+        // A single point cloud is referenced, not copied, so its state stays valid; only a merge owns a copy.
+        const bool point_cloud_shared = point_cloud_fallback && point_cloud_nodes.size() == 1;
         if ((!point_cloud_fallback ||
              (point_cloud_shared && cached_render_state_ &&
-              cached_render_state_->point_cloud == visible_point_cloud_nodes.front()->point_cloud.get())) &&
+              cached_render_state_->point_cloud == scene_.effectivePointCloud(*visible_point_cloud_nodes.front()))) &&
             cached_render_state_ &&
             cached_render_scene_generation_ == scene_generation &&
             cached_render_selection_generation_ == selection_generation &&
             cached_render_gaussian_selection_generation_ == gaussian_selection_generation &&
             cached_render_scene_generation_local_ == local_scene_generation &&
+            cached_render_temporal_camera_frame_ == temporal_camera_frame &&
             cached_render_model_ == current_model &&
             cached_render_content_type_ == content_type_ &&
             cached_render_metadata_only_ == options.metadata_only &&
             cached_render_modifier_preview_generation_ == modifier_preview_generation &&
+            cached_render_use_combined_ == use_combined_model &&
             cached_render_state_->node_active_sh_degrees == node_active_sh_degrees) {
             SceneRenderState cached = *cached_render_state_;
-            if (cached.combined_model && !options.metadata_only && content_type_ == ContentType::SplatFiles) {
+            if (cached.combined_model && !options.metadata_only && use_combined_model) {
                 cached.owned_combined_model = scene_.sharePreparedCombinedModel();
                 if (cached.owned_combined_model.get() != cached.combined_model)
                     cached.owned_combined_model.reset();
@@ -4030,7 +6852,7 @@ namespace lfs::vis {
         // Get combined model or point cloud. Comparison and GUI overlays pass
         // metadata_only so this snapshot cannot start a combined-model worker.
         bool hidden_dataset_training_model = false;
-        if (!options.metadata_only && content_type_ == ContentType::SplatFiles) {
+        if (!options.metadata_only && use_combined_model) {
             state.combined_model = current_model;
             if (current_model) {
                 state.owned_combined_model = scene_.sharePreparedCombinedModel();
@@ -4047,15 +6869,30 @@ namespace lfs::vis {
         // Fall back to the visible point cloud whenever the active splat model is absent or empty.
         // This keeps dataset "ready" scenes renderable before training has produced gaussians.
         if (!options.metadata_only && !hasRenderableGaussians(state.combined_model)) {
-            if (visible_point_cloud_nodes.size() > 1) {
-                state.owned_point_cloud = scene_.preparedPointCloudRender();
-                if (!state.owned_point_cloud)
-                    state.owned_point_cloud = buildMergedVisiblePointCloud(scene_, visible_point_cloud_nodes);
+            if (point_cloud_nodes.size() > 1) {
+                if (prepared_point_cloud) {
+                    state.owned_point_cloud = prepared_point_cloud;
+                } else {
+                    state.owned_point_cloud = merged_point_cloud
+                                                  ? std::move(merged_point_cloud)
+                                                  : buildMergedVisiblePointCloud(scene_, visible_point_cloud_nodes);
+                }
                 state.point_cloud = state.owned_point_cloud.get();
                 state.point_cloud_transform =
                     rendering::dataWorldTransformToVisualizerWorld(glm::mat4(1.0f));
-            }
-            if (visible_point_cloud_nodes.size() == 1) {
+                if (!merged_point_cloud_cache_.transforms.empty() && state.owned_point_cloud == merged_point_cloud_cache_.merged) {
+                    state.point_cloud_model_transforms.reserve(merged_point_cloud_cache_.transforms.size());
+                    for (const auto& transform : merged_point_cloud_cache_.transforms) {
+                        state.point_cloud_model_transforms.push_back(
+                            rendering::dataWorldTransformToVisualizerWorld(transform));
+                    }
+                    state.point_cloud_transform_indices = merged_point_cloud_cache_.transform_indices;
+                    state.point_cloud_visibility_mask = merged_point_cloud_cache_.visibility;
+                    state.point_cloud_dirty_ranges = merged_point_cloud_cache_.dirty_ranges;
+                    state.point_cloud_revision = merged_point_cloud_cache_.revision;
+                    state.point_cloud_force_full_upload = merged_point_cloud_cache_.force_full_upload;
+                }
+            } else if (visible_point_cloud_nodes.size() == 1) {
                 const auto* node = visible_point_cloud_nodes.front();
                 state.owned_point_cloud = node->evaluated_point_cloud ? node->evaluated_point_cloud : node->point_cloud;
                 state.point_cloud = state.owned_point_cloud.get();
@@ -4104,6 +6941,24 @@ namespace lfs::vis {
         state.camera_scene_transforms = scene_.getVisibleCameraSceneTransforms();
         for (auto& transform : state.camera_scene_transforms) {
             transform = rendering::dataWorldTransformToVisualizerWorld(transform);
+        }
+
+        // Bind learned skybox orientation to the owning training/checkpoint node, not model_transforms.front().
+        {
+            std::optional<glm::mat4> owner_world;
+            if (const auto* const training_node = scene_.getNodeByUuid(scene_.getTrainingModelNodeUuid())) {
+                owner_world = scene_.getWorldTransform(training_node->id);
+            } else if (const auto visible_slots = scene_.getVisibleSplatNodeSlots();
+                       visible_slots.size() == 1 && visible_slots.front().node) {
+                owner_world = scene_.getWorldTransform(visible_slots.front().node->id);
+            }
+            if (owner_world) {
+                const glm::mat4 vis_transform = rendering::dataWorldTransformToVisualizerWorld(*owner_world);
+                state.skybox_world_to_data =
+                    glm::transpose(rendering::orthonormalizedRotation(vis_transform));
+            } else {
+                state.skybox_world_to_data = rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+            }
         }
 
         // Renderers consume masks in visible-model order. Scene selection state remains full-scene
@@ -4195,13 +7050,20 @@ namespace lfs::vis {
         cached_render_selection_generation_ = selection_generation;
         cached_render_gaussian_selection_generation_ = gaussian_selection_generation;
         cached_render_scene_generation_local_ = local_scene_generation;
+        cached_render_temporal_camera_frame_ = temporal_camera_frame;
         cached_render_model_ = current_model;
         cached_render_content_type_ = content_type_;
         cached_render_metadata_only_ = options.metadata_only;
         cached_render_modifier_preview_generation_ = modifier_preview_generation;
+        cached_render_use_combined_ = use_combined_model;
         SceneRenderState result = *cached_render_state_;
         result.owned_combined_model = std::move(owned_combined_model);
         return result;
+    }
+
+    SceneManager::PointCloudRenderCacheStats SceneManager::pointCloudRenderCacheStats() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return point_cloud_render_cache_stats_;
     }
 
     void SceneManager::completePendingSelectionCounts() const {
@@ -4242,6 +7104,8 @@ namespace lfs::vis {
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
                 if (lfs::io::is_ssog_path(info.source_path)) {
                     info.source_type = "SSOG";
+                } else if (lfs::io::is_lcc2_path(info.source_path)) {
+                    info.source_type = "LCC2";
                 } else if (ext == ".sog") {
                     info.source_type = "SOG";
                 } else if (ext == ".ply") {
@@ -4260,7 +7124,9 @@ namespace lfs::vis {
             // For dataset mode, get info from scene directly (Scene owns the model)
             info.has_model = scene_.hasNodes();
             if (info.has_model) {
-                info.num_gaussians = scene_.getTrainingModelGaussianCount();
+                info.num_gaussians = shouldUseCombinedModelForDataset()
+                                         ? scene_.getVisibleGaussianCount()
+                                         : scene_.getTrainingModelGaussianCount();
             }
             info.num_nodes = scene_.getNodeCount();
             info.source_type = "Dataset";
@@ -4301,6 +7167,8 @@ namespace lfs::vis {
     }
 
     void SceneManager::handleCropActivePly(const lfs::geometry::BoundingBox& crop_box, const bool inverse, const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         std::vector<std::string> splat_node_names;
         std::vector<std::string> pointcloud_node_names;
         bool had_selection = false;
@@ -4367,8 +7235,13 @@ namespace lfs::vis {
             return local_crop_box;
         };
 
-        const auto disable_crop_box_for_node = [this](const core::NodeId node_id) {
-            const core::NodeId cropbox_id = scene_.getCropBoxForSplat(node_id);
+        const auto disable_crop_box_for_node = [this, target_node_id](const core::NodeId node_id) {
+            const auto* source = scene_.getNodeById(target_node_id);
+            core::NodeId cropbox_id = source && source->type == core::NodeType::CROPBOX && source->parent_id == node_id
+                                          ? source->id
+                                          : scene_.getCropForRole(node_id, core::CropRole::Secondary, core::NodeType::CROPBOX);
+            if (cropbox_id == core::NULL_NODE && (!source || source->type != core::NodeType::CROPBOX))
+                cropbox_id = scene_.getCropBoxForSplat(node_id);
             if (cropbox_id == core::NULL_NODE)
                 return;
 
@@ -4424,14 +7297,26 @@ namespace lfs::vis {
             const size_t filtered_count = indices.size(0);
 
             if (filtered_count > 0 && filtered_count < num_points) {
-                node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+                const op::SceneGraphCaptureOptions history_options{
+                    .mode = op::SceneGraphCaptureMode::FULL,
+                    .include_selected_nodes = false,
+                    .include_scene_context = false,
+                };
+                auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
+                const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+                auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
+                cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+                node->point_cloud = std::move(cropped_pc);
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
                 scene_.markPayloadDiverged(node->id);
 
                 LOG_INFO("Cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
 
                 disable_crop_box_for_node(node->id);
+                op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                    *this, "Crop Box", std::move(history_before),
+                    op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options)));
             }
         }
 
@@ -4449,8 +7334,12 @@ namespace lfs::vis {
         changeContentType(ContentType::SplatFiles);
 
         // Capture scene state for undo/redo before modifying splat data
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Box");
-        snapshot->captureTopology();
+        std::vector<core::NodeId> crop_targets;
+        crop_targets.reserve(splat_node_names.size());
+        for (const auto& name : splat_node_names)
+            crop_targets.push_back(scene_.getNodeIdByName(name));
+        SplatCropHistory history(*this, "Crop Box", std::move(crop_targets));
+        bool changed = false;
 
         for (const auto& node_name : splat_node_names) {
             auto* node = scene_.getMutableNode(node_name);
@@ -4473,6 +7362,7 @@ namespace lfs::vis {
                     continue;
                 }
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
 
                 LOG_INFO("Cropped '{}': {} -> {} visible", node_name, original_visible, new_visible);
 
@@ -4493,13 +7383,14 @@ namespace lfs::vis {
             }
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
 
     void SceneManager::handleCropByEllipsoid(const glm::mat4& world_transform, const glm::vec3& radii, const bool inverse, const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         std::vector<std::string> splat_node_names;
         std::vector<std::string> pointcloud_node_names;
         bool had_selection = false;
@@ -4593,11 +7484,23 @@ namespace lfs::vis {
             const size_t filtered_count = indices.size(0);
 
             if (filtered_count > 0 && filtered_count < num_points) {
-                node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+                const op::SceneGraphCaptureOptions history_options{
+                    .mode = op::SceneGraphCaptureMode::FULL,
+                    .include_selected_nodes = false,
+                    .include_scene_context = false,
+                };
+                auto history_before = op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options);
+                const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+                auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
                     means.index_select(0, indices), colors.index_select(0, indices));
+                cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+                node->point_cloud = std::move(cropped_pc);
                 node->gaussian_count.store(filtered_count, std::memory_order_release);
                 scene_.markPayloadDiverged(node->id);
                 LOG_INFO("Ellipsoid cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
+                op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                    *this, "Crop Ellipsoid", std::move(history_before),
+                    op::SceneGraphPatchEntry::captureState(*this, {node_name}, history_options)));
             }
         }
 
@@ -4614,8 +7517,12 @@ namespace lfs::vis {
         changeContentType(ContentType::SplatFiles);
 
         // Capture scene state for undo/redo before modifying splat data
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Ellipsoid");
-        snapshot->captureTopology();
+        std::vector<core::NodeId> crop_targets;
+        crop_targets.reserve(splat_node_names.size());
+        for (const auto& name : splat_node_names)
+            crop_targets.push_back(scene_.getNodeIdByName(name));
+        SplatCropHistory history(*this, "Crop Ellipsoid", std::move(crop_targets));
+        bool changed = false;
 
         for (const auto& node_name : splat_node_names) {
             auto* node = scene_.getMutableNode(node_name);
@@ -4638,6 +7545,7 @@ namespace lfs::vis {
                 if (new_visible == original_visible)
                     continue;
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
 
                 state::PLYAdded{
                     .name = node_name,
@@ -4655,8 +7563,7 @@ namespace lfs::vis {
             }
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
@@ -4664,11 +7571,16 @@ namespace lfs::vis {
     void SceneManager::handleCropByPolygon(const glm::mat4& world_transform,
                                            const core::CropPolygonData& polygon,
                                            const core::NodeId target_node_id) {
+        if (rejectsRoiCrop(scene_, target_node_id))
+            return;
         const auto* target = scene_.getNodeById(target_node_id);
-        if (target && target->type == core::NodeType::CROP_POLYGON)
+        const core::NodeId source_volume_id = target && target->type == core::NodeType::CROP_POLYGON
+                                                  ? target->id
+                                                  : core::NULL_NODE;
+        if (source_volume_id != core::NULL_NODE)
             target = scene_.getNodeById(target->parent_id);
         if (target && target->type == core::NodeType::POINTCLOUD) {
-            cropPointCloudByPolygon(target->id, world_transform, polygon);
+            cropPointCloudByPolygon(target->id, world_transform, polygon, source_volume_id);
             return;
         }
         if (target && target->type == core::NodeType::SPLAT && target->model_streamed) {
@@ -4683,8 +7595,8 @@ namespace lfs::vis {
         const std::string node_name = target->name;
         changeContentType(ContentType::SplatFiles);
 
-        auto snapshot = std::make_unique<op::SceneSnapshot>(*this, "Crop Polygon");
-        snapshot->captureTopology();
+        SplatCropHistory history(*this, "Crop Polygon", {target->id});
+        bool changed = false;
 
         auto* node = scene_.getMutableNode(node_name);
         try {
@@ -4696,6 +7608,7 @@ namespace lfs::vis {
             LOG_INFO("Polygon cropped '{}': {} -> {} visible", node_name, original_visible, new_visible);
             if (applied_mask.is_valid() && new_visible != original_visible) {
                 scene_.markPayloadDiverged(node->id);
+                changed = true;
                 state::PLYAdded{
                     .name = node_name,
                     .uuid = node->uuid,
@@ -4711,15 +7624,14 @@ namespace lfs::vis {
             LOG_ERROR("Failed to polygon crop '{}': {}", node_name, e.what());
         }
 
-        snapshot->captureAfter();
-        op::pushSceneSnapshotIfChanged(std::move(snapshot));
+        history.finish(changed);
 
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
     }
 
     void SceneManager::cropPointCloudByPolygon(const core::NodeId node_id,
                                                const glm::mat4& world_transform,
-                                               const core::CropPolygonData& polygon) {
+                                               const core::CropPolygonData& polygon, const core::NodeId source_volume_id) {
         const auto* target = scene_.getNodeById(node_id);
         if (!target || !target->point_cloud || target->point_cloud->size() == 0 ||
             !core::crop_polygon::isValidOutline(polygon.vertices) ||
@@ -4749,14 +7661,23 @@ namespace lfs::vis {
         if (filtered_count == 0 || filtered_count == num_points)
             return;
 
-        node->point_cloud = std::make_shared<lfs::core::PointCloud>(
+        const uint64_t prev_rev = node->point_cloud->render_cache_revision;
+        auto cropped_pc = std::make_shared<lfs::core::PointCloud>(
             means.index_select(0, indices), node->point_cloud->colors.index_select(0, indices));
+        cropped_pc->render_cache_revision = prev_rev != 0 ? prev_rev + 1 : 1;
+        node->point_cloud = std::move(cropped_pc);
         node->gaussian_count.store(filtered_count, std::memory_order_release);
         scene_.markPayloadDiverged(node->id);
         LOG_INFO("Polygon cropped PointCloud '{}': {} -> {} points", node_name, num_points, filtered_count);
 
-        // Like the crop box, the polygon stops filtering the cloud it cropped.
-        if (auto* const data = scene_.getCropPolygonData(scene_.getCropPolygonForSplat(node->id)))
+        // Disable the volume that supplied the crop, preserving any sibling ROI.
+        const auto* source = scene_.getNodeById(source_volume_id);
+        core::NodeId polygon_id = source && source->type == core::NodeType::CROP_POLYGON && source->parent_id == node->id
+                                      ? source->id
+                                      : scene_.getCropForRole(node->id, core::CropRole::Secondary, core::NodeType::CROP_POLYGON);
+        if (polygon_id == core::NULL_NODE && source_volume_id == core::NULL_NODE)
+            polygon_id = scene_.getCropPolygonForSplat(node->id);
+        if (auto* const data = scene_.getCropPolygonData(polygon_id))
             data->enabled = false;
 
         op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
@@ -4935,6 +7856,9 @@ namespace lfs::vis {
             if (destination &&
                 !core::isSceneNodeParentCompatible(destination->type, scene_.getNodeById(id)->type))
                 return false;
+            if (lfs::core::is_skybox_handle(*scene_.getNodeById(id))) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot move '{}': node is locked", locked->name);
                 return false;
@@ -5055,6 +7979,9 @@ namespace lfs::vis {
             if (scene_.getNodeById(id)->parent_id != parent_id)
                 return false;
         for (const core::NodeId id : ids) {
+            if (const auto* candidate = scene_.getNodeById(id); candidate && lfs::core::is_skybox_handle(*candidate)) {
+                return false;
+            }
             if (const auto* locked = firstLockedNode(scene_, id)) {
                 LOG_WARN("Cannot group '{}': node is locked", locked->name);
                 return false;
@@ -5233,6 +8160,13 @@ namespace lfs::vis {
             training_enabled = source->training_enabled;
             if (source->parent_id != core::NULL_NODE) {
                 parent_id = source->parent_id;
+                if (const auto* parent = scene_.getNodeById(parent_id);
+                    parent && parent->type == core::NodeType::PLY_SEQUENCE) {
+                    // A derived still must not become an extra frame in the player's sequence.
+                    parent_id = parent->parent_id;
+                    local_transform = parent->local_transform.get() * local_transform;
+                    visible = parent->visible.get();
+                }
                 if (const auto* parent = scene_.getNodeById(parent_id)) {
                     parent_name = parent->name;
                 }
@@ -5307,6 +8241,9 @@ namespace lfs::vis {
         const auto* src = scene_.getNodeById(id);
         if (!src)
             return {};
+        if (lfs::core::is_skybox_handle(*src)) {
+            return {};
+        }
         if (const auto* locked = firstLockedNode(scene_, id)) {
             LOG_WARN("Cannot duplicate '{}': node is locked", locked->name);
             return {};
@@ -5314,17 +8251,68 @@ namespace lfs::vis {
         const std::string node_name = src->name;
         assert(!node_name.empty());
 
-        std::string parent_name;
-        if (src->parent_id != core::NULL_NODE) {
-            if (const auto* p = scene_.getNodeById(src->parent_id)) {
-                parent_name = p->name;
+        auto* const gui = services().sceneOrNull() == this ? services().guiOrNull() : nullptr;
+        auto* const sequencer = gui ? &gui->sequencerUI() : nullptr;
+        const auto clips = sequencer ? sequencer->numberedPlyClips() : std::vector<const PlySequenceClip*>{};
+        const auto find_clip = [&](const core::NodeId container) -> const PlySequenceClip* {
+            const auto it = std::ranges::find_if(clips, [&](const PlySequenceClip* candidate) {
+                return resolvePlySequenceNode(scene_, candidate->node_uuid, candidate->node_name).value_or(core::NULL_NODE) == container;
+            });
+            return it == clips.end() ? nullptr : *it;
+        };
+        std::unordered_set<core::NodeId> streamed_frames;
+        if (const auto* parent = scene_.getNodeById(src->parent_id);
+            src->type == core::NodeType::SPLAT && parent && parent->type == core::NodeType::PLY_SEQUENCE) {
+            if (const auto* clip = find_clip(parent->id);
+                clip && std::ranges::any_of(clip->frames, [&](const PlySequenceFrame& frame) {
+                    return resolvePlySequenceNode(scene_, frame.node_uuid, frame.node_name).value_or(core::NULL_NODE) == id;
+                }))
+                streamed_frames.insert(id);
+        }
+        struct SequenceSource {
+            core::NodeId container;
+            const PlySequenceClip* clip;
+            std::vector<core::NodeId> frames;
+        };
+        std::vector<SequenceSource> sequences;
+        std::vector<core::NodeId> pending{id};
+        while (!pending.empty()) {
+            const auto* node = scene_.getNodeById(pending.back());
+            pending.pop_back();
+            if (!node)
+                continue;
+            if (node->type == core::NodeType::PLY_SEQUENCE) {
+                const auto* clip = find_clip(node->id);
+                if (!clip || clip->frames.empty()) {
+                    LOG_WARN("Cannot duplicate PLY sequence '{}': its playback source is missing", node->name);
+                    return {};
+                }
+                SequenceSource source{node->id, clip, {}};
+                source.frames.reserve(source.clip->frames.size());
+                for (const auto& frame : source.clip->frames) {
+                    const auto resolved = resolvePlySequenceNode(scene_, frame.node_uuid, frame.node_name);
+                    const auto* child = resolved ? scene_.getNodeById(*resolved) : nullptr;
+                    if (!child || child->parent_id != node->id || child->type != core::NodeType::SPLAT ||
+                        (child->payload_diverged && !child->model)) {
+                        LOG_WARN("Cannot duplicate PLY sequence '{}': frame '{}' is unavailable", node->name, frame.node_name);
+                        return {};
+                    }
+                    source.frames.push_back(child->id);
+                    streamed_frames.insert(child->id);
+                }
+                sequences.push_back(std::move(source));
             }
+            pending.insert(pending.end(), node->children.begin(), node->children.end());
         }
 
-        const auto history_options = sceneGraphCaptureOptions(false, false);
+        auto history_options = sceneGraphCaptureOptions(false, false);
+        // An appended source can load or seek between duplicate and undo.
+        // Capture only the new subtree in a streaming scene.
+        history_options.preserve_stream_frame_visibility = !clips.empty();
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
-            *this, scene_.getRootNodes(), history_options);
-        const std::string new_name = scene_.duplicateNode(node_name);
+            *this, clips.empty() ? scene_.getRootNodes() : std::vector<core::NodeId>{}, history_options);
+        std::unordered_map<core::NodeId, core::NodeId> duplicated_nodes;
+        const std::string new_name = scene_.duplicateNode(node_name, sequences.empty() ? nullptr : &duplicated_nodes, streamed_frames);
         if (new_name.empty())
             return {};
 
@@ -5360,6 +8348,28 @@ namespace lfs::vis {
                 scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
             }
         }
+        std::vector<PlySequenceClip> duplicated_clips;
+        duplicated_clips.reserve(sequences.size());
+        for (const auto& source : sequences) {
+            const auto* container = scene_.getNodeById(duplicated_nodes.at(source.container));
+            PlySequenceClip clip = *source.clip;
+            clip.node_name = container->name;
+            clip.node_uuid = container->uuid;
+            for (size_t i = 0; i < clip.frames.size(); ++i) {
+                auto& frame = clip.frames[i];
+                const auto* copy = scene_.getNodeById(duplicated_nodes.at(source.frames[i]));
+                frame.node_name = copy->name;
+                frame.node_uuid = copy->uuid;
+                setPlyPath(copy->uuid, frame.path);
+            }
+            duplicated_clips.push_back(std::move(clip));
+        }
+        if (!duplicated_clips.empty() && !registerDuplicatedPlyClips(*sequencer, duplicated_clips)) {
+            LOG_ERROR("Failed to register duplicated playback sources for '{}'", new_name);
+            if (const auto cleanup = removeNodeImpl(scene_.getNodeIdByName(new_name), false, HistoryMode::Skip); !cleanup)
+                LOG_ERROR("Failed to clean up duplicated node '{}': {}", new_name, cleanup.error());
+            return {};
+        }
         selection_.invalidateNodeMask();
 
         // Emit PLYAdded for duplicated node tree
@@ -5387,11 +8397,22 @@ namespace lfs::vis {
                 }
             };
 
-        emit_added(new_name, parent_name);
+        const auto* duplicated = scene_.getNode(new_name);
+        const auto duplicated_id = duplicated->id;
+        const auto* parent = scene_.getNodeById(duplicated->parent_id);
+        emit_added(new_name, parent ? parent->name : std::string{});
         std::vector<core::Uuid> duplicated_payload_uuids;
         collectSubtreeUuids(scene_, scene_.getNodeIdByName(new_name), duplicated_payload_uuids);
-        pushSceneGraphHistoryEntryByIds(*this, "Duplicate Node", std::move(history_before),
-                                        scene_.getRootNodes(), history_options, duplicated_payload_uuids);
+        if (duplicated_clips.empty()) {
+            pushSceneGraphHistoryEntryByIds(*this, "Duplicate Node", std::move(history_before),
+                                            clips.empty() ? scene_.getRootNodes() : std::vector{duplicated_id},
+                                            history_options, duplicated_payload_uuids);
+        } else {
+            history_options.payload_uuids = std::move(duplicated_payload_uuids);
+            auto history_after = op::SceneGraphPatchEntry::captureStateByIds(*this, {duplicated_id}, history_options);
+            op::undoHistory().push(std::make_unique<DuplicatePlySequenceEntry>(
+                *this, std::move(history_before), std::move(history_after), std::move(duplicated_clips)));
+        }
         return new_name;
     }
 
@@ -5419,6 +8440,12 @@ namespace lfs::vis {
         }
         if (const auto* locked = firstLockedNode(scene_, group_id)) {
             LOG_WARN("Cannot merge '{}': node is locked", locked->name);
+            return {};
+        }
+
+        const auto splats = core::collectGroupMergeInputs(scene_, group_id);
+        if (!splats) {
+            LOG_WARN("Cannot merge '{}': {}", group_name, splats.error());
             return {};
         }
 
@@ -5471,24 +8498,9 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
             *this, scene_.getRootNodes(), history_options_with_payload);
 
-        std::vector<std::pair<const core::SplatData*, glm::mat4>> splats;
-        splats.reserve(scene_.getNodes().size());
-        const std::function<void(core::NodeId, const glm::mat4&)> collect_splats = [&](const core::NodeId id, const glm::mat4& parent_transform) {
-            const auto* const node = scene_.getNodeById(id);
-            if (!node)
-                return;
-            const glm::mat4 transform = parent_transform * node->local_transform.get();
-            if (node->type == core::NodeType::SPLAT && node->model) {
-                splats.emplace_back(node->model.get(), transform);
-            }
-            for (const core::NodeId child_id : node->children)
-                collect_splats(child_id, transform);
-        };
-        collect_splats(group_id, glm::mat4{1.f});
-
         std::unique_ptr<core::SplatData> merged_model;
         try {
-            merged_model = core::Scene::mergeSplatsWithTransforms(splats);
+            merged_model = core::Scene::mergeSplatsWithTransforms(*splats, core::Scene::MergeStorageMode::CloneGroupPlayback);
         } catch (const core::MemoryAllocationError& error) {
             LOG_ERROR("Failed to merge group '{}': {}", group_name, error.what());
             try {
@@ -5501,6 +8513,10 @@ namespace lfs::vis {
             } catch (...) {
                 LOG_ERROR("Unable to publish the merge allocation failure notification");
             }
+            return {};
+        } catch (const std::exception& error) {
+            LOG_WARN("Failed to merge group '{}': {}", group_name, error.what());
+            publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
             return {};
         }
         if (!merged_model) {
@@ -5581,7 +8597,12 @@ namespace lfs::vis {
                                             scene_.getRootNodes(), history_options_with_payload);
             return {};
         }
-        assert(scene_.getNodeById(merged_id));
+        const auto* merged_node = scene_.getNodeById(merged_id);
+        assert(merged_node);
+        if (merged_node->model && merged_node->model->has_temporal_motion()) {
+            if (auto* gui = services().sceneOrNull() == this ? services().guiOrNull() : nullptr)
+                gui->sequencerUI().transferMergedTemporalPreview(uuids_to_remove, merged_node->uuid);
+        }
         selection_.invalidateNodeMask();
 
         emit_removed_events();
@@ -5661,7 +8682,8 @@ namespace lfs::vis {
                 ? target->parent_id
                 : node_id;
 
-        auto cropbox_id = cap::ensureCropBox(*this, services().renderingOrNull(), parent_id);
+        const auto role = requestedCropRole(*target, scene_.getNodeById(parent_id));
+        auto cropbox_id = cap::ensureCropBox(*this, services().renderingOrNull(), parent_id, role);
         if (!cropbox_id) {
             const auto* parent = scene_.getNodeById(parent_id);
             LOG_WARN("Failed to add cropbox for '{}': {}",
@@ -5680,7 +8702,7 @@ namespace lfs::vis {
         }
 
         selectNode(*cropbox_id);
-        activateCropToolShape("box");
+        activateCropToolShape("box", role);
 
         LOG_INFO("Added cropbox '{}' as child of '{}'", cropbox->name, parent->name);
     }
@@ -5702,7 +8724,13 @@ namespace lfs::vis {
                 ? target->parent_id
                 : node_id;
 
-        auto ellipsoid_id = cap::ensureEllipsoid(*this, services().renderingOrNull(), parent_id);
+        const auto* owner = scene_.getNodeById(parent_id);
+        const auto role = requestedCropRole(*target, owner);
+        if (rejectsRoiEllipsoid(scene_, owner, role)) {
+            LOG_WARN("The training ROI of '{}' cannot be an ellipsoid; use a box or polygon", owner->name);
+            return;
+        }
+        auto ellipsoid_id = cap::ensureEllipsoid(*this, services().renderingOrNull(), parent_id, role);
         if (!ellipsoid_id) {
             const auto* parent = scene_.getNodeById(parent_id);
             LOG_WARN("Failed to add ellipsoid for '{}': {}",
@@ -5721,7 +8749,7 @@ namespace lfs::vis {
         }
 
         selectNode(*ellipsoid_id);
-        activateCropToolShape("ellipsoid");
+        activateCropToolShape("ellipsoid", role);
 
         LOG_INFO("Added ellipsoid '{}' as child of '{}'", ellipsoid->name, parent->name);
     }
@@ -5882,12 +8910,11 @@ namespace lfs::vis {
     }
 
     bool SceneManager::hasGaussianClipboard() const {
-        return clipboard_kind_ == ClipboardKind::Gaussians && gaussian_clipboard_ != nullptr;
+        return clipboard_kind_ == ClipboardKind::Gaussians && !clipboard_.empty();
     }
 
     bool SceneManager::copySelectedNodes() {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        gaussian_clipboard_.reset();
         clipboard_.clear();
         clipboard_kind_ = ClipboardKind::None;
 
@@ -5946,7 +8973,6 @@ namespace lfs::vis {
             return false;
         }
         clipboard_.clear();
-        gaussian_clipboard_.reset();
         clipboard_kind_ = ClipboardKind::None;
 
         if (!scene_.hasSelection())
@@ -5966,7 +8992,8 @@ namespace lfs::vis {
 
         const auto add_selected_chunk = [&](const lfs::core::SplatData& src,
                                             lfs::core::Tensor mask,
-                                            const glm::mat4& world_transform) {
+                                            const glm::mat4& world_transform,
+                                            const std::optional<bool> antialiased_override = std::nullopt) {
             LOG_TIMER("SceneManager::copySelectedGaussians.prepare_chunk");
             if (mask.numel() != static_cast<size_t>(src.size()))
                 return;
@@ -5986,6 +9013,14 @@ namespace lfs::vis {
             }
             if (extracted->size() == 0)
                 return;
+            if (antialiased_override.has_value()) {
+                extracted->set_antialiased(*antialiased_override);
+            }
+
+            // Partial extraction drops the LOD tree. Restore the ordinary splat's
+            // logit-space opacity before the clipboard loses the RAD encoding.
+            if (src.lod_tree && src.lod_tree->lod_opacity_encoded && !extracted->lod_tree)
+                extracted->opacity_raw() = extracted->opacity_raw().logit();
 
             chunks_with_transforms.emplace_back(extracted.get(), world_transform);
             owned_chunks.push_back(std::move(extracted));
@@ -5995,6 +9030,7 @@ namespace lfs::vis {
             const auto* combined = scene_.getCombinedModel();
             const auto transform_indices = scene_.getTransformIndices();
             const auto transforms = scene_.getVisibleNodeTransforms();
+            const auto slot_antialiased = scene_.getVisibleNodeAntialiased();
             if (!combined || !transform_indices || !transform_indices->is_valid() ||
                 static_cast<size_t>(combined->size()) != selected_mask.numel() ||
                 transform_indices->numel() != selected_mask.numel()) {
@@ -6003,7 +9039,10 @@ namespace lfs::vis {
 
             for (size_t slot = 0; slot < transforms.size(); ++slot) {
                 auto slot_mask = selected_mask.logical_and(transform_indices->eq(static_cast<int>(slot)));
-                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot]);
+                const std::optional<bool> aa = slot < slot_antialiased.size()
+                                                   ? std::optional<bool>(slot_antialiased[slot] != 0)
+                                                   : std::nullopt;
+                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot], aa);
             }
         } else {
             const size_t full_total = scene_.getSelectionGaussianCount();
@@ -6045,6 +9084,33 @@ namespace lfs::vis {
         if (chunks_with_transforms.empty())
             return false;
 
+        if (std::ranges::any_of(owned_chunks, [](const auto& chunk) { return chunk->has_temporal_motion(); })) {
+            // Independent sources can have different clip intervals and world
+            // transforms. Keep each one in local coordinates for playback.
+            std::vector<ClipboardEntry> entries;
+            entries.reserve(chunks_with_transforms.size());
+            for (const auto& [chunk, transform] : chunks_with_transforms) {
+                LOG_TIMER("SceneManager::copySelectedGaussians.copy_to_cpu");
+                if (!chunk->lod_tree || !chunk->lod_tree->has_tree()) {
+                    entries.push_back({.data = cloneSplatDataToCpu(*chunk), .transform = transform});
+                    continue;
+                }
+
+                auto leaves = lfs::core::extract_lod_leaves(*chunk);
+                if (!leaves) {
+                    LOG_WARN("Cannot copy Gaussians from LOD hierarchy: {}", leaves.error().detail());
+                    return false;
+                }
+                if (leaves->size() != 0)
+                    entries.push_back({.data = cloneSplatDataToCpu(*leaves), .transform = transform});
+            }
+            if (entries.empty())
+                return false;
+            clipboard_ = std::move(entries);
+            clipboard_kind_ = ClipboardKind::Gaussians;
+            return true;
+        }
+
         const auto& [single_chunk, single_transform] = chunks_with_transforms.front();
         const bool can_copy_single_chunk =
             chunks_with_transforms.size() == 1 && single_transform == glm::mat4{1.0f} &&
@@ -6056,7 +9122,13 @@ namespace lfs::vis {
             clipboard_source = single_chunk;
         } else {
             LOG_TIMER("SceneManager::copySelectedGaussians.merge");
-            merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            try {
+                merged = lfs::core::Scene::mergeSplatsWithTransforms(chunks_with_transforms);
+            } catch (const std::exception& error) {
+                LOG_WARN("Failed to copy selected Gaussians: {}", error.what());
+                publishSceneOperationToast(error.what(), LFS_SOURCE_SITE_CURRENT());
+                return false;
+            }
             clipboard_source = merged.get();
         }
         if (!clipboard_source || clipboard_source->size() == 0)
@@ -6064,11 +9136,11 @@ namespace lfs::vis {
 
         {
             LOG_TIMER("SceneManager::copySelectedGaussians.copy_to_cpu");
-            gaussian_clipboard_ = cloneSplatDataToCpu(*clipboard_source);
+            clipboard_.push_back({.data = cloneSplatDataToCpu(*clipboard_source)});
         }
         clipboard_kind_ = ClipboardKind::Gaussians;
 
-        LOG_INFO("Copied {} Gaussians", gaussian_clipboard_->size());
+        LOG_INFO("Copied {} Gaussians", clipboard_.front().data->size());
         return true;
     }
 
@@ -6087,60 +9159,74 @@ namespace lfs::vis {
     }
 
     std::vector<std::string> SceneManager::pasteGaussians() {
-        if (!hasGaussianClipboard() || gaussian_clipboard_->size() == 0)
+        if (!hasGaussianClipboard())
             return {};
+
+        // Stage every payload before publishing anything to the scene.
+        const auto allocator = makeExternalSplatAllocator();
+        std::vector<std::unique_ptr<core::SplatData>> payloads;
+        payloads.reserve(clipboard_.size());
+        for (const auto& entry : clipboard_) {
+            auto data = cloneSplatDataToGpu(*entry.data);
+            if (allocator) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*data, allocator); !migrated) {
+                    LOG_ERROR("Failed to prepare pasted Gaussians for rendering: {}", migrated.error().format());
+                    return {};
+                }
+            }
+            payloads.push_back(std::move(data));
+        }
 
         const auto history_options = sceneGraphCaptureOptions(true, false);
         auto history_before = op::SceneGraphPatchEntry::captureState(*this, {}, history_options);
+        std::vector<std::string> names;
+        std::vector<core::NodeId> ids;
+        names.reserve(payloads.size());
+        ids.reserve(payloads.size());
 
-        const auto& src = *gaussian_clipboard_;
-        auto data = std::make_unique<lfs::core::SplatData>(
-            src.get_max_sh_degree(),
-            src.means_raw().gpu(), src.sh0_raw().gpu(),
-            src.shN_raw().is_valid() ? src.shN_raw().gpu() : lfs::core::Tensor{},
-            src.scaling_raw().gpu(), src.rotation_raw().gpu(), src.opacity_raw().gpu(),
-            src.get_scene_scale(),
-            lfs::core::SplatData::ShNLayout::Swizzled);
-        data->set_active_sh_degree(
-            src.get_active_sh_degree(),
-            src.shN_value_quantized() ? src.shN_value_bounds().gpu() : lfs::core::Tensor{});
-
-        const std::string name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
-        if (auto allocator = makeExternalSplatAllocator()) {
-            if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*data, allocator); !migrated) {
-                LOG_ERROR("Failed to prepare pasted Gaussians '{}' for rendering: {}",
-                          name,
-                          migrated.error().format());
-                return {};
-            }
-            scene_.setCombinedModelAllocator(std::move(allocator));
-        }
-        const size_t count = data->size();
-        core::NodeId pasted_id = core::NULL_NODE;
         {
             core::Scene::Transaction txn(scene_);
-            // The copied Gaussian indices refer to the pre-paste topology.
-            // Paste selects the new node below.
+            // The copied indices refer to the topology before insertion.
             scene_.clearSelection();
-            pasted_id = scene_.addSplat(name, std::move(data));
+            for (size_t i = 0; i < payloads.size(); ++i) {
+                auto name = makeUniqueCounterNodeName(scene_, "Selection", clipboard_counter_);
+                const auto id = scene_.addSplat(name, std::move(payloads[i]));
+                if (id == core::NULL_NODE) {
+                    LOG_WARN("Failed to paste Gaussians as '{}'", name);
+                    for (const auto& inserted : names)
+                        scene_.removeNode(inserted);
+                    return {};
+                }
+                if (clipboard_[i].transform != glm::mat4{1.0f})
+                    scene_.setNodeTransform(id, clipboard_[i].transform);
+                scene_.markPayloadDiverged(id);
+                ids.push_back(id);
+                names.push_back(std::move(name));
+            }
+
+            if (allocator)
+                scene_.setCombinedModelAllocator(allocator);
         }
-        if (pasted_id == core::NULL_NODE) {
-            LOG_WARN("Failed to paste Gaussians as '{}'", name);
-            return {};
-        }
-        scene_.markPayloadDiverged(pasted_id);
         selection_.invalidateNodeMask();
 
-        state::PLYAdded{
-            .name = name,
-            .uuid = scene_.getNodeUuid(pasted_id),
-            .node_gaussians = count,
-            .total_gaussians = scene_.getTotalGaussianCount(),
-            .is_visible = true,
-            .parent_name = "",
-            .is_group = false,
-            .node_type = 0}
-            .emit();
+        std::vector<core::Uuid> payload_uuids;
+        payload_uuids.reserve(ids.size());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const auto* node = scene_.getNodeById(ids[i]);
+            payload_uuids.push_back(node->uuid);
+            const auto count = node->gaussian_count.load(std::memory_order_acquire);
+            state::PLYAdded{
+                .name = names[i],
+                .uuid = node->uuid,
+                .node_gaussians = count,
+                .total_gaussians = scene_.getTotalGaussianCount(),
+                .is_visible = true,
+                .parent_name = "",
+                .is_group = false,
+                .node_type = 0}
+                .emit();
+            LOG_INFO("Pasted {} Gaussians as '{}'", count, names[i]);
+        }
 
         {
             std::lock_guard lock(state_mutex_);
@@ -6149,10 +9235,8 @@ namespace lfs::vis {
             }
         }
 
-        LOG_INFO("Pasted {} Gaussians as '{}'", count, name);
-        pushSceneGraphHistoryEntry(*this, "Paste", std::move(history_before), {name}, history_options,
-                                   {scene_.getNodeUuid(pasted_id)});
-        return {name};
+        pushSceneGraphHistoryEntry(*this, "Paste", std::move(history_before), names, history_options, payload_uuids);
+        return names;
     }
 
     bool SceneManager::executeMirror(const lfs::core::MirrorAxis axis) {
@@ -6179,10 +9263,12 @@ namespace lfs::vis {
                 auto* node = scene_.getNodeById(id);
                 if (!node || scene_.isNodeEffectivelyLocked(node->id))
                     continue;
-                if (node->type == core::NodeType::SPLAT && node->model)
-                    nodes.push_back(node);
-                else if (node->type == core::NodeType::CROPBOX || node->type == core::NodeType::ELLIPSOID ||
-                         node->type == core::NodeType::CROP_POLYGON)
+                if (node->type == core::NodeType::SPLAT && node->model) {
+                    const auto* parent = scene_.getNodeById(node->parent_id);
+                    if (!parent || parent->type != core::NodeType::PLY_SEQUENCE || scene_.isNodeEffectivelyVisible(id))
+                        nodes.push_back(node);
+                } else if (node->type == core::NodeType::CROPBOX || node->type == core::NodeType::ELLIPSOID ||
+                           node->type == core::NodeType::CROP_POLYGON)
                     pending.push_back(node->parent_id);
                 else
                     pending.insert(pending.end(), node->children.begin(), node->children.end());
@@ -6194,49 +9280,98 @@ namespace lfs::vis {
             return false;
         }
 
-        // Cache selection mask count to avoid redundant GPU->CPU syncs
-        const auto scene_mask = scene_.getSelectionMask();
-        const size_t selection_count =
-            (scene_mask && scene_mask->is_valid()) ? static_cast<size_t>(scene_mask->ne(0).sum_scalar()) : 0;
-        const bool use_selection = selection_count > 0 && nodes.size() == 1 &&
-                                   static_cast<size_t>(scene_mask->size(0)) == nodes[0]->model->size();
-
-        size_t total_count = 0;
-        auto history = std::make_unique<MirrorUndoEntry>(scene_);
-
-        for (auto* node : nodes) {
-            auto& model = *node->model;
-            auto mask = use_selection
-                            ? scene_mask
-                            : std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::ones(
-                                  {model.size()}, model.means().device(), lfs::core::DataType::UInt8));
-            if (model.has_deleted_mask() && model.deleted().numel() == static_cast<size_t>(model.size())) {
-                auto live_mask = mask->to(lfs::core::DataType::Bool)
-                                     .logical_and(model.deleted().logical_not().to(mask->device()));
-                mask = std::make_shared<lfs::core::Tensor>(std::move(live_mask));
+        for (const auto* node : nodes) {
+            if (node == temporalTrainingModelNode() ||
+                (node->model->temporal_time_range && !node->model->has_temporal_motion())) {
+                const std::string message = LOC("scene.temporal_operation_unavailable");
+                LOG_WARN("Mirror blocked for animated splat '{}': {}", node->name, message);
+                publishSceneOperationToast(message, LFS_SOURCE_SITE_CURRENT());
+                return false;
             }
-            const size_t count = static_cast<size_t>(mask->count_nonzero());
-            if (count == 0) {
-                continue;
-            }
-            total_count += count;
-
-            history->captureBefore(*node);
-            const auto center = lfs::core::compute_selection_center(model, *mask);
-            lfs::core::mirror_gaussians(model, *mask, axis, center);
-            scene_.markPayloadDiverged(node->id);
         }
 
-        if (total_count == 0) {
+        const bool has_selection = scene_.hasSelection();
+        struct Target {
+            core::SceneNode* node;
+            core::Tensor mask;
+        };
+        std::vector<Target> targets;
+        std::vector<core::NodeId> target_ids;
+        size_t total_count = 0;
+        bool edits_sequence_frame = false;
+        for (auto* node : nodes) {
+            auto& model = *node->model;
+            const auto device = model.means().device();
+            core::Tensor mask;
+            if (has_selection) {
+                const auto slice = scene_.selectionMaskSliceForNode(node->id);
+                if (!slice || slice->numel() != model.size())
+                    continue;
+                mask = slice->ne(0);
+                if (mask.device() != device)
+                    mask = mask.to(device);
+            } else {
+                mask = core::Tensor::ones({model.size()}, device, core::DataType::Bool);
+            }
+            if (model.has_deleted_mask() && model.deleted().numel() == model.size()) {
+                auto live = model.deleted().logical_not();
+                if (live.device() != device)
+                    live = live.to(device);
+                mask = mask.logical_and(live);
+            }
+
+            const auto count = mask.count_nonzero();
+            if (count == 0)
+                continue;
+            total_count += count;
+            targets.push_back({node, std::move(mask)});
+            target_ids.push_back(node->id);
+            const auto* parent = scene_.getNodeById(node->parent_id);
+            edits_sequence_frame |= parent && parent->type == core::NodeType::PLY_SEQUENCE;
+        }
+
+        if (targets.empty()) {
             LOG_WARN("Mirror: no live selected gaussians");
             return false;
         }
 
+        // A streamed frame may be evicted between undo and redo. Capture its
+        // payload through the same scoped history used by Apply Transform.
+        const op::SceneGraphCaptureOptions stream_history_options{
+            .mode = op::SceneGraphCaptureMode::FULL,
+            .include_selected_nodes = false,
+            .include_scene_context = false,
+            .scoped_topology = true,
+            .preserve_stream_frame_visibility = true,
+        };
+        std::unique_ptr<MirrorUndoEntry> history;
+        op::SceneGraphStateSnapshot before;
+        if (edits_sequence_frame) {
+            before = op::SceneGraphPatchEntry::captureStateByIds(*this, target_ids, stream_history_options);
+        } else {
+            history = std::make_unique<MirrorUndoEntry>(scene_);
+            for (const auto& target : targets)
+                history->captureBefore(*target.node);
+        }
+
+        for (const auto& [node, mask] : targets) {
+            auto& model = *node->model;
+            const auto center = core::compute_selection_center(model, mask);
+            core::mirror_gaussians(model, mask, axis, center);
+            scene_.markPayloadDiverged(node->id);
+        }
+
         scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
-        op::undoHistory().push(std::move(history));
+        if (edits_sequence_frame) {
+            auto after = op::SceneGraphPatchEntry::captureStateByIds(*this, target_ids, stream_history_options);
+            op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+                *this, "Mirror", std::move(before), std::move(after)));
+        } else {
+            op::undoHistory().push(std::move(history));
+        }
 
         static constexpr const char* AXIS_NAMES[] = {"X", "Y", "Z"};
-        LOG_INFO("Mirrored {} gaussians ({} nodes) along {} axis", total_count, nodes.size(),
+        LOG_INFO("Mirrored {} gaussians ({} nodes) along {} axis", total_count, targets.size(),
                  AXIS_NAMES[static_cast<int>(axis)]);
         return true;
     }
@@ -6272,17 +9407,7 @@ namespace lfs::vis {
                                 } else if (child.collision) {
                                     child_id = scene_.addCollision(child_name, child.collision, parent_id);
                                 } else if (child.type == core::NodeType::SPLAT && child.data) {
-                                    auto paste_data = std::make_unique<lfs::core::SplatData>(
-                                        child.data->get_max_sh_degree(),
-                                        child.data->means_raw().gpu(), child.data->sh0_raw().gpu(),
-                                        child.data->shN_raw().is_valid() ? child.data->shN_raw().gpu() : lfs::core::Tensor{},
-                                        child.data->scaling_raw().gpu(), child.data->rotation_raw().gpu(),
-                                        child.data->opacity_raw().gpu(), child.data->get_scene_scale(),
-                                        lfs::core::SplatData::ShNLayout::Swizzled);
-                                    paste_data->set_active_sh_degree(
-                                        child.data->get_active_sh_degree(),
-                                        child.data->shN_value_quantized() ? child.data->shN_value_bounds().gpu()
-                                                                          : lfs::core::Tensor{});
+                                    auto paste_data = cloneSplatDataToGpu(*child.data);
                                     child_id = scene_.addSplat(child_name, std::move(paste_data), parent_id);
                                 } else if (child.type == core::NodeType::MESH && child.mesh) {
                                     child_id = scene_.addMesh(child_name, cloneMeshData(*child.mesh), parent_id);
@@ -6325,17 +9450,7 @@ namespace lfs::vis {
                 pasted_id = scene_.addMesh(name, cloneMeshData(*entry.mesh));
             } else if (entry.data && entry.data->size() > 0) {
                 name = makeUniqueCounterNodeName(scene_, "Pasted", clipboard_counter_);
-                auto paste_data = std::make_unique<lfs::core::SplatData>(
-                    entry.data->get_max_sh_degree(),
-                    entry.data->means_raw().gpu(), entry.data->sh0_raw().gpu(),
-                    entry.data->shN_raw().is_valid() ? entry.data->shN_raw().gpu() : lfs::core::Tensor{},
-                    entry.data->scaling_raw().gpu(), entry.data->rotation_raw().gpu(), entry.data->opacity_raw().gpu(),
-                    entry.data->get_scene_scale(),
-                    lfs::core::SplatData::ShNLayout::Swizzled);
-                paste_data->set_active_sh_degree(
-                    entry.data->get_active_sh_degree(),
-                    entry.data->shN_value_quantized() ? entry.data->shN_value_bounds().gpu()
-                                                      : lfs::core::Tensor{});
+                auto paste_data = cloneSplatDataToGpu(*entry.data);
 
                 if (auto allocator = makeExternalSplatAllocator()) {
                     if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*paste_data, allocator);
@@ -6576,7 +9691,9 @@ namespace lfs::vis {
                 }
 
                 const size_t selected_count = plan.selection_mask.slice(0, offset, node_end).count_nonzero();
-                if (selected_count == node_size) {
+                // A fully erased sequence frame must retain its playback slot and UUID.
+                const auto* parent = scene_.getNodeById(node->parent_id);
+                if (selected_count == node_size && !(parent && parent->type == core::NodeType::PLY_SEQUENCE)) {
                     plan.removed_node_names.push_back(node->name);
                 } else if (selected_count > 0) {
                     plan.partial_slices.push_back(GaussianDeletionSlice{
@@ -6774,11 +9891,20 @@ namespace lfs::vis {
                     scene_.markPayloadDiverged(node->id);
                 }
 
+                const bool removes_cameras = std::ranges::any_of(removed_node_impacts, [&](const auto& removed) {
+                    return subtreeHasCamera(scene_, removed.first);
+                });
+                BatchNodeRemovalResult removal;
                 for (const auto& [id, impact] : removed_node_impacts) {
-                    if (const auto result = removeNodeImpl(id, false, HistoryMode::Skip, impact); !result) {
-                        rollback_partial_deletions();
-                        return result;
-                    }
+                    removal = removeNodeImpl(id, false, HistoryMode::Skip, impact);
+                    if (!removal)
+                        break;
+                }
+                if (removes_cameras)
+                    pruneMasksOfRemovedCameras();
+                if (!removal) {
+                    rollback_partial_deletions();
+                    return removal;
                 }
             }
         } catch (const std::exception& error) {
@@ -6847,8 +9973,57 @@ namespace lfs::vis {
         std::optional<op::SceneGraphStateSnapshot> graph_before;
         if (!plan->removed_node_names.empty()) {
             std::vector<core::Uuid> payload_uuids;
+            std::vector<core::Uuid> target_uuids;
             for (const auto& name : plan->removed_node_names) {
-                collectSubtreeUuids(scene_, scene_.getNodeIdByName(name), payload_uuids);
+                const core::NodeId id = scene_.getNodeIdByName(name);
+                if (id == core::NULL_NODE)
+                    continue;
+                if (scene_.isNodeEffectivelyLocked(id)) {
+                    return std::unexpected(std::format("Cannot delete '{}': node is locked", name));
+                }
+                const auto impact = classifyTrainingRemovalImpact(id);
+                if (const auto result = validateNodeRemoval(id, impact); !result) {
+                    return result;
+                }
+                if (const auto* node = scene_.getNodeById(id)) {
+                    target_uuids.push_back(node->uuid);
+                }
+                collectSubtreeUuids(scene_, id, payload_uuids);
+            }
+            if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+                const uint64_t expected_selection_gen = scene_.selectionGeneration();
+                auto expected_payload_uuids = payload_uuids;
+                std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+                if (gui->asyncTasks().deferSceneReplacement([this, target_uuids = std::move(target_uuids),
+                                                             expected_payload_uuids = std::move(expected_payload_uuids),
+                                                             expected_selection_gen] {
+                        if (scene_.selectionGeneration() != expected_selection_gen)
+                            return;
+                        auto live_plan = buildSelectedGaussianDeletionPlan();
+                        if (!live_plan || live_plan->removed_node_names.size() != target_uuids.size())
+                            return;
+                        std::vector<core::Uuid> live_uuids;
+                        live_uuids.reserve(live_plan->removed_node_names.size());
+                        std::vector<core::Uuid> live_payload_uuids;
+                        live_payload_uuids.reserve(expected_payload_uuids.size());
+                        for (const auto& name : live_plan->removed_node_names) {
+                            const core::NodeId id = scene_.getNodeIdByName(name);
+                            const auto* node = id != core::NULL_NODE ? scene_.getNodeById(id) : nullptr;
+                            if (!node)
+                                return;
+                            live_uuids.push_back(node->uuid);
+                            collectSubtreeUuids(scene_, id, live_payload_uuids);
+                        }
+                        if (live_uuids != target_uuids)
+                            return;
+                        std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                        if (live_payload_uuids != expected_payload_uuids)
+                            return;
+                        if (const auto result = deleteSelectedGaussiansWithHistory(); !result)
+                            LOG_ERROR("Deferred Gaussian deletion failed: {}", result.error());
+                    })) {
+                    return {};
+                }
             }
             history_options.payload_uuids = std::move(payload_uuids);
             graph_before = op::SceneGraphPatchEntry::captureState(*this, plan->removed_node_names, history_options);
@@ -6859,8 +10034,19 @@ namespace lfs::vis {
         entry->captureTopology();
         entry->captureSelection();
 
-        if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
-            return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, graph_before.has_value());
+            if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
+                return result;
+            }
         }
 
         if (graph_before && !plan->consolidated && plan->partial_slices.empty()) {

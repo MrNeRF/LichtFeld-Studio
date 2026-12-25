@@ -12,6 +12,7 @@
 #include "core/environment.hpp"
 #include "core/image_io.hpp"
 #include "core/splat_data.hpp"
+#include "core/temporal_motion.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
@@ -19,9 +20,12 @@
 #include "cuda_backend_test.hpp"
 #include "fast_raster_test_helpers.hpp"
 #include "gsplat_raster_test_helpers.hpp"
+#include "gsplat_view_render.hpp"
+#include "gut_camera_model_cuda.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "moving_splats_test_helpers.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
@@ -43,12 +47,22 @@
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <fstream>
+#include <glm/gtc/quaternion.hpp>
 #include <gtest/gtest.h>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <memory>
+#include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace tensor_hardening {
@@ -64,11 +78,39 @@ namespace {
         ctx.release();
     }
 
-    Camera make_camera(int w, int h) {
+    using TilePairs = std::vector<std::pair<uint32_t, int32_t>>;
+
+    // (tile, primitive id) of every intersection in output order.
+    TilePairs read_tile_pairs(const gsplat_lfs::IntersectTileResult& isect, const Tensor& tile_offsets) {
+        std::vector<int32_t> ids(isect.n_sort);
+        if (!ids.empty()) {
+            EXPECT_EQ(cudaMemcpy(ids.data(), isect.flatten_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+        }
+        const auto offsets_cpu = tile_offsets.cpu();
+        const int32_t* const offsets = offsets_cpu.ptr<int32_t>();
+        TilePairs pairs;
+        pairs.reserve(ids.size());
+        for (uint32_t tile = 0; tile + 1u < tile_offsets.numel(); ++tile) {
+            for (int32_t i = offsets[tile]; i < offsets[tile + 1u]; ++i) {
+                pairs.emplace_back(tile, ids.at(static_cast<size_t>(i)));
+            }
+        }
+        EXPECT_EQ(pairs.size(), ids.size());
+        return pairs;
+    }
+
+    TilePairs pairs_in_tiles(const TilePairs& pairs, const uint32_t begin, const uint32_t end) {
+        TilePairs selected;
+        std::copy_if(pairs.begin(), pairs.end(), std::back_inserter(selected),
+                     [&](const auto& pair) { return pair.first >= begin && pair.first < end; });
+        return selected;
+    }
+
+    Camera make_camera(int w, int h, float offset_x = 0.f) {
         // Qualify CameraModelType: gsplat Common.h also defines a global enum
         // of the same name (Cameras.cuh compat), which shadows lfs::core's.
         std::vector<float> R_data = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        std::vector<float> T_data = {0, 0, 3};
+        std::vector<float> T_data = {offset_x, 0, 3};
         auto R = Tensor::from_blob(R_data.data(), {3, 3}, Device::CPU, DataType::Float32).to(Device::GPU);
         auto T = Tensor::from_blob(T_data.data(), {3}, Device::CPU, DataType::Float32).to(Device::GPU);
         return Camera(
@@ -504,14 +546,14 @@ TEST_F(GsplatRasterizerTest, ShDegreeRampUpUsesAllocatedLayoutForForwardAndGradi
         }
     }
 
+    // Seen from the origin, a primitive's position is its view direction.
+    const auto camera = Tensor::eye(4, Device::GPU);
     const auto dirs_gpu = Tensor::from_vector(dirs, {count, 3u}, Device::GPU);
     const auto sh0_gpu = Tensor::from_vector(sh0, {count, 1u, 3u}, Device::GPU);
     const auto shn_gpu = Tensor::from_vector(swizzled, {swizzled.size()}, Device::GPU);
     const auto grads_gpu = Tensor::from_vector(color_grads, {count, 3u}, Device::GPU);
     auto colors_gpu = Tensor::empty({count, 3u}, Device::GPU, DataType::Float32);
-    gsplat_lfs::spherical_harmonics_swizzled_fwd(
-        active_degree, layout_degree, dirs_gpu.ptr<float>(), sh0_gpu.ptr<float>(),
-        shn_gpu.ptr<float>(), nullptr, count, colors_gpu.ptr<float>(), 3u);
+    gsplat_lfs::launch_spherical_harmonics_swizzled_fwd_kernel(active_degree, layout_degree, 3, dirs_gpu.ptr<float>(), camera.ptr<float>(), 1, count, sh0_gpu.ptr<float>(), shn_gpu.ptr<float>(), nullptr, nullptr, colors_gpu.ptr<float>());
 
     auto expected_color = std::vector<float>(count * 3u);
     for (uint32_t i = 0; i < count; ++i) {
@@ -540,10 +582,7 @@ TEST_F(GsplatRasterizerTest, ShDegreeRampUpUsesAllocatedLayoutForForwardAndGradi
     constexpr uint32_t active_coefficients = 4;
     auto coeff_grads_gpu = Tensor::zeros({count, active_coefficients, 3u}, Device::GPU);
     auto dir_grads_gpu = Tensor::zeros({count, 3u}, Device::GPU);
-    gsplat_lfs::spherical_harmonics_swizzled_bwd(
-        active_coefficients, active_degree, layout_degree, dirs_gpu.ptr<float>(),
-        sh0_gpu.ptr<float>(), shn_gpu.ptr<float>(), nullptr, grads_gpu.ptr<float>(),
-        count, true, coeff_grads_gpu.ptr<float>(), dir_grads_gpu.ptr<float>(), 3u);
+    gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(active_degree, layout_degree, 3, dirs_gpu.ptr<float>(), camera.ptr<float>(), 1, count, sh0_gpu.ptr<float>(), shn_gpu.ptr<float>(), nullptr, grads_gpu.ptr<float>(), active_coefficients, true, coeff_grads_gpu.ptr<float>(), dir_grads_gpu.ptr<float>());
 
     auto actual_coeff_grads = coeff_grads_gpu.cpu();
     auto actual_dir_grads = dir_grads_gpu.cpu();
@@ -778,7 +817,6 @@ TEST_F(GsplatRasterizerQuantTest, GutForwardBackwardWithDefaultQuantAndShDegree)
     });
 
     // Arena cleanup
-    ctx.isect_ids_ptr = nullptr;
     ctx.flatten_ids_ptr = nullptr;
     GlobalArenaManager::instance().get_arena().end_frame(ctx.frame_id, ctx.stream);
 
@@ -918,8 +956,8 @@ TEST_F(GsplatRasterizerEdgeScores, GutAndFastGsHavePositiveScoreCorrelation) {
     auto fast_context = std::move(fast_result->second);
     auto fast_scores = Tensor::zeros({count}, Device::GPU);
     FastGSFusedExtraGradients fused;
-    fused.edge_weight_map = edge_map.ptr<float>();
-    fused.edge_score_out = fast_scores.ptr<float>();
+    fused.edge_weight_map = edge_map;
+    fused.edge_scores = fast_scores;
     fast_rasterize_backward(
         fast_context, Tensor::ones_like(fast_output.image), *fast_model, fast_optimizer,
         Tensor{}, Tensor{}, DensificationType::None, 0, fused);
@@ -970,9 +1008,9 @@ namespace {
         }
         const auto rows = static_cast<size_t>(n);
         return std::make_unique<SplatData>(
-            0, Tensor::from_vector(means, {rows, 3}, Device::CUDA), Tensor::from_vector(sh0, {rows, 1, 3}, Device::CUDA),
-            Tensor::zeros({rows, 0, 3}, Device::CUDA), Tensor::from_vector(scaling, {rows, 3}, Device::CUDA),
-            Tensor::from_vector(rotation, {rows, 4}, Device::CUDA), Tensor::from_vector(opacity, {rows}, Device::CUDA), 1.0f);
+            0, Tensor::from_vector(means, {rows, 3}, Device::GPU), Tensor::from_vector(sh0, {rows, 1, 3}, Device::GPU),
+            Tensor::zeros({rows, 0, 3}, Device::GPU), Tensor::from_vector(scaling, {rows, 3}, Device::GPU),
+            Tensor::from_vector(rotation, {rows, 4}, Device::GPU), Tensor::from_vector(opacity, {rows}, Device::GPU), 1.0f);
     }
 
     double mean_abs_diff(const Tensor& a, const Tensor& b) {
@@ -996,11 +1034,11 @@ namespace {
     // A single splat; scales and quaternion as given, opacity logit 0.
     SplatData make_single_splat(const std::array<float, 3>& mean, const std::array<float, 3>& log_scales,
                                 const std::array<float, 4>& quat) {
-        return SplatData(0, Tensor::from_vector({mean[0], mean[1], mean[2]}, {1, 3}, Device::CUDA),
-                         Tensor::full({1, 1, 3}, .5f, Device::CUDA), Tensor::zeros({1, 0, 3}, Device::CUDA),
-                         Tensor::from_vector({log_scales[0], log_scales[1], log_scales[2]}, {1, 3}, Device::CUDA),
-                         Tensor::from_vector({quat[0], quat[1], quat[2], quat[3]}, {1, 4}, Device::CUDA),
-                         Tensor::from_vector({0.f}, {1}, Device::CUDA), 1.f);
+        return SplatData(0, Tensor::from_vector({mean[0], mean[1], mean[2]}, {1, 3}, Device::GPU),
+                         Tensor::full({1, 1, 3}, .5f, Device::GPU), Tensor::zeros({1, 0, 3}, Device::GPU),
+                         Tensor::from_vector({log_scales[0], log_scales[1], log_scales[2]}, {1, 3}, Device::GPU),
+                         Tensor::from_vector({quat[0], quat[1], quat[2], quat[3]}, {1, 4}, Device::GPU),
+                         Tensor::from_vector({0.f}, {1}, Device::GPU), 1.f);
     }
 } // namespace
 
@@ -1009,7 +1047,7 @@ namespace {
 // clearly closer to FastGS's filtered image than GUT ignoring the setting, most of all for sub-pixel splats.
 TEST_F(GsplatRasterizerTest, GutMipFilterMatchesFastGsMipFilter) {
     auto camera = make_camera(96, 64);
-    auto bg = Tensor::zeros({3}, Device::CUDA);
+    auto bg = Tensor::zeros({3}, Device::GPU);
     auto compare = [&](SplatData& model) {
         auto render = [&](const bool gut, const bool mip_filter) {
             auto output = gut ? gsplat_rasterize(camera, model, bg, 1.0f, mip_filter, GsplatRenderMode::RGB, true)
@@ -1042,7 +1080,7 @@ TEST_F(GsplatRasterizerTest, GutMipFilterMatchesFastGsMipFilter) {
 // (a sampled Gaussian of variance v swings about 4 exp(-2 pi^2 v), 6 % at v = 0.35^2 + 0.1 px^2) and the sums match.
 TEST_F(GsplatRasterizerTest, GutMipFilterKeepsSubPixelSplatSumAcrossOffsets) {
     auto camera = make_camera(16, 16); // f = 500, principal point (8, 8), splat depth 3
-    auto bg = Tensor::zeros({3}, Device::CUDA);
+    auto bg = Tensor::zeros({3}, Device::GPU);
     const float log_scale = std::log(0.35f * 3.f / 500.f); // sigma 0.35 px
     std::vector<double> plain, filtered, fast;
     for (int k = 0; k < 8; ++k) {
@@ -1076,7 +1114,7 @@ TEST_F(GsplatRasterizerTest, GutMipFilterGradientsMatchFiniteDifferences) {
     auto camera = make_camera(w, h); // f = 500
     const std::array<float, 3> log_scales = {-5.5f, -6.2f, -4.8f};
     auto splat = make_single_splat({.02f, -.015f, .3f}, log_scales, {1.f, .08f, -.05f, .3f});
-    auto bg = Tensor::zeros({3}, Device::CUDA);
+    auto bg = Tensor::zeros({3}, Device::GPU);
 
     // Pixels near the 1/255 alpha cut get no weight: a step of the mean moves the cut across pixels, and the steps
     // in the rendered sum would swamp the central differences. Weighted pixels keep alpha above 8/255.
@@ -1087,7 +1125,7 @@ TEST_F(GsplatRasterizerTest, GutMipFilterGradientsMatchFiniteDifferences) {
                          ? std::sin(0.37f * static_cast<float>(i % w) + 0.23f * static_cast<float>(i / w % h) +
                                     static_cast<float>(i / (w * h)))
                          : 0.f;
-    const auto grad_image = Tensor::from_vector(weights, {3, h, w}, Device::CUDA);
+    const auto grad_image = Tensor::from_vector(weights, {3, h, w}, Device::GPU);
     auto objective = [&]() {
         const auto image = gsplat_rasterize(camera, splat, bg, 1.f, true, GsplatRenderMode::RGB, true).image.cpu();
         double sum = 0.0;
@@ -1186,21 +1224,16 @@ TEST(GsplatIntersectionCount, RejectsNegativeCount) {
     }
 }
 
-TEST(GsplatIntersectionCount, RoundedCapacityCannotOverflowSignedSortCount) {
-    const size_t limit = static_cast<size_t>(gsplat_lfs::kMaxIntersectionCount);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(0, limit), 0u);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(1024, limit), 1024u);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(limit, limit), limit);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(limit + 1, limit), limit);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(limit + 65536, limit), limit);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(limit + 65536, 1024), 1024u);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(512, 1024), 512u);
-    EXPECT_EQ(gsplat_lfs::intersection_sort_capacity(limit + 65536, limit + 65536), limit);
-}
-
 class GsplatRasterizerTestPositive : public lfs::test::GsplatBackendTest {};
 
 TEST_F(GsplatRasterizerTestPositive, AggregateIntersectionsRenderOnColdAndWarmCache) {
+    struct BinSizeGuard {
+        std::optional<std::string> prior = lfs::core::environment::value("LFS_GSPLAT_BIN_SIZE");
+        ~BinSizeGuard() { (void)lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", prior.value_or("")); }
+    } bin_size_guard;
+    // Pin 16px tiles so this fixture exercises the 256x256-tile #2185 partitioner
+    // rather than auto-coarsening to 64px macro-bins.
+    ASSERT_TRUE(lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", "16"));
 
     // Preserve #2185's 32769-splat / 256x256-tile fixture and exact pair count.
     // Project coincident splats across the full grid, then exercise the production
@@ -1422,7 +1455,6 @@ void run_gut_from_world_parity(Camera& camera, const char* dump_env, const char*
         EXPECT_EQ(splat->_max_screen_share.max().item<float>(), 0.f);
         image_out = output.image.clone();
         alpha_out = output.alpha.clone();
-        ctx.isect_ids_ptr = nullptr;
         ctx.flatten_ids_ptr = nullptr;
     };
 
@@ -1555,6 +1587,13 @@ TEST_F(GsplatRasterizerTest, GutFromWorldThinPrismGradParity) {
 TEST_F(GsplatRasterizerTest, AggregateOverflowTrainingStep) {
     if (!std::getenv("GUT_LARGE_FRAME"))
         GTEST_SKIP();
+    struct RestoreBin {
+        std::optional<std::string> prior = lfs::core::environment::value("LFS_GSPLAT_BIN_SIZE");
+        ~RestoreBin() {
+            (void)lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", prior.value_or(""));
+        }
+    } restore_bin;
+    ASSERT_TRUE(lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", "16"));
     constexpr size_t n = 2600000;
     auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
     auto T = Tensor::zeros({3}, Device::GPU);
@@ -1613,38 +1652,23 @@ TEST_F(GsplatRasterizerTest, TileRangesPreserveCountsAndStableDepthOrder) {
     auto counts = Tensor::empty({n}, Device::GPU, DataType::Int32);
     auto offsets = Tensor::empty({tw * th + 1}, Device::GPU, DataType::Int32);
     auto intersect = [&](gsplat_lfs::TileRange range) {
-        return gsplat_lfs::intersect_tile(workspace, m.ptr<float>(), r.ptr<int32_t>(), d.ptr<float>(),
-                                          nullptr, nullptr, 1, n, 16, tw, th, true, counts.ptr<int32_t>(), nullptr,
-                                          offsets.ptr<int32_t>(), range);
+        return gsplat_lfs::intersect_tile(workspace, m.ptr<float>(), r.ptr<int32_t>(), d.ptr<float>(), n, 16, tw, th,
+                                          counts.ptr<int32_t>(), offsets.ptr<int32_t>(), nullptr, range);
     };
     const auto full = intersect({});
     ASSERT_GT(full.n_sort, 0);
-    std::vector<int64_t> keys(full.n_isects);
-    std::vector<int32_t> ids(full.n_isects), totals(n, 0), expected_counts(n);
-    ASSERT_EQ(cudaMemcpy(keys.data(), full.isect_ids, keys.size() * sizeof(int64_t), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(ids.data(), full.flatten_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+    const auto full_pairs = read_tile_pairs(full, offsets);
+    EXPECT_TRUE(std::is_sorted(full_pairs.begin(), full_pairs.end())) << "equal depths must keep the primitive order";
+    std::vector<int32_t> totals(n, 0), expected_counts(n);
     ASSERT_EQ(cudaMemcpy(expected_counts.data(), counts.ptr<int32_t>(), n * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
     int64_t sum = 0;
     // Includes partial rows, empty tiles, one-tile ranges and the last tile.
     for (uint32_t begin = 0; begin < tw * th;) {
         const uint32_t end = std::min(tw * th, begin + 1 + begin % 6);
         const auto batch = intersect({begin, end});
-        std::vector<int64_t> batch_keys(batch.n_isects);
-        std::vector<int32_t> batch_ids(batch.n_isects), batch_counts(n);
-        ASSERT_EQ(cudaMemcpy(batch_keys.data(), batch.isect_ids, batch_keys.size() * sizeof(int64_t), cudaMemcpyDeviceToHost), cudaSuccess);
-        ASSERT_EQ(cudaMemcpy(batch_ids.data(), batch.flatten_ids, batch_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+        EXPECT_EQ(read_tile_pairs(batch, offsets), pairs_in_tiles(full_pairs, begin, end));
+        std::vector<int32_t> batch_counts(n);
         ASSERT_EQ(cudaMemcpy(batch_counts.data(), counts.ptr<int32_t>(), n * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
-        std::vector<int64_t> wanted_keys;
-        std::vector<int32_t> wanted_ids;
-        for (size_t j = 0; j < keys.size(); ++j) {
-            const auto tile = uint32_t(uint64_t(keys[j]) >> 32);
-            if (tile >= begin && tile < end) {
-                wanted_keys.push_back(keys[j]);
-                wanted_ids.push_back(ids[j]);
-            }
-        }
-        EXPECT_EQ(batch_keys, wanted_keys);
-        EXPECT_EQ(batch_ids, wanted_ids);
         for (size_t j = 0; j < n; ++j)
             totals[j] += batch_counts[j];
         sum += batch.n_isects;
@@ -1764,6 +1788,139 @@ TEST_F(FastGSInference, PreservesTrainingStateAndScaleRefinement) {
     ASSERT_TRUE(training.has_value());
     training->second.release_forward_context();
     EXPECT_GT(model->_max_screen_share.max().item<float>(), 0.01f);
+}
+
+TEST_F(GsplatRasterizerTest, TemporalDurationGradientMatchesRenderedLoss) {
+    const auto* temporal = training_ops(default_gpu_backend()).temporal;
+    if (!temporal)
+        GTEST_SKIP() << "This backend does not move splats over time.";
+    constexpr int n = 1;
+    auto camera = make_camera(96, 64);
+    auto model = make_single_splat({0.f, 0.f, 0.f}, {-4.f, -4.f, -4.f}, {1.f, 0.f, 0.f, 0.f});
+    auto bg = Tensor::zeros({3}, Device::GPU);
+    AdamConfig config;
+    config.initial_capacity = n;
+    const auto evaluate = [&](double log_duration, double* derivative) {
+        std::vector<TemporalMotion> rows(n);
+        for (auto& row : rows)
+            row.log_duration = log_duration;
+        MovingSplats moving(*temporal, model, rows, 0.8);
+        auto result = gsplat_rasterize_forward(camera, moving.posed(), bg, 0, 0, 0, 0, 1.f, false,
+                                               GsplatRenderMode::RGB, true);
+        EXPECT_TRUE(result.has_value());
+        if (!result)
+            return 0.0;
+        double loss = 0;
+        for (const float value : result->first.image.cpu().to_vector())
+            loss += value;
+        if (derivative) {
+            AdamOptimizer optimizer(moving.posed(), config);
+            optimizer.allocate_gradients(n);
+            gsplat_rasterize_backward(result->second, Tensor::ones_like(result->first.image), Tensor{},
+                                      moving.posed(), optimizer);
+            moving.accumulate(optimizer);
+            for (const auto& row : moving.motion_gradient())
+                *derivative += row.log_duration;
+        } else {
+            release_ctx_arena(result->second);
+        }
+        return loss;
+    };
+    constexpr double epsilon = 0.002;
+    double analytic = 0;
+    evaluate(0, &analytic);
+    const double numeric = (evaluate(epsilon, nullptr) - evaluate(-epsilon, nullptr)) / (2 * epsilon);
+    EXPECT_GT(numeric, 0.01);
+    EXPECT_NEAR(analytic, numeric, 0.02 * std::abs(numeric));
+}
+
+TEST_F(GsplatRasterizerTest, TemporalMotionAndGeometryGradientsAccumulateAcrossViews) {
+    const auto* temporal = training_ops(default_gpu_backend()).temporal;
+    if (!temporal)
+        GTEST_SKIP() << "This backend does not move splats over time.";
+    constexpr int w = 96, h = 64, n = 2;
+    auto first = make_camera(w, h);
+    auto second = make_camera(w, h, -.01f);
+    auto bg = Tensor::zeros({3}, Device::GPU);
+    // Sample the interior of each projection so the finite differences do not cross an alpha cutoff.
+    constexpr size_t left = 33 * w + 39, right = 36 * w + 61;
+    std::vector<float> weights(3 * w * h);
+    weights[left] = weights[right] = 0.5f;
+    const auto pixel_grad = Tensor::from_vector(weights, {3, h, w}, Device::GPU);
+
+    // In order: first mean x, second raw quaternion z, first linear velocity x, second angular velocity z.
+    using Parameters = std::array<float, 4>;
+    const auto evaluate = [&](const Parameters& offset, Parameters* derivative) {
+        SplatData model(0, Tensor::from_vector({-.07f + offset[0], 0.f, 0.f, .07f, 0.f, 0.f}, {n, 3}, Device::GPU),
+                        Tensor::full({n, 1, 3}, .5f, Device::GPU), Tensor::zeros({n, 0, 3}, Device::GPU),
+                        Tensor::from_vector({-3.5f, -4.2f, -4.f, -3.4f, -4.4f, -4.f}, {n, 3}, Device::GPU),
+                        Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, .1f + offset[1]}, {n, 4}, Device::GPU),
+                        Tensor::zeros({n}, Device::GPU), 1.f);
+        std::array<TemporalMotion, n> rows{};
+        rows[0].base.linear.x = .012 + offset[2];
+        rows[1].anchor.x = .07;
+        rows[1].base.angular.z = .35 + offset[3];
+        MovingSplats moving(*temporal, model, rows, .8);
+        AdamConfig config;
+        config.initial_capacity = n;
+        AdamOptimizer opt(moving.posed(), config);
+        if (derivative) {
+            opt.allocate_gradients(n);
+            moving.posed()._densification_info = Tensor::zeros({2, n}, Device::GPU);
+        }
+        double loss = 0;
+        std::vector<float> previous(3 * n);
+        std::array<double, n> norm_sum{};
+        for (auto* camera : {&first, &second}) {
+            auto result = gsplat_rasterize_forward(*camera, moving.posed(), bg, 0, 0, 0, 0, 1.f, false,
+                                                   GsplatRenderMode::RGB, true);
+            EXPECT_TRUE(result.has_value());
+            if (!result)
+                return 0.0;
+            const auto image = result->first.image.cpu().to_vector();
+            loss += .5 * (image[left] + image[right]);
+            if (!derivative) {
+                release_ctx_arena(result->second);
+                continue;
+            }
+            opt.zero_grad(1);
+            gsplat_rasterize_backward(result->second, pixel_grad, Tensor{}, moving.posed(), opt);
+            moving.accumulate(opt);
+            const auto means = moving.means_gradient();
+            const auto density = moving.posed()._densification_info.cpu().to_vector();
+            for (int row = 0; row < n; ++row) {
+                // The rigid pose preserves the norm of each view's mean gradient.
+                double squared = 0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    const float delta = means[row * 3 + axis] - previous[row * 3 + axis];
+                    squared += delta * delta;
+                }
+                EXPECT_GT(squared, 1e-8);
+                norm_sum[row] += std::sqrt(squared);
+                EXPECT_NEAR(density[row], norm_sum[row], 1e-5 * norm_sum[row]);
+            }
+            previous = means;
+        }
+        if (derivative) {
+            const auto motion = moving.motion_gradient();
+            *derivative = {previous[0], moving.rotations_gradient()[7], static_cast<float>(motion[0].base.linear.x),
+                           static_cast<float>(motion[1].base.angular.z)};
+        }
+        return loss;
+    };
+    Parameters analytic{};
+    evaluate({}, &analytic);
+    constexpr Parameters epsilon{.0001f, .001f, .0001f, .001f};
+    for (size_t i = 0; i < analytic.size(); ++i) {
+        SCOPED_TRACE(i);
+        Parameters offset{};
+        offset[i] = epsilon[i];
+        const double plus = evaluate(offset, nullptr);
+        offset[i] = -epsilon[i];
+        const double numeric = (plus - evaluate(offset, nullptr)) / (2 * epsilon[i]);
+        EXPECT_GT(std::abs(numeric), .001);
+        EXPECT_NEAR(analytic[i], numeric, .02 * std::abs(numeric));
+    }
 }
 
 // Regression for issue #2189. Run with and without the existing pair-budget
@@ -2556,12 +2713,15 @@ TEST_F(DepthAnchorSetupTest, FingerprintTracksObservedGeometry) {
 }
 
 TEST_F(DepthAnchorSetupTest, FingerprintTracksSeedGeometryAndPreservesDeviceParity) {
+    // The original v3 fingerprint with no cameras equals the persisted seed prefix.
+    // Preserve its exact value when changing the sidecar schema in the future.
+    EXPECT_EQ(computeAnchorSeedFingerprint(means), 0xc215545aa50c5be4ULL);
     const auto path = directory / "view.png";
     std::ofstream(path) << "depth";
     const auto cam = camera(path);
     const auto original = computeAnchorFingerprint(means, {cam});
     EXPECT_EQ(computeAnchorFingerprint(means.cpu(), {cam}), original);
-    const auto changed = Tensor::from_vector({0.f, 0.f, 4.f}, {1, 3}, Device::CUDA);
+    const auto changed = Tensor::from_vector({0.f, 0.f, 4.f}, {1, 3}, Device::GPU);
     const auto sidecar = depthAnchorSidecarPath({cam});
     ASSERT_TRUE(writeDepthAnchorSidecar(sidecar, {}, original));
     EXPECT_NE(computeAnchorFingerprint(changed, {cam}), original);
@@ -2936,6 +3096,8 @@ TEST_F(GsplatRasterizerQuantTest, ShBackwardWithoutDirectionGradNeedsNoCoefficie
     auto model = make_sh_storage_fixture(n, 3);
     ASSERT_TRUE(sh_value::apply_shN_value_quant(model));
     auto reference = decoded_sh_reference(model);
+    // Seen from the origin, a primitive's position is its view direction.
+    const auto camera = Tensor::eye(4, Device::GPU);
     auto dirs = Tensor::full({n, 3}, 0.3f, Device::GPU);
     auto v_colors = Tensor::full({n, 3}, 0.7f, Device::GPU);
     for (uint32_t degree = 0; degree <= 3; ++degree) {
@@ -2946,20 +3108,60 @@ TEST_F(GsplatRasterizerQuantTest, ShBackwardWithoutDirectionGradNeedsNoCoefficie
         auto actual_dirs = Tensor::zeros_like(expected_dirs);
         // The SH kernels run on the legacy stream; order them against the tensor stream.
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        gsplat_lfs::spherical_harmonics_swizzled_bwd(
-            16, degree, 3, dirs.ptr<float>(), reference.sh0().ptr<float>(), reference.shN().ptr<float>(),
-            nullptr, v_colors.ptr<float>(), n, true, expected.ptr<float>(), expected_dirs.ptr<float>());
-        gsplat_lfs::spherical_harmonics_swizzled_bwd(
-            16, degree, 3, dirs.ptr<float>(), model.sh0().ptr<float>(),
-            reinterpret_cast<const float*>(model.shN().data_ptr()), nullptr, v_colors.ptr<float>(), n,
-            true, actual.ptr<float>(), actual_dirs.ptr<float>(), 3, nullptr, model.shN_value_bounds().ptr<float>());
-        gsplat_lfs::spherical_harmonics_swizzled_bwd(
-            16, degree, 3, dirs.ptr<float>(), nullptr, nullptr, nullptr, v_colors.ptr<float>(), n,
-            false, without_values.ptr<float>(), nullptr);
+        gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(degree, 3, 3, dirs.ptr<float>(), camera.ptr<float>(), 1, n, reference.sh0().ptr<float>(), reference.shN().ptr<float>(), nullptr, v_colors.ptr<float>(), 16, true, expected.ptr<float>(), expected_dirs.ptr<float>());
+        gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(degree, 3, 3, dirs.ptr<float>(), camera.ptr<float>(), 1, n, model.sh0().ptr<float>(), reinterpret_cast<const float*>(model.shN().data_ptr()), nullptr, v_colors.ptr<float>(), 16, true, actual.ptr<float>(), actual_dirs.ptr<float>(), nullptr, model.shN_value_bounds().ptr<float>());
+        gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(degree, 3, 3, dirs.ptr<float>(), camera.ptr<float>(), 1, n, nullptr, nullptr, nullptr, v_colors.ptr<float>(), 16, false, without_values.ptr<float>(), nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(gut_tensor_bytes(actual), gut_tensor_bytes(expected));
         EXPECT_EQ(gut_tensor_bytes(without_values), gut_tensor_bytes(expected));
         EXPECT_LT(max_abs_diff_tensors(actual_dirs, expected_dirs), 1e-6f);
+    }
+}
+
+// The training backward adds SH gradients straight into the optimizer's sh0
+// and swizzled shN gradients; it must match the canonical [N, K, 3] output.
+TEST_F(GsplatRasterizerQuantTest, ShBackwardAddsIntoSwizzledGradients) {
+    GutQuantGuard guard;
+    constexpr size_t n = 257;
+    constexpr float kPrior = 0.25f;
+    auto model = make_sh_storage_fixture(n, 3);
+    ASSERT_TRUE(sh_value::apply_shN_value_quant(model));
+    const auto reference = decoded_sh_reference(model);
+    // Seen from the origin, a primitive's position is its view direction.
+    const auto camera = Tensor::eye(4, Device::GPU);
+    auto dirs = Tensor::full({n, 3}, 0.3f, Device::GPU);
+    auto v_colors = Tensor::full({n, 3}, 0.7f, Device::GPU);
+    for (uint32_t degree = 0; degree <= 3; ++degree) {
+        SCOPED_TRACE(degree);
+        auto canonical = Tensor::zeros({n, 16, 3}, Device::GPU);
+        // The SH kernels run on the legacy stream; order them against the tensor stream.
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(degree, 3, 3, dirs.ptr<float>(), camera.ptr<float>(), 1, n, reference.sh0().ptr<float>(), reference.shN().ptr<float>(), nullptr, v_colors.ptr<float>(), 16, false, canonical.ptr<float>(), nullptr);
+
+        auto sh0_grad = Tensor::full({n, 1, 3}, kPrior, Device::GPU);
+        auto shN_grad = Tensor::full({sh_swizzled_float_count(n, kShMaxCoeffsRest)}, kPrior, Device::GPU);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const gsplat_lfs::ShGradientTarget target{
+            .sh0 = sh0_grad.ptr<float>(),
+            .shN = shN_grad.ptr<float>(),
+            .shN_slots = sh_float4_slots_for_rest(kShMaxCoeffsRest),
+        };
+        gsplat_lfs::launch_spherical_harmonics_swizzled_bwd_kernel(degree, 3, 3, dirs.ptr<float>(), camera.ptr<float>(), 1, n, model.sh0().ptr<float>(), reinterpret_cast<const float*>(model.shN().data_ptr()), nullptr, v_colors.ptr<float>(), 16, false, nullptr, nullptr, nullptr, model.shN_value_bounds().ptr<float>(), target.sh0, target.shN, target.shN_slots);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto expected = canonical.cpu().to_vector();
+        const auto sh0 = sh0_grad.cpu().to_vector();
+        const auto shN = shN_grad.cpu().to_vector();
+        for (uint32_t i = 0; i < n; ++i) {
+            for (uint32_t c = 0; c < 3; ++c) {
+                ASSERT_FLOAT_EQ(sh0[i * 3 + c], kPrior + expected[i * 48 + c]);
+                for (uint32_t k = 1; k < 16; ++k) {
+                    const uint32_t offset = (k - 1) * 3 + c;
+                    const size_t at = size_t{sh_swizzled_index(i, offset / 4)} * 4 + offset % 4;
+                    ASSERT_FLOAT_EQ(shN[at], kPrior + expected[i * 48 + k * 3 + c]) << "i=" << i << " k=" << k;
+                }
+            }
+        }
     }
 }
 
@@ -3030,4 +3232,3021 @@ TEST_F(RasterizerBackgroundImage, RejectsBackgroundOfAnotherSize) {
         ASSERT_TRUE(ok.has_value()) << ok.error();
         release_ctx_arena(ok->second);
     }
+}
+
+TEST_F(GsplatRasterizerTest, NonMipGutDoesNotCullSubpixelGaussianWithOpacity) {
+    constexpr int width = 32;
+    constexpr int height = 32;
+    auto camera = make_camera(width, height);
+    auto model = make_visible_splat(1);
+    // Land dead-center on pixel (16, 16) at pixel coordinate (16.5, 16.5) with z = 3, fx = 500.
+    const float px_world = (16.5f - 16.0f) * 3.0f / 500.0f;
+    model->means_raw().copy_from(Tensor::from_vector({px_world, px_world, 0.0f}, {1, 3}, Device::GPU));
+    // Sub-pixel scale: 500 * 8e-5 / 3 = 0.0133 px -> mip compensation ~ 6e-4, so
+    // opacity(0.5) * compensation (~3e-4) < 1/255 would falsely cull if applied when mip_filter=false.
+    model->scaling_raw().fill_(std::log(8.0e-5f));
+    model->opacity_raw().fill_(0.0f); // sigmoid(0) = 0.5
+    auto background = Tensor::zeros({3}, Device::GPU);
+
+    auto result = gsplat_rasterize_forward(
+        camera, *model, background, 0, 0, 0, 0, 1.0f, /*mip_filter=*/false,
+        GsplatRenderMode::RGB, /*use_gut=*/true);
+    ASSERT_TRUE(result.has_value()) << result.error();
+    const auto alpha_cpu = result->first.alpha.cpu().to_vector();
+    release_ctx_arena(result->second);
+    EXPECT_NEAR(alpha_cpu[16 * width + 16], 0.5f, 0.05f);
+}
+
+TEST_F(GsplatRasterizerTest, SurfaceDepthInclinedPlaneMatchesAnalyticAndParity) {
+    constexpr size_t w = 64, h = 48;
+    const float fx = 80.0f, fy = 80.0f, cx = w * 0.5f, cy = h * 0.5f;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+    auto T = Tensor::zeros({3}, Device::GPU);
+    Camera camera(R, T, fx, fy, cx, cy, Tensor::zeros({3}, Device::CPU), Tensor::zeros({2}, Device::CPU),
+                  lfs::core::CameraModelType::PINHOLE, "inclined_plane", "", {}, w, h, 0);
+
+    // 60-degree tilted flat Gaussian (local Z rotated around Y by 60 deg):
+    // n = (sin 60, 0, cos 60), s_t = exp(-1.1) ~= 0.333m at z = 3.0m -> rho ~= 0.32 < 0.5 (no limiter clamp).
+    const float angle = 60.0f * 3.14159265f / 180.0f;
+    const float half = 0.5f * angle;
+    const float nx = std::sin(angle), nz = std::cos(angle);
+    auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::GPU);
+    auto rotation = Tensor::from_vector({std::cos(half), 0.0f, std::sin(half), 0.0f}, {1, 4}, Device::GPU);
+    auto scales = Tensor::from_vector({-1.1f, -1.1f, -5.0f}, {1, 3}, Device::GPU);
+    SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                    Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                    Tensor::full({1}, 2.0f, Device::GPU), 1.0f);
+    auto bg = Tensor::full({3}, 0.2f, Device::GPU);
+
+    auto gut_surf = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+    const auto gut_d = gut_surf.depth.cpu().to_vector();
+    const auto gut_a = gut_surf.alpha.cpu().to_vector();
+    auto gut_center = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, false);
+    const auto gut_cd = gut_center.depth.cpu().to_vector();
+    auto fast_surf = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, {.surface_depth = true});
+    const auto fast_d = fast_surf.depth.cpu().to_vector();
+    const auto fast_a = fast_surf.alpha.cpu().to_vector();
+    auto fast_center = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f);
+    const auto fast_cd = fast_center.depth.cpu().to_vector();
+
+    int covered = 0;
+    float max_plane_swing = 0.0f;
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const size_t i = y * w + x;
+            if (gut_a[i] <= 0.25f || fast_a[i] <= 0.25f)
+                continue;
+            ++covered;
+            const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
+            const float z_plane = (3.0f * nz) / (nx * rx + nz);
+            const float z_gut = gut_d[i] / gut_a[i];
+            const float z_fast = fast_d[i] / fast_a[i];
+            const float z_gut_c = gut_cd[i] / gut_a[i];
+            const float z_fast_c = fast_cd[i] / fast_a[i];
+            max_plane_swing = std::max(max_plane_swing, std::abs(z_plane - 3.0f));
+            EXPECT_NEAR(z_gut, z_plane, 0.01f) << "GUT surface depth at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_fast, z_plane, 0.015f) << "FastGS surface depth at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_gut, z_fast, 0.015f) << "GUT vs FastGS parity at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_gut_c, 3.0f, 1e-4f);
+            EXPECT_NEAR(z_fast_c, 3.0f, 1e-4f);
+        }
+    }
+    EXPECT_GT(covered, 50);
+    EXPECT_GT(max_plane_swing, 0.25f) << "inclined plane must span meaningful depth variation";
+}
+
+TEST_F(GsplatRasterizerTest, GutSurfaceDepthGradientsMatchFiniteDifferences) {
+    for (const auto model : {lfs::core::CameraModelType::PINHOLE, lfs::core::CameraModelType::FISHEYE,
+                             lfs::core::CameraModelType::EQUIRECTANGULAR, lfs::core::CameraModelType::THIN_PRISM_FISHEYE}) {
+        SCOPED_TRACE(static_cast<int>(model));
+        constexpr size_t w = 64, h = 48;
+        auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto T = Tensor::zeros({3}, Device::GPU);
+        const bool pinhole = model == lfs::core::CameraModelType::PINHOLE;
+        Camera camera(R, T, 32.f, 32.f, w / 2.f, h / 2.f,
+                      Tensor::zeros({pinhole ? 3UL : 4UL}, Device::CPU),
+                      Tensor::zeros({pinhole ? 2UL : 4UL}, Device::CPU),
+                      model, "gut_surface_fd", "", {}, w, h, 0);
+        auto means = Tensor::from_vector({0.25f, -0.15f, 3.0f}, {1, 3}, Device::GPU);
+        auto rotation = Tensor::from_vector({0.90f, 0.15f, 0.38f, -0.12f}, {1, 4}, Device::GPU);
+        auto scales = Tensor::from_vector({-0.6f, -0.8f, -2.0f}, {1, 3}, Device::GPU);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                        Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                        Tensor::full({1}, 1.5f, Device::GPU), 1.0f);
+        auto bg = Tensor::full({3}, 0.25f, Device::GPU);
+
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        auto fwd = gsplat_rasterize_forward(
+            camera, splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+        ASSERT_TRUE(fwd.has_value()) << fwd.error();
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        std::vector<float> dw(w * h, 0.0f);
+        int active_px = 0;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] > 0.2f) {
+                    ++active_px;
+                    dw[i] = (static_cast<float>(x) - w * 0.5f) * 0.02f + (static_cast<float>(y) - h * 0.5f) * 0.015f + 0.1f;
+                }
+            }
+        }
+        ASSERT_GT(active_px, 10);
+        auto gd = Tensor::from_vector(dw, {h, w}, Device::GPU);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt, {}, {}, {}, gd);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+
+        auto objective = [&]() {
+            auto out = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(dw[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        auto check = [&](Tensor& param, const std::vector<float>& grad, const char* label) {
+            const auto host = param.cpu().to_vector();
+            for (size_t j = 0; j < host.size(); ++j) {
+                const float orig = host[j], eps = 1e-3f;
+                float v = orig + eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double plus = objective();
+                v = orig - eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double minus = objective();
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double num = (plus - minus) / (2.0 * eps);
+                EXPECT_NEAR(grad[j], num, 2e-3 + 0.03 * std::abs(num)) << label << "[" << j << "]";
+            }
+        };
+        check(means, gm, "means");
+        check(scales, gs, "scales");
+        check(rotation, gq, "rotation");
+    }
+}
+
+TEST_F(GsplatRasterizerTest, FastGSSurfaceDepthGradientsMatchFiniteDifferences) {
+    constexpr size_t w = 64, h = 48;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+    auto T = Tensor::zeros({3}, Device::GPU);
+    Camera camera(R, T, 70.f, 70.f, w / 2.f, h / 2.f, Tensor(), Tensor(),
+                  lfs::core::CameraModelType::PINHOLE, "fastgs_surface_fd", "", {}, w, h, 0);
+
+    // Tilted anisotropic surfel well inside rho < 0.5 (no limiter clamp).
+    auto means = Tensor::from_vector({0.15f, -0.10f, 3.2f}, {1, 3}, Device::GPU);
+    auto rotation = Tensor::from_vector({0.90f, 0.14f, 0.38f, -0.15f}, {1, 4}, Device::GPU);
+    auto scales = Tensor::from_vector({-1.15f, -1.35f, -3.2f}, {1, 3}, Device::GPU);
+    SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                    Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                    Tensor::full({1}, 1.5f, Device::GPU), 1.0f);
+    auto bg = Tensor::full({3}, 0.25f, Device::GPU);
+
+    auto fwd0 = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, {.surface_depth = true});
+    const auto alpha_cpu = fwd0.alpha.cpu().to_vector();
+    std::vector<float> dw(w * h, 0.0f);
+    int active_px = 0;
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const size_t i = y * w + x;
+            if (alpha_cpu[i] > 0.2f) {
+                ++active_px;
+                dw[i] = (static_cast<float>(x) - w * 0.5f) * 0.03f + (static_cast<float>(y) - h * 0.5f) * 0.02f + 0.1f;
+            }
+        }
+    }
+    ASSERT_GT(active_px, 10);
+    auto gd = Tensor::from_vector(dw, {h, w}, Device::GPU);
+
+    // 1. Full analytical backward vs central finite differences (means, scales, rotation).
+    {
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        auto fwd = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, {.surface_depth = true});
+        ASSERT_TRUE(fwd.has_value()) << lfs::format_for_developer(fwd.error());
+        FastGSFusedExtraGradients extra;
+        extra.value_only_geometry_grad = false;
+        fast_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image), splat, opt, {}, {},
+                                DensificationType::None, 1, extra, gd, {}, /*defer_optimizer_step=*/true);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+
+        auto objective = [&]() {
+            auto out = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, {.surface_depth = true});
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(dw[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        auto check = [&](Tensor& param, const std::vector<float>& grad, const char* label) {
+            const auto host = param.cpu().to_vector();
+            for (size_t j = 0; j < host.size(); ++j) {
+                const float orig = host[j], eps = 1e-3f;
+                float v = orig + eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double plus = objective();
+                v = orig - eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double minus = objective();
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double num = (plus - minus) / (2.0 * eps);
+                EXPECT_NEAR(grad[j], num, 2e-3 + 0.03 * std::abs(num)) << label << "[" << j << "]";
+            }
+        };
+        check(means, gm, "means");
+        check(scales, gs, "scales");
+        check(rotation, gq, "rotation");
+    }
+
+    // 2. value_only_geometry_grad=true (LiDAR FastGS path): depth loss still drives rotation,
+    // scale, and mean gradients via the conjugate plane while keeping opacity gradient exact 0.
+    {
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        auto fwd = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, {.surface_depth = true});
+        ASSERT_TRUE(fwd.has_value()) << lfs::format_for_developer(fwd.error());
+        FastGSFusedExtraGradients extra;
+        extra.value_only_geometry_grad = true;
+        fast_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image), splat, opt, {}, {},
+                                DensificationType::None, 1, extra, gd, {}, /*defer_optimizer_step=*/true);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+        const auto go = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+        EXPECT_FLOAT_EQ(go[0], 0.0f);
+        EXPECT_GT(std::abs(gm[0]) + std::abs(gm[1]) + std::abs(gm[2]), 1e-3f);
+        EXPECT_GT(std::abs(gs[0]) + std::abs(gs[1]) + std::abs(gs[2]), 1e-3f);
+        EXPECT_GT(std::abs(gq[0]) + std::abs(gq[1]) + std::abs(gq[2]) + std::abs(gq[3]), 1e-3f);
+        // Scale gradient from the conjugate plane q alone is invariant to uniform scaling (sum ~ 0 modulo dilation).
+        for (float v : gm)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gs)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gq)
+            EXPECT_TRUE(std::isfinite(v));
+    }
+}
+
+TEST_F(GsplatRasterizerTest, GUTSurfaceDepthValueOnlyAndClampBehavior) {
+    constexpr size_t w = 64, h = 48;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+    auto T = Tensor::zeros({3}, Device::GPU);
+    Camera camera(R, T, 48.f, 48.f, w * 0.5f, h * 0.5f,
+                  Tensor::zeros({3}, Device::CPU), Tensor::zeros({2}, Device::CPU),
+                  lfs::core::CameraModelType::PINHOLE, "gut_vo", "", {}, w, h, 0);
+    auto bg = Tensor::zeros({3}, Device::GPU);
+
+    // 1. value_only_geometry_grad=true on RGB_D_N keeps opacity gradient exact 0 under pure depth+normal
+    // loss while still driving non-zero finite means/scales/rotation gradients through surface depth & normal.
+    {
+        const float half_a = 0.5f * (60.f * 3.14159265f / 180.f);
+        auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::GPU);
+        auto rotation = Tensor::from_vector({std::cos(half_a), 0.f, std::sin(half_a), 0.f}, {1, 4}, Device::GPU);
+        auto scales = Tensor::from_vector({std::log(0.9f), std::log(0.9f), std::log(0.03f)}, {1, 3}, Device::GPU);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                        Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                        Tensor::full({1}, 1.2f, Device::GPU), 1.f);
+        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                            GsplatRenderMode::RGB_D_N, true, {}, true);
+        ASSERT_TRUE(fwd.has_value());
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        std::vector<float> dw(w * h, 0.f), nw(3 * w * h, 0.f);
+        int active_px = 0;
+        for (size_t i = 0; i < w * h; ++i) {
+            if (alpha_cpu[i] > 0.2f) {
+                ++active_px;
+                dw[i] = 0.05f;
+                nw[i] = 0.02f;
+                nw[w * h + i] = -0.01f;
+                nw[2 * w * h + i] = 0.015f;
+            }
+        }
+        ASSERT_GT(active_px, 10);
+        auto gd = Tensor::from_vector(dw, {h, w}, Device::GPU);
+        auto gn = Tensor::from_vector(nw, {3, h, w}, Device::GPU);
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, gn, 0.f, /*value_only_geometry_grad=*/true);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+        const auto go = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+        EXPECT_FLOAT_EQ(go[0], 0.0f);
+        EXPECT_GT(std::abs(gm[0]) + std::abs(gm[1]) + std::abs(gm[2]), 1e-3f);
+        EXPECT_GT(std::abs(gs[0]) + std::abs(gs[1]) + std::abs(gs[2]), 1e-3f);
+        EXPECT_GT(std::abs(gq[0]) + std::abs(gq[1]) + std::abs(gq[2]) + std::abs(gq[3]), 1e-3f);
+        for (float v : gm)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gs)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gq)
+            EXPECT_TRUE(std::isfinite(v));
+    }
+
+    // 2. Grazing elongated surfel: t_star must stay clamped within [0.67 * t_c, 2.0 * t_c]
+    // (no extreme depth spikes) and backward must stay finite.
+    {
+        const float half_a = 0.5f * (84.f * 3.14159265f / 180.f);
+        auto means = Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::GPU);
+        auto rotation = Tensor::from_vector({std::cos(half_a), 0.f, std::sin(half_a), 0.f}, {1, 4}, Device::GPU);
+        auto scales = Tensor::from_vector({std::log(2.5f), std::log(1.5f), std::log(0.01f)}, {1, 3}, Device::GPU);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                        Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                        Tensor::full({1}, 1.5f, Device::GPU), 1.f);
+        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                            GsplatRenderMode::RGB_D, true, {}, true);
+        ASSERT_TRUE(fwd.has_value());
+        const auto depth_cpu = fwd->first.depth.cpu().to_vector();
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        int checked = 0;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] <= 0.1f)
+                    continue;
+                const float z_norm = depth_cpu[i] / alpha_cpu[i];
+                const float rx = (static_cast<float>(x) + 0.5f - w * 0.5f) / 48.f;
+                const float ry = (static_cast<float>(y) + 0.5f - h * 0.5f) / 48.f;
+                const float z_tc = 2.0f / (1.0f + rx * rx + ry * ry);
+                EXPECT_GE(z_norm, 0.67f * z_tc - 1e-3f);
+                EXPECT_LE(z_norm, 2.00f * z_tc + 1e-3f);
+                ++checked;
+            }
+        }
+        EXPECT_GT(checked, 20);
+        auto gd = Tensor::full({h, w}, 0.05f, Device::GPU);
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, {}, 0.f, /*value_only_geometry_grad=*/true);
+        for (const auto p : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
+            for (float v : opt.get_grad(p).cpu().to_vector()) {
+                EXPECT_TRUE(std::isfinite(v));
+            }
+        }
+        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
+
+        // Verify clamped t* mean gradient matches central finite differences on pixels strictly inside
+        // the clamped region (well away from the clamp kink) and converges across step sizes.
+        std::vector<float> clamp_w(w * h, 0.f);
+        int clamped_px = 0;
+        const float cs = std::cos(2.f * half_a), sn = std::sin(2.f * half_a);
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] <= 0.15f)
+                    continue;
+                const float rx = (static_cast<float>(x) + 0.5f - w * 0.5f) / 48.f;
+                const float ry = (static_cast<float>(y) + 0.5f - h * 0.5f) / 48.f;
+                const float rd_norm = std::sqrt(rx * rx + ry * ry + 1.f);
+                const float dx = rx / rd_norm, dy = ry / rd_norm, dz = 1.f / rd_norm;
+                // Compute raw_t = -dot(grd, gro) / |grd|^2 directly to ensure a strict margin past the clamp kink.
+                const float grd_x = (cs * dx - sn * dz) / 2.5f;
+                const float grd_y = dy / 1.5f;
+                const float grd_z = (sn * dx + cs * dz) / 0.01f;
+                const float gro_x = (sn * 2.f) / 2.5f;
+                const float gro_z = (-cs * 2.f) / 0.01f;
+                const float raw_t = -(grd_x * gro_x + grd_z * gro_z) / (grd_x * grd_x + grd_y * grd_y + grd_z * grd_z);
+                const float t_c = 2.0f * dz;
+                if (raw_t < 0.62f * t_c || raw_t > 2.15f * t_c) {
+                    clamp_w[i] = 0.05f;
+                    ++clamped_px;
+                }
+            }
+        }
+        EXPECT_GT(clamped_px, 5);
+        auto gd_clamp = Tensor::from_vector(clamp_w, {h, w}, Device::GPU);
+        opt.zero_grad(0);
+        auto fwd2 = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                             GsplatRenderMode::RGB_D, true, {}, true);
+        ASSERT_TRUE(fwd2.has_value());
+        gsplat_rasterize_backward(fwd2->second, Tensor::zeros_like(fwd2->first.image),
+                                  Tensor::zeros_like(fwd2->first.alpha), splat, opt,
+                                  {}, {}, {}, gd_clamp, {}, 0.f, /*value_only_geometry_grad=*/false);
+        const auto gm_clamp = opt.get_grad(ParamType::Means).cpu().to_vector();
+        auto obj_clamp = [&]() {
+            auto out = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(clamp_w[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        const auto m_host = means.cpu().to_vector();
+        auto fd_mean = [&](size_t j, float eps) {
+            const float orig = m_host[j];
+            float v = orig + eps;
+            EXPECT_EQ(cudaMemcpy(means.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const double plus = obj_clamp();
+            v = orig - eps;
+            EXPECT_EQ(cudaMemcpy(means.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const double minus = obj_clamp();
+            EXPECT_EQ(cudaMemcpy(means.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            return (plus - minus) / (2.0 * eps);
+        };
+        for (size_t j = 0; j < 3; ++j) {
+            // Away from the clamp kink, central finite differences at 1e-3 and 1e-4 both match analytic tightly.
+            const double num_coarse = fd_mean(j, 1e-3f);
+            const double num_fine = fd_mean(j, 1e-4f);
+            EXPECT_NEAR(gm_clamp[j], num_fine, 2e-3 + 0.015 * std::abs(num_fine)) << "clamped mean[" << j << "]";
+            EXPECT_NEAR(num_fine, num_coarse, 5e-3 + 0.02 * std::abs(num_fine)) << "step consistency mean[" << j << "]";
+        }
+    }
+
+    // 3. GUT RGB_ED with value_only_geometry_grad=true must NOT leak expected-depth alpha
+    // denominator gradients into opacity, and FastGS RGB-only forward must reject grad_depth.
+    {
+        auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::GPU);
+        auto rotation = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+        auto scales = Tensor::from_vector({std::log(0.4f), std::log(0.4f), std::log(0.1f)}, {1, 3}, Device::GPU);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::GPU),
+                        Tensor::zeros({1, 0, 3}, Device::GPU), scales, rotation,
+                        Tensor::full({1}, 1.0f, Device::GPU), 1.f);
+        auto fwd_ed = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                               GsplatRenderMode::RGB_ED, true, {}, true);
+        ASSERT_TRUE(fwd_ed.has_value());
+        auto gd = Tensor::full({h, w}, 0.05f, Device::GPU);
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd_ed->second, Tensor::zeros_like(fwd_ed->first.image),
+                                  Tensor::zeros_like(fwd_ed->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, {}, 0.f, /*value_only_geometry_grad=*/true);
+        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
+
+        // FastGS RGB-only forward must throw cleanly if backward supplies grad_depth.
+        auto fwd_rgb = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, {.surface_depth = true});
+        ASSERT_TRUE(fwd_rgb.has_value());
+        EXPECT_THROW(
+            fast_rasterize_backward(fwd_rgb->second, Tensor::zeros_like(fwd_rgb->first.image), splat, opt, {}, {},
+                                    DensificationType::None, 1, {}, gd, {}, /*defer_optimizer_step=*/true),
+            std::runtime_error);
+    }
+}
+
+TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModels) {
+    constexpr uint32_t N = 1500;
+    constexpr uint32_t W = 256;
+    constexpr uint32_t H = 192;
+    constexpr uint32_t tile_size = 16;
+    constexpr uint32_t tw = (W + tile_size - 1) / tile_size;
+    constexpr uint32_t th = (H + tile_size - 1) / tile_size;
+    constexpr float near_plane = 0.01f;
+    constexpr float far_plane = 10000.0f;
+
+    std::mt19937 rng(20261120u);
+    auto uf = [&](float lo, float hi) {
+        return lo + (hi - lo) * static_cast<float>(rng() & 0xffffffu) / 16777215.0f;
+    };
+
+    std::vector<float> means_h(N * 3), quats_h(N * 4), scales_h(N * 3), opac_h(N), colors_h(N * 3);
+    for (uint32_t i = 0; i < N; ++i) {
+        for (int k = 0; k < 3; ++k)
+            means_h[3 * i + k] = uf(-5.f, 5.f);
+        for (int k = 0; k < 4; ++k)
+            quats_h[4 * i + k] = uf(-1.f, 1.f);
+        const float size = (i % 10 == 0) ? uf(-0.5f, 1.2f) : uf(-5.f, -1.f);
+        for (int k = 0; k < 3; ++k)
+            scales_h[3 * i + k] = size + uf(-1.5f, 0.f);
+        if (i % 5 == 1)
+            scales_h[3 * i + (i % 3)] = size - uf(3.f, 8.f);
+        opac_h[i] = uf(-4.f, 6.f);
+        for (int k = 0; k < 3; ++k)
+            colors_h[3 * i + k] = uf(0.05f, 0.95f);
+    }
+    for (uint32_t i = 0; i < N; ++i) {
+        float n2 = 0.f;
+        for (int k = 0; k < 4; ++k)
+            n2 += quats_h[4 * i + k] * quats_h[4 * i + k];
+        const float inv = n2 > 1e-6f ? 1.f / std::sqrt(n2) : 0.f;
+        for (int k = 0; k < 4; ++k)
+            quats_h[4 * i + k] = inv > 0.f ? quats_h[4 * i + k] * inv : (k == 0 ? 1.f : 0.f);
+    }
+
+    const float c20 = std::cos(0.2f), s20 = std::sin(0.2f);
+    const std::vector<float> vm_h = {
+        c20, 0.f, s20, 0.3f,
+        0.f, 1.f, 0.f, -0.2f,
+        -s20, 0.f, c20, 0.5f,
+        0.f, 0.f, 0.f, 1.f};
+
+    auto means = Tensor::from_vector(means_h, {N, 3}, Device::GPU);
+    auto quats = Tensor::from_vector(quats_h, {N, 4}, Device::GPU);
+    auto scales = Tensor::from_vector(scales_h, {N, 3}, Device::GPU);
+    auto opac = Tensor::from_vector(opac_h, {N}, Device::GPU);
+    auto colors = Tensor::from_vector(colors_h, {1, N, 3}, Device::GPU);
+    auto vm = Tensor::from_vector(vm_h, {1, 4, 4}, Device::GPU);
+
+    struct ViewCase {
+        const char* name;
+        ::CameraModelType model;
+        float fx, fy, cx, cy;
+        std::vector<float> radial;
+        std::vector<float> tangential;
+        std::vector<float> thin_prism;
+    };
+
+    const std::vector<ViewCase> cases = {
+        {"PINHOLE_CLEAN", ::PINHOLE, 150.f, 152.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {}, {}, {}},
+        {"PINHOLE_OPENCV", ::PINHOLE, 150.f, 152.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {-0.28f, 0.11f, -0.02f, 0.01f, 0.f, 0.f}, {0.002f, -0.001f}, {}},
+        {"FISHEYE_230_CLEAN", ::FISHEYE, 75.f, 75.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {}, {}, {}},
+        {"FISHEYE_230_DIST", ::FISHEYE, 75.f, 75.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {0.03556f, 0.00771f, 0.00067f, -0.00031f}, {}, {}},
+        {"FISHEYE_STRONG_DIST", ::FISHEYE, 75.f, 75.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {-0.05f, 0.01f, -0.002f, 0.0004f}, {}, {}},
+        {"THIN_PRISM_FISHEYE", ::THIN_PRISM_FISHEYE, 75.f, 75.f, W * 0.5f + 1.5f, H * 0.5f - 2.5f, {-0.03f, 0.01f, -0.003f, 0.0005f}, {}, {0.001f, -0.001f, 0.002f, -0.002f}},
+        {"EQUIRECTANGULAR", ::EQUIRECTANGULAR, static_cast<float>(W), static_cast<float>(H), 0.f, 0.f, {}, {}, {}},
+    };
+
+    auto compare = [&](const std::vector<float>& a_rgb, const std::vector<float>& a_alpha,
+                       const std::vector<float>& b_rgb, const std::vector<float>& b_alpha) {
+        float max_diff = 0.f;
+        double mse = 0.0;
+        size_t bad1 = 0, bad2 = 0, nonfinite = 0;
+        const size_t npix = size_t(W) * H;
+        for (size_t p = 0; p < npix; ++p) {
+            if (!std::isfinite(a_alpha[p]) || !std::isfinite(b_alpha[p])) {
+                ++nonfinite;
+                continue;
+            }
+            float p_worst = std::fabs(a_alpha[p] - b_alpha[p]);
+            for (int c = 0; c < 3; ++c) {
+                const float av = a_rgb[c * npix + p];
+                const float bv = b_rgb[c * npix + p];
+                if (!std::isfinite(av) || !std::isfinite(bv)) {
+                    ++nonfinite;
+                    continue;
+                }
+                const float d = std::fabs(av - bv);
+                p_worst = std::max(p_worst, d);
+                mse += double(d) * double(d);
+            }
+            max_diff = std::max(max_diff, p_worst);
+            if (p_worst > 1.f / 255.f)
+                ++bad1;
+            if (p_worst > 2.f / 255.f)
+                ++bad2;
+        }
+        EXPECT_EQ(nonfinite, 0u);
+        mse /= double(npix * 3);
+        const double psnr = (nonfinite == 0 && mse == 0.0) ? 999.0 : -10.0 * std::log10(mse);
+        return std::tuple{psnr, max_diff, 100.0 * double(bad1) / double(npix), 100.0 * double(bad2) / double(npix)};
+    };
+
+    auto radii = Tensor::empty({1, N, 2}, Device::GPU, DataType::Int32);
+    auto means2d = Tensor::empty({1, N, 2}, Device::GPU, DataType::Float32);
+    auto depths = Tensor::empty({1, N}, Device::GPU, DataType::Float32);
+    auto conics = Tensor::empty({1, N, 3}, Device::GPU, DataType::Float32);
+    auto compensations = Tensor::empty({1, N}, Device::GPU, DataType::Float32);
+    auto dilations = Tensor::empty({1, N}, Device::GPU, DataType::Float32);
+    auto tiles_per_gauss = Tensor::empty({1, N}, Device::GPU, DataType::Int32);
+    auto tile_offsets = Tensor::empty({tw * th + 1}, Device::GPU, DataType::Int32);
+    auto renders = Tensor::empty({1, 3, H, W}, Device::GPU, DataType::Float32);
+    auto alphas = Tensor::empty({1, H, W, 1}, Device::GPU, DataType::Float32);
+    auto last_ids = Tensor::empty({1, H, W}, Device::GPU, DataType::Int32);
+
+    const UnscentedTransformParameters ut_params{};
+    for (const bool mip : {false, true}) {
+        std::cout << "\n=== 3DGUT Footprint Exact Coverage Audit (N=" << N << ", " << W << "x" << H
+                  << ", mip=" << (mip ? "on" : "off") << ") ===\n";
+        for (const auto& vc : cases) {
+            const std::vector<float> K_h = {vc.fx, 0.f, vc.cx, 0.f, vc.fy, vc.cy, 0.f, 0.f, 1.f};
+            auto K = Tensor::from_vector(K_h, {1, 3, 3}, Device::GPU);
+            Tensor rad_t, tan_t, tp_t;
+            const float* rad_p = nullptr;
+            const float* tan_p = nullptr;
+            const float* tp_p = nullptr;
+            if (!vc.radial.empty()) {
+                rad_t = Tensor::from_vector(vc.radial, {1, vc.radial.size()}, Device::GPU);
+                rad_p = rad_t.ptr<float>();
+            }
+            if (!vc.tangential.empty()) {
+                tan_t = Tensor::from_vector(vc.tangential, {1, vc.tangential.size()}, Device::GPU);
+                tan_p = tan_t.ptr<float>();
+            }
+            if (!vc.thin_prism.empty()) {
+                tp_t = Tensor::from_vector(vc.thin_prism, {1, vc.thin_prism.size()}, Device::GPU);
+                tp_p = tp_t.ptr<float>();
+            }
+
+            float* comp_p = mip ? compensations.ptr<float>() : nullptr;
+            float* dil_p = mip ? dilations.ptr<float>() : nullptr;
+            if (mip) {
+                compensations.fill_(1.0f);
+                dilations.fill_(0.0f);
+            }
+
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opac.ptr<float>(),
+                vm.ptr<float>(), nullptr, K.ptr<float>(), N, 1, W, H,
+                mip ? 0.1f : 0.3f, near_plane, far_plane, 0.0f, mip, vc.model, ut_params, ::ShutterType::GLOBAL,
+                rad_p, tan_p, tp_p,
+                radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+                comp_p, dil_p, nullptr);
+            const auto isect_box = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>());
+            const auto isect = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = means.ptr<float>(), .quats = quats.ptr<float>(), .scales = scales.ptr<float>(), .colors = colors.ptr<float>(), .opacities = opac.ptr<float>(), .compensations = comp_p, .dilations = dil_p, .N = N, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto binned_rgb = renders.cpu().to_vector();
+            const auto binned_alpha = alphas.cpu().to_vector();
+
+            std::vector<int32_t> radii_h(N * 2);
+            ASSERT_EQ(cudaMemcpy(radii_h.data(), radii.ptr<int32_t>(), radii_h.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+            std::vector<float> comp_h(N, 1.0f);
+            if (mip) {
+                ASSERT_EQ(cudaMemcpy(comp_h.data(), compensations.ptr<float>(), comp_h.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            }
+
+            const bool is_pinhole = (vc.model == ::PINHOLE);
+            std::vector<std::pair<float, int32_t>> all_surviving, proj_surviving;
+            for (uint32_t i = 0; i < N; ++i) {
+                const float* m = &means_h[3 * i];
+                const float cx_ = vm_h[0] * m[0] + vm_h[1] * m[1] + vm_h[2] * m[2] + vm_h[3];
+                const float cy_ = vm_h[4] * m[0] + vm_h[5] * m[1] + vm_h[6] * m[2] + vm_h[7];
+                const float cz_ = vm_h[8] * m[0] + vm_h[9] * m[1] + vm_h[10] * m[2] + vm_h[11];
+                const float depth = is_pinhole ? cz_ : std::sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_);
+                const float op = (1.f / (1.f + std::exp(-opac_h[i]))) * comp_h[i];
+                if (depth < near_plane || depth > far_plane || op < 1.f / 255.f)
+                    continue;
+                all_surviving.emplace_back(depth, static_cast<int32_t>(i));
+                if (radii_h[2 * i] > 0 && radii_h[2 * i + 1] > 0)
+                    proj_surviving.emplace_back(depth, static_cast<int32_t>(i));
+            }
+            auto cmp = [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+            };
+            std::stable_sort(all_surviving.begin(), all_surviving.end(), cmp);
+            std::stable_sort(proj_surviving.begin(), proj_surviving.end(), cmp);
+
+            auto run_brute = [&](const std::vector<std::pair<float, int32_t>>& list) {
+                const uint32_t n_tiles = tw * th;
+                const uint32_t M = static_cast<uint32_t>(list.size());
+                std::vector<int32_t> offs(n_tiles + 1);
+                std::vector<int32_t> fids(size_t(n_tiles) * M);
+                for (uint32_t t = 0; t < n_tiles; ++t) {
+                    offs[t] = static_cast<int32_t>(t * M);
+                    for (uint32_t k = 0; k < M; ++k)
+                        fids[size_t(t) * M + k] = list[k].second;
+                }
+                offs[n_tiles] = static_cast<int32_t>(n_tiles * M);
+                auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::GPU);
+                auto fids_d = Tensor::from_vector(fids, {fids.size()}, Device::GPU);
+                gsplat_lfs::launch_rasterize_fwd(workspace, {.means = means.ptr<float>(), .quats = quats.ptr<float>(), .scales = scales.ptr<float>(), .colors = colors.ptr<float>(), .opacities = opac.ptr<float>(), .compensations = comp_p, .dilations = dil_p, .N = N, .n_isects = static_cast<uint32_t>(fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+                EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                return std::pair{renders.cpu().to_vector(), alphas.cpu().to_vector()};
+            };
+
+            const auto [full_rgb, full_alpha] = run_brute(all_surviving);
+            const auto [proj_rgb, proj_alpha] = run_brute(proj_surviving);
+
+            const auto [psnr_all, max_all, bad1_all, bad2_all] = compare(binned_rgb, binned_alpha, full_rgb, full_alpha);
+            const auto [psnr_box, max_box, bad1_box, bad2_box] = compare(binned_rgb, binned_alpha, proj_rgb, proj_alpha);
+
+            std::cout << std::left << std::setw(21) << vc.name
+                      << " | pairs=" << std::setw(5) << isect.n_isects << " (box=" << std::setw(5) << isect_box.n_isects << ")"
+                      << " | keep=" << std::setw(4) << proj_surviving.size() << "/" << std::setw(4) << all_surviving.size()
+                      << " | TOTAL: PSNR=" << std::fixed << std::setprecision(2) << std::setw(6) << psnr_all
+                      << " max=" << std::setprecision(4) << max_all
+                      << " >1/255=" << std::setprecision(1) << std::setw(4) << bad1_all << "%"
+                      << " | SLAB_BOX: PSNR=" << std::setprecision(2) << std::setw(6) << psnr_box
+                      << " max=" << std::setprecision(4) << max_box << "\n";
+            EXPECT_EQ(max_all, 0.0f) << vc.name << " mip=" << mip;
+        }
+    }
+
+    // Unoccluded low-opacity audit on a second random seed (opacity ~ 0.04 so foreground splats never saturate T
+    // and cannot conceal missing background candidates).
+    {
+        std::mt19937 rng2(20261222u);
+        auto uf2 = [&](float lo, float hi) {
+            return lo + (hi - lo) * static_cast<float>(rng2() & 0xffffffu) / 16777215.0f;
+        };
+        std::vector<float> m2(N * 3), q2(N * 4), s2(N * 3), o2(N, -3.2f), c2(N * 3);
+        for (uint32_t i = 0; i < N; ++i) {
+            for (int k = 0; k < 3; ++k)
+                m2[3 * i + k] = uf2(-4.f, 4.f);
+            float n2 = 0.f;
+            for (int k = 0; k < 4; ++k) {
+                q2[4 * i + k] = uf2(-1.f, 1.f);
+                n2 += q2[4 * i + k] * q2[4 * i + k];
+            }
+            const float inv = 1.f / std::sqrt(std::max(n2, 1e-6f));
+            for (int k = 0; k < 4; ++k)
+                q2[4 * i + k] *= inv;
+            const float sz = (i % 8 == 0) ? uf2(-0.8f, 0.8f) : uf2(-4.5f, -1.2f);
+            for (int k = 0; k < 3; ++k)
+                s2[3 * i + k] = sz + uf2(-1.5f, 0.f);
+            for (int k = 0; k < 3; ++k)
+                c2[3 * i + k] = uf2(0.1f, 0.9f);
+        }
+        auto m2_d = Tensor::from_vector(m2, {N, 3}, Device::GPU);
+        auto q2_d = Tensor::from_vector(q2, {N, 4}, Device::GPU);
+        auto s2_d = Tensor::from_vector(s2, {N, 3}, Device::GPU);
+        auto o2_d = Tensor::from_vector(o2, {N}, Device::GPU);
+        auto c2_d = Tensor::from_vector(c2, {1, N, 3}, Device::GPU);
+        for (const auto& vc : cases) {
+            const std::vector<float> K_h = {vc.fx, 0.f, vc.cx, 0.f, vc.fy, vc.cy, 0.f, 0.f, 1.f};
+            auto K = Tensor::from_vector(K_h, {1, 3, 3}, Device::GPU);
+            Tensor rad_t, tan_t, tp_t;
+            const float* rad_p = nullptr;
+            const float* tan_p = nullptr;
+            const float* tp_p = nullptr;
+            if (!vc.radial.empty()) {
+                rad_t = Tensor::from_vector(vc.radial, {1, vc.radial.size()}, Device::GPU);
+                rad_p = rad_t.ptr<float>();
+            }
+            if (!vc.tangential.empty()) {
+                tan_t = Tensor::from_vector(vc.tangential, {1, vc.tangential.size()}, Device::GPU);
+                tan_p = tan_t.ptr<float>();
+            }
+            if (!vc.thin_prism.empty()) {
+                tp_t = Tensor::from_vector(vc.thin_prism, {1, vc.thin_prism.size()}, Device::GPU);
+                tp_p = tp_t.ptr<float>();
+            }
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m2_d.ptr<float>(), q2_d.ptr<float>(), s2_d.ptr<float>(), o2_d.ptr<float>(),
+                vm.ptr<float>(), nullptr, K.ptr<float>(), N, 1, W, H,
+                0.3f, near_plane, far_plane, 0.0f, false, vc.model, ut_params, ::ShutterType::GLOBAL,
+                rad_p, tan_p, tp_p,
+                radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+                nullptr, nullptr, nullptr);
+            const auto isect = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m2_d.ptr<float>(), .quats = q2_d.ptr<float>(), .scales = s2_d.ptr<float>(), .colors = c2_d.ptr<float>(), .opacities = o2_d.ptr<float>(), .N = N, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto b_rgb = renders.cpu().to_vector();
+            const auto b_a = alphas.cpu().to_vector();
+
+            const bool is_pinhole = (vc.model == ::PINHOLE);
+            std::vector<std::pair<float, int32_t>> surv;
+            for (uint32_t i = 0; i < N; ++i) {
+                const float* m = &m2[3 * i];
+                const float cx_ = vm_h[0] * m[0] + vm_h[1] * m[1] + vm_h[2] * m[2] + vm_h[3];
+                const float cy_ = vm_h[4] * m[0] + vm_h[5] * m[1] + vm_h[6] * m[2] + vm_h[7];
+                const float cz_ = vm_h[8] * m[0] + vm_h[9] * m[1] + vm_h[10] * m[2] + vm_h[11];
+                const float depth = is_pinhole ? cz_ : std::sqrt(cx_ * cx_ + cy_ * cy_ + cz_ * cz_);
+                if (depth >= near_plane && depth <= far_plane)
+                    surv.emplace_back(depth, static_cast<int32_t>(i));
+            }
+            std::stable_sort(surv.begin(), surv.end(), [](const auto& a, const auto& b) {
+                return (a.first != b.first) ? (a.first < b.first) : (a.second < b.second);
+            });
+            const uint32_t n_tiles = tw * th;
+            const uint32_t M = static_cast<uint32_t>(surv.size());
+            std::vector<int32_t> offs(n_tiles + 1), fids(size_t(n_tiles) * M);
+            for (uint32_t t = 0; t < n_tiles; ++t) {
+                offs[t] = static_cast<int32_t>(t * M);
+                for (uint32_t k = 0; k < M; ++k)
+                    fids[size_t(t) * M + k] = surv[k].second;
+            }
+            offs[n_tiles] = static_cast<int32_t>(n_tiles * M);
+            auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::GPU);
+            auto fids_d = Tensor::from_vector(fids, {fids.size()}, Device::GPU);
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m2_d.ptr<float>(), .quats = q2_d.ptr<float>(), .scales = s2_d.ptr<float>(), .colors = c2_d.ptr<float>(), .opacities = o2_d.ptr<float>(), .N = N, .n_isects = static_cast<uint32_t>(fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto [psnr_u, max_u, bad1_u, bad2_u] = compare(b_rgb, b_a, renders.cpu().to_vector(), alphas.cpu().to_vector());
+            EXPECT_EQ(max_u, 0.0f) << "unoccluded " << vc.name << " psnr=" << psnr_u;
+        }
+    }
+
+    // Forward-ray sign contract: a splat straight ahead (0, 0, +2) must not cast an antipodal
+    // ghost at the rear azimuth (0, 0, -2) in equirectangular even if placed in every tile.
+    {
+        auto m1 = Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::GPU);
+        auto q1 = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, Device::GPU);
+        auto s1 = Tensor::from_vector({std::log(0.4f), std::log(0.4f), std::log(0.4f)}, {1, 3}, Device::GPU);
+        auto o1 = Tensor::from_vector({4.0f}, {1}, Device::GPU);
+        auto c1 = Tensor::from_vector({1.0f, 0.5f, 0.25f}, {1, 1, 3}, Device::GPU);
+        auto vm_id = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f,
+                                          0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f},
+                                         {1, 4, 4}, Device::GPU);
+        auto K_eq = Tensor::from_vector({static_cast<float>(W), 0.f, 0.f, 0.f, static_cast<float>(H), 0.f, 0.f, 0.f, 1.f},
+                                        {1, 3, 3}, Device::GPU);
+        const uint32_t n_tiles = tw * th;
+        std::vector<int32_t> offs(n_tiles + 1), fids(n_tiles, 0);
+        for (uint32_t t = 0; t <= n_tiles; ++t)
+            offs[t] = static_cast<int32_t>(t);
+        auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::GPU);
+        auto fids_d = Tensor::from_vector(fids, {n_tiles}, Device::GPU);
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m1.ptr<float>(), .quats = q1.ptr<float>(), .scales = s1.ptr<float>(), .colors = c1.ptr<float>(), .opacities = o1.ptr<float>(), .N = 1, .n_isects = n_tiles, .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm_id.ptr<float>(), .Ks = K_eq.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto eq_alpha = alphas.cpu().to_vector();
+        // Front center (W/2, H/2) sees the splat; antipodal seam (0, H/2) sees zero.
+        EXPECT_GT(eq_alpha[(H / 2) * W + (W / 2)], 0.9f);
+        EXPECT_FLOAT_EQ(eq_alpha[(H / 2) * W + 0], 0.0f);
+        EXPECT_FLOAT_EQ(eq_alpha[(H / 2) * W + (W - 1)], 0.0f);
+    }
+}
+
+TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
+    constexpr uint32_t tile_size = 16;
+    const UnscentedTransformParameters ut_params{};
+    const std::vector<float> id_vm_h = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f,
+                                        0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f};
+    auto id_vm = Tensor::from_vector(id_vm_h, {1, 4, 4}, Device::GPU);
+
+    auto run_single_splat_vs_brute = [&](const char* label,
+                                         ::CameraModelType model,
+                                         uint32_t W, uint32_t H,
+                                         const std::vector<float>& K_h,
+                                         const std::vector<float>& rad_h,
+                                         const std::vector<float>& tp_h,
+                                         const std::vector<float>& mean_h,
+                                         const std::vector<float>& quat_h,
+                                         const std::vector<float>& scale_act_h,
+                                         float opac_act,
+                                         uint32_t probe_x, uint32_t probe_y,
+                                         float expected_alpha_lo,
+                                         bool check_full_image = true) {
+        SCOPED_TRACE(label);
+        const uint32_t tw = (W + tile_size - 1) / tile_size;
+        const uint32_t th = (H + tile_size - 1) / tile_size;
+        const std::vector<float> scale_log_h = {
+            std::log(scale_act_h[0]), std::log(scale_act_h[1]), std::log(scale_act_h[2])};
+        const float opac_logit = std::log(opac_act / (1.0f - opac_act));
+
+        auto m = Tensor::from_vector(mean_h, {1, 3}, Device::GPU);
+        auto q = Tensor::from_vector(quat_h, {1, 4}, Device::GPU);
+        auto s = Tensor::from_vector(scale_log_h, {1, 3}, Device::GPU);
+        auto o = Tensor::from_vector({opac_logit}, {1}, Device::GPU);
+        auto c = Tensor::from_vector({0.8f, 0.4f, 0.2f}, {1, 1, 3}, Device::GPU);
+        auto K = Tensor::from_vector(K_h, {1, 3, 3}, Device::GPU);
+        Tensor rad_t, tp_t;
+        const float* rad_p = nullptr;
+        const float* tp_p = nullptr;
+        if (!rad_h.empty()) {
+            rad_t = Tensor::from_vector(rad_h, {1, rad_h.size()}, Device::GPU);
+            rad_p = rad_t.ptr<float>();
+        }
+        if (!tp_h.empty()) {
+            tp_t = Tensor::from_vector(tp_h, {1, tp_h.size()}, Device::GPU);
+            tp_p = tp_t.ptr<float>();
+        }
+
+        auto radii = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+        auto means2d = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+        auto depths = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+        auto conics = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+        auto tiles_per_gauss = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+        auto tile_offsets = Tensor::empty({tw * th + 1}, Device::GPU, DataType::Int32);
+
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), o.ptr<float>(),
+            id_vm.ptr<float>(), nullptr, K.ptr<float>(), 1, 1, W, H,
+            0.3f, 0.01f, 10000.0f, 0.0f, false, model, ut_params, ::ShutterType::GLOBAL,
+            rad_p, nullptr, tp_p,
+            radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+            nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto radii_h = radii.cpu().to_vector();
+        ASSERT_GT(radii_h[0], 0) << label;
+        ASSERT_GT(radii_h[1], 0) << label;
+
+        const uint32_t probe_tile = (probe_y / tile_size) * tw + (probe_x / tile_size);
+        const gsplat_lfs::TileRange range = check_full_image
+                                                ? gsplat_lfs::TileRange{}
+                                                : gsplat_lfs::TileRange{probe_tile, probe_tile + 1};
+
+        const auto isect = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), 1, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>(), nullptr, range, conics.ptr<float>());
+        ASSERT_GT(isect.n_isects, 0) << label << " missed target tile";
+
+        auto renders = Tensor::zeros({1, 3, H, W}, Device::GPU, DataType::Float32);
+        auto alphas = Tensor::zeros({1, H, W, 1}, Device::GPU, DataType::Float32);
+        auto last_ids = Tensor::zeros({1, H, W}, Device::GPU, DataType::Int32);
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids, .tiles = range}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const size_t pix = static_cast<size_t>(probe_y) * W + probe_x;
+        float exact_alpha = 0.0f;
+        ASSERT_EQ(cudaMemcpy(&exact_alpha, alphas.ptr<float>() + pix, sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_TRUE(std::isfinite(exact_alpha));
+        EXPECT_GT(exact_alpha, expected_alpha_lo) << label;
+
+        std::vector<int32_t> brute_offs(tw * th + 1, 0);
+        std::vector<int32_t> brute_fids;
+        if (check_full_image) {
+            brute_fids.assign(tw * th, 0);
+            for (uint32_t t = 0; t <= tw * th; ++t)
+                brute_offs[t] = static_cast<int32_t>(t);
+        } else {
+            brute_fids.assign(1, 0);
+            for (uint32_t t = probe_tile + 1; t <= tw * th; ++t)
+                brute_offs[t] = 1;
+        }
+        auto boffs_d = Tensor::from_vector(brute_offs, {tw * th + 1}, Device::GPU);
+        auto bfids_d = Tensor::from_vector(brute_fids, {brute_fids.size()}, Device::GPU);
+        auto renders_b = Tensor::zeros({1, 3, H, W}, Device::GPU, DataType::Float32);
+        auto alphas_b = Tensor::zeros({1, H, W, 1}, Device::GPU, DataType::Float32);
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(brute_fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .thin_prism_coeffs = tp_p, .tile_offsets = boffs_d.ptr<int32_t>(), .flatten_ids = bfids_d.ptr<int32_t>(), .tiles = range}, 3, {renders_b.ptr<float>(), alphas_b.ptr<float>(), last_ids.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        float brute_alpha = 0.0f;
+        ASSERT_EQ(cudaMemcpy(&brute_alpha, alphas_b.ptr<float>() + pix, sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_NEAR(exact_alpha, brute_alpha, 1e-6f) << label;
+        if (check_full_image) {
+            const auto a1 = alphas.cpu().to_vector();
+            const auto a2 = alphas_b.cpu().to_vector();
+            float worst = 0.f;
+            for (size_t i = 0; i < a1.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(a1[i]) && std::isfinite(a2[i]));
+                worst = std::max(worst, std::fabs(a1[i] - a2[i]));
+            }
+            EXPECT_EQ(worst, 0.0f) << label;
+        }
+    };
+
+    // 1a. PerfectPinhole camera-plane crossing counterexample (max_z < old artificial zn).
+    run_single_splat_vs_brute(
+        "PerfectPinholeNearPlaneCrossing", ::PINHOLE, 64, 64,
+        {64.f, 0.f, 32.f, 0.f, 64.f, 32.f, 0.f, 0.f, 1.f}, {}, {},
+        {20.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 0.f}, {50.f, 50.f, 0.304f}, 0.9f,
+        32, 32, 0.80f, true);
+
+    // 1b. OpenCVFisheye near-max_angle rim counterexample.
+    run_single_splat_vs_brute(
+        "OpenCVFisheyeNearRim", ::FISHEYE, 2048, 2048,
+        {724.f, 0.f, 1024.f, 0.f, 724.f, 1024.f, 0.f, 0.f, 1.f}, {-0.03f, 0.f, 0.f, 0.f}, {},
+        {0.59485416f, 0.59485416f, -0.54064503f}, {0.98078528f, 0.f, 0.f, 0.19509032f},
+        {0.045276696f, 0.045276696f, 0.045276696f}, 0.9f,
+        1924, 1924, 0.005f, false);
+
+    // 1c. OpenCVPinhole strong negative k3 fold-boundary counterexample.
+    run_single_splat_vs_brute(
+        "OpenCVPinholeNegativeK3", ::PINHOLE, 4096, 4096,
+        {1400.f, 0.f, 2048.5f, 0.f, 1400.f, 2048.5f, 0.f, 0.f, 1.f}, {0.f, 0.f, -0.0085f, 0.f, 0.f, 0.f}, {},
+        {0.92424357f, 0.f, 0.38180337f}, {1.f, 0.f, 0.f, 0.f},
+        {0.05908055f, 0.05908055f, 0.05908055f}, 0.9f,
+        3952, 2048, 0.0045f, false);
+
+    // 1d. High-res Equirectangular north pole with nonzero tile offset (16384x8192, tile offset 8064, 0).
+    run_single_splat_vs_brute(
+        "EquirectPoleHighResOffset", ::EQUIRECTANGULAR, 256, 256,
+        {16384.f, 0.f, 8064.f, 0.f, 8192.f, 0.f, 0.f, 0.f, 1.f}, {}, {},
+        {0.f, -1.f, 0.0001917476f}, {1.f, 0.f, 0.f, 0.f},
+        {1e-5f, 1e-5f, 1e-5f}, 0.9f,
+        128, 0, 0.85f, true);
+
+    // 1f. OpenCVPinhole mild monotonic distortion with steep grazing anisotropic splat (all 8 samples visible).
+    run_single_splat_vs_brute(
+        "OpenCVPinholeGrazingAnisotropic", ::PINHOLE, 2048, 2048,
+        {1024.f, 0.f, 1024.f, 0.f, 1024.f, 1024.f, 0.f, 0.f, 1.f}, {0.001f, 0.f, 0.f, 0.f, 0.f, 0.f}, {},
+        {-0.49940971f, -0.16158544f, 1.f}, {0.30972092f, -0.42079634f, -0.42982796f, -0.73637715f},
+        {0.32124932f, 0.00283015f, 0.01726386f}, 0.9f,
+        705, 330, 0.004f, false);
+
+    // 1g. OpenCVPinhole non-monotonic multi-branch polynomial where f(2) = 2 is valid in inverse Newton.
+    run_single_splat_vs_brute(
+        "OpenCVPinholeOuterValidBranch", ::PINHOLE, 2200, 256,
+        {512.f, 0.f, 1100.5f, 0.f, 512.f, 128.5f, 0.f, 0.f, 1.f}, {-0.75f, 0.1875f, 0.f, 0.f, 0.f, 0.f}, {},
+        {2.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 0.f},
+        {0.001f, 0.001f, 0.001f}, 0.9f,
+        2124, 128, 0.85f, true);
+
+    // 1h. ThinPrismFisheye strong thin-prism coefficient: converged inverse must match forward projection & tiles.
+    {
+        const float th_star = (-1.0f + std::sqrt(1.9f)) / 0.3f;
+        run_single_splat_vs_brute(
+            "ThinPrismFisheyeConvergedInverse", ::THIN_PRISM_FISHEYE, 3072, 1024,
+            {800.f, 0.f, 1536.5f, 0.f, 800.f, 512.5f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.05f, 0.f, 0.f},
+            {std::sin(th_star), 0.f, std::cos(th_star)}, {1.f, 0.f, 0.f, 0.f},
+            {0.0001f, 0.0001f, 0.0001f}, 0.9f,
+            2736, 512, 0.85f, false);
+    }
+
+    // 1i. PerfectPinhole centered subpixel Gaussian with radius_clip == 0 (raw half-extent rounds to 0 in fp32).
+    run_single_splat_vs_brute(
+        "PerfectPinholeCenteredSubpixel", ::PINHOLE, 64, 64,
+        {64.f, 0.f, 32.5f, 0.f, 64.f, 32.5f, 0.f, 0.f, 1.f}, {}, {},
+        {0.f, 0.f, 2.f}, {1.f, 0.f, 0.f, 0.f},
+        {1e-9f, 1e-9f, 1e-9f}, 0.9f,
+        32, 32, 0.85f, true);
+
+    // 1j. OpenCVPinhole disc crossing camera plane z = 0 with mild distortion (must fail open, no missed tiles).
+    run_single_splat_vs_brute(
+        "OpenCVPinholeCrossesCameraPlane", ::PINHOLE, 2048, 2048,
+        {1024.f, 0.f, 1024.f, 0.f, 1024.f, 1024.f, 0.f, 0.f, 1.f}, {0.001f, 0.f, 0.f, 0.f, 0.f, 0.f}, {},
+        {-0.98485536f, 0.66858466f, 1.f}, {-0.35408288f, -0.22494091f, 0.24853428f, 0.87307366f},
+        {0.04939185f, 0.10441737f, 2.31985444f}, 0.9f,
+        1200, 2000, 0.0045f, false);
+
+    // 1k. OpenCVPinhole interior distortion fold (k1 = -0.3, fold crest strictly inside rotated ellipse).
+    run_single_splat_vs_brute(
+        "OpenCVPinholeInteriorFold", ::PINHOLE, 2048, 2048,
+        {1024.f, 0.f, 1024.5f, 0.f, 1024.f, 1024.5f, 0.f, 0.f, 1.f}, {-0.3f, 0.f, 0.f, 0.f, 0.f, 0.f}, {},
+        {0.f, 0.f, 1.f}, {0.92387953f, 0.f, 0.f, 0.38268343f},
+        {0.52f, 0.51f, 0.01f}, 0.9f,
+        1624, 1024, 0.35f, false);
+
+    // 1l. ThinPrismFisheye stronger thin-prism (p2 = 0.09) where fixed-point is slow and 2D Newton polish recovers the ray.
+    {
+        const float th_star = (-1.0f + std::sqrt(1.0f + 4.0f * 0.27f * 1.5f)) / (2.0f * 0.27f);
+        run_single_splat_vs_brute(
+            "ThinPrismFisheyeStrongPrismNewton", ::THIN_PRISM_FISHEYE, 3072, 1024,
+            {800.f, 0.f, 1536.5f, 0.f, 800.f, 512.5f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.09f, 0.f, 0.f},
+            {std::sin(th_star), 0.f, std::cos(th_star)}, {1.f, 0.f, 0.f, 0.f},
+            {0.0001f, 0.0001f, 0.0001f}, 0.9f,
+            2736, 512, 0.85f, false);
+    }
+
+    // 1m. Fisheye & ThinPrismFisheye wide anisotropic needle passing near +Z (32-point sampling misses vertical extremum).
+    for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+        run_single_splat_vs_brute(
+            fmodel == ::FISHEYE ? "FisheyeWideAnisotropicNeedle" : "ThinPrismWideAnisotropicNeedle",
+            fmodel, 2048, 2048,
+            {500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f}, {0.f, 0.f, 0.f, 0.f},
+            fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+            {5.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 0.f},
+            {15.f, 0.45f, 0.02f}, 0.9f,
+            1024, 1350, 0.19f, false);
+    }
+
+    // 1n. Fold-free OpenCVPinhole wide anisotropic splat partially clipped by reach2 (clamping loses vertical extremum).
+    run_single_splat_vs_brute(
+        "OpenCVPinholePartiallyClippedWide", ::PINHOLE, 2048, 2048,
+        {500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f}, {0.3f, 0.f, 0.f, 0.f, 0.f, 0.f}, {},
+        {0.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 0.f},
+        {4.5f, 0.2f, 0.02f}, 0.9f,
+        2024, 1465, 0.015f, false);
+
+    // 1o. Fisheye & ThinPrismFisheye nonzero k4 with two positive stationary points: must select first root (1.0896).
+    for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+        const float th = 0.81484216f;
+        run_single_splat_vs_brute(
+            fmodel == ::FISHEYE ? "FisheyeNonzeroK4FirstRoot" : "ThinPrismNonzeroK4FirstRoot",
+            fmodel, 2048, 2048,
+            {500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f}, {-0.4f, 0.06f, 0.f, 0.0001f},
+            fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+            {std::sin(th), 0.f, std::cos(th)}, {1.f, 0.f, 0.f, 0.f},
+            {0.001f, 0.001f, 0.001f}, 0.9f,
+            1334, 1024, 0.85f, false);
+    }
+
+    // 1p. OpenCVPinhole high-aspect-ratio minor eigenvalue cancellation (1e-6 ratio must keep exact vertical extent).
+    run_single_splat_vs_brute(
+        "OpenCVPinholeHighAspectMinorEigenvalue", ::PINHOLE, 2048, 2048,
+        {2044.f, 0.f, 1024.5f, 0.f, 2044.f, 1024.5f, 0.f, 0.f, 1.f}, {1e-7f, 0.f, 0.f, 0.f, 0.f, 0.f}, {},
+        {0.f, 0.f, 1.f}, {1.f, 0.f, 0.f, 0.f},
+        {73.5f, 0.07387f, 0.074f}, 0.9f,
+        1024, 1536, 0.0040f, false);
+
+    // 1r. PerfectPinhole ill-conditioned diagonal needle: double-precision covariance and slab must match
+    // full-image brute force including both rim tiles (1536, 831) [col 96] and (1552, 863) [col 97].
+    {
+        // Angle 0.85054 rad produces cov ~ (1.1375e11, 1.2963e11, 1.4772e11) with exact minor radius 514.271 px.
+        const float half_ang = 0.5f * 0.85054f;
+        run_single_splat_vs_brute(
+            "PinholeDiagonalSlabIllConditionedFullImage", ::PINHOLE, 2048, 2048,
+            {2044.f, 0.f, 1024.5f, 0.f, 2044.f, 1024.5f, 0.f, 0.f, 1.f}, {}, {},
+            {0.f, 0.f, 1.f}, {std::cos(half_ang), 0.f, 0.f, std::sin(half_ang)},
+            {73.5f, 0.074f, 0.074f}, 0.9f,
+            1536, 831, 0.0040f, true);
+        run_single_splat_vs_brute(
+            "PinholeDiagonalSlabIllConditionedTile97", ::PINHOLE, 2048, 2048,
+            {2044.f, 0.f, 1024.5f, 0.f, 2044.f, 1024.5f, 0.f, 0.f, 1.f}, {}, {},
+            {0.f, 0.f, 1.f}, {std::cos(half_ang), 0.f, 0.f, std::sin(half_ang)},
+            {73.5f, 0.074f, 0.074f}, 0.9f,
+            1552, 863, 0.0040f, false);
+    }
+
+    // 1s. FTZ-proof rescaled quaternion projection: extreme finite scales (1e20, 1e-24, subnormal 1e-40)
+    // and mixed normal+subnormal components must match unit normalization exactly, while NaN is culled cleanly.
+    {
+        for (const float qscale : {1e20f, 1e-24f, 1e-40f}) {
+            run_single_splat_vs_brute(
+                qscale > 1.0f ? "ProjectionHugeQuatNorm"
+                              : (qscale < 1e-38f ? "ProjectionSubnormalQuatNorm" : "ProjectionTinyQuatNorm"),
+                ::PINHOLE, 64, 64,
+                {64.f, 0.f, 32.5f, 0.f, 64.f, 32.5f, 0.f, 0.f, 1.f}, {}, {},
+                {0.f, 0.f, 2.f}, {qscale, 0.f, 0.f, 0.f},
+                {0.2f, 0.2f, 0.2f}, 0.9f,
+                32, 32, 0.85f, true);
+        }
+        run_single_splat_vs_brute(
+            "ProjectionMixedNormalSubnormalQuat",
+            ::PINHOLE, 64, 64,
+            {64.f, 0.f, 32.5f, 0.f, 64.f, 32.5f, 0.f, 0.f, 1.f}, {}, {},
+            {0.f, 0.f, 2.f}, {1.5e-38f, 0.f, 0.f, 1.0e-38f},
+            {0.4f, 0.08f, 0.2f}, 0.9f,
+            32, 32, 0.85f, true);
+        auto R_q = Tensor::eye(3, Device::CPU);
+        auto T_q = Tensor::zeros({3}, Device::CPU);
+        Camera nan_cam(R_q, T_q, 64.f, 64.f, 32.5f, 32.5f,
+                       Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE,
+                       "nan_quat_cam", "", {}, 64, 64, 0);
+        auto m_q = Tensor::from_vector({0.f, 0.f, 2.f}, {1, 3}, Device::GPU);
+        auto s_q = Tensor::from_vector({std::log(0.2f), std::log(0.2f), std::log(0.2f)}, {1, 3}, Device::GPU);
+        auto q_nan = Tensor::from_vector({std::numeric_limits<float>::quiet_NaN(), 1.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+        auto sh0_q = Tensor::full({1, 1, 3}, 1.0f, Device::GPU);
+        auto shn_q = Tensor::zeros({1, 0, 3}, Device::GPU);
+        auto op_q = Tensor::full({1}, 2.0f, Device::GPU);
+        auto bg_q = Tensor::zeros({3}, Device::GPU);
+        SplatData sp_nan(0, m_q, sh0_q, shn_q, s_q, q_nan, op_q, 1.f);
+        auto fwd_nan = gsplat_rasterize_forward(nan_cam, sp_nan, bg_q, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+        ASSERT_TRUE(fwd_nan.has_value());
+        EXPECT_EQ(fwd_nan->second.n_isects, 0);
+        for (float a : fwd_nan->first.alpha.cpu().to_vector()) {
+            ASSERT_TRUE(std::isfinite(a));
+            EXPECT_FLOAT_EQ(a, 0.0f);
+        }
+        release_ctx_arena(fwd_nan->second);
+    }
+
+    // 1t. Large world translation cancellation: projection must subtract world ray origin (-R_inv * t)
+    // before rotating into camera space so translated micro-splats cover the exact rasterized tile.
+    {
+        constexpr uint32_t W_t = 4096, H_t = 4096;
+        const uint32_t tw_t = (W_t + tile_size - 1) / tile_size;
+        const uint32_t th_t = (H_t + tile_size - 1) / tile_size;
+        // R maps (x, y, z) -> (z, x, y); t = (-2^-11, -16384, 0); mean = (16384, 1, 2^-11) => exact mean_c = (0, 0, 1).
+        auto vm_t = Tensor::from_vector({
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                            -1.f / 2048.f,
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            -16384.f,
+                                            0.f,
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                        },
+                                        {1, 4, 4}, Device::GPU);
+        auto K_t = Tensor::from_vector({4096.f, 0.f, 2048.5f, 0.f, 4096.f, 2048.5f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+        auto m_t = Tensor::from_vector({16384.f, 1.f, 1.f / 2048.f}, {1, 3}, Device::GPU);
+        auto q_t = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+        const float ls_t = std::log(5e-5f);
+        auto s_t = Tensor::from_vector({ls_t, ls_t, ls_t}, {1, 3}, Device::GPU);
+        auto o_t = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+        auto c_t = Tensor::from_vector({0.8f, 0.4f, 0.2f}, {1, 1, 3}, Device::GPU);
+        auto radii_t = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+        auto means2d_t = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+        auto depths_t = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+        auto conics_t = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+        auto tpg_t = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+        auto toffs_t = Tensor::empty({tw_t * th_t + 1}, Device::GPU, DataType::Int32);
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, m_t.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), o_t.ptr<float>(),
+            vm_t.ptr<float>(), nullptr, K_t.ptr<float>(), 1, 1, W_t, H_t,
+            0.3f, 0.01f, 10000.0f, 0.0f, false, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+            nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const uint32_t probe_tile_t = (2048u / tile_size) * tw_t + (2048u / tile_size);
+        const gsplat_lfs::TileRange range_t{probe_tile_t, probe_tile_t + 1};
+        const auto isect_t = gsplat_lfs::intersect_tile(workspace, means2d_t.ptr<float>(), radii_t.ptr<int32_t>(), depths_t.ptr<float>(), 1, tile_size, tw_t, th_t, tpg_t.ptr<int32_t>(), toffs_t.ptr<int32_t>(), nullptr, range_t, conics_t.ptr<float>());
+        ASSERT_GT(isect_t.n_isects, 0) << "PinholeLargeWorldTranslationCancellation missed target tile (col 128)";
+        auto rend_t = Tensor::zeros({1, 3, H_t, W_t}, Device::GPU, DataType::Float32);
+        auto alp_t = Tensor::zeros({1, H_t, W_t, 1}, Device::GPU, DataType::Float32);
+        auto lids_t = Tensor::zeros({1, H_t, W_t}, Device::GPU, DataType::Int32);
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_t.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_t.n_isects), .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_t.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = toffs_t.ptr<int32_t>(), .flatten_ids = isect_t.flatten_ids, .tiles = range_t}, 3, {rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        float a_t = 0.0f;
+        ASSERT_EQ(cudaMemcpy(&a_t, alp_t.ptr<float>() + static_cast<size_t>(2048) * W_t + 2048,
+                             sizeof(float), cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_GT(a_t, 0.85f) << "PinholeLargeWorldTranslationCancellation";
+
+        // 1t2. Global-shutter pose parity on rotated translated camera (Z rotation 1.446127 rad, t=(0,16384,0)):
+        // projection and rasterizer must use the identical global-shutter pose (no slerp(q,q,0.5) vs 0.0 drift).
+        const float rz_ang = 1.446127f;
+        const float cz = std::cos(rz_ang), sz = std::sin(rz_ang);
+        // R_w2c = Rz(rz_ang), t = (0, 16384, 0) => R_inv = Rz(-rz_ang), cam_o = -R_inv * t = (-16384*sz, -16384*cz, 0).
+        auto vm_z = Tensor::from_vector({
+                                            cz,
+                                            -sz,
+                                            0.f,
+                                            0.f,
+                                            sz,
+                                            cz,
+                                            0.f,
+                                            16384.f,
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                        },
+                                        {1, 4, 4}, Device::GPU);
+        const glm::fquat qz = glm::quat_cast(glm::fmat3(cz, sz, 0.f, -sz, cz, 0.f, 0.f, 0.f, 1.f));
+        const glm::fmat3 R_inv_z = glm::mat3_cast(glm::inverse(qz));
+        const glm::fvec3 cam_o_z = -R_inv_z * glm::fvec3(0.f, 16384.f, 0.f);
+        const glm::fvec3 mean_z_w = cam_o_z + R_inv_z * glm::fvec3(0.f, 0.f, 1.f);
+        auto m_z = Tensor::from_vector({mean_z_w.x, mean_z_w.y, mean_z_w.z}, {1, 3}, Device::GPU);
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, m_z.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), o_t.ptr<float>(),
+            vm_z.ptr<float>(), nullptr, K_t.ptr<float>(), 1, 1, W_t, H_t,
+            0.3f, 0.01f, 10000.0f, 0.0f, false, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+            nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto isect_z = gsplat_lfs::intersect_tile(workspace, means2d_t.ptr<float>(), radii_t.ptr<int32_t>(), depths_t.ptr<float>(), 1, tile_size, tw_t, th_t, tpg_t.ptr<int32_t>(), toffs_t.ptr<int32_t>(), nullptr, gsplat_lfs::TileRange{}, conics_t.ptr<float>());
+        ASSERT_GT(isect_z.n_isects, 0) << "GlobalShutterRotatedTranslationPoseParity emitted zero intersections";
+        const auto m2d_z = means2d_t.cpu().to_vector();
+        const uint32_t px_z = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(m2d_z[0])), 0, static_cast<int>(W_t) - 1));
+        const uint32_t py_z = static_cast<uint32_t>(std::clamp(static_cast<int>(std::floor(m2d_z[1])), 0, static_cast<int>(H_t) - 1));
+        const uint32_t tile_z = (py_z / tile_size) * tw_t + (px_z / tile_size);
+        const gsplat_lfs::TileRange range_z{tile_z, tile_z + 1};
+        rend_t.zero_();
+        alp_t.zero_();
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_z.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_z.n_isects), .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_z.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = toffs_t.ptr<int32_t>(), .flatten_ids = isect_z.flatten_ids, .tiles = range_z}, 3, {rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // Verify brute-force rasterization agrees identically on the target tile (and hits alpha > 0.85).
+        std::vector<int32_t> brute_offs_z(tw_t * th_t + 1, 0);
+        for (uint32_t t = tile_z + 1; t <= tw_t * th_t; ++t)
+            brute_offs_z[t] = 1;
+        auto boffs_z = Tensor::from_vector(brute_offs_z, {tw_t * th_t + 1}, Device::GPU);
+        auto bfids_z = Tensor::from_vector({0}, {1}, Device::GPU);
+        auto alp_zb = Tensor::zeros({1, H_t, W_t, 1}, Device::GPU, DataType::Float32);
+        gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_z.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = 1, .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_z.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = boffs_z.ptr<int32_t>(), .flatten_ids = bfids_z.ptr<int32_t>(), .tiles = range_z}, 3, {rend_t.ptr<float>(), alp_zb.ptr<float>(), lids_t.ptr<int32_t>()});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        // Compare all 256 pixels in the projected tile: exact must match brute-force bit-for-bit
+        // (and hit a contributing pixel well above ALPHA_THRESHOLD; scale=5e-5 is ~0.2 px wide).
+        const uint32_t tx_z = (tile_z % tw_t) * tile_size;
+        const uint32_t ty_z = (tile_z / tw_t) * tile_size;
+        float max_brute_z = 0.0f, max_diff_z = 0.0f;
+        std::vector<float> row_e(tile_size), row_b(tile_size);
+        for (uint32_t dy = 0; dy < tile_size; ++dy) {
+            const size_t row_off = static_cast<size_t>(ty_z + dy) * W_t + tx_z;
+            ASSERT_EQ(cudaMemcpy(row_e.data(), alp_t.ptr<float>() + row_off, tile_size * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(row_b.data(), alp_zb.ptr<float>() + row_off, tile_size * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            for (uint32_t dx = 0; dx < tile_size; ++dx) {
+                max_brute_z = std::max(max_brute_z, row_b[dx]);
+                max_diff_z = std::max(max_diff_z, std::fabs(row_e[dx] - row_b[dx]));
+            }
+        }
+        EXPECT_GT(max_brute_z, 0.02f) << "GlobalShutterRotatedTranslationPoseParity";
+        EXPECT_FLOAT_EQ(max_diff_z, 0.0f) << "GlobalShutterRotatedTranslationPoseParity";
+
+        // 1v. Mip dilation camera-space Jacobian under large world translation (65536, 0, 1) with t=(-65536, 0, 0):
+        // world-space finite differences would cancel h=0.001 and zero out dilation (alpha 0.9 instead of ~0.1104).
+        auto vm_m = Tensor::from_vector({
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            -65536.f,
+                                            0.f,
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            0.f,
+                                            1.f,
+                                        },
+                                        {1, 4, 4}, Device::GPU);
+        auto m_m = Tensor::from_vector({65536.f, 0.f, 1.f}, {1, 3}, Device::GPU);
+        auto comp_m = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+        auto dil_m = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, m_m.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), o_t.ptr<float>(),
+            vm_m.ptr<float>(), nullptr, K_t.ptr<float>(), 1, 1, W_t, H_t,
+            0.3f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+            comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const float dil_val = dil_m.cpu().to_vector()[0];
+        const float comp_val = comp_m.cpu().to_vector()[0];
+        EXPECT_GT(dil_val, 1e-8f) << "PinholeMipDilationLargeWorldTranslation";
+        EXPECT_NEAR(comp_val * 0.9f, 0.1104f, 0.01f) << "PinholeMipDilationLargeWorldTranslation";
+
+        // 1w. OpenCVPinhole valid distorted splat with 0 < icD <= 0.8 (k1=-0.21, mean_c=(1,0,1), icD=0.79):
+        // unbounded mip-Jacobian queries must not reject physical rays at the UT icD > 0.8 threshold.
+        {
+            auto K_d = Tensor::from_vector({1000.f, 0.f, 1024.5f, 0.f, 1000.f, 1024.5f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            auto rad_d = Tensor::from_vector({-0.21f, 0.f, 0.f, 0.f, 0.f, 0.f}, {1, 6}, Device::GPU);
+            auto m_d = Tensor::from_vector({1.f, 0.f, 1.f}, {1, 3}, Device::GPU);
+            const float ls_d = std::log(1e-4f);
+            auto s_d = Tensor::from_vector({ls_d, ls_d, ls_d}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_d.ptr<float>(), q_t.ptr<float>(), s_d.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_d.ptr<float>(), 1, 1, 2048, 2048,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+                rad_d.ptr<float>(), nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float dil_d = dil_m.cpu().to_vector()[0];
+            const float comp_d = comp_m.cpu().to_vector()[0];
+            EXPECT_NEAR(dil_d, 2.4133e-7f, 2e-8f) << "OpenCVPinholeMipDilationLowIcD";
+            EXPECT_NEAR(comp_d * 0.9f, 0.03581f, 3e-3f) << "OpenCVPinholeMipDilationLowIcD";
+
+            // 1w2. OpenCVPinhole valid distorted splat right beside rational denominator pole
+            // (k=(-1.2783203125, 0.28125, 0, -0.99609375, 0, 0), p=(0, -1/12), mean_c=(-1, 0, 1)):
+            // analytic camera-space Jacobian must yield dilation ~4.47182e-9 and alpha ~0.019686.
+            auto rad_p = Tensor::from_vector({-1.2783203125f, 0.28125f, 0.f, -0.99609375f, 0.f, 0.f}, {1, 6}, Device::GPU);
+            auto tan_p = Tensor::from_vector({0.f, -1.f / 12.f}, {1, 2}, Device::GPU);
+            auto m_p = Tensor::from_vector({-1.f, 0.f, 1.f}, {1, 3}, Device::GPU);
+            const float ls_p = std::log(1e-5f);
+            auto s_p = Tensor::from_vector({ls_p, ls_p, ls_p}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_p.ptr<float>(), q_t.ptr<float>(), s_p.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_d.ptr<float>(), 1, 1, 2048, 2048,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+                rad_p.ptr<float>(), tan_p.ptr<float>(), nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const float dil_p = dil_m.cpu().to_vector()[0];
+            const float comp_p = comp_m.cpu().to_vector()[0];
+            EXPECT_NEAR(dil_p, 4.47182e-9f, 5e-11f) << "OpenCVPinholeMipDilationNearPole";
+            EXPECT_NEAR(comp_p * 0.9f, 0.019686f, 2e-4f) << "OpenCVPinholeMipDilationNearPole";
+
+            // 1w3. OpenCVPinhole double-zero rational pole (icD = 1, huge dicD ~ 2.94e7):
+            // factored double-precision area Jacobian avoids FP32 row rounding and preserves dilation ~8.38207e-15.
+            auto K_dp = Tensor::from_vector({576.f, 0.f, 512.5f, 0.f, 576.f, 512.5f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            auto rad_dp = Tensor::from_vector({-3.f, 0.5000002384185791f, 3.f, -1.9999998807907104f, 0.f, 0.f}, {1, 6}, Device::GPU);
+            auto m_dp = Tensor::from_vector({0.5f, 0.5f, 1.f}, {1, 3}, Device::GPU);
+            const float ls_dp = std::log(1e-8f);
+            auto s_dp = Tensor::from_vector({ls_dp, ls_dp, ls_dp}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_dp.ptr<float>(), q_t.ptr<float>(), s_dp.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_dp.ptr<float>(), 1, 1, 1024, 1024,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+                rad_dp.ptr<float>(), nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_NEAR(dil_m.cpu().to_vector()[0], 8.38207e-15f, 1e-16f) << "OpenCVPinholeMipDoubleZeroPole";
+            EXPECT_NEAR(comp_m.cpu().to_vector()[0] * 0.9f, 0.010611f, 2e-4f) << "OpenCVPinholeMipDoubleZeroPole";
+
+            // 1w6. Same angular geometry as 1w3 scaled down 64x (scale=1.5625e-10, sigma2=2.0464e-18):
+            // normalized double-precision mip_compensation must avoid FP32 FTZ numerator underflow (~6e-40)
+            // and preserve both alpha ~0.010611 and nonzero footprint radii.
+            auto m_dp64 = Tensor::from_vector({0.5f / 64.f, 0.5f / 64.f, 1.f / 64.f}, {1, 3}, Device::GPU);
+            const float ls_dp64 = std::log(1e-8f / 64.f);
+            auto s_dp64 = Tensor::from_vector({ls_dp64, ls_dp64, ls_dp64}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_dp64.ptr<float>(), q_t.ptr<float>(), s_dp64.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_dp.ptr<float>(), 1, 1, 1024, 1024,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+                rad_dp.ptr<float>(), nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_NEAR(dil_m.cpu().to_vector()[0], 2.04640e-18f, 5e-20f) << "MipCompensationTinyScaleNoFtzUnderflow";
+            EXPECT_NEAR(comp_m.cpu().to_vector()[0] * 0.9f, 0.010611f, 2e-4f) << "MipCompensationTinyScaleNoFtzUnderflow";
+            EXPECT_GT(radii_t.cpu().to_vector()[0], 0) << "MipCompensationTinyScaleNoFtzUnderflow";
+
+            // 1w7. Mip effective-scale overflow guard (scale=(1e20, 1, 1), mean=(0,0,2), f=512, eps2d=0.1):
+            // safe_hypot2 in dilated_scale must not square 1e20 into Inf and cull a visible splat.
+            auto K_ov = Tensor::from_vector({512.f, 0.f, 32.5f, 0.f, 512.f, 32.5f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            auto m_ov = Tensor::from_vector({0.f, 0.f, 2.f}, {1, 3}, Device::GPU);
+            auto s_ov = Tensor::from_vector({std::log(1e20f), 0.f, 0.f}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_ov.ptr<float>(), q_t.ptr<float>(), s_ov.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_ov.ptr<float>(), 1, 1, 64, 64,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+                nullptr, nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_GT(radii_t.cpu().to_vector()[0], 0) << "MipDilatedScaleOverflowGuard";
+            EXPECT_NEAR(comp_m.cpu().to_vector()[0] * 0.9f, 0.9f, 1e-3f) << "MipDilatedScaleOverflowGuard";
+
+            // 1w4. Fisheye near first radial fold (k1=-1/3, theta=0.9995, f=1000, scale=0.00063):
+            // analytic area Jacobian must give alpha ~0.002821 (below 1/255), avoiding finite-difference truncation.
+            auto rad_ff = Tensor::from_vector({-1.f / 3.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            const float th_ff = 0.9995f;
+            auto m_ff = Tensor::from_vector({-std::sin(th_ff), 0.f, std::cos(th_ff)}, {1, 3}, Device::GPU);
+            const float ls_ff = std::log(0.00063f);
+            auto s_ff = Tensor::from_vector({ls_ff, ls_ff, ls_ff}, {1, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_ff.ptr<float>(), q_t.ptr<float>(), s_ff.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_d.ptr<float>(), 1, 1, 2048, 2048,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::FISHEYE, ut_params, ::ShutterType::GLOBAL,
+                rad_ff.ptr<float>(), nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_NEAR(comp_m.cpu().to_vector()[0] * 0.9f, 0.002821f, 5e-5f) << "FisheyeMipNearFold";
+
+            // 1w5. Equirectangular near north pole (pixel (8192, 0) in 16384x8192, scale=1.5e-7):
+            // analytic area Jacobian must give alpha ~0.007124 (above 1/255), avoiding finite-difference error.
+            const double elev_eq = 3.14159265358979323846 * (0.5 / 8192.0 - 0.5);
+            auto m_eq = Tensor::from_vector({0.f, static_cast<float>(std::sin(elev_eq)), static_cast<float>(std::cos(elev_eq))},
+                                            {1, 3}, Device::GPU);
+            const float ls_eq = std::log(1.5e-7f);
+            auto s_eq = Tensor::from_vector({ls_eq, ls_eq, ls_eq}, {1, 3}, Device::GPU);
+            auto K_eq = Tensor::from_vector({16384.f, 0.f, 0.f, 0.f, 8192.f, 0.f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_eq.ptr<float>(), q_t.ptr<float>(), s_eq.ptr<float>(), o_t.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K_eq.ptr<float>(), 1, 1, 16384, 8192,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL,
+                nullptr, nullptr, nullptr,
+                radii_t.ptr<int32_t>(), means2d_t.ptr<float>(), depths_t.ptr<float>(), conics_t.ptr<float>(),
+                comp_m.ptr<float>(), dil_m.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            EXPECT_NEAR(comp_m.cpu().to_vector()[0] * 0.9f, 0.007124f, 1e-4f) << "EquirectMipNearNorthPole";
+        }
+
+        // 1x. Empty exact footprint (n_isects == 0) must preserve both constant and per-pixel backgrounds
+        // on RGB and RGB_D (never clearing RGB to zero regardless of cold/warm intersection cache).
+        {
+            auto R_e = Tensor::eye(3, Device::CPU);
+            auto T_e = Tensor::zeros({3}, Device::CPU);
+            Camera empty_cam(R_e, T_e, 64.f, 64.f, 32.f, 32.5f,
+                             Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE,
+                             "empty_bg_cam", "", {}, 64, 64, 0);
+            auto m_e = Tensor::from_vector({0.5f, 0.f, 1.f}, {1, 3}, Device::GPU);
+            const float ls_e = std::log(0.001f);
+            auto s_e = Tensor::from_vector({ls_e, ls_e, ls_e}, {1, 3}, Device::GPU);
+            auto q_e = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto sh0_e = Tensor::full({1, 1, 3}, 1.0f, Device::GPU);
+            auto shn_e = Tensor::zeros({1, 0, 3}, Device::GPU);
+            auto op_e = Tensor::full({1}, std::log(0.9f / 0.1f), Device::GPU);
+            SplatData sp_e(0, m_e, sh0_e, shn_e, s_e, q_e, op_e, 1.f);
+            auto bg_const = Tensor::from_vector({0.25f, 0.5f, 0.75f}, {3}, Device::GPU);
+            std::vector<float> bg_img_h(3 * 64 * 64);
+            for (int c = 0; c < 3; ++c)
+                for (int i = 0; i < 64 * 64; ++i)
+                    bg_img_h[c * 64 * 64 + i] = 0.1f * (c + 1) + 0.0001f * static_cast<float>(i % 64);
+            auto bg_img = Tensor::from_vector(bg_img_h, {3, 64, 64}, Device::GPU);
+
+            auto m_warm = Tensor::from_vector({0.f, 0.f, 1.f}, {1, 3}, Device::GPU);
+            const float ls_warm = std::log(0.2f);
+            auto s_warm = Tensor::from_vector({ls_warm, ls_warm, ls_warm}, {1, 3}, Device::GPU);
+            SplatData sp_warm(0, m_warm, sh0_e, shn_e, s_warm, q_e, op_e, 1.f);
+
+            for (const bool cold_cache : {true, false}) {
+                for (const auto mode : {GsplatRenderMode::RGB, GsplatRenderMode::RGB_D}) {
+                    if (cold_cache) {
+                        ASSERT_TRUE(release_gsplat_caches());
+                    } else {
+                        auto fwd_w = gsplat_rasterize_forward(empty_cam, sp_warm, bg_const, 0, 0, 0, 0, 1.f, false, mode, true);
+                        ASSERT_TRUE(fwd_w.has_value());
+                        ASSERT_GT(fwd_w->second.n_isects, 0);
+                        release_ctx_arena(fwd_w->second);
+                    }
+                    // Constant background
+                    auto fwd_c = gsplat_rasterize_forward(empty_cam, sp_e, bg_const, 0, 0, 0, 0, 1.f, false, mode, true);
+                    ASSERT_TRUE(fwd_c.has_value());
+                    EXPECT_EQ(fwd_c->second.n_isects, 0);
+                    const auto img_c = fwd_c->first.image.cpu().to_vector();
+                    const auto alp_c = fwd_c->first.alpha.cpu().to_vector();
+                    for (int i = 0; i < 64 * 64; ++i) {
+                        EXPECT_FLOAT_EQ(img_c[0 * 64 * 64 + i], 0.25f);
+                        EXPECT_FLOAT_EQ(img_c[1 * 64 * 64 + i], 0.50f);
+                        EXPECT_FLOAT_EQ(img_c[2 * 64 * 64 + i], 0.75f);
+                        EXPECT_FLOAT_EQ(alp_c[i], 0.0f);
+                    }
+                    if (mode == GsplatRenderMode::RGB_D) {
+                        for (float d : fwd_c->first.depth.cpu().to_vector())
+                            EXPECT_FLOAT_EQ(d, 0.0f);
+                    }
+                    release_ctx_arena(fwd_c->second);
+
+                    // Per-pixel background image
+                    if (cold_cache)
+                        ASSERT_TRUE(release_gsplat_caches());
+                    auto fwd_i = gsplat_rasterize_forward(empty_cam, sp_e, bg_const, 0, 0, 0, 0, 1.f, false, mode, true, bg_img);
+                    ASSERT_TRUE(fwd_i.has_value());
+                    EXPECT_EQ(fwd_i->second.n_isects, 0);
+                    const auto img_i = fwd_i->first.image.cpu().to_vector();
+                    for (size_t idx = 0; idx < bg_img_h.size(); ++idx)
+                        EXPECT_FLOAT_EQ(img_i[idx], bg_img_h[idx]);
+                    if (mode == GsplatRenderMode::RGB_D) {
+                        for (float d : fwd_i->first.depth.cpu().to_vector())
+                            EXPECT_FLOAT_EQ(d, 0.0f);
+                    }
+                    release_ctx_arena(fwd_i->second);
+                }
+            }
+        }
+
+        // 1y. PerfectPinhole image-edge FP32 unprojection rounding (fx=512, cx=-511.500030517578125,
+        // mean=(4096,0,4096), scale=2^-16): padded AABB must include pixel (0, 32) matching brute force.
+        run_single_splat_vs_brute(
+            "PerfectPinholeEdgeUnprojectionRounding", ::PINHOLE, 64, 64,
+            {512.f, 0.f, -511.500030517578125f, 0.f, 512.f, 32.5f, 0.f, 0.f, 1.f}, {}, {},
+            {4096.f, 0.f, 4096.f}, {1.f, 0.f, 0.f, 0.f},
+            {1.f / 65536.f, 1.f / 65536.f, 1.f / 65536.f}, 0.9f,
+            0, 32, 0.85f, true);
+
+        // 1z. OpenCVPinhole tiny normalized ellipse (half-width ~2.68e-8 < 0.5 ULP of 1.0f) under steep
+        // distortion slope (~6145): double-precision rim evaluation + Jacobian-amplified FP32 quantization pad
+        // must cover edge pixel (4095, 2047) even when opac=0.01 and k0=-0.9990233182907104.
+        run_single_splat_vs_brute(
+            "OpenCVPinholeSmallRimSteepSlopeEdge", ::PINHOLE, 4096, 4096,
+            {2048.f, 0.f, 2047.5f, 0.f, 2048.f, 2047.5f, 0.f, 0.f, 1.f},
+            {-0.9990233778953552f, 0.f, 0.f, 0.5009765625f, 0.f, -1.5f}, {},
+            {8192.f, 0.f, 8192.f}, {1.f, 0.f, 0.f, 0.f},
+            {1.f / 16384.f, 1.f / 16384.f, 1.f / 16384.f}, 0.1f,
+            4095, 2047, 0.05f, false);
+        run_single_splat_vs_brute(
+            "OpenCVPinholeQuantizedInverseRayEdge", ::PINHOLE, 4096, 4096,
+            {2048.f, 0.f, 2047.5f, 0.f, 2048.f, 2047.5f, 0.f, 0.f, 1.f},
+            {-0.9990233182907104f, 0.f, 0.f, 0.5009765625f, 0.f, -1.5f}, {},
+            {8192.f, 0.f, 8192.f}, {1.f, 0.f, 0.f, 0.f},
+            {1.f / 16384.f, 1.f / 16384.f, 1.f / 16384.f}, 0.01f,
+            4095, 2047, 0.008f, false);
+        // Near-cancelling rational radial polynomial: FP32 Horner rounding shifts icD differently from double.
+        run_single_splat_vs_brute(
+            "OpenCVPinholeRationalPolyRoundingEdge", ::PINHOLE, 4096, 4096,
+            {2048.f, 0.f, 2047.5f, 0.f, 2048.f, 2047.5f, 0.f, 0.f, 1.f},
+            {-2.99609375f, 2.984375f, -0.9843748807907104f, -2.99609375f, 3.0f, -1.0f}, {},
+            {8192.f, 0.f, 8192.f}, {1.f, 0.f, 0.f, 0.f},
+            {1.f / 16384.f, 1.f / 16384.f, 1.f / 16384.f}, 0.01f,
+            4095, 2047, 0.008f, false);
+
+        // 1z2. ThinPrismFisheye valid ray whose tangential shift pushes |uv| (0.7056) above pure-radial
+        // max_normalized_dist (0.6667): coupled 2D Newton fallback must converge to theta=0.9 at (1906, 1024).
+        run_single_splat_vs_brute(
+            "ThinPrismFisheyeCoupledFallbackAboveRadialMax", ::THIN_PRISM_FISHEYE, 2048, 2048,
+            {1250.f, 0.f, 1024.5f, 0.f, 1250.f, 1024.5f, 0.f, 0.f, 1.f},
+            {-1.f / 3.f, 0.f, 0.f, 0.f}, {0.f, 0.02f, 0.f, 0.f},
+            {std::sin(0.9f), 0.f, std::cos(0.9f)}, {1.f, 0.f, 0.f, 0.f},
+            {0.002f, 0.002f, 0.002f}, 0.9f,
+            1906, 1024, 0.85f, false);
+        // 1z3. ThinPrismFisheye near-inflection plateau at 0.5*max_angle (df(1.0) ~ 7.5e-4) with |uv| > max_norm_dist:
+        // damped coupled 2D Newton must clamp the huge initial step and converge to theta=1.9585104 at (1541, 1024).
+        run_single_splat_vs_brute(
+            "ThinPrismFisheyeDampedCoupledAboveCeiling", ::THIN_PRISM_FISHEYE, 2048, 2048,
+            {500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f},
+            {-0.749666690826416f, 0.2999500036239624f, -0.0357142873108387f, 0.f},
+            {0.f, 0.001f, 0.f, 0.f},
+            {std::sin(1.9585104f), 0.f, std::cos(1.9585104f)}, {1.f, 0.f, 0.f, 0.f},
+            {0.002f, 0.002f, 0.002f}, 0.9f,
+            1541, 1024, 0.85f, false);
+        // 1z4. ThinPrismFisheye steep radial polynomial (k4=0.015625, u=3.08203125 at pixel (1813, 1024)):
+        // FP32 adjacent angles give residual^2 = 5.12e-13 > 2.5e-13; double-precision coupled Newton must accept.
+        run_single_splat_vs_brute(
+            "ThinPrismFisheyeSteepK4DoublePrecisionResidual", ::THIN_PRISM_FISHEYE, 2048, 2048,
+            {256.f, 0.f, 1024.5f, 0.f, 256.f, 1024.5f, 0.f, 0.f, 1.f},
+            {0.f, 0.f, 0.f, 0.015625f}, {0.f, 0.f, 0.f, 0.f},
+            {std::sin(1.65178842f), 0.f, std::cos(1.65178842f)}, {1.f, 0.f, 0.f, 0.f},
+            {0.002f, 0.002f, 0.002f}, 0.9f,
+            1813, 1024, 0.85f, false);
+        // 1z5. Equirectangular polar pixel (0, 0) in 16x16 crop at offset (8192, 0) of 16384x8192 under Rz(45 deg):
+        // FP32 world-ray rotation rounding amplified by 1/cos(lat) must still be covered by footprint bounds.
+        {
+            constexpr uint32_t EW = 16, EH = 16;
+            const float c45 = std::cos(3.14159265358979323846f * 0.25f);
+            const float s45 = std::sin(3.14159265358979323846f * 0.25f);
+            auto vm_rot = Tensor::from_vector({c45, -s45, 0.f, 0.f,
+                                               s45, c45, 0.f, 0.f,
+                                               0.f, 0.f, 1.f, 0.f,
+                                               0.f, 0.f, 0.f, 1.f},
+                                              {1, 4, 4}, Device::GPU);
+            auto K_p = Tensor::from_vector({16384.f, 0.f, 8192.f, 0.f, 8192.f, 0.f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            // Query the exact GPU unprojected camera ray at local pixel (0, 0) and rotate to world space.
+            auto rays_p = Tensor::empty({EH, EW, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_p.ptr<float>(), EW, EH, K_p.ptr<float>(),
+                                             ::EQUIRECTANGULAR, nullptr, nullptr, nullptr, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_p.cpu().to_vector();
+            const glm::fvec3 ray_c(rays_h[0], rays_h[1], rays_h[2]);
+            const glm::fquat q_start = glm::quat_cast(glm::mat3(
+                c45, s45, 0.f,
+                -s45, c45, 0.f,
+                0.f, 0.f, 1.f));
+            const glm::fvec3 ray_w = glm::mat3_cast(glm::inverse(q_start)) * ray_c;
+            auto m_p = Tensor::from_vector({4096.f * ray_w.x, 4096.f * ray_w.y, 4096.f * ray_w.z}, {1, 3}, Device::GPU);
+            auto q_p = Tensor::from_vector({0.9238795325f, 0.f, 0.f, 0.3826834324f}, {1, 4}, Device::GPU);
+            auto s_p = Tensor::from_vector({-11.f, -11.f, -11.f}, {1, 3}, Device::GPU);
+            auto o_p = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+            auto c_p = Tensor::from_vector({0.8f, 0.5f, 0.2f}, {1, 1, 3}, Device::GPU);
+            auto rad_p = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+            auto m2d_p = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+            auto dep_p = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+            auto con_p = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+            auto tpg_p = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+            auto off_p = Tensor::empty({2}, Device::GPU, DataType::Int32);
+            auto rc_p = Tensor::zeros({1, 3, EH, EW}, Device::GPU);
+            auto ra_p = Tensor::zeros({1, EH, EW, 1}, Device::GPU);
+            auto lid_p = Tensor::zeros({1, EH, EW}, Device::GPU, DataType::Int32);
+            auto brute_off_p = Tensor::from_vector(std::vector<int32_t>{0, 1}, {2}, Device::GPU);
+            auto brute_ids_p = Tensor::from_vector(std::vector<int32_t>{0}, {1}, Device::GPU);
+            auto rc_b = Tensor::zeros({1, 3, EH, EW}, Device::GPU);
+            auto ra_b = Tensor::zeros({1, EH, EW, 1}, Device::GPU);
+            auto lid_b = Tensor::zeros({1, EH, EW}, Device::GPU, DataType::Int32);
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_p.ptr<float>(), .quats = q_p.ptr<float>(), .scales = s_p.ptr<float>(), .colors = c_p.ptr<float>(), .opacities = o_p.ptr<float>(), .N = 1, .n_isects = 1, .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = vm_rot.ptr<float>(), .Ks = K_p.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = brute_off_p.ptr<int32_t>(), .flatten_ids = brute_ids_p.ptr<int32_t>()}, 3, {rc_b.ptr<float>(), ra_b.ptr<float>(), lid_b.ptr<int32_t>()});
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_p.ptr<float>(), q_p.ptr<float>(), s_p.ptr<float>(), o_p.ptr<float>(),
+                vm_rot.ptr<float>(), nullptr, K_p.ptr<float>(), 1, 1, EW, EH,
+                0.3f, 0.01f, 10000.0f, 0.0f, false, ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL,
+                nullptr, nullptr, nullptr,
+                rad_p.ptr<int32_t>(), m2d_p.ptr<float>(), dep_p.ptr<float>(), con_p.ptr<float>(),
+                nullptr, nullptr, nullptr);
+            const auto isect_p = gsplat_lfs::intersect_tile(workspace, m2d_p.ptr<float>(), rad_p.ptr<int32_t>(), dep_p.ptr<float>(), 1, tile_size, 1, 1, tpg_p.ptr<int32_t>(), off_p.ptr<int32_t>(), nullptr, {}, con_p.ptr<float>());
+            ASSERT_GT(isect_p.n_isects, 0);
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_p.ptr<float>(), .quats = q_p.ptr<float>(), .scales = s_p.ptr<float>(), .colors = c_p.ptr<float>(), .opacities = o_p.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_p.n_isects), .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = vm_rot.ptr<float>(), .Ks = K_p.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = off_p.ptr<int32_t>(), .flatten_ids = isect_p.flatten_ids}, 3, {rc_p.ptr<float>(), ra_p.ptr<float>(), lid_p.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto a_b = ra_b.cpu().to_vector();
+            const auto a_p = ra_p.cpu().to_vector();
+            EXPECT_GT(a_b[0], 0.85f);
+            EXPECT_FLOAT_EQ(a_p[0], a_b[0]);
+        }
+        // 1z6. Fisheye & ThinPrismFisheye rear-axis rotation uncertainty (4096x16, f=1024, pp=(0.625, 0.125),
+        // Rx(1.9 rad), pixel (3217, 0)): azimuth uncertainty amplified by 1/sin(theta) must cover pixel (3217, 0).
+        for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+            constexpr uint32_t FW = 4096, FH = 16;
+            const uint32_t ftw = FW / tile_size;
+            const float ca = std::cos(1.9f);
+            const float sa = std::sin(1.9f);
+            auto vm_rx = Tensor::from_vector({1.f, 0.f, 0.f, 0.f,
+                                              0.f, ca, -sa, 0.f,
+                                              0.f, sa, ca, 0.f,
+                                              0.f, 0.f, 0.f, 1.f},
+                                             {1, 4, 4}, Device::GPU);
+            auto K_f = Tensor::from_vector({1024.f, 0.f, 0.625f, 0.f, 1024.f, 0.125f, 0.f, 0.f, 1.f},
+                                           {1, 3, 3}, Device::GPU);
+            auto z4 = Tensor::zeros({1, 4}, Device::GPU);
+            const float* tp_p = fmodel == ::THIN_PRISM_FISHEYE ? z4.ptr<float>() : nullptr;
+            auto rays_f = Tensor::empty({FH, FW, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_f.ptr<float>(), FW, FH, K_f.ptr<float>(),
+                                             fmodel, z4.ptr<float>(), nullptr, tp_p, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_f.cpu().to_vector();
+            const glm::fvec3 ray_c(rays_h[3217 * 3 + 0], rays_h[3217 * 3 + 1], rays_h[3217 * 3 + 2]);
+            const glm::fquat q_start = glm::quat_cast(glm::mat3(
+                1.f, 0.f, 0.f,
+                0.f, ca, sa,
+                0.f, -sa, ca));
+            const glm::fvec3 ray_w = glm::mat3_cast(glm::inverse(q_start)) * ray_c;
+            auto m_f = Tensor::from_vector({4096.f * ray_w.x, 4096.f * ray_w.y, 4096.f * ray_w.z}, {1, 3}, Device::GPU);
+            auto q_f = Tensor::from_vector({std::cos(0.95f), -std::sin(0.95f), 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto s_f = Tensor::from_vector({-12.f, -12.f, -12.f}, {1, 3}, Device::GPU);
+            auto o_f = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+            auto c_f = Tensor::from_vector({0.8f, 0.5f, 0.2f}, {1, 1, 3}, Device::GPU);
+            auto rad_f = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+            auto m2d_f = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+            auto dep_f = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+            auto con_f = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+            auto tpg_f = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+            auto off_f = Tensor::empty({ftw + 1}, Device::GPU, DataType::Int32);
+            auto rc_f = Tensor::zeros({1, 3, FH, FW}, Device::GPU);
+            auto ra_f = Tensor::zeros({1, FH, FW, 1}, Device::GPU);
+            auto lid_f = Tensor::zeros({1, FH, FW}, Device::GPU, DataType::Int32);
+            auto brute_off_f = Tensor::from_vector(std::vector<int32_t>(ftw + 1, 1), {ftw + 1}, Device::GPU);
+            {
+                std::vector<int32_t> bo(ftw + 1, 0);
+                for (uint32_t t = 202; t <= ftw; ++t)
+                    bo[t] = 1;
+                brute_off_f = Tensor::from_vector(bo, {ftw + 1}, Device::GPU);
+            }
+            auto brute_ids_f = Tensor::from_vector(std::vector<int32_t>{0}, {1}, Device::GPU);
+            auto rc_fb = Tensor::zeros({1, 3, FH, FW}, Device::GPU);
+            auto ra_fb = Tensor::zeros({1, FH, FW, 1}, Device::GPU);
+            auto lid_fb = Tensor::zeros({1, FH, FW}, Device::GPU, DataType::Int32);
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_f.ptr<float>(), .quats = q_f.ptr<float>(), .scales = s_f.ptr<float>(), .colors = c_f.ptr<float>(), .opacities = o_f.ptr<float>(), .N = 1, .n_isects = 1, .image_width = FW, .image_height = FH, .tile_size = tile_size, .viewmats0 = vm_rx.ptr<float>(), .Ks = K_f.ptr<float>(), .camera_model = fmodel, .radial_coeffs = z4.ptr<float>(), .thin_prism_coeffs = tp_p, .tile_offsets = brute_off_f.ptr<int32_t>(), .flatten_ids = brute_ids_f.ptr<int32_t>()}, 3, {rc_fb.ptr<float>(), ra_fb.ptr<float>(), lid_fb.ptr<int32_t>()});
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_f.ptr<float>(), q_f.ptr<float>(), s_f.ptr<float>(), o_f.ptr<float>(),
+                vm_rx.ptr<float>(), nullptr, K_f.ptr<float>(), 1, 1, FW, FH,
+                0.3f, 0.01f, 10000.0f, 0.0f, false, fmodel, ut_params, ::ShutterType::GLOBAL,
+                z4.ptr<float>(), nullptr, tp_p,
+                rad_f.ptr<int32_t>(), m2d_f.ptr<float>(), dep_f.ptr<float>(), con_f.ptr<float>(),
+                nullptr, nullptr, nullptr);
+            const auto isect_f = gsplat_lfs::intersect_tile(workspace, m2d_f.ptr<float>(), rad_f.ptr<int32_t>(), dep_f.ptr<float>(), 1, tile_size, ftw, 1, tpg_f.ptr<int32_t>(), off_f.ptr<int32_t>(), nullptr, {}, con_f.ptr<float>());
+            ASSERT_GT(isect_f.n_isects, 0);
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m_f.ptr<float>(), .quats = q_f.ptr<float>(), .scales = s_f.ptr<float>(), .colors = c_f.ptr<float>(), .opacities = o_f.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_f.n_isects), .image_width = FW, .image_height = FH, .tile_size = tile_size, .viewmats0 = vm_rx.ptr<float>(), .Ks = K_f.ptr<float>(), .camera_model = fmodel, .radial_coeffs = z4.ptr<float>(), .thin_prism_coeffs = tp_p, .tile_offsets = off_f.ptr<int32_t>(), .flatten_ids = isect_f.flatten_ids}, 3, {rc_f.ptr<float>(), ra_f.ptr<float>(), lid_f.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto a_fb = ra_fb.cpu().to_vector();
+            const auto a_f = ra_f.cpu().to_vector();
+            EXPECT_GT(a_fb[3217], 0.85f);
+            EXPECT_FLOAT_EQ(a_f[3217], a_fb[3217]);
+        }
+        // 1z7. Pre-fold boundary ray (k1=-1/3, pp=(1024.833374, 1024.5), pixel (1707, 1024)):
+        // FP32 radial ceiling equals delta (0.666666627), while true double ceiling (0.666666657) admits theta=0.999827.
+        for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+            run_single_splat_vs_brute(
+                fmodel == ::FISHEYE ? "FisheyePreFoldDoubleCeiling" : "ThinPrismPreFoldDoubleCeiling",
+                fmodel, 2048, 2048,
+                {1024.f, 0.f, 1024.8333740234375f, 0.f, 1024.f, 1024.5f, 0.f, 0.f, 1.f},
+                {-1.f / 3.f, 0.f, 0.f, 0.f},
+                fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+                {std::sin(0.99982735f), 0.f, std::cos(0.99982735f)}, {1.f, 0.f, 0.f, 0.f},
+                {0.002f, 0.002f, 0.002f}, 0.9f,
+                1707, 1024, 0.85f, false);
+        }
+        // 1z8. Double-precision image normalization pre-fold ray (k1=-1/3, pp=(256.174957275390625, 1024.5),
+        // pixel (800, 1436)): FP32 subtraction/division rounds delta past max_norm_d, while double normalization admits it.
+        {
+            const double ud = (800.5 - 256.174957275390625) / 1024.0;
+            const double vd = (1436.5 - 1024.5) / 1024.0;
+            const double delta = std::hypot(ud, vd);
+            const double theta = 0.9999083021801882;
+            const float sx = static_cast<float>(std::sin(theta) * (ud / delta));
+            const float sy = static_cast<float>(std::sin(theta) * (vd / delta));
+            const float sz = static_cast<float>(std::cos(theta));
+            for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+                run_single_splat_vs_brute(
+                    fmodel == ::FISHEYE ? "FisheyeDoubleNormPreFold" : "ThinPrismDoubleNormPreFold",
+                    fmodel, 2048, 2048,
+                    {1024.f, 0.f, 256.174957275390625f, 0.f, 1024.f, 1024.5f, 0.f, 0.f, 1.f},
+                    {-1.f / 3.f, 0.f, 0.f, 0.f},
+                    fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+                    {sx, sy, sz}, {1.f, 0.f, 0.f, 0.f},
+                    {0.002f, 0.002f, 0.002f}, 0.9f,
+                    800, 1436, 0.85f, false);
+            }
+        }
+        // 1z9. Unreachable tangential fold boundary pixels (p2=-0.125 and tighter p2=-0.1248132586479187 where
+        // u - u_max = 3.80e-12): Kantorovich certification strictly rejects both unreachable (1707, 1024) pixels
+        // while accepting reachable (1706, 1024).
+        for (const auto [cx_tf, p2_tf] : {std::pair{1024.833251953125f, -0.125f},
+                                          std::pair{1023.81195068359375f, -0.1248132586479187f}}) {
+            auto K_tf = Tensor::from_vector({1024.f, 0.f, cx_tf, 0.f, 1024.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_tf = Tensor::zeros({1, 4}, Device::GPU);
+            auto tp_tf = Tensor::from_vector({0.f, p2_tf, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_tf = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_tf.ptr<float>(), 2048, 2048, K_tf.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_tf.ptr<float>(), nullptr, tp_tf.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_tf.cpu().to_vector();
+            const size_t idx_unreach = (1024u * 2048u + 1707u) * 3u;
+            const size_t idx_reach = (1024u * 2048u + 1706u) * 3u;
+            EXPECT_TRUE(std::isnan(rays_h[idx_unreach]));
+            EXPECT_TRUE(std::isfinite(rays_h[idx_reach]));
+        }
+        // 1z10. ThinPrismFisheye unfolded principal branch selection (k1=-0.15, k2=0.011, p2=-0.125, f=500):
+        // (344, 1024) must select the unfolded hemisphere (-0.8872353, 0, 0.4613172) rather than a doubly-folded root,
+        // and reachable (334, 1234) must be accepted with theta=1.172007.
+        {
+            auto K_ub = Tensor::from_vector({500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_ub = Tensor::from_vector({-0.15f, 0.011f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_ub = Tensor::from_vector({0.f, -0.125f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_ub = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_ub.ptr<float>(), 2048, 2048, K_ub.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_ub.ptr<float>(), nullptr, tp_ub.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_ub.cpu().to_vector();
+            const size_t idx_a = (1024u * 2048u + 344u) * 3u;
+            EXPECT_NEAR(rays_h[idx_a + 0], -0.8872353f, 1e-4f);
+            EXPECT_NEAR(rays_h[idx_a + 1], 0.0f, 1e-4f);
+            EXPECT_NEAR(rays_h[idx_a + 2], 0.4613172f, 1e-4f);
+            const size_t idx_b = (1234u * 2048u + 334u) * 3u;
+            EXPECT_TRUE(std::isfinite(rays_h[idx_b + 0]) && std::isfinite(rays_h[idx_b + 2]));
+            EXPECT_NEAR(std::acos(std::clamp(rays_h[idx_b + 2], -1.f, 1.f)), 1.172007f, 1e-4f);
+        }
+        // 1z11. Double-precision pi ceiling (2048x2048, f=302, pp=(1017.739013671875, 1024.5), zero distortion):
+        // pixel (1966, 1024) has radius 3.141592670 > double pi and must be rejected without azimuth reversal.
+        for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+            auto K_pi = Tensor::from_vector({302.f, 0.f, 1017.739013671875f, 0.f, 302.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto z4 = Tensor::zeros({1, 4}, Device::GPU);
+            const float* tp_p = fmodel == ::THIN_PRISM_FISHEYE ? z4.ptr<float>() : nullptr;
+            auto rays_pi = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_pi.ptr<float>(), 2048, 2048, K_pi.ptr<float>(),
+                                             fmodel, z4.ptr<float>(), nullptr, tp_p, nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_pi.cpu().to_vector();
+            const size_t idx_past = (1024u * 2048u + 1966u) * 3u;
+            const size_t idx_in = (1024u * 2048u + 1965u) * 3u;
+            EXPECT_TRUE(std::isnan(rays_h[idx_past]));
+            EXPECT_TRUE(std::isfinite(rays_h[idx_in]) && rays_h[idx_in] > 0.f);
+        }
+        // 1z12. Polar-detour outer-ring unfolded rays past inner turning-point blister (k1=-0.15, k2=0.011, p2=-0.02, f=500):
+        // (1498, 1024), (1499, 1024), and (1500, 1024) must all be accepted at their unfolded roots.
+        {
+            auto K_pd = Tensor::from_vector({500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_pd = Tensor::from_vector({-0.15f, 0.011f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_pd = Tensor::from_vector({0.f, -0.02f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_pd = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_pd.ptr<float>(), 2048, 2048, K_pd.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_pd.ptr<float>(), nullptr, tp_pd.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_pd.cpu().to_vector();
+            for (const auto [px_pd, exp_th] : {std::pair{1498u, 2.8326507f},
+                                               std::pair{1499u, 2.8360159f},
+                                               std::pair{1500u, 2.8393372f}}) {
+                const size_t idx = (1024u * 2048u + px_pd) * 3u;
+                EXPECT_TRUE(std::isfinite(rays_h[idx + 0]) && std::isfinite(rays_h[idx + 2]));
+                EXPECT_NEAR(std::acos(std::clamp(rays_h[idx + 2], -1.f, 1.f)), exp_th, 1e-4f);
+            }
+        }
+        // 1z13. Near-singular reachable tangential-fold pixel (p2=-0.11924339830875397f, pp=(1008.6492919921875, 1024.5),
+        // f=1000, u_max - u = +2.54e-14): 106-bit secondary Kantorovich certificate admits (1707, 1024).
+        {
+            auto K_nf = Tensor::from_vector({1000.f, 0.f, 1008.6492919921875f, 0.f, 1000.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_nf = Tensor::zeros({1, 4}, Device::GPU);
+            auto tp_nf = Tensor::from_vector({0.f, -0.11924339830875397f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_nf = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_nf.ptr<float>(), 2048, 2048, K_nf.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_nf.ptr<float>(), nullptr, tp_nf.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_nf.cpu().to_vector();
+            const size_t idx = (1024u * 2048u + 1707u) * 3u;
+            EXPECT_TRUE(std::isfinite(rays_h[idx + 0]) && std::isfinite(rays_h[idx + 2]));
+            EXPECT_NEAR(std::acos(std::clamp(rays_h[idx + 2], -1.f, 1.f)), 1.3977011f, 1e-4f);
+        }
+        // 1z14. Exact double-precision radial fold domain ceiling (k1=-1/3, p2=0.020277781412005424f, f=1000,
+        // pp=(1024.0, 1024.5)): pixel (1751, 1024) has root 0.999999992 > fold 0.999999985 and must be rejected.
+        {
+            auto K_pf = Tensor::from_vector({1000.f, 0.f, 1024.0f, 0.f, 1000.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_pf = Tensor::from_vector({-1.f / 3.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_pf = Tensor::from_vector({0.f, 0.020277781412005424f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_pf = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_pf.ptr<float>(), 2048, 2048, K_pf.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_pf.ptr<float>(), nullptr, tp_pf.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_pf.cpu().to_vector();
+            const size_t idx = (1024u * 2048u + 1751u) * 3u;
+            EXPECT_TRUE(std::isnan(rays_h[idx]));
+        }
+        // 1z15 / 1z18. Exact 1D algebraic ThinPrismFisheye reduction (k=(-0.2133, 0.03304, -0.001883, 0),
+        // p2=-0.02, f=500): recover both on-axis (1460, 1024) and off-axis tangential-shifted roots
+        // (1454, 1100), (1454, 948), (1449, 1130), (1449, 918) missed by fixed azimuth spokes.
+        {
+            auto K_ab = Tensor::from_vector({500.f, 0.f, 1024.5f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_ab = Tensor::from_vector({-0.2133f, 0.03304f, -0.001883f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_ab = Tensor::from_vector({0.f, -0.02f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_ab = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_ab.ptr<float>(), 2048, 2048, K_ab.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_ab.ptr<float>(), nullptr, tp_ab.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_ab.cpu().to_vector();
+            struct PolarCase {
+                uint32_t px;
+                uint32_t py;
+                float expected_theta;
+                float expected_phi;
+            };
+            const PolarCase cases[] = {
+                {1460u, 1024u, 2.2375038f, 0.0f},
+                {1454u, 1100u, 2.0587582f, 0.1595285f},
+                {1454u, 948u, 2.0587582f, -0.1595285f},
+                {1449u, 1130u, 1.9999229f, 0.2241422f},
+                {1449u, 918u, 1.9999229f, -0.2241422f},
+            };
+            for (const auto& c : cases) {
+                const size_t idx = (static_cast<size_t>(c.py) * 2048u + c.px) * 3u;
+                EXPECT_TRUE(std::isfinite(rays_h[idx + 0]) && std::isfinite(rays_h[idx + 1]) &&
+                            std::isfinite(rays_h[idx + 2]));
+                EXPECT_NEAR(std::acos(std::clamp(rays_h[idx + 2], -1.f, 1.f)), c.expected_theta, 1e-4f);
+                EXPECT_NEAR(std::atan2(rays_h[idx + 1], rays_h[idx + 0]), c.expected_phi, 1e-4f);
+            }
+        }
+        // 1z19. Grazing extremum cancellation in 1D reduction: seeding both bisection endpoints (la, lb)
+        // recovers the reachable root (h=+4.47e-17) while still rejecting the adjacent unreachable k4 (-1 ULP).
+        {
+            auto K_gx = Tensor::from_vector({500.f, 0.f, 1023.9078369140625f, 0.f, 500.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            const float k4_ok = 2.243021957407e-12f;
+            const float k4_no = std::nextafter(k4_ok, -INFINITY);
+            auto tp_gx = Tensor::from_vector({0.f, -0.03999934718013f, 0.059999018907547f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_gx = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            const size_t idx = (1024u * 2048u + 1460u) * 3u;
+
+            auto rad_ok = Tensor::from_vector({-0.2133f, 0.03304f, -0.001883f, k4_ok}, {1, 4}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_gx.ptr<float>(), 2048, 2048, K_gx.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_ok.ptr<float>(), nullptr, tp_gx.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_ok_h = rays_gx.cpu().to_vector();
+            EXPECT_TRUE(std::isfinite(rays_ok_h[idx + 0]) && std::isfinite(rays_ok_h[idx + 2]));
+            EXPECT_NEAR(std::acos(std::clamp(rays_ok_h[idx + 2], -1.f, 1.f)), 2.3603835f, 1e-4f);
+
+            auto rad_no = Tensor::from_vector({-0.2133f, 0.03304f, -0.001883f, k4_no}, {1, 4}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_gx.ptr<float>(), 2048, 2048, K_gx.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_no.ptr<float>(), nullptr, tp_gx.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_no_h = rays_gx.cpu().to_vector();
+            EXPECT_TRUE(std::isnan(rays_no_h[idx]));
+        }
+        // 1z16. Convergence-aware DD polish preserving principal root (k=(-0.5, 0.1513671875, 0.0029296893626451492, 0),
+        // p2=-0.046875, sx1=0.0019531231373548508, f=1024): pixel (1552, 1024) recovers principal root theta=1.0
+        // instead of prematurely falling through to outer root theta=1.0545.
+        {
+            auto K_pr = Tensor::from_vector({1024.f, 0.f, 1024.5f, 0.f, 1024.f, 1024.5f, 0.f, 0.f, 1.f},
+                                            {1, 3, 3}, Device::GPU);
+            auto rad_pr = Tensor::from_vector({-0.5f, 0.1513671875f, 0.0029296893626451492f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_pr = Tensor::from_vector({0.f, -0.046875f, 0.0019531231373548508f, 0.f}, {1, 4}, Device::GPU);
+            auto rays_pr = Tensor::empty({2048, 2048, 3}, Device::GPU);
+            gsplat_lfs::geometry_camera_rays(rays_pr.ptr<float>(), 2048, 2048, K_pr.ptr<float>(),
+                                             ::THIN_PRISM_FISHEYE, rad_pr.ptr<float>(), nullptr, tp_pr.ptr<float>(),
+                                             nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto rays_h = rays_pr.cpu().to_vector();
+            const size_t idx = (1024u * 2048u + 1552u) * 3u;
+            EXPECT_TRUE(std::isfinite(rays_h[idx + 0]) && std::isfinite(rays_h[idx + 2]));
+            EXPECT_NEAR(std::acos(std::clamp(rays_h[idx + 2], -1.f, 1.f)), 1.0f, 1e-4f);
+        }
+        // 1z17. Global-shutter mip Jacobian uses exact double lens_max_angle_d (k1=-0.25, p2=0.02, f=1000,
+        // pp=(1024.69970703125, 1024.5), mean_c=(0.47522292, 0, 0.21), scale=1e-5): theta=1.154700528 lies
+        // between FP32 ceiling (1.154700518) and exact double ceiling (1.154700538), so mip compensation must
+        // stay active (< 0.01) and attenuate alpha below the visibility threshold.
+        {
+            constexpr uint32_t MW = 2048, MH = 2048;
+            auto vm_id = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f,
+                                              0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f},
+                                             {1, 4, 4}, Device::GPU);
+            auto K_m = Tensor::from_vector({1000.f, 0.f, 1024.69970703125f, 0.f, 1000.f, 1024.5f, 0.f, 0.f, 1.f},
+                                           {1, 3, 3}, Device::GPU);
+            auto rad_m = Tensor::from_vector({-0.25f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto tp_m = Tensor::from_vector({0.f, 0.02f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto m_m = Tensor::from_vector({0.47522292f, 0.f, 0.21f}, {1, 3}, Device::GPU);
+            auto q_m = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto s_m = Tensor::from_vector({std::log(1e-5f), std::log(1e-5f), std::log(1e-5f)}, {1, 3}, Device::GPU);
+            auto o_m = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+            auto rad_out = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+            auto m2d_out = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+            auto dep_out = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+            auto con_out = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+            auto comp_out = Tensor::full({1, 1}, 1.f, Device::GPU, DataType::Float32);
+            auto dil_out = Tensor::zeros({1, 1}, Device::GPU, DataType::Float32);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m_m.ptr<float>(), q_m.ptr<float>(), s_m.ptr<float>(), o_m.ptr<float>(),
+                vm_id.ptr<float>(), nullptr, K_m.ptr<float>(), 1, 1, MW, MH,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, ::THIN_PRISM_FISHEYE, ut_params, ::ShutterType::GLOBAL,
+                rad_m.ptr<float>(), nullptr, tp_m.ptr<float>(),
+                rad_out.ptr<int32_t>(), m2d_out.ptr<float>(), dep_out.ptr<float>(), con_out.ptr<float>(),
+                comp_out.ptr<float>(), dil_out.ptr<float>(), nullptr);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto comp_h = comp_out.cpu().to_vector();
+            const auto dil_h = dil_out.cpu().to_vector();
+            EXPECT_LT(comp_h[0], 0.01f);
+            EXPECT_GT(dil_h[0], 1e-7f);
+        }
+    }
+
+    // 1u. ThinPrismFisheye & Fisheye strictly monotonic near-inflection radial polynomial (-0.3, 0.041, 0, 0):
+    // safeguarded bracketed Newton must converge at pixel (980, 640) where raw Newton diverges to -8.19.
+    for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+        double th = 0.84;
+        const double target_r = (980.5 - 640.5) / 500.0;
+        for (int it = 0; it < 30; ++it) {
+            const double t2 = th * th, t4 = t2 * t2;
+            const double f = th * (1.0 - 0.3 * t2 + 0.041 * t4) - target_r;
+            const double df = 1.0 - 0.9 * t2 + 0.205 * t4;
+            th -= f / df;
+        }
+        run_single_splat_vs_brute(
+            fmodel == ::FISHEYE ? "FisheyeNearInflectionMonotonic" : "ThinPrismNearInflectionMonotonic",
+            fmodel, 1280, 1280,
+            {500.f, 0.f, 640.5f, 0.f, 500.f, 640.5f, 0.f, 0.f, 1.f}, {-0.3f, 0.041f, 0.f, 0.f},
+            fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+            {static_cast<float>(std::sin(th)), 0.f, static_cast<float>(std::cos(th))}, {1.f, 0.f, 0.f, 0.f},
+            {0.002f, 0.002f, 0.002f}, 0.9f,
+            980, 640, 0.85f, false);
+    }
+
+    // 1q. Fisheye & ThinPrismFisheye tiny nonzero k4=1e-21: Citardauq quadratic avoids root cancellation (fold = 1.5728).
+    for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+        // Solve theta * (1 - 0.05*theta^4 + 0.005*theta^6 + 1e-21*theta^8) = 1.0 (pixel (1624, 1024) at fx=600).
+        double th = 1.0;
+        for (int it = 0; it < 20; ++it) {
+            const double t2 = th * th, t4 = t2 * t2, t6 = t4 * t2, t8 = t4 * t4;
+            const double f = th * (1.0 - 0.05 * t4 + 0.005 * t6 + 1e-21 * t8) - 1.0;
+            const double df = 1.0 - 0.25 * t4 + 0.035 * t6 + 9e-21 * t8;
+            th -= f / df;
+        }
+        run_single_splat_vs_brute(
+            fmodel == ::FISHEYE ? "FisheyeTinyK4FirstRoot" : "ThinPrismTinyK4FirstRoot",
+            fmodel, 2048, 2048,
+            {600.f, 0.f, 1024.5f, 0.f, 600.f, 1024.5f, 0.f, 0.f, 1.f}, {0.f, -0.05f, 0.005f, 1e-21f},
+            fmodel == ::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{},
+            {static_cast<float>(std::sin(th)), 0.f, static_cast<float>(std::cos(th))}, {1.f, 0.f, 0.f, 0.f},
+            {0.001f, 0.001f, 0.001f}, 0.9f,
+            1624, 1024, 0.85f, false);
+    }
+
+    // 1e. High-res Equirectangular +-pi seam with nonzero offsets AND mip Jacobian seam continuity.
+    {
+        auto m_seam = Tensor::from_vector({0.f, 0.f, -2.f, 0.f, 0.f, 2.f}, {2, 3}, Device::GPU);
+        auto q_seam = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f}, {2, 4}, Device::GPU);
+        auto s_seam = Tensor::from_vector(std::vector<float>(6, std::log(0.05f)), {2, 3}, Device::GPU);
+        auto o_seam = Tensor::from_vector({2.2f, 2.2f}, {2}, Device::GPU);
+        auto K_seam = Tensor::from_vector({16384.f, 0.f, 16128.f, 0.f, 8192.f, 3968.f, 0.f, 0.f, 1.f},
+                                          {1, 3, 3}, Device::GPU);
+        auto radii = Tensor::empty({1, 2, 2}, Device::GPU, DataType::Int32);
+        auto means2d = Tensor::empty({1, 2, 2}, Device::GPU, DataType::Float32);
+        auto depths = Tensor::empty({1, 2}, Device::GPU, DataType::Float32);
+        auto conics = Tensor::empty({1, 2, 3}, Device::GPU, DataType::Float32);
+        auto comps = Tensor::empty({1, 2}, Device::GPU, DataType::Float32);
+        auto dils = Tensor::empty({1, 2}, Device::GPU, DataType::Float32);
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, m_seam.ptr<float>(), q_seam.ptr<float>(), s_seam.ptr<float>(), o_seam.ptr<float>(),
+            id_vm.ptr<float>(), nullptr, K_seam.ptr<float>(), 2, 1, 256, 256,
+            0.1f, 0.01f, 10000.0f, 0.0f, true, ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+            comps.ptr<float>(), dils.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto d_h = dils.cpu().to_vector();
+        EXPECT_TRUE(std::isfinite(d_h[0]) && std::isfinite(d_h[1]));
+        EXPECT_GT(d_h[0], 0.f);
+        // Splat on +-pi seam must get the exact same mip variance as the symmetric front splat (no wrap spike).
+        EXPECT_NEAR(d_h[0], d_h[1], 1e-3f * d_h[1]);
+        // Also verify both sides of the seam render cleanly against brute force.
+        run_single_splat_vs_brute(
+            "EquirectSeamRightTile", ::EQUIRECTANGULAR, 256, 256,
+            {16384.f, 0.f, 16128.f, 0.f, 8192.f, 3968.f, 0.f, 0.f, 1.f}, {}, {},
+            {0.f, 0.f, -2.f}, {1.f, 0.f, 0.f, 0.f}, {0.05f, 0.05f, 0.05f}, 0.9f,
+            255, 128, 0.85f, true);
+        run_single_splat_vs_brute(
+            "EquirectSeamLeftTile", ::EQUIRECTANGULAR, 256, 256,
+            {16384.f, 0.f, 0.f, 0.f, 8192.f, 3968.f, 0.f, 0.f, 1.f}, {}, {},
+            {0.f, 0.f, -2.f}, {1.f, 0.f, 0.f, 0.f}, {0.05f, 0.05f, 0.05f}, 0.9f,
+            0, 128, 0.85f, true);
+    }
+
+    // 2. Rolling shutter with identical start/end poses and nontrivial covariance must NOT treat conics as slabs.
+    {
+        constexpr uint32_t W = 256, H = 256;
+        constexpr uint32_t tw = W / tile_size, th = H / tile_size;
+        auto m = Tensor::from_vector({0.f, 0.f, 2.f}, {1, 3}, Device::GPU);
+        auto q = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+        auto s = Tensor::from_vector({std::log(0.156f), std::log(0.156f), std::log(0.156f)}, {1, 3}, Device::GPU);
+        auto o = Tensor::from_vector({2.2f}, {1}, Device::GPU);
+        auto sh0 = Tensor::from_vector({1.f, 0.5f, 0.25f}, {1, 1, 3}, Device::GPU);
+        auto K = Tensor::from_vector({128.f, 0.f, 128.f, 0.f, 128.f, 128.f, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+
+        auto run_shutter = [&](::ShutterType shutter, const float* vm1, bool force_batches) {
+            const auto prior = lfs::core::environment::value("LFS_GSPLAT_PAIR_BUDGET");
+            struct Guard {
+                std::optional<std::string> p;
+                ~Guard() { (void)lfs::core::environment::set_value("LFS_GSPLAT_PAIR_BUDGET", p.value_or("")); }
+            } guard{prior};
+            EXPECT_TRUE(workspace.release());
+            EXPECT_TRUE(lfs::core::environment::set_value("LFS_GSPLAT_PAIR_BUDGET", force_batches ? "1" : ""));
+
+            const auto view = lfs::test::render_gsplat_view(workspace, {
+                                                                           .means = m.ptr<float>(),
+                                                                           .quats = q.ptr<float>(),
+                                                                           .scales = s.ptr<float>(),
+                                                                           .opacities = o.ptr<float>(),
+                                                                           .sh0 = sh0.ptr<float>(),
+                                                                           .viewmat = id_vm.ptr<float>(),
+                                                                           .viewmat_end = vm1,
+                                                                           .K = K.ptr<float>(),
+                                                                           .shutter = shutter,
+                                                                           .N = 1,
+                                                                           .width = W,
+                                                                           .height = H,
+                                                                           .tile_size = tile_size,
+                                                                       });
+            EXPECT_EQ(view.batches.empty(), !force_batches);
+
+            auto v_means = Tensor::zeros({1, 3}, Device::GPU);
+            auto v_quats = Tensor::zeros({1, 4}, Device::GPU);
+            auto v_scales = Tensor::zeros({1, 3}, Device::GPU);
+            auto v_opac = Tensor::zeros({1}, Device::GPU);
+            auto v_sh = Tensor::zeros({1, 1, 3}, Device::GPU);
+            auto v_rc = Tensor::full({1, 3, H, W}, 0.25f, Device::GPU);
+            auto v_ra = Tensor::full({1, H, W, 1}, 0.5f, Device::GPU);
+            gsplat_lfs::rasterize_from_world_with_sh_bwd(workspace, {.view = {.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = view.colors.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(view.n_sort), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .viewmats1 = vm1, .Ks = K.ptr<float>(), .rs_type = shutter, .tile_offsets = view.tile_offsets.ptr<int32_t>(), .flatten_ids = view.flatten_ids, .means2d = view.means2d.ptr<float>(), .radii = view.radii.ptr<int32_t>()}, .grads = {.render_alphas = view.alpha.ptr<float>(), .last_ids = view.last_ids.ptr<int32_t>(), .v_render_colors = v_rc.ptr<float>(), .v_render_alphas = v_ra.ptr<float>(), .v_means = v_means.ptr<float>(), .v_quats = v_quats.ptr<float>(), .v_scales = v_scales.ptr<float>(), .v_opacities = v_opac.ptr<float>()}, .sh0 = sh0.ptr<float>(), .v_sh_coeffs = v_sh.ptr<float>(), .batches = view.batches, .tiles_per_gauss = const_cast<int32_t*>(view.tiles_per_gauss.ptr<int32_t>()), .depths = view.depths.ptr<float>(), .slabs = view.conics.ptr<float>()});
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return std::tuple{view.alpha.cpu().to_vector(), v_means.cpu().to_vector(), v_opac.cpu().to_vector()};
+        };
+
+        const auto [a_global, gm_global, go_global] = run_shutter(::ShutterType::GLOBAL, nullptr, false);
+        const auto [a_rs, gm_rs, go_rs] = run_shutter(::ShutterType::ROLLING_TOP_TO_BOTTOM, id_vm.ptr<float>(), false);
+        const auto [a_rs_batched, gm_rs_batched, go_rs_batched] =
+            run_shutter(::ShutterType::ROLLING_TOP_TO_BOTTOM, id_vm.ptr<float>(), true);
+        EXPECT_GT(a_rs[128 * W + 128], 0.85f);
+        EXPECT_NEAR(a_rs[128 * W + 128], a_global[128 * W + 128], 1e-5f);
+        EXPECT_GT(std::fabs(go_rs[0]), 1e-2f);
+        EXPECT_NEAR(go_rs[0], go_global[0], 1e-2f * std::fabs(go_global[0]) + 1e-4f);
+        EXPECT_EQ(a_rs, a_rs_batched);
+        EXPECT_NEAR(go_rs[0], go_rs_batched[0], 1e-5f * std::max(1.f, std::fabs(go_rs[0])));
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_TRUE(std::isfinite(gm_rs[k]) && std::isfinite(gm_rs_batched[k]));
+            EXPECT_NEAR(gm_rs[k], gm_rs_batched[k], 5e-4f + 1e-4f * std::fabs(gm_rs[k]));
+        }
+
+        // Moving-camera rolling shutter (viewmats1 translated along X): verify valid render, gradients, and batch parity.
+        auto moved_vm = Tensor::from_vector({1.f, 0.f, 0.f, 0.25f, 0.f, 1.f, 0.f, 0.f,
+                                             0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f},
+                                            {1, 4, 4}, Device::GPU);
+        const auto [a_mv, gm_mv, go_mv] = run_shutter(::ShutterType::ROLLING_TOP_TO_BOTTOM, moved_vm.ptr<float>(), false);
+        const auto [a_mv_b, gm_mv_b, go_mv_b] = run_shutter(::ShutterType::ROLLING_TOP_TO_BOTTOM, moved_vm.ptr<float>(), true);
+        EXPECT_GT(a_mv[128 * W + 136], 0.5f);
+        EXPECT_EQ(a_mv, a_mv_b);
+        EXPECT_GT(std::fabs(go_mv[0]), 1e-2f);
+        EXPECT_NEAR(go_mv[0], go_mv_b[0], 1e-4f * std::fabs(go_mv[0]) + 1e-4f);
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_TRUE(std::isfinite(gm_mv[k]) && std::isfinite(gm_mv_b[k]));
+            EXPECT_NEAR(gm_mv[k], gm_mv_b[k], 5e-4f + 1e-4f * std::fabs(gm_mv[k]));
+        }
+
+        // 2b. Equirectangular ROLLING_BOTTOM_TO_TOP shutter direction parity between projection and rasterizer.
+        {
+            constexpr uint32_t EW = 512, EH = 256;
+            constexpr uint32_t etw = EW / tile_size, eth = EH / tile_size;
+            auto em = Tensor::from_vector({-0.22318728f, 1.49011557f, 1.33397473f}, {1, 3}, Device::GPU);
+            auto eq = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto es = Tensor::from_vector({std::log(0.01f), std::log(0.01f), std::log(0.01f)}, {1, 3}, Device::GPU);
+            auto eo = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+            auto ec = Tensor::from_vector({0.8f, 0.4f, 0.2f}, {1, 1, 3}, Device::GPU);
+            auto eK = Tensor::from_vector({static_cast<float>(EW), 0.f, 0.f, 0.f, static_cast<float>(EH), 0.f,
+                                           0.f, 0.f, 1.f},
+                                          {1, 3, 3}, Device::GPU);
+            auto evm1 = Tensor::from_vector({1.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f, 0.f,
+                                             0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f},
+                                            {1, 4, 4}, Device::GPU);
+            auto eradii = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+            auto em2d = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+            auto edep = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+            auto econ = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+            auto etpg = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+            auto eoff = Tensor::empty({etw * eth + 1}, Device::GPU, DataType::Int32);
+            auto erc = Tensor::zeros({1, 3, EH, EW}, Device::GPU);
+            auto era = Tensor::zeros({1, EH, EW, 1}, Device::GPU);
+            auto elid = Tensor::zeros({1, EH, EW}, Device::GPU, DataType::Int32);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, em.ptr<float>(), eq.ptr<float>(), es.ptr<float>(), eo.ptr<float>(),
+                id_vm.ptr<float>(), evm1.ptr<float>(), eK.ptr<float>(), 1, 1, EW, EH,
+                0.3f, 0.01f, 10000.0f, 0.0f, false, ::EQUIRECTANGULAR, ut_params,
+                ::ShutterType::ROLLING_BOTTOM_TO_TOP, nullptr, nullptr, nullptr,
+                eradii.ptr<int32_t>(), em2d.ptr<float>(), edep.ptr<float>(), econ.ptr<float>(),
+                nullptr, nullptr, nullptr);
+            const auto eisect = gsplat_lfs::intersect_tile(workspace, em2d.ptr<float>(), eradii.ptr<int32_t>(), edep.ptr<float>(), 1, tile_size, etw, eth, etpg.ptr<int32_t>(), eoff.ptr<int32_t>());
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = em.ptr<float>(), .quats = eq.ptr<float>(), .scales = es.ptr<float>(), .colors = ec.ptr<float>(), .opacities = eo.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(eisect.n_isects), .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .viewmats1 = evm1.ptr<float>(), .Ks = eK.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .rs_type = ::ShutterType::ROLLING_BOTTOM_TO_TOP, .tile_offsets = eoff.ptr<int32_t>(), .flatten_ids = eisect.flatten_ids}, 3, {erc.ptr<float>(), era.ptr<float>(), elid.ptr<int32_t>()});
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto ea_h = era.cpu().to_vector();
+            EXPECT_GT(ea_h[196 * EW + 256], 0.85f);
+        }
+    }
+
+    // 3. Full-image vs cropped rendering with mip enabled must agree identically (pinhole AND fisheye).
+    {
+        auto render_mip = [&](::CameraModelType model, const std::vector<float>& rad_h,
+                              const std::vector<float>& mean_h, const std::vector<float>& scale_h,
+                              uint32_t W, uint32_t H, float f, float cx, float cy) {
+            const uint32_t tw = (W + tile_size - 1) / tile_size;
+            const uint32_t th = (H + tile_size - 1) / tile_size;
+            auto m = Tensor::from_vector(mean_h, {1, 3}, Device::GPU);
+            auto q = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto s = Tensor::from_vector({std::log(scale_h[0]), std::log(scale_h[1]), std::log(scale_h[2])}, {1, 3}, Device::GPU);
+            auto o = Tensor::from_vector({std::log(0.9f / 0.1f)}, {1}, Device::GPU);
+            auto c = Tensor::from_vector({0.9f, 0.6f, 0.3f}, {1, 1, 3}, Device::GPU);
+            auto K = Tensor::from_vector({f, 0.f, cx, 0.f, f, cy, 0.f, 0.f, 1.f}, {1, 3, 3}, Device::GPU);
+            Tensor rad_t;
+            const float* rad_p = nullptr;
+            if (!rad_h.empty()) {
+                rad_t = Tensor::from_vector(rad_h, {1, rad_h.size()}, Device::GPU);
+                rad_p = rad_t.ptr<float>();
+            }
+            auto radii = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Int32);
+            auto means2d = Tensor::empty({1, 1, 2}, Device::GPU, DataType::Float32);
+            auto depths = Tensor::empty({1, 1}, Device::GPU, DataType::Float32);
+            auto conics = Tensor::empty({1, 1, 3}, Device::GPU, DataType::Float32);
+            auto comps = Tensor::ones({1, 1}, Device::GPU);
+            auto dils = Tensor::zeros({1, 1}, Device::GPU);
+            auto tpg = Tensor::empty({1, 1}, Device::GPU, DataType::Int32);
+            auto offs = Tensor::empty({tw * th + 1}, Device::GPU, DataType::Int32);
+            auto renders = Tensor::zeros({1, 3, H, W}, Device::GPU);
+            auto alphas = Tensor::zeros({1, H, W, 1}, Device::GPU);
+            auto last_ids = Tensor::zeros({1, H, W}, Device::GPU, DataType::Int32);
+            gsplat_lfs::projection_ut_3dgs_fused(
+                workspace, m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), o.ptr<float>(),
+                id_vm.ptr<float>(), nullptr, K.ptr<float>(), 1, 1, W, H,
+                0.1f, 0.01f, 10000.0f, 0.0f, true, model, ut_params, ::ShutterType::GLOBAL,
+                rad_p, nullptr, nullptr,
+                radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+                comps.ptr<float>(), dils.ptr<float>(), nullptr);
+            const auto isect = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), 1, tile_size, tw, th, tpg.ptr<int32_t>(), offs.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .compensations = comps.ptr<float>(), .dilations = dils.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .tile_offsets = offs.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            return alphas.cpu().to_vector();
+        };
+
+        // 3a. Pinhole crop parity.
+        const auto full_a = render_mip(::PINHOLE, {}, {0.f, 0.f, 1.f}, {0.25f, 0.001f, 0.001f}, 256, 128, 128.f, 128.5f, 64.5f);
+        const auto crop_a = render_mip(::PINHOLE, {}, {0.f, 0.f, 1.f}, {0.25f, 0.001f, 0.001f}, 96, 128, 128.f, 128.5f - 160.f, 64.5f);
+        EXPECT_NEAR(full_a[64 * 256 + 160], crop_a[64 * 96 + 0], 1e-5f);
+        EXPECT_LT(crop_a[64 * 96 + 0], 0.35f);
+
+        // 3b. Fisheye & ThinPrismFisheye mip-Jacobian crop parity within the GUT lens domain
+        // (splat center at theta=1.455 > crop diagonal max_angle=1.4539 still gets identical mip dilation).
+        for (const auto fmodel : {::FISHEYE, ::THIN_PRISM_FISHEYE}) {
+            const float th_f = 1.455f;
+            const auto fish_full = render_mip(fmodel, {-0.05f, 0.f, 0.f, 0.f},
+                                              {std::sin(th_f), 0.f, std::cos(th_f)}, {0.002f, 0.002f, 0.002f},
+                                              512, 512, 160.f, 256.5f, 256.5f);
+            const auto fish_crop = render_mip(fmodel, {-0.05f, 0.f, 0.f, 0.f},
+                                              {std::sin(th_f), 0.f, std::cos(th_f)}, {0.002f, 0.002f, 0.002f},
+                                              224, 128, 160.f, 256.5f - 256.f, 256.5f - 192.f);
+            EXPECT_NEAR(fish_full[256 * 512 + 464], fish_crop[64 * 224 + 208], 1e-4f);
+            EXPECT_GT(fish_crop[64 * 224 + 208], 0.35f);
+            EXPECT_LT(fish_crop[64 * 224 + 208], 0.50f);
+        }
+    }
+
+    // 4. Forced 1-tile and 1-row batched replay with strongly diagonal splats matches unbatched identically.
+    {
+        constexpr uint32_t N = 32, W = 160, H = 128;
+        constexpr uint32_t tw = W / tile_size, th = H / tile_size;
+        std::vector<float> mh(N * 3), qh(N * 4), sh(N * 3), oh(N, 2.5f);
+        const float half_a = 0.5f * (45.f * 3.14159265f / 180.f);
+        for (uint32_t i = 0; i < N; ++i) {
+            mh[3 * i + 0] = -0.3f + 0.6f * (static_cast<float>(i % 8) / 7.f);
+            mh[3 * i + 1] = -0.25f + 0.5f * (static_cast<float>(i / 8) / 3.f);
+            mh[3 * i + 2] = 2.0f + 0.05f * static_cast<float>(i);
+            const float sign = (i % 2 == 0) ? 1.f : -1.f;
+            qh[4 * i + 0] = std::cos(half_a);
+            qh[4 * i + 1] = 0.f;
+            qh[4 * i + 2] = 0.f;
+            qh[4 * i + 3] = sign * std::sin(half_a);
+            sh[3 * i + 0] = std::log(0.75f);
+            sh[3 * i + 1] = std::log(0.025f);
+            sh[3 * i + 2] = std::log(0.025f);
+        }
+        auto means = Tensor::from_vector(mh, {N, 3}, Device::GPU);
+        auto quats = Tensor::from_vector(qh, {N, 4}, Device::GPU);
+        auto scales = Tensor::from_vector(sh, {N, 3}, Device::GPU);
+        auto opac = Tensor::from_vector(oh, {N}, Device::GPU);
+        auto K = Tensor::from_vector({120.f, 0.f, W * 0.5f, 0.f, 120.f, H * 0.5f, 0.f, 0.f, 1.f},
+                                     {1, 3, 3}, Device::GPU);
+        auto radii = Tensor::empty({1, N, 2}, Device::GPU, DataType::Int32);
+        auto means2d = Tensor::empty({1, N, 2}, Device::GPU, DataType::Float32);
+        auto depths = Tensor::empty({1, N}, Device::GPU, DataType::Float32);
+        auto conics = Tensor::empty({1, N, 3}, Device::GPU, DataType::Float32);
+        auto counts = Tensor::empty({N}, Device::GPU, DataType::Int32);
+        auto offsets = Tensor::empty({tw * th + 1}, Device::GPU, DataType::Int32);
+
+        gsplat_lfs::projection_ut_3dgs_fused(
+            workspace, means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), opac.ptr<float>(),
+            id_vm.ptr<float>(), nullptr, K.ptr<float>(), N, 1, W, H,
+            0.3f, 0.01f, 10000.0f, 0.0f, false, ::PINHOLE, ut_params, ::ShutterType::GLOBAL,
+            nullptr, nullptr, nullptr,
+            radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
+            nullptr, nullptr, nullptr);
+
+        const auto full_box = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, counts.ptr<int32_t>(), offsets.ptr<int32_t>());
+        const auto full_slab = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, counts.ptr<int32_t>(), offsets.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
+        ASSERT_LT(full_slab.n_isects, full_box.n_isects);
+
+        const auto full_pairs = read_tile_pairs(full_slab, offsets);
+        const auto depths_cpu = depths.cpu();
+        const float* const depth_of = depths_cpu.ptr<float>();
+        EXPECT_TRUE(std::is_sorted(full_pairs.begin(), full_pairs.end(), [&](const auto& a, const auto& b) {
+            return std::tuple(a.first, depth_of[a.second], a.second) < std::tuple(b.first, depth_of[b.second], b.second);
+        })) << "pairs must be ordered by tile, depth, primitive";
+        std::vector<int32_t> full_counts(N);
+        ASSERT_EQ(cudaMemcpy(full_counts.data(), counts.ptr<int32_t>(), N * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+
+        // Verify both 1-row batches AND 1-tile batches produce identical candidates and per-splat counts.
+        for (const uint32_t step : {tw, 1u}) {
+            std::vector<int32_t> sum_counts(N, 0);
+            int64_t sum_isects = 0;
+            for (uint32_t begin = 0; begin < tw * th; begin += step) {
+                const uint32_t end = std::min(tw * th, begin + step);
+                const auto b = gsplat_lfs::intersect_tile(workspace, means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, counts.ptr<int32_t>(), offsets.ptr<int32_t>(), nullptr, {begin, end}, conics.ptr<float>());
+                EXPECT_EQ(read_tile_pairs(b, offsets), pairs_in_tiles(full_pairs, begin, end))
+                    << "step=" << step << " begin=" << begin;
+                std::vector<int32_t> bcounts(N);
+                ASSERT_EQ(cudaMemcpy(bcounts.data(), counts.ptr<int32_t>(), N * sizeof(int32_t), cudaMemcpyDeviceToHost), cudaSuccess);
+                for (uint32_t g = 0; g < N; ++g)
+                    sum_counts[g] += bcounts[g];
+                sum_isects += b.n_isects;
+            }
+            EXPECT_EQ(sum_counts, full_counts) << "step=" << step;
+            EXPECT_EQ(sum_isects, full_slab.n_isects) << "step=" << step;
+        }
+    }
+
+    // 5. Invisible rear-facing fisheye splats (tiny, large sphere scale=0.373, Z-cigar, and pancake) must cull with share == 0.
+    {
+        constexpr size_t W = 256, H = 256;
+        auto R = Tensor::eye(3, Device::GPU);
+        auto T = Tensor::zeros({3}, Device::GPU);
+        const std::vector<std::array<float, 3>> rear_scales = {
+            {0.01f, 0.01f, 0.01f},
+            {0.373f, 0.373f, 0.373f},
+            {0.01f, 0.01f, 0.5f},
+            {0.45f, 0.45f, 0.01f},
+        };
+        for (const auto cam_type : {lfs::core::CameraModelType::FISHEYE, lfs::core::CameraModelType::THIN_PRISM_FISHEYE}) {
+            Camera cam(R, T, 75.f, 75.f, W * 0.5f, H * 0.5f,
+                       Tensor::zeros({4}, Device::CPU), Tensor::zeros({4}, Device::CPU),
+                       cam_type, "rear_fisheye", "", {}, W, H, 0);
+            for (const auto& sc : rear_scales) {
+                auto means = Tensor::from_vector({0.f, 0.f, -2.f}, {1, 3}, Device::GPU);
+                auto sh0 = Tensor::full({1, 1, 3}, 0.5f, Device::GPU);
+                auto shN = Tensor::zeros({1, 0, 3}, Device::GPU);
+                auto scales = Tensor::from_vector({std::log(sc[0]), std::log(sc[1]), std::log(sc[2])}, {1, 3}, Device::GPU);
+                auto rots = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+                auto opac = Tensor::full({1}, std::log(0.9f / 0.1f), Device::GPU);
+                SplatData splat(0, means, sh0, shN, scales, rots, opac, 1.f);
+                splat._max_screen_share = Tensor::zeros({1}, Device::GPU);
+                AdamConfig cfg;
+                cfg.initial_capacity = 1;
+                AdamOptimizer opt(splat, cfg);
+                opt.allocate_gradients(1);
+                opt.set_collect_projected_screen_share(true);
+                opt.zero_grad(0);
+                auto bg = Tensor::zeros({3}, Device::GPU);
+                auto fwd = gsplat_rasterize_forward(cam, splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+                ASSERT_TRUE(fwd.has_value());
+                EXPECT_EQ(fwd->second.n_isects, 0);
+                gsplat_rasterize_backward(fwd->second, Tensor::full({3, H, W}, 0.1f, Device::GPU),
+                                          Tensor::zeros({1, H, W}, Device::GPU), splat, opt);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                EXPECT_FLOAT_EQ(splat._max_screen_share.cpu().to_vector()[0], 0.0f);
+            }
+        }
+    }
+
+    // 6. Extreme negative log-scales (uniform -45/-100 AND anisotropic (-45, log(0.2), log(0.2)) on principal ray)
+    // and degenerate quats must produce zero NaNs in forward AND both backward kernels.
+    {
+        constexpr size_t W = 64, H = 64;
+        auto R = Tensor::eye(3, Device::GPU);
+        auto T = Tensor::zeros({3}, Device::GPU);
+        // Half-integer principal point (32.5, 32.5) puts pixel (32, 32) exactly on the principal ray.
+        Camera cam(R, T, 64.f, 64.f, 32.5f, 32.5f,
+                   Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE, "nan_safety", "", {}, W, H, 0);
+        auto means = Tensor::from_vector({
+                                             0.f,
+                                             0.f,
+                                             2.f, // normal visible splat
+                                             0.f,
+                                             0.f,
+                                             2.f, // uniform log_scale = -45
+                                             0.f,
+                                             0.f,
+                                             2.f, // uniform log_scale = -100 (s underflows to 0)
+                                             0.f,
+                                             0.f,
+                                             2.f, // anisotropic (-45, log(0.2), log(0.2)) hitting principal ray
+                                             0.f,
+                                             0.f,
+                                             2.f, // zero quaternion
+                                         },
+                                         {5, 3}, Device::GPU);
+        auto scales = Tensor::from_vector({std::log(0.2f), std::log(0.2f), std::log(0.2f),
+                                           -45.f, -45.f, -45.f,
+                                           -100.f, -100.f, -100.f,
+                                           -45.f, std::log(0.2f), std::log(0.2f),
+                                           std::log(0.2f), std::log(0.2f), std::log(0.2f)},
+                                          {5, 3}, Device::GPU);
+        auto rots = Tensor::from_vector({1.f, 0.f, 0.f, 0.f,
+                                         1.f, 0.f, 0.f, 0.f,
+                                         1.f, 0.f, 0.f, 0.f,
+                                         1.f, 0.f, 0.f, 0.f,
+                                         0.f, 0.f, 0.f, 0.f},
+                                        {5, 4}, Device::GPU);
+        auto sh0 = Tensor::full({5, 1, 3}, 0.5f, Device::GPU);
+        auto shN = Tensor::zeros({5, 0, 3}, Device::GPU);
+        auto opac = Tensor::full({5}, 2.0f, Device::GPU);
+        SplatData splat(0, means, sh0, shN, scales, rots, opac, 1.f);
+        auto bg = Tensor::zeros({3}, Device::GPU);
+        AdamConfig cfg;
+        cfg.initial_capacity = 5;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(5);
+
+        for (const auto mode : {GsplatRenderMode::RGB, GsplatRenderMode::RGB_D}) {
+            opt.zero_grad(0);
+            auto fwd = gsplat_rasterize_forward(cam, splat, bg, 0, 0, 0, 0, 1.f, false, mode, true);
+            ASSERT_TRUE(fwd.has_value());
+            for (float v : fwd->first.image.cpu().to_vector())
+                ASSERT_TRUE(std::isfinite(v));
+            for (float v : fwd->first.alpha.cpu().to_vector())
+                ASSERT_TRUE(std::isfinite(v));
+            Tensor gd = (mode == GsplatRenderMode::RGB_D) ? Tensor::full({H, W}, 0.1f, Device::GPU) : Tensor{};
+            gsplat_rasterize_backward(fwd->second, Tensor::full({3, H, W}, 0.1f, Device::GPU),
+                                      Tensor::full({1, H, W}, 0.1f, Device::GPU), splat, opt, {}, {}, {}, gd);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            for (auto param : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity, ParamType::Sh0}) {
+                for (float v : opt.get_grad(param).cpu().to_vector())
+                    ASSERT_TRUE(std::isfinite(v));
+            }
+        }
+
+        // 6b. Isolated uniform log_scale = -45 on exact principal ray must remain visible (no safe_normalize overflow).
+        {
+            auto m1 = Tensor::from_vector({0.f, 0.f, 2.f}, {1, 3}, Device::GPU);
+            auto s1 = Tensor::from_vector({-45.f, -45.f, -45.f}, {1, 3}, Device::GPU);
+            auto q1 = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto sh1 = Tensor::full({1, 1, 3}, 0.5f, Device::GPU);
+            auto shn1 = Tensor::zeros({1, 0, 3}, Device::GPU);
+            auto op1 = Tensor::full({1}, std::log(0.9f / 0.1f), Device::GPU);
+            SplatData sp1(0, m1, sh1, shn1, s1, q1, op1, 1.f);
+            AdamConfig cfg1;
+            cfg1.initial_capacity = 1;
+            AdamOptimizer opt1(sp1, cfg1);
+            opt1.allocate_gradients(1);
+            opt1.zero_grad(0);
+            auto fwd1 = gsplat_rasterize_forward(cam, sp1, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, false);
+            ASSERT_TRUE(fwd1.has_value());
+            const auto a1 = fwd1->first.alpha.cpu().to_vector();
+            EXPECT_NEAR(a1[32 * W + 32], 0.9f, 1e-4f);
+            gsplat_rasterize_backward(fwd1->second, Tensor::zeros({3, H, W}, Device::GPU),
+                                      Tensor::full({1, H, W}, 1.f, Device::GPU), sp1, opt1);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            for (auto param : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity, ParamType::Sh0}) {
+                for (float v : opt1.get_grad(param).cpu().to_vector())
+                    ASSERT_TRUE(std::isfinite(v));
+            }
+        }
+
+        // 6c. Isolated extreme anisotropic log_scale = (-87, log(10), log(0.2)) with |quat| = 2:
+        // finite v_R (~2e38) must not overflow quat_to_rotmat_vjp into inf * 0 = NaN.
+        {
+            const float sx = std::exp(-87.f);
+            auto m2 = Tensor::from_vector({sx, 10.f, 2.f}, {1, 3}, Device::GPU);
+            auto s2 = Tensor::from_vector({-87.f, std::log(10.f), std::log(0.2f)}, {1, 3}, Device::GPU);
+            auto q2 = Tensor::from_vector({2.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto sh2 = Tensor::full({1, 1, 3}, 0.5f, Device::GPU);
+            auto shn2 = Tensor::zeros({1, 0, 3}, Device::GPU);
+            auto op2 = Tensor::full({1}, std::log(0.9f / 0.1f), Device::GPU);
+            SplatData sp2(0, m2, sh2, shn2, s2, q2, op2, 1.f);
+            AdamConfig cfg2;
+            cfg2.initial_capacity = 1;
+            AdamOptimizer opt2(sp2, cfg2);
+            opt2.allocate_gradients(1);
+            std::vector<float> va_h(H * W, 0.0f);
+            va_h[32 * W + 32] = 1.0f;
+            auto va2 = Tensor::from_vector(va_h, {1, H, W}, Device::GPU);
+            for (const auto mode : {GsplatRenderMode::RGB, GsplatRenderMode::RGB_D}) {
+                opt2.zero_grad(0);
+                auto fwd2 = gsplat_rasterize_forward(cam, sp2, bg, 0, 0, 0, 0, 1.f, false, mode, false);
+                ASSERT_TRUE(fwd2.has_value());
+                const auto a2 = fwd2->first.alpha.cpu().to_vector();
+                EXPECT_NEAR(a2[32 * W + 32], 0.331091f, 1e-3f);
+                Tensor gd2 = (mode == GsplatRenderMode::RGB_D) ? Tensor::zeros({H, W}, Device::GPU) : Tensor{};
+                gsplat_rasterize_backward(fwd2->second, Tensor::zeros({3, H, W}, Device::GPU),
+                                          va2, sp2, opt2, {}, {}, {}, gd2);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                for (auto param : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity, ParamType::Sh0}) {
+                    for (float v : opt2.get_grad(param).cpu().to_vector())
+                        ASSERT_TRUE(std::isfinite(v));
+                }
+                const auto gq2 = opt2.get_grad(ParamType::Rotation).cpu().to_vector();
+                EXPECT_GT(std::fabs(gq2[3]), 1e37f);
+            }
+        }
+
+        // 6d. Extreme anisotropic log_scale = (-87, log(20), log(0.2)) with |quat| = 4:
+        // unscaled v_R (~4.02e38) overflows fp32, but raw quaternion grad (~2.01e38) is finite and must be preserved.
+        {
+            const float sx = std::exp(-87.f);
+            auto m3 = Tensor::from_vector({sx, 20.f, 2.f}, {1, 3}, Device::GPU);
+            auto s3 = Tensor::from_vector({-87.f, std::log(20.f), std::log(0.2f)}, {1, 3}, Device::GPU);
+            auto q3 = Tensor::from_vector({4.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto sh3 = Tensor::full({1, 1, 3}, 0.5f, Device::GPU);
+            auto shn3 = Tensor::zeros({1, 0, 3}, Device::GPU);
+            auto op3 = Tensor::full({1}, std::log(0.9f / 0.1f), Device::GPU);
+            SplatData sp3(0, m3, sh3, shn3, s3, q3, op3, 1.f);
+            AdamConfig cfg3;
+            cfg3.initial_capacity = 1;
+            AdamOptimizer opt3(sp3, cfg3);
+            opt3.allocate_gradients(1);
+            std::vector<float> va_h(H * W, 0.0f);
+            va_h[32 * W + 32] = 1.0f;
+            auto va3 = Tensor::from_vector(va_h, {1, H, W}, Device::GPU);
+            for (const auto mode : {GsplatRenderMode::RGB, GsplatRenderMode::RGB_D}) {
+                opt3.zero_grad(0);
+                auto fwd3 = gsplat_rasterize_forward(cam, sp3, bg, 0, 0, 0, 0, 1.f, false, mode, false);
+                ASSERT_TRUE(fwd3.has_value());
+                const auto a3 = fwd3->first.alpha.cpu().to_vector();
+                EXPECT_NEAR(a3[32 * W + 32], 0.331091f, 1e-3f);
+                Tensor gd3 = (mode == GsplatRenderMode::RGB_D) ? Tensor::zeros({H, W}, Device::GPU) : Tensor{};
+                gsplat_rasterize_backward(fwd3->second, Tensor::zeros({3, H, W}, Device::GPU),
+                                          va3, sp3, opt3, {}, {}, {}, gd3);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                for (auto param : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity, ParamType::Sh0}) {
+                    for (float v : opt3.get_grad(param).cpu().to_vector())
+                        ASSERT_TRUE(std::isfinite(v));
+                }
+                const auto gq3 = opt3.get_grad(ParamType::Rotation).cpu().to_vector();
+                EXPECT_GT(std::fabs(gq3[3]), 1.5e38f);
+            }
+
+            // 6e. Off-axis impulse at (32, 48) with extreme scale ratio (-87, log(20), log(0.2)):
+            // smaller Y/Z column gradient gq[1] (~-0.04032) must not flush to zero under FTZ alongside gq[3] (~-2.01e38).
+            std::vector<float> va_off_h(H * W, 0.0f);
+            va_off_h[48 * W + 32] = 1.0f;
+            auto va_off = Tensor::from_vector(va_off_h, {1, H, W}, Device::GPU);
+            for (const auto mode : {GsplatRenderMode::RGB, GsplatRenderMode::RGB_D}) {
+                opt3.zero_grad(0);
+                auto fwd3 = gsplat_rasterize_forward(cam, sp3, bg, 0, 0, 0, 0, 1.f, false, mode, false);
+                ASSERT_TRUE(fwd3.has_value());
+                Tensor gd3 = (mode == GsplatRenderMode::RGB_D) ? Tensor::zeros({H, W}, Device::GPU) : Tensor{};
+                gsplat_rasterize_backward(fwd3->second, Tensor::zeros({3, H, W}, Device::GPU),
+                                          va_off, sp3, opt3, {}, {}, {}, gd3);
+                ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                for (auto param : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity, ParamType::Sh0}) {
+                    for (float v : opt3.get_grad(param).cpu().to_vector())
+                        ASSERT_TRUE(std::isfinite(v));
+                }
+                const auto gq3 = opt3.get_grad(ParamType::Rotation).cpu().to_vector();
+                EXPECT_GT(std::fabs(gq3[3]), 1.5e38f);
+                EXPECT_NEAR(gq3[1], -0.04032193f, 2e-3f);
+            }
+
+            // 6f. High-spread double-precision VJP branch (e_max_s - e_min_s > 32) with subnormal and
+            // mixed normal+subnormal quaternions under --use_fast_math (must avoid cvt.ftz.f64.f32 flush).
+            {
+                const float sx_hi = std::exp(-24.f);
+                auto m_hi = Tensor::from_vector({sx_hi, 20.f, 2.f}, {1, 3}, Device::GPU);
+                auto s_hi = Tensor::from_vector({-24.f, std::log(20.f), std::log(0.2f)}, {1, 3}, Device::GPU);
+                auto run_bwd_q = [&](const Tensor& mt, const std::vector<float>& qv, const float va_val) {
+                    auto qt = Tensor::from_vector(qv, {1, 4}, Device::GPU);
+                    SplatData sp_q(0, mt, sh3, shn3, s_hi, qt, op3, 1.f);
+                    AdamConfig cfg_q;
+                    cfg_q.initial_capacity = 1;
+                    AdamOptimizer opt_q(sp_q, cfg_q);
+                    opt_q.allocate_gradients(1);
+                    opt_q.zero_grad(0);
+                    auto fwd_q = gsplat_rasterize_forward(cam, sp_q, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, false);
+                    EXPECT_TRUE(fwd_q.has_value());
+                    std::vector<float> vah(H * W, 0.0f);
+                    vah[48 * W + 32] = va_val;
+                    auto vat = Tensor::from_vector(vah, {1, H, W}, Device::GPU);
+                    gsplat_rasterize_backward(fwd_q->second, Tensor::zeros({3, H, W}, Device::GPU),
+                                              vat, sp_q, opt_q, {}, {}, {}, {});
+                    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+                    return opt_q.get_grad(ParamType::Rotation).cpu().to_vector();
+                };
+                // Pure subnormal quaternion (1e-40, 0, 0, 0): grad scales by va_val / 1e-40 = 1e10 vs unit ref.
+                const auto gq_u = run_bwd_q(m_hi, {1.f, 0.f, 0.f, 0.f}, 1.f);
+                ASSERT_GT(std::fabs(gq_u[1]), 1e-4f);
+                const auto gq_sub = run_bwd_q(m_hi, {1e-40f, 0.f, 0.f, 0.f}, 1e-30f);
+                for (float v : gq_sub)
+                    ASSERT_TRUE(std::isfinite(v));
+                EXPECT_NEAR(gq_sub[1], gq_u[1] * 1e10f, std::fabs(gq_u[1]) * 1e7f);
+
+                // Mixed normal+subnormal quaternion (1.5e-38, 0.5e-38, 0, 0): grad scales by va_val / |q|.
+                auto m_mix = Tensor::from_vector({sx_hi, 0.f, 2.f}, {1, 3}, Device::GPU);
+                const float qnorm_mix = std::hypot(1.5e-38f, 0.5e-38f);
+                const auto gq_mix_ref = run_bwd_q(m_mix, {1.5e-38f / qnorm_mix, 0.5e-38f / qnorm_mix, 0.f, 0.f}, 1.f);
+                ASSERT_GT(std::fabs(gq_mix_ref[1]), 1e-4f);
+                const auto gq_mix = run_bwd_q(m_mix, {1.5e-38f, 0.5e-38f, 0.f, 0.f}, 1e-30f);
+                for (float v : gq_mix)
+                    ASSERT_TRUE(std::isfinite(v));
+                const float mix_scale = 1e-30f / qnorm_mix;
+                EXPECT_NEAR(gq_mix[1], gq_mix_ref[1] * mix_scale, std::fabs(gq_mix_ref[1] * mix_scale) * 1e-2f);
+            }
+        }
+
+        // 7. PopScore replay must honor the forward-ray sign gate for camera-inside behind-camera splats.
+        // Use a narrow-FOV fisheye camera so the camera-inside behind-camera splat emits nonzero tile
+        // intersections and actually exercises PopScores.cu::pop_alpha().
+        {
+            Camera fisheye_cam(R, T, 200.f, 200.f, 32.5f, 32.5f,
+                               Tensor::zeros({4}, Device::CPU), Tensor(),
+                               lfs::core::CameraModelType::FISHEYE, "pop_back_gate", "", {}, W, H, 0);
+            auto m_back = Tensor::from_vector({0.f, 0.f, -0.5f}, {1, 3}, Device::GPU);
+            auto s_back = Tensor::from_vector({std::log(1.5f), std::log(1.5f), std::log(1.5f)}, {1, 3}, Device::GPU);
+            auto q_back = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::GPU);
+            auto sh_back = Tensor::full({1, 1, 3}, 1.0f, Device::GPU);
+            auto shn_back = Tensor::zeros({1, 0, 3}, Device::GPU);
+            auto op_back = Tensor::full({1}, 2.0f, Device::GPU);
+            SplatData sp_back(0, m_back, sh_back, shn_back, s_back, q_back, op_back, 1.f);
+            auto fwd_back = gsplat_rasterize_forward(fisheye_cam, sp_back, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, false);
+            ASSERT_TRUE(fwd_back.has_value());
+            ASSERT_GT(fwd_back->second.n_isects, 0);
+            float max_a = 0.0f;
+            for (float a : fwd_back->first.alpha.cpu().to_vector())
+                max_a = std::max(max_a, a);
+            EXPECT_FLOAT_EQ(max_a, 0.0f);
+            auto scores = Tensor::zeros({1, sizeof(double)}, Device::GPU, DataType::UInt8);
+            ASSERT_NO_THROW(accumulate_pop_scores(bg, {}, scores));
+            release_ctx_arena(fwd_back->second);
+            ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            double score_val = -1.0;
+            const auto scores_cpu = scores.cpu();
+            std::memcpy(&score_val, scores_cpu.data_ptr(), sizeof(double));
+            EXPECT_DOUBLE_EQ(score_val, 0.0);
+        }
+    }
+}
+
+TEST_F(GsplatRasterizerTest, FisheyePrecompUnprojectionMatchesFullSolver) {
+    constexpr uint32_t W = 96;
+    constexpr uint32_t H = 96;
+    std::vector<float> points;
+    points.reserve(static_cast<size_t>(W) * H * 2u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            points.push_back(static_cast<float>(x) + 0.5f);
+            points.push_back(static_cast<float>(y) + 0.5f);
+        }
+    }
+
+    auto verify_rays = [&](const char* label,
+                           const std::vector<float>& ref_rays,
+                           const std::vector<float>& fast_rays,
+                           const float tolerance = 1e-6f) {
+        SCOPED_TRACE(label);
+        ASSERT_EQ(ref_rays.size(), static_cast<size_t>(W) * H * 4u);
+        ASSERT_EQ(fast_rays.size(), static_cast<size_t>(W) * H * 3u);
+        size_t valid_count = 0;
+        size_t invalid_count = 0;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+            const bool ref_valid = ref_rays[4u * i + 3u] > 0.5f;
+            const float fx = fast_rays[3u * i + 0u];
+            const float fy = fast_rays[3u * i + 1u];
+            const float fz = fast_rays[3u * i + 2u];
+            const bool fast_valid = std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz);
+            ASSERT_EQ(fast_valid, ref_valid) << "validity mismatch at pixel " << i;
+            if (ref_valid) {
+                ++valid_count;
+                max_diff = std::max(max_diff, std::fabs(fx - ref_rays[4u * i + 0u]));
+                max_diff = std::max(max_diff, std::fabs(fy - ref_rays[4u * i + 1u]));
+                max_diff = std::max(max_diff, std::fabs(fz - ref_rays[4u * i + 2u]));
+            } else {
+                ++invalid_count;
+            }
+        }
+        EXPECT_GT(valid_count, 0u);
+        EXPECT_LE(max_diff, tolerance);
+        (void)invalid_count;
+    };
+
+    // The encoded camera rays, decoded on the device by the code the raster kernels use.
+    auto decoded_oct_rays = [&](const Tensor& K, const ::CameraModelType model, const float* radial,
+                                const float* tangential, const float* thin_prism) {
+        auto oct = Tensor::empty({H, W, 2}, Device::GPU, DataType::Float32);
+        auto rays = Tensor::empty({H, W, 3}, Device::GPU, DataType::Float32);
+        auto* const oct_ptr = reinterpret_cast<float2*>(oct.ptr<float>());
+        gsplat_lfs::launch_precompute_camera_rays_oct(
+            K.ptr<float>(), model, radial, tangential, thin_prism, W, H, oct_ptr, nullptr);
+        gsplat_lfs::geometry_camera_rays(
+            rays.ptr<float>(), W, H, K.ptr<float>(), model, radial, tangential, thin_prism, nullptr, oct_ptr);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return rays.cpu().to_vector();
+    };
+
+    auto run_opencv_fisheye = [&](const char* label,
+                                  const float fx, const float fy, const float cx, const float cy,
+                                  const std::array<float, 4>& radial) {
+        gut_camera_model_test::OpenCvFisheyeCamera cam{
+            .focal = {fx, fy},
+            .principal = {cx, cy},
+            .resolution = {static_cast<int>(W), static_cast<int>(H)},
+            .radial = radial};
+        const auto ref = gut_camera_model_test::unproject(cam, points);
+        auto K_t = Tensor::from_vector({fx, 0.f, cx, 0.f, fy, cy, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto rad_t = Tensor::from_vector(
+            std::vector<float>(radial.begin(), radial.end()), {4}, Device::GPU);
+        auto fast_t = Tensor::empty({H, W, 3}, Device::GPU, DataType::Float32);
+        gsplat_lfs::geometry_camera_rays(
+            fast_t.ptr<float>(), W, H, K_t.ptr<float>(), ::FISHEYE,
+            rad_t.ptr<float>(), nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        verify_rays(label, ref, fast_t.cpu().to_vector());
+        SCOPED_TRACE("octahedral");
+        verify_rays(label, ref, decoded_oct_rays(K_t, ::FISHEYE, rad_t.ptr<float>(), nullptr, nullptr));
+    };
+
+    auto run_thin_prism = [&](const char* label,
+                              const float fx, const float fy, const float cx, const float cy,
+                              const std::array<float, 4>& radial,
+                              const std::array<float, 4>& thin_prism) {
+        gut_camera_model_test::ThinPrismCamera cam{
+            .focal = {fx, fy},
+            .principal = {cx, cy},
+            .resolution = {static_cast<int>(W), static_cast<int>(H)},
+            .radial = radial,
+            .thin_prism = thin_prism};
+        const auto ref = gut_camera_model_test::unproject(cam, points);
+        auto K_t = Tensor::from_vector({fx, 0.f, cx, 0.f, fy, cy, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto rad_t = Tensor::from_vector(
+            std::vector<float>(radial.begin(), radial.end()), {4}, Device::GPU);
+        auto tp_t = Tensor::from_vector(
+            std::vector<float>(thin_prism.begin(), thin_prism.end()), {4}, Device::GPU);
+        auto fast_t = Tensor::empty({H, W, 3}, Device::GPU, DataType::Float32);
+        gsplat_lfs::geometry_camera_rays(
+            fast_t.ptr<float>(), W, H, K_t.ptr<float>(), ::THIN_PRISM_FISHEYE,
+            rad_t.ptr<float>(), nullptr, tp_t.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        verify_rays(label, ref, fast_t.cpu().to_vector());
+        SCOPED_TRACE("octahedral");
+        verify_rays(label, ref,
+                    decoded_oct_rays(K_t, ::THIN_PRISM_FISHEYE, rad_t.ptr<float>(), nullptr, tp_t.ptr<float>()));
+    };
+
+    // Certified smooth OpenCVFisheye and folding OpenCVFisheye (exercises out-of-FOV corners + fold).
+    run_opencv_fisheye("OpenCvSmooth", 26.f, 26.f, 48.f, 48.f, {0.044f, 0.027f, -0.0014f, 0.00086f});
+    run_opencv_fisheye("OpenCvFoldAndCorners", 24.f, 24.f, 48.f, 48.f, {-0.4f, 0.06f, 0.f, 0.0001f});
+
+    // ThinPrismFisheye: certified smooth lens, strong prism straddling r_cert_disk, and fold + corners.
+    run_thin_prism(
+        "ThinPrismCertifiedFullFov", 26.1f, 26.1f, 48.f, 48.f,
+        {0.044038f, 0.027440f, -0.001409f, 0.000862f},
+        {-0.018084f, 0.002008f, -5.0e-7f, 4.96e-7f});
+    run_thin_prism(
+        "ThinPrismStrongPrismStraddlesCertDisk", 24.f, 24.f, 48.f, 48.f,
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.09f, 0.f, 0.f});
+    run_thin_prism(
+        "ThinPrismFoldAndOutOfReachCorners", 24.f, 24.f, 48.f, 48.f,
+        {-0.4f, 0.06f, 0.f, 0.0001f}, {-0.015f, 0.01f, 0.002f, -0.002f});
+    // The two physical ds_lut cameras (3840x3840), scaled to this resolution. They see more
+    // than 180 degrees, and the certified disk reaches the lens model's angle limit.
+    constexpr float kLutScale = static_cast<float>(W) / 3840.f;
+    run_thin_prism(
+        "ThinPrismDsLutCam1", 1045.7448f * kLutScale, 1045.6156f * kLutScale,
+        1919.1635f * kLutScale, 1916.5112f * kLutScale,
+        {0.044038f, 0.027440f, -0.018084f, 0.002008f},
+        {-0.001409f, 0.000862f, -5.008e-7f, 4.959e-7f});
+    run_thin_prism(
+        "ThinPrismDsLutCam2", 1051.2715f * kLutScale, 1051.0340f * kLutScale,
+        1918.5087f * kLutScale, 1918.1993f * kLutScale,
+        {0.046231f, 0.024220f, -0.016520f, 0.001766f},
+        {-0.000170f, 0.000543f, -2.606e-7f, 2.606e-7f});
+
+    // Distorted pinhole: every pixel takes the fallback kernel. The rays without a cache come
+    // straight from the camera model's solver; both are scaled to z = 1.
+    {
+        auto K_t = Tensor::from_vector({80.f, 0.f, 47.f, 0.f, 82.f, 49.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto rad_t = Tensor::from_vector({0.03f, -0.01f, 0.002f, 0.004f, -0.001f, 0.0002f}, {6}, Device::GPU);
+        auto tan_t = Tensor::from_vector({0.001f, -0.002f}, {2}, Device::GPU);
+        auto direct_t = Tensor::empty({H, W, 3}, Device::GPU, DataType::Float32);
+        gsplat_lfs::geometry_camera_rays(
+            direct_t.ptr<float>(), W, H, K_t.ptr<float>(), ::PINHOLE,
+            rad_t.ptr<float>(), tan_t.ptr<float>(), nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto direct = direct_t.cpu().to_vector();
+        std::vector<float> ref;
+        ref.reserve(static_cast<size_t>(W) * H * 4u);
+        for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+            ref.insert(ref.end(), direct.begin() + static_cast<std::ptrdiff_t>(3u * i),
+                       direct.begin() + static_cast<std::ptrdiff_t>(3u * i + 3u));
+            ref.push_back(std::isfinite(direct[3u * i]) ? 1.f : 0.f);
+        }
+        verify_rays("DistortedPinhole", ref,
+                    decoded_oct_rays(K_t, ::PINHOLE, rad_t.ptr<float>(), tan_t.ptr<float>(), nullptr), 2e-6f);
+    }
+
+    // Equirectangular region of a larger panorama, covering directions behind the camera.
+    {
+        constexpr float kFullWidth = 128.f, kFullHeight = 128.f, kOffsetX = 16.f;
+        auto K_t = Tensor::from_vector(
+            {kFullWidth, 0.f, kOffsetX, 0.f, kFullHeight, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        constexpr double kPi = 3.14159265358979323846;
+        std::vector<float> ref;
+        ref.reserve(static_cast<size_t>(W) * H * 4u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const double azimuth = 2.0 * kPi * ((x + 0.5 + kOffsetX) / kFullWidth - 0.5);
+                const double elevation = kPi * ((y + 0.5) / kFullHeight - 0.5);
+                ref.push_back(static_cast<float>(std::cos(elevation) * std::sin(azimuth)));
+                ref.push_back(static_cast<float>(std::sin(elevation)));
+                ref.push_back(static_cast<float>(std::cos(elevation) * std::cos(azimuth)));
+                ref.push_back(1.f);
+            }
+        }
+        verify_rays("Equirectangular", ref, decoded_oct_rays(K_t, ::EQUIRECTANGULAR, nullptr, nullptr, nullptr));
+    }
+}
+
+TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
+    constexpr int kW = 256;
+    constexpr int kH = 128;
+    constexpr size_t kN = 2000;
+    auto splat = make_parity_splat(static_cast<int>(kN), 0xC0FFEE01u);
+    auto bg = Tensor::from_vector({0.1f, 0.2f, 0.3f}, {3}, Device::GPU);
+    AdamConfig cfg;
+    cfg.lr = 1e-3f;
+    cfg.initial_capacity = kN;
+    AdamOptimizer opt(*splat, cfg);
+    opt.allocate_gradients(kN);
+
+    // Smooth loss gradient with a block of zero-gradient pixels.
+    std::vector<float> grad_values(size_t{3} * kH * kW);
+    for (int c = 0; c < 3; ++c) {
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const bool ignored = x >= 120 && x < 136 && y >= 48 && y < 64;
+                grad_values[(static_cast<size_t>(c) * kH + y) * kW + x] =
+                    ignored ? 0.f : 1.f + 0.5f * std::sin(0.11f * x + 0.07f * y + c);
+            }
+        }
+    }
+    const auto grad_image = Tensor::from_vector(
+        grad_values, {3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::GPU);
+
+    enum class Rays { Cached,
+                      ReleasedBeforeBackward,
+                      Uncached };
+    struct Pass {
+        std::vector<std::pair<const char*, std::vector<double>>> values;
+    };
+    const auto to_doubles = [](const Tensor& t) {
+        const auto v = t.cpu().to_vector();
+        return std::vector<double>(v.begin(), v.end());
+    };
+
+    auto run = [&](Camera& camera, const Rays mode, Pass& pass) {
+        opt.zero_grad(1);
+        auto result = gsplat_rasterize_forward(
+            camera, *splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB, true);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        auto& [output, ctx] = *result;
+        ASSERT_GT(ctx.n_isects, 0);
+        ASSERT_TRUE(ctx.batches.empty());
+        // The backward reads the live frame; the copy would only keep the rays alive beside it.
+        ctx.camera_rays_oct_ref.reset();
+        auto& rays = frame().camera_rays_oct_ref;
+        ASSERT_NE(rays, nullptr) << "the camera ray cache needs free device memory";
+
+        if (mode == Rays::Uncached) {
+            // Repeat the raster pass over its own output, this time computing the rays.
+            gsplat_lfs::launch_rasterize_fwd(workspace, {.means = ctx.means.ptr<float>(), .quats = ctx.quats.ptr<float>(), .scales = ctx.scales.ptr<float>(), .colors = ctx.colors_ptr, .opacities = ctx.opacities.ptr<float>(), .backgrounds = ctx.bg_color.ptr<float>(), .N = ctx.N, .n_isects = static_cast<uint32_t>(ctx.n_sort), .image_width = ctx.image_width, .image_height = ctx.image_height, .tile_size = ctx.tile_size, .viewmats0 = ctx.viewmat_ptr, .Ks = ctx.K_ptr, .camera_model = ctx.camera_model, .radial_coeffs = ctx.radial_ptr, .tangential_coeffs = ctx.tangential_ptr, .thin_prism_coeffs = ctx.thin_prism_ptr, .tile_offsets = ctx.tile_offsets_ptr, .flatten_ids = ctx.flatten_ids_ptr}, 3, {ctx.render_colors_ptr, ctx.render_alphas_ptr, ctx.last_ids_ptr}, ctx.stream);
+            rays.reset();
+        } else if (mode == Rays::ReleasedBeforeBackward) {
+            EXPECT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
+            EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 0u);
+            EXPECT_EQ(rays.use_count(), 1);
+        }
+        const auto image = output.image.clone();
+        const auto alpha = output.alpha.clone();
+
+        auto scores = Tensor::zeros({kN, sizeof(double)}, Device::GPU, DataType::UInt8);
+        EXPECT_NO_THROW(accumulate_pop_scores(bg, {}, scores));
+        gsplat_rasterize_backward(ctx, grad_image, Tensor::zeros_like(output.alpha), *splat, opt, Tensor{});
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto scores_cpu = scores.cpu();
+        std::vector<double> score_values(kN);
+        std::memcpy(score_values.data(), scores_cpu.data_ptr(), kN * sizeof(double));
+        pass.values = {{"image", to_doubles(image)},
+                       {"alpha", to_doubles(alpha)},
+                       {"v_means", to_doubles(opt.get_grad(ParamType::Means))},
+                       {"v_quats", to_doubles(opt.get_grad(ParamType::Rotation))},
+                       {"v_scales", to_doubles(opt.get_grad(ParamType::Scaling))},
+                       {"v_opacities", to_doubles(opt.get_grad(ParamType::Opacity))},
+                       {"v_sh0", to_doubles(opt.get_grad(ParamType::Sh0))},
+                       {"pop_scores", std::move(score_values)}};
+    };
+
+    // Rays that differ in the last bits can move single pixels across the 1/255 opacity cutoff, so
+    // the sums of the absolute values are compared, not the largest difference.
+    auto expect_close = [](const Pass& a, const Pass& b, const double tolerance) {
+        ASSERT_EQ(a.values.size(), b.values.size());
+        for (size_t k = 0; k < a.values.size(); ++k) {
+            SCOPED_TRACE(a.values[k].first);
+            const auto& va = a.values[k].second;
+            const auto& vb = b.values[k].second;
+            ASSERT_EQ(va.size(), vb.size());
+            double difference = 0.0;
+            double magnitude = 0.0;
+            for (size_t i = 0; i < va.size(); ++i) {
+                difference += std::abs(va[i] - vb[i]);
+                magnitude += std::abs(va[i]);
+            }
+            EXPECT_GT(magnitude, 0.0);
+            EXPECT_LE(difference, tolerance * magnitude);
+        }
+    };
+
+    auto fisheye = make_fisheye_camera(kW, kH);
+    auto thin_prism = make_extra_parity_camera(lfs::core::CameraModelType::THIN_PRISM_FISHEYE, kW, kH);
+    auto panorama = make_extra_parity_camera(lfs::core::CameraModelType::EQUIRECTANGULAR, kW, kH);
+    for (auto& [label, camera] : {std::pair<const char*, Camera*>{"OpenCVFisheye", &fisheye},
+                                  std::pair<const char*, Camera*>{"ThinPrismFisheye", &thin_prism},
+                                  std::pair<const char*, Camera*>{"Equirectangular", &panorama}}) {
+        SCOPED_TRACE(label);
+        Pass cached, released, uncached;
+        ASSERT_NO_FATAL_FAILURE(run(*camera, Rays::Cached, cached));
+        ASSERT_NO_FATAL_FAILURE(run(*camera, Rays::ReleasedBeforeBackward, released));
+        ASSERT_NO_FATAL_FAILURE(run(*camera, Rays::Uncached, uncached));
+        expect_close(cached, released, 1e-4);
+        expect_close(cached, uncached, 1e-3);
+    }
+
+    // One entry per set of intrinsics, whatever the pose.
+    ASSERT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
+    auto make_view = [&](const float shift_x, const float focal) {
+        auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::GPU);
+        auto T = Tensor::from_vector({shift_x, 0.f, 3.f}, {3}, Device::GPU);
+        auto radial = Tensor::from_vector({0.035f, 0.007f, 0.0006f, -0.0003f}, {4}, Device::CPU);
+        return Camera(R, T, focal, focal, kW * 0.5f, kH * 0.5f, radial, Tensor(),
+                      lfs::core::CameraModelType::FISHEYE, "view", "", std::filesystem::path{}, kW, kH, 0);
+    };
+    auto forward_rays = [&](Camera camera, const int tile_x = 0, const int tile_width = 0) {
+        auto result = gsplat_rasterize_forward(
+            camera, *splat, bg, tile_x, 0, tile_width, tile_width > 0 ? kH : 0, 1.f, false,
+            GsplatRenderMode::RGB, true);
+        EXPECT_TRUE(result.has_value());
+        if (!result.has_value())
+            return std::shared_ptr<const gsplat_lfs::CameraRayOctEntry>{};
+        release_ctx_arena(result->second);
+        return result->second.camera_rays_oct_ref;
+    };
+    const auto first = forward_rays(make_view(0.f, 40.f));
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 1u);
+    EXPECT_EQ(forward_rays(make_view(0.25f, 40.f)), first);
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 1u);
+
+    const auto left = forward_rays(make_view(0.f, 40.f), 0, kW / 2);
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 2u);
+    const auto right = forward_rays(make_view(0.f, 40.f), kW / 2, kW / 2);
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 3u);
+    EXPECT_NE(left, right);
+
+    // A perfect pinhole computes its rays inline.
+    EXPECT_EQ(forward_rays(make_camera(kW, kH)), nullptr);
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 3u);
+
+    // Releasing an unused owner on a fresh thread must not bind a CUDA context or evict the shared
+    // process-wide camera ray cache populated by this thread.
+    {
+        using CuCtxGetCurrentFn = CUresult(CUDAAPI*)(CUcontext*);
+        void* fn_ptr = nullptr;
+        cudaDriverEntryPointQueryResult driver_status{};
+        const cudaError_t query_err = cudaGetDriverEntryPoint(
+            "cuCtxGetCurrent", &fn_ptr, cudaEnableDefault, &driver_status);
+        ASSERT_EQ(query_err, cudaSuccess);
+        ASSERT_EQ(driver_status, cudaDriverEntryPointSuccess);
+        const auto get_current_ctx = reinterpret_cast<CuCtxGetCurrentFn>(fn_ptr);
+
+        CUresult before_res = CUDA_ERROR_UNKNOWN;
+        CUresult after_res = CUDA_ERROR_UNKNOWN;
+        CUcontext ctx_before = reinterpret_cast<CUcontext>(0x1);
+        CUcontext ctx_after = reinterpret_cast<CUcontext>(0x1);
+        bool workspace_ok = false;
+        bool renderer_ok = false;
+        std::thread unused_thread([&] {
+            before_res = get_current_ctx(&ctx_before);
+            gsplat_lfs::Workspace unused_workspace;
+            workspace_ok = unused_workspace.release();
+            renderer_ok = lfs::test::GsplatTestRenderer{}.release_gsplat_caches();
+            after_res = get_current_ctx(&ctx_after);
+        });
+        unused_thread.join();
+        EXPECT_EQ(before_res, CUDA_SUCCESS);
+        EXPECT_EQ(ctx_before, nullptr);
+        EXPECT_TRUE(workspace_ok);
+        EXPECT_TRUE(renderer_ok);
+        EXPECT_EQ(after_res, CUDA_SUCCESS);
+        EXPECT_EQ(ctx_after, nullptr);
+        EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 3u);
+    }
+
+    // The cache stays bounded, drops the oldest entry first, and an evicted entry stays usable.
+    for (int i = 0; i < 10; ++i)
+        ASSERT_NE(forward_rays(make_view(0.f, 41.f + static_cast<float>(i))), nullptr);
+    EXPECT_LE(gsplat_lfs::gsplat_camera_ray_cache_entries(), 8u);
+    EXPECT_EQ(first.use_count(), 1);
+    EXPECT_NE(first->data(), nullptr);
+    EXPECT_NE(forward_rays(make_view(0.f, 40.f)), first);
+
+    EXPECT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
+    EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 0u);
+}
+
+TEST_F(GsplatRasterizerTest, RgbdWithRgbBackgroundImageSupportsPopScores) {
+    constexpr int W = 32;
+    constexpr int H = 32;
+    auto cam = make_camera(W, H);
+    auto splat = make_visible_splat(16);
+    auto bg = Tensor::from_vector({0.1f, 0.2f, 0.3f}, {3}, Device::GPU);
+    auto bg_img = Tensor::full({3, H, W}, 0.4f, Device::GPU);
+    auto scores = Tensor::zeros({16, sizeof(double)}, Device::GPU, DataType::UInt8);
+
+    auto fwd = gsplat_rasterize_forward(
+        cam, *splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB_D, true, bg_img);
+    ASSERT_TRUE(fwd.has_value()) << fwd.error();
+    EXPECT_NO_THROW(accumulate_pop_scores(bg, bg_img, scores));
+    release_ctx_arena(fwd->second);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

@@ -5,6 +5,8 @@
 #pragma once
 
 #include "core/export.hpp"
+
+#include "gui/object_transport.hpp"
 #include "gui/rmlui/rml_tooltip.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
 #include "gui/vram_hud_overlay.hpp"
@@ -35,6 +37,7 @@ namespace lfs::vis {
 } // namespace lfs::vis
 namespace lfs::vis::gui {
 
+    class SequencerUIManager;
     struct PanelInputState;
 
     // Frame-level blockers captured by GuiManager before underlay routing.
@@ -119,6 +122,7 @@ namespace lfs::vis::gui {
         void setViewportBounds(glm::vec2 pos, glm::vec2 size, glm::vec2 screen_origin);
         void setToolbarBounds(float x, float width, float inset);
         void setSplitViewLayout(bool split);
+        void setSourceTransport(SequencerUIManager& manager, std::optional<PlySourceTransport> state);
         // Python may request the next sync from inside a sync; that request survives it.
         void requestDocumentSync() { document_sync_requested_ = true; }
         void setSideDocks(bool left_visible, bool left_collapsed, bool right_visible, bool right_collapsed);
@@ -153,8 +157,30 @@ namespace lfs::vis::gui {
         // Continuous RmlUi demand is reported by needsAnimationFrame().
         [[nodiscard]] std::optional<double> nextScheduledUpdateDelay() const;
         [[nodiscard]] bool blocksPointer(double screen_x, double screen_y) const;
+        // Height in physical pixels reserved by the active shared top bar in a
+        // split view so that the axis gizmos and the vertical tool rail sit
+        // cleanly below it.
+        [[nodiscard]] float splitTopBarClearance() const noexcept {
+            return split_view_layout_ ? split_top_bar_clearance_ : 0.0f;
+        }
+        // Effective top clearance shared by split-divider rendering, overlap
+        // measurement, and pointer hit-testing.
+        [[nodiscard]] float effectiveSplitDividerClearance() const noexcept {
+            return split_divider_overlay_.visible
+                       ? std::max(split_divider_toolbar_clearance_, splitTopBarClearance())
+                       : 0.0f;
+        }
 
     private:
+        struct SourceTransportListener final : Rml::EventListener {
+            RmlViewportOverlay* owner = nullptr;
+            void ProcessEvent(Rml::Event& event) override;
+        } source_transport_listener_;
+        SequencerUIManager* source_transport_manager_ = nullptr;
+        std::optional<PlySourceTransport> source_transport_;
+        bool syncing_source_transport_ = false;
+        void updateSourceTransport();
+
         void syncGamepadIndicator();
         friend class ViewportDepthLayoutTestAccess;
         friend class VramHudHeaderClickTest;
@@ -168,6 +194,7 @@ namespace lfs::vis::gui {
             void ProcessEvent(Rml::Event& event) override;
         } side_dock_listener_;
         void applySideDocks();
+        std::uint64_t dock_label_language_generation_ = 0;
         bool left_dock_available_ = false;
         bool left_dock_collapsed_ = false;
         bool right_dock_available_ = false;
@@ -183,6 +210,7 @@ namespace lfs::vis::gui {
         bool updateToolbarRoots();
         bool updateToolbarRailLayout();
         bool updateViewportOverlayPanelLayout();
+        bool updateSelectionPanelLayout(bool bars_moved);
         bool applyToolbarPosition();
         void attachToolbarDragListeners();
         void resetToolbarDragListeners();
@@ -194,6 +222,7 @@ namespace lfs::vis::gui {
         void bindReactiveStore();
         void refreshGTMetricsOverlayFromStore();
         void applySplitDividerOverlay();
+        void updateSplitDividerToolbarClearance();
         void applyGTMetricsOverlay();
         void applyLodStatsOverlay();
         void applyProjectDragOverlay();
@@ -247,6 +276,8 @@ namespace lfs::vis::gui {
         bool split_view_layout_ = false;
         bool toolbar_roots_dirty_ = true;
         bool toolbar_rail_layout_dirty_ = true;
+        float split_top_bar_clearance_ = 0.0f;
+        float applied_toolbar_top_clearance_ = -1.0f;
         float last_toolbar_dpi_ = 0.0f;
         bool toolbar_position_preference_dirty_ = true;
         std::string viewport_toolbar_position_ = "centered";
@@ -280,6 +311,7 @@ namespace lfs::vis::gui {
         bool animation_active_ = false;
         double next_update_delay_ = std::numeric_limits<double>::infinity();
         bool hovered_interactive_ = false;
+        bool overlay_owns_pointer_drag_ = false;
         RmlCursorRequest cursor_request_{};
         Rml::Element* last_hover_element_ = nullptr;
         bool mouse_pos_valid_ = false;
@@ -289,6 +321,7 @@ namespace lfs::vis::gui {
         int last_render_h_ = 0;
         CachedUiContextRender direct_cache_;
         SplitDividerOverlayState split_divider_overlay_;
+        float split_divider_toolbar_clearance_ = 0.0f;
         GTMetricsOverlayState gt_metrics_overlay_;
         LodStatsOverlayState lod_stats_overlay_;
         ProjectDragOverlayState project_drag_overlay_;

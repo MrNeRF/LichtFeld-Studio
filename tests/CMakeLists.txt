@@ -120,7 +120,11 @@ endif()
 find_package(GTest CONFIG REQUIRED)
 add_executable(lichtfeld_camera_selection_tests test_camera_selection_algorithms.cpp)
 target_compile_features(lichtfeld_camera_selection_tests PRIVATE cxx_std_23)
-target_include_directories(lichtfeld_camera_selection_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/visualizer ${CMAKE_SOURCE_DIR}/external)
+target_include_directories(lichtfeld_camera_selection_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/core/include
+    ${CMAKE_SOURCE_DIR}/src/visualizer
+    ${CMAKE_SOURCE_DIR}/external
+)
 target_link_libraries(lichtfeld_camera_selection_tests PRIVATE GTest::gtest_main glm::glm)
 add_test(NAME lichtfeld.camera_selection COMMAND lichtfeld_camera_selection_tests)
 set_tests_properties(lichtfeld.camera_selection PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
@@ -143,6 +147,16 @@ target_include_directories(lichtfeld_camera_pose_math_tests PRIVATE ${CMAKE_SOUR
 target_link_libraries(lichtfeld_camera_pose_math_tests PRIVATE GTest::gtest_main)
 add_test(NAME lichtfeld.camera_pose_math COMMAND lichtfeld_camera_pose_math_tests)
 set_tests_properties(lichtfeld.camera_pose_math PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
+add_executable(lichtfeld_camera_optics_tests test_camera_optics.cpp)
+target_compile_features(lichtfeld_camera_optics_tests PRIVATE cxx_std_23)
+target_include_directories(lichtfeld_camera_optics_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/rendering/include
+    ${CMAKE_SOURCE_DIR}/src/visualizer
+)
+target_compile_definitions(lichtfeld_camera_optics_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+target_link_libraries(lichtfeld_camera_optics_tests PRIVATE GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.camera_optics COMMAND lichtfeld_camera_optics_tests)
+set_tests_properties(lichtfeld.camera_optics PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
 add_executable(lichtfeld_collision_preview_upload_tests test_collision_preview_upload.cpp)
 target_compile_features(lichtfeld_collision_preview_upload_tests PRIVATE cxx_std_23)
 target_include_directories(lichtfeld_collision_preview_upload_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/visualizer)
@@ -226,12 +240,62 @@ add_test(NAME lichtfeld.batch_process COMMAND lichtfeld_batch_process_tests)
 set_tests_properties(lichtfeld.batch_process PROPERTIES LABELS "cpu;batch" TIMEOUT 60)
 
 if(LFS_HAS_CUDA)
+    # PTX startup precompiler. The executable is its own worker and carries two
+    # compute_75 PTX-only modules plus relocatable device code, so the real
+    # precompiler runs in every build type.
+    add_subdirectory(ptx_precompile_kernels)
+    add_executable(lichtfeld_ptx_precompile_tests
+        test_ptx_precompile.cpp
+        ../src/app/ptx_precompile.cpp
+        ../src/app/ptx_worker.cpp)
+    target_compile_features(lichtfeld_ptx_precompile_tests PRIVATE cxx_std_23)
+    target_compile_definitions(lichtfeld_ptx_precompile_tests PRIVATE LFS_BUILD_CUDA_PTX_ONLY=1)
+    target_include_directories(lichtfeld_ptx_precompile_tests PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/visualizer/include)
+    target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE
+        lfs_ptx_precompile_test_kernels lfs_ptx_precompile_test_rdc lfs_core OpenSSL::Crypto CUDA::cudart GTest::gtest)
+    if(WIN32)
+        target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE wer)
+    else()
+        # Headless Linux containers carry only the CUDA driver stub; pass it to the
+        # linker so transitive references from lfs_core resolve without a host driver.
+        target_link_libraries(lichtfeld_ptx_precompile_tests PRIVATE CUDA::cuda_driver)
+    endif()
+    if(MSVC)
+        # The post-link PTX inventory rejects large gaps left by incremental linking.
+        target_link_options(lichtfeld_ptx_precompile_tests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+    endif()
+    # Its own directory: the generated inventory must never replace the application's.
+    set_target_properties(lichtfeld_ptx_precompile_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ptx_precompile")
+    add_custom_command(TARGET lichtfeld_ptx_precompile_tests POST_BUILD
+        COMMAND "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/generate_ptx_inventory.py"
+            --exe "$<TARGET_FILE:lichtfeld_ptx_precompile_tests>" --ptx-arch 75
+        VERBATIM)
+    add_test(NAME lichtfeld.ptx_precompile COMMAND lichtfeld_ptx_precompile_tests --gtest_filter=-PtxWorkerGpu.*)
+    add_test(NAME lichtfeld.ptx_precompile_gpu COMMAND lichtfeld_ptx_precompile_tests --gtest_filter=PtxWorkerGpu.*)
+    set_tests_properties(lichtfeld.ptx_precompile PROPERTIES LABELS "cpu;ptx" TIMEOUT 120)
+    set_tests_properties(lichtfeld.ptx_precompile_gpu PROPERTIES LABELS "gpu;ptx" TIMEOUT 300)
+    if(WIN32)
+        set_tests_properties(lichtfeld.ptx_precompile lichtfeld.ptx_precompile_gpu PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+    endif()
+
+    add_executable(lichtfeld_schematic_tests test_schematic.cpp)
+    target_compile_features(lichtfeld_schematic_tests PRIVATE cxx_std_23)
+    target_link_libraries(lichtfeld_schematic_tests PRIVATE lfs_io lfs_core GTest::gtest_main CUDA::cudart CUDA::cuda_driver ZLIB::ZLIB)
+    add_test(NAME lichtfeld.schematic COMMAND lichtfeld_schematic_tests)
+    if(WIN32)
+        set_tests_properties(lichtfeld.schematic PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+    endif()
+
     add_executable(lichtfeld_collision_tests test_collision.cpp
         ../src/app/converter.cpp ../src/app/converter_overwrite.cpp ../src/app/converter_output_paths.cpp)
     target_compile_features(lichtfeld_collision_tests PRIVATE cxx_std_23)
     target_compile_definitions(lichtfeld_collision_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
     target_include_directories(lichtfeld_collision_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/app/include ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/external)
-    target_link_libraries(lichtfeld_collision_tests PRIVATE lfs_io lfs_core lfs_rendering GTest::gtest_main CUDA::cudart CUDA::cuda_driver LibArchive::LibArchive)
+    target_link_libraries(lichtfeld_collision_tests PRIVATE lfs_io lfs_core lfs_rendering
+        $<TARGET_NAME_IF_EXISTS:lfs_training_kernels> GTest::gtest_main CUDA::cudart CUDA::cuda_driver LibArchive::LibArchive)
     add_test(NAME lichtfeld.collision COMMAND lichtfeld_collision_tests --gtest_filter=-CollisionGpu.*)
     add_test(NAME lichtfeld.collision_gpu COMMAND lichtfeld_collision_tests --gtest_filter=CollisionGpu.*)
     set_tests_properties(lichtfeld.collision PROPERTIES LABELS "cpu;collision")
@@ -518,7 +582,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lfs_visualizer AND TARGET PkgCo
         ${CMAKE_SOURCE_DIR}/src/visualizer/gui/utils/native_file_dialog.cpp
     )
     target_link_libraries(lichtfeld_file_dialog_tests PRIVATE
-        lfs_io lfs_logger SDL3::SDL3 nfd::nfd PkgConfig::LFS_GTK3
+        lfs_io lfs_logger SDL3::SDL3 nfd::nfd PkgConfig::LFS_GTK3 X11
     )
     target_link_options(lichtfeld_file_dialog_tests PRIVATE
         "-Wl,--wrap=NFD_Init" "-Wl,--wrap=NFD_Quit" "-Wl,--wrap=NFD_SaveDialogU8_With_Impl"
@@ -591,6 +655,7 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
         test_scale_distance.cpp
         test_orthographic_zoom.cpp
         test_zoom_toward_cursor.cpp
+        test_orthographic_contracts.cpp
         test_ui_visibility_transition.cpp
         test_summary_labels.cpp
         test_menu_bar_title.cpp
@@ -656,6 +721,7 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
         test_sdl_rml_key_mapping.cpp
         test_rml_form_control_layout.cpp
         test_histogram_layout.cpp
+        test_python_console_toolbar_layout.cpp
         test_image_preview_layout.cpp
         test_preview_texture_status.cpp
     )
@@ -692,7 +758,14 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
             WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
     target_compile_features(lichtfeld_visualizer_tests PRIVATE cxx_std_23)
+    add_custom_command(TARGET lichtfeld_visualizer_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "${PROJECT_SOURCE_DIR}/src/visualizer/gui/resources/viewer"
+            "$<TARGET_FILE_DIR:lichtfeld_visualizer_tests>/resources/viewer"
+        COMMENT "Syncing HTML viewer resources for visualizer tests"
+    )
     target_include_directories(lichtfeld_visualizer_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/app/include
         $<TARGET_PROPERTY:lfs_visualizer,INCLUDE_DIRECTORIES>
     )
     target_compile_definitions(lichtfeld_visualizer_tests PRIVATE
@@ -701,6 +774,7 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
     )
     target_link_libraries(lichtfeld_visualizer_tests PRIVATE
         lfs_training
+        lfs_mcp
         lfs_io
         lfs_rendering
         lfs_sequencer
@@ -735,7 +809,7 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
     endif()
     add_test(
         NAME lichtfeld_visualizer_tests
-        COMMAND lichtfeld_visualizer_tests --gtest_filter=-CameraMaskApplyTest.UnsavedMaskSurvivesTrainingCompletionAndReopen:CollisionJobsTest.*:AsyncSplatPayloadTest.*:CropVolumeSourceTest.*:DatasetEmbedIntegrationTest.*:ImportComparisonTest.*:ImportErrorTest.*:MainLoopSignalTest.*:PayloadRecaptureTest.*:ProjectSwitchErrorTest.*:SceneGenerationRenderPublicationTest.*:SelectionSubmodeTest.*:SequencerFrameDemandTest.*:SplatSimplifyCompletionTest.*:SplatSimplifyIdentityTest.*:StoredSessionRestoreTest.*:TrainerProjectWriterTest.*:ViewportAppearanceCorrectionTest.*:VisualizerImplResetTest.*:VisualizerPostWorkTest.*:VisualizerPostedWorkTest.*:CameraCreationSchemaTest.*:LoaderGeoreferenceTest.*:ProjectDocumentPerformanceGate.*:ProjectDocumentTest.*:SceneChapterAdapterTest.*:SfmObservationChapterTest.*:SpanStreambufTest.*:SplatChapterTest.*
+        COMMAND lichtfeld_visualizer_tests --gtest_filter=-CameraMaskApplyTest.UnsavedMaskSurvivesTrainingCompletionAndReopen:McpSceneExportTest.*:CollisionJobsTest.*:TemporalAutoScheduleTest.*:AsyncSplatPayloadTest.*:CropVolumeSourceTest.*:DatasetEmbedIntegrationTest.*:ImportComparisonTest.*:ImportErrorTest.*:MainLoopSignalTest.*:PayloadRecaptureTest.*:ProjectSwitchErrorTest.*:SceneGenerationRenderPublicationTest.*:SelectionSubmodeTest.*:SequencerFrameDemandTest.*:SplatSimplifyCompletionTest.*:SplatSimplifyIdentityTest.*:StoredSessionRestoreTest.*:TrainerProjectWriterTest.*:ViewportAppearanceCorrectionTest.*:VisualizerImplResetTest.*:VisualizerPostWorkTest.*:VisualizerPostedWorkTest.*:CameraCreationSchemaTest.*:LoaderGeoreferenceTest.*:ProjectDocumentPerformanceGate.*:ProjectDocumentTest.*:SceneChapterAdapterTest.*:SfmObservationChapterTest.*:SpanStreambufTest.*:SplatChapterTest.*
     )
     set_tests_properties(lichtfeld_visualizer_tests PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
@@ -743,13 +817,33 @@ if(BUILD_VISUALIZER_TESTS OR BUILD_TESTS)
         # tooltip reveal delays across locales and scales. Allow slower CI hosts
         # and the assert-enabled Windows Debug build to finish without changing
         # individual contracts or disabling coverage.
-        TIMEOUT 300
+        TIMEOUT 600
     )
     if(LFS_HAS_CUDA)
         # This training/reopen path needs a real Vulkan window and CUDA interop.
         add_test(NAME lichtfeld.camera_mask_training_gpu COMMAND lichtfeld_visualizer_tests --gtest_filter=CameraMaskApplyTest.UnsavedMaskSurvivesTrainingCompletionAndReopen)
         set_tests_properties(lichtfeld.camera_mask_training_gpu PROPERTIES
             LABELS "gpu;interop;camera;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        add_test(NAME lichtfeld.temporal_auto_schedule_gpu COMMAND lichtfeld_visualizer_tests
+            --gtest_filter=TemporalAutoScheduleTest.*)
+        set_tests_properties(lichtfeld.temporal_auto_schedule_gpu PROPERTIES
+            LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        add_test(NAME lichtfeld.standalone_checkpoint_binding_gpu COMMAND lichtfeld_visualizer_tests
+            --gtest_filter=VisualizerImplResetTest.StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure)
+        set_tests_properties(lichtfeld.standalone_checkpoint_binding_gpu PROPERTIES
+            LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        add_test(NAME lichtfeld.ptx_first_training_progress_gpu COMMAND lichtfeld_visualizer_tests
+            --gtest_filter=VisualizerImplResetTest.FirstTrainingProgressTracksSessionTransitions)
+        set_tests_properties(lichtfeld.ptx_first_training_progress_gpu PROPERTIES
+            LABELS "gpu;training" TIMEOUT 120 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        add_test(NAME lichtfeld.ptx_checkpoint_restore_gpu COMMAND lichtfeld_visualizer_tests
+            --gtest_filter=VisualizerImplResetTest.StartupCheckpointCanRestartAfterCancellationAndFailure:VisualizerImplResetTest.StartupCheckpointPublishesOnlyIntoTheOriginalEmptySession)
+        set_tests_properties(lichtfeld.ptx_checkpoint_restore_gpu PROPERTIES
+            LABELS "gpu;training" TIMEOUT 220 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        add_test(NAME lichtfeld.mcp_scene_export_gpu COMMAND lichtfeld_visualizer_tests
+            --gtest_filter=McpSceneExportTest.*)
+        set_tests_properties(lichtfeld.mcp_scene_export_gpu PROPERTIES
+            LABELS "gpu;mcp" TIMEOUT 150 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
     endif()
     add_test(NAME lichtfeld.collision_jobs_gpu COMMAND lichtfeld_visualizer_tests --gtest_filter=CollisionJobsTest.*:VisualizerImplResetTest.StartupRecoveryScansRootAndProjectLocationScratch)
     add_test(NAME lichtfeld.collision_archive COMMAND lichtfeld_visualizer_tests --gtest_filter=ProjectDocumentTest.SaveAsAtomicallyRebindsAndPreservesUnloadedPayloads:ProjectDocumentTest.PhaseAFailureInjectionLeavesEveryLiveSceneByteUntouched:ProjectDocumentTest.TrainingAutosaveRecoveryPreservesInactiveParameterSlotsAndBindings:VisualizerImplResetTest.ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable)
@@ -851,11 +945,11 @@ if(BUILD_UNICODE_TEST_ONLY)
         )
     endif()
 
-    # Register with CTest
-    include(GoogleTest)
-    gtest_discover_tests(unicode_path_test
+    # Keep test startup out of the build, just like the other standalone suites.
+    add_test(NAME unicode_path_test COMMAND unicode_path_test --gtest_color=no)
+    set_tests_properties(unicode_path_test PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        PROPERTIES TIMEOUT 30
+        TIMEOUT 120
     )
 
     message(STATUS "Building standalone Unicode path tests (no CUDA runtime linkage)")
@@ -951,6 +1045,7 @@ set(LICHT_FORMAT_WINDOWS_FILES
     test_json_chapter_dom.cpp
     test_project_chapters.cpp
     test_project_container.cpp
+    test_temporal_splat_payload.cpp
     licht_format_test_runtime.cpp
     ${CMAKE_SOURCE_DIR}/src/core/collision_volume.cpp
     ${CMAKE_SOURCE_DIR}/src/core/error.cpp
@@ -966,6 +1061,7 @@ set(LICHT_FORMAT_WINDOWS_FILES
     ${CMAKE_SOURCE_DIR}/src/io/project/project_container.cpp
     ${CMAKE_SOURCE_DIR}/src/io/project/project_writer.cpp
     ${CMAKE_SOURCE_DIR}/src/io/project/project_recovery.cpp
+    ${CMAKE_SOURCE_DIR}/src/io/project/temporal_splat_payload.cpp
 )
 
 set(LICHT_FORMAT_NON_WINDOWS_FILES
@@ -1521,6 +1617,7 @@ set(TEST_FILES
     ${POPSPA_TEST_FILES}
     test_mcmc_tensor_ops.cpp
     test_training_cropbox_mask.cpp
+    test_crop_roles.cpp
     test_training_parameters.cpp
     test_property_defaults.cpp
     test_tensor_index_select_uint8.cpp
@@ -1537,10 +1634,12 @@ set(TEST_FILES
     test_ssog_format.cpp
     test_ssog_tiles.cpp
     test_tiles3d.cpp
+    test_lcc2_format.cpp
     test_splat_decimate.cpp
     test_ply_error_taxonomy.cpp
     test_ply_io_throughput.cpp
     test_gsplat_rasterizer.cpp
+    test_gsplat_macro_bins.cpp
     test_spz_format.cpp
     test_provenance.cpp
     test_converter_usd.cpp
@@ -1559,6 +1658,7 @@ set(TEST_FILES
     test_mask_memory_alignment.cpp
     test_mask_tiff_consistency.cpp
     test_roi_weight_map.cpp
+    test_corner_wedges.cpp
     test_mesh_mask_kernels.cpp
     test_flip.cpp
     test_compare_images.cpp
@@ -1566,6 +1666,7 @@ set(TEST_FILES
     test_checkpoint_resume.cpp
     test_evaluation_split.cpp
     test_component_config_serialization.cpp
+    test_lidar_flat_profile.cpp
     test_training_snapshot_service.cpp
     test_atomic_output.cpp
     test_geometry_payload.cpp
@@ -1619,6 +1720,8 @@ set(TEST_FILES
     test_video_cuda_frame_handoff.cpp
     test_video_hdr_logic.cpp
     test_visualizer_post_work.cpp
+    test_orthographic_zoom.cpp
+    test_orthographic_contracts.cpp
     test_collision_project_open.cpp
     test_file_association.cpp
     test_panel_registry_animation_demand.cpp
@@ -1638,6 +1741,7 @@ set(TEST_FILES
     test_expanded_tensor_ops.cpp
     test_bool_any_all.cpp
     test_fused_l1_ssim.cpp
+    test_fp16_appearance_intermediates.cpp
     test_blur_tolerant_ssim.cpp
     test_masked_ssim_window.cpp
     test_densify_error_map.cpp
@@ -1658,6 +1762,8 @@ set(TEST_FILES
     test_tensor_lazy_stateful_ops.cpp
     test_fastgs_kernels.cpp
     test_calibration_correction.cpp
+    test_background_sh.cpp
+    test_skybox_shell.cpp
     test_camera_pose_gradient.cpp
     test_ray_depth_step.cpp
     test_color_variance.cpp
@@ -1665,7 +1771,10 @@ set(TEST_FILES
     test_fastgs_fuzz.cpp
     test_fastgs_tile_culling_boundary.cpp
     fastgs_tile_culling_boundary_cuda.cu
+    test_fastgs_tile_span_regression.cu
     test_fastgs_forward_mask.cpp
+    test_fastgs_native_projection.cpp
+    test_fastgs_pinhole_digest.cpp
     test_raster_evaluation.cu
     test_raster_reduction.cu
     test_tensor_warp_reduce_identity.cu
@@ -1721,7 +1830,9 @@ set(TEST_FILES
     test_point_cloud_raster_orientation.cpp
     test_point_cloud_vulkan_projection.cpp
     test_point_cloud_selection_overlay.cpp
+    test_point_cloud_render_cache_oracle.cpp
     test_viewport_grid.cpp
+    test_camera_effects_pass.cpp
     test_theme_registry.cpp
     test_viewport.cpp
     test_navigation_up_axis.cpp
@@ -1750,14 +1861,18 @@ set(TEST_FILES
     test_fastgs_analytical_gradients.cpp
     test_normal_prior_decode.cpp
     test_prior_own_size.cpp
+    test_gpu_jpeg_decode_selection.cpp
     test_normal_auto_generate.cpp
+    test_sidecar_discovery.cpp
     test_lens_priors.cpp
     test_metrics_evaluator.cpp
     test_metrics_eval_mask.cpp
+    test_eval_coverage.cpp
     test_masked_ssim_metrics.cpp
     test_background_image.cpp
     test_nvcodec_jpeg2k_16bit.cpp
     test_nvcodec_jpeg2k_chw_layout.cpp
+    test_nvcodec_encode_stream.cpp
     test_nvcodec_sentinel_validation.cpp
     test_compressed_blob_tier.cpp
     test_pipelined_loader.cpp
@@ -1765,7 +1880,11 @@ set(TEST_FILES
     test_masked_image_fill_host.cpp
     test_pipelined_loader_ledger.cpp
     test_pipelined_loader_sidecar_jpeg2k.cpp
+    test_camera_outlier_guard.cpp
+    test_gut_fused_shN.cpp
+    test_mrnf_automatic_schedule.cpp
     test_image_sharpen.cpp
+    test_image_input_lut.cpp
     test_operator_return_value.cpp
     test_sdl_rml_key_mapping.cpp
     test_rml_path_utils.cpp
@@ -1798,7 +1917,8 @@ set(TEST_FILES
     test_llmdet_backbones.cpp
     test_weight_file_paths.cpp
     test_model_cache.cpp
-    test_moge2.cpp
+    test_da3.cpp
+    test_anycalib.cpp
     test_romav1.cpp
     test_sam2.cpp
     test_lpips.cpp
@@ -1812,11 +1932,14 @@ set(TEST_FILES
     test_bilateral_grid_projection.cpp
     test_bilateral_grid_backward_tiled.cpp
     test_bilateral_grid_exposure_chroma.cpp
+    bilateral_grid_reference.cu
     test_appearance_in_place.cpp
     test_ppisp_projection.cpp
     test_ppisp_cuda_vs_torch.cpp
     test_ppisp_banded_region.cpp
     test_ppisp_exposure_seed.cpp
+    test_capture_sessions.cpp
+    test_session_colors.cpp
     test_metrics_evaluator_appearance.cpp
     test_export_env_composite.cpp
     test_image_io.cpp
@@ -1827,6 +1950,7 @@ set(TEST_FILES
     test_mask_rgb_cache.cpp
     test_mask_cache_endpoints.cpp
     test_mask_color_consistency.cpp
+    test_camera_mask_dataset.cpp
     test_camera_mask_threshold.cpp
     test_camera_thumbnail_policy.cpp
     test_apriltag_scene_scale.cpp
@@ -1845,6 +1969,7 @@ set(TEST_FILES
     test_mesh_loader.cpp
     test_colmap_image_layout.cpp
     test_missing_dataset_images.cpp
+    test_opf_loader.cpp
     test_colmap_points3d_text.cpp
     test_colmap_binary_error_taxonomy.cpp
     test_colmap_binary_parallel_parse.cpp
@@ -1864,6 +1989,7 @@ set(TEST_FILES
     test_histogram_layout.cpp
     test_setting_row_layout.cpp
     test_rmlui_preview_decode.cpp
+    test_training_progress.cpp
     test_training_progress_publisher.cpp
     test_startup_overlay_geometry.cpp
     test_vram_hud_geometry.cpp
@@ -1930,7 +2056,10 @@ endif()
 # target is enabled (notably on Windows CI), and remain in the full suite on
 # configurations that do not build the focused target.
 if(NOT BUILD_VISUALIZER_TESTS)
-    list(APPEND TEST_FILES test_preferences_migration.cpp)
+    list(APPEND TEST_FILES
+        test_camera_frustum_pick.cpp
+        test_preferences_migration.cpp
+    )
 endif()
 list(APPEND TEST_FILES test_vksplat_input_packer.cpp)
 list(APPEND TEST_FILES test_viewer_sh_zerocopy_triad.cpp)
@@ -1967,6 +2096,8 @@ list(APPEND TEST_FILES test_rad_meta_sidecar.cpp)
 list(APPEND TEST_FILES test_rad_spark_paging.cpp)
 list(APPEND TEST_FILES test_roi_masks.cpp test_roi_polygon_weight_map.cpp)
 list(APPEND TEST_FILES test_batch_trainer.cpp)
+
+include(parity_ext/sources.cmake)
 
 # Keep the source manifest strict: a stale entry should fail configuration
 # instead of silently dropping coverage from the executable.
@@ -2009,6 +2140,8 @@ list(APPEND TEST_SOURCES
 )
 
 # Create test executable
+set_source_files_properties(test_fastgs_tile_span_regression.cu PROPERTIES
+    COMPILE_OPTIONS "-O3;--use_fast_math")
 add_executable(lichtfeld_tests ${TEST_SOURCES})
 target_compile_definitions(lichtfeld_tests PRIVATE LFS_JXL_FIXTURES="${CMAKE_SOURCE_DIR}/tests/data/jxl")
 target_link_libraries(lichtfeld_tests PRIVATE ${FFMPEG_LIBRARIES})
@@ -2189,6 +2322,15 @@ add_test(NAME POPSpaContracts COMMAND popspa_tests
     "--gtest_filter=*POPSpa*:PopScore*:CheckpointSparsityRoundTripTest.*:CheckpointVersionTest.*:TrainingParameters*"
 )
 set_tests_properties(POPSpaContracts PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    LABELS "fast;gpu"
+    TIMEOUT 180
+)
+
+add_test(NAME LidarFlatProfileContracts COMMAND lichtfeld_tests
+    "--gtest_filter=LidarFlatProfileTest.*:TrainingParameters*:ComponentConfigSerialization*:MRNFStrategyTest.*"
+)
+set_tests_properties(LidarFlatProfileContracts PROPERTIES
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
     LABELS "fast;gpu"
     TIMEOUT 180
@@ -2539,6 +2681,7 @@ set(LFS_PYTHON_FAST_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_viewer_spirv.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_layout_composition.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_manage_stubs.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mask_overlay_color.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mesh.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mesh2splat_panel.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_operator_properties.py
@@ -2565,6 +2708,7 @@ set(LFS_PYTHON_FAST_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_camera_identity.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_file_revision.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_preview_workflow.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_capture_sam_bridge.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_rmlui_image_sources.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_runtime_state.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_scale_distance_contract.py
@@ -2854,6 +2998,19 @@ if(UNIX AND NOT APPLE AND TARGET LichtFeld-Studio)
             ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mesh_headlight.py
     )
     set_tests_properties(lichtfeld.python.mesh_headlight PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        LABELS "gpu;integration"
+        TIMEOUT 300
+        RESOURCE_LOCK lfs_gui_gpu
+        ENVIRONMENT "LFS_EXECUTABLE=$<TARGET_FILE:LichtFeld-Studio>;LFS_TEST_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    )
+
+    add_test(NAME lichtfeld.python.temporal_numeric_apply
+        COMMAND ${Python_EXECUTABLE} -m pytest -q
+            ${CMAKE_CURRENT_SOURCE_DIR}/python/test_numeric_transform_history_runtime.py
+            -k test_apply_numeric_transform_to_temporal_splat
+    )
+    set_tests_properties(lichtfeld.python.temporal_numeric_apply PROPERTIES
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         LABELS "gpu;integration"
         TIMEOUT 300
@@ -3322,8 +3479,16 @@ endif()
 add_test(NAME ColorVarianceContracts COMMAND color_variance_tests)
 set_tests_properties(ColorVarianceContracts PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp fast_raster_test_helpers.cpp tensor_hardening_cuda_utils.cu)
+add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp
+    fast_raster_test_helpers.cpp gut_camera_model_cuda.cu tensor_hardening_cuda_utils.cu)
 target_compile_features(gsplat_tests PRIVATE cxx_std_23)
+set_target_properties(gsplat_tests PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+)
 target_include_directories(gsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(gsplat_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart)
@@ -3334,6 +3499,9 @@ endif()
 lfs_tensor_private_access(${TEST_SOURCES})
 # The controller parity fixture calls the direct SGEMM launcher.
 set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/test_ppisp_ops.cpp" APPEND
+    PROPERTY COMPILE_DEFINITIONS LFS_TENSOR_PRIVATE_ACCESS)
+# The bilateral reference kernels run on the stream helper of the trainer's kernels.
+set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/bilateral_grid_reference.cu" APPEND
     PROPERTY COMPILE_DEFINITIONS LFS_TENSOR_PRIVATE_ACCESS)
 foreach(_lfs_tensor_test_target IN ITEMS
         tensor_hardening_tests tensor_interface_freeze tensor_backend_corpus
@@ -3364,4 +3532,146 @@ if(LFS_TENSOR_VULKAN AND BUILD_TESTS)
             LFS_TRAINING_MANIFEST_DIR="${CMAKE_BINARY_DIR}/lfs_training_spv")
     endif()
     add_test(NAME GpuPushConstantContracts COMMAND gpu_push_constant_contracts)
+endif()
+
+# Native SLAM and PopSift unit tests.
+if(TARGET lfs::popsift)
+    add_executable(popsift_input_size_tests test_popsift_input_size.cpp)
+    target_link_libraries(popsift_input_size_tests PRIVATE lfs::popsift GTest::gtest_main CUDA::cudart)
+    target_compile_features(popsift_input_size_tests PRIVATE cxx_std_23)
+    target_include_directories(popsift_input_size_tests PRIVATE ${CMAKE_SOURCE_DIR}/external)
+    target_compile_definitions(popsift_input_size_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+    add_test(NAME popsift_input_size_tests COMMAND $<TARGET_FILE:popsift_input_size_tests> --gtest_color=no)
+    set_tests_properties(popsift_input_size_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR} LABELS "cuda" TIMEOUT 300)
+endif()
+
+if(TARGET lfs_slam)
+    add_executable(slam_gravity_tests test_slam_gravity.cpp)
+    target_include_directories(slam_gravity_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/slam/include
+        ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_gravity_tests PRIVATE glm::glm GTest::gtest_main)
+    target_compile_features(slam_gravity_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)
+    set_tests_properties(slam_gravity_tests PROPERTIES LABELS "slam;fast;cpu" TIMEOUT 60)
+
+    add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
+    target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam lfs_video lfs_preprocessing GTest::gtest_main CUDA::cudart)
+    target_compile_features(slam_native_engine_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_native_engine_tests COMMAND $<TARGET_FILE:slam_native_engine_tests> --gtest_color=no)
+    set_tests_properties(slam_native_engine_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cuda" TIMEOUT 120)
+
+    add_executable(slam_recovery_tests test_slam_recovery.cpp)
+    target_include_directories(slam_recovery_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_recovery_tests PRIVATE lfs_slam GTest::gtest_main)
+    target_compile_features(slam_recovery_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_recovery_tests COMMAND $<TARGET_FILE:slam_recovery_tests> --gtest_color=no)
+    set_tests_properties(slam_recovery_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 300)
+
+    add_executable(slam_triangulation_matching_tests test_slam_triangulation_matching.cpp)
+    target_include_directories(slam_triangulation_matching_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_triangulation_matching_tests PRIVATE lfs_slam GTest::gtest_main CUDA::cudart)
+    target_compile_features(slam_triangulation_matching_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_triangulation_matching_tests COMMAND $<TARGET_FILE:slam_triangulation_matching_tests> --gtest_color=no)
+    set_tests_properties(slam_triangulation_matching_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;cuda" TIMEOUT 300)
+
+    add_executable(slam_rig_rectify_tests test_slam_rig_rectify.cpp)
+    target_include_directories(slam_rig_rectify_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_rig_rectify_tests PRIVATE lfs_slam GTest::gtest_main nlohmann_json::nlohmann_json)
+    target_compile_features(slam_rig_rectify_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_rig_rectify_tests COMMAND $<TARGET_FILE:slam_rig_rectify_tests> --gtest_color=no)
+    set_tests_properties(slam_rig_rectify_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;rig" TIMEOUT 300)
+
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LFS_SLAM_TEST_FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavformat libavutil)
+    add_executable(slam_live_export_tests test_slam_live_export.cpp test_main.cpp)
+    target_include_directories(slam_live_export_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_live_export_tests PRIVATE lfs_slam lfs_video PkgConfig::LFS_SLAM_TEST_FFMPEG GTest::gtest nlohmann_json::nlohmann_json spdlog::spdlog CUDA::cudart)
+    target_compile_features(slam_live_export_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_live_export_tests COMMAND $<TARGET_FILE:slam_live_export_tests> --gtest_color=no)
+    set_tests_properties(slam_live_export_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;live" TIMEOUT 300)
+
+    add_executable(video_color_lut_tests test_video_color_lut.cpp)
+    target_include_directories(video_color_lut_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(video_color_lut_tests PRIVATE lfs_video lfs_core PkgConfig::LFS_SLAM_TEST_FFMPEG GTest::gtest_main CUDA::cudart)
+    target_compile_features(video_color_lut_tests PRIVATE cxx_std_23)
+    add_test(NAME video_color_lut_tests COMMAND $<TARGET_FILE:video_color_lut_tests> --gtest_color=no)
+    set_tests_properties(video_color_lut_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;fast" TIMEOUT 120)
+
+    add_executable(slam_lidar_tests test_slam_lidar.cpp)
+    target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    if(TARGET zstd::libzstd)
+        set(_test_zstd_target zstd::libzstd)
+    else()
+        set(_test_zstd_target zstd::libzstd_static)
+    endif()
+    target_link_libraries(slam_lidar_tests PRIVATE lfs_slam GTest::gtest_main nlohmann_json::nlohmann_json ${_test_zstd_target})
+    target_compile_features(slam_lidar_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_lidar_tests COMMAND $<TARGET_FILE:slam_lidar_tests> --gtest_color=no)
+    set_tests_properties(slam_lidar_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
+
+    add_executable(slam_vi_mcap_tests test_slam_vi_mcap.cpp)
+    target_include_directories(slam_vi_mcap_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_vi_mcap_tests PRIVATE lfs_slam lfs_io GTest::gtest_main)
+    target_compile_features(slam_vi_mcap_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_vi_mcap_tests COMMAND $<TARGET_FILE:slam_vi_mcap_tests> --gtest_color=no)
+    set_tests_properties(slam_vi_mcap_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 120)
+
+    add_executable(capture_io_tests
+        test_capture_range.cpp
+        test_mcap_random_access.cpp
+        test_capture_io.cpp
+    )
+    target_link_libraries(capture_io_tests PRIVATE lfs_io lfs_core GTest::gtest_main ${_test_zstd_target})
+    target_compile_features(capture_io_tests PRIVATE cxx_std_23)
+    add_test(NAME capture_io_tests COMMAND $<TARGET_FILE:capture_io_tests> --gtest_color=no)
+    set_tests_properties(capture_io_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;capture;fast;cpu" TIMEOUT 120)
+
+    add_executable(capture_mask_slam_tests test_capture_mask_slam.cpp)
+    target_include_directories(capture_mask_slam_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(capture_mask_slam_tests PRIVATE lfs_slam lfs_preprocessing lfs_io lfs_core GTest::gtest_main)
+    target_compile_features(capture_mask_slam_tests PRIVATE cxx_std_23)
+    add_test(NAME capture_mask_slam_tests COMMAND $<TARGET_FILE:capture_mask_slam_tests> --gtest_color=no)
+    set_tests_properties(capture_mask_slam_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;capture;fast;cpu" TIMEOUT 120)
+
+    if(TARGET lfs_visualizer)
+        add_executable(bottom_dock_focus_tests test_bottom_dock_focus.cpp)
+        target_include_directories(bottom_dock_focus_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/visualizer)
+        target_compile_definitions(bottom_dock_focus_tests PRIVATE PROJECT_ROOT_PATH="${PROJECT_SOURCE_DIR}")
+        target_link_libraries(bottom_dock_focus_tests PRIVATE lfs_visualizer lfs_core GTest::gtest_main)
+        target_compile_features(bottom_dock_focus_tests PRIVATE cxx_std_23)
+        add_test(NAME bottom_dock_focus_tests COMMAND $<TARGET_FILE:bottom_dock_focus_tests> --gtest_color=no)
+        set_tests_properties(bottom_dock_focus_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "gui;capture;fast;cpu" TIMEOUT 120)
+    endif()
+
+    if(TARGET lfs_visualizer)
+        add_executable(slam_scene_publisher_tests test_slam_scene_publisher.cpp)
+        target_include_directories(slam_scene_publisher_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
+        target_link_libraries(slam_scene_publisher_tests PRIVATE lfs_visualizer lfs_slam lfs_core GTest::gtest_main CUDA::cudart)
+        target_compile_features(slam_scene_publisher_tests PRIVATE cxx_std_23)
+        add_test(NAME slam_scene_publisher_tests COMMAND $<TARGET_FILE:slam_scene_publisher_tests> --gtest_color=no)
+        set_tests_properties(slam_scene_publisher_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;visualizer" TIMEOUT 120)
+    endif()
+endif()
+
+if(TARGET lfs_visualizer AND TARGET lfs_io AND TARGET lfs_rendering)
+    add_executable(point_cloud_large_scale_tests test_point_cloud_large_scale.cpp)
+    target_include_directories(point_cloud_large_scale_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/visualizer
+        ${PROJECT_SOURCE_DIR}/src/rendering)
+    target_link_libraries(point_cloud_large_scale_tests PRIVATE
+        lfs_visualizer
+        lfs_training
+        lfs_io
+        lfs_rendering
+        lfs_core
+        GTest::gtest_main
+        CUDA::cudart
+        SDL3::SDL3)
+    target_compile_features(point_cloud_large_scale_tests PRIVATE cxx_std_23)
+    add_test(NAME point_cloud_large_scale_tests COMMAND $<TARGET_FILE:point_cloud_large_scale_tests> --gtest_color=no)
+    set_tests_properties(point_cloud_large_scale_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "point_cloud;visualizer;cuda" TIMEOUT 180)
 endif()

@@ -77,16 +77,16 @@ TEST(AnalogNavigation, OrthographicPanIsProportionalAndDollyPreservesPivot) {
     auto half = full;
     const auto pivot = full.pivot;
     for (int frame = 0; frame < 60; ++frame) {
-        full.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({1, 0, 0}), 100, 50, 5);
-        half.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({0.5f, 0, 0}), 100, 50, 5);
+        full.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({1, 0, 0}), 100, 2.5f);
+        half.advanceOrthographicWasd(1.0f / 60, Movement::fromAnalog({0.5f, 0, 0}), 100, 2.5f);
     }
     expectVectorNear(half.t, full.t * 0.5f);
     auto dolly_full = cameraAtOrigin();
     auto dolly_half = dolly_full;
     const float full_scale = dolly_full.advanceOrthographicWasd(
-        0.1f, Movement::fromAnalog({0, 0, 1}), 100, 50, 5);
+        0.1f, Movement::fromAnalog({0, 0, 1}), 100, 2.5f);
     const float half_scale = dolly_half.advanceOrthographicWasd(
-        0.1f, Movement::fromAnalog({0, 0, 0.5f}), 100, 50, 5);
+        0.1f, Movement::fromAnalog({0, 0, 0.5f}), 100, 2.5f);
     EXPECT_GT(full_scale, half_scale);
     EXPECT_GT(half_scale, 100.0f);
     expectVectorNear(dolly_full.pivot, pivot);
@@ -231,8 +231,10 @@ TEST(AnalogNavigation, RelativeDollyIsFrameRateIndependentAndKeepsPivot) {
         EXPECT_NEAR(glm::length(camera.t), 0.1f, 1e-6f);
         camera.advanceDolly(1, -std::numeric_limits<float>::max());
         EXPECT_NEAR(glm::length(camera.t), lfs::rendering::DEFAULT_FAR_PLANE, 0.01f);
-        EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, std::numeric_limits<float>::max(), 100), 10000);
-        EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, -std::numeric_limits<float>::max(), 100), 1);
+        EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, std::numeric_limits<float>::max(), 100),
+                        lfs::rendering::MAX_ORTHO_SCALE);
+        EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, -std::numeric_limits<float>::max(), 100),
+                        lfs::rendering::MIN_ORTHO_SCALE);
     }
 }
 
@@ -266,8 +268,10 @@ TEST(AnalogNavigation, DollyHandlesOffAxisPivotsAndDoesNotSnapExistingOutOfRange
     expectVectorNear(camera.t, distant);
     camera.advanceDolly(1, 0.1f);
     EXPECT_LT(glm::length(camera.t), glm::length(distant));
-    EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, -1, 0.5f), 0.5f);
-    EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, 1, 20000), 20000);
+    constexpr float below = lfs::rendering::MIN_ORTHO_SCALE / 2;
+    constexpr float above = lfs::rendering::MAX_ORTHO_SCALE * 2;
+    EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, -1, below), below);
+    EXPECT_FLOAT_EQ(camera.advanceOrthographicDolly(1, 1, above), above);
 }
 
 TEST(AnalogNavigation, InvalidContinuousRatesAndTimeStepsLeaveTheCameraUntouched) {

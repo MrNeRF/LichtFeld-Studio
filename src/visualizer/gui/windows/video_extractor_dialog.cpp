@@ -16,6 +16,7 @@
 #include "gui/ui_context.hpp"
 #include "gui/utils/native_file_dialog.hpp"
 #include "io/media_studio_backends.hpp"
+#include "io/video/log_luts.hpp"
 #include "io/video/video_metadata.hpp"
 #include "media/media_ingest.hpp"
 #include "media/media_options.hpp"
@@ -51,8 +52,91 @@ namespace lfs::gui {
         constexpr std::array<float, 4> SCALE_VALUES{0.25f, 0.5f, 0.75f, 1.0f};
         constexpr float MIN_TRIM_SECONDS = 0.1f;
         // A dragged segment edge catches the playhead or a neighbouring edge this close.
-        constexpr float SNAP_PIXELS = 8.0f;
+        constexpr float TRIM_SNAP_DP = 8.0f;
         constexpr int MAX_TIMELINE_MARKERS = 180;
+
+        // The input color selector lists these first, then the Log profiles, then the custom LUT.
+        constexpr int INPUT_COLOR_AUTO = 0;
+        constexpr int INPUT_COLOR_ORIGINAL = 1;
+        constexpr int INPUT_COLOR_HDR_TO_SDR = 2;
+        constexpr int INPUT_COLOR_FIRST_PROFILE = 3;
+
+        [[nodiscard]] int inputColorCubeIndex() {
+            return INPUT_COLOR_FIRST_PROFILE + static_cast<int>(io::video::logProfiles().size());
+        }
+
+        [[nodiscard]] int inputColorIndex(const io::video::VideoColorOptions& color) {
+            using enum io::video::VideoColorMode;
+            switch (color.mode) {
+            case Auto: return INPUT_COLOR_AUTO;
+            case Original: return INPUT_COLOR_ORIGINAL;
+            case HdrToSdr: return INPUT_COLOR_HDR_TO_SDR;
+            case Builtin: {
+                const auto profiles = io::video::logProfiles();
+                return INPUT_COLOR_FIRST_PROFILE +
+                       static_cast<int>(std::ranges::find(profiles, color.preset, &io::video::LogProfile::id) - profiles.begin());
+            }
+            case Cube: return inputColorCubeIndex();
+            }
+            return INPUT_COLOR_ORIGINAL;
+        }
+
+        // Keeps the recorded colors of HDR videos on computers that cannot tone map them.
+        [[nodiscard]] io::video::VideoColorOptions runnableColor(const io::video::VideoColorOptions& color,
+                                                                 const io::video::VideoSourceColor& source) {
+            const bool tone_maps = color.mode == io::video::VideoColorMode::Auto ||
+                                   color.mode == io::video::VideoColorMode::HdrToSdr;
+            return tone_maps && io::isHdrTonemapSupported(source.hdr_format) &&
+                           !io::video::isHdrToSdrAvailable(source.hdr_format)
+                       ? io::video::VideoColorOptions::original()
+                       : color;
+        }
+
+        [[nodiscard]] std::string fillPlaceholder(std::string text, const std::string_view placeholder,
+                                                  const std::string_view value) {
+            if (const auto at = text.find(placeholder); at != std::string::npos)
+                text.replace(at, placeholder.size(), value);
+            return text;
+        }
+
+        [[nodiscard]] std::string inputColorStatus(const io::video::VideoColorOptions& color,
+                                                   const io::video::VideoSourceColor& source) {
+            using enum io::video::ResolvedVideoColor::Operation;
+            const auto runnable = runnableColor(color, source);
+            if (runnable != color)
+                return LOC("capture.input_color_status_hdr_unavailable");
+            if (color.mode == io::video::VideoColorMode::Cube)
+                return fillPlaceholder(LOC("capture.input_color_status_cube"), "{name}",
+                                       lfs::core::path_to_utf8(color.cube_path.filename()));
+            switch (io::video::resolveVideoColor(color, source).operation) {
+            case HdrToSdr:
+                return LOC("capture.input_color_status_hdr");
+            case Lut3D:
+                if (const auto* const profile = io::video::findLogProfile(
+                        color.mode == io::video::VideoColorMode::Builtin ? color.preset : source.log_profile))
+                    return fillPlaceholder(LOC(profile->approximate ? "capture.input_color_status_log_approximate"
+                                                                    : "capture.input_color_status_log"),
+                                           "{profile}", profile->name);
+                break;
+            case Identity:
+                break;
+            }
+            return LOC("capture.input_color_status_original");
+        }
+
+        struct ColorBadge {
+            std::string type; // empty for SDR
+            const char* label;
+            const char* style;
+        };
+
+        [[nodiscard]] ColorBadge colorBadge(const io::video::VideoSourceColor& source) {
+            if (io::isHdrFormat(source.hdr_format))
+                return {io::hdrFormatLabel(source.hdr_format), "HDR", "hdr-badge--hdr"};
+            if (const auto* const profile = io::video::findLogProfile(source.log_profile))
+                return {std::string(profile->name), "LOG", "hdr-badge--log"};
+            return {{}, "SDR", "hdr-badge--sdr"};
+        }
 
         [[nodiscard]] std::string outputDirectoryKey(std::string name) {
             std::transform(name.begin(), name.end(), name.begin(), [](const unsigned char character) {
@@ -237,13 +321,14 @@ namespace lfs::gui {
         template <size_t N>
         [[nodiscard]] bool setCachedSelectLabels(
             Rml::ElementFormControlSelect* const select,
-            const std::array<const char*, N>& keys) {
+            const std::array<const char*, N>& keys,
+            const int first = 0) {
             if (!select)
                 return false;
 
             bool changed = false;
             for (size_t i = 0; i < N; ++i) {
-                auto* const option = select->GetOption(static_cast<int>(i));
+                auto* const option = select->GetOption(first + static_cast<int>(i));
                 if (!option)
                     continue;
 
@@ -368,6 +453,14 @@ namespace lfs::gui {
             return addBatchVideos({path});
         }
         return openVideo(path);
+    }
+
+    bool VideoExtractorDialog::openVideoPaths(const std::vector<std::filesystem::path>& paths) {
+        if (paths.empty())
+            return false;
+        if (paths.size() == 1)
+            return openVideoPath(paths.front());
+        return addBatchVideos(paths);
     }
 
     void VideoExtractorDialog::preloadDirect(const float w, const float h,
@@ -553,9 +646,12 @@ namespace lfs::gui {
         }
 
         extraction_thread_.emplace([this, params]() {
-            if (params.masking.enabled) {
+            using ColorOperation = io::video::ResolvedVideoColor::Operation;
+            const auto color_operation = io::video::resolveVideoColor(params.color, params.source_color).operation;
+            if (params.masking.enabled || color_operation == ColorOperation::Lut3D) {
                 // SAM2 masking reads the frame files the extractor reports, so it runs on the
-                // extractor's file path rather than the Media Ingest sink.
+                // extractor's file path rather than the Media Ingest sink. Media Ingest has no
+                // Log conversion or LUT either.
                 io::VideoFrameExtractor::Params extract_params;
                 extract_params.video_path = params.video_path;
                 extract_params.frame_written = [this](const io::VideoFrameExtractor::WrittenFrame& frame) {
@@ -581,7 +677,7 @@ namespace lfs::gui {
                 extract_params.sharpness.window_candidates_target = params.window_candidates_target;
                 extract_params.sharpness.window_mode = params.sharpness_window_mode;
                 extract_params.generate_metadata = params.generate_metadata;
-                extract_params.convert_hdr_to_sdr = params.convert_hdr_to_sdr;
+                extract_params.color = params.color;
                 extract_params.rotation = params.rotation;
                 extract_params.cancel_requested = [this]() {
                     return stop_extraction_requested_.load();
@@ -640,7 +736,7 @@ namespace lfs::gui {
             request.sharpness.threshold = params.sharpness_threshold;
             request.sharpness.window_candidates = params.window_candidates_target;
             request.sharpness.window = params.sharpness_window_mode;
-            request.convert_hdr_to_sdr = params.convert_hdr_to_sdr;
+            request.convert_hdr_to_sdr = color_operation == ColorOperation::HdrToSdr;
             request.output_format = params.format == io::ImageFormat::EXR ? media::FramePixelFormat::RGBFloat32 : media::FramePixelFormat::RGB8;
             request.input_color = params.input_color;
             request.cancelled = [this] { return stop_extraction_requested_.load(); };
@@ -703,7 +799,7 @@ namespace lfs::gui {
                 extract_params.sharpness.window_candidates_target = item.window_candidates_target;
                 extract_params.sharpness.window_mode = item.sharpness_window_mode;
                 extract_params.generate_metadata = item.generate_metadata;
-                extract_params.convert_hdr_to_sdr = item.convert_hdr_to_sdr;
+                extract_params.color = item.color;
                 extract_params.rotation = item.rotation;
                 extract_params.cancel_requested = [this]() { return stop_extraction_requested_.load(); };
                 extract_params.progress_callback = [this, item_index](const int current, const int total,
@@ -887,7 +983,9 @@ namespace lfs::gui {
         markContentDirty();
     }
 
-    bool VideoExtractorDialog::openVideo(const std::filesystem::path& path) {
+    bool VideoExtractorDialog::openVideo(const std::filesystem::path& path, io::video::VideoColorOptions color) {
+        timeline_drag_target_ = TimelineDragTarget::None;
+        timeline_seek_time_.reset();
         if (extracting_.load() || pending_params_set_)
             return false;
 
@@ -901,7 +999,7 @@ namespace lfs::gui {
             video_path_.clear();
             output_dir_.clear();
             controls_dirty_ = true;
-            syncHdrControls();
+            syncColorControls();
             setExtractionError(std::format("Failed to open {}", lfs::core::path_to_utf8(path)));
             return false;
         }
@@ -924,15 +1022,9 @@ namespace lfs::gui {
         custom_height_ = std::max(16, player_->sourceHeight());
         rotation_deg_ = player_->rotation();
         player_->setPreviewRotation(rotation_deg_);
-        hdr_to_sdr_ = player_->isHdr() && player_->isHdrConversionSupported();
-        player_->setHdrToSdr(hdr_to_sdr_);
-        if (hdr_to_sdr_)
-            player_->rerenderCurrentFrame();
-        if (rotation_value_el_)
-            rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
-        syncHdrControls();
-        texture_needs_update_ = true;
-        preview_src_.clear();
+        color_ = io::video::VideoColorOptions::original(); // what a newly opened player shows
+        applyInputColor(std::move(color));
+        syncColorControls();
 
         if (video_path_changed || output_dir_.empty()) {
             std::filesystem::path output_name = video_path_.stem();
@@ -944,6 +1036,36 @@ namespace lfs::gui {
         clearExtractionStatus();
         markContentDirty();
         return true;
+    }
+
+    void VideoExtractorDialog::applyInputColor(io::video::VideoColorOptions color) {
+        const auto source = player_->sourceColor();
+        const auto previous = io::video::resolveVideoColor(runnableColor(color_, source), source);
+        color_ = std::move(color);
+        const auto runnable = runnableColor(color_, source);
+        player_->setColorOptions(runnable);
+        if (io::video::resolveVideoColor(runnable, source) != previous)
+            player_->rerenderCurrentFrame();
+        texture_needs_update_ = true;
+        preview_src_.clear();
+        batch_list_dirty_.store(true);
+    }
+
+    void VideoExtractorDialog::selectInputColor(io::video::VideoColorOptions color) {
+        applyInputColor(std::move(color));
+        saveSelectedBatchItem();
+    }
+
+    void VideoExtractorDialog::chooseCubeLut() {
+        const auto path = lfs::vis::gui::OpenCubeFileDialog(color_.cube_path.empty() ? video_path_ : color_.cube_path);
+        if (path.empty())
+            return;
+        try {
+            selectInputColor(io::video::VideoColorOptions::cube(path));
+        } catch (const std::exception& error) {
+            // LFS-CENSUS-OK(empty-catch): shown to the user in the dialog
+            setExtractionError(fillPlaceholder(LOC("capture.err_input_color"), "{error}", error.what()), false);
+        }
     }
 
     void VideoExtractorDialog::refreshBatchOutputDirectories() {
@@ -969,8 +1091,8 @@ namespace lfs::gui {
         item.rotation = rotation_deg_;
         item.duration = player_->duration();
         item.source_fps = player_->fps();
-        item.is_hdr = player_->isHdr();
-        item.hdr_to_sdr_supported = item.is_hdr && player_->isHdrConversionSupported();
+        item.source_color = player_->sourceColor();
+        item.color = color_;
     }
 
     bool VideoExtractorDialog::probeBatchVideo(BatchVideoItem& item, std::string& error) const {
@@ -980,8 +1102,7 @@ namespace lfs::gui {
         item.rotation = metadata.rotation;
         item.source_fps = metadata.fps;
         item.duration = metadata.duration;
-        item.is_hdr = metadata.is_hdr;
-        item.hdr_to_sdr_supported = item.is_hdr && io::isHdrTonemapSupported(metadata.hdr_format);
+        item.source_color = {metadata.hdr_format, metadata.log_profile};
         return true;
     }
 
@@ -995,8 +1116,10 @@ namespace lfs::gui {
         const std::filesystem::path output_root = output_dir_;
         const int custom_width = custom_width_;
         const int custom_height = custom_height_;
-        const bool hdr_to_sdr = hdr_to_sdr_;
-        if (!openVideo(batch_items_[index].video_path)) {
+        // The first queued video may already be open with a color of its own.
+        if (!selected_batch_item_ && preserve_shared_settings)
+            batch_items_[index].color = color_;
+        if (!openVideo(batch_items_[index].video_path, batch_items_[index].color)) {
             output_dir_ = output_root;
             refreshBatchOutputDirectories();
             return;
@@ -1009,21 +1132,17 @@ namespace lfs::gui {
         if (preserve_shared_settings) {
             custom_width_ = custom_width;
             custom_height_ = custom_height;
-            hdr_to_sdr_ = hdr_to_sdr;
-            player_->setHdrToSdr(hdr_to_sdr_ && player_->isHdrConversionSupported());
             // buildBatchParams reads these controls. Opening the clip resets them to the
             // source size, so write the preserved shared size back before the next build.
             (void)setCachedControlValue(custom_width_input_el_, std::to_string(custom_width_));
             (void)setCachedControlValue(custom_height_input_el_, std::to_string(custom_height_));
-            (void)setCachedChecked(hdr_to_sdr_el_, hdr_to_sdr_);
         }
 
         selected_batch_item_ = index;
         auto& item = batch_items_[index];
         item.duration = player_->duration();
         item.source_fps = player_->fps();
-        item.is_hdr = player_->isHdr();
-        item.hdr_to_sdr_supported = item.is_hdr && player_->isHdrConversionSupported();
+        item.source_color = player_->sourceColor();
         if (item.segments.empty())
             resetSegments();
         else
@@ -1291,6 +1410,7 @@ namespace lfs::gui {
                 const std::string selected = selected_batch_item_ && *selected_batch_item_ == i
                                                  ? " batch-video-item--selected"
                                                  : "";
+                const auto badge = colorBadge(item.source_color);
                 std::string status = batchStatusLabel(item);
                 if (item.has_existing_output)
                     status = std::format("{} · {}", status, LOC("video_extractor.batch_existing_output"));
@@ -1298,6 +1418,7 @@ namespace lfs::gui {
                                                   lfs::core::path_to_utf8(item.video_path),
                                                   LOC(VideoExtractor::OUTPUT),
                                                   lfs::core::path_to_utf8(item.output_dir));
+                tooltip += std::format("\n{}: {}", LOC("capture.input_color"), inputColorStatus(item.color, item.source_color));
                 if (!item.warning.empty())
                     tooltip += std::format("\n{}", item.warning);
                 if (!item.error.empty())
@@ -1305,9 +1426,11 @@ namespace lfs::gui {
                 rows += std::format("<button id=\"batch-video-{}\" class=\"batch-video-item{}\" "
                                     "title=\"{}\" type=\"button\">"
                                     "<span class=\"batch-video-item__name\">{}</span>"
+                                    "<span class=\"batch-video-item__color {}\">{}</span>"
                                     "<span class=\"batch-video-item__status\">{}</span></button>",
                                     i, selected, Rml::StringUtilities::EncodeRml(tooltip),
-                                    Rml::StringUtilities::EncodeRml(display_name),
+                                    Rml::StringUtilities::EncodeRml(display_name), badge.style,
+                                    Rml::StringUtilities::EncodeRml(badge.type.empty() ? badge.label : badge.type),
                                     Rml::StringUtilities::EncodeRml(status));
             }
         }
@@ -1340,19 +1463,20 @@ namespace lfs::gui {
         return static_cast<int>(std::min<std::size_t>(frames, static_cast<std::size_t>(std::numeric_limits<int>::max())));
     }
 
-    void VideoExtractorDialog::updatePreviewTexture() {
+    bool VideoExtractorDialog::updatePreviewTexture() {
+        texture_needs_update_ = false;
         if (!player_->isOpen())
-            return;
+            return false;
 
         const uint8_t* const data = player_->currentFrameData();
         if (!data)
-            return;
+            return false;
 
         int width = player_->width();
         int height = player_->height();
         const int channels = player_->currentFrameChannels();
         if (channels != 3 && channels != 4)
-            return;
+            return false;
         const uint8_t* upload_data = data;
         std::vector<uint8_t> rotated_buf;
 
@@ -1395,7 +1519,7 @@ namespace lfs::gui {
             preview_texture_height_ = 0;
             preview_src_.clear();
         }
-        texture_needs_update_ = false;
+        return true;
     }
 
     bool VideoExtractorDialog::ensureInitialized(lfs::vis::gui::RmlUIManager* manager) {
@@ -1518,8 +1642,10 @@ namespace lfs::gui {
         error_text_el_ = nullptr;
         dismiss_btn_el_ = nullptr;
         continue_batch_on_failure_el_ = nullptr;
-        hdr_to_sdr_el_ = nullptr;
-        hdr_to_sdr_row_el_ = nullptr;
+        input_color_select_el_ = nullptr;
+        input_color_row_el_ = nullptr;
+        input_color_note_el_ = nullptr;
+        choose_cube_btn_el_ = nullptr;
         rotation_cw_btn_el_ = nullptr;
         rotation_ccw_btn_el_ = nullptr;
         rotation_value_el_ = nullptr;
@@ -1677,8 +1803,16 @@ namespace lfs::gui {
         hdr_badge_el_ = document_->GetElementById("hdr-badge");
         hdr_badge_type_el_ = document_->GetElementById("hdr-badge-type");
         hdr_badge_label_el_ = document_->GetElementById("hdr-badge-label");
-        hdr_to_sdr_el_ = document_->GetElementById("hdr-to-sdr");
-        hdr_to_sdr_row_el_ = document_->GetElementById("hdr-to-sdr-row");
+        input_color_select_el_ = dynamic_cast<Rml::ElementFormControlSelect*>(document_->GetElementById("input-color-select"));
+        input_color_row_el_ = document_->GetElementById("input-color-row");
+        input_color_note_el_ = document_->GetElementById("input-color-note");
+        choose_cube_btn_el_ = document_->GetElementById("btn-choose-cube");
+        if (input_color_select_el_ && input_color_select_el_->GetNumOptions() == INPUT_COLOR_FIRST_PROFILE + 1) {
+            int position = INPUT_COLOR_FIRST_PROFILE;
+            for (const auto& profile : io::video::logProfiles())
+                input_color_select_el_->Add(Rml::StringUtilities::EncodeRml(std::string(profile.name)),
+                                            std::format("builtin:{}", profile.id), position++);
+        }
 
         bindEventListeners();
         controls_dirty_ = true;
@@ -1758,7 +1892,8 @@ namespace lfs::gui {
         listen_change(window_candidates_select_el_);
         listen_change(generate_metadata_el_);
         listen_change(continue_batch_on_failure_el_);
-        listen_change(hdr_to_sdr_el_);
+        listen_change(input_color_select_el_);
+        listen_click(choose_cube_btn_el_);
         listen_click(rotation_cw_btn_el_);
         listen_click(rotation_ccw_btn_el_);
 
@@ -1767,6 +1902,7 @@ namespace lfs::gui {
         if (auto* const body = document_->GetElementById("body")) {
             body->AddEventListener(Rml::EventId::Mousemove, &listener_);
             body->AddEventListener(Rml::EventId::Mouseup, &listener_);
+            body->AddEventListener(Rml::EventId::Mouseout, &listener_);
         }
     }
 
@@ -1821,6 +1957,11 @@ namespace lfs::gui {
                                          std::array{"video_extractor.naming_video_frame", "video_extractor.naming_video_number",
                                                     "video_extractor.naming_frame_number", "video_extractor.naming_number",
                                                     "video_extractor.naming_custom"});
+        changed |= setCachedSelectLabels(
+            input_color_select_el_,
+            std::array{"capture.input_color_auto", "capture.input_color_original", "capture.input_color_hdr"});
+        changed |= setCachedSelectLabels(
+            input_color_select_el_, std::array{"capture.input_color_cube"}, inputColorCubeIndex());
         changed |= setCachedSelectLabels(
             mode_select_el_,
             std::array{"video_extractor.mode_fps", "video_extractor.mode_interval"});
@@ -1880,16 +2021,22 @@ namespace lfs::gui {
     }
 
     void VideoExtractorDialog::syncVideoPreview() {
-        bool changed = false;
+        bool changed = setCachedText(rotation_value_el_, std::format("{}°", rotation_deg_));
         if (player_->isOpen()) {
             if (player_->update(0.0))
                 texture_needs_update_ = true;
-            skipCutWhilePlaying();
+            if (player_->isPlaying() && timeline_drag_target_ != TimelineDragTarget::PlayheadScrub &&
+                !player_->hasPendingPreviewUpdate()) {
+                timeline_seek_time_.reset();
+                skipCutWhilePlaying();
+            }
             if (texture_needs_update_)
-                updatePreviewTexture();
+                changed |= updatePreviewTexture();
         }
-        if (std::string player_error = player_->takeError(); !player_error.empty())
+        if (std::string player_error = player_->takeError(); !player_error.empty()) {
+            timeline_seek_time_.reset();
             setExtractionError(player_error, false);
+        }
 
         const auto shell_region = preview_shell_el_->GetBox().GetSize(Rml::BoxArea::Content);
         if (shell_region.x > 8.0f) {
@@ -1954,43 +2101,31 @@ namespace lfs::gui {
             markContentDirty();
     }
 
-    bool VideoExtractorDialog::syncHdrControls() {
+    bool VideoExtractorDialog::syncColorControls() {
         const bool has_video = player_ && player_->isOpen();
-        const bool is_hdr = has_video && player_->isHdr();
-        const bool conversion_supported =
-            is_hdr && player_->isHdrConversionSupported();
-        if (batch_items_.empty() && (!has_video || !conversion_supported))
-            hdr_to_sdr_ = false;
-
         bool changed = false;
-        changed |= setCachedChecked(hdr_to_sdr_el_, hdr_to_sdr_ && conversion_supported);
-        changed |= setCachedProperty(hdr_to_sdr_row_el_, "display",
-                                     (is_hdr && format_selection_ != 2) ? "inline-flex" : "none");
-        changed |= setCachedDisabled(hdr_to_sdr_el_,
-                                     extracting_.load() || !conversion_supported);
-
-        if (!has_video) {
-            changed |= setCachedProperty(hdr_badge_el_, "display", "none");
-            changed |= setCachedText(hdr_badge_label_el_, "");
-            changed |= setCachedText(hdr_badge_type_el_, "");
-            changed |= setCachedProperty(hdr_badge_type_el_, "display", "none");
-            if (hdr_badge_el_) {
-                hdr_badge_el_->SetClass("hdr-badge--hdr", false);
-                hdr_badge_el_->SetClass("hdr-badge--sdr", false);
-            }
+        changed |= setCachedProperty(input_color_row_el_, "display", has_video && format_selection_ != 2 ? "flex" : "none");
+        changed |= setCachedProperty(hdr_badge_el_, "display", has_video ? "inline-flex" : "none");
+        if (!has_video)
             return changed;
-        }
 
-        changed |= setCachedProperty(hdr_badge_el_, "display", "inline-flex");
+        const auto source = player_->sourceColor();
+        const bool locked = extracting_.load() || pending_params_set_;
+        changed |= setCachedSelect(input_color_select_el_, inputColorIndex(color_));
+        changed |= setCachedDisabled(input_color_select_el_, locked);
+        changed |= setCachedText(input_color_note_el_, inputColorStatus(color_, source));
+        changed |= setCachedProperty(choose_cube_btn_el_, "display",
+                                     color_.mode == io::video::VideoColorMode::Cube ? "block" : "none");
+        changed |= setCachedDisabled(choose_cube_btn_el_, locked);
+
+        const auto badge = colorBadge(source);
         if (hdr_badge_el_) {
-            hdr_badge_el_->SetClass("hdr-badge--hdr", is_hdr);
-            hdr_badge_el_->SetClass("hdr-badge--sdr", !is_hdr);
+            for (const std::string style : {"hdr-badge--hdr", "hdr-badge--log", "hdr-badge--sdr"})
+                hdr_badge_el_->SetClass(style, style == badge.style);
         }
-        changed |= setCachedText(hdr_badge_label_el_, is_hdr ? "HDR" : "SDR");
-        changed |= setCachedText(hdr_badge_type_el_,
-                                 is_hdr ? player_->hdrInfo() : "");
-        changed |= setCachedProperty(hdr_badge_type_el_, "display",
-                                     is_hdr ? "inline" : "none");
+        changed |= setCachedText(hdr_badge_label_el_, badge.label);
+        changed |= setCachedText(hdr_badge_type_el_, badge.type);
+        changed |= setCachedProperty(hdr_badge_type_el_, "display", badge.type.empty() ? "none" : "inline");
         return changed;
     }
 
@@ -1998,7 +2133,7 @@ namespace lfs::gui {
         bool changed = false;
         const bool has_video = player_->isOpen();
         const double duration = has_video ? std::max(player_->duration(), 0.001) : 1.0;
-        const double current = has_video ? std::clamp(player_->currentTime(), 0.0, duration) : 0.0;
+        const double current = has_video ? std::clamp(playheadTime(), 0.0, duration) : 0.0;
         const auto segment_range = [&](const Segment& segment) {
             const double from = std::clamp(segment.start, 0.0, duration);
             return std::pair{from, std::clamp(segment.end < 0.0 ? duration : segment.end, from, duration)};
@@ -2140,7 +2275,7 @@ namespace lfs::gui {
         changed |= setCachedProperty(fps_row_el_, "display", mode_selection_ == 0 ? "flex" : "none");
         changed |= setCachedProperty(interval_row_el_, "display", mode_selection_ == 1 ? "flex" : "none");
         changed |= setCachedProperty(quality_row_el_, "display", format_selection_ == 1 ? "flex" : "none");
-        changed |= syncHdrControls();
+        changed |= syncColorControls();
         changed |= setCachedProperty(scale_row_el_, "display", resolution_mode_ == 1 ? "flex" : "none");
         changed |= setCachedProperty(custom_resolution_row_el_, "display", resolution_mode_ == 2 ? "flex" : "none");
         changed |= setCachedProperty(stop_btn_el_, "display", extracting ? "block" : "none");
@@ -2389,6 +2524,7 @@ namespace lfs::gui {
         if (event_id == Rml::EventId::Mousedown ||
             event_id == Rml::EventId::Mousemove ||
             event_id == Rml::EventId::Mouseup ||
+            event_id == Rml::EventId::Mouseout ||
             event_id == Rml::EventId::Dblclick) {
             handleTimelineEvent(event);
             return;
@@ -2432,6 +2568,12 @@ namespace lfs::gui {
             const auto [end, error] = std::from_chars(index_text.data(), index_text.data() + index_text.size(), index);
             if (error == std::errc{} && end == index_text.data() + index_text.size())
                 selectBatchItem(index);
+        } else if (id == "btn-choose-cube") {
+            if (extracting_.load() || pending_params_set_ || !player_->isOpen())
+                return;
+            chooseCubeLut();
+            controls_dirty_ = true;
+            markContentDirty();
         } else if (id == "btn-browse-output") {
             if (extracting_.load() || pending_params_set_)
                 return;
@@ -2445,21 +2587,27 @@ namespace lfs::gui {
                 markContentDirty();
             }
         } else if (id == "btn-step-back" && player_->isOpen()) {
+            timeline_seek_time_.reset();
             player_->stepBackward();
             texture_needs_update_ = true;
             markContentDirty();
         } else if (id == "btn-play" && player_->isOpen()) {
-            if (!player_->isPlaying() && !trim_end_is_auto_ && player_->currentTime() >= segments_.back().end)
+            const double playhead = playheadTime();
+            if (!player_->isPlaying() && !trim_end_is_auto_ && playhead >= segments_.back().end) {
+                timeline_seek_time_.reset();
                 player_->seek(segments_.front().start);
+                texture_needs_update_ = true;
+            }
             player_->togglePlayPause();
             markContentDirty();
         } else if (id == "btn-step-forward" && player_->isOpen()) {
+            timeline_seek_time_.reset();
             player_->stepForward();
             texture_needs_update_ = true;
             markContentDirty();
         } else if ((id == "btn-trim-start-set" || id == "btn-trim-end-set") && player_->isOpen()) {
             moveSegmentEdge(id == "btn-trim-start-set" ? TimelineDragTarget::TrimStart : TimelineDragTarget::TrimEnd,
-                            activeSegment(), player_->currentTime());
+                            activeSegment(), playheadTime());
             controls_dirty_ = true;
             markContentDirty();
         } else if (id == "btn-trim-reset" && player_->isOpen()) {
@@ -2556,8 +2704,6 @@ namespace lfs::gui {
         } else if (id == "btn-rotation-cw") {
             rotation_deg_ = (rotation_deg_ + 90) % 360;
             player_->setPreviewRotation(rotation_deg_);
-            if (rotation_value_el_)
-                rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
             if (player_->isOpen() && player_->currentFrameHasGpuRotation()) {
                 LOG_INFO("HDR preview: re-rendering current frame with libplacebo GPU rotation {} deg", rotation_deg_);
                 player_->rerenderCurrentFrame();
@@ -2567,8 +2713,6 @@ namespace lfs::gui {
         } else if (id == "btn-rotation-ccw") {
             rotation_deg_ = (rotation_deg_ + 270) % 360;
             player_->setPreviewRotation(rotation_deg_);
-            if (rotation_value_el_)
-                rotation_value_el_->SetInnerRML(std::to_string(rotation_deg_) + "°");
             if (player_->isOpen() && player_->currentFrameHasGpuRotation()) {
                 LOG_INFO("HDR preview: re-rendering current frame with libplacebo GPU rotation {} deg", rotation_deg_);
                 player_->rerenderCurrentFrame();
@@ -2646,19 +2790,22 @@ namespace lfs::gui {
             continue_batch_on_failure_ = continue_batch_on_failure_el_ &&
                                          continue_batch_on_failure_el_->HasAttribute("checked");
             changed_control = continue_batch_on_failure_el_;
-        } else if (id == "hdr-to-sdr") {
-            if (extracting_.load()) {
-                (void)setCachedChecked(hdr_to_sdr_el_, hdr_to_sdr_);
+        } else if (id == "input-color-select") {
+            // Syncing the selector reports its own value back.
+            const int selection = input_color_select_el_ ? input_color_select_el_->GetSelection() : -1;
+            if (selection < 0 || selection == inputColorIndex(color_))
                 return;
-            }
-            hdr_to_sdr_ = hdr_to_sdr_el_ && hdr_to_sdr_el_->HasAttribute("checked");
-            player_->setHdrToSdr(hdr_to_sdr_);
-            if (player_->isOpen()) {
-                player_->rerenderCurrentFrame();
-                texture_needs_update_ = true;
-                preview_src_.clear();
-            }
-            changed_control = hdr_to_sdr_el_;
+            const auto profiles = io::video::logProfiles();
+            if (extracting_.load() || pending_params_set_ || !player_->isOpen())
+                LOG_DEBUG("Video extractor: input color is locked");
+            else if (selection == inputColorCubeIndex())
+                chooseCubeLut();
+            else if (selection >= INPUT_COLOR_FIRST_PROFILE)
+                selectInputColor(io::video::VideoColorOptions::builtin(profiles[selection - INPUT_COLOR_FIRST_PROFILE].id));
+            else
+                selectInputColor(selection == INPUT_COLOR_AUTO         ? io::video::VideoColorOptions::autoMode()
+                                 : selection == INPUT_COLOR_HDR_TO_SDR ? io::video::VideoColorOptions::hdrToSdr()
+                                                                       : io::video::VideoColorOptions::original());
         } else {
             applyTextInput(id);
             if (id == "trim-start-input")
@@ -2697,10 +2844,12 @@ namespace lfs::gui {
             }
             const double duration = std::max(player_->duration(), 0.001);
             const double time = timelineTime(mouse_x);
-            const double handle_threshold = std::max(0.35, duration * 0.015);
+            const float width = std::max(timeline_el_->GetBox().GetSize(Rml::BoxArea::Border).x, 1.0f);
+            const float dp = document_->GetContext()->GetDensityIndependentPixelRatio();
+            const double handle_threshold = 4.0f * dp / width * duration;
 
             // The nearest edge in reach; where two segments touch, the side of the seam the press is on.
-            timeline_drag_target_ = TimelineDragTarget::Playhead;
+            timeline_drag_target_ = TimelineDragTarget::PlayheadPress;
             double nearest = handle_threshold;
             for (std::size_t i = 0; i < segments_.size(); ++i)
                 for (const auto edge : {TimelineDragTarget::TrimStart, TimelineDragTarget::TrimEnd}) {
@@ -2715,27 +2864,44 @@ namespace lfs::gui {
                 }
 
             // The press propagates: RmlUi pairs only propagated presses into a double click.
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(mouse_x);
-            else
-                setTrimFromTimeline(timeline_drag_target_, mouse_x);
         } else if (type == Rml::EventId::Dblclick && event.GetCurrentElement() == timeline_el_) {
             timeline_drag_target_ = TimelineDragTarget::None;
-            splitOrJoinSegments(timelineTime(event.GetParameter<float>("mouse_x", 0.0f)));
+            const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
+            const double time = timelineTime(mouse_x);
+            if (timeline_seek_time_ != time)
+                seekFromTimeline(time, false);
+            splitOrJoinSegments(time);
             event.StopPropagation();
         } else if (type == Rml::EventId::Mousemove &&
                    timeline_drag_target_ != TimelineDragTarget::None) {
             const float mouse_x = event.GetParameter<float>("mouse_x", 0.0f);
-            if (timeline_drag_target_ == TimelineDragTarget::Playhead)
-                seekFromTimeline(mouse_x);
-            else
+            if (timeline_drag_target_ == TimelineDragTarget::PlayheadPress ||
+                timeline_drag_target_ == TimelineDragTarget::PlayheadScrub) {
+                seekFromTimeline(timelineTime(mouse_x), true);
+                timeline_drag_target_ = TimelineDragTarget::PlayheadScrub;
+            } else {
                 setTrimFromTimeline(timeline_drag_target_, mouse_x);
+            }
             event.StopPropagation();
-        } else if (type == Rml::EventId::Mouseup &&
-                   timeline_drag_target_ != TimelineDragTarget::None) {
+        } else if (timeline_drag_target_ != TimelineDragTarget::None &&
+                   ((type == Rml::EventId::Mouseup && event.GetParameter<int>("button", 0) == 0) ||
+                    (type == Rml::EventId::Mouseout && event.GetParameter<bool>("cancelled", false)))) {
+            if (type == Rml::EventId::Mouseout) {
+                if (timeline_drag_target_ == TimelineDragTarget::PlayheadScrub && timeline_seek_time_)
+                    seekFromTimeline(*timeline_seek_time_, false);
+            } else if (timeline_drag_target_ == TimelineDragTarget::PlayheadPress ||
+                       timeline_drag_target_ == TimelineDragTarget::PlayheadScrub) {
+                seekFromTimeline(timelineTime(event.GetParameter<float>("mouse_x", 0.0f)), false);
+            }
             timeline_drag_target_ = TimelineDragTarget::None;
             event.StopPropagation();
         }
+    }
+
+    double VideoExtractorDialog::playheadTime() const {
+        if (timeline_seek_time_ && player_->hasPendingPreviewUpdate())
+            return *timeline_seek_time_;
+        return player_->currentTime();
     }
 
     double VideoExtractorDialog::timelineTime(const float mouse_x) const {
@@ -2744,11 +2910,12 @@ namespace lfs::gui {
         return t * std::max(player_->duration(), 0.001);
     }
 
-    void VideoExtractorDialog::seekFromTimeline(const float mouse_x) {
+    void VideoExtractorDialog::seekFromTimeline(const double time, const bool scrubbing) {
         if (!player_->isOpen() || !timeline_el_)
             return;
-        player_->seek(timelineTime(mouse_x));
-        texture_needs_update_ = true;
+        player_->seekPreview(time, scrubbing);
+        // Used while the seek resolves and to recognize a repeated click.
+        timeline_seek_time_ = time;
         markContentDirty();
     }
 
@@ -2762,8 +2929,9 @@ namespace lfs::gui {
                                      ? (i > 0 ? segments_[i - 1].end : 0.0)
                                      : (i + 1 < segments_.size() ? segments_[i + 1].start : player_->duration());
         const double pressed = timelineTime(mouse_x);
-        double time = pressed, nearest = SNAP_PIXELS / width * std::max(player_->duration(), 0.001);
-        for (const double anchor : {player_->currentTime(), neighbour})
+        const float dp = document_->GetContext()->GetDensityIndependentPixelRatio();
+        double time = pressed, nearest = TRIM_SNAP_DP * dp / width * std::max(player_->duration(), 0.001);
+        for (const double anchor : {playheadTime(), neighbour})
             if (const double distance = std::abs(pressed - anchor); distance <= nearest) {
                 nearest = distance;
                 time = anchor;
@@ -2855,7 +3023,7 @@ namespace lfs::gui {
 
     // The segment under the playhead, else the nearest one.
     std::size_t VideoExtractorDialog::activeSegment() const {
-        const double time = player_ && player_->isOpen() ? player_->currentTime() : 0.0;
+        const double time = player_ && player_->isOpen() ? playheadTime() : 0.0;
         std::size_t nearest = 0;
         double distance = std::numeric_limits<double>::infinity();
         for (std::size_t i = 0; i < segments_.size(); ++i) {
@@ -3083,8 +3251,7 @@ namespace lfs::gui {
                                           !(item_params.sharpness_enabled && item_params.sharpness_window_mode);
             item_params.segments = extractionSegments(item.segments, item.duration, allow_stream_end);
             item_params.rotation = item.rotation;
-            item_params.convert_hdr_to_sdr =
-                hdr_to_sdr_ && item.is_hdr && item.hdr_to_sdr_supported;
+            item_params.color = runnableColor(item.color, item.source_color);
             if (item.source_fps > 0.0 && item_params.mode == io::ExtractionMode::FPS)
                 item_params.fps = std::min(item_params.fps, item.source_fps);
             if (!resolveFilenamePattern(item.video_path, item_params.filename_pattern, error)) {
@@ -3252,7 +3419,10 @@ namespace lfs::gui {
         params.window_candidates_target = window_candidates_target_;
         params.sharpness_threshold = static_cast<double>(readIntValue(sharpness_threshold_slider_el_, 10));
         params.generate_metadata = generate_metadata_el_ && generate_metadata_el_->HasAttribute("checked");
-        params.convert_hdr_to_sdr = format_selection_ != 2 && hdr_to_sdr_;
+        params.source_color = player_->sourceColor();
+        // EXR keeps the linear values of the declared input color.
+        params.color = format_selection_ == 2 ? io::video::VideoColorOptions::original()
+                                              : runnableColor(color_, params.source_color);
         params.rotation = rotation_deg_;
 
         // Ask before replacing frames matching this naming or metadata this run will write.
@@ -3314,7 +3484,7 @@ namespace lfs::gui {
         return extracting_.load() ||
                extraction_status_dirty_.load() ||
                timeline_drag_target_ != TimelineDragTarget::None ||
-               (player_ && player_->isPlaying());
+               (player_ && (player_->isPlaying() || player_->hasPendingPreviewUpdate()));
     }
 
     double VideoExtractorDialog::trimDuration() const {

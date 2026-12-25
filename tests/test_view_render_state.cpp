@@ -283,13 +283,13 @@ namespace lfs::vis {
 #ifndef LFS_GRAPHICS_VULKAN
             GTEST_SKIP() << "Split-view render targets are an explicit Phase 3 capability on Metal";
 #endif
-            source.editViewSettings(first, [](ViewSettings& settings) { settings.split_view_mode = SplitViewMode::PLYComparison; });
+            source.editViewSettings(first, [](ViewSettings& settings) { settings.split_view_mode = SplitViewMode::NodeComparison; });
             renderEmpty(first);
             renderEmpty(second);
             EXPECT_TRUE(rendering.viewState(first).split_left_render_target_.valid());
             EXPECT_TRUE(rendering.viewState(first).split_right_render_target_.valid());
             EXPECT_FALSE(rendering.viewState(second).split_left_render_target_.valid());
-            source.editViewSettings(second, [](ViewSettings& settings) { settings.split_view_mode = SplitViewMode::PLYComparison; });
+            source.editViewSettings(second, [](ViewSettings& settings) { settings.split_view_mode = SplitViewMode::NodeComparison; });
             renderEmpty(first);
             renderEmpty(second);
             EXPECT_FALSE(rendering.viewState(first).split_left_render_target_.valid());
@@ -300,7 +300,7 @@ namespace lfs::vis {
 
         TEST_F(ViewRenderStateTest, ComparisonDividerUsesItsViewWhenAnotherIsActive) {
             source.editViewSettings(first, [](ViewSettings& settings) {
-                settings.split_view_mode = SplitViewMode::PLYComparison;
+                settings.split_view_mode = SplitViewMode::NodeComparison;
                 settings.split_position = .25f;
             });
             source.screen().setActiveView(screen::AreaId{second});

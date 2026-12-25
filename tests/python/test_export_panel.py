@@ -20,7 +20,7 @@ def _confirm_reply(state, buttons):
 
 
 def _make_node(node_type, name, gaussian_count):
-    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False)
+    return SimpleNamespace(type=node_type, name=name, gaussian_count=gaussian_count, read_only=False, splat_data=lambda: None)
 
 
 def _install_lf_stub(monkeypatch):
@@ -39,7 +39,7 @@ def _install_lf_stub(monkeypatch):
         language=["en"],
         nodes=[],
         splat_export_requests=[],
-        content_type="splat_files",
+        content_type="empty",
         active_camera_count=0,
         export_state={"active": False},
         set_panel_enabled_calls=[],
@@ -62,6 +62,7 @@ def _install_lf_stub(monkeypatch):
         get_current_language=lambda: state.language[0],
         take_splat_export_request=lambda: state.splat_export_requests.pop(0) if state.splat_export_requests else [],
         get_export_state=lambda: dict(state.export_state),
+        temporal_splat_export_error=lambda _format, _names, *_options: "",
         set_panel_enabled=lambda panel_id, enabled: state.set_panel_enabled_calls.append((panel_id, enabled)),
         cancel_export=lambda: setattr(state, "cancel_calls", state.cancel_calls + 1),
         save_ply_file_dialog=lambda default_name: f"/tmp/{default_name}.ply",
@@ -92,7 +93,14 @@ def _install_lf_stub(monkeypatch):
         ),
         get_content_type=lambda: state.content_type,
     )
-    lf_stub.get_colmap_sparse_source_path = lambda: state.colmap_source_path
+    def colmap_export_info():
+        if not state.colmap_source_path:
+            return None
+        folder = Path(state.colmap_source_path)
+        binary = (folder / "cameras.bin").is_file() and (folder / "images.bin").is_file()
+        return state.colmap_source_path, "bin" if binary else "txt"
+
+    lf_stub.get_colmap_export_info = colmap_export_info
     lf_stub.get_scene = lambda: SimpleNamespace(
         get_nodes=lambda: list(state.nodes),
         active_camera_count=state.active_camera_count,
@@ -170,16 +178,19 @@ def test_export_panel_builds_format_and_model_records(export_panel_module):
     panel._rebuild_model_records(state.nodes)
 
     assert panel._handle.records["formats"] == [
-        {"index": "0", "label": "export.format.ply_standard", "selected": False},
-        {"index": "1", "label": "export.format.sog_supersplat", "selected": False},
-        {"index": "8", "label": "export.format.ssog", "selected": False},
-        {"index": "2", "label": "export.format.spz_niantic", "selected": True},
-        {"index": "13", "label": "export.format.glb_gltf", "selected": False},
-        {"index": "6", "label": "export.format.rad_random_access", "selected": False},
-        {"index": "4", "label": "export.format.usd_openusd", "selected": False},
-        {"index": "5", "label": "export.format.usdz_nurec", "selected": False},
-        {"index": "3", "label": "export.format.html_viewer", "selected": False},
-        {"index": "7", "label": "export.format.colmap_sparse", "selected": False},
+        {"index": "0", "label": "export.format.ply_standard", "description": "export_dialog.format_description.ply", "selected": False},
+        {"index": "1", "label": "export.format.sog_supersplat", "description": "export_dialog.format_description.sog", "selected": False},
+        {"index": "8", "label": "export.format.ssog", "description": "export_dialog.format_description.ssog", "selected": False},
+        {"index": "2", "label": "export.format.spz_niantic", "description": "export_dialog.format_description.spz", "selected": True},
+        {"index": "13", "label": "export.format.glb_gltf", "description": "export_dialog.format_description.glb", "selected": False},
+        {"index": "14", "label": "export.format.trigsbin", "description": "export_dialog.format_description.trigsbin", "selected": False},
+        {"index": "15", "label": "export.format.asog", "description": "export_dialog.format_description.asog", "selected": False},
+        {"index": "6", "label": "export.format.rad_random_access", "description": "export_dialog.format_description.rad", "selected": False},
+        {"index": "4", "label": "export.format.usd_openusd", "description": "export_dialog.format_description.usd", "selected": False},
+        {"index": "5", "label": "export.format.usdz_nurec", "description": "export_dialog.format_description.nurec_usdz", "selected": False},
+        {"index": "3", "label": "export.format.html_viewer", "description": "export_dialog.format_description.html_viewer", "selected": False},
+        {"index": "16", "label": "export.format.schematic", "description": "export_dialog.format_description.schematic", "selected": False},
+        {"index": "7", "label": "export.format.colmap_sparse", "description": "export_dialog.format_description.colmap", "selected": False},
     ]
     assert panel._handle.records["models"] == [
         {"name": "Tree", "selected": True, "count_text": "(128)",
@@ -199,7 +210,7 @@ def test_export_panel_counts_only_splats_that_are_not_deleted(export_panel_modul
     panel._handle = _HandleStub()
     panel._selected_nodes = {"Tree"}
     tree = _make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)
-    tree.splat_data = lambda: SimpleNamespace(visible_count=lambda: 96)
+    tree.splat_data = lambda: SimpleNamespace(is_temporal=False, visible_count=lambda: 96)
     state.nodes = [tree]
 
     panel._rebuild_model_records(state.nodes)
@@ -347,7 +358,6 @@ def test_export_panel_store_subscriptions_mark_panel_dirty(export_panel_module, 
     panel._handle = _HandleStub()
     panel._last_node_key = ("stale",)
     panel._last_colmap_key = ("stale",)
-    panel._last_colmap_source_path = "/old/sparse"
 
     panel._subscribe_reactive_state()
     export_signal.emit({"active": True})
@@ -358,7 +368,6 @@ def test_export_panel_store_subscriptions_mark_panel_dirty(export_panel_module, 
 
     assert panel._last_node_key is None
     assert panel._last_colmap_key is None
-    assert panel._last_colmap_source_path == ""
     assert panel._handle.dirty_fields == ["__update__", "__update__"]
 
     language_signal.emit(1)
@@ -486,6 +495,26 @@ def test_export_panel_colmap_available_has_no_error(export_panel_module):
 
     assert panel._can_export() is True
     assert panel._get_export_error_text() == ""
+
+
+def test_slam_colmap_export_has_no_source_folder_suggestion(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.COLMAP
+    state.content_type = "dataset"
+    state.active_camera_count = 3
+    monkeypatch.setattr(module.lf, "get_colmap_export_info", lambda: ("", "bin"))
+
+    panel._handle = _HandleStub()
+    panel.on_update(None)
+    assert panel._can_export()
+    assert panel._get_colmap_suggested_export_path_raw() == ""
+    assert panel._get_colmap_export_extension() == "bin"
+    monkeypatch.setattr(module.lf, "get_colmap_export_info", lambda: None)
+    assert panel.on_update(None)
+    assert not panel._can_export()
+    assert not panel.on_update(None)
+
 
 
 def test_export_panel_confirms_colmap_overwrite(export_panel_module, tmp_path):
@@ -631,7 +660,7 @@ def _linked(node_type, name, count, node_id, parent_id=-1, children=()):
     node = _make_node(node_type, name, count)
     node.id, node.parent_id, node.children = node_id, parent_id, list(children)
     degree = 1 if name == "A" else 3
-    node.splat_data = lambda n=node, d=degree: SimpleNamespace(max_sh_degree=d, visible_count=lambda: n.gaussian_count)
+    node.splat_data = lambda n=node, d=degree: SimpleNamespace(is_temporal=False, max_sh_degree=d, visible_count=lambda: n.gaussian_count)
     return node
 
 def _toggle(panel, name, checked, group_id=""):
@@ -695,7 +724,6 @@ def test_export_panel_group_selects_nested_models(export_panel_module):
     panel._exporting = False
     panel._selection_seeded, panel._selected_nodes = True, {"A", "B", "Loose"}
     panel._last_lang, panel._last_node_key = "en", None
-    panel._last_colmap_source_path = state.colmap_source_path
     writes, base = [], panel._handle.update_record_list
     panel._handle.update_record_list = lambda name, rows: (writes.append(name) if name == "models" else None, base(name, rows))
     panel.on_update(None)
@@ -770,3 +798,213 @@ def test_label_reset_export_uses_available_sh_and_respects_export_lock(export_pa
     panel._exporting = True
     assert panel._reset_default("sh_degree") is None
     assert not panel._apply_reset("spz_version", 4)
+
+
+def _bound_export_model(panel):
+    getters = {}
+    model = SimpleNamespace(
+        bind_func=lambda name, getter: getters.update({name: getter}),
+        bind=lambda *args: None,
+        bind_event=lambda *args: None,
+        bind_record_list=lambda *args: None,
+        get_handle=_HandleStub,
+    )
+    panel.on_bind_model(SimpleNamespace(create_data_model=lambda name: model))
+    return getters
+
+
+def test_empty_scene_hides_settings_until_splats_arrive(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+    panel.on_update(None)
+    assert getters["show_no_models"]()
+    assert not getters["show_splat_settings"]()
+    assert getters["hide_export_error"]()
+    assert not getters["can_export"]()
+
+    state.nodes = [_make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)]
+    panel._handle.dirty_fields.clear()
+    panel.on_update(None)
+    assert not getters["show_no_models"]()
+    assert getters["show_splat_settings"]()
+    assert getters["can_export"]()
+    assert "show_splat_settings" in panel._handle.dirty_fields
+
+    state.nodes = []
+    panel.on_update(None)
+    assert getters["show_no_models"]()
+    assert not getters["show_splat_settings"]()
+    assert not getters["can_export"]()
+
+
+@pytest.mark.parametrize("content", ["dataset", "mesh", "read_only_splat"])
+def test_new_project_is_only_available_in_an_empty_scene(export_panel_module, monkeypatch, content):
+    module, state = export_panel_module
+    import_panel = ModuleType("lfs_plugins.import_panels")
+    calls = []
+    import_panel.open_new_project_panel = lambda: calls.append("open") or True
+    monkeypatch.setitem(sys.modules, "lfs_plugins.import_panels", import_panel)
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+    panel.on_update(None)
+    assert getters["show_new_project"]()
+
+    if content == "dataset":
+        state.content_type = "dataset"
+    elif content == "mesh":
+        state.nodes = [_make_node(module.lf.scene.NodeType.MESH, "Mesh", 0)]
+    else:
+        state.nodes = [_make_node(module.lf.scene.NodeType.SPLAT, "Preview", 128)]
+        state.nodes[0].read_only = True
+
+    panel._handle.dirty_fields.clear()
+    panel.on_update(None)
+    assert "show_new_project" in panel._handle.dirty_fields
+    assert getters["show_no_models"]()
+    assert not getters["show_new_project"]()
+    panel._on_new_project(None, None, None)
+    assert calls == []
+    assert state.set_panel_enabled_calls == []
+
+    state.content_type = "empty"
+    state.nodes = []
+    panel.on_update(None)
+    assert getters["show_new_project"]()
+
+
+def test_empty_scene_colmap_keeps_dataset_error_and_format_description(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+    panel._format = module.ExportFormat.COLMAP
+    assert not getters["show_model_selection"]()
+    assert not getters["show_splat_settings"]()
+    assert not getters["hide_export_error"]()
+    assert getters["selected_format_label"]() == "export.format.colmap_sparse"
+    assert getters["selected_format_description"]() == "export_dialog.format_description.colmap"
+    assert getters["export_error_text"]() == "export_dialog.colmap_requires_dataset"
+    assert not missing_locale_keys(module.FORMAT_DESCRIPTION_KEYS.values())
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_empty_scene_new_project_handoff(export_panel_module, monkeypatch, opened):
+    module, state = export_panel_module
+    import_panel = ModuleType("lfs_plugins.import_panels")
+    calls = []
+    import_panel.open_new_project_panel = lambda: calls.append("open") or opened
+    monkeypatch.setitem(sys.modules, "lfs_plugins.import_panels", import_panel)
+    panel = module.ExportPanel()
+    panel._on_new_project(None, None, None)
+    assert calls == ["open"]
+    assert state.set_panel_enabled_calls == ([("lfs.export", False)] if opened else [])
+
+
+def test_empty_scene_import_splat_invokes_operator_only_when_no_models(export_panel_module, monkeypatch):
+    module, state = export_panel_module
+    file_menu = ModuleType("lfs_plugins.file_menu")
+    calls = []
+
+    class _ImportPlyStub:
+        def execute(self, context):
+            calls.append(context)
+            return {"FINISHED"}
+
+    file_menu.ImportPlyOperator = _ImportPlyStub
+    monkeypatch.setitem(sys.modules, "lfs_plugins.file_menu", file_menu)
+
+    panel = module.ExportPanel()
+    panel._has_models = False
+    panel._on_import_splat(None, None, None)
+    assert calls == [None]
+    # Keep Export open so the imported splat appears immediately for export.
+    assert state.set_panel_enabled_calls == []
+
+    panel._has_models = True
+    panel._on_import_splat(None, None, None)
+    assert calls == [None]
+
+
+def test_empty_state_locale_keys_and_error_visibility(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    getters = _bound_export_model(panel)
+
+    assert not missing_locale_keys([
+        "export_dialog.empty_hint",
+        "export_dialog.import_splat_action",
+        "export_dialog.new_project_action",
+    ])
+    assert not locale_key_exists("export_dialog.no_models")
+
+    # An empty PLY scene hides the error but cannot export.
+    panel.on_update(None)
+    assert not getters["can_export"]()
+    assert getters["export_error_text"]() == ""
+    assert getters["hide_export_error"]()
+
+    # Once a splat exists, deselecting all models shows the error again.
+    state.nodes = [_make_node(module.lf.scene.NodeType.SPLAT, "Tree", 128)]
+    panel.on_update(None)
+    assert getters["export_error_text"]() == ""
+    assert getters["hide_export_error"]()
+
+    panel._on_select_none(None)
+    assert getters["export_error_text"]() == "export.select_at_least_one"
+    assert not getters["hide_export_error"]()
+
+
+@pytest.mark.parametrize("target", ("PLY", "ASOG"))
+def test_temporal_export_requires_valid_explicit_precision_settings(export_panel_module, target):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat[target]
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    node.splat_data = lambda: SimpleNamespace(is_temporal=True, has_temporal_frame_rate=True, visible_count=lambda: 1)
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._rebuild_model_records(state.nodes)
+    calls = []
+    module.lf.export_scene = lambda *args, **kwargs: calls.append(kwargs)
+    checks = []
+
+    def export_error(_format, _names, _fps, opacity):
+        checks.append(opacity)
+        return "Minimum alpha tolerance: 0.05" if opacity is None else ""
+
+    module.lf.ui.temporal_splat_export_error = export_error
+    panel._handle = _HandleStub()
+    panel._dirty_model("can_export", "export_error_text")
+    panel._dirty_model("can_export", "export_error_text")
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert panel._bound_export_error() == "Minimum alpha tolerance: 0.05"
+    assert checks == [None]
+    assert not panel._can_export()
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._set_temporal_setting("motion_tolerance", "nan")
+    assert not panel._can_export()
+    panel._set_temporal_setting("motion_tolerance", "0.06")
+    assert panel._can_export()
+    panel._start_export(f"animated.{target.lower()}", ["animated"])
+    assert calls[0]["motion_tolerance"] == 0.06
+    assert calls[0]["opacity_tolerance"] == 0.05
+    assert "output_fps" not in calls[0]
+
+
+def test_temporal_asog_export_uses_recorded_frame_rate_when_available(export_panel_module):
+    module, state = export_panel_module
+    panel = module.ExportPanel()
+    panel._format = module.ExportFormat.ASOG
+    node = _make_node(module.lf.scene.NodeType.SPLAT, "animated", 1)
+    data = SimpleNamespace(is_temporal=True, has_temporal_frame_rate=False, visible_count=lambda: 1)
+    node.splat_data = lambda: data
+    state.nodes = [node]
+    panel._selected_nodes = {"animated"}
+    panel._set_temporal_setting("output_fps", "30")
+    panel._set_temporal_setting("opacity_tolerance", "0.05")
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"output_fps": 30, "opacity_tolerance": 0.05}
+
+    data.has_temporal_frame_rate = True
+    panel._rebuild_model_records(state.nodes)
+    assert panel._temporal_options() == {"opacity_tolerance": 0.05}

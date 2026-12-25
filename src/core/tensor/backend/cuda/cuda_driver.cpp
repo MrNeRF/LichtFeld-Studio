@@ -41,7 +41,8 @@ namespace lfs::core::internal {
             void synchronize_tensor_target(const Tensor& tensor, void* target) override {
                 const auto consumer = static_cast<cudaStream_t>(target);
                 if (tensor.stream() != consumer) {
-                    bridgeStreams(tensor.stream(), consumer);
+                    if (!bridgeStreams(tensor.stream(), consumer))
+                        throw std::runtime_error("CUDA tensor stream synchronization failed");
                     tensor.record_stream(consumer);
                 }
             }
@@ -210,6 +211,11 @@ namespace lfs::core::internal {
                 static_assert(sizeof(properties.uuid.bytes) == result.uuid.size());
                 std::memcpy(result.uuid.data(), properties.uuid.bytes, result.uuid.size());
                 result.compute_capability_major = properties.major;
+#ifdef _WIN32
+                static_assert(sizeof(properties.luid) == 8);
+                if (properties.luidDeviceNodeMask != 0)
+                    std::memcpy(result.luid.emplace().data(), properties.luid, sizeof(properties.luid));
+#endif
                 return result;
             }
             std::optional<std::string> validate_options(const TensorBackendOptions& options, int& ordinal) override {

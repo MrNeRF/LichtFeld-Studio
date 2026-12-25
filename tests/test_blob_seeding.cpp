@@ -3,6 +3,7 @@
 
 #include "core/camera.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor_backend.hpp"
 #include "kernels/blob_seeding.hpp"
 #include "strategies/blob_seeding.hpp"
 
@@ -106,6 +107,30 @@ namespace {
         return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
     }
 } // namespace
+
+TEST(BlobSeeding, RejectsPeaksOnTheFoldedBranch) {
+    if (lfs::core::default_gpu_backend() == lfs::core::GpuBackend::Vulkan)
+        GTEST_SKIP() << "Blobs are only looked for in pinhole photos on Vulkan";
+    namespace bs = lfs::training::kernels::blob_seeding;
+    auto image = grey_image();
+    draw_square(image, 40, 60, 1.f);
+    draw_square(image, 125, 60, 1.f);
+    lfs::core::UndistortParams lens{};
+    lens.view = true;
+    lens.model_type = lfs::core::CameraModelType::THIN_PRISM_FISHEYE;
+    lens.src_width = lens.src_height = 200;
+    lens.src_cx = lens.src_cy = 100;
+    lens.src_fx = lens.src_fy = 50;
+    lens.dst_cx = 40.5f;
+    lens.dst_cy = 60.5f;
+    lens.dst_fx = lens.dst_fy = 50;
+    lens.num_distortion = 10;
+    lens.distortion[6] = -.6f;
+    bs::DetectionWorkspace workspace;
+    const auto peaks = bs::detect_peaks(image.cuda(), 0, workspace, &lens);
+    ASSERT_EQ(peaks.peaks.numel(), bs::PeakFieldCount);
+    EXPECT_EQ(peaks.peaks.to_vector()[bs::PeakX], 40.f);
+}
 
 TEST(BlobSeeding, DetectsBrightAndDarkBlobsWithDilatedBitmap) {
     namespace bs = lfs::training::kernels::blob_seeding;

@@ -22,6 +22,12 @@ namespace lfs::io {
         double rgba_to_rgb_seconds = 0.0;
     };
 
+    // Still renders at full quality. Playback uses cheaper scaling, and Scrub also ignores the
+    // brightness history of earlier frames, which belong to other places of the video.
+    enum class HdrPreviewMode { Still,
+                                Playback,
+                                Scrub };
+
     class LFS_MEDIA_API HdrRenderer {
     public:
         virtual ~HdrRenderer() = default;
@@ -30,7 +36,8 @@ namespace lfs::io {
         virtual bool tonemapToSdr(const media::DecodedVideoFrame*, HdrFormat, int, int,
                                   std::vector<unsigned char>&, std::string&, HdrTonemapTiming*) = 0;
         virtual bool tonemapToSdrRgba(const media::DecodedVideoFrame*, HdrFormat, int, int, int,
-                                      std::vector<unsigned char>&, std::string&) = 0;
+                                      std::vector<unsigned char>&, std::string&,
+                                      HdrPreviewMode mode = HdrPreviewMode::Still) = 0;
         virtual void reset() = 0;
     };
 
@@ -55,7 +62,8 @@ namespace lfs::io {
                                             int output_width, int output_height,
                                             int rotation_degrees,
                                             std::vector<unsigned char>& output_rgba,
-                                            std::string& error);
+                                            std::string& error,
+                                            HdrPreviewMode mode = HdrPreviewMode::Still);
         void reset();
 
     private:

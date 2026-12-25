@@ -10,10 +10,13 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <limits>
+#include <memory>
 #include <set>
 #include <thread>
 #include <vector>
@@ -30,6 +33,9 @@ namespace tensor_hardening {
 
 namespace lfs::io {
     struct PipelinedImageLoaderTestAccess {
+        using DecodedU8Cache = PipelinedImageLoader::DecodedU8Cache;
+        using DecodedU8Frame = PipelinedImageLoader::DecodedU8Frame;
+
         static void publish_pair(PipelinedImageLoader& loader, lfs::core::Tensor image, lfs::core::Tensor mask) {
             const auto generation = loader.loader_generation_.load();
             {
@@ -456,6 +462,56 @@ TEST_F(PipelinedLoaderLedger, ShutdownRacesReconcileEveryQueueStage) {
         ASSERT_EQ(cudaFreeAsync(probe, nullptr), cudaSuccess);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
+}
+
+// Every view comes up once per epoch, so a full cache must not drop a frame for a newcomer.
+TEST(DecodedU8Cache, StopsWhenFull) {
+    using Access = lfs::io::PipelinedImageLoaderTestAccess;
+    constexpr size_t frame_bytes = 3 * 4 * 5;
+    constexpr size_t budget = 3 * frame_bytes + frame_bytes / 2;
+    const auto frame = [](const uint8_t value) {
+        const std::shared_ptr<uint8_t[]> pixels(new uint8_t[frame_bytes]);
+        std::fill_n(pixels.get(), frame_bytes, value);
+        return std::make_shared<const Access::DecodedU8Frame>(Access::DecodedU8Frame{.height = 4, .width = 5, .pixels = pixels});
+    };
+
+    Access::DecodedU8Cache cache;
+    const auto first = frame(1);
+    EXPECT_TRUE(cache.try_insert("a", first, budget));
+    EXPECT_TRUE(cache.try_insert("b", frame(2), budget));
+    EXPECT_FALSE(cache.try_insert("a", frame(9), budget)); // already present
+    EXPECT_TRUE(cache.has_room(frame_bytes, budget));
+    EXPECT_TRUE(cache.try_insert("c", frame(3), budget));
+
+    // Full: newcomers are declined and nothing is dropped for them.
+    EXPECT_FALSE(cache.has_room(frame_bytes, budget));
+    for (const char* const newcomer : {"d", "e", "d"})
+        EXPECT_FALSE(cache.try_insert(newcomer, frame(4), budget)) << newcomer;
+    EXPECT_EQ(cache.entries(), 3u);
+    EXPECT_EQ(cache.bytes(), 3 * frame_bytes);
+    EXPECT_FALSE(cache.contains("d"));
+    EXPECT_FALSE(cache.has_room(0, 2 * frame_bytes)); // the budget may shrink below what the cache holds
+
+    // Memory pressure takes whole frames, the least recently used one first.
+    EXPECT_EQ(cache.find("a"), first);
+    const auto pressed = cache.release(1);
+    EXPECT_EQ(pressed.bytes, frame_bytes);
+    EXPECT_EQ(pressed.frames, 1u);
+    EXPECT_FALSE(cache.contains("b"));
+    EXPECT_TRUE(cache.contains("a") && cache.contains("c"));
+
+    // The room it leaves is used again, and a frame in use outlives its entry.
+    EXPECT_TRUE(cache.try_insert("d", frame(4), budget));
+    cache.erase("d");
+    cache.erase("d");
+    EXPECT_EQ(cache.bytes(), 2 * frame_bytes);
+    const auto rest = cache.release(std::numeric_limits<size_t>::max());
+    EXPECT_EQ(rest.bytes, 2 * frame_bytes);
+    EXPECT_EQ(rest.frames, 2u);
+    EXPECT_EQ(cache.entries(), 0u);
+    EXPECT_EQ(cache.bytes(), 0u);
+    EXPECT_EQ(cache.find("a"), nullptr);
+    EXPECT_EQ(first->pixels[0], 1);
 }
 
 class PipelinedPairOrdering : public lfs::test::CudaBackendTest {};

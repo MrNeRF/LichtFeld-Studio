@@ -3,6 +3,7 @@
 
 #include "morton_reorder_kernels.hpp"
 
+#include "core/cuda/radix_sort.cuh"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
@@ -14,7 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 #include <stdexcept>
 #include <thrust/execution_policy.h>
@@ -98,7 +98,7 @@ namespace lfs::training::kernels {
             cub::DoubleBuffer<std::uint32_t> keys(nullptr, nullptr);
             cub::DoubleBuffer<std::int32_t> values(nullptr, nullptr);
             LFS_CUDA_CHECK_MSG(
-                cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, n, 0, kMortonBits),
+                lfs::core::cuda::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, n, 0, kMortonBits),
                 "morton argsort workspace query (n={})", n);
             return bytes;
         }
@@ -284,14 +284,33 @@ namespace lfs::training::kernels {
             return std::max(1, (n_prims + kThreads - 1) / kThreads);
         }
 
-        // The shared contraction frame from a strided sample of the means copied to the host. Runs once per reorder.
-        morton::ContractionFrame contraction_frame(const float* means, const int n, cudaStream_t stream) {
+        // Packs every `stride`-th mean row into `sample`, so the host reads one contiguous block.
+        __global__ void gather_strided_means_kernel(
+            const float* __restrict__ means,
+            float* __restrict__ sample,
+            int m,
+            int stride) {
+            const int j = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (j >= m) {
+                return;
+            }
+            const std::size_t src = static_cast<std::size_t>(j) * static_cast<std::size_t>(stride) * 3;
+            sample[3 * j + 0] = means[src + 0];
+            sample[3 * j + 1] = means[src + 1];
+            sample[3 * j + 2] = means[src + 2];
+        }
+
+        // The shared contraction frame from a strided sample of the means. The sample is packed in `staging`
+        // (at least 12 bytes per mean row) and read back before this returns. Runs once per reorder.
+        morton::ContractionFrame contraction_frame(const float* means, const int n, float* staging,
+                                                   cudaStream_t stream) {
             const auto stride = static_cast<int>(morton::contraction_sample_stride(static_cast<std::size_t>(n)));
             const int m = (n + stride - 1) / stride;
             std::vector<float> host(static_cast<std::size_t>(m) * 3);
-            LFS_CUDA_CHECK(cudaMemcpy2DAsync(host.data(), 3 * sizeof(float), means,
-                                             static_cast<std::size_t>(stride) * 3 * sizeof(float), 3 * sizeof(float),
-                                             static_cast<std::size_t>(m), cudaMemcpyDeviceToHost, stream));
+            gather_strided_means_kernel<<<grid_for_prims(m), kThreads, 0, stream>>>(means, staging, m, stride);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.morton.sample");
+            LFS_CUDA_CHECK(cudaMemcpyAsync(host.data(), staging, host.size() * sizeof(float),
+                                           cudaMemcpyDeviceToHost, stream));
             LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
             return morton::contraction_frame(host);
         }
@@ -330,8 +349,6 @@ namespace lfs::training::kernels {
             lfs::core::waitForCUDAStream(stream, means.stream());
         }
 
-        const morton::ContractionFrame frame = contraction_frame(means.ptr<float>(), n, stream);
-
         // Codes, the int32 order and their sort double buffers; the caller
         // may lend idle memory for them, so only the int64 result is new.
         const std::size_t row_bytes = align_scratch(static_cast<std::size_t>(n) * sizeof(std::uint32_t));
@@ -344,6 +361,11 @@ namespace lfs::training::kernels {
             owned_scratch.set_stream(stream);
             base = static_cast<char*>(owned_scratch.data_ptr());
         }
+
+        // The mean sample (12 bytes per row at most) borrows the first three code
+        // rows, which the encode below overwrites only after it was read back.
+        const morton::ContractionFrame frame =
+            contraction_frame(means.ptr<float>(), n, reinterpret_cast<float*>(base), stream);
         cub::DoubleBuffer<std::uint32_t> codes(reinterpret_cast<std::uint32_t*>(base),
                                                reinterpret_cast<std::uint32_t*>(base + row_bytes));
         cub::DoubleBuffer<std::int32_t> order(reinterpret_cast<std::int32_t*>(base + 2 * row_bytes),
@@ -359,8 +381,8 @@ namespace lfs::training::kernels {
 
         thrust::sequence(thrust::cuda::par_nosync.on(stream), order.Current(), order.Current() + n, 0);
         LFS_CUDA_CHECK_MSG(
-            cub::DeviceRadixSort::SortPairs(base + 4 * row_bytes, temp_bytes, codes, order, n, 0,
-                                            kMortonBits, stream),
+            lfs::core::cuda::DeviceRadixSort::SortPairs(base + 4 * row_bytes, temp_bytes, codes, order, n, 0,
+                                                        kMortonBits, stream),
             "morton argsort (n={})", n);
 
         auto indices = Tensor::empty_exact({static_cast<std::size_t>(n)}, DataType::Int64);

@@ -16,8 +16,9 @@ namespace lfs::gpu_ops {
     };
     struct CalibrationOps {
         void (*sample)(const CalibrationTile&, In field, int slot, In photo, In render, Out output, const CalibrationMaps&);
+        // A valid `gpu_values`, Float32 [1], replaces `values` without a readback.
         void (*accumulate)(const CalibrationTile&, In field, int slot, In image, In render, In grad, In weight,
-                           float values, int margin, int chunks, bool first, Out partials);
+                           float values, In gpu_values, int margin, int chunks, bool first, Out partials);
         void (*update)(const CalibrationTile&, Out field, int slot, In partials, int chunks, float step);
         void (*clear_outside)(const CalibrationTile&, In field, int slot, Out gradient);
         void (*follow)(const CalibrationTile&, In field, int slot, In prior, Out output, int channels);

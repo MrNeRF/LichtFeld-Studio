@@ -12,7 +12,7 @@ namespace {
     struct NavigationTest : testing::Test {
         GamepadNavigationSession session;
         GamepadNavigationSettings settings{true};
-        GamepadNavigationContext context{true, true, 123, 0};
+        GamepadNavigationContext context{true, 123, 0};
         GamepadSample sample;
         void SetUp() override {
             sample.id = 7;
@@ -116,9 +116,8 @@ TEST_F(NavigationTest, SequencerTriggerCrossingDoesNotReplayAfterBlockedTimeline
     EXPECT_FALSE(tick().add_keyframe);
 }
 
-TEST_F(NavigationTest, SequencerButtonsDoNotRequireCameraProjectionOrStickMapping) {
+TEST_F(NavigationTest, SequencerButtonsDoNotRequireStickMapping) {
     context.sequencer_open = true;
-    context.supported_projection = false;
     context.mode = GamepadNavigationMode::FPV;
     sample.has_axis.fill(false);
     arm();
@@ -275,12 +274,8 @@ TEST_F(NavigationTest, WalkDoesNotFlyOrSprintAndOnlyEastCanExitWalk) {
     EXPECT_FALSE(tick().exit_walk);
 }
 
-TEST_F(NavigationTest, ProjectionCapabilitiesAndNonFiniteInputBlockAllMotion) {
+TEST_F(NavigationTest, MissingStickMappingAndNonFiniteInputBlockAllMotion) {
     arm();
-    context.supported_projection = false;
-    EXPECT_FALSE(tick().active);
-    EXPECT_STREQ(session.status(), "projection");
-    context.supported_projection = true;
     sample.has_axis[SDL_GAMEPAD_AXIS_RIGHTY] = false;
     EXPECT_FALSE(tick().active);
     EXPECT_STREQ(session.status(), "mapping");
@@ -493,29 +488,31 @@ TEST_F(NavigationTest, DeliberateControllerModeChangeRearmsOnlyAfterNeutralWitho
 TEST(GamepadModeCycle, SkipsUnavailableWalkAndWrapsInBothDirections) {
     using namespace lfs::vis::input;
     std::vector<GamepadNavigationMode> tried;
-    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Drone, 1, false, [&](auto mode) {
+    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Drone, 1, [&](auto mode) {
         tried.push_back(mode);
         return mode != GamepadNavigationMode::Walk;
     }));
     EXPECT_EQ(tried, (std::vector{GamepadNavigationMode::Walk, GamepadNavigationMode::Orbit}));
     tried.clear();
-    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Orbit, -1, false, [&](auto mode) {
+    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Orbit, -1, [&](auto mode) {
         tried.push_back(mode);
         return mode != GamepadNavigationMode::Walk;
     }));
     EXPECT_EQ(tried, (std::vector{GamepadNavigationMode::Walk, GamepadNavigationMode::Drone}));
 }
 
-TEST(GamepadModeCycle, OrthographicCyclesOnlySupportedModesAndFailureIsBounded) {
+// FPV, drone and walk navigate an orthographic view as well, so the cycle is the same in
+// both projections: nothing is skipped after trackball.
+TEST(GamepadModeCycle, CyclesThroughEveryModeAndFailureIsBounded) {
     using namespace lfs::vis::input;
     std::vector<GamepadNavigationMode> tried;
-    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Trackball, 1, true, [&](auto mode) {
+    EXPECT_TRUE(cycleGamepadNavigation(GamepadNavigationMode::Trackball, 1, [&](auto mode) {
         tried.push_back(mode);
-        return true;
+        return mode == GamepadNavigationMode::Walk;
     }));
-    EXPECT_EQ(tried, (std::vector{GamepadNavigationMode::Orbit}));
+    EXPECT_EQ(tried, (std::vector{GamepadNavigationMode::FPV, GamepadNavigationMode::Drone, GamepadNavigationMode::Walk}));
     int attempts = 0;
-    EXPECT_FALSE(cycleGamepadNavigation(GamepadNavigationMode::Orbit, 1, false, [&](auto) { ++attempts; return false; }));
+    EXPECT_FALSE(cycleGamepadNavigation(GamepadNavigationMode::Orbit, 1, [&](auto) { ++attempts; return false; }));
     EXPECT_EQ(attempts, 4);
 }
 

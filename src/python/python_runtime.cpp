@@ -53,10 +53,12 @@ namespace lfs::python {
         std::thread::id g_graphics_thread_id{};
         std::mutex g_graphics_callbacks_mutex;
         std::vector<std::function<void()>> g_graphics_callbacks;
+        std::vector<std::weak_ptr<ViewportPresentationReceipt>> g_viewport_presentations;
 
         // Sequencer callbacks
         IsSequencerVisibleCallback g_is_sequencer_visible_cb = nullptr;
         SetSequencerVisibleCallback g_set_sequencer_visible_cb = nullptr;
+        ShowSequencerExportCallback g_show_sequencer_export_cb = nullptr;
 
         // Overlay state callbacks
         IsDragHoveringCallback g_is_drag_hovering_cb = nullptr;
@@ -225,6 +227,34 @@ namespace lfs::python {
     }
 
     const PyContext& context() { return g_frame_context; }
+
+    std::shared_ptr<ViewportPresentationReceipt> request_viewport_presentation() {
+        std::erase_if(g_viewport_presentations, [](const auto& weak) {
+            const auto receipt = weak.lock();
+            return !receipt || !receipt->pending;
+        });
+        auto receipt = std::make_shared<ViewportPresentationReceipt>();
+        g_viewport_presentations.emplace_back(receipt);
+        return receipt;
+    }
+
+    std::vector<std::shared_ptr<ViewportPresentationReceipt>> capture_viewport_presentations() {
+        std::vector<std::shared_ptr<ViewportPresentationReceipt>> result;
+        for (const auto& weak : g_viewport_presentations) {
+            if (auto receipt = weak.lock(); receipt && receipt->pending)
+                result.push_back(std::move(receipt));
+        }
+        return result;
+    }
+
+    void complete_viewport_presentations(
+        const std::vector<std::shared_ptr<ViewportPresentationReceipt>>& receipts) {
+        const auto now = steady_now_ns();
+        for (const auto& receipt : receipts) {
+            receipt->presented_ns.store(static_cast<uint64_t>(now), std::memory_order_release);
+            receipt->pending = false;
+        }
+    }
 
     // Redraw request mechanism
     void request_redraw() {
@@ -523,6 +553,14 @@ namespace lfs::python {
     void set_sequencer_visible(bool visible) {
         if (g_set_sequencer_visible_cb)
             g_set_sequencer_visible_cb(visible);
+    }
+
+    void set_show_sequencer_export_callback(ShowSequencerExportCallback cb) {
+        g_show_sequencer_export_cb = cb;
+    }
+
+    bool show_sequencer_export() {
+        return g_show_sequencer_export_cb ? g_show_sequencer_export_cb() : false;
     }
 
     void set_overlay_callbacks(IsDragHoveringCallback drag_cb,
@@ -1292,7 +1330,7 @@ namespace lfs::python {
                        int spz_version,
                        bool include_provenance,
                        bool apply_modifiers,
-                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
         if (!g_export_callback)
             return;
 
@@ -1306,7 +1344,7 @@ namespace lfs::python {
                           rad_flip_y,
                           rad_streamable,
                           spz_version,
-                          include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations);
+                          include_provenance, apply_modifiers, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, temporal);
     }
 
     void cancel_active_operator() {

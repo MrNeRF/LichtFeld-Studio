@@ -1,0 +1,660 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "depth_sparse_check.hpp"
+#include "engine/lens_selection.hpp"
+#include "engine/slam_engine.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <numbers>
+#include <random>
+#include <vector>
+
+namespace lfs::slam::engine {
+    struct SlamEngineTestAccess {
+        using Seed = SlamEngine::DeferredLoopSeed;
+        static size_t applySeeds(SlamEngine& engine, const std::vector<Seed>& seeds) {
+            return engine.applyDeferredLoopSeeds(seeds);
+        }
+        static size_t reanchor(SlamEngine& engine, const std::vector<detail::LoopPoseVote>& votes) {
+            return engine.reanchorLostKeyframes(votes);
+        }
+        static bool selectLens(SlamEngine& engine, const double budget_seconds) {
+            return engine.selectMonoLensModel(engine.snapshotLensObservations(), budget_seconds);
+        }
+    };
+} // namespace lfs::slam::engine
+
+namespace {
+    using namespace lfs::slam;
+    using namespace lfs::slam::engine;
+    using Access = SlamEngineTestAccess;
+
+    constexpr int kPerLap = 40;
+
+    Calibration pinhole() {
+        Calibration cal;
+        cal.width = 1280;
+        cal.height = 720;
+        cal.fx = cal.fy = 760.0;
+        cal.cx = 640.0;
+        cal.cy = 360.0;
+        return cal;
+    }
+
+    SE3 poseAt(const Eigen::Vector3d& center, const Eigen::Vector3d& forward) {
+        const Eigen::Vector3d z = forward.normalized();
+        const Eigen::Vector3d x = Eigen::Vector3d::UnitY().cross(z).normalized();
+        Eigen::Matrix3d R_wc;
+        R_wc << x, z.cross(x), z;
+        const Eigen::Matrix3d R_cw = R_wc.transpose();
+        return {R_cw, -(R_cw * center)};
+    }
+
+    // Laps of an oval, looking along the track.
+    std::vector<SE3> lapPoses(const int count) {
+        std::vector<SE3> poses;
+        for (int k = 0; k < count; ++k) {
+            const double phi = 2.0 * std::numbers::pi * double(k) / double(kPerLap);
+            const double side = 0.05 * double(k / kPerLap);
+            poses.push_back(poseAt({(20.0 + side) * std::sin(phi), 0.0, (10.0 + side) * (1.0 - std::cos(phi))},
+                                   {20.0 * std::cos(phi), 0.0, 10.0 * std::sin(phi)}));
+        }
+        return poses;
+    }
+
+    SE3 withCenter(const SE3& pose, const Eigen::Vector3d& center) { return {pose.R, -(pose.R * center)}; }
+
+    // Everything from `first` on is tracked in a map that has shrunk to `scale` of its size.
+    std::vector<SE3> collapseTail(std::vector<SE3> poses, const size_t first, const double scale) {
+        const Eigen::Vector3d pivot = poses[first - 1].center();
+        for (size_t k = first; k < poses.size(); ++k)
+            poses[k] = withCenter(poses[k], pivot + scale * (poses[k].center() - pivot));
+        return poses;
+    }
+
+    std::vector<std::shared_ptr<Keyframe>> addChain(SlamMap& map, const std::vector<SE3>& poses) {
+        std::vector<std::shared_ptr<Keyframe>> kfs;
+        for (size_t k = 0; k < poses.size(); ++k) {
+            auto kf = std::make_shared<Keyframe>();
+            kf->frame_id = k;
+            kf->timestamp = 0.5 * double(k);
+            kf->pose_cw = poses[k];
+            kfs.push_back(map.addKeyframe(kf));
+        }
+        for (size_t k = 0; k < kfs.size(); ++k) {
+            kfs[k]->spanning_root = kfs[0]->id;
+            if (k > 0) {
+                kfs[k]->spanning_parent = kfs[k - 1]->id;
+                kfs[k - 1]->spanning_children.insert(kfs[k]->id);
+            }
+        }
+        return kfs;
+    }
+
+    void linkNeighbors(const std::vector<std::shared_ptr<Keyframe>>& kfs) {
+        for (size_t k = 0; k < kfs.size(); ++k) {
+            for (const auto& [gap, shared] : {std::pair<size_t, uint32_t>{1, 150}, {2, 70}}) {
+                if (k + gap < kfs.size()) {
+                    kfs[k]->covisibility[kfs[k + gap]->id] = shared;
+                    kfs[k]->ordered_covisibles.emplace_back(kfs[k + gap]->id, shared);
+                }
+                if (k >= gap) {
+                    kfs[k]->covisibility[kfs[k - gap]->id] = shared;
+                    kfs[k]->ordered_covisibles.emplace_back(kfs[k - gap]->id, shared);
+                }
+            }
+        }
+    }
+
+    Access::Seed seedBetween(const std::vector<std::shared_ptr<Keyframe>>& kfs, const std::vector<SE3>& truth,
+                             const size_t curr, const size_t cand, const double curr_scale) {
+        const SE3 rel = truth[curr] * truth[cand].inverse();
+        return {kfs[curr]->id, kfs[cand]->id, Sim3{curr_scale, rel.R, curr_scale * rel.t}, 120, 80};
+    }
+
+    double worstCenterError(const std::vector<std::shared_ptr<Keyframe>>& kfs, const std::vector<SE3>& truth) {
+        double worst = 0.0;
+        for (size_t k = 0; k < kfs.size(); ++k)
+            worst = std::max(worst, (kfs[k]->pose_cw.center() - truth[k].center()).norm());
+        return worst;
+    }
+
+    std::vector<detail::ReanchorKeyframe> chainOf(const std::vector<SE3>& poses) {
+        std::vector<detail::ReanchorKeyframe> chain;
+        for (size_t k = 0; k < poses.size(); ++k)
+            chain.push_back({uint32_t(k + 1), 0, 0.5 * double(k), poses[k]});
+        return chain;
+    }
+
+    void vote(std::vector<detail::LoopPoseVote>& votes, const std::vector<SE3>& truth, const size_t kf,
+              const bool scale_lost, const uint32_t inliers = 150) {
+        for (const size_t back : {size_t(kPerLap), size_t(2 * kPerLap)}) {
+            if (kf >= back)
+                votes.push_back({uint32_t(kf + 1), uint32_t(kf - back + 1), truth[kf], inliers, scale_lost, {}});
+        }
+    }
+} // namespace
+
+TEST(SlamLoopRecovery, OdometryGateAsksRepeatedAgreementOnlyForMonocularScale) {
+    using detail::OdometryGate;
+    const auto judge = [](const bool rig, const bool free_scale, const double rot_deg, const double scale) {
+        return detail::judgeLoopAgainstOdometry(rig, free_scale, 32, 100.0, 3.0, rot_deg, std::abs(std::log(scale)), 5.0);
+    };
+    EXPECT_EQ(judge(false, true, 3.0, 1.40), OdometryGate::Pass);
+    // 32 fast forward keyframes really drift this far; one match may not decide it.
+    EXPECT_EQ(judge(false, true, 3.0, 1.70), OdometryGate::NeedsCorroboration);
+    EXPECT_EQ(judge(false, true, 3.0, 1.0 / 1.70), OdometryGate::NeedsCorroboration);
+    EXPECT_EQ(judge(false, true, 3.0, 2.60), OdometryGate::Reject);
+    EXPECT_EQ(judge(false, true, 60.0, 1.70), OdometryGate::Reject);
+    EXPECT_EQ(judge(false, false, 3.0, 1.70), OdometryGate::Reject);
+    EXPECT_EQ(judge(true, true, 3.0, 1.70), OdometryGate::Reject);
+    EXPECT_EQ(judge(false, true, std::numeric_limits<double>::quiet_NaN(), 1.0), OdometryGate::Reject);
+}
+
+TEST(SlamLoopRecovery, BrokenOdometryLinkFollowsTheLoopsBeyondIt) {
+    constexpr size_t kTail = 150;
+    constexpr double kScale = 0.36;
+    const auto truth = lapPoses(160);
+    SlamEngine engine(CameraModel::fromMono(pinhole()), EngineConfig{}, std::stop_token{});
+    const auto kfs = addChain(engine.map(), collapseTail(truth, kTail, kScale));
+    linkNeighbors(kfs);
+    ASSERT_GT(worstCenterError(kfs, truth), 5.0);
+
+    std::vector<Access::Seed> seeds;
+    for (const size_t k : {size_t(45), size_t(70), size_t(95), size_t(120), kTail - 1})
+        seeds.push_back(seedBetween(kfs, truth, k, k - kPerLap, 1.0));
+    for (const size_t k : {kTail, kTail + 2, kTail + 5, kTail + 8})
+        seeds.push_back(seedBetween(kfs, truth, k, k - kPerLap, kScale));
+    EXPECT_EQ(Access::applySeeds(engine, seeds), seeds.size());
+    EXPECT_LT(worstCenterError(kfs, truth), 0.5);
+}
+
+TEST(SlamLoopRecovery, OneWrongLoopCannotBreakHealthyOdometry) {
+    const auto truth = lapPoses(160);
+    // Tracked with small errors: a solver without anything to improve reports failure.
+    auto tracked = truth;
+    std::mt19937 rng(5);
+    std::normal_distribution<double> noise(0.0, 0.02);
+    for (size_t k = 1; k < tracked.size(); ++k)
+        tracked[k] = withCenter(truth[k], truth[k].center() + Eigen::Vector3d(noise(rng), noise(rng), noise(rng)));
+    SlamEngine engine(CameraModel::fromMono(pinhole()), EngineConfig{}, std::stop_token{});
+    const auto kfs = addChain(engine.map(), tracked);
+    linkNeighbors(kfs);
+
+    std::vector<Access::Seed> seeds;
+    for (const size_t k : {size_t(45), size_t(70), size_t(95), size_t(120), size_t(149), size_t(158)})
+        seeds.push_back(seedBetween(kfs, truth, k, k - kPerLap, 1.0));
+    auto wrong = seedBetween(kfs, truth, 151, 111, 0.25);
+    wrong.opt_inliers = 24;
+    seeds.push_back(wrong);
+    EXPECT_EQ(Access::applySeeds(engine, seeds), seeds.size() - 1);
+    EXPECT_LT(worstCenterError(kfs, truth), 0.3);
+}
+
+TEST(SlamLoopRecovery, ScaleDipsNeedLoopsOnBothSidesThatDisagree) {
+    const auto dips = [](const std::vector<detail::LoopScaleClaim>& claims) { return detail::isolatedScaleDips(claims); };
+    using Flags = std::vector<uint8_t>;
+    EXPECT_EQ(dips({{100, 60, 0, 0.0}, {104, 64, 0, -1.2}, {110, 70, 0, 0.05}}), (Flags{0, 1, 0}));
+    // Drift accumulates, and a broken map stays broken.
+    EXPECT_EQ(dips({{100, 60, 0, 0.0}, {110, 60, 0, 0.3}, {120, 60, 0, 0.6}}), (Flags{0, 0, 0}));
+    EXPECT_EQ(dips({{100, 60, 0, 0.0}, {104, 64, 0, -1.2}, {110, 70, 0, -1.1}}), (Flags{0, 0, 0}));
+    // Two loops that agree on the dip outweigh the suspicion.
+    EXPECT_EQ(dips({{100, 60, 0, 0.0}, {104, 64, 0, -1.2}, {105, 65, 0, -1.2}, {110, 70, 0, 0.0}}), (Flags{0, 0, 0, 0}));
+    // Another clip or a restarted track has its own scale.
+    EXPECT_EQ(dips({{100, 60, 0, 0.0}, {104, 64, 1, -1.2}, {110, 70, 2, 0.0}}), (Flags{0, 0, 0}));
+    EXPECT_TRUE(dips({}).empty());
+}
+
+TEST(SlamLoopRecovery, PlanMovesOnlyKeyframesThatLostTheirMap) {
+    constexpr size_t kTail = 150;
+    const auto truth = lapPoses(160);
+    const auto chain = chainOf(collapseTail(truth, kTail, 0.36));
+    std::vector<detail::LoopPoseVote> votes;
+    for (size_t k = 100; k < truth.size(); ++k) {
+        if (k != 154)
+            vote(votes, truth, k, k >= kTail);
+    }
+    const auto plan = detail::planLoopReanchors(chain, votes);
+    // The first collapsed keyframe is displaced as well, so the whole tail but the unseen one is placed.
+    ASSERT_EQ(plan.anchors.size(), 9u);
+    for (const auto& anchor : plan.anchors) {
+        EXPECT_GE(anchor.kf_id, kTail + 1);
+        EXPECT_LT((anchor.pose_cw.center() - truth[anchor.kf_id - 1].center()).norm(), 1e-9);
+        EXPECT_FALSE(anchor.votes.empty());
+    }
+    EXPECT_EQ(plan.stranded, std::vector<uint32_t>{155});
+}
+
+TEST(SlamLoopRecovery, PlanLeavesDriftAndDoubtfulVotesAlone) {
+    const auto truth = lapPoses(160);
+    const auto chain = chainOf(collapseTail(truth, 150, 0.36));
+
+    std::vector<detail::LoopPoseVote> drift, single, weak, turned, everywhere;
+    for (size_t k = 150; k < truth.size(); ++k)
+        vote(drift, truth, k, false);
+    EXPECT_TRUE(detail::planLoopReanchors(chain, drift).anchors.empty()) << "a common scale is pose graph work";
+
+    vote(single, truth, 155, true);
+    EXPECT_TRUE(detail::planLoopReanchors(chain, single).anchors.empty()) << "one keyframe is not a lost run";
+
+    for (size_t k = 150; k < truth.size(); ++k)
+        weak.push_back({uint32_t(k + 1), uint32_t(k - kPerLap + 1), truth[k], 45, true, {}});
+    EXPECT_TRUE(detail::planLoopReanchors(chain, weak).anchors.empty()) << "a lone weak vote needs a second one";
+
+    for (size_t k = 150; k < truth.size(); ++k) {
+        vote(turned, truth, k, true);
+        const double angle = (k % 2 ? 40.0 : -40.0) * std::numbers::pi / 180.0;
+        const Eigen::Matrix3d spin = Eigen::AngleAxisd(angle, Eigen::Vector3d::UnitY()).toRotationMatrix();
+        for (auto& v : turned) {
+            if (v.kf_id == k + 1)
+                v.pose_cw = {spin * truth[k].R, -(spin * truth[k].R * truth[k].center())};
+        }
+    }
+    EXPECT_TRUE(detail::planLoopReanchors(chain, turned).anchors.empty()) << "tracked rotation contradicts the votes";
+
+    for (size_t k = kPerLap; k < truth.size(); ++k)
+        vote(everywhere, truth, k, k >= 60);
+    EXPECT_TRUE(detail::planLoopReanchors(chain, everywhere).anchors.empty()) << "a map lost for the most part has no reference";
+}
+
+TEST(SlamLoopRecovery, LostKeyframesReturnToTheMapOfEarlierLaps) {
+    constexpr size_t kTail = 112;
+    const auto truth = lapPoses(120);
+    const auto broken = collapseTail(truth, kTail, 0.36);
+    const CameraModel camera = CameraModel::fromMono(pinhole());
+    SlamEngine engine(camera, EngineConfig{}, std::stop_token{});
+    auto& map = engine.map();
+    const auto kfs = addChain(map, broken);
+
+    const auto observe = [&](const size_t k, const Eigen::Vector3d& world) -> std::optional<uint32_t> {
+        Eigen::Vector2d uv;
+        if (!camera.projectRig(0u, truth[k] * world, uv, true, 8.0))
+            return std::nullopt;
+        Observation obs;
+        obs.pixel = uv;
+        obs.bearing_sensor = obs.rig_dir = *camera.unprojectSensor(0u, uv);
+        kfs[k]->observations.push_back(obs);
+        kfs[k]->descriptors.resize(kfs[k]->descriptors.size() + kRootSiftDim, 1);
+        kfs[k]->landmark_ids.push_back(0);
+        return uint32_t(kfs[k]->observations.size() - 1);
+    };
+
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> uni(-1.0, 1.0);
+    std::vector<detail::LoopPoseVote> votes;
+    std::vector<uint32_t> broken_landmarks;
+    size_t links = 0;
+    for (size_t k = kTail; k < truth.size(); ++k) {
+        const size_t ref = k - kPerLap;
+        detail::LoopPoseVote v{kfs[k]->id, kfs[ref]->id, truth[k], 0, true, {}};
+        for (int i = 0; i < 160; ++i) {
+            const Eigen::Vector3d local(4.0 * uni(rng), 2.2 * uni(rng), 9.0 + 3.0 * uni(rng));
+            const Eigen::Vector3d world = truth[ref].inverse() * local;
+            const auto a = observe(ref, world), b = observe(k, world);
+            if (!a || !b)
+                continue;
+            const auto lm = map.createLandmark(world, kfs[ref]->id, {0.5f, 0.5f, 0.5f});
+            map.addObservation(kfs[ref]->id, *a, lm->id);
+            if (const auto c = observe(ref + 1, world))
+                map.addObservation(kfs[ref + 1]->id, *c, lm->id);
+            v.links.emplace_back(*b, lm->id);
+            ++v.inliers;
+        }
+        ASSERT_GE(v.inliers, 100u);
+        links += v.links.size();
+        votes.push_back(std::move(v));
+        const auto stale = map.createLandmark(broken[k].inverse() * Eigen::Vector3d(0.2, 0.1, 3.0), kfs[k]->id, {0.5f, 0.5f, 0.5f});
+        if (const auto oi = observe(k, truth[k].inverse() * Eigen::Vector3d(0.2, 0.1, 3.0)))
+            map.addObservation(kfs[k]->id, *oi, stale->id);
+        broken_landmarks.push_back(stale->id);
+    }
+    ASSERT_GT(worstCenterError(kfs, truth), 5.0);
+
+    EXPECT_EQ(Access::reanchor(engine, votes), truth.size() - kTail);
+    EXPECT_LT(worstCenterError(kfs, truth), 0.02);
+    for (const uint32_t id : broken_landmarks)
+        EXPECT_EQ(map.getLandmark(id), nullptr) << "a landmark of the broken map survived";
+    size_t linked = 0;
+    for (size_t k = kTail; k < truth.size(); ++k) {
+        linked += size_t(std::ranges::count_if(kfs[k]->landmark_ids, [](const uint32_t id) { return id != 0; }));
+        EXPECT_FALSE(kfs[k]->covisibility.empty()) << "kf " << kfs[k]->id;
+    }
+    EXPECT_GT(linked, links * 9 / 10);
+    EXPECT_EQ(Access::reanchor(engine, {}), 0u);
+}
+
+TEST(SlamHighResGuard, RefusesTheRegressionsSeenOnWideLenses) {
+    // Frozen cost before and after, with the number of tracked observations, from four real runs.
+    struct Run {
+        double before, after;
+        size_t edges;
+    };
+    for (const Run& run : {Run{290184.6, 396807.9, 399100}, Run{190856.8, 238969.8, 268641},
+                           Run{369494.8, 538085.4, 503699}, Run{116281.2, 143207.9, 180474}})
+        EXPECT_GT(run.after, detail::frozenCostLimit(run.before, run.edges));
+    // Rounding and re-fitted landmarks move a good refinement by a few percent.
+    EXPECT_LT(1.05 * 290184.6, detail::frozenCostLimit(290184.6, 399100));
+    EXPECT_GT(detail::frozenCostLimit(0.0, 1000), 0.0);
+}
+
+namespace {
+    struct LensScene {
+        std::vector<BaPose> poses;
+        std::vector<BaPoint> points;
+        std::vector<BaEdge> edges;
+    };
+
+    Calibration wideFisheye() {
+        Calibration cal;
+        cal.model = Calibration::Model::Fisheye;
+        cal.width = 1920;
+        cal.height = 1080;
+        cal.fx = cal.fy = 952.0;
+        cal.cx = 960.0;
+        cal.cy = 540.0;
+        cal.k = {0.091, -0.006, 0.0, 0.0};
+        return cal;
+    }
+
+    // The radial lens an automatic calibration arrives at for `lens`: least squares over the image.
+    Calibration radialFit(const Calibration& lens) {
+        Eigen::Matrix3d H = Eigen::Matrix3d::Zero();
+        Eigen::Vector3d g = Eigen::Vector3d::Zero();
+        for (double x = 0; x < lens.width; x += 40) {
+            for (double y = 0; y < lens.height; y += 40) {
+                const auto ray = lens.bearing({x, y});
+                if (!ray || !(ray->z > 0.05))
+                    continue;
+                const double r = std::hypot(ray->x, ray->y) / ray->z, r2 = r * r;
+                const Eigen::Vector3d row(r, r * r2, r * r2 * r2);
+                H += row * row.transpose();
+                g += row * std::hypot(x - lens.cx, y - lens.cy);
+            }
+        }
+        const Eigen::Vector3d x = H.ldlt().solve(g);
+        Calibration radial = lens;
+        radial.model = Calibration::Model::RadialTangential;
+        radial.source = "Automatic pinhole estimate";
+        radial.fx = radial.fy = x[0];
+        radial.k = {x[1] / x[0], x[2] / x[0], 0.0, 0.0};
+        return radial;
+    }
+
+    LensScene photograph(const Calibration& lens, const double noise_px) {
+        LensScene scene;
+        std::mt19937 rng(11);
+        std::uniform_real_distribution<double> uni(-1.0, 1.0);
+        std::normal_distribution<double> noise(0.0, noise_px);
+        const CameraModel camera = CameraModel::fromMono(lens);
+        for (int k = 0; k < 24; ++k) {
+            const double t = double(k) / 23.0;
+            scene.poses.push_back({uint32_t(k + 1), poseAt({6.0 * t - 3.0, 0.4 * std::sin(6.0 * t), 2.0 * t}, {0.5 * std::sin(5.0 * t), 0.15 * std::cos(7.0 * t), 1.0}),
+                                   false});
+        }
+        for (int i = 0; i < 1500; ++i) {
+            const Eigen::Vector3d world(14.0 * uni(rng), 8.0 * uni(rng), 7.0 + 4.0 * uni(rng));
+            std::vector<BaEdge> seen;
+            for (size_t k = 0; k < scene.poses.size(); ++k) {
+                BaEdge edge;
+                if (!camera.projectRig(0u, scene.poses[k].pose_cw * world, edge.pixel, true, 4.0))
+                    continue;
+                edge.pose_idx = int(k);
+                edge.point_idx = int(scene.points.size());
+                edge.pixel += Eigen::Vector2d(noise(rng), noise(rng));
+                seen.push_back(edge);
+            }
+            if (seen.size() < 3)
+                continue;
+            scene.points.push_back({uint32_t(scene.points.size() + 1), world, false});
+            scene.edges.insert(scene.edges.end(), seen.begin(), seen.end());
+        }
+        return scene;
+    }
+} // namespace
+
+TEST(SlamLensSelection, OnlyStrongBarrelAutomaticLensesAreCandidates) {
+    const auto radial = radialFit(wideFisheye());
+    EXPECT_LT(radial.k[0], kStrongBarrelK1);
+    EXPECT_TRUE(isFisheyeCandidate(radial));
+    auto supplied = radial;
+    supplied.source = "calibration.json";
+    EXPECT_FALSE(isFisheyeCandidate(supplied));
+    auto mild = radial;
+    mild.k = {-0.08, 0.01, 0.0, 0.0};
+    EXPECT_FALSE(isFisheyeCandidate(mild));
+    auto narrow = radial;
+    narrow.fx = narrow.fy = 3000.0;
+    EXPECT_FALSE(isFisheyeCandidate(narrow));
+    EXPECT_FALSE(isFisheyeCandidate(pinhole()));
+    EXPECT_FALSE(isFisheyeCandidate(wideFisheye()));
+}
+
+TEST(SlamLensSelection, SwitchNeedsBothErrorAndInliers) {
+    const LensFit radial{1.00, 9000, 10000};
+    EXPECT_TRUE(fisheyeClearlyBetter(radial, {0.90, 9300, 10000}));
+    EXPECT_FALSE(fisheyeClearlyBetter(radial, {0.995, 9300, 10000}));
+    EXPECT_FALSE(fisheyeClearlyBetter(radial, {0.90, 9010, 10000}));
+    EXPECT_FALSE(fisheyeClearlyBetter(radial, {0.90, 8900, 10000}));
+    EXPECT_FALSE(fisheyeClearlyBetter({1.0, 900, 1000}, {0.5, 990, 1000}));
+}
+
+TEST(SlamLensSelection, RealFisheyeIsRecognized) {
+    const auto lens = wideFisheye();
+    const auto scene = photograph(lens, 0.6);
+    const auto result = compareLensModels(CameraModel::fromMono(radialFit(lens)), scene.poses, scene.points,
+                                          scene.edges, 60.0, {});
+    ASSERT_TRUE(result.valid);
+    RecordProperty("radial_rmse_px", std::to_string(result.radial.rmse_px));
+    RecordProperty("fisheye_rmse_px", std::to_string(result.fisheye.rmse_px));
+    EXPECT_TRUE(result.prefer_fisheye) << result.radial.rmse_px << " px, " << result.radial.inliers << " vs "
+                                       << result.fisheye.rmse_px << " px, " << result.fisheye.inliers;
+    const auto& found = result.camera.monoCalibration(0);
+    EXPECT_NEAR(found.fx, lens.fx, 0.01 * lens.fx);
+    EXPECT_NEAR(found.k[0], lens.k[0], 0.02);
+}
+
+TEST(SlamLensSelection, RealRadialLensesStay) {
+    for (const double k1 : {-0.14, -0.20, -0.26}) {
+        Calibration lens = wideFisheye();
+        lens.model = Calibration::Model::RadialTangential;
+        lens.source = "Automatic pinhole estimate";
+        lens.fx = lens.fy = 1050.0;
+        lens.k = {k1, 0.18 * k1 * k1 + 0.02, 0.0, 0.0};
+        const auto scene = photograph(lens, 0.6);
+        const auto result = compareLensModels(CameraModel::fromMono(lens), scene.poses, scene.points, scene.edges, 60.0, {});
+        EXPECT_FALSE(result.prefer_fisheye) << "k1=" << k1 << ": " << result.radial.rmse_px << " px, " << result.radial.inliers
+                                            << " vs " << result.fisheye.rmse_px << " px, " << result.fisheye.inliers;
+    }
+}
+
+TEST(SlamLensSelection, EngineAdoptsTheFisheyeAndItsMap) {
+    const auto lens = wideFisheye();
+    const auto scene = photograph(lens, 0.6);
+    SlamEngine engine(CameraModel::fromMono(radialFit(lens)), EngineConfig{}, std::stop_token{});
+    auto& map = engine.map();
+    std::vector<SE3> poses;
+    for (const auto& pose : scene.poses)
+        poses.push_back(pose.pose_cw);
+    const auto kfs = addChain(map, poses);
+    std::vector<uint32_t> ids;
+    for (const auto& point : scene.points)
+        ids.push_back(map.createLandmark(point.pos, kfs[0]->id, {0.5f, 0.5f, 0.5f})->id);
+    for (const auto& edge : scene.edges) {
+        auto& kf = *kfs[size_t(edge.pose_idx)];
+        Observation obs;
+        obs.pixel = edge.pixel;
+        if (const auto bearing = engine.camera().unprojectSensor(0u, edge.pixel))
+            obs.bearing_sensor = obs.rig_dir = *bearing;
+        kf.observations.push_back(obs);
+        kf.descriptors.resize(kf.descriptors.size() + kRootSiftDim, 1);
+        kf.landmark_ids.push_back(0);
+        map.addObservation(kf.id, uint32_t(kf.observations.size() - 1), ids[size_t(edge.point_idx)]);
+    }
+    ASSERT_TRUE(Access::selectLens(engine, 60.0));
+    const auto& found = engine.camera().monoCalibration(0);
+    EXPECT_EQ(found.model, Calibration::Model::Fisheye);
+    EXPECT_NEAR(found.fx, lens.fx, 0.01 * lens.fx);
+    // Stored bearings must follow the new lens.
+    const auto& obs = kfs[5]->observations.front();
+    EXPECT_LT((obs.bearing_sensor - *engine.camera().unprojectSensor(0u, obs.pixel)).norm(), 1e-9);
+    EXPECT_FALSE(Access::selectLens(engine, 60.0)) << "a fisheye is no longer a candidate";
+}
+
+namespace {
+    constexpr int kDepthWidth = 504, kDepthHeight = 280;
+    constexpr double kGround = 2.4; // Below the camera; +Y points down.
+
+    // Depth map of a camera pitched down to the ground, with optional changes per pixel.
+    SparseCheckView groundView(const double x, const double z,
+                               const std::function<double(int, int, double)>& change = {}) {
+        SparseCheckView view;
+        view.width = kDepthWidth;
+        view.height = kDepthHeight;
+        view.fx = view.fy = 300.0;
+        view.cx = 252.0;
+        view.cy = 140.0;
+        const double pitch = 0.35;
+        view.rotation = glm::dmat3(glm::dvec3(1, 0, 0), glm::dvec3(0, std::cos(pitch), -std::sin(pitch)),
+                                   glm::dvec3(0, std::sin(pitch), std::cos(pitch)));
+        view.center = {x, 0.0, z};
+        std::vector<float> depth(size_t(kDepthWidth) * kDepthHeight, 0.f);
+        for (int v = 0; v < kDepthHeight; ++v) {
+            for (int u = 0; u < kDepthWidth; ++u) {
+                const glm::dvec3 ray = view.rotation * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0);
+                double d = ray.y > 0.02 ? kGround / ray.y : 0.0;
+                if (d > 60.0)
+                    d = 0.0;
+                depth[size_t(v) * kDepthWidth + size_t(u)] = float(change ? change(u, v, d) : d);
+            }
+        }
+        const auto tensor = lfs::core::Tensor::from_vector(depth, {size_t(kDepthHeight), size_t(kDepthWidth)}, lfs::core::Device::CPU);
+        view.depth = [tensor] { return tensor; };
+        return view;
+    }
+
+    void addSurface(std::vector<float>& xyz, const SparseCheckView& view, const int u0, const int u1, const int v0, const int v1) {
+        const auto depth = view.depth();
+        for (int v = v0; v < v1; v += 6) {
+            for (int u = u0; u < u1; u += 6) {
+                const double d = depth.ptr<float>()[size_t(v) * kDepthWidth + size_t(u)];
+                if (!(d > 0))
+                    continue;
+                const glm::dvec3 p =
+                    view.rotation * (d * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0)) + view.center;
+                xyz.insert(xyz.end(), {float(p.x), float(p.y), float(p.z)});
+            }
+        }
+    }
+
+    std::vector<glm::dvec3> groundLandmarks() {
+        std::mt19937 rng(3);
+        std::uniform_real_distribution<double> uni(-1.0, 1.0);
+        std::vector<glm::dvec3> out;
+        for (int i = 0; i < 20000; ++i)
+            out.emplace_back(12.0 * uni(rng), kGround + 0.03 * uni(rng), 14.0 + 14.0 * uni(rng));
+        return out;
+    }
+
+    size_t flagged(const SparseDepthCheck& check, const std::vector<float>& xyz) {
+        const auto flags = check.contradictedPoints(xyz, {});
+        return size_t(std::ranges::count(flags, uint8_t{1}));
+    }
+} // namespace
+
+TEST(SlamSparseDepthCheck, SecondGroundBelowTheLandmarksIsRemoved) {
+    const auto too_deep = [](int, int, const double d) { return 1.6 * d; };
+    std::vector<SparseCheckView> views;
+    for (int i = 0; i < 5; ++i)
+        views.push_back(groundView(0.3 * i, 0.5 * i));
+    views.push_back(groundView(0.4, 0.2, too_deep));
+    views.push_back(groundView(0.6, 0.9, too_deep));
+    std::vector<float> ground, layer;
+    addSurface(ground, views[2], 0, kDepthWidth, 60, kDepthHeight);
+    addSurface(layer, views[5], 60, 440, 90, 230);
+    ASSERT_GT(ground.size(), 3000u);
+
+    const SparseDepthCheck check(views, groundLandmarks(), {});
+    EXPECT_EQ(check.contradictedViews(), 2u);
+    EXPECT_EQ(flagged(check, ground), 0u);
+    EXPECT_GT(flagged(check, layer), layer.size() / 3 * 95 / 100);
+
+    const auto masked = check.maskDepth(5, views[5].depth());
+    size_t left = 0;
+    for (int v = 80; v < 220; ++v)
+        for (int u = 60; u < 440; ++u)
+            left += masked.ptr<float>()[size_t(v) * kDepthWidth + size_t(u)] > 0;
+    EXPECT_LT(left, size_t(140 * 380 / 20));
+}
+
+TEST(SlamSparseDepthCheck, ObjectsWithoutLandmarksStay) {
+    // A plain box 1.5 units ahead covers part of the view, once over correct and once over wrong ground.
+    const auto box = [](const int u, const int v) { return u > 200 && u < 300 && v > 100 && v < 200; };
+    const auto over_true = [&](const int u, const int v, const double d) { return box(u, v) ? 1.5 : d; };
+    const auto over_false = [&](const int u, const int v, const double d) { return box(u, v) ? 1.5 : 1.6 * d; };
+    const std::vector<SparseCheckView> views = {groundView(0, 0, over_true), groundView(0, 0, over_false), groundView(0.5, 0.5)};
+    const SparseDepthCheck check(views, groundLandmarks(), {});
+    std::vector<float> object;
+    addSurface(object, views[0], 206, 296, 106, 196);
+    ASSERT_GT(object.size(), 300u);
+    EXPECT_EQ(flagged(check, object), 0u);
+    const auto masked = check.maskDepth(1, views[1].depth());
+    for (int v = 101; v < 200; ++v)
+        for (int u = 201; u < 300; ++u)
+            ASSERT_GT(masked.ptr<float>()[size_t(v) * kDepthWidth + size_t(u)], 0.f) << u << "," << v;
+}
+
+TEST(SlamSparseDepthCheck, OpeningsAndNarrowObjectsAreNotWrongDepth) {
+    // Wall 5 units ahead whose landmarks surround a doorway into a plain room behind it.
+    const auto door = [](const int u, const int v) { return u > 235 && u < 265 && v > 120 && v < 170; };
+    const auto wall = [&](const int u, const int v, double) { return door(u, v) ? 9.0 : 5.0; };
+    auto view = groundView(0, 0, wall);
+    view.rotation = glm::dmat3(1);
+    std::vector<glm::dvec3> landmarks;
+    for (int v = 6; v < kDepthHeight; v += 10)
+        for (int u = 6; u < kDepthWidth; u += 10)
+            if (!door(u, v))
+                landmarks.push_back(5.0 * glm::dvec3((u - view.cx) / view.fx, (v - view.cy) / view.fy, 1.0));
+    EXPECT_EQ(SparseDepthCheck({view}, landmarks, {}).contradictedViews(), 0u);
+
+    // The depth map misses a pole with landmarks. That says nothing about the wall beside it.
+    auto plain = groundView(0, 0, [](int, int, double) { return 5.0; });
+    plain.rotation = glm::dmat3(1);
+    std::vector<glm::dvec3> pole;
+    for (int v = 6; v < kDepthHeight; v += 5)
+        pole.push_back(2.0 * glm::dvec3((250.0 - plain.cx) / plain.fx, (v - plain.cy) / plain.fy, 1.0));
+    std::vector<float> beside;
+    addSurface(beside, plain, 220, 244, 20, 260);
+    EXPECT_EQ(flagged(SparseDepthCheck({plain}, pole, {}), beside), 0u);
+}
+
+TEST(SlamSparseDepthCheck, FarSideOfAWallKeepsItsPoints) {
+    // Two rooms share a wall with landmarks on one side only. The plain side is seen by its own camera.
+    auto textured = groundView(0, 0, [](int, int, double) { return 4.0; });
+    textured.rotation = glm::dmat3(1);
+    auto plain = groundView(0, 0, [](int, int, double) { return 3.0; });
+    plain.rotation = glm::dmat3(glm::dvec3(-1, 0, 0), glm::dvec3(0, 1, 0), glm::dvec3(0, 0, -1));
+    plain.center = {0, 0, 9.0}; // Its wall is at z = 6, behind the textured one at z = 4.
+    std::vector<glm::dvec3> landmarks;
+    for (int v = 6; v < kDepthHeight; v += 10)
+        for (int u = 6; u < kDepthWidth; u += 10)
+            landmarks.push_back(4.0 * glm::dvec3((u - textured.cx) / textured.fx, (v - textured.cy) / textured.fy, 1.0));
+    std::vector<float> far_side;
+    addSurface(far_side, plain, 0, kDepthWidth, 0, kDepthHeight);
+    EXPECT_EQ(flagged(SparseDepthCheck({textured, plain}, landmarks, {}), far_side), 0u);
+}
+
+TEST(SlamSparseDepthCheck, WithoutEvidenceNothingChanges) {
+    const std::vector<SparseCheckView> views = {groundView(0, 0, [](int, int, const double d) { return 1.6 * d; })};
+    std::vector<float> points;
+    addSurface(points, views[0], 0, kDepthWidth, 60, kDepthHeight);
+    const SparseDepthCheck blind(views, {}, {});
+    EXPECT_EQ(blind.contradictedViews(), 0u);
+    EXPECT_EQ(flagged(blind, points), 0u);
+    const auto depth = views[0].depth();
+    EXPECT_EQ(blind.maskDepth(0, depth).ptr<float>(), depth.ptr<float>());
+    EXPECT_EQ(flagged(SparseDepthCheck({}, groundLandmarks(), {}), points), 0u);
+}

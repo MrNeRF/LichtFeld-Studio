@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/camera.hpp"
+#include "core/native_lens.hpp"
 #include "core/tensor.hpp"
 #include "lfs/training/ops/geometry_types.hpp"
 
@@ -31,10 +32,15 @@ namespace lfs::training {
         return p;
     }
 
-    [[nodiscard]] inline kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
+    [[nodiscard]] inline kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam,
+                                                                                const bool native = true) {
         if (cam.is_undistort_prepared())
-            return {.pinhole_ray_distance = is_view(cam.undistort_params())};
-        return photograph_projection(cam);
+            return {.pinhole_ray_distance = lfs::core::keeps_ray_distance(cam.undistort_params())};
+        auto projection = photograph_projection(cam);
+        // Standalone preprocessing also handles photographs outside the FastGS lens set.
+        if (native)
+            projection.native = core::resolve_native_lens(cam).value_or(core::NativeLens{});
+        return projection;
     }
 
 } // namespace lfs::training

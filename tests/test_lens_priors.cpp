@@ -6,6 +6,7 @@
 #include "core/tensor.hpp"
 #include "licht_test_support.hpp"
 #include "preprocessing/lens_lookup.hpp"
+#include "preprocessing/lens_views.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -45,8 +46,10 @@ namespace {
     // Every face looks at the inside of a sphere around the camera; face k answers with its scale off by
     // 1 + 0.15 k, as separate monocular estimates do.
     LensFaceInference sphere_inside(const std::vector<LensFace>& faces, int& calls) {
-        return [&faces, &calls](const std::vector<float>&, const int size) {
-            const float focal = faces.at(static_cast<size_t>(calls)).focal;
+        return [&faces, &calls](const std::vector<float>&, const LensFace& face) {
+            EXPECT_FLOAT_EQ(face.focal, faces.at(static_cast<size_t>(calls)).focal);
+            const int size = face.size;
+            const float focal = face.focal;
             const float scale = 1.0f + 0.15f * static_cast<float>(calls++);
             const float half = 0.5f * static_cast<float>(size);
             LensFaceOutputs out;
@@ -153,6 +156,54 @@ TEST(LensPriors, PanoramaCubeCoversEveryDirection) {
     EXPECT_LT(check.normal_dot_p01, -0.999);
 }
 
+TEST(LensPriors, PanoramaFaceSamplingWrapsLongitudeAndClampsPoles) {
+    const auto camera = panorama(16);
+    constexpr int size = 17;
+    const auto faces = lfs::preprocessing::plan_lens_faces(camera, size);
+    std::vector<float> image(static_cast<size_t>(camera.width) * camera.height * 3, 0.2f);
+    for (int y = 0; y < camera.height; ++y) {
+        const auto last = (static_cast<size_t>(y) * camera.width + camera.width - 1) * 3;
+        image[last] = 0.6f;
+    }
+    int calls = 0;
+    const auto infer = sphere_inside(faces, calls);
+    const auto result = lfs::preprocessing::estimate_lens_priors(
+        image, camera, camera, size, [&](const std::vector<float>& rgb, const LensFace& face) {
+            const auto center = (static_cast<size_t>(size / 2) * size + size / 2) * 3;
+            if (face.rotation[8] < -0.5f)
+                EXPECT_NEAR(rgb[center], 0.4f, 1e-5f);
+            if (std::abs(face.rotation[7]) > 0.5f)
+                EXPECT_NEAR(rgb[center + 1], 0.2f, 1e-5f);
+            return infer(rgb, face);
+        });
+    EXPECT_EQ(result.faces, 6);
+}
+
+TEST(LensPriors, VideoFaceKeepsRgbAndValidityInTheSameProjection) {
+    using namespace lfs::core;
+    using namespace lfs::preprocessing;
+    const auto camera = panorama(16);
+    constexpr size_t size = 17;
+    const auto faces = plan_lens_faces(camera, size);
+    auto rgb = Tensor::empty({8, 16, 3}, Device::CPU, DataType::UInt8);
+    auto valid = Tensor::empty({8, 16}, Device::CPU, DataType::UInt8);
+    std::fill_n(rgb.ptr<uint8_t>(), 8 * 16 * 3, 73);
+    std::fill_n(valid.ptr<uint8_t>(), 8 * 16, 255);
+    std::fill_n(valid.ptr<uint8_t>() + 3 * 16, 2 * 16, 0);
+    const auto input = rgb.cuda();
+    const auto mask = valid.cuda();
+    auto output = Tensor::empty({size, size, 3}, Device::CUDA, DataType::UInt8);
+    auto projected = Tensor::empty({size, size}, Device::CUDA, DataType::UInt8);
+
+    sample_lens_face_u8(input, &mask, camera, faces.back(), output, &projected);
+    const auto rgb_cpu = output.cpu();
+    const auto mask_cpu = projected.cpu();
+    constexpr size_t center = size / 2 * size + size / 2;
+    EXPECT_EQ(rgb_cpu.ptr<uint8_t>()[center * 3], 73);
+    EXPECT_EQ(mask_cpu.ptr<uint8_t>()[center], 0);
+    EXPECT_EQ(mask_cpu.ptr<uint8_t>()[size / 2], 255);
+}
+
 TEST(LensPriors, FullResolutionImageUsesItsPanoramaLens) {
     namespace fs = std::filesystem;
     using namespace lfs::preprocessing;
@@ -215,4 +266,53 @@ TEST(LensPriors, LensWithoutValidRayIsEstimatedRaw) {
     EXPECT_FALSE(lens);
     if (lens)
         EXPECT_THROW((void)plan_lens_faces(*lens, 64), std::runtime_error);
+}
+
+TEST(LensPriors, PanoramaCallbackReceivesExactFaceFocal) {
+    using namespace lfs::preprocessing;
+    const auto camera = panorama(32);
+    constexpr int size = 32;
+    const float expected_focal = 0.5f * static_cast<float>(size) / std::tan(50.0f * (3.14159265358979323846f / 180.0f));
+    const std::vector<float> image(static_cast<size_t>(camera.width) * camera.height * 3, 0.5f);
+    int seen_faces = 0;
+    const auto result = estimate_lens_priors(
+        image, camera, camera, size, [&](const std::vector<float>&, const LensFace& face) {
+            ++seen_faces;
+            EXPECT_EQ(face.size, size);
+            EXPECT_NEAR(face.focal, expected_focal, 1e-4f);
+            LensFaceOutputs out;
+            out.points.assign(static_cast<size_t>(size) * size * 3, 0.0f);
+            out.normals.assign(static_cast<size_t>(size) * size * 3, 0.0f);
+            out.mask.assign(static_cast<size_t>(size) * size, 1.0f);
+            for (size_t i = 0; i < static_cast<size_t>(size) * size; ++i) {
+                out.points[i * 3 + 2] = 2.0f;
+                out.normals[i * 3 + 2] = -1.0f;
+            }
+            return out;
+        });
+    EXPECT_EQ(seen_faces, 6);
+    EXPECT_EQ(result.faces, 6);
+}
+
+TEST(LensPriors, LookupPinholeSourceReturnsCalibratedPinholeIntrinsics) {
+    namespace fs = std::filesystem;
+    using namespace lfs::preprocessing;
+    lfs::test::licht::TemporaryDirectory dataset;
+    fs::create_directories(dataset.path / "images");
+    const std::vector<uint8_t> pixels(120 * 80 * 3, 128);
+    ASSERT_TRUE(lfs::core::save_png(dataset.path / "images/pinhole.png", pixels.data(), 120, 80, 3, 8, 1));
+    std::ofstream(dataset.path / "transforms.json") << R"({
+        "camera_model":"PINHOLE","w":120,"h":80,"fl_x":95.5,"fl_y":96.25,"cx":61.0,"cy":39.5,
+        "frames":[{"file_path":"images/pinhole.png","transform_matrix":[[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]}]
+    })";
+    lfs::core::param::PreprocessParameters params;
+    params.dataset_path = dataset.path;
+    const auto path = dataset.path / "images/pinhole.png";
+    EXPECT_FALSE(lookup_lens_source(params, path));
+    const auto pinhole = lookup_pinhole_source(params, path);
+    ASSERT_TRUE(pinhole);
+    EXPECT_NEAR(pinhole->fx, 95.5f, 1e-4f);
+    EXPECT_NEAR(pinhole->fy, 96.25f, 1e-4f);
+    EXPECT_NEAR(pinhole->cx, 61.0f, 1e-4f);
+    EXPECT_NEAR(pinhole->cy, 39.5f, 1e-4f);
 }

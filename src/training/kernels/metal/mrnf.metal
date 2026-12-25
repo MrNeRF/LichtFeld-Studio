@@ -291,12 +291,14 @@ struct MrnfGumbelParams {
 kernel void mrnf_gumbel_keys(constant MrnfGumbelParams& p [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     if (i >= p.count)
         return;
-    const float w = p.weights[p.sources != nullptr ? uint(p.sources[i]) : i];
+    const uint row = p.sources != nullptr ? uint(p.sources[i]) : i;
+    const float w = p.weights[row];
     if (p.sources == nullptr && !(w > 0.0f)) {
         p.keys[i] = -1e30f;
         return;
     }
-    float u = mrnf_curand_uniform(mrnf_philox_block(p.seed, i).x);
+    // A row draws the same noise whether or not the zero weights were compacted away.
+    float u = mrnf_curand_uniform(mrnf_philox_block(p.seed, row).x);
     u = fmin(fmax(u, 1e-10f), 1.0f - 1e-7f);
     p.keys[i] = -log(-log(u)) + log(w);
 }

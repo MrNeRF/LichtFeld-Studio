@@ -4,11 +4,13 @@
 
 #include "undo_entry.hpp"
 #include "core/collision.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "gui/gui_manager.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/graphics_external_tensor.hpp"
 #include "rendering/rendering_manager.hpp"
@@ -41,7 +43,8 @@ namespace lfs::vis::op {
                    lhs.enabled == rhs.enabled &&
                    lhs.color == rhs.color &&
                    lhs.line_width == rhs.line_width &&
-                   lhs.flash_intensity == rhs.flash_intensity;
+                   lhs.flash_intensity == rhs.flash_intensity &&
+                   lhs.role == rhs.role;
         }
 
         bool ellipsoidsEqual(const lfs::core::EllipsoidData& lhs, const lfs::core::EllipsoidData& rhs) {
@@ -50,7 +53,8 @@ namespace lfs::vis::op {
                    lhs.enabled == rhs.enabled &&
                    lhs.color == rhs.color &&
                    lhs.line_width == rhs.line_width &&
-                   lhs.flash_intensity == rhs.flash_intensity;
+                   lhs.flash_intensity == rhs.flash_intensity &&
+                   lhs.role == rhs.role;
         }
 
         bool cropPolygonsEqual(const lfs::core::CropPolygonData& lhs, const lfs::core::CropPolygonData& rhs) {
@@ -60,7 +64,8 @@ namespace lfs::vis::op {
                    lhs.enabled == rhs.enabled &&
                    lhs.color == rhs.color &&
                    lhs.line_width == rhs.line_width &&
-                   lhs.flash_intensity == rhs.flash_intensity;
+                   lhs.flash_intensity == rhs.flash_intensity &&
+                   lhs.role == rhs.role;
         }
 
         std::string propertyUndoLabel(const std::string& property_path) {
@@ -296,10 +301,12 @@ namespace lfs::vis::op {
             scene.setNodeTransform(current_name, target.local_transform);
             node->visible.set(target.visible, false);
             node->locked.set(target.locked, false);
-            if (node->type == lfs::core::NodeType::CAMERA)
-                scene.setCameraTrainingEnabled(node->id, target.training_enabled);
-            else
+            if (node->type == lfs::core::NodeType::CAMERA) {
+                if (node->training_enabled != target.training_enabled)
+                    scene.setCameraTrainingEnabled(node->id, target.training_enabled);
+            } else {
                 node->training_enabled = target.training_enabled;
+            }
             node->payload_diverged = target.payload_diverged;
             node->point_cloud_source = target.point_cloud_source;
             restorePlyPathForSnapshot(scene_manager, target.uuid, target.source_path);
@@ -714,9 +721,18 @@ namespace lfs::vis::op {
         }
 
         std::unique_ptr<lfs::core::SplatData> cloneRendererReadySplatData(
+            const SceneGraphNodeSnapshot& snapshot,
             const lfs::core::SplatData& src,
             const lfs::core::SplatTensorAllocator& allocator) {
-            auto cloned = cloneSplatData(src);
+            auto cloned = snapshot.shared_model && src.means_raw().device() != snapshot.payload_device
+                              ? std::make_unique<lfs::core::SplatData>(src.to(snapshot.payload_device))
+                              : cloneSplatData(src);
+            if (const auto& mask = snapshot.deleted_mask_override) {
+                cloned->deleted() = mask->is_valid() ? mask->to(cloned->means_raw().device())
+                                                     : lfs::core::Tensor{};
+                cloned->notify_deleted_mask_changed();
+                cloned->refresh_deleted_count();
+            }
             if (!allocator) {
                 return cloned;
             }
@@ -776,7 +792,14 @@ namespace lfs::vis::op {
             snapshot.mask_path = camera.mask_path();
             snapshot.mask_asset_uuid = camera.mask_asset_uuid();
             snapshot.mask_asset_owner = camera.mask_asset_owner();
+            snapshot.extra_mask_paths = camera.extra_mask_paths();
             snapshot.depth_path = camera.depth_path();
+            snapshot.normal_path = camera.normal_path();
+            snapshot.depth_prior_size = camera.depth_prior_size();
+            snapshot.normal_prior_size = camera.normal_prior_size();
+            snapshot.has_image = camera.has_image();
+            snapshot.has_alpha = camera.has_alpha();
+            snapshot.capture_seconds = camera.capture_seconds();
             snapshot.split = camera.split();
             snapshot.focal_x = camera.focal_x();
             snapshot.focal_y = camera.focal_y();
@@ -788,32 +811,55 @@ namespace lfs::vis::op {
             snapshot.image_height = camera.image_height();
             snapshot.uid = camera.uid();
             snapshot.camera_id = camera.camera_id();
+            snapshot.undistort_precomputed = camera.is_undistort_precomputed();
+            snapshot.undistort_prepared = camera.is_undistort_prepared();
+            if (snapshot.undistort_precomputed)
+                snapshot.undistort_params = camera.undistort_params();
             return snapshot;
         }
 
         std::shared_ptr<lfs::core::Camera> restoreCamera(const SceneGraphCameraSnapshot& snapshot) {
             if (snapshot.mask_asset)
                 snapshot.mask_asset->restore();
+            const auto& undistort = snapshot.undistort_params;
+            const bool prepared = snapshot.undistort_precomputed && snapshot.undistort_prepared;
+            // A prepared camera reports its undistorted grid; preparing it again starts from the source lens.
+            const bool from_source = prepared && undistort.src_width > 0 && undistort.src_height > 0;
             auto camera = std::make_shared<lfs::core::Camera>(
                 snapshot.R.clone(),
                 snapshot.T.clone(),
-                snapshot.focal_x,
-                snapshot.focal_y,
-                snapshot.center_x,
-                snapshot.center_y,
+                from_source ? undistort.src_fx : snapshot.focal_x,
+                from_source ? undistort.src_fy : snapshot.focal_y,
+                from_source ? undistort.src_cx : snapshot.center_x,
+                from_source ? undistort.src_cy : snapshot.center_y,
                 snapshot.radial_distortion.is_valid() ? snapshot.radial_distortion.clone() : lfs::core::Tensor{},
                 snapshot.tangential_distortion.is_valid() ? snapshot.tangential_distortion.clone() : lfs::core::Tensor{},
                 snapshot.camera_model_type,
                 snapshot.image_name,
                 snapshot.image_path,
                 snapshot.mask_path,
-                snapshot.camera_width,
-                snapshot.camera_height,
+                from_source ? undistort.src_width : snapshot.camera_width,
+                from_source ? undistort.src_height : snapshot.camera_height,
                 snapshot.uid,
                 snapshot.camera_id,
-                snapshot.depth_path);
+                snapshot.depth_path,
+                snapshot.normal_path);
+            camera->set_has_image(snapshot.has_image);
+            camera->set_has_alpha(snapshot.has_alpha);
+            camera->set_prior_sizes(snapshot.depth_prior_size, snapshot.normal_prior_size);
+            camera->set_capture_seconds(snapshot.capture_seconds);
+            if (prepared) {
+                // The snapshot already holds the final grid, so the image file must not rescale it again.
+                camera->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
+                camera->prepare_undistortion();
+            } else if (snapshot.undistort_precomputed) {
+                camera->adopt_undistortion(undistort);
+            } else if (lfs::io::undistortion_key(*camera)) {
+                camera->precompute_undistortion(0.0f);
+            }
             camera->set_split(snapshot.split);
             camera->set_mask_path(snapshot.mask_path, snapshot.mask_asset_uuid, snapshot.mask_asset_owner);
+            camera->set_extra_mask_paths(snapshot.extra_mask_paths);
             camera->set_image_dimensions(snapshot.image_width, snapshot.image_height);
             return camera;
         }
@@ -933,7 +979,8 @@ namespace lfs::vis::op {
                                                    const lfs::core::Scene::PerNodeSelectionSlices& selection_slices,
                                                    const std::unordered_set<lfs::core::Uuid>& payload_uuids,
                                                    const bool capture_all_payloads,
-                                                   const bool exclude_sequencer_projection) {
+                                                   const bool exclude_sequencer_projection,
+                                                   const bool capture_splat_payload_on_cpu) {
             SceneGraphNodeSnapshot snapshot;
             snapshot.uuid = node.uuid;
             snapshot.id = node.id;
@@ -981,7 +1028,12 @@ namespace lfs::vis::op {
             }
             if (capture_payload && node.model) {
                 snapshot.payload_device = node.model->means_raw().device();
-                snapshot.model = cloneSplatData(*node.model);
+                if (capture_splat_payload_on_cpu) {
+                    snapshot.shared_model = std::make_shared<const lfs::core::SplatData>(
+                        node.model->to(lfs::core::Device::CPU));
+                } else {
+                    snapshot.model = cloneSplatData(*node.model);
+                }
             }
             if (capture_payload && node.point_cloud) {
                 snapshot.payload_device = node.point_cloud->means.device();
@@ -1015,7 +1067,8 @@ namespace lfs::vis::op {
                     child && (!exclude_sequencer_projection || !isSequencerProjectionNode(child->type))) {
                     snapshot.children.push_back(
                         captureNodeSnapshot(scene_manager, *child, mode, selection_slices,
-                                            payload_uuids, capture_all_payloads, exclude_sequencer_projection));
+                                            payload_uuids, capture_all_payloads, exclude_sequencer_projection,
+                                            capture_splat_payload_on_cpu));
                 }
             }
 
@@ -1303,7 +1356,7 @@ namespace lfs::vis::op {
                     case lfs::core::NodeType::SPLAT:
                         if (const auto* model = snapshotSplatModel(snapshot)) {
                             auto allocator = makeViewerSplatTensorAllocator();
-                            desc.model = cloneRendererReadySplatData(*model, allocator);
+                            desc.model = cloneRendererReadySplatData(snapshot, *model, allocator);
                             if (allocator) {
                                 plan.combined_model_allocator = std::move(allocator);
                             }
@@ -1461,7 +1514,9 @@ namespace lfs::vis::op {
             if (snapshot.selection_slice) {
                 total += tensorBytes(*snapshot.selection_slice);
             }
-            if (const auto* model = snapshotSplatModel(snapshot)) {
+            if (snapshot.deleted_mask_override) {
+                total += tensorBytes(*snapshot.deleted_mask_override);
+            } else if (const auto* model = snapshotSplatModel(snapshot)) {
                 total += tensorBytes(model->means_raw());
                 total += tensorBytes(model->sh0_raw());
                 total += tensorBytes(model->shN_raw());
@@ -1532,7 +1587,9 @@ namespace lfs::vis::op {
             if (snapshot.selection_slice) {
                 total += tensorMemory(*snapshot.selection_slice);
             }
-            if (const auto* model = snapshotSplatModel(snapshot)) {
+            if (snapshot.deleted_mask_override) {
+                total += tensorMemory(*snapshot.deleted_mask_override);
+            } else if (const auto* model = snapshotSplatModel(snapshot)) {
                 total += estimateSplatDataMemory(*model);
             }
             if (snapshot.point_cloud) {
@@ -1664,7 +1721,7 @@ namespace lfs::vis::op {
             case lfs::core::NodeType::SPLAT:
                 if (const auto* model = snapshotSplatModel(snapshot)) {
                     auto allocator = makeViewerSplatTensorAllocator();
-                    auto restored_model = cloneRendererReadySplatData(*model, allocator);
+                    auto restored_model = cloneRendererReadySplatData(snapshot, *model, allocator);
                     if (allocator) {
                         scene.setCombinedModelAllocator(std::move(allocator));
                     }
@@ -1735,7 +1792,8 @@ namespace lfs::vis::op {
             }
         }
 
-        void restorePreparedNode(SceneManager& scene_manager, PreparedRestoreNode& prepared) {
+        void restorePreparedNode(SceneManager& scene_manager, PreparedRestoreNode& prepared,
+                                 const bool preserve_stream_frame_visibility) {
             auto& scene = scene_manager.getScene();
             const auto& snapshot = *prepared.snapshot;
             lfs::core::NodeId desired_parent = lfs::core::NULL_NODE;
@@ -1748,6 +1806,12 @@ namespace lfs::vis::op {
             }
 
             if (auto* existing = scene.getNodeByUuid(snapshot.uuid)) {
+                const auto* stream_parent = scene.getNodeById(desired_parent);
+                const bool preserve_visibility = preserve_stream_frame_visibility &&
+                                                 existing->type == lfs::core::NodeType::SPLAT &&
+                                                 existing->type == snapshot.type &&
+                                                 existing->parent_id == desired_parent &&
+                                                 stream_parent && stream_parent->type == lfs::core::NodeType::PLY_SEQUENCE;
                 if (existing->type != snapshot.type) {
                     existing->type = snapshot.type;
                     existing->model.reset();
@@ -1783,7 +1847,8 @@ namespace lfs::vis::op {
                 }
 
                 existing->local_transform.setQuiet(snapshot.local_transform);
-                existing->visible.setQuiet(snapshot.visible);
+                if (!preserve_visibility)
+                    existing->visible.setQuiet(snapshot.visible);
                 existing->locked.setQuiet(snapshot.locked);
                 existing->training_enabled = snapshot.training_enabled;
                 existing->payload_diverged = snapshot.payload_diverged;
@@ -1932,9 +1997,12 @@ namespace lfs::vis::op {
 
         [[nodiscard]] SceneTopologyProof captureTopologyProof(
             const lfs::core::Scene& scene,
-            const SceneGraphStateSnapshot* scope = nullptr) {
+            const SceneGraphStateSnapshot* scope = nullptr,
+            const bool ignore_stream_residency = false) {
             SceneTopologyProof proof;
             proof.scoped = scope && scope->scoped_topology;
+            proof.ignore_stream_residency = ignore_stream_residency ||
+                                            (scope && scope->preserve_stream_frame_visibility);
             proof.training_model_uuid =
                 documentTrainingModelUuid(scene);
             proof.consolidated =
@@ -1945,10 +2013,17 @@ namespace lfs::vis::op {
             const auto nodes = scene.getNodes();
             std::unordered_set<lfs::core::Uuid> scoped_uuids;
             if (proof.scoped) {
+                std::vector<const SceneGraphNodeSnapshot*> ordered_roots;
+                ordered_roots.reserve(scope->roots.size());
                 for (const auto& root : scope->roots) {
                     collectSnapshotUuids(root, scoped_uuids);
-                    proof.roots.push_back(root.uuid);
+                    ordered_roots.push_back(&root);
                 }
+                // Root IDs may arrive in selection or traversal order. The proof
+                // compares each sibling group in its recorded scene order.
+                std::ranges::stable_sort(ordered_roots, {}, &SceneGraphNodeSnapshot::order_index);
+                for (const auto* root : ordered_roots)
+                    proof.roots.push_back(root->uuid);
             } else {
                 proof.roots.reserve(scene.getRootNodes().size());
                 for (const auto root_id : scene.getRootNodes()) {
@@ -1980,15 +2055,22 @@ namespace lfs::vis::op {
                     .secondary_extent = 0,
                     .children = {},
                 };
-                if (const auto* parent =
-                        scene.getNodeById(
-                            node->parent_id)) {
-                    item.parent_uuid =
-                        parent->uuid;
-                }
+                const auto* parent = scene.getNodeById(node->parent_id);
+                if (parent)
+                    item.parent_uuid = parent->uuid;
 
                 switch (node->type) {
                 case lfs::core::NodeType::SPLAT:
+                    if (parent && parent->type == lfs::core::NodeType::PLY_SEQUENCE) {
+                        // Which frame is on screen is transport state. Edited payload
+                        // extents still participate in the per-node proof.
+                        if (proof.ignore_stream_residency && scene.isNodeEffectivelyVisible(node->id)) {
+                            proof.consolidated_extent -= std::min(
+                                proof.consolidated_extent, node->gaussian_count.load(std::memory_order_acquire));
+                        }
+                        if ((proof.scoped || proof.ignore_stream_residency) && !node->payload_diverged)
+                            break;
+                    }
                     item.primary_extent =
                         node->model
                             ? static_cast<std::size_t>(
@@ -2088,7 +2170,7 @@ namespace lfs::vis::op {
             const TopologyProofDepth depth = TopologyProofDepth::Payload,
             const std::unordered_map<lfs::core::Uuid, PendingHydratedPayload>* hydrated_nodes = nullptr) {
             SceneTopologyProof current =
-                captureTopologyProof(scene);
+                captureTopologyProof(scene, nullptr, recorded.scoped || recorded.ignore_stream_residency);
             if (hydrated_nodes) {
                 for (auto& actual : current.nodes) {
                     const auto pending = hydrated_nodes->find(actual.uuid);
@@ -2358,6 +2440,7 @@ namespace lfs::vis::op {
           selection_slice_device(other.selection_slice_device),
           source_path(other.source_path),
           shared_model(other.shared_model),
+          deleted_mask_override(other.deleted_mask_override),
           collision(other.collision),
           camera(other.camera),
           children(other.children) {
@@ -3207,6 +3290,21 @@ namespace lfs::vis::op {
         return DirtyFlag::SPLATS;
     }
 
+    namespace {
+        SceneTopologyProof captureCropVolumeTopology(SceneManager& manager, const lfs::core::Uuid& volume_uuid) {
+            const auto& scene = manager.getScene();
+            const auto* volume = scene.getNodeByUuid(volume_uuid);
+            const auto* frame = volume ? scene.getNodeById(volume->parent_id) : nullptr;
+            const auto* sequence = frame ? scene.getNodeById(frame->parent_id) : nullptr;
+            if (!sequence || sequence->type != lfs::core::NodeType::PLY_SEQUENCE)
+                return captureTopologyProof(scene);
+
+            const auto scope = SceneGraphPatchEntry::captureStateByIds(
+                manager, {volume->id}, {.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true});
+            return captureTopologyProof(scene, &scope);
+        }
+    } // namespace
+
     CropBoxUndoEntry::CropBoxUndoEntry(SceneManager& scene,
                                        RenderingManager* rendering_manager,
                                        std::string node_name,
@@ -3227,8 +3325,7 @@ namespace lfs::vis::op {
             node_uuid_ = node->uuid;
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3272,8 +3369,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void CropBoxUndoEntry::redo() {
@@ -3300,8 +3396,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     bool CropBoxUndoEntry::hasChanges() const {
@@ -3344,8 +3439,7 @@ namespace lfs::vis::op {
             node_uuid_ = node->uuid;
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3389,8 +3483,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void EllipsoidUndoEntry::redo() {
@@ -3417,8 +3510,7 @@ namespace lfs::vis::op {
             rendering_manager_->updateSettings(settings);
         }
         expected_topology_ =
-            captureTopologyProof(
-                scene_.getScene());
+            captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     bool EllipsoidUndoEntry::hasChanges() const {
@@ -3454,7 +3546,7 @@ namespace lfs::vis::op {
         if (const auto* node = scene_.getScene().getNode(node_name_)) {
             node_uuid_ = node->uuid;
         }
-        expected_topology_ = captureTopologyProof(scene_.getScene());
+        expected_topology_ = captureCropVolumeTopology(scene_, node_uuid_);
         captureAfter();
     }
 
@@ -3483,7 +3575,7 @@ namespace lfs::vis::op {
         scene_.getScene().notifyMutation(lfs::core::Scene::MutationType::TRANSFORM_CHANGED);
         scene_.setNodeTransform(node->name, transform);
         scene_.setNodeVisibility(node->id, show);
-        expected_topology_ = captureTopologyProof(scene_.getScene());
+        expected_topology_ = captureCropVolumeTopology(scene_, node_uuid_);
     }
 
     void CropPolygonUndoEntry::undo() {
@@ -3754,6 +3846,79 @@ namespace lfs::vis::op {
         return sceneGraphMetadataDirtyFlags();
     }
 
+    CameraTrainingMaskEntry::CameraTrainingMaskEntry(
+        SceneManager& scene, std::string name, std::vector<CameraTrainingFlagDiff> diffs,
+        std::optional<CameraTrainingScheduleDiff> schedule_diff)
+        : scene_(scene),
+          name_(std::move(name)),
+          diffs_(std::move(diffs)),
+          schedule_diff_(std::move(schedule_diff)) {}
+
+    void CameraTrainingMaskEntry::apply(const bool use_after_state) {
+        std::vector<lfs::core::Scene::CameraTrainingFlag> flags;
+        flags.reserve(diffs_.size());
+        for (const auto& diff : diffs_) {
+            const auto id = scene_.getScene().getNodeIdByUuid(diff.camera_uuid);
+            const auto* const node = scene_.getScene().getNodeById(id);
+            if (!node || node->type != lfs::core::NodeType::CAMERA || node->isExternalPreview()) {
+                throw HistoryStaleEntryError(LOC("scene.camera_training_history_stale"));
+            }
+            flags.push_back({
+                .camera_id = id,
+                .enabled = use_after_state ? diff.after : diff.before,
+            });
+        }
+
+        const ParameterManager::StepScheduleState* expected_schedule = nullptr;
+        const ParameterManager::StepScheduleState* target_schedule = nullptr;
+        const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr;
+        if (schedule_diff_) {
+            expected_schedule = use_after_state ? &schedule_diff_->before : &schedule_diff_->after;
+            target_schedule = use_after_state ? &schedule_diff_->after : &schedule_diff_->before;
+            target_eligibility = use_after_state ? &schedule_diff_->after_eligibility
+                                                 : &schedule_diff_->before_eligibility;
+        }
+        auto result = scene_.restoreCameraTrainingFlagsFromHistory(
+            flags, expected_schedule, target_schedule, target_eligibility);
+        if (!result) {
+            if (result.error().code() == lfs::ErrorCode::NotFound) {
+                throw HistoryStaleEntryError(std::string(result.error().user_message()));
+            }
+            throw std::runtime_error(std::string(result.error().user_message()));
+        }
+    }
+
+    void CameraTrainingMaskEntry::undo() {
+        apply(false);
+    }
+
+    void CameraTrainingMaskEntry::redo() {
+        apply(true);
+    }
+
+    UndoMetadata CameraTrainingMaskEntry::metadata() const {
+        return UndoMetadata{
+            .id = "scene_graph.camera_training_mask",
+            .label = name_,
+            .source = "core",
+            .scope = "scene_graph",
+        };
+    }
+
+    size_t CameraTrainingMaskEntry::estimatedBytes() const {
+        size_t bytes = sizeof(*this) + name_.capacity() +
+                       diffs_.capacity() * sizeof(CameraTrainingFlagDiff);
+        if (schedule_diff_) {
+            bytes += schedule_diff_->before.estimatedDynamicBytes() +
+                     schedule_diff_->after.estimatedDynamicBytes();
+        }
+        return bytes;
+    }
+
+    DirtyMask CameraTrainingMaskEntry::dirtyFlags() const {
+        return DirtyFlag::CAMERA | DirtyFlag::VIEWPORT;
+    }
+
     SceneGraphStateSnapshot SceneGraphPatchEntry::captureState(const SceneManager& scene_manager,
                                                                const std::vector<std::string>& root_names,
                                                                const SceneGraphCaptureOptions options) {
@@ -3774,6 +3939,7 @@ namespace lfs::vis::op {
         SceneGraphStateSnapshot snapshot;
         snapshot.preserve_node_ids = options.preserve_node_ids;
         snapshot.scoped_topology = options.scoped_topology;
+        snapshot.preserve_stream_frame_visibility = options.preserve_stream_frame_visibility;
         if (options.include_selected_nodes) {
             const auto selected_node_ids = scene_manager.getSelectedNodeIds();
             std::vector<std::string> selected_node_names;
@@ -3794,11 +3960,14 @@ namespace lfs::vis::op {
             const auto training_model_uuid = documentTrainingModelUuid(scene_manager.getScene());
             const std::string training_model_node_name =
                 training_model_uuid.is_nil() ? std::string{} : scene_manager.getScene().getTrainingModelNodeName();
+            const auto colmap_source = scene_manager.getColmapExportSource();
             snapshot.context = SceneGraphContextSnapshot{
                 .content_type = static_cast<int>(scene_manager.getContentType()),
                 .dataset_path = scene_manager.getDatasetPath(),
+                .colmap_from_scene = colmap_source && colmap_source->from_scene,
                 .training_model_uuid = training_model_uuid,
                 .training_model_node_name = training_model_node_name,
+                .camera_masks = scene_manager.getDatasetCameraMasks(),
             };
         }
 
@@ -3877,7 +4046,8 @@ namespace lfs::vis::op {
             assert(root);
             snapshot.roots.push_back(
                 captureNodeSnapshot(scene_manager, *root, options.mode, selection_slices,
-                                    payload_uuids, capture_all_payloads, options.scoped_topology));
+                                    payload_uuids, capture_all_payloads, options.scoped_topology,
+                                    options.capture_splat_payload_on_cpu));
         }
 
         return snapshot;
@@ -3893,7 +4063,23 @@ namespace lfs::vis::op {
           after_(std::move(after)),
           expected_topology_(
               captureTopologyProof(
-                  scene.getScene(), &after_)) {}
+                  scene.getScene(), &after_)) {
+        retainRemovedPlySources();
+    }
+
+    void SceneGraphPatchEntry::retainRemovedPlySources() {
+        removed_ply_sources_.clear();
+        auto* const gui = services().sceneOrNull() == &scene_ ? services().guiOrNull() : nullptr;
+        if (before_.roots.empty() || !gui || !gui->sequencerUI().hasAppendedPlySources())
+            return;
+
+        // A removed source stays registered only while this patch can restore its node.
+        auto& sequencer = gui->sequencerUI();
+        for (const auto& uuid : uuidsToRemove(after_, before_)) {
+            if (auto owner = sequencer.retainAppendedPlySource(uuid))
+                removed_ply_sources_.push_back(std::move(owner));
+        }
+    }
 
     void SceneGraphPatchEntry::applyState(const SceneGraphStateSnapshot& desired,
                                           const SceneGraphStateSnapshot& current) {
@@ -4000,7 +4186,7 @@ namespace lfs::vis::op {
             }
 
             for (auto& prepared : restore_plan.nodes) {
-                restorePreparedNode(scene_, prepared);
+                restorePreparedNode(scene_, prepared, desired.preserve_stream_frame_visibility);
             }
             restoreSnapshotOrder(scene, desired);
 
@@ -4025,7 +4211,7 @@ namespace lfs::vis::op {
             } else if (!documentTrainingModelUuid(scene).is_nil()) {
                 scene.setTrainingModelNode(lfs::core::Uuid{});
             }
-            scene_.setDatasetPath(desired.context->dataset_path);
+            scene_.setDatasetPath(desired.context->dataset_path, desired.context->colmap_from_scene);
             scene_.changeContentType(static_cast<SceneManager::ContentType>(desired.context->content_type));
 
             if (scene.getNodeCount() == 0 &&
@@ -4045,6 +4231,8 @@ namespace lfs::vis::op {
 
         if (stateHasCamera(desired) || stateHasCamera(current)) {
             scene_.publishLiveCameraCount();
+            if (desired.context && current.context)
+                scene_.replayDatasetCameraMaskEdit(current.context->camera_masks, desired.context->camera_masks);
         }
         expected_topology_ =
             captureTopologyProof(scene, &desired);
@@ -4063,6 +4251,8 @@ namespace lfs::vis::op {
     }
 
     void SceneGraphPatchEntry::redo() {
+        // The source may have been recreated by an earlier redo.
+        retainRemovedPlySources();
         applyState(after_, before_);
     }
 
@@ -4120,11 +4310,15 @@ namespace lfs::vis::op {
             total.cpu_bytes += before_.context->dataset_path.native().size() +
                                before_.context->training_model_node_name.size() +
                                sizeof(before_.context->training_model_uuid) + sizeof(int);
+            for (const auto& mask : before_.context->camera_masks)
+                total.cpu_bytes += sizeof(mask) + mask.camera.size() + mask.file.native().size();
         }
         if (after_.context) {
             total.cpu_bytes += after_.context->dataset_path.native().size() +
                                after_.context->training_model_node_name.size() +
                                sizeof(after_.context->training_model_uuid) + sizeof(int);
+            for (const auto& mask : after_.context->camera_masks)
+                total.cpu_bytes += sizeof(mask) + mask.camera.size() + mask.file.native().size();
         }
         return total;
     }

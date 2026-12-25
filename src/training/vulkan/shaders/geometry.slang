@@ -18,12 +18,19 @@ struct Parameters {
     uint width, height, blocks, hasWeight, samples, stride, capacity;
     int anchorModel;
     uint prior;
-    float fx, fy, cx, cy, lossWeight, lambdaGrad, quantStep, floorOverride;
+    float fx, fy, cx, cy, lossWeight, lambdaGrad, quantStep;
+    uint metric; // the anchor fits metric depth
     float anchorScale, anchorShift, anchorFloor, minCount, minWeight, nearPlane;
     uint64_t rays;
     uint wrapHorizontal;
 };
 groupshared real reduction[256];
+
+static const uint kMaxStats = 7;
+static const uint kDepthSlots = 14, kNormalSlots = 6; // floats before the block statistics
+static const float kDepthTargetSigmaFraction = 0.5f, kDepthMinRelSigma = 0.02f;
+static const float kDepthMetricSigmaAbs = 0.05f, kDepthMetricSigmaRel = 0.01f;
+static const float kMinCrossNormSq = 1.0e-36f, kMinCrossSinSq = 1.0e-6f; // below these the depth surface has no normal
 
 float rd(uint64_t a, uint i) { return ((Ptr<float, Access.Read>)a)[i]; }
 void wr(uint64_t a, uint i, float v) { ((Ptr<float, Access.ReadWrite>)a)[i] = v; }
@@ -61,7 +68,7 @@ real reduceReal(real value, uint lane) {
     GroupMemoryBarrierWithGroupSync();
     return result;
 }
-void writeStats(Parameters p, uint lane, uint group, real vals[3], uint n, uint slotCount) {
+void writeStats(Parameters p, uint lane, uint group, real vals[kMaxStats], uint n, uint slotCount) {
     Ptr<real, Access.ReadWrite> out = (Ptr<real, Access.ReadWrite>)(p.partials + uint64_t(slotCount) * 4);
     for (uint k = 0; k < n; ++k) {
         real total = reduceReal(vals[k], lane);
@@ -69,7 +76,7 @@ void writeStats(Parameters p, uint lane, uint group, real vals[3], uint n, uint 
             out[k * p.blocks + group] = total;
     }
 }
-void reduceStats(Parameters p, uint lane, inout real vals[3], uint n, uint slotCount) {
+void reduceStats(Parameters p, uint lane, inout real vals[kMaxStats], uint n, uint slotCount) {
     Ptr<real, Access.Read> in = (Ptr<real, Access.Read>)(p.partials + uint64_t(slotCount) * 4);
     for (uint k = 0; k < n; ++k) {
         real s = 0.0;
@@ -87,23 +94,24 @@ bool depthActive(Parameters p, uint i) {
 }
 struct DepthSample {
     bool ok;
-    float alpha, wa, e, inv, aligned, delta;
+    float alpha, wa, e, inv, aligned, fit, delta;
 };
 DepthSample depthSample(Parameters p, uint i, int model, float scale, float shift, float floorF, float pMax, float halfStep) {
-    DepthSample s = {false, 0, 0, 0, 0, 0, 0};
+    DepthSample s = {false, 0, 0, 0, 0, 0, 0, 0};
     if (!depthActive(p, i))
         return s;
     float w = pixelWeight(p, i);
     if (w == 0)
         return s;
     float a = rd(p.alpha, i), d = rd(p.depth, i), t = rd(p.target, i);
+    float fit = scale * t + shift;
+    if (!(fit > 0) || !finitef(fit))
+        return s;
     s.alpha = a;
     s.wa = a * w;
     s.e = max(d, 0.0f) / a;
     s.inv = 1.0f / (s.e + floorF);
-    float fit = scale * t + shift;
-    if (!(fit > 0))
-        return s;
+    s.fit = fit;
     if (model == 0) {
         s.aligned = min(fit, pMax);
         s.delta = halfStep;
@@ -189,12 +197,12 @@ DepthNormal depthNormal(Parameters p, int x, int y) {
         return s;
     uint w = p.width, i = uint(y) * w + uint(x);
     float ec, ac;
-    if (!expectedDepth(p, i, ec, ac))
+    if (pixelWeight(p, i) == 0 || !expectedDepth(p, i, ec, ac))
         return s;
     uint ids[4] = {uint(y)*w+(uint(x)+1)%w, uint(y)*w+(uint(x)+w-1)%w, i+w, i-w};
     float jump = 0.05f * ec;
     for (uint k = 0; k < 4; ++k)
-        if (!expectedDepth(p, ids[k], s.ne[k], s.na[k]) || abs(s.ne[k] - ec) > jump)
+        if (pixelWeight(p, ids[k]) == 0 || !expectedDepth(p, ids[k], s.ne[k], s.na[k]) || abs(s.ne[k] - ec) > jump)
             return s;
     float3 rxp = ray(p, x + 1, y), rxm = ray(p, x - 1, y);
     float3 ryp = ray(p, x, y + 1), rym = ray(p, x, y - 1);
@@ -208,9 +216,13 @@ DepthNormal depthNormal(Parameters p, int x, int y) {
                       fma(s.tx.z, s.ty.x, -s.tx.x * s.ty.z),
                       fma(s.tx.x, s.ty.y, -s.tx.y * s.ty.x));
     float ns = fma(n.z, n.z, fma(n.y, n.y, n.x * n.x));
-    if (!finitef(ns) || ns < 1e-24f)
+    float txs = fma(s.tx.z, s.tx.z, fma(s.tx.y, s.tx.y, s.tx.x * s.tx.x));
+    float tys = fma(s.ty.z, s.ty.z, fma(s.ty.y, s.ty.y, s.ty.x * s.ty.x));
+    if (!finitef(ns) || ns < kMinCrossNormSq || ns < kMinCrossSinSq * txs * tys)
         return s;
     float3 r = ray(p, x, y);
+    if (!finitef(r.x) || !finitef(r.y) || !finitef(r.z))
+        return s;
     float face = fma(n.z, r.z, fma(n.y, r.y, n.x * r.x));
     s.sign = face > 0 ? -1.0f : 1.0f;
     s.norm = sqrt(ns);
@@ -279,45 +291,49 @@ result:
     };
     uint pixels = p.width * p.height;
     if (operation == 0 || operation == 2 || operation == 4 || operation == 6 || operation == 8 || operation == 10 || operation == 12) {
-        real sums[3] = {0.0, 0.0, 0.0};
+        real sums[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
+        // Weighted means of the depth, of the rendered and prior inverse depths, and of the noise floor.
         if (operation == 0) {
-            for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256)
-                if (depthActive(p, i)) {
-                    float w = pixelWeight(p, i);
-                    if (w != 0) {
-                        float a = rd(p.alpha, i), d = rd(p.depth, i);
-                        real aw = real(a) * real(w), e = max(d, 0.0f) / a;
-                        sums[0] += aw;
-                        sums[1] += aw * real(e);
-                        sums[2] += 1.0;
-                    }
+            float halfStep = 0.5f * p.quantStep * abs(p.anchorScale);
+            if (p.anchorFloor > 0 && finitef(p.anchorScale) && finitef(p.anchorShift))
+                for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
+                    DepthSample s = depthSample(p, i, p.anchorModel, p.anchorScale, p.anchorShift, p.anchorFloor, 1.0f / p.anchorFloor, halfStep);
+                    if (!s.ok)
+                        continue;
+                    real wa = real(s.wa);
+                    float noise = p.metric != 0 ? (kDepthMetricSigmaAbs + kDepthMetricSigmaRel * s.fit) * s.aligned * s.aligned : s.delta;
+                    sums[0] += wa;
+                    sums[1] += wa * real(s.e);
+                    sums[2] += 1.0;
+                    sums[3] += wa * real(s.inv);
+                    sums[4] += wa * real(s.aligned);
+                    sums[5] += wa * real(noise);
                 }
-            writeStats(p, lane, groupId.x, sums, 3, 10);
+            writeStats(p, lane, groupId.x, sums, 6, kDepthSlots);
             return;
         }
+        // Weighted variances of the two inverse depths.
         if (operation == 2) {
-            float floorF = p.floorOverride > 0 ? p.floorOverride : finalValue(p, 4);
-            bool valid = finalValue(p, 0) > 0.5f;
-            if (valid)
-                for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256)
-                    if (depthActive(p, i)) {
-                        float w = pixelWeight(p, i);
-                        if (w != 0) {
-                            float a = rd(p.alpha, i), d = rd(p.depth, i), e = max(d, 0.0f) / a, ipf = 1.0f / (e + floorF);
-                            real ip = real(ipf), aw = real(a) * real(w);
-                            sums[0] += aw * ip;
-                            sums[1] += aw * ip * ip;
-                        }
-                    }
-            writeStats(p, lane, groupId.x, sums, 2, 10);
+            float scale = finalValue(p, 2), floorF = finalValue(p, 4), halfStep = 0.5f * p.quantStep * abs(scale);
+            real meanP = real(finalValue(p, 10)), meanD = real(finalValue(p, 11));
+            if (finalValue(p, 0) > 0.5f)
+                for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
+                    DepthSample s = depthSample(p, i, int(finalValue(p, 1)), scale, finalValue(p, 3), floorF, 1.0f / floorF, halfStep);
+                    if (!s.ok)
+                        continue;
+                    real wa = real(s.wa), dp = real(s.inv) - meanP, dd = real(s.aligned) - meanD;
+                    sums[0] += wa;
+                    sums[1] += wa * dp * dp;
+                    sums[2] += wa * dd * dd;
+                }
+            writeStats(p, lane, groupId.x, sums, 3, kDepthSlots);
             return;
         }
         if (operation == 4) {
-            int slot = 10;
-            real vals[3] = {0, 0, 0};
+            real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
             float valid = finalValue(p, 0), invNorm = finalValue(p, 5), modelF = finalValue(p, 1), scale = finalValue(p, 2), shift = finalValue(p, 3), floorF = finalValue(p, 4), sigma = finalValue(p, 9);
             int model = int(modelF);
-            float pMax = 1.0f / floorF, halfStep = 0.5f * max(p.quantStep, 0.0f) * abs(scale), invSigma = valid > 0.5f && sigma > 0 ? 1.0f / (2.0f * sigma) : 0.0f, lambda = p.lambdaGrad;
+            float pMax = 1.0f / floorF, halfStep = 0.5f * p.quantStep * abs(scale), invSigma = valid > 0.5f && sigma > 0 ? 1.0f / (2.0f * sigma) : 0.0f, lambda = p.lambdaGrad;
             for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
                 uint x = i % p.width, y = i / p.width;
                 if (valid <= 0.5f) {
@@ -381,7 +397,7 @@ result:
                     wr(p.gradAlpha, i, 0);
                 }
             }
-            writeStats(p, lane, groupId.x, vals, 2, 10);
+            writeStats(p, lane, groupId.x, vals, 2, kDepthSlots);
             return;
         }
         if (operation == 6) {
@@ -393,11 +409,11 @@ result:
                     sums[2] += real(s.weight) * real(s.cos);
                 }
             }
-            writeStats(p, lane, groupId.x, sums, 3, 6);
+            writeStats(p, lane, groupId.x, sums, 3, kNormalSlots);
             return;
         }
         if (operation == 8) {
-            real vals[3] = {0, 0, 0};
+            real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
             float invNorm = finalValue(p, 4);
             for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
                 NormalSample s = normalSample(p, i, pixels);
@@ -414,7 +430,7 @@ result:
                 wr(p.gradNormal, pixels + i, g.y);
                 wr(p.gradNormal, 2 * pixels + i, g.z);
             }
-            writeStats(p, lane, groupId.x, vals, 1, 6);
+            writeStats(p, lane, groupId.x, vals, 1, kNormalSlots);
             return;
         }
         if (operation == 10) {
@@ -436,11 +452,11 @@ result:
                     sums[2] += real(aw) * real(cosine);
                 }
             }
-            writeStats(p, lane, groupId.x, sums, 3, 6);
+            writeStats(p, lane, groupId.x, sums, 3, kNormalSlots);
             return;
         }
         if (operation == 12) {
-            real vals[3] = {0, 0, 0};
+            real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
             float invNorm = finalValue(p, 4);
             for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
                 if (invNorm == 0)
@@ -468,47 +484,54 @@ result:
                 }
                 scatterDepthNormal(p, s, hat, cosine, gw, int(x), int(y));
             }
-            writeStats(p, lane, groupId.x, vals, 1, 6);
+            writeStats(p, lane, groupId.x, vals, 1, kNormalSlots);
             return;
         }
     }
     if (operation == 1 || operation == 3 || operation == 5 || operation == 7 || operation == 9 || operation == 11 || operation == 13) {
-        real vals[3] = {0, 0, 0};
-        uint n = (operation == 1) ? 3 : (operation == 3)                  ? 2
+        real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
+        uint n = (operation == 1) ? 6 : (operation == 3)                  ? 3
                                     : (operation == 5)                    ? 2
                                     : (operation == 7 || operation == 11) ? 3
                                     : (operation == 9 || operation == 13) ? 1
                                                                           : 0;
-        uint slots = (operation <= 5) ? 10 : 6;
+        uint slots = (operation <= 5) ? kDepthSlots : kNormalSlots;
         reduceStats(p, lane, vals, n, slots);
         if (lane != 0)
             return;
         if (operation == 1) {
-            real sa = vals[0], count = vals[2];
-            bool valid = sa > 0;
-            real me = valid ? vals[1] / sa : 0;
-            writeFinal(p, 0, valid ? 1 : 0);
-            writeFinal(p, 4, max(1e-8f, 0.05f * float(me)));
-            writeFinal(p, 6, float(sa));
-            writeFinal(p, 7, float(count));
-            writeFinal(p, 8, float(me));
-            return;
-        }
-        if (operation == 3) {
-            float floorF = p.floorOverride > 0 ? p.floorOverride : finalValue(p, 4);
-            bool valid = finalValue(p, 0) > 0.5f && p.anchorFloor > 0 && finitef(p.anchorScale) && finitef(p.anchorShift);
-            real sa = real(finalValue(p, 6)), sigma = 0;
-            if (valid) {
-                real mean = vals[0] / sa, var = max(vals[1] / sa - mean * mean, 0.0);
-                sigma = sqrt(max(var, 1e-20));
-                writeFinal(p, 4, p.anchorFloor);
-            }
+            real sa = vals[0];
+            bool valid = sa > 0 && p.anchorFloor > 0 && finitef(p.anchorScale) && finitef(p.anchorShift);
             writeFinal(p, 0, valid ? 1 : 0);
             writeFinal(p, 1, float(p.anchorModel));
             writeFinal(p, 2, p.anchorScale);
             writeFinal(p, 3, p.anchorShift);
-            writeFinal(p, 9, float(sigma));
+            writeFinal(p, 4, valid ? p.anchorFloor : 1e-8f);
             writeFinal(p, 5, valid ? float(1.0 / sa) : 0);
+            writeFinal(p, 6, float(sa));
+            writeFinal(p, 7, float(vals[2]));
+            writeFinal(p, 8, valid ? float(vals[1] / sa) : 0);
+            writeFinal(p, 10, valid ? float(vals[3] / sa) : 0);
+            writeFinal(p, 11, valid ? float(vals[4] / sa) : 0);
+            writeFinal(p, 12, valid ? float(vals[5] / sa) : 0);
+            return;
+        }
+        if (operation == 3) {
+            bool valid = finalValue(p, 0) > 0.5f && vals[0] > 0;
+            real sigma = 0;
+            if (valid) {
+                // The prior's own spread and the noise floor keep a flat render from collapsing the scale.
+                real varP = max(vals[1] / vals[0], real(0)), varD = max(vals[2] / vals[0], real(0));
+                real noise = real(finalValue(p, 12));
+                if (p.metric == 0)
+                    noise = max(noise, real(kDepthMinRelSigma) * real(finalValue(p, 10)));
+                real fraction = real(kDepthTargetSigmaFraction);
+                sigma = sqrt(max(max(varP, fraction * fraction * varD), max(noise * noise, real(1e-20))));
+            }
+            writeFinal(p, 0, valid ? 1 : 0);
+            writeFinal(p, 9, float(sigma));
+            if (!valid)
+                writeFinal(p, 5, 0);
             return;
         }
         if (operation == 5) {

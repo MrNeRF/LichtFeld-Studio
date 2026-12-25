@@ -54,6 +54,9 @@ namespace lfs::vis {
             float max_wasd_speed = 100.0f;
             std::optional<float> ortho_scale;
             std::optional<float> ortho_extent_world;
+            // Vertical world extent of the home view when it was saved in orthographic
+            // projection: wheel zoom there leaves the pose untouched.
+            std::optional<float> home_ortho_extent_world;
 
             friend bool operator==(
                 const PanelCameraProjectState&,
@@ -70,6 +73,32 @@ namespace lfs::vis {
                 const CameraBookmarkProjectState&) = default;
         };
 
+        struct SelectionToolProjectState {
+            float brush_radius = 20.0f;
+            bool crop_filter = false;
+            bool depth_filter = false;
+            float depth_near = 0.0f;
+            float depth_far = kDefaultDepthFilterFar;
+            bool depth_range_configured = false;
+            bool restrict_to_selected_nodes = true;
+
+            friend bool operator==(
+                const SelectionToolProjectState&,
+                const SelectionToolProjectState&) = default;
+        };
+
+        [[nodiscard]] LFS_VIS_API SessionJson
+        selectionToolProjectStateToJson(
+            const SelectionToolProjectState& state);
+        [[nodiscard]] LFS_VIS_API SelectionToolProjectState
+        selectionToolProjectStateFromJson(
+            const SessionJson& selection_json);
+        [[nodiscard]] LFS_VIS_API RenderSettings
+        restoreSelectionDepthFilterRenderSettings(
+            const RenderSettings& current_settings,
+            const RenderSettings& saved_settings,
+            const SelectionToolProjectState& tool_state);
+
         [[nodiscard]] LFS_VIS_API SessionJson
         renderSettingsToProjectJson(
             const RenderSettings& settings);
@@ -77,6 +106,10 @@ namespace lfs::vis {
         renderSettingsFromProjectJson(
             const SessionJson& json,
             const RenderSettings& base = {});
+        [[nodiscard]] LFS_VIS_API bool
+        isProjectEnvironmentModeExplicit(
+            const SessionJson& render_settings_json,
+            EnvironmentBackgroundMode mode);
 
         [[nodiscard]] LFS_VIS_API PanelCameraProjectState
         capturePanelCameraProjectState(
@@ -109,8 +142,9 @@ namespace lfs::vis {
             // REFS-resolved paths (open-time). Apply injects these into live
             // owners; VIEW/SEQR chapters store UUIDs, not raw machine paths.
             std::optional<std::filesystem::path> environment_map_path = std::nullopt;
-            std::optional<std::filesystem::path> ply_sequence_directory = std::nullopt;
+            std::vector<std::optional<std::filesystem::path>> ply_sequence_directories;
             std::uint64_t ticket = 0;
+            bool restore_metrics = true;
         };
 
         using GuiSessionRestoreTicket = std::uint64_t;
@@ -156,6 +190,13 @@ namespace lfs::vis {
             [[nodiscard]] bool isCurrent(
                 GuiSessionRestoreTicket ticket) const noexcept {
                 return pending_ticket_ == ticket && ticket != 0;
+            }
+
+            void discardPendingMetrics() {
+                if (pending_) {
+                    pending_->restore_metrics = false;
+                    pending_->chapters.metrics = {};
+                }
             }
 
         private:

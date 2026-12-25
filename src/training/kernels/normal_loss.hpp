@@ -29,6 +29,7 @@ namespace lfs::training::kernels {
         int height,
         float weight,
         cudaStream_t stream = nullptr,
-        const float* pixel_weight = nullptr);
+        const float* pixel_weight = nullptr,
+        const float* confidence = nullptr);
 
 } // namespace lfs::training::kernels

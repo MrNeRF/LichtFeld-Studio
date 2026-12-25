@@ -27,6 +27,7 @@
 #include "viewport_interaction_context.hpp"
 #include "viewport_overlay_service.hpp"
 #include "viewport_reference_state.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -44,6 +45,12 @@ namespace lfs::vis {
         glm::ivec2 size{0, 0};
 
         [[nodiscard]] bool valid() const { return size.x > 0 && size.y > 0; }
+    };
+    // The range and projection a linear view depth image was drawn with; parallel depth is signed.
+    struct ViewportDepthProjection {
+        float near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+        float far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+        bool orthographic = false;
     };
     struct GTPresentedView {
         GTRenderCamera camera;
@@ -67,15 +74,18 @@ namespace lfs::vis {
         // Linear view depth and environment background matching
         // vulkan_viewport_image_ (tensor compositor).
         std::shared_ptr<const lfs::core::Tensor> viewport_depth_image_;
+        ViewportDepthProjection viewport_depth_projection_;
         ViewportEnvironment viewport_environment_;
         ViewportMeshPassDesc viewport_meshes_;
         ViewportSplitView split_view_;
         std::uint64_t vulkan_viewport_image_generation_ = 0;
         std::string last_logged_vksplat_render_error_;
+        std::uint64_t last_vksplat_isolation_revision_ = 0;
         // The last full VkSplat render classified object outline membership.
         bool last_vksplat_object_outline_ = false;
         StaleFrameGuard vksplat_stale_frame_guard_;
         DirtyMask parked_arena_retry_ = 0;
+        bool last_trainer_actively_running_ = false;
         // Over-budget navigation: render when the camera has rested.
         bool camera_settle_pending_ = false;
         glm::mat3 last_navigation_rotation_{1.0f};
@@ -145,6 +155,11 @@ namespace lfs::vis {
         FramebufferViewportRect framebuffer_viewport_rect_;
         ViewportArtifactService viewport_artifact_service_;
         SplitViewService split_view_service_;
+        std::optional<IndependentSplitOverrides> independent_panel_overrides_;
+        // On-screen height and per-panel scale overrides at the last live frame. A zero
+        // override means that the panel follows the view's ortho_scale.
+        std::atomic<int> live_ortho_reference_height_{0};
+        std::array<std::atomic<float>, 2> live_ortho_scale_overrides_{{0.0f, 0.0f}};
         ViewportFrameLifecycleService frame_lifecycle_service_;
         int depth_window_preview_count_ = 0;
         std::optional<DepthWindowState> depth_window_drag_backup_;

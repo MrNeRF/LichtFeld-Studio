@@ -38,6 +38,8 @@ namespace lfs::core::internal {
         uint64_t wait_external(std::span<const StorageRef> storage, VkSemaphore semaphore,
                                uint64_t value, std::shared_ptr<void> keep_alive);
         LFS_CORE_API uint64_t flush_current();
+        // Submits everything recorded up to `value`.
+        void flush_through(uint64_t value);
         [[nodiscard]] uint64_t current_queue();
         LFS_CORE_API uint64_t flush_all();
         LFS_CORE_API void wait_all();
@@ -87,7 +89,7 @@ namespace lfs::core::internal {
         static void stamp(StorageRef storage, uint64_t recorder_id, uint64_t value);
 
         VulkanContext& context_;
-        // Lock order: VulkanMemory::staging_mutex_, mutex_, then
+        // Lock order: VulkanMemory's staging mutexes, mutex_, then
         // VulkanMemory::allocations_mutex_. Allocator paths must release the
         // allocation lock before entering this registry.
         mutable std::mutex mutex_;

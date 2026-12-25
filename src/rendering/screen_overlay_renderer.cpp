@@ -19,20 +19,22 @@ namespace lfs::rendering {
             const int seg = static_cast<int>(std::round(r * 0.75f)) + 8;
             return std::clamp(seg, kMinCircleSegments, kMaxCircleSegments);
         }
-
-        TextMeasureFn& textMeasureFn() {
-            static TextMeasureFn fn;
-            return fn;
-        }
     } // namespace
 
     void ScreenOverlayRenderer::setTextMeasureFn(TextMeasureFn fn) {
-        textMeasureFn() = std::move(fn);
+        text_measure_ = std::move(fn);
+    }
+
+    std::optional<SurfaceHoverOverlay> ScreenOverlayRenderer::consumeSurfaceHover() {
+        auto hover = surface_hover_;
+        surface_hover_.reset();
+        return hover;
     }
 
     void ScreenOverlayRenderer::beginFrame() {
         frame_active_ = true;
         commands_.clear();
+        surface_hover_.reset();
         clip_stack_.clear();
     }
 
@@ -215,8 +217,8 @@ namespace lfs::rendering {
     }
 
     glm::vec2 ScreenOverlayRenderer::measureText(const std::string_view text, const float size_px) const {
-        if (const auto& fn = textMeasureFn(); fn) {
-            return fn(text, size_px);
+        if (text_measure_) {
+            return text_measure_(text, size_px);
         }
         if (text.empty() || size_px <= 0.0f)
             return {0.0f, 0.0f};

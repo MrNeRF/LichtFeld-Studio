@@ -17,9 +17,16 @@
 #include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <unordered_map>
 
 namespace lfs::core {
     namespace {
+
+        // Protected by PinnedMemoryAllocator::mutex_. Tracks how many live
+        // allocated_blocks_ currently reference each non-null stream in their
+        // extra_streams vector so release_stream() is O(1) when a stream has
+        // no recorded pinned-block uses.
+        std::unordered_map<cudaStream_t, size_t> g_extra_stream_refs;
 
         constexpr size_t MIB = 1024ULL * 1024ULL;
         constexpr size_t DEFAULT_CACHE_LIMIT = 1024ULL * MIB;
@@ -487,10 +494,22 @@ namespace lfs::core {
 
             allocation = std::move(it->second);
             allocated_blocks_.erase(it);
+            for (const cudaStream_t extra : allocation.extra_streams) {
+                if (const auto ref_it = g_extra_stream_refs.find(extra); ref_it != g_extra_stream_refs.end()) {
+                    if (ref_it->second <= 1) {
+                        g_extra_stream_refs.erase(ref_it);
+                    } else {
+                        --ref_it->second;
+                    }
+                }
+            }
             stats_.allocated_bytes -= allocation.size;
             ++stats_.num_deallocs;
             publish_stats_locked();
 
+            if (allocation.quarantined) {
+                return;
+            }
             // Retired streams were drained in release_stream() and may already
             // be destroyed handles: recording on them is driver-side UAF. The
             // registry is shared, so a recycled handle that re-entered the API
@@ -572,6 +591,9 @@ namespace lfs::core {
         auto& streams = it->second.extra_streams;
         if (std::find(streams.begin(), streams.end(), stream) == streams.end()) {
             streams.push_back(stream);
+            if (stream != nullptr) {
+                ++g_extra_stream_refs[stream];
+            }
         }
     }
 
@@ -584,10 +606,20 @@ namespace lfs::core {
         return it != allocated_blocks_.end() && it->second.backend == Backend::CudaHost;
     }
 
+    size_t PinnedMemoryAllocator::allocation_charged_bytes(const void* ptr) const {
+        if (!ptr) {
+            return 0;
+        }
+        std::lock_guard lock(mutex_);
+        const auto it = allocated_blocks_.find(const_cast<void*>(ptr));
+        return it == allocated_blocks_.end() ? 0 : it->second.size;
+    }
+
     void PinnedMemoryAllocator::release_stream(const cudaStream_t stream) {
         if (!stream) {
             return;
         }
+        bool drained = true;
 #if LFS_HAS_CUDA
         // Best-effort drain. Even when the sync fails the caller is about to
         // destroy the handle, so the sever below must happen unconditionally —
@@ -595,6 +627,7 @@ namespace lfs::core {
         // use-after-free (GUI train-end SIGSEGV).
         const cudaError_t status = cudaStreamSynchronize(stream);
         if (status != cudaSuccess) {
+            drained = false;
             if (!is_cuda_shutdown(status)) {
                 ensure_cuda_success(status, "cudaStreamSynchronize(pinned release_stream)",
                                     std::format("stream={}", static_cast<void*>(stream)),
@@ -606,8 +639,13 @@ namespace lfs::core {
 #endif
 
         std::lock_guard lock(mutex_);
-        for (auto& [ptr, info] : allocated_blocks_) {
-            std::erase(info.extra_streams, stream);
+        if (const auto ref_it = g_extra_stream_refs.find(stream); ref_it != g_extra_stream_refs.end()) {
+            for (auto& [ptr, info] : allocated_blocks_) {
+                if (std::erase(info.extra_streams, stream) > 0 && !drained) {
+                    info.quarantined = true;
+                }
+            }
+            g_extra_stream_refs.erase(ref_it);
         }
 #if LFS_HAS_CUDA
         retire_stream(stream);
@@ -643,6 +681,11 @@ namespace lfs::core {
     }
 
     void PinnedMemoryAllocator::empty_cache() {
+#if LFS_HAS_CUDA
+        // A lost device can never report the cached blocks' events as complete.
+        if (cuda_device_lost())
+            return;
+#endif
         empty_cache_impl(true);
     }
 

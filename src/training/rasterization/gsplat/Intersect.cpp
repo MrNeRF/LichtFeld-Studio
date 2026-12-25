@@ -6,12 +6,15 @@
 #include "Common.h"
 #include "IntersectionCount.h"
 #include "Ops.h"
+#include "core/crash_handler.hpp"
 #include "core/cuda/vmm_device_buffer.hpp"
 #include "core/environment.hpp"
 #include "core/error.hpp"
+#include "core/tensor/backend/cuda/runtime/stream_lifetime.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +29,10 @@ namespace gsplat_lfs {
 
     namespace {
         struct IntersectBufferCache {
+            explicit IntersectBufferCache(Workspace& owner) : workspace(owner) {}
+            IntersectBufferCache(const IntersectBufferCache&) = delete;
+            IntersectBufferCache& operator=(const IntersectBufferCache&) = delete;
+
             struct RollingPeak {
                 static constexpr size_t kBucketCalls = 256;
                 static constexpr size_t kBucketCount = 2;
@@ -57,44 +64,78 @@ namespace gsplat_lfs {
 
             static constexpr size_t kTrimWindowCalls = 512;
             static constexpr size_t kTrimHysteresisBytes = 64u * 1024u * 1024u;
+            static constexpr size_t kMemInfoRefreshPeriod = 64u;
 
+            Workspace& workspace; // owner, for the CUB storage these queries size
             lfs::core::VmmDeviceBuffer cum_tiles;
-            // Separate regions keep both addresses stable as the count grows.
+            // Separate 32-bit key/value VMM regions keep addresses stable as counts grow
+            // while halving key storage from 8 B/pair to 4 B/pair (-8 B/pair double-buffered).
             std::optional<lfs::core::VmmDeviceBuffer> isect_ids_storage;
             std::optional<lfs::core::VmmDeviceBuffer> isect_values_storage;
             std::optional<lfs::core::VmmDeviceBuffer> sort_ids_storage;
             std::optional<lfs::core::VmmDeviceBuffer> sort_values_storage;
-            size_t cum_tiles_capacity = 0;
+            size_t cum_tiles_capacity_bytes = 0;
             size_t isect_capacity = 0;
             size_t sort_capacity = 0;
             size_t pair_budget = 0;
+            size_t cached_free_budget = 0;
+            size_t calls_since_mem_info = kMemInfoRefreshPeriod;
             cudaEvent_t sort_reuse_event = nullptr;
             bool sort_reuse_event_recorded = false;
-            int64_t* h_n_isects_pinned = nullptr;
-            bool h_n_isects_is_pinned = false;
+            cudaEvent_t consumer_done_event = nullptr;
+            bool consumer_done_event_recorded = false;
+            IntersectBlockCounts* h_counts_pinned = nullptr;
+            bool h_counts_is_pinned = false;
             cudaEvent_t n_isects_ready_event = nullptr;
-            size_t cub_sort_ws_bytes = 0;
-            int64_t cub_sort_n = 0;
-            uint32_t cub_sort_end_bit = 0;
+            bool n_isects_ready_event_recorded = false;
+            size_t cub_depth_ws_bytes = 0;
+            int64_t cub_depth_n = 0;
+            uint32_t cub_depth_end_bit = 0;
+            size_t cub_tile_u16_ws_bytes = 0;
+            int64_t cub_tile_u16_n = 0;
+            uint32_t cub_tile_u16_end_bit = 0;
+            size_t cub_tile_u32_ws_bytes = 0;
+            int64_t cub_tile_u32_n = 0;
+            uint32_t cub_tile_u32_end_bit = 0;
             RollingPeak cum_tiles_peak;
             RollingPeak isect_peak;
             size_t call_count = 0;
+            uint64_t growth_generation = 0;
             bool trim_used_in_window = false;
+            bool scratch_quarantined = false;
+            bool cub_trim_pending = false;
             cudaStream_t bound_stream = nullptr;
             bool has_bound_stream = false;
+            cudaStream_t consumer_stream = nullptr;
+            bool has_consumer_stream = false;
 
-            IntersectBufferCache() {
+            void reset_cub_queries() noexcept {
+                cub_depth_ws_bytes = 0;
+                cub_depth_n = 0;
+                cub_depth_end_bit = 0;
+                cub_tile_u16_ws_bytes = 0;
+                cub_tile_u16_n = 0;
+                cub_tile_u16_end_bit = 0;
+                cub_tile_u32_ws_bytes = 0;
+                cub_tile_u32_n = 0;
+                cub_tile_u32_end_bit = 0;
+            }
+
+            void ensure_count_readback() {
+                if (h_counts_pinned) {
+                    return;
+                }
 #if CUDART_VERSION >= 11020
                 void* ptr = nullptr;
-                if (cudaMallocHost(&ptr, sizeof(int64_t)) == cudaSuccess) {
-                    h_n_isects_pinned = static_cast<int64_t*>(ptr);
-                    h_n_isects_is_pinned = true;
-                    *h_n_isects_pinned = 0;
+                if (cudaMallocHost(&ptr, sizeof(IntersectBlockCounts)) == cudaSuccess) {
+                    h_counts_pinned = static_cast<IntersectBlockCounts*>(ptr);
+                    h_counts_is_pinned = true;
+                    *h_counts_pinned = IntersectBlockCounts{0, 0u, 0u};
                 }
 #endif
-                if (!h_n_isects_pinned) {
-                    h_n_isects_pinned = new int64_t(0);
-                    h_n_isects_is_pinned = false;
+                if (!h_counts_pinned) {
+                    h_counts_pinned = new IntersectBlockCounts{0, 0u, 0u};
+                    h_counts_is_pinned = false;
                 }
                 if (cudaEventCreateWithFlags(&n_isects_ready_event, cudaEventDisableTiming) !=
                     cudaSuccess) {
@@ -133,10 +174,9 @@ namespace gsplat_lfs {
             }
 
             size_t pair_reservation_bytes(const size_t element_bytes) const {
-                constexpr size_t kMaxIntersectionCount =
+                constexpr size_t kMaxCount =
                     static_cast<size_t>(std::numeric_limits<int32_t>::max());
-                constexpr size_t kPairBytes =
-                    kMaxIntersectionCount * (sizeof(int64_t) + sizeof(int32_t));
+                constexpr size_t kPairBytes = kMaxCount * kIntersectionPairBytes;
 
                 size_t free_bytes = 0;
                 size_t total_bytes = 0;
@@ -144,13 +184,39 @@ namespace gsplat_lfs {
                                    "gsplat VMM intersection reservation sizing");
                 (void)free_bytes;
                 const size_t granularity = granularity_bytes();
-                const size_t pair_budget = std::max(
+                const size_t reservation_budget = std::max(
                     granularity, (std::min(total_bytes, kPairBytes) / granularity) * granularity);
-                const size_t element_budget = pair_budget / (sizeof(int64_t) + sizeof(int32_t));
+                const size_t element_budget = reservation_budget / kIntersectionPairBytes;
                 return std::max(
                     granularity,
                     ((element_budget * element_bytes + granularity - 1) / granularity) *
                         granularity);
+            }
+
+            void refresh_pair_budget(const bool force_mem_info) {
+                if (force_mem_info || cached_free_budget == 0 ||
+                    calls_since_mem_info >= kMemInfoRefreshPeriod) {
+                    size_t free_bytes = 0;
+                    size_t total_bytes = 0;
+                    LFS_CUDA_CHECK_MSG(cudaMemGetInfo(&free_bytes, &total_bytes),
+                                       "gsplat pair budget");
+                    (void)total_bytes;
+                    // 16 bytes/pair for the two 32-bit key/value sets; keep conservative
+                    // headroom for CUB, forward/backward tensors and the optimizer.
+                    cached_free_budget = std::max<size_t>(
+                        1, std::min<size_t>(INT32_MAX,
+                                            (free_bytes + pair_committed_bytes()) / 64));
+                    calls_since_mem_info = 0;
+                } else {
+                    ++calls_since_mem_info;
+                }
+                pair_budget = cached_free_budget;
+                if (const auto value = lfs::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
+                    const auto requested = lfs::core::environment::unsigned_integer<size_t>(*value);
+                    if (requested && *requested > 0) {
+                        pair_budget = std::min(pair_budget, *requested);
+                    }
+                }
             }
 
             static lfs::core::VmmDeviceBuffer create_vmm_buffer(
@@ -184,20 +250,171 @@ namespace gsplat_lfs {
                        buffer.committed_bytes() - required_bytes >= kTrimHysteresisBytes;
             }
 
-            void update_capacities() {
-                cum_tiles_capacity = cum_tiles
-                                         ? cum_tiles.committed_bytes() / sizeof(int64_t)
-                                         : 0;
-                isect_capacity = isect_ids_storage && isect_values_storage
+            static void destroy_cuda_event(cudaEvent_t& event, const char* label) noexcept {
+                cudaEvent_t handle = std::exchange(event, nullptr);
+                if (!handle || lfs::core::gpu_process_teardown_started()) {
+                    return;
+                }
+                const cudaError_t status = cudaEventDestroy(handle);
+                if (status != cudaSuccess && status != cudaErrorCudartUnloading) {
+                    lfs::core::ensure_cuda_success(
+                        status, label, {},
+                        LFS_SOURCE_SITE_CURRENT(),
+                        lfs::core::CudaFailureDisposition::LogOnlyNoLatch);
+                }
+            }
+
+            void drain_consumers_for_mutation(const cudaStream_t extra_stream,
+                                              const char* context) {
+                try {
+                    if (sort_reuse_event && sort_reuse_event_recorded) {
+                        LFS_CUDA_CHECK_MSG(cudaEventSynchronize(sort_reuse_event),
+                                           "gsplat scratch sort wait ({})", context);
+                    }
+                    if (n_isects_ready_event && n_isects_ready_event_recorded) {
+                        LFS_CUDA_CHECK_MSG(cudaEventSynchronize(n_isects_ready_event),
+                                           "gsplat scratch count wait ({})", context);
+                    }
+                    if (consumer_done_event && consumer_done_event_recorded) {
+                        LFS_CUDA_CHECK_MSG(cudaEventSynchronize(consumer_done_event),
+                                           "gsplat scratch consumer wait ({})", context);
+                    }
+                    bool need_device_sync = scratch_quarantined;
+                    if (has_bound_stream) {
+                        if (lfs::core::is_stream_retired(bound_stream)) {
+                            need_device_sync = true;
+                        } else {
+                            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(bound_stream),
+                                               "gsplat scratch bound-stream wait ({})", context);
+                        }
+                    }
+                    if (has_consumer_stream &&
+                        (!has_bound_stream || consumer_stream != bound_stream)) {
+                        if (lfs::core::is_stream_retired(consumer_stream)) {
+                            need_device_sync = true;
+                        } else {
+                            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(consumer_stream),
+                                               "gsplat scratch consumer-stream wait ({})", context);
+                        }
+                    }
+                    if (extra_stream &&
+                        (!has_bound_stream || extra_stream != bound_stream) &&
+                        (!has_consumer_stream || extra_stream != consumer_stream)) {
+                        if (lfs::core::is_stream_retired(extra_stream)) {
+                            need_device_sync = true;
+                        } else {
+                            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(extra_stream),
+                                               "gsplat scratch stream wait ({})", context);
+                        }
+                    }
+                    if (need_device_sync) {
+                        LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
+                                           "gsplat scratch device drain ({})", context);
+                    }
+                    has_consumer_stream = false;
+                    consumer_stream = nullptr;
+                    consumer_done_event_recorded = false;
+                    scratch_quarantined = false;
+                } catch (...) {
+                    scratch_quarantined = true;
+                    throw;
+                }
+            }
+
+            void record_consumer_use(const cudaStream_t stream) noexcept {
+                if (lfs::core::gpu_process_teardown_started()) {
+                    return;
+                }
+                if (!consumer_done_event) {
+                    if (cudaEventCreateWithFlags(&consumer_done_event, cudaEventDisableTiming) !=
+                        cudaSuccess) {
+                        consumer_done_event = nullptr;
+                        consumer_done_event_recorded = false;
+                        consumer_stream = stream;
+                        has_consumer_stream = true;
+                        scratch_quarantined = true;
+                        return;
+                    }
+                }
+                if (consumer_done_event_recorded && has_consumer_stream &&
+                    consumer_stream != stream) {
+                    if (cudaStreamWaitEvent(stream, consumer_done_event, 0) != cudaSuccess) {
+                        consumer_done_event_recorded = false;
+                        scratch_quarantined = true;
+                        return;
+                    }
+                }
+                consumer_stream = stream;
+                has_consumer_stream = true;
+                if (cudaEventRecord(consumer_done_event, stream) == cudaSuccess) {
+                    consumer_done_event_recorded = true;
+                } else {
+                    consumer_done_event_recorded = false;
+                    scratch_quarantined = true;
+                }
+            }
+
+            struct CapacitySyncGuard {
+                IntersectBufferCache* self = nullptr;
+                bool reset_cub = false;
+                ~CapacitySyncGuard() {
+                    if (self) {
+                        self->update_capacities();
+                        if (reset_cub) {
+                            self->reset_cub_queries();
+                        }
+                    }
+                }
+            };
+
+            static void safe_decommit_optional(std::optional<lfs::core::VmmDeviceBuffer>& storage,
+                                               const size_t target_bytes,
+                                               const bool enforce_ceiling = false) {
+                if (!storage || !(*storage) || storage->committed_bytes() <= target_bytes) {
+                    return;
+                }
+                try {
+                    decommit_vmm_buffer(*storage, target_bytes);
+                    if (enforce_ceiling && storage->committed_bytes() > target_bytes) {
+                        decommit_vmm_buffer(*storage, 0u);
+                    }
+                } catch (...) {
+                    storage.reset();
+                    throw;
+                }
+            }
+
+            static void safe_decommit_buffer(lfs::core::VmmDeviceBuffer& buffer,
+                                             const size_t target_bytes,
+                                             const bool enforce_ceiling = false) {
+                if (!buffer || buffer.committed_bytes() <= target_bytes) {
+                    return;
+                }
+                try {
+                    decommit_vmm_buffer(buffer, target_bytes);
+                    if (enforce_ceiling && buffer.committed_bytes() > target_bytes) {
+                        decommit_vmm_buffer(buffer, 0u);
+                    }
+                } catch (...) {
+                    buffer.release();
+                    throw;
+                }
+            }
+
+            void update_capacities() noexcept {
+                cum_tiles_capacity_bytes = cum_tiles ? cum_tiles.committed_bytes() : 0u;
+                isect_capacity = isect_ids_storage && isect_values_storage &&
+                                         *isect_ids_storage && *isect_values_storage
                                      ? std::min(
-                                           isect_ids_storage->committed_bytes() / sizeof(int64_t),
+                                           isect_ids_storage->committed_bytes() / sizeof(uint32_t),
                                            isect_values_storage->committed_bytes() / sizeof(int32_t))
-                                     : 0;
-                sort_capacity = sort_ids_storage && sort_values_storage
+                                     : 0u;
+                sort_capacity = sort_ids_storage && sort_values_storage &&
+                                        *sort_ids_storage && *sort_values_storage
                                     ? std::min(
-                                          sort_ids_storage->committed_bytes() / sizeof(int64_t),
+                                          sort_ids_storage->committed_bytes() / sizeof(uint32_t),
                                           sort_values_storage->committed_bytes() / sizeof(int32_t))
-                                    : 0;
+                                    : 0u;
             }
 
             void trim_to_recent_peak() {
@@ -210,7 +427,7 @@ namespace gsplat_lfs {
                                                             "gsplat cumulative tile trim")
                                             : 0;
                 const size_t isect_need = isect_peak.has_samples()
-                                              ? checked_bytes(isect_peak.peak(), sizeof(int64_t),
+                                              ? checked_bytes(isect_peak.peak(), sizeof(uint32_t),
                                                               "gsplat intersection trim")
                                               : 0;
                 const size_t value_need = isect_peak.has_samples()
@@ -229,55 +446,135 @@ namespace gsplat_lfs {
                     return;
                 }
 
-                if (sort_reuse_event && sort_reuse_event_recorded) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventSynchronize(sort_reuse_event),
-                        "gsplat sort-cache trim event wait");
-                }
-                if (n_isects_ready_event) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaEventSynchronize(n_isects_ready_event),
-                        "gsplat intersection-count trim event wait");
-                }
-                LFS_CUDA_CHECK_MSG(
-                    cudaStreamSynchronize(bound_stream),
-                    "gsplat intersection-cache trim stream wait");
+                drain_consumers_for_mutation(nullptr, "gsplat intersection-cache trim wait");
 
-                if (cum_tiles) {
-                    decommit_vmm_buffer(cum_tiles, cum_need);
-                }
-                if (isect_ids_storage) {
-                    decommit_vmm_buffer(*isect_ids_storage, isect_need);
-                }
-                if (isect_values_storage) {
-                    decommit_vmm_buffer(*isect_values_storage, value_need);
-                }
-                if (sort_ids_storage) {
-                    decommit_vmm_buffer(*sort_ids_storage, isect_need);
-                }
-                if (sort_values_storage) {
-                    decommit_vmm_buffer(*sort_values_storage, value_need);
-                }
-                update_capacities();
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
+                CapacitySyncGuard guard{this, /*reset_cub=*/true};
+                safe_decommit_buffer(cum_tiles, cum_need);
+                safe_decommit_optional(isect_ids_storage, isect_need);
+                safe_decommit_optional(isect_values_storage, value_need);
+                safe_decommit_optional(sort_ids_storage, isect_need);
+                safe_decommit_optional(sort_values_storage, value_need);
+                calls_since_mem_info = kMemInfoRefreshPeriod;
                 trim_used_in_window = true;
             }
 
             void begin_call(const size_t n_elements, cudaStream_t stream) {
+                ensure_count_readback();
                 ++call_count;
                 if (call_count > 1 && (call_count - 1) % kTrimWindowCalls == 0) {
                     trim_used_in_window = false;
                 }
                 cum_tiles_peak.observe(n_elements);
-                if (has_bound_stream && bound_stream != stream) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaStreamSynchronize(bound_stream),
-                        "gsplat intersection-cache stream handoff");
+                const bool consumer_differs = has_consumer_stream && consumer_stream != stream;
+                if (scratch_quarantined ||
+                    (has_bound_stream && bound_stream != stream) ||
+                    consumer_differs) {
+                    drain_consumers_for_mutation(nullptr, "gsplat intersection-cache stream handoff");
                 }
                 trim_to_recent_peak();
                 bound_stream = stream;
                 has_bound_stream = true;
+            }
+
+            [[nodiscard]] IntersectScratchSnapshot snapshot() const noexcept {
+                return IntersectScratchSnapshot{
+                    .cum_tiles_bytes = cum_tiles ? cum_tiles.committed_bytes() : 0u,
+                    .isect_ids_bytes = isect_ids_storage ? isect_ids_storage->committed_bytes() : 0u,
+                    .isect_values_bytes = isect_values_storage ? isect_values_storage->committed_bytes() : 0u,
+                    .sort_ids_bytes = sort_ids_storage ? sort_ids_storage->committed_bytes() : 0u,
+                    .sort_values_bytes = sort_values_storage ? sort_values_storage->committed_bytes() : 0u,
+                    .cub_workspace_bytes = workspace.cub.capacity_bytes,
+                    .growth_generation = growth_generation + workspace.cub.growth_generation,
+                };
+            }
+
+            bool rollback(const IntersectScratchSnapshot& target, const cudaStream_t stream) {
+                const auto before = snapshot();
+                const bool vmm_grew =
+                    (cum_tiles && cum_tiles.committed_bytes() > target.cum_tiles_bytes) ||
+                    (isect_ids_storage && isect_ids_storage->committed_bytes() > target.isect_ids_bytes) ||
+                    (isect_values_storage && isect_values_storage->committed_bytes() > target.isect_values_bytes) ||
+                    (sort_ids_storage && sort_ids_storage->committed_bytes() > target.sort_ids_bytes) ||
+                    (sort_values_storage && sort_values_storage->committed_bytes() > target.sort_values_bytes);
+                const bool cub_grew = workspace.cub.capacity_bytes > target.cub_workspace_bytes;
+                if (!vmm_grew && !cub_grew && !cub_trim_pending) {
+                    return false;
+                }
+
+                drain_consumers_for_mutation(stream, "gsplat scratch rollback wait");
+
+                if (cub_grew) {
+                    cub_trim_pending = true;
+                }
+                if (vmm_grew) {
+                    CapacitySyncGuard guard{this, /*reset_cub=*/true};
+                    safe_decommit_buffer(cum_tiles, target.cum_tiles_bytes, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(isect_ids_storage, target.isect_ids_bytes, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(isect_values_storage, target.isect_values_bytes, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(sort_ids_storage, target.sort_ids_bytes, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(sort_values_storage, target.sort_values_bytes, /*enforce_ceiling=*/true);
+                }
+                if (cub_grew || cub_trim_pending) {
+                    if (workspace.cub.release()) {
+                        cub_trim_pending = false;
+                    }
+                    reset_cub_queries();
+                }
+                calls_since_mem_info = kMemInfoRefreshPeriod;
+                const auto after = snapshot();
+                return after.cum_tiles_bytes < before.cum_tiles_bytes ||
+                       after.isect_ids_bytes < before.isect_ids_bytes ||
+                       after.isect_values_bytes < before.isect_values_bytes ||
+                       after.sort_ids_bytes < before.sort_ids_bytes ||
+                       after.sort_values_bytes < before.sort_values_bytes ||
+                       after.cub_workspace_bytes < before.cub_workspace_bytes;
+            }
+
+            bool trim_to_pairs(const size_t target_pairs, const cudaStream_t stream) {
+                const auto before = snapshot();
+                const size_t gran = granularity_bytes();
+                auto align_up_gran = [gran](const size_t bytes) {
+                    if (bytes == 0u) {
+                        return size_t{0};
+                    }
+                    const size_t rem = bytes % gran;
+                    return rem == 0u ? bytes : (bytes + (gran - rem));
+                };
+                const size_t id_target = align_up_gran(
+                    checked_bytes(target_pairs, sizeof(uint32_t), "gsplat trim pair ids"));
+                const size_t val_target = align_up_gran(
+                    checked_bytes(target_pairs, sizeof(int32_t), "gsplat trim pair values"));
+
+                const bool should_trim =
+                    (isect_ids_storage && isect_ids_storage->committed_bytes() > id_target) ||
+                    (isect_values_storage && isect_values_storage->committed_bytes() > val_target) ||
+                    (sort_ids_storage && sort_ids_storage->committed_bytes() > id_target) ||
+                    (sort_values_storage && sort_values_storage->committed_bytes() > val_target);
+                if (!should_trim && !cub_trim_pending) {
+                    return false;
+                }
+
+                drain_consumers_for_mutation(stream, "gsplat scratch pair-trim wait");
+
+                cub_trim_pending = true;
+                if (should_trim) {
+                    CapacitySyncGuard guard{this, /*reset_cub=*/true};
+                    safe_decommit_optional(isect_ids_storage, id_target, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(isect_values_storage, val_target, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(sort_ids_storage, id_target, /*enforce_ceiling=*/true);
+                    safe_decommit_optional(sort_values_storage, val_target, /*enforce_ceiling=*/true);
+                }
+                if (workspace.cub.release()) {
+                    cub_trim_pending = false;
+                }
+                reset_cub_queries();
+                calls_since_mem_info = kMemInfoRefreshPeriod;
+                const auto after = snapshot();
+                return after.isect_ids_bytes < before.isect_ids_bytes ||
+                       after.isect_values_bytes < before.isect_values_bytes ||
+                       after.sort_ids_bytes < before.sort_ids_bytes ||
+                       after.sort_values_bytes < before.sort_values_bytes ||
+                       after.cub_workspace_bytes < before.cub_workspace_bytes;
             }
 
             void finish_call(const int64_t n_isects) {
@@ -286,72 +583,123 @@ namespace gsplat_lfs {
                 }
             }
 
-            int64_t* isect_ids() const {
-                return isect_ids_storage ? isect_ids_storage->as<int64_t>() : nullptr;
+            [[nodiscard]] DeadSortScratch dead_sort_scratch(
+                const int32_t* const live_flatten_ids) const noexcept {
+                DeadSortScratch out{};
+                auto push = [&](const lfs::core::VmmDeviceBuffer& buf) {
+                    if (!buf || buf.committed_bytes() == 0u || out.count >= out.regions.size()) {
+                        return;
+                    }
+                    out.regions[out.count++] = DeadSortScratchRegion{
+                        .data = buf.as<char>(),
+                        .bytes = buf.committed_bytes(),
+                    };
+                    out.total_bytes += buf.committed_bytes();
+                };
+                if (isect_ids_storage) {
+                    push(*isect_ids_storage);
+                }
+                if (sort_ids_storage) {
+                    push(*sort_ids_storage);
+                }
+                if (isect_values_storage &&
+                    isect_values_storage->as<int32_t>() != live_flatten_ids) {
+                    push(*isect_values_storage);
+                }
+                if (sort_values_storage &&
+                    sort_values_storage->as<int32_t>() != live_flatten_ids) {
+                    push(*sort_values_storage);
+                }
+                if (cum_tiles && out.count < out.regions.size()) {
+                    push(cum_tiles);
+                }
+                // Sort largest contiguous region first so single-buffer consumers
+                // (e.g. thin_structure_workspace) hit the biggest region first.
+                for (size_t i = 1; i < out.count; ++i) {
+                    const DeadSortScratchRegion key = out.regions[i];
+                    size_t j = i;
+                    while (j > 0 && out.regions[j - 1].bytes < key.bytes) {
+                        out.regions[j] = out.regions[j - 1];
+                        --j;
+                    }
+                    out.regions[j] = key;
+                }
+                return out;
+            }
+
+            uint32_t* isect_keys_u32() const {
+                return isect_ids_storage ? isect_ids_storage->as<uint32_t>() : nullptr;
             }
 
             int32_t* flatten_ids() const {
                 return isect_values_storage ? isect_values_storage->as<int32_t>() : nullptr;
             }
 
-            int64_t* sorted_isect_ids() const {
-                return sort_ids_storage ? sort_ids_storage->as<int64_t>() : nullptr;
+            uint32_t* sorted_keys_u32() const {
+                return sort_ids_storage ? sort_ids_storage->as<uint32_t>() : nullptr;
             }
 
             int32_t* sorted_flatten_ids() const {
                 return sort_values_storage ? sort_values_storage->as<int32_t>() : nullptr;
             }
 
-            void ensure_cum_tiles(size_t n_elements) {
-                if (n_elements <= cum_tiles_capacity && cum_tiles) {
-                    return;
-                }
-                if (n_elements > cum_tiles_capacity) {
-                    if (!cum_tiles) {
-                        cum_tiles = create_vmm_buffer(
-                            pair_reservation_bytes(sizeof(int64_t)),
-                            "rasterizer.gsplat.cumulative_tiles");
+            void commit_vmm_buffer_tracked(lfs::core::VmmDeviceBuffer& buffer,
+                                           const size_t bytes) {
+                const size_t before = buffer ? buffer.committed_bytes() : 0u;
+                struct GrowthTrackGuard {
+                    const lfs::core::VmmDeviceBuffer& buf;
+                    size_t before_bytes;
+                    uint64_t& gen;
+                    ~GrowthTrackGuard() {
+                        if (buf && buf.committed_bytes() > before_bytes) {
+                            ++gen;
+                        }
                     }
-                    commit_vmm_buffer(
-                        cum_tiles,
-                        checked_bytes(n_elements, sizeof(int64_t),
-                                      "gsplat cumulative tiles"));
-                    cum_tiles_capacity = cum_tiles.committed_bytes() / sizeof(int64_t);
-                }
+                } guard{buffer, before, growth_generation};
+                commit_vmm_buffer(buffer, bytes);
             }
 
-            void ensure_isect_buffers(size_t n_isects) {
-                if (n_isects == 0) {
+            void ensure_cum_tiles(const size_t n_elements, const size_t n_blocks) {
+                const size_t need_bytes = std::max(
+                    checked_bytes(n_elements, sizeof(int64_t), "gsplat cumulative tiles"),
+                    checked_bytes(n_blocks, sizeof(IntersectBlockCounts), "gsplat block counts"));
+                if (need_bytes <= cum_tiles_capacity_bytes && cum_tiles) {
                     return;
                 }
-                if (n_isects <= isect_capacity) {
+                CapacitySyncGuard guard{this, /*reset_cub=*/false};
+                if (!cum_tiles) {
+                    cum_tiles = create_vmm_buffer(
+                        pair_reservation_bytes(sizeof(int64_t)),
+                        "rasterizer.gsplat.cumulative_tiles");
+                }
+                commit_vmm_buffer_tracked(cum_tiles, need_bytes);
+            }
+
+            void ensure_isect_buffers(const size_t n_isects) {
+                if (n_isects == 0 || n_isects <= isect_capacity) {
                     return;
                 }
+                CapacitySyncGuard guard{this, /*reset_cub=*/true};
                 if (!isect_ids_storage) {
                     isect_ids_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int64_t)),
+                        pair_reservation_bytes(sizeof(uint32_t)),
                         "rasterizer.gsplat.intersection_ids");
                 }
+                commit_vmm_buffer_tracked(
+                    *isect_ids_storage,
+                    checked_bytes(n_isects, sizeof(uint32_t), "gsplat intersection ids"));
                 if (!isect_values_storage) {
                     isect_values_storage = create_vmm_buffer(
                         pair_reservation_bytes(sizeof(int32_t)),
                         "rasterizer.gsplat.intersection_flatten_ids");
                 }
-                commit_vmm_buffer(
-                    *isect_ids_storage,
-                    checked_bytes(n_isects, sizeof(int64_t), "gsplat intersection ids"));
-                commit_vmm_buffer(
+                commit_vmm_buffer_tracked(
                     *isect_values_storage,
                     checked_bytes(n_isects, sizeof(int32_t),
                                   "gsplat intersection flatten ids"));
-                isect_capacity = std::min(
-                    isect_ids_storage->committed_bytes() / sizeof(int64_t),
-                    isect_values_storage->committed_bytes() / sizeof(int32_t));
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
             }
 
-            void ensure_sort_buffers(size_t n_isects, cudaStream_t stream) {
+            void ensure_sort_buffers(const size_t n_isects, cudaStream_t stream) {
                 if (!sort_reuse_event) {
                     LFS_CUDA_CHECK_MSG(
                         cudaEventCreateWithFlags(&sort_reuse_event, cudaEventDisableTiming),
@@ -363,29 +711,25 @@ namespace gsplat_lfs {
                         "gsplat sort-cache stream handoff");
                 }
                 if (n_isects > sort_capacity) {
+                    CapacitySyncGuard guard{this, /*reset_cub=*/true};
                     if (!sort_ids_storage) {
                         sort_ids_storage = create_vmm_buffer(
-                            pair_reservation_bytes(sizeof(int64_t)),
+                            pair_reservation_bytes(sizeof(uint32_t)),
                             "rasterizer.gsplat.sorted_intersection_ids");
                     }
+                    commit_vmm_buffer_tracked(
+                        *sort_ids_storage,
+                        checked_bytes(n_isects, sizeof(uint32_t),
+                                      "gsplat sorted intersection ids"));
                     if (!sort_values_storage) {
                         sort_values_storage = create_vmm_buffer(
                             pair_reservation_bytes(sizeof(int32_t)),
                             "rasterizer.gsplat.sorted_intersection_flatten_ids");
                     }
-                    commit_vmm_buffer(
-                        *sort_ids_storage,
-                        checked_bytes(n_isects, sizeof(int64_t),
-                                      "gsplat sorted intersection ids"));
-                    commit_vmm_buffer(
+                    commit_vmm_buffer_tracked(
                         *sort_values_storage,
                         checked_bytes(n_isects, sizeof(int32_t),
                                       "gsplat sorted intersection flatten ids"));
-                    sort_capacity = std::min(
-                        sort_ids_storage->committed_bytes() / sizeof(int64_t),
-                        sort_values_storage->committed_bytes() / sizeof(int32_t));
-                    cub_sort_ws_bytes = 0;
-                    cub_sort_n = 0;
                 }
             }
 
@@ -393,8 +737,6 @@ namespace gsplat_lfs {
                 LFS_ASSERT(sort_reuse_event != nullptr);
                 const cudaError_t status = cudaEventRecord(sort_reuse_event, stream);
                 if (status != cudaSuccess) {
-                    // Without an event, the only safe recovery is to drain the
-                    // stream before allowing another caller to reuse the cache.
                     sort_reuse_event_recorded = false;
                     const cudaError_t sync_status = cudaStreamSynchronize(stream);
                     if (sync_status != cudaSuccess) {
@@ -416,68 +758,341 @@ namespace gsplat_lfs {
                 isect_values_storage.reset();
                 sort_ids_storage.reset();
                 sort_values_storage.reset();
-                cum_tiles_capacity = 0;
+                cum_tiles_capacity_bytes = 0;
                 isect_capacity = 0;
                 sort_capacity = 0;
                 pair_budget = 0;
+                cached_free_budget = 0;
+                calls_since_mem_info = kMemInfoRefreshPeriod;
                 cum_tiles_peak = {};
                 isect_peak = {};
                 call_count = 0;
                 trim_used_in_window = false;
+                scratch_quarantined = false;
+                cub_trim_pending = false;
                 bound_stream = nullptr;
                 has_bound_stream = false;
-                cub_sort_ws_bytes = 0;
-                cub_sort_n = 0;
-                cub_sort_end_bit = 0;
-                cudaEvent_t event = std::exchange(sort_reuse_event, nullptr);
+                consumer_stream = nullptr;
+                has_consumer_stream = false;
+                reset_cub_queries();
                 sort_reuse_event_recorded = false;
-                if (event) {
-                    const cudaError_t status = cudaEventDestroy(event);
-                    if (status != cudaSuccess) {
-                        lfs::core::ensure_cuda_success(
-                            status, "cudaEventDestroy(gsplat sort cache)", {},
-                            LFS_SOURCE_SITE_CURRENT(),
-                            lfs::core::CudaFailureDisposition::LogOnlyNoLatch);
-                    }
-                }
-                // Pinned n_isects slot + event stay for the owner lifetime so a
-                // mid-process release does not break a later forward on this thread.
+                consumer_done_event_recorded = false;
+                n_isects_ready_event_recorded = false;
+                destroy_cuda_event(sort_reuse_event, "cudaEventDestroy(gsplat sort cache)");
+                destroy_cuda_event(consumer_done_event, "cudaEventDestroy(gsplat consumer cache)");
+                release_count_readback();
                 return !cum_tiles && !isect_ids_storage && !isect_values_storage &&
                        !sort_ids_storage && !sort_values_storage &&
-                       sort_reuse_event == nullptr;
+                       sort_reuse_event == nullptr && consumer_done_event == nullptr &&
+                       n_isects_ready_event == nullptr && h_counts_pinned == nullptr;
             }
 
-            ~IntersectBufferCache() {
-                release();
-                cudaEvent_t count_event = std::exchange(n_isects_ready_event, nullptr);
-                if (count_event) {
-                    (void)cudaEventDestroy(count_event);
-                }
-                if (h_n_isects_pinned) {
-                    if (h_n_isects_is_pinned) {
-                        (void)cudaFreeHost(h_n_isects_pinned);
+            void release_count_readback() noexcept {
+                destroy_cuda_event(n_isects_ready_event, "cudaEventDestroy(gsplat count cache)");
+                if (h_counts_pinned) {
+                    if (h_counts_is_pinned) {
+                        if (!lfs::core::gpu_process_teardown_started()) {
+                            (void)cudaFreeHost(h_counts_pinned);
+                        }
                     } else {
-                        delete h_n_isects_pinned;
+                        delete h_counts_pinned;
                     }
-                    h_n_isects_pinned = nullptr;
+                    h_counts_pinned = nullptr;
+                    h_counts_is_pinned = false;
                 }
             }
+
+            ~IntersectBufferCache() { release(); }
         };
 
     } // namespace
 
-    struct Workspace::Intersections : IntersectBufferCache {};
+    struct Workspace::Intersections : IntersectBufferCache {
+        using IntersectBufferCache::IntersectBufferCache;
+    };
+
+    namespace {
+        IntersectBufferCache& get_cache(Workspace& saved) {
+            if (!saved.intersections)
+                saved.intersections = std::make_unique<Workspace::Intersections>(saved);
+            return *saved.intersections;
+        }
+    } // namespace
 
     Workspace::Workspace() = default;
-    Workspace::~Workspace() = default;
+    Workspace::~Workspace() { release(); }
 
     bool Workspace::release() noexcept {
-        const bool released = !intersections || intersections->release();
-        cub.reset();
-        color_grad.reset();
-        cub_capacity = 0;
-        color_grad_capacity = 0;
-        return released && !cub && !color_grad;
+        const bool intersections_released = !intersections || intersections->release();
+        const bool cub_released = cub.release();
+        const bool color_grad_released = color_grad.release();
+        const bool ray_released = ray.release();
+        return intersections_released && cub_released && color_grad_released && ray_released;
+    }
+
+    DeadSortScratch gsplat_dead_sort_scratch(Workspace& saved,
+                                             const int32_t* const live_flatten_ids) {
+        return get_cache(saved).dead_sort_scratch(live_flatten_ids);
+    }
+
+    IntersectScratchSnapshot snapshot_intersect_scratch(Workspace& saved) {
+        return get_cache(saved).snapshot();
+    }
+
+    bool rollback_intersect_scratch(Workspace& saved,
+                                    const IntersectScratchSnapshot& snapshot,
+                                    const cudaStream_t stream) {
+        return get_cache(saved).rollback(snapshot, stream);
+    }
+
+    bool trim_intersect_scratch_to_pairs(Workspace& saved,
+                                         const size_t target_pairs,
+                                         const cudaStream_t stream) {
+        return get_cache(saved).trim_to_pairs(target_pairs, stream);
+    }
+
+    void record_intersect_scratch_use(Workspace& saved, const cudaStream_t stream) noexcept {
+        if (saved.intersections)
+            saved.intersections->record_consumer_use(stream);
+    }
+
+    IntersectCountState intersect_tile_count_async(
+        Workspace& saved,
+        const float* means2d,
+        const int32_t* radii,
+        const uint32_t N,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const uint32_t tile_height,
+        int32_t* tiles_per_gauss_out,
+        cudaStream_t stream,
+        const TileRange tiles,
+        const float* slabs,
+        const size_t min_pair_budget) {
+        auto bounds_failure = [](const std::string& message) {
+            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::BoundsViolation,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = message,
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        };
+
+        const uint64_t tile_count = static_cast<uint64_t>(tile_width) * tile_height;
+        if (tile_count == 0 || tile_count > INT32_MAX || N > INT32_MAX) {
+            bounds_failure("gsplat primitive or tile grid exceeds the supported index range");
+        }
+        if ((tiles.end == UINT32_MAX && tiles.begin != 0) ||
+            (tiles.end != UINT32_MAX && (tiles.begin >= tiles.end || tiles.end > tile_count))) {
+            bounds_failure("gsplat tile batch is outside the image grid");
+        }
+
+        IntersectCountState state{};
+        state.N = N;
+        state.tile_size = tile_size;
+        state.tile_width = tile_width;
+        state.tile_height = tile_height;
+        state.n_tiles = static_cast<uint32_t>(tile_count);
+        state.tiles = tiles;
+        state.slabs = slabs;
+        state.single_tile =
+            state.n_tiles == 1u || (tiles.end != UINT32_MAX && tiles.end - tiles.begin == 1u);
+        if (N == 0u) {
+            return state;
+        }
+
+        auto& cache = get_cache(saved);
+        cache.begin_call(N, stream);
+        cache.refresh_pair_budget(/*force_mem_info=*/false);
+
+        const size_t base_budget = state.single_tile
+                                       ? std::max<size_t>(N, cache.pair_budget)
+                                       : cache.pair_budget;
+        state.budget = std::min<size_t>(INT32_MAX, std::max(base_budget, min_pair_budget));
+        state.min_pair_budget = min_pair_budget;
+
+        constexpr uint32_t kBlockThreads = 256u;
+        state.n_blocks = (N + kBlockThreads - 1u) / kBlockThreads;
+        cache.ensure_cum_tiles(N, state.n_blocks);
+        auto* const d_block_counts = cache.cum_tiles.as<IntersectBlockCounts>();
+
+        launch_intersect_tile_count_blocks_kernel(
+            means2d, radii, N, tile_size, tile_width, tile_height,
+            tiles_per_gauss_out, d_block_counts, stream, tiles, slabs);
+
+        scan_intersect_block_counts_gpu(saved, d_block_counts, state.n_blocks, stream);
+
+        LFS_ASSERT_MSG(cache.h_counts_pinned != nullptr,
+                       "gsplat intersection cache missing pinned count slot");
+        LFS_CUDA_CHECK_MSG(
+            cudaMemcpyAsync(cache.h_counts_pinned, d_block_counts + (state.n_blocks - 1u),
+                            sizeof(IntersectBlockCounts), cudaMemcpyDeviceToHost, stream),
+            "gsplat intersection-count readback");
+        if (cache.n_isects_ready_event) {
+            LFS_CUDA_CHECK_MSG(
+                cudaEventRecord(cache.n_isects_ready_event, stream),
+                "gsplat n_isects event record");
+            cache.n_isects_ready_event_recorded = true;
+        }
+        return state;
+    }
+
+    IntersectTileResult intersect_tile_finish_sort(
+        Workspace& saved,
+        const IntersectCountState& state,
+        const float* means2d,
+        const int32_t* radii,
+        const float* depths,
+        const int32_t* tiles_per_gauss,
+        int32_t* tile_offsets_out,
+        cudaStream_t stream) {
+        IntersectTileResult result{};
+        auto clear_offsets = [&] {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(tile_offsets_out, 0,
+                                (static_cast<size_t>(state.n_tiles) + 1u) * sizeof(int32_t), stream),
+                "gsplat empty intersection-offset output");
+        };
+        if (state.N == 0u) {
+            clear_offsets();
+            return result;
+        }
+
+        auto& cache = get_cache(saved);
+        if (cache.n_isects_ready_event) {
+            LFS_CUDA_CHECK_MSG(
+                cudaEventSynchronize(cache.n_isects_ready_event),
+                "gsplat n_isects event wait");
+        } else {
+            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream),
+                               "gsplat intersection-count stream sync");
+        }
+
+        const IntersectBlockCounts counts = *cache.h_counts_pinned;
+        if (auto status = validate_intersection_count(counts.isects); !status) {
+            throw lfs::Exception(std::move(status).error());
+        }
+        if (auto status = validate_visible_count(counts.vis, counts.isects, state.N);
+            !status) {
+            throw lfs::Exception(std::move(status).error());
+        }
+
+        const int64_t n_isects = counts.isects;
+        const uint32_t n_vis = counts.vis;
+        result.n_isects = n_isects;
+
+        size_t effective_budget = state.budget;
+        if (n_isects > static_cast<int64_t>(effective_budget)) {
+            // Re-check live free VRAM before rejecting a frame on a throttled budget.
+            cache.refresh_pair_budget(/*force_mem_info=*/true);
+            const size_t refreshed_base = state.single_tile
+                                              ? std::max<size_t>(state.N, cache.pair_budget)
+                                              : cache.pair_budget;
+            effective_budget =
+                std::min<size_t>(INT32_MAX, std::max(refreshed_base, state.min_pair_budget));
+        }
+        if (n_isects > static_cast<int64_t>(effective_budget)) {
+            return result;
+        }
+
+        if (n_isects == 0 || n_vis == 0u) {
+            cache.finish_call(0);
+            clear_offsets();
+            return result;
+        }
+
+        const size_t sort_n = static_cast<size_t>(n_isects);
+        cache.ensure_isect_buffers(sort_n);
+        cache.ensure_sort_buffers(sort_n, stream);
+
+        uint32_t* const k0 = cache.isect_keys_u32();
+        int32_t* const v0 = cache.flatten_ids();
+        uint32_t* const k1 = cache.sorted_keys_u32();
+        int32_t* const v1 = cache.sorted_flatten_ids();
+        auto* const d_cum_tiles = cache.cum_tiles.as<int64_t>();
+        const auto* const d_block_counts = cache.cum_tiles.as<const IntersectBlockCounts>();
+
+        // Stage 1a: deterministically compact visible primitives (ascending idx order)
+        // directly into the leading n_vis <= n_isects slots of (k0, v0) with 0 extra VRAM.
+        launch_collect_visible_depth_keys_kernel(
+            tiles_per_gauss, depths, d_block_counts,
+            state.N, k0, v0, stream);
+
+        // Stage 1b: 32-bit stable radix sort of n_vis visible primitives by uint32 depth bits.
+        int32_t* sorted_vis_ids = v0;
+        if (n_vis > 1u) {
+            try {
+                radix_sort_pairs_u32_double_buffer(
+                    saved, static_cast<int64_t>(n_vis), 32u,
+                    k0, v0, k1, v1,
+                    /*keys_out=*/nullptr, &sorted_vis_ids,
+                    cache.cub_depth_ws_bytes, cache.cub_depth_n, cache.cub_depth_end_bit,
+                    stream);
+            } catch (...) {
+                cache.record_sort_use(stream);
+                throw;
+            }
+        }
+
+        // Emit flatten_ids into the value buffer disjoint from sorted_vis_ids so
+        // sorted_vis_ids remains untouched while emitting, then acts as alternate in Stage 2b.
+        int32_t* const emit_vals = (sorted_vis_ids == v0) ? v1 : v0;
+        int32_t* const sort_vals_alt = sorted_vis_ids;
+
+        // Stage 1c: prefix sum of tiles_per_gauss[sorted_vis_ids[k]] into cum_tiles[0..n_vis-1].
+        if (n_vis > 1u) {
+            compute_gathered_cumsum_gpu(
+                saved, tiles_per_gauss, sorted_vis_ids, d_cum_tiles, n_vis, stream);
+        }
+
+        // Stage 2: emit depth-ordered (tile_key, flatten_id) pairs and run a stable radix sort
+        // on tile_key only. 16-bit keys (in the leading half of k0/k1) serve every grid of up to
+        // 65536 tiles in at most 2 Onesweep passes.
+        const uint32_t tile_key_bits = static_cast<uint32_t>(std::bit_width(state.n_tiles - 1u));
+        int32_t* vals_out = emit_vals;
+        auto sort_and_offset = [&]<typename KeyT>(KeyT* const keys, KeyT* const keys_alt,
+                                                  auto&& radix_sort, size_t& cub_ws_bytes,
+                                                  int64_t& cub_n, uint32_t& cub_end_bit) {
+            KeyT* keys_out = keys;
+            if (state.n_tiles > 1u && n_isects > 1) {
+                try {
+                    radix_sort(saved, n_isects, tile_key_bits,
+                               keys, emit_vals, keys_alt, sort_vals_alt,
+                               &keys_out, &vals_out,
+                               cub_ws_bytes, cub_n, cub_end_bit, stream);
+                } catch (...) {
+                    cache.record_sort_use(stream);
+                    throw;
+                }
+            }
+            cache.record_sort_use(stream);
+            launch_intersect_offset_kernel<KeyT>(
+                keys_out, static_cast<uint32_t>(n_isects), state.n_tiles, tile_offsets_out, stream);
+        };
+
+        if (state.n_tiles <= 65536u) {
+            auto* const k0_u16 = reinterpret_cast<uint16_t*>(k0);
+            launch_intersect_tile_emit_u16_kernel(
+                means2d, radii, sorted_vis_ids, d_cum_tiles, n_vis,
+                state.tile_size, state.tile_width, state.tile_height,
+                k0_u16, emit_vals, n_isects, stream, state.tiles, state.slabs);
+            sort_and_offset(k0_u16, reinterpret_cast<uint16_t*>(k1),
+                            radix_sort_pairs_u16_double_buffer, cache.cub_tile_u16_ws_bytes,
+                            cache.cub_tile_u16_n, cache.cub_tile_u16_end_bit);
+        } else {
+            launch_intersect_tile_emit_u32_kernel(
+                means2d, radii, sorted_vis_ids, d_cum_tiles, n_vis,
+                state.tile_size, state.tile_width, state.tile_height,
+                k0, emit_vals, n_isects, stream, state.tiles, state.slabs);
+            sort_and_offset(k0, k1,
+                            radix_sort_pairs_u32_double_buffer, cache.cub_tile_u32_ws_bytes,
+                            cache.cub_tile_u32_n, cache.cub_tile_u32_end_bit);
+        }
+
+        result.flatten_ids = vals_out;
+        result.n_sort = static_cast<int32_t>(n_isects);
+        cache.finish_call(n_isects);
+        return result;
     }
 
     IntersectTileResult intersect_tile(
@@ -485,253 +1100,22 @@ namespace gsplat_lfs {
         const float* means2d,
         const int32_t* radii,
         const float* depths,
-        const int32_t* camera_ids,
-        const int32_t* gaussian_ids,
-        uint32_t C,
-        uint32_t N,
-        uint32_t tile_size,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        bool sort,
+        const uint32_t N,
+        const uint32_t tile_size,
+        const uint32_t tile_width,
+        const uint32_t tile_height,
         int32_t* tiles_per_gauss_out,
+        int32_t* tile_offsets_out,
         cudaStream_t stream,
-        int32_t* isect_offsets, TileRange tiles) {
-        auto bounds_failure = [](const std::string& message, lfs::ErrorCode code = lfs::ErrorCode::BoundsViolation) {
-            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                .code = code,
-                .domain = lfs::ErrorDomain::Rendering,
-                .user_message = message,
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            }));
-        };
-        const bool packed = (camera_ids != nullptr && gaussian_ids != nullptr);
-        const uint64_t dense_elements = static_cast<uint64_t>(C) * N;
-        const uint64_t tile_count = static_cast<uint64_t>(tile_width) * tile_height;
-        if (C == 0 || tile_count == 0 || tile_count > INT32_MAX ||
-            (!packed && dense_elements > INT32_MAX)) {
-            bounds_failure("gsplat primitive or tile grid exceeds the supported index range");
-        }
-        if ((tiles.end == UINT32_MAX && tiles.begin != 0) ||
-            (tiles.end != UINT32_MAX && (tiles.begin >= tiles.end || tiles.end > tile_count))) {
-            bounds_failure("gsplat tile batch is outside the image grid");
-        }
-        uint32_t n_elements = packed ? 0 : static_cast<uint32_t>(dense_elements);
-        uint32_t nnz = 0;
-
-        uint32_t n_tiles = static_cast<uint32_t>(tile_count);
-        uint32_t tile_n_bits = static_cast<uint32_t>(floor(log2(n_tiles))) + 1;
-        uint32_t cam_n_bits = static_cast<uint32_t>(floor(log2(C))) + 1;
-        if (tile_n_bits + cam_n_bits > 32) {
-            bounds_failure("gsplat camera/tile key exceeds 64 bits");
-        }
-
-        IntersectTileResult result = {};
-        result.tiles_per_gauss = tiles_per_gauss_out;
-        result.isect_ids = nullptr;
-        result.flatten_ids = nullptr;
-        result.n_isects = 0;
-        result.n_sort = 0;
-
-        if (n_elements == 0 && nnz == 0) {
-            return result;
-        }
-
-        if (!saved.intersections)
-            saved.intersections = std::make_unique<Workspace::Intersections>();
-        auto& cache = *saved.intersections;
-        cache.begin_call(n_elements, stream);
-        {
-            // Training state grows in place as the model densifies, so the
-            // budget follows current free VRAM (plus the pair buffers this
-            // cache already holds) instead of the first call's.
-            size_t free_bytes = 0, total_bytes = 0;
-            LFS_CUDA_CHECK_MSG(cudaMemGetInfo(&free_bytes, &total_bytes), "gsplat pair budget");
-            // 24 bytes/pair for the two key/value sets; reserve additional
-            // space for CUB, forward/backward tensors and the optimizer.
-            cache.pair_budget = std::max<size_t>(
-                1, std::min<size_t>(INT32_MAX, (free_bytes + cache.pair_committed_bytes()) / 64));
-            if (const auto value = lfs::core::environment::value("LFS_GSPLAT_PAIR_BUDGET")) {
-                const auto requested = lfs::core::environment::unsigned_integer<size_t>(*value);
-                if (requested && *requested > 0) {
-                    cache.pair_budget = std::min(cache.pair_budget, *requested);
-                }
-            }
-        }
-        // A whole tile is indivisible and has at most C*N pairs. Only a
-        // one-tile leaf may exceed the target, so tiny test budgets still
-        // exercise every split even when most Gaussians are invisible.
-        const bool single_tile = n_tiles == 1 || (tiles.end != UINT32_MAX && tiles.end - tiles.begin == 1);
-        const size_t budget = std::min<size_t>(INT32_MAX, single_tile
-                                                              ? std::max<size_t>(n_elements, cache.pair_budget)
-                                                              : cache.pair_budget);
-
-        launch_intersect_tile_kernel(
-            means2d, radii, depths,
-            nullptr, nullptr,
-            C, N, nnz, packed,
-            tile_size, tile_width, tile_height,
-            nullptr,
-            tiles_per_gauss_out,
-            nullptr, nullptr,
-            stream, -1, tiles);
-
-        cache.ensure_cum_tiles(n_elements);
-        int64_t* d_cum_tiles = cache.cum_tiles.as<int64_t>();
-        compute_cumsum_gpu(saved, tiles_per_gauss_out, d_cum_tiles, n_elements, stream);
-
-        LFS_ASSERT_MSG(cache.h_n_isects_pinned != nullptr,
-                       "gsplat intersection cache missing pinned n_isects slot");
-
-        const int64_t sentinel_key =
-            (static_cast<int64_t>(C - 1) << (32 + tile_n_bits)) |
-            (static_cast<int64_t>(n_tiles) << 32);
-
-        auto drain_count = [&]() {
-            if (cache.n_isects_ready_event) {
-                LFS_CUDA_CHECK_MSG(
-                    cudaEventSynchronize(cache.n_isects_ready_event),
-                    "gsplat n_isects event wait");
-            } else {
-                LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream),
-                                   "gsplat intersection-count stream sync");
-            }
-            const int64_t n = *cache.h_n_isects_pinned;
-            if (auto status = validate_intersection_count(n); !status) {
-                throw lfs::Exception(std::move(status).error());
-            }
-            return n;
-        };
-
-        LFS_CUDA_CHECK_MSG(
-            cudaMemcpyAsync(cache.h_n_isects_pinned, d_cum_tiles + n_elements - 1,
-                            sizeof(int64_t), cudaMemcpyDeviceToHost, stream),
-            "gsplat intersection-count readback");
-        if (cache.n_isects_ready_event) {
-            LFS_CUDA_CHECK_MSG(
-                cudaEventRecord(cache.n_isects_ready_event, stream),
-                "gsplat n_isects event record");
-        }
-
-        auto fill_and_sort_capacity = [&](const size_t cap) {
-            cache.ensure_isect_buffers(cap);
-            const size_t sort_n = intersection_sort_capacity(cache.isect_capacity, budget);
-            cache.ensure_sort_buffers(sort_n, stream);
-            launch_fill_isect_sentinels_kernel(
-                cache.isect_ids(), cache.flatten_ids(),
-                static_cast<int64_t>(sort_n), sentinel_key, stream);
-            launch_intersect_tile_kernel(
-                means2d, radii, depths,
-                nullptr, nullptr,
-                C, N, nnz, packed,
-                tile_size, tile_width, tile_height,
-                d_cum_tiles,
-                nullptr,
-                cache.isect_ids(), cache.flatten_ids(),
-                stream, static_cast<int64_t>(sort_n), tiles);
-
-            int64_t* keys_out = cache.isect_ids();
-            int32_t* vals_out = cache.flatten_ids();
-            if (sort && sort_n > 0) {
-                try {
-                    radix_sort_double_buffer(
-                        saved,
-                        static_cast<int64_t>(sort_n), tile_n_bits, cam_n_bits,
-                        cache.isect_ids(), cache.flatten_ids(),
-                        cache.sorted_isect_ids(), cache.sorted_flatten_ids(),
-                        &keys_out, &vals_out,
-                        cache.cub_sort_ws_bytes, cache.cub_sort_n, cache.cub_sort_end_bit,
-                        stream);
-                } catch (...) {
-                    cache.record_sort_use(stream);
-                    throw;
-                }
-                cache.record_sort_use(stream);
-            }
-            result.isect_ids = keys_out;
-            result.flatten_ids = vals_out;
-            result.n_sort = static_cast<int32_t>(sort_n);
-        };
-
-        auto launch_offsets = [&]() {
-            if (!isect_offsets) {
-                return;
-            }
-            intersect_offset(
-                result.isect_ids, result.n_sort,
-                C, tile_width, tile_height,
-                isect_offsets, stream);
-        };
-
-        if (cache.isect_capacity == 0) {
-            const int64_t n_isects = drain_count();
-            result.n_isects = n_isects;
-            if (n_isects > static_cast<int64_t>(budget)) {
-                // The caller subdivides whole tiles. Never accept a truncated
-                // speculative fill or allocate the full-frame pair list.
-                result.isect_ids = nullptr;
-                result.flatten_ids = nullptr;
-                result.n_sort = 0;
-                return result;
-            }
-            if (n_isects == 0) {
-                cache.finish_call(n_isects);
-                launch_offsets();
-                return result;
-            }
-            fill_and_sort_capacity(static_cast<size_t>(n_isects));
-            launch_offsets();
-            cache.finish_call(n_isects);
-            return result;
-        }
-
-        fill_and_sort_capacity(cache.isect_capacity);
-        launch_offsets();
-        // Count event was recorded before fill; fill/sort/offsets are already
-        // queued so this wait does not drain the GPU.
-        const int64_t n_isects = drain_count();
-        result.n_isects = n_isects;
-        if (n_isects > static_cast<int64_t>(budget)) {
-            // The caller subdivides whole tiles. Never accept a truncated
-            // speculative fill or allocate the full-frame pair list.
-            result.isect_ids = nullptr;
-            result.flatten_ids = nullptr;
-            result.n_sort = 0;
-            return result;
-        }
-        if (n_isects > static_cast<int64_t>(result.n_sort)) {
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream),
-                               "gsplat intersection overflow drain");
-            fill_and_sort_capacity(static_cast<size_t>(n_isects));
-            launch_offsets();
-        }
-
-        cache.finish_call(n_isects);
-        return result;
-    }
-
-    void intersect_offset(
-        const int64_t* isect_ids,
-        int32_t n_isects,
-        uint32_t C,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        int32_t* isect_offsets,
-        cudaStream_t stream) {
-        const uint32_t n_keys = n_isects < 0 ? 0u : static_cast<uint32_t>(n_isects);
-        if (n_keys == 0) {
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(isect_offsets, 0,
-                                (static_cast<size_t>(C) * tile_height * tile_width + 1u) *
-                                    sizeof(int32_t),
-                                stream),
-                "gsplat empty intersection-offset output");
-            return;
-        }
-
-        launch_intersect_offset_kernel(
-            isect_ids, n_keys,
-            C, tile_width, tile_height,
-            isect_offsets, stream);
+        const TileRange tiles,
+        const float* slabs,
+        const size_t min_pair_budget) {
+        const auto count_state = intersect_tile_count_async(
+            saved, means2d, radii, N, tile_size, tile_width, tile_height,
+            tiles_per_gauss_out, stream, tiles, slabs, min_pair_budget);
+        return intersect_tile_finish_sort(
+            saved, count_state, means2d, radii, depths,
+            tiles_per_gauss_out, tile_offsets_out, stream);
     }
 
 } // namespace gsplat_lfs

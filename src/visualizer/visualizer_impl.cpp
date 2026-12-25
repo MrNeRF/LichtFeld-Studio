@@ -6,10 +6,12 @@
 #if LFS_BUILD_TRAINER
 #include "training/trainer.hpp"
 #endif
+#if LFS_HAS_CUDA
+#include "core/cuda_error.hpp"
+#endif
 
 #include "core/animatable_property.hpp"
 #include "core/crash_handler.hpp"
-#include "core/cuda_error.hpp"
 #include "core/data_loading_service.hpp"
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
@@ -17,11 +19,15 @@
 #include "core/event_bridge/event_bridge.hpp"
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/executable_path.hpp"
+#include "core/gpu_device_runtime.hpp"
 #include "core/guarded_task.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
+#include "core/resource_messages.hpp"
 #include "core/services.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/tensor_backend.hpp"
 #include "gui/error_event_bridge.hpp"
 #include "gui/native_panels.hpp"
@@ -42,6 +48,7 @@
 #include "operator/ops/crop_polygon_ops.hpp"
 #include "operator/ops/depth_window_ops.hpp"
 #include "operator/ops/edit_ops.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "operator/ops/scale_distance_ops.hpp"
 #include "operator/ops/scene_ops.hpp"
 #include "operator/ops/selection_ops.hpp"
@@ -54,6 +61,7 @@
 #include "rendering/model_renderability.hpp"
 #include "rendering/scene_renderer.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
+#include "rendering/viewport_reference_renderer.hpp"
 #include "scene/scene_manager.hpp"
 #include "shaders/shader_service.hpp"
 #include "tools/align_tool.hpp"
@@ -70,18 +78,21 @@
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_video.h>
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <utility>
-#ifdef WIN32
+#ifdef _WIN32
 #include <windows.h>
 #endif
 
@@ -169,8 +180,23 @@ namespace lfs::vis {
             }
         }
 
+        // The renderer reports the loss of its own device; compute runs on another one.
+        [[nodiscard]] bool computeDeviceLost() {
+#if LFS_HAS_CUDA
+            return core::cuda_device_lost();
+#else
+            return false;
+#endif
+        }
+
+        [[nodiscard]] std::string offscreenErrorText(const lfs::Error& error) {
+            return std::string(error.detail().empty() ? error.user_message() : error.detail());
+        }
+
         constexpr double kResizeSettleMinWaitSeconds = 0.001;
-        constexpr double kArenaRetryPollSeconds = 0.004;
+        // Step of the wait loops that poll a parked arena retry. Never a wake of the full frame loop.
+        constexpr double kArenaRetryWaitStepSeconds = 0.001;
+        constexpr std::string_view kArenaReadyWake = "arena_ready";
         // The runtime reports session changes only through polled events.
         constexpr double kVrSessionPollSeconds = 0.01;
 
@@ -206,6 +232,19 @@ namespace lfs::vis {
                 }
             }
             return transforms;
+        }
+
+        [[nodiscard]] std::string_view cameraTrainingMaskErrorName(
+            const core::Scene::CameraTrainingMaskError error) {
+            switch (error) {
+            case core::Scene::CameraTrainingMaskError::InvalidCamera:
+                return "invalid camera";
+            case core::Scene::CameraTrainingMaskError::ExternalPreview:
+                return "external preview";
+            case core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                return "duplicate camera";
+            }
+            return "unknown reason";
         }
 
         void cancelRemainingWork(std::vector<Visualizer::WorkItem>& work,
@@ -273,6 +312,7 @@ namespace lfs::vis {
 
     VisualizerImpl::VisualizerImpl(const ViewerOptions& options)
         : options_(options),
+          startup_phase_(options.deferred_startup ? StartupPhase::WaitingForFirstPresent : StartupPhase::Ready),
           window_manager_(std::make_unique<WindowManager>(options.title, options.width, options.height,
                                                           options.monitor_x, options.monitor_y,
                                                           options.monitor_width, options.monitor_height)),
@@ -309,8 +349,8 @@ namespace lfs::vis {
         rendering_manager_->setShaderService(shader_service_.get());
         gui_manager_->sequencer().setShaderService(shader_service_.get());
 
-        // Set initial antialiasing
-        RenderSettings initial_settings;
+        // Keep user viewport defaults while applying startup options.
+        auto initial_settings = rendering_manager_->getSettings();
         initial_settings.antialiasing = options.antialiasing;
         initial_settings.scene_upscaler = options.safe_mode
                                               ? "native"
@@ -362,6 +402,11 @@ namespace lfs::vis {
         services().set(gui_manager_.get());
         services().set(parameter_manager_.get());
         services().set(&editor_context_);
+        parameter_manager_->setAutoScheduleReconcileCallback(
+            [manager = std::weak_ptr<TrainerManager>(trainer_manager_)] {
+                if (const auto locked = manager.lock())
+                    locked->requestAutoScheduleReconciliation(true);
+            });
 
         registerBuiltinTools();
 
@@ -387,6 +432,8 @@ namespace lfs::vis {
             updates->shutdown();
         if (vksplat_spirv_preload_future_.valid())
             vksplat_spirv_preload_future_.wait();
+        if (data_loader_)
+            data_loader_->discardStartupCheckpoint();
         // ProjectLifecycle owns worker threads and calls back into the viewer
         // while shutting down. Destroy it before invalidating the service
         // locator or releasing any of the components it observes.
@@ -397,8 +444,10 @@ namespace lfs::vis {
         if (gui_manager_) {
             gui_manager_->shutdownViewportCompositors();
         }
+        offscreen_renderer_.reset();
         if (rendering_manager_) {
             rendering_manager_->releaseSceneModelResources();
+            rendering_manager_->setShaderService(nullptr);
         }
 
         // Clear event handlers before destroying components to prevent use-after-free
@@ -603,9 +652,20 @@ namespace lfs::vis {
             [](bool visible) {
                 if (auto* gm = python::get_gui_manager()) {
                     gm->setSequencerVisible(visible);
+                    if (visible)
+                        gm->openPanelArea(std::string(gui::native_panels::SEQUENCER_PANEL_ID));
                 }
             });
         callback_cleanup_.add([] { python::set_sequencer_callbacks(nullptr, nullptr); });
+        python::set_show_sequencer_export_callback([]() {
+            auto* gm = python::get_gui_manager();
+            if (!gm || !gm->sequencerUI().openExportSettings())
+                return false;
+            gm->setSequencerVisible(true);
+            gm->openPanelArea(std::string(gui::native_panels::SEQUENCER_PANEL_ID));
+            return true;
+        });
+        callback_cleanup_.add([] { python::set_show_sequencer_export_callback(nullptr); });
 
         python::set_overlay_callbacks(
             []() {
@@ -964,20 +1024,27 @@ namespace lfs::vis {
                                        bool rad_streamable, int spz_version,
                                        bool include_provenance,
                                        bool apply_modifiers,
-                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations) {
+                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
             if (auto* gm = python::get_gui_manager()) {
                 std::vector<std::string> names;
                 names.reserve(node_count);
                 for (int i = 0; i < node_count; ++i) {
                     names.emplace_back(node_names[i]);
                 }
-                gm->asyncTasks().performExport(static_cast<lfs::core::ExportFormat>(format),
-                                               lfs::core::utf8_to_path(path), names, sh_degree,
-                                               rad_flip_y,
-                                               rad_streamable,
-                                               spz_version,
-                                               include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations,
-                                               apply_modifiers);
+                gm->asyncTasks().performExport(
+                    static_cast<lfs::core::ExportFormat>(format), lfs::core::utf8_to_path(path), names, sh_degree,
+                    {.rad_flip_y = rad_flip_y,
+                     .rad_streamable = rad_streamable,
+                     .spz_version = spz_version,
+                     .include_provenance = include_provenance,
+                     .apply_modifiers = apply_modifiers,
+                     .lod_levels = lod_levels,
+                     .lod_ratio = lod_ratio,
+                     .chunk_count_k = chunk_count_k,
+                     .chunk_extent = chunk_extent,
+                     .chunk_min_k = chunk_min_k,
+                     .kmeans_iterations = kmeans_iterations,
+                     .temporal = temporal});
             }
         });
         callback_cleanup_.add([] { python::set_export_callback(nullptr); });
@@ -1003,6 +1070,10 @@ namespace lfs::vis {
         for (const auto id : screen_service_.screen().views())
             if (&screen_service_.view3D(id.value)->camera == &viewport)
                 return id.value;
+        // Align Models draws its second panel with a camera of its own.
+        if (const auto* const session = op::modelAlignmentSession();
+            session && rendering_manager_ && &rendering_manager_->projectSecondaryViewport(session->view) == &viewport)
+            return session->view;
         return kNoView;
     }
 
@@ -1123,10 +1194,14 @@ namespace lfs::vis {
             }
 
             getViewport().setViewMatrix(*rotation, eye);
-            getViewport().camera.setPivot(target);
+            getViewport().camera.setPivot(target, /*show_indicator=*/false);
 
-            if (rendering_manager_)
+            if (rendering_manager_) {
+                if (isOnViewerThread())
+                    if (auto* alignment = op::ModelAlignmentOperator::active())
+                        alignment->syncCamera(getViewport());
                 rendering_manager_->markCameraCut(rendering_manager_->activeViewId());
+            }
         });
         callback_cleanup_.add([] { vis::set_set_view_callback(nullptr); });
 
@@ -1148,12 +1223,12 @@ namespace lfs::vis {
             if (!scene_manager_) {
                 return nullptr;
             }
-            const bool ply_comparison =
-                rendering_manager_ && rendering_manager_->isPLYComparisonActive();
+            const bool node_comparison =
+                rendering_manager_ && rendering_manager_->isNodeComparisonActive();
             // Idle viewport-render polling must not concatenate a combined model
             // just to decide whether screen positions exist. Selection tools still
             // go through SelectionService.
-            if (!ply_comparison &&
+            if (!node_comparison &&
                 !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
                 return nullptr;
             }
@@ -1347,7 +1422,7 @@ namespace lfs::vis {
         try {
             std::rethrow_exception(eptr);
         } catch (const lfs::core::MemoryAllocationError& e) {
-            if (lfs::core::cuda_is_unavailable()) {
+            if (lfs::core::gpu_pressure_recovery_blocked(lfs::core::default_gpu_backend())) {
                 return;
             }
             const auto fx = frame_state_.on_fault(FrameFault::OomPressure);
@@ -1508,12 +1583,29 @@ namespace lfs::vis {
         actions.push_back(lfs::ErrorAction{.kind = lfs::ErrorActionKind::Dismiss});
         lfs::ErrorBus::instance().publish(makeFrameNotification(
             code, lfs::ErrorDomain::Vulkan, lfs::Severity::Fatal, lfs::ErrorSurface::Modal,
-            LOC(body_key), std::move(detail), std::move(actions), LFS_SOURCE_SITE_CURRENT()));
+            LOC(body_key), detail, std::move(actions), LFS_SOURCE_SITE_CURRENT()));
 
-        if (auto* window = window_manager_ ? window_manager_->getWindow() : nullptr)
-            SDL_SetWindowTitle(window, LOC(device_lost ? ErrModalKeys::RENDERER_DEVICE_LOST
-                                                       : ErrModalKeys::RENDERER_STALLED));
-        lfs::core::flush_diagnostics_noexcept();
+        const std::string message = std::string(LOC(body_key)) + "\n" + detail;
+        core::write_crash_diagnostic(message);
+        core::flush_diagnostics_noexcept();
+        auto* window = window_manager_ ? window_manager_->getWindow() : nullptr;
+        if (!window || std::exchange(renderer_dead_dialog_shown_, true))
+            return;
+
+        const char* title = LOC(device_lost ? ErrModalKeys::RENDERER_DEVICE_LOST : ErrModalKeys::RENDERER_STALLED);
+        SDL_SetWindowTitle(window, title);
+        if ((SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) != 0)
+            return;
+        auto path = core::crash_diagnostic_path();
+        if (path.empty())
+            path = core::Logger::default_log_file_path();
+        const auto body = message + "\n\n" + path;
+#ifdef _WIN32
+        MessageBoxW(nullptr, core::utf8_to_wstring(body).c_str(), core::utf8_to_wstring(title).c_str(), MB_ICONERROR | MB_OK);
+#else
+        if (SDL_GetDisplayForWindow(window))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, body.c_str(), window);
+#endif
     }
 
     void VisualizerImpl::onFrameCompleted() noexcept {
@@ -1541,6 +1633,16 @@ namespace lfs::vis {
 
         if (auto updates = std::atomic_load(&point_cloud_updates_))
             updates->stop();
+        const bool preparing_gpu = startup_phase_ == StartupPhase::PreparingGpu;
+        if ((isPreparingStartupGpu() || startup_phase_ == StartupPhase::RestoringCheckpoint) && window_manager_)
+            window_manager_->hideWindow();
+        if (startupLoadPending())
+            startup_phase_ = StartupPhase::Cancelled;
+        if (preparing_gpu && options_.deferred_startup->cancel_gpu)
+            options_.deferred_startup->cancel_gpu();
+        if (data_loader_)
+            data_loader_->cancelStartupCheckpoint();
+
         python::request_plugin_preload_stop();
 
         for (auto& work : pending_work) {
@@ -1557,8 +1659,10 @@ namespace lfs::vis {
         if (shader_service_)
             shader_service_->stop();
 
-        if (gui_manager_)
+        if (gui_manager_) {
             gui_manager_->asyncTasks().shutdownAprilTagScan();
+            gui_manager_->asyncTasks().shutdownExport();
+        }
 
         std::function<void()> shutdown_callback;
         {
@@ -1615,36 +1719,6 @@ namespace lfs::vis {
         cmd::ResetTraining::when([this](const auto&) {
             if (!scene_manager_ || !scene_manager_->hasDataset()) {
                 LOG_WARN("Cannot reset: no dataset");
-                return;
-            }
-            if (project_lifecycle_ &&
-                (!trainer_manager_ ||
-                 !trainer_manager_->hasTrainer())) {
-                const auto session =
-                    project_lifecycle_->trainingSessionState();
-                if (session.available && !session.hydrated) {
-                    if (auto restored =
-                            project_lifecycle_
-                                ->restoreTrainingSession(
-                                    false, true);
-                        !restored) {
-                        LOG_ERROR(
-                            "Failed to restore training session before reset: {}",
-                            lfs::format_for_developer(
-                                restored.error()));
-                    }
-                    return;
-                }
-            }
-            if (trainer_manager_ &&
-                (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending())) {
-                trainer_manager_->suppressCompletionNotification();
-                if (pending_training_action_ == PendingTrainingAction::None) {
-                    pending_training_action_ = PendingTrainingAction::Reset;
-                }
-                if (trainer_manager_->canStop()) {
-                    trainer_manager_->stopTraining();
-                }
                 return;
             }
             performReset();
@@ -1726,15 +1800,39 @@ namespace lfs::vis {
                 }
             });
 
+        state::DiskSpaceSaveFailed::when([this](const auto& event) {
+            if (!event.is_project_save)
+                return;
+            auto recover = [this, event] {
+                if (!project_lifecycle_)
+                    return;
+                lfs::SmallFields fields;
+                fields.add("required_bytes", static_cast<std::uint64_t>(event.required_bytes));
+                fields.add("available_bytes", static_cast<std::uint64_t>(event.available_bytes));
+                auto cause = lfs::make_error(lfs::ErrorInit{
+                    .code = event.is_disk_space_error ? lfs::ErrorCode::ResourceExhausted : lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = event.is_disk_space_error ? lfs::core::DISK_SPACE_SAVE_ERROR_MESSAGE : "",
+                    .detail = event.error,
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                    .fields = std::move(fields),
+                });
+                const auto master = projectGetDisplayInfo().path;
+                project_lifecycle_->publishSaveFailure(cause, {.destination = event.path, .save_as = !event.path.empty() && master != event.path});
+            };
+            if (isOnViewerThread())
+                recover();
+            else
+                (void)postWork({.run = std::move(recover), .cancel = {}});
+        });
+
         cmd::ProjectSave::when(
-            [this, publish_project_error](const auto& command) {
+            [this](const auto& command) {
                 project_save_started_ = false;
                 auto has_path = projectHasPath();
                 if (!has_path) {
-                    publish_project_error(
-                        "Save Project",
-                        has_path.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(has_path.error(), {.regenerate_preview = command.regenerate_preview});
                     return;
                 }
                 if (!*has_path) {
@@ -1749,10 +1847,8 @@ namespace lfs::vis {
                                 path,
                                 command.regenerate_preview);
                         !saved) {
-                        publish_project_error(
-                            "Save Project",
-                            saved.error(),
-                            gui::error_op::kSave);
+                        if (project_lifecycle_)
+                            project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .regenerate_preview = command.regenerate_preview, .replace_approved = true});
                         return;
                     }
                     project_save_started_ = true;
@@ -1761,17 +1857,15 @@ namespace lfs::vis {
                 if (auto saved = projectSave(
                         command.regenerate_preview);
                     !saved) {
-                    publish_project_error(
-                        "Save Project",
-                        saved.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.regenerate_preview = command.regenerate_preview});
                     return;
                 }
                 project_save_started_ = true;
             });
 
         cmd::ProjectSaveAs::when(
-            [this, publish_project_error](
+            [this](
                 const auto& command) {
                 project_save_started_ = false;
                 auto path = command.path;
@@ -1803,10 +1897,8 @@ namespace lfs::vis {
                                            path, true,
                                            command.fresh_training_start);
                     !saved) {
-                    publish_project_error(
-                        "Save Project As",
-                        saved.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .replace_approved = command.path.empty(), .fresh_training_start = command.fresh_training_start});
                     return;
                 }
                 project_save_started_ = true;
@@ -1938,11 +2030,9 @@ namespace lfs::vis {
                 }
                 if (auto saved = projectSave(false);
                     !saved) {
-                    publish_project_error(
-                        "Save Project",
-                        saved.error(),
-                        gui::error_op::kSave);
                     abandonSaveAndExitAttempt();
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.regenerate_preview = false});
                     return;
                 }
                 if (gui_manager_) {
@@ -2144,10 +2234,14 @@ namespace lfs::vis {
             if (auto* const context = window_manager_ ? window_manager_->getGraphicsContext() : nullptr)
                 context->cancelSceneCaptureRequest();
         });
-        state::SceneCleared::when([this](const auto&) {
+        state::SceneCleared::when([this](const auto& event) {
             scene_capture_jobs_.cancelAll();
             if (auto* const context = window_manager_ ? window_manager_->getGraphicsContext() : nullptr)
                 context->cancelSceneCaptureRequest();
+            const bool undoable_delete =
+                scene_manager_ && scene_manager_->isUndoableSceneClearInProgress();
+            if (!event.from_history && !undoable_delete)
+                resetDepthFilters();
         });
 
         ui::PointCloudModeChanged::when([this](const auto&) {
@@ -2164,36 +2258,41 @@ namespace lfs::vis {
             }
         });
 
-        const auto sync_viewer_mip_filter_with_training = [this] {
+        // A ready trainer may come from a checkpoint, whose model knows its own filter.
+        const auto sync_viewer_mip_filter = [this]([[maybe_unused]] const bool prefer_model) {
 #if LFS_BUILD_TRAINER
-            if (!rendering_manager_ || !trainer_manager_)
+            const auto* const trainer = trainer_manager_ ? trainer_manager_->getTrainer() : nullptr;
+            if (!rendering_manager_ || !trainer)
                 return;
-            const auto* trainer = trainer_manager_->getTrainer();
-            if (!trainer)
-                return;
-
+            const auto* const model =
+                prefer_model && scene_manager_ ? scene_manager_->getScene().getTrainingModel() : nullptr;
+            const bool mip_filter = model ? model->is_antialiased() : trainer->getParams().optimization.mip_filter;
             auto settings = rendering_manager_->getSettings();
-            const bool training_mip_filter = trainer->getParams().optimization.mip_filter;
-            if (settings.mip_filter == training_mip_filter)
+            if (settings.mip_filter == mip_filter)
                 return;
 
-            settings.mip_filter = training_mip_filter;
+            settings.mip_filter = mip_filter;
             rendering_manager_->updateSettings(settings);
-            LOG_INFO("Synced viewer mip filter with training: {}", training_mip_filter ? "enabled" : "disabled");
+            LOG_INFO("Synced viewer mip filter with {}: {}", model ? "model" : "training", mip_filter ? "enabled" : "disabled");
 #endif
         };
 
-        // Trainer ready signal
-        internal::TrainerReady::when([this, sync_viewer_mip_filter_with_training](const auto&) {
-            sync_viewer_mip_filter_with_training();
+        // Trainer ready signal: reflect restored checkpoint / initialized model metadata.
+        internal::TrainerReady::when([sync_viewer_mip_filter](const auto&) {
+            sync_viewer_mip_filter(/*prefer_model=*/true);
             internal::TrainingReadyToStart{}.emit();
         });
 
         // Training started - switch to splat rendering without hijacking scene selection
-        state::TrainingStarted::when([this, sync_viewer_mip_filter_with_training](const auto&) {
+        state::TrainingStarted::when([this, sync_viewer_mip_filter](const auto&) {
             // Keep the completion handoff metadata-only. Rendering consumes the
             // dirty bit on the next frame; no viewport teardown/re-setup occurs here.
-            sync_viewer_mip_filter_with_training();
+            sync_viewer_mip_filter(/*prefer_model=*/false);
+            if (gui_manager_ && trainer_manager_ && trainer_manager_->isTemporalTraining()) {
+                auto& sequencer = gui_manager_->sequencerUI();
+                sequencer.controller().pause();
+                gui_manager_->setSequencerVisible(false);
+            }
 
             ui::PointCloudModeChanged{
                 .enabled = false,
@@ -2201,8 +2300,8 @@ namespace lfs::vis {
                 .emit();
         });
 
-        state::TrainingResumed::when([sync_viewer_mip_filter_with_training](const auto&) {
-            sync_viewer_mip_filter_with_training();
+        state::TrainingResumed::when([sync_viewer_mip_filter](const auto&) {
+            sync_viewer_mip_filter(/*prefer_model=*/false);
         });
 
         // Training completed - update content type
@@ -2324,6 +2423,9 @@ namespace lfs::vis {
                                        : vr_wanted      ? vr::OpenXrService::lateJoinHooks()
                                                         : nullptr;
                 if (!window_manager_->init(vr_hooks)) {
+                    startup_error_ = window_manager_->lastError().empty()
+                                         ? "Failed to initialize the window or graphics context."
+                                         : window_manager_->lastError();
                     return false;
                 }
                 if (vr_hooks && !window_manager_->deviceHooksError().empty())
@@ -2370,7 +2472,6 @@ namespace lfs::vis {
             LOG_TIMER("startup.window.showWindow");
             window_manager_->showWindow();
         }
-
         // InputController requires the GUI focus state to be initialized.
         if (!input_controller_) {
             input_controller_ = std::make_unique<InputController>(
@@ -2406,15 +2507,150 @@ namespace lfs::vis {
             }
         }
         fully_initialized_ = true;
-        if (!startup_project_open_attempted_) {
-            startup_project_open_attempted_ = true;
-            if (project_lifecycle_) {
-                project_lifecycle_->openStartupProject(
-                    options_.startup_project,
-                    true);
+        openStartupProjectIfNeeded();
+        return true;
+    }
+
+    void VisualizerImpl::openStartupProjectIfNeeded() {
+        if (startup_project_open_attempted_ || (options_.startup_project && isPreparingStartupGpu()))
+            return;
+        startup_project_open_attempted_ = true;
+        if (project_lifecycle_)
+            project_lifecycle_->openStartupProject(options_.startup_project, true);
+    }
+
+    bool VisualizerImpl::isPreparingStartupGpu() const {
+        return startup_phase_ == StartupPhase::WaitingForFirstPresent || startup_phase_ == StartupPhase::PreparingGpu;
+    }
+
+    bool VisualizerImpl::isPreparingTrainingPreview() const {
+        return trainingPreviewDeferred() || startup_phase_ == StartupPhase::RestoringCheckpoint;
+    }
+
+    bool VisualizerImpl::startupLoadPending() const {
+        return startup_phase_ != StartupPhase::Ready;
+    }
+
+    bool VisualizerImpl::startupBlocksInput() const {
+        if (isPreparingStartupGpu() && !options_.deferred_startup->block_input_during_gpu_preparation) {
+            return options_.startup_project || pending_startup_camera_import_ || pending_startup_checkpoint_ ||
+                   !pending_view_paths_.empty() || !pending_dataset_path_.empty() || !pending_slam_capture_path_.empty();
+        }
+        return startupLoadPending();
+    }
+
+    void VisualizerImpl::startStartupGpuPreparation() {
+        if (startup_phase_ != StartupPhase::WaitingForFirstPresent)
+            return;
+        startup_phase_ = StartupPhase::PreparingGpu;
+        if (options_.deferred_startup->prepare_gpu)
+            options_.deferred_startup->prepare_gpu();
+        if (rendering_manager_) {
+            rendering_manager_->frameDemandLedger().request(FrameRequest{
+                .reason = FrameReason::Startup,
+                .scope = FrameScope::Gui,
+                .detail = "cuda_warmup_started"});
+        }
+        wakeMainLoop();
+    }
+
+    void VisualizerImpl::syncStartupGpuProgress() {
+        std::optional<GpuProgress> progress;
+        if (startup_phase_ == StartupPhase::PreparingGpu && options_.deferred_startup->gpu_progress)
+            progress = options_.deferred_startup->gpu_progress();
+        if (progress == startup_gpu_progress_)
+            return;
+        startup_gpu_progress_ = progress;
+        if (gui_manager_)
+            gui_manager_->setStartupGpuProgress(progress);
+        if (rendering_manager_) {
+            rendering_manager_->frameDemandLedger().request(FrameRequest{
+                .reason = FrameReason::Startup,
+                .scope = FrameScope::Gui,
+                .detail = "gpu_kernel_progress"});
+        }
+    }
+
+    void VisualizerImpl::advanceStartupLoad() {
+        if (startup_phase_ == StartupPhase::WaitingForFirstPresent) {
+            const auto now = std::chrono::steady_clock::now();
+            if (startup_first_present_deadline_ == std::chrono::steady_clock::time_point{})
+                startup_first_present_deadline_ = now + std::chrono::seconds(1);
+            const auto flags = window_manager_->getWindow() ? SDL_GetWindowFlags(window_manager_->getWindow()) : 0;
+            if ((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 || now >= startup_first_present_deadline_)
+                startStartupGpuPreparation();
+        }
+        const auto fail_startup = [this](std::string reason = {}) {
+            if (!reason.empty() && startup_error_.empty())
+                startup_error_ = std::move(reason);
+            startup_phase_ = StartupPhase::Failed;
+            if (options_.deferred_startup->on_finished)
+                options_.deferred_startup->on_finished(false);
+            window_manager_->requestClose();
+            wakeMainLoop();
+        };
+        if (startup_phase_ == StartupPhase::PreparingGpu) {
+            using GpuStatus = ViewerOptions::DeferredStartup::GpuStatus;
+            const auto gpu_status = options_.deferred_startup->gpu_status
+                                        ? options_.deferred_startup->gpu_status()
+                                        : GpuStatus::Ready;
+            switch (gpu_status) {
+            case GpuStatus::Pending:
+                return;
+            case GpuStatus::Ready:
+                startup_phase_ = StartupPhase::LoadingScene;
+                break;
+            case GpuStatus::Failed:
+                fail_startup();
+                return;
             }
         }
-        return true;
+        if (startup_phase_ == StartupPhase::RestoringCheckpoint) {
+            auto result = data_loader_->pollStartupCheckpoint(
+                !project_lifecycle_ || project_lifecycle_->isBlankUntitledSession());
+            if (!result)
+                return;
+            if (!*result) {
+                const std::string detail = lfs::format_for_developer(result->error());
+                LOG_ERROR("Failed to load checkpoint: {}", detail);
+                fail_startup("Failed to load startup checkpoint: " + detail);
+                return;
+            }
+            clearPendingStartupScenePaths();
+            startup_phase_ = StartupPhase::LoadingScene;
+        }
+        if (startup_phase_ != StartupPhase::LoadingScene)
+            return;
+
+        openStartupProjectIfNeeded();
+        if (const auto path = std::exchange(pending_startup_checkpoint_, std::nullopt)) {
+            LOG_INFO("Loading checkpoint: {}", lfs::core::path_to_utf8(*path));
+            try {
+                data_loader_->startStartupCheckpoint(*path);
+                startup_phase_ = StartupPhase::RestoringCheckpoint;
+            } catch (const std::exception& e) {
+                LOG_ERROR("Could not queue startup checkpoint restore: {}", e.what());
+                fail_startup();
+            }
+            return;
+        }
+        if (const auto path = std::exchange(pending_startup_camera_import_, std::nullopt)) {
+            LOG_INFO("Importing COLMAP cameras: {}", lfs::core::path_to_utf8(*path));
+            lfs::core::events::cmd::ImportColmapCameras{.sparse_path = *path}.emit();
+        }
+    }
+
+    void VisualizerImpl::finishStartupLoad() {
+        if (startup_phase_ != StartupPhase::LoadingScene || pending_startup_camera_import_ || pending_startup_checkpoint_ ||
+            !pending_view_paths_.empty() || !pending_dataset_path_.empty() || !pending_slam_capture_path_.empty())
+            return;
+
+        startup_phase_ = StartupPhase::Ready;
+        if (project_lifecycle_)
+            project_lifecycle_->runStartupRecoveryScan();
+        if (options_.deferred_startup->on_finished)
+            options_.deferred_startup->on_finished(true);
+        wakeMainLoop();
     }
 
     void VisualizerImpl::update() {
@@ -2422,14 +2658,27 @@ namespace lfs::vis {
         const bool preload_running_at_start = python::is_plugin_preload_running();
         window_manager_->updateWindowSize();
 
+        const auto previous_startup_phase = startup_phase_;
+        advanceStartupLoad();
+        if (startup_phase_ == StartupPhase::Failed)
+            return;
+        if (options_.deferred_startup)
+            syncStartupGpuProgress();
+        const bool startup_scene_ready =
+            (startup_phase_ == StartupPhase::Ready && gui_frame_rendered_) || startup_phase_ == StartupPhase::LoadingScene;
+
         // Completion and allocation validation must also run while minimized.
         if (gui_manager_ && gui_manager_->asyncTasks().hasPendingMainThreadCompletions())
             gui_manager_->asyncTasks().pollImportCompletion();
 
+        if (scene_manager_)
+            scene_manager_->syncLearnedSkyboxNode();
+
         // Shader compiles and publications wake the loop without input.
         rendering_manager_->syncCustomPrograms();
 
-        motion_only_wake_skipped_ = !vr_active_ && isMotionOnlyWake();
+        motion_only_wake_skipped_ =
+            !vr_active_ && previous_startup_phase == startup_phase_ && isMotionOnlyWake();
         if (motion_only_wake_skipped_)
             return;
 
@@ -2440,7 +2689,8 @@ namespace lfs::vis {
                 context->flushPipelineCache();
         }
 
-        if (fully_initialized_ && gui_frame_rendered_ && !startup_plugin_preload_started_) {
+        if (fully_initialized_ && gui_frame_rendered_ && !startupLoadPending() &&
+            !startup_plugin_preload_started_) {
             startup_plugin_preload_started_ = true;
             LOG_TIMER("startup.python.preload_plugins_async");
             python::preload_user_plugins_async();
@@ -2582,21 +2832,32 @@ namespace lfs::vis {
         }
 
         if (tool_context_ && !vr_active_) {
-            if (selection_tool_ && selection_tool_->isEnabled())
+            const bool model_alignment = rendering_manager_ && op::modelAlignmentSession();
+            if (!model_alignment && selection_tool_ && selection_tool_->isEnabled())
                 selection_tool_->update(*tool_context_);
-            if (align_tool_ && align_tool_->isEnabled())
+            if (align_tool_ && (align_tool_->isEnabled() || model_alignment))
                 align_tool_->update(*tool_context_);
-            if (scale_distance_tool_ && scale_distance_tool_->isEnabled())
+            if (!model_alignment && scale_distance_tool_ && scale_distance_tool_->isEnabled())
                 scale_distance_tool_->update(*tool_context_);
         }
 
-        if (!gui_frame_rendered_) {
-            // Wait for at least one GUI frame to render before loading data
+        if (!startup_scene_ready) {
+            // Wait for the first GUI frame, GPU preparation and any preceding CLI load.
         } else if (!pending_view_paths_.empty()) {
             auto paths = std::exchange(pending_view_paths_, {});
             LOG_INFO("Loading {} splat file(s)", paths.size());
             if (const auto result = data_loader_->loadSplatFiles(paths); !result) {
                 LOG_ERROR("Failed to load startup splat batch: {}", result.error());
+            }
+        } else if (!pending_slam_capture_path_.empty() && !python::is_plugin_preload_blocking_python()) {
+            auto path = std::exchange(pending_slam_capture_path_, {});
+            auto calibration_path = std::exchange(pending_slam_calibration_path_, {});
+            auto output_path = std::exchange(pending_slam_output_path_, {});
+            const bool auto_start = std::exchange(pending_slam_auto_start_, false);
+            LOG_INFO("Opening SLAM capture in Camera Tracking: {} (auto_start={})",
+                     lfs::core::path_to_utf8(path), auto_start);
+            if (!python::open_slam_capture(std::vector<std::filesystem::path>{path}, auto_start, output_path, calibration_path)) {
+                LOG_ERROR("Failed to open SLAM capture in Camera Tracking: {}", lfs::core::path_to_utf8(path));
             }
         } else if (!pending_dataset_path_.empty()) {
             auto path = std::exchange(pending_dataset_path_, {});
@@ -2615,8 +2876,10 @@ namespace lfs::vis {
                 .emit();
         }
 
+        finishStartupLoad();
+
         // Auto-start training if --train flag was passed
-        if (pending_auto_train_ && trainer_manager_ && trainer_manager_->canStart()) {
+        if (pending_auto_train_ && startup_scene_ready && trainer_manager_ && trainer_manager_->canStart()) {
             pending_auto_train_ = false;
             LOG_INFO("Auto-starting training (--train flag)");
             cmd::StartTraining{}.emit();
@@ -2727,13 +2990,13 @@ namespace lfs::vis {
         if (input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2])
             return true;
 
+        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
+            return true;
+        }
+
         if (selection_tool_ && selection_tool_->isEnabled() && gui_manager_ &&
             gui_manager_->isPositionInViewport(input.mouse_x, input.mouse_y)) {
             return gui_manager_->selectionCursorNeedsRender(input.mouse_x, input.mouse_y);
-        }
-
-        if (gui_manager_ && gui_manager_->passiveMouseMoveNeedsRender(input.mouse_x, input.mouse_y)) {
-            return true;
         }
 
         const auto targets = window_manager_->inputRouter().pointerTargets(input.mouse_x, input.mouse_y);
@@ -2749,7 +3012,8 @@ namespace lfs::vis {
                                                                    const bool drained_store_dirty) {
         FrameDemand demand;
         demand.viewport_export_locked = viewport_export_locked;
-        demand.scene_dirty = (rendering_manager_ && rendering_manager_->pollDirtyState()) ||
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        demand.scene_dirty = (!defer_training_preview && rendering_manager_ && rendering_manager_->pollDirtyState()) ||
                              (vr_active_ && vr_->mirror().rendered);
         demand.continuous_input = input_controller_ && input_controller_->needsCameraAnimationFrame();
         const bool plugin_preload_running = python::is_plugin_preload_running();
@@ -2833,7 +3097,7 @@ namespace lfs::vis {
         return gui_animation_frame_interval_;
     }
 
-    void VisualizerImpl::waitForNextEvent(const bool is_training, const bool continuous_animation) {
+    void VisualizerImpl::waitForNextEvent(const bool /*is_training*/, const bool continuous_animation) {
         if (!window_manager_)
             return;
         if (vr_active_ && vr_->running()) {
@@ -2856,6 +3120,16 @@ namespace lfs::vis {
         // A wake for posted work can be consumed while a frame is paced.
         if (hasPendingWork())
             consider_timeout(0.0, "viewer_work");
+        if (startup_phase_ == StartupPhase::WaitingForFirstPresent)
+            consider_timeout(std::max(0.0, std::chrono::duration<double>(
+                                               startup_first_present_deadline_ - std::chrono::steady_clock::now())
+                                               .count()),
+                             "startup_first_present");
+        if (startup_phase_ == StartupPhase::RestoringCheckpoint) {
+            const auto restore = jobs().active(JobType::StartupCheckpointRestore);
+            if (restore && restore->status == JobStatus::CompletionPending)
+                consider_timeout(0.0, "startup_checkpoint_completion");
+        }
         if (continuous_animation) {
             const double elapsed = std::chrono::duration<double>(
                                        std::chrono::high_resolution_clock::now() - last_frame_time_)
@@ -2876,8 +3150,6 @@ namespace lfs::vis {
             const double settle_wait = rendering_manager_->secondsUntilViewportResizeSettleReady();
             consider_timeout(std::max(kResizeSettleMinWaitSeconds, settle_wait), "resize_settle");
         }
-        if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry())
-            consider_timeout(kArenaRetryPollSeconds, "arena_retry");
         if (vr_active_)
             consider_timeout(kVrSessionPollSeconds, "vr_session");
         if (rendering_manager_) {
@@ -2885,13 +3157,25 @@ namespace lfs::vis {
             if (std::isfinite(settle_wait))
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
-        if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning())
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool poll_arena_retry = !defer_training_preview && rendering_manager_ &&
+                                      rendering_manager_->hasParkedArenaRetry();
+        // The window manager ends a wait early for its own work, such as a due swapchain
+        // resize, without reporting an event. One frame per display interval picks that up.
+        if (poll_arena_retry)
+            consider_timeout(displayFrameInterval(), "arena_retry");
+        if (defer_training_preview) {
+            consider_timeout(0.1, "training_preparation");
+        } else if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds,
                                       rendering_manager_->secondsUntilTrainingRefresh()),
                              "training_refresh");
-        if (rendering_manager_ && is_training)
-            consider_timeout(rendering_manager_->secondsUntilVksplatScratchRelease(),
-                             "scratch_release");
+        }
+        if (rendering_manager_ && !defer_training_preview && !isPreparingStartupGpu()) {
+            const double scratch_wait = rendering_manager_->secondsUntilVksplatScratchRelease();
+            if (std::isfinite(scratch_wait))
+                consider_timeout(scratch_wait, "scratch_release");
+        }
         if (const auto progress_wait =
                 training_progress_publisher_.secondsUntilDue(std::chrono::steady_clock::now()))
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, *progress_wait),
@@ -2926,7 +3210,27 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, flush_wait), "pipeline_cache");
         }
 
-        window_manager_->waitEvents(wait_seconds);
+        if (poll_arena_retry) {
+            // Poll only the arena here. A frame starts once it is ready or another wake is due.
+            const auto wait_started = std::chrono::steady_clock::now();
+            const bool was_closing = window_manager_->shouldClose();
+            double remaining = *wait_seconds;
+            do {
+                window_manager_->waitEvents(std::min(kArenaRetryWaitStepSeconds, remaining));
+                if (window_manager_->frameInput().had_event || hasPendingWork() ||
+                    (!was_closing && window_manager_->shouldClose()))
+                    break;
+                rendering_manager_->pollParkedArenaRetry();
+                if (!rendering_manager_->hasParkedArenaRetry()) {
+                    timeout_source = kArenaReadyWake;
+                    break;
+                }
+                remaining = *wait_seconds -
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_started).count();
+            } while (remaining > 0.0);
+        } else {
+            window_manager_->waitEvents(wait_seconds);
+        }
         last_wake_reason_ = window_manager_->frameInput().had_event ? "event" : "timeout";
         last_wake_timeout_source_ = window_manager_->frameInput().had_event ? "none" : timeout_source;
     }
@@ -2937,8 +3241,19 @@ namespace lfs::vis {
 
     void VisualizerImpl::updateVrSession() {
         const auto request = std::exchange(vr_request_, std::nullopt);
+        if (vr_active_ && request == false) {
+            exitVr();
+            return;
+        }
         if (!vr_active_ && request != true)
             return;
+        if (scene_manager_ && scene_manager_->hasVisibleTemporalSplats()) {
+            if (vr_active_)
+                exitVr();
+            lfs::ErrorBus::instance().publish(vrNotice(
+                lfs::ErrorCode::Unsupported, LOC("scene.temporal_operation_unavailable"), LFS_SOURCE_SITE_CURRENT()));
+            return;
+        }
         auto* const context = window_manager_ ? window_manager_->getGraphicsContext() : nullptr;
         const bool training = trainer_manager_ &&
                               (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending());
@@ -2947,7 +3262,7 @@ namespace lfs::vis {
                              op::operators().hasModalOperator() ||
                              (gui_manager_ && (gui_manager_->isViewportExportLocked() || gui_manager_->isModalWindowOpen()));
         if (vr_active_) {
-            if (request == false || blocked || !vr_->active() ||
+            if (blocked || !vr_->active() ||
                 app_store().scene_generation.get() != vr_scene_generation_)
                 exitVr();
         } else if (blocked || !hasRenderableGaussians(scene_manager_->getModelForRendering())) {
@@ -3037,11 +3352,240 @@ namespace lfs::vis {
         return true;
     }
 
-    void VisualizerImpl::render() {
+    std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request, const int supersampling) {
+        const auto aperture = beginApertureExport(export_request, supersampling, false);
+        if (!aperture)
+            return {};
+        bool rendered = false;
+        try {
+            rendered = renderApertureSample(*aperture, 0);
+        } catch (...) {
+            releaseApertureExport();
+            throw;
+        }
+        releaseApertureExport();
+        return rendered ? std::make_shared<core::Tensor>(encodeApertureExport(*aperture)) : nullptr;
+    }
 
-        if (auto* const ctx = window_manager_ ? window_manager_->getGraphicsContext() : nullptr)
+    std::unique_ptr<ApertureExport> VisualizerImpl::beginApertureExport(const ExportImageRequest& export_request,
+                                                                        const int supersampling, const bool sample_aperture) {
+        if (supersampling < 1 || supersampling > 4)
+            throw std::invalid_argument("dof_supersampling must be between 1 and 4");
+        const glm::ivec2 size{export_request.width, export_request.height};
+        if (export_request.mode == ExportPostProcessMode::Transparent)
+            return {};
+        if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
+            !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
+            return {};
+        }
+        auto* const context = window_manager_->getGraphicsContext();
+        auto settings = rendering_manager_->getSettings();
+        if (!context ||
+            ((supersampling != 1 || sample_aperture) && !settings.depth_of_field) ||
+            !RenderingManager::viewportCameraEffectsActive(settings, scene_manager_.get())) {
+            return {};
+        }
+        if (context->terminalState() != RendererTerminalState::Running)
+            throw std::runtime_error(context->lastError().empty() ? "The viewport renderer is unavailable" : context->lastError());
+        if (!offscreen_renderer_)
+            offscreen_renderer_ = std::make_unique<OffscreenViewportRenderer>(*context);
+        if (!offscreen_renderer_->supported(cameraEffectsNeedDepth(settings)))
+            throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
+        if (context->hasActiveFrame())
+            throw std::runtime_error("Cannot export camera effects while a frame is being drawn");
+        if (std::max(size.x, size.y) > std::numeric_limits<int>::max() / supersampling)
+            throw std::invalid_argument("Offscreen viewport dimensions exceed the graphics limits");
+        const DofSchedule dof_schedule(static_cast<std::uint32_t>(size.y));
+        const std::uint64_t dof_scratch_bytes =
+            settings.depth_of_field ? dof_schedule.scratchBytes(static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y))
+                                    : 0;
+        if (const auto fits = offscreen_renderer_->checkSize(size * supersampling, dof_scratch_bytes, sample_aperture); !fits)
+            throw std::invalid_argument(offscreenErrorText(fits.error()));
+
+        const bool orthographic = export_request.orthographic_override.value_or(settings.orthographic);
+        settings.orthographic = orthographic;
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            settings.ortho_scale = *export_request.ortho_scale_override;
+        }
+        if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
+            settings.focal_length_mm = export_request.focal_length_mm;
+        if (export_request.mode == ExportPostProcessMode::Opaque)
+            settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        auto aperture = std::make_unique<ApertureExport>(ApertureExport{
+            .settings = settings,
+            .viewport = getViewport(),
+            .size = size,
+            .reference_height = export_request.reference_height});
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            aperture->viewport.ortho_scale_override.reset();
+        }
+        const glm::ivec2 render_size = size * supersampling;
+        aperture->viewport.setViewMatrix(export_request.rotation, export_request.translation);
+        aperture->viewport.windowSize = render_size;
+        aperture->viewport.frameBufferSize = render_size;
+        const int ortho_ref_height =
+            export_request.reference_height > 0 ? export_request.reference_height : render_size.y;
+        const float render_ortho_scale = aperture->viewport.rasterOrthoScale(
+            settings.ortho_scale, render_size.y, static_cast<float>(ortho_ref_height));
+        const float ortho_extent_world =
+            orthographic ? static_cast<float>(render_size.y) / rendering::sanitizeRasterOrthoScale(render_ortho_scale)
+                         : 0.0f;
+        rendering::FrameView view;
+        view.size = render_size;
+        view.focal_length_mm = settings.focal_length_mm;
+        view.orthographic = orthographic;
+        view.ortho_scale = render_ortho_scale;
+        aperture->lens = {.focus_distance = settings.focusDistanceForView(aperture->viewport.getViewMatrix()),
+                          .pupil_radius = orthographic ? settings.depthOfFieldOrthoSlope(ortho_extent_world)
+                                                       : settings.depthOfFieldPupilRadius(),
+                          .intrinsics = view.getCameraIntrinsics(),
+                          .output_scale = static_cast<float>(supersampling),
+                          .orthographic = orthographic};
+        if (sample_aperture) {
+            const auto& samples = apertureLattice();
+            aperture->samples.assign(samples.begin(), samples.end());
+            if (!orthographic) {
+                constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
+                const float background_radius =
+                    aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
+                if (largest_cell * background_radius > dof_schedule.radius_limit)
+                    LOG_WARN("Depth of field export: the background blur of {:.0f} pixels is too wide to fill evenly", background_radius);
+            }
+        }
+        aperture->revision = rendering_manager_->offscreenRevision(*scene_manager_, render_size.y, aperture->reference_height);
+        return aperture;
+    }
+
+    void VisualizerImpl::requireUnchangedView(const ApertureExport& aperture) const {
+        if (aperture.samples.size() == 1)
+            return; // A single render cannot disagree with another one.
+        if (vr_active_ || !RenderingManager::viewportCameraEffectsActive(aperture.settings, scene_manager_.get()) ||
+            rendering_manager_->offscreenRevision(*scene_manager_, aperture.viewport.windowSize.y, aperture.reference_height) != aperture.revision)
+            throw std::runtime_error("The scene, playback time or viewport size changed during the export");
+    }
+
+    bool VisualizerImpl::renderApertureSample(ApertureExport& aperture, const std::size_t index) {
+        requireUnchangedView(aperture);
+        const auto& sample = aperture.samples.at(index);
+        const bool several = aperture.samples.size() > 1;
+        const glm::ivec2 render_size = aperture.viewport.windowSize;
+        const auto camera = aperture.lens.apertureCamera(aperture.viewport.getRotationMatrix(), aperture.viewport.getTranslation(), sample.position);
+        auto viewport = aperture.viewport;
+        viewport.setViewMatrix(viewport.getRotationMatrix(), camera.translation);
+        auto lens = aperture.lens;
+        lens.intrinsics = camera.intrinsics;
+        const glm::vec2 ortho_shear = several && lens.orthographic ? camera.ortho_shear : glm::vec2(0.0f);
+        const auto view_state = offscreen_renderer_->begin();
+        if (!view_state)
+            throw std::runtime_error(offscreenErrorText(view_state.error()));
+        const RenderingManager::RenderContext request{
+            .view = rendering_manager_->activeViewId(),
+            .viewport = viewport,
+            .settings = aperture.settings,
+            .screen_size_px = render_size,
+            .scene_manager = scene_manager_.get(),
+            .graphics_context = window_manager_->getGraphicsContext(),
+            .deterministic_export = true,
+            .offscreen_view = *view_state,
+            .offscreen_reference_height = aperture.reference_height,
+            .offscreen_render_scale = lens.output_scale,
+            .intrinsics_override = several && !lens.orthographic ? std::optional(camera.intrinsics) : std::nullopt,
+            .ortho_shear = ortho_shear,
+            .ortho_focus_distance = lens.focus_distance};
+        const auto output = rendering_manager_->renderFrame(request);
+        if (output.offscreen_unsupported)
+            return false;
+        if (!output.rendered || output.size != render_size)
+            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+        const auto capture = offscreen_renderer_->compose(
+            output,
+            gui::GuiManager::offscreenViewportDesc(aperture.settings, viewport.getViewMatrix(), lens, render_size.y,
+                                                   sample.half_extent, ortho_shear),
+            several);
+        if (!capture)
+            throw std::runtime_error(offscreenErrorText(capture.error()));
+        if (capture->width != render_size.x || capture->height != render_size.y)
+            throw std::runtime_error("Unexpected offscreen viewport dimensions");
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        if (!several && render_size == aperture.size) {
+            aperture.image = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+            auto* dst = aperture.image.ptr<std::uint8_t>();
+            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                std::memcpy(dst, capture->rgba.data() + i, 3);
+            return true;
+        }
+        // Capture bytes are display encoded. Average light, then encode once for PNG/JPEG.
+        static const auto linear = [] {
+            std::array<float, 256> values{};
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
+            return values;
+        }();
+        aperture.light.resize(width * height, glm::vec3(0.0f));
+        const auto stride = static_cast<std::size_t>(capture->width) * 4;
+        const auto factor = static_cast<std::size_t>(render_size.x) / width;
+        const float weight = sample.weight / static_cast<float>(factor * factor);
+        tbb::parallel_for(std::size_t{0}, height, [&](const std::size_t y) {
+            for (std::size_t x = 0; x < width; ++x) {
+                const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
+                glm::vec3 sum(0.0f);
+                for (std::size_t row = 0; row < factor; ++row) {
+                    for (std::size_t column = 0; column < factor; ++column) {
+                        const auto* pixel = source + row * stride + column * 4;
+                        sum += glm::vec3(linear[pixel[0]], linear[pixel[1]], linear[pixel[2]]);
+                    }
+                }
+                aperture.light[y * width + x] += weight * sum;
+            }
+        });
+        return true;
+    }
+
+    core::Tensor VisualizerImpl::encodeApertureExport(ApertureExport& aperture) const {
+        requireUnchangedView(aperture);
+        if (aperture.light.empty())
+            return std::move(aperture.image);
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        auto rgb = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+        tbb::parallel_for(std::size_t{0}, height, [&, dst = rgb.ptr<std::uint8_t>()](const std::size_t y) {
+            for (std::size_t i = y * width * 3; i < (y + 1) * width * 3; ++i) {
+                const float light = std::clamp(aperture.light[i / 3][static_cast<int>(i % 3)], 0.0f, 1.0f);
+                const float encoded = light <= 0.0031308f
+                                          ? light * 12.92f
+                                          : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
+                dst[i] = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
+            }
+        });
+        return rgb;
+    }
+
+    void VisualizerImpl::releaseApertureExport() {
+        if (offscreen_renderer_)
+            offscreen_renderer_->release();
+        rendering_manager_->releasePreviewImageResources();
+    }
+
+    bool VisualizerImpl::trainingPreviewDeferred() const {
+        return options_.deferred_startup && options_.deferred_startup->defer_first_training_preview &&
+               trainer_manager_ &&
+               trainer_manager_->isWaitingForFirstTrainingProgress();
+    }
+
+    void VisualizerImpl::render() {
+        if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
+            return;
+
+        if (computeDeviceLost())
+            applyFrameStateEffects(frame_state_.on_renderer_terminal(RendererTerminalState::DeviceLost));
+        else if (auto* const ctx = window_manager_ ? window_manager_->getGraphicsContext() : nullptr)
             applyFrameStateEffects(frame_state_.on_renderer_terminal(ctx->terminalState()));
         if (frame_state_.state() == FrameStateMachine::State::RendererDead) {
+            atmosphere_animation_demand_.release();
+            last_atmosphere_present_.reset();
             exitVr();
             // Keep the CPU event and MCP queues responsive without issuing another GPU frame.
             scene_capture_jobs_.cancelAll();
@@ -3055,7 +3599,8 @@ namespace lfs::vis {
 
         if (motion_only_wake_skipped_) {
             motion_only_wake_skipped_ = false;
-            window_manager_->pollEvents();
+            const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
+            waitForNextEvent(is_training, false);
             return;
         }
         if (vr_active_ && !renderVrFrame())
@@ -3064,21 +3609,33 @@ namespace lfs::vis {
         // Frames no input asked for (GUI animation, Python redraws, training updates) would run far
         // above the display rate when presenting does not block. Wakes without input start at most
         // one display interval after the last presented frame started; requests stay queued for this
-        // frame, and work posted meanwhile is picked up by the next wait.
+        // frame. Posted work and an arena turn granted to a parked retry end the wait: training
+        // blocks on both.
         // Stochastic refinement is finite work, not a periodic animation. Keep
         // polling input between samples, but let available GPU slots advance it.
         const bool refinement_pending = rendering_manager_ &&
                                         rendering_manager_->frameDemandLedger().hasPendingRequest(
                                             FrameReason::StochasticAccumulation);
-        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending) {
+        // The preceding wait may already have been granted the arena turn.
+        const bool arena_ready = last_wake_timeout_source_ == kArenaReadyWake;
+        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending && !arena_ready) {
             const auto ready_at = *last_presented_frame_start_ +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double>(displayFrameInterval()));
-            while (!window_manager_->frameInput().hasUserInput()) {
-                const double remaining =
+            while (!window_manager_->frameInput().hasUserInput() && !window_manager_->shouldClose()) {
+                if (hasPendingWork())
+                    break;
+                double remaining =
                     std::chrono::duration<double>(ready_at - std::chrono::steady_clock::now()).count();
                 if (remaining <= 0.0)
                     break;
+                if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry() &&
+                    !isPreparingTrainingPreview()) {
+                    rendering_manager_->pollParkedArenaRetry();
+                    if (!rendering_manager_->hasParkedArenaRetry())
+                        break;
+                    remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
+                }
                 window_manager_->waitEvents(remaining);
             }
         }
@@ -3199,6 +3756,9 @@ namespace lfs::vis {
         if (gui_manager_)
             gui_manager_->sequencerUI().tickPlaybackBeforeSceneRender();
 
+        if (selection_tool_ && !vr_active_ && !op::modelAlignmentSession())
+            selection_tool_->syncFiltersBeforeRender();
+
         bool deterministic_scene_capture = false;
         if (scene_capture_jobs_.hasPending()) {
             const bool has_mesh = scene_manager_ &&
@@ -3211,13 +3771,37 @@ namespace lfs::vis {
         }
 
         const bool is_training = trainer_manager_ && trainer_manager_->isTrainingActive();
+        const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool preview_was_deferred = std::exchange(training_preview_deferred_, defer_training_preview);
         if (rendering_manager_) {
+            if (preview_was_deferred && !defer_training_preview)
+                rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::TrainingProgress);
+        }
+        if (rendering_manager_ && !defer_training_preview) {
             rendering_manager_->pollTrainingRefresh(
                 trainer_manager_ && trainer_manager_->isRunning(),
                 trainer_manager_ ? trainer_manager_->getCurrentIteration() : 0);
             rendering_manager_->pollParkedArenaRetry();
         }
         const FrameDemand frame_demand = collectFrameDemand(viewport_export_locked, store_dirty);
+        auto* const window = window_manager_->getWindow();
+        const bool presentable = window && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+        const bool atmosphere_drift =
+            gui_manager_ && !vr_active_ && !viewport_export_locked && presentable &&
+            std::ranges::any_of(visible_views, [this](const ViewId id) {
+                const auto settings = rendering_manager_->settingsForView(id);
+                return hasCameraAtmosphere(settings) && settings.haze_variation > 0.0f && settings.haze_speed > 0.0f &&
+                       RenderingManager::viewportDepthOfFieldEligible(settings, scene_manager_.get());
+            });
+        if (atmosphere_drift && !atmosphere_animation_demand_.active()) {
+            // Only composition changes. The ledger paces attempts even when
+            // acquisition fails, and stationary frames reuse the scene buffers.
+            atmosphere_animation_demand_ = rendering_manager_->frameDemandLedger().hold(
+                FrameReason::Playback, FrameScope::Gui, 0, 0, [] { return true; }, "camera_atmosphere");
+        } else if (!atmosphere_drift) {
+            atmosphere_animation_demand_.release();
+            last_atmosphere_present_.reset();
+        }
         rendering_manager_->refreshIdleFps(FrameClock::now());
         auto ledger_plan = rendering_manager_->frameDemandLedger().plan(
             std::chrono::steady_clock::now());
@@ -3252,14 +3836,14 @@ namespace lfs::vis {
             // render event. Reconcile those inputs, while preserving existing
             // surgical invalidations and deliberate deferrals.
             if (const auto target = findView(id);
-                !dirty && target.valid() && view.has_rendered_input_fingerprint_ &&
+                !dirty && !defer_training_preview && target.valid() && view.has_rendered_input_fingerprint_ &&
                 !frame_demand.viewport_export_locked && !frame_demand.viewport_resize_deferring &&
                 rendering_manager_->viewInputFingerprint(*target.viewport, scene_manager_.get(), id) !=
                     view.last_rendered_input_fingerprint_)
                 dirty = DirtyFlag::ALL;
             planDirtyView(ledger_plan, mask, dirty);
             const auto target = findView(id);
-            if (target.valid() && view.has_rendered_input_fingerprint_ && ledger_plan.present &&
+            if (target.valid() && !defer_training_preview && view.has_rendered_input_fingerprint_ && ledger_plan.present &&
                 !(ledger_plan.render_views & mask) &&
                 (rendering_manager_->viewInputFingerprint(*target.viewport, scene_manager_.get(), id) !=
                      view.last_rendered_input_fingerprint_ ||
@@ -3270,8 +3854,14 @@ namespace lfs::vis {
                 LOG_ERROR("stale view {}: view inputs changed without a view render", id);
             }
         }
-        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_)
+        if (defer_training_preview)
+            ledger_plan.render_views = 0;
+        // Idle scratch maintenance can release CUDA allocations.
+        // Leave it until the warmup worker releases the driver.
+        if (!vr_active_ && ledger_plan.render_views == 0 && rendering_manager_ &&
+            !defer_training_preview && !isPreparingStartupGpu()) {
             rendering_manager_->releaseIdleVksplatScratch(is_training);
+        }
         if (gui_frame_rendered_ && !ledger_plan.present) {
             if (scene_capture_jobs_.hasActive())
                 scene_capture_jobs_.cancelActive();
@@ -3336,6 +3926,7 @@ namespace lfs::vis {
         std::optional<std::chrono::steady_clock::time_point>
             project_frame_started;
         bool capture_view_rendered = false;
+        std::vector<std::shared_ptr<python::ViewportPresentationReceipt>> viewport_presentations;
         if (ledger_plan.render_views != 0 && !viewport_export_locked && !interactive_transition_settling &&
             !frame_state_.scene_render_suspended()) {
             if (!python::is_plugin_preload_running() && frame_demand.python_redraw && gui_manager_)
@@ -3345,6 +3936,7 @@ namespace lfs::vis {
             const bool preview_refresh_only =
                 gui_frame_rendered_ && frame_demand.onlySceneDirty() &&
                 rendering_manager_->pendingDirtyMask() == DirtyFlag::SPLATS;
+            viewport_presentations = python::capture_viewport_presentations();
             ViewMask rendered_views = 0;
             for (const auto id : visible_views) {
                 const auto mask = rendering_manager_->viewMask(id);
@@ -3377,7 +3969,9 @@ namespace lfs::vis {
                 capture_view_rendered = capture_view_rendered || viewport_frame.rendered;
                 auto& view = rendering_manager_->viewState(id);
                 if (!view.parked_arena_retry_) {
-                    rendering_manager_->retainVksplatScratch();
+                    // Passive training previews must not restart the idle scratch release timer.
+                    if (!(is_training && preview_refresh_only))
+                        rendering_manager_->retainVksplatScratch();
                     // An overlay-only refresh returns the cached image and is not a view render.
                     if (viewport_frame.rendered)
                         rendered_views |= mask;
@@ -3392,6 +3986,8 @@ namespace lfs::vis {
                 rendering_manager_->publishFrameToInterop(id, viewport_frame);
             }
             rendering_manager_->countViewsRendered(rendered_views, ledger_plan);
+            if (!capture_view_rendered)
+                viewport_presentations.clear();
             if (preview_refresh_only && rendering_manager_->hasParkedArenaRetry()) {
                 if (scene_capture_jobs_.hasActive())
                     scene_capture_jobs_.cancelActive();
@@ -3419,6 +4015,7 @@ namespace lfs::vis {
             // Count only successful presents, including GUI-only frames.
             if (presented_gui_frame && rendering_manager_) {
                 rendering_manager_->countPresentedFrame(ledger_plan);
+                python::complete_viewport_presentations(viewport_presentations);
                 std::string reasons;
                 std::string details;
                 DirtyMask flags = 0;
@@ -3452,6 +4049,16 @@ namespace lfs::vis {
             completeSceneCaptureFrame(false);
             processRenderWorkQueue();
         }
+        if (presented_gui_frame && atmosphere_drift) {
+            if (last_atmosphere_present_) {
+                const double elapsed = std::chrono::duration<double>(frame_started_at - *last_atmosphere_present_).count();
+                if (elapsed <= 2.0)
+                    rendering_manager_->advanceCameraAtmosphere(elapsed);
+            }
+            last_atmosphere_present_ = frame_started_at;
+        } else {
+            last_atmosphere_present_.reset();
+        }
         if (project_frame_started && project_lifecycle_) {
             project_lifecycle_->noteProjectFrameRendered(
                 std::chrono::duration<double, std::milli>(
@@ -3469,7 +4076,7 @@ namespace lfs::vis {
             tryApplyProjectSessionRestore();
         }
         gui_frame_rendered_ = true;
-        if (first_gui_frame && project_lifecycle_) {
+        if (first_gui_frame && project_lifecycle_ && !options_.deferred_startup) {
             project_lifecycle_->runStartupRecoveryScan();
         }
         if (first_gui_frame) {
@@ -3500,6 +4107,8 @@ namespace lfs::vis {
             if (auto* const graphics_context = window_manager_->getGraphicsContext())
                 static_cast<void>(graphics_context->waitForNextFrameSlot());
         }
+        if (presented_gui_frame)
+            startStartupGpuPreparation();
         waitForNextEvent(is_training, next_demand.needsContinuousLoop());
     }
 
@@ -3535,6 +4144,9 @@ namespace lfs::vis {
 #endif
             return true;
         };
+
+        if (frame_state_.state() == FrameStateMachine::State::RendererDead)
+            return finish_close();
 
         // ForceExit / Discard: skip save. If training is still
         // running, stop and wait (terminal write may still run as
@@ -3631,21 +4243,15 @@ namespace lfs::vis {
                 return false;
             case project::ProjectLifecycle::
                 CloseSaveStatus::Failed: {
-                const auto detail =
-                    project_lifecycle_
-                        ->closeSaveError();
-                lfs::ErrorBus::instance().publish(
-                    makeFrameNotification(
-                        lfs::ErrorCode::Unavailable,
-                        lfs::ErrorDomain::IO,
-                        lfs::Severity::Error,
-                        lfs::ErrorSurface::Toast,
-                        "The project could not be saved before exit.",
-                        detail,
-                        {},
-                        LFS_SOURCE_SITE_CURRENT(),
-                        gui::error_op::kSave));
-                break;
+                const auto detail = project_lifecycle_->closeSaveError();
+                abandonSaveAndExitAttempt();
+                project_lifecycle_->publishSaveFailure(lfs::make_error(lfs::ErrorInit{
+                                                           .code = lfs::ErrorCode::Unavailable,
+                                                           .domain = lfs::ErrorDomain::IO,
+                                                           .detail = detail,
+                                                           .detection = LFS_SOURCE_SITE_CURRENT()}),
+                                                       {.regenerate_preview = false});
+                return false;
             }
             case project::ProjectLifecycle::
                 CloseSaveStatus::NeedsPrompt:
@@ -3679,6 +4285,23 @@ namespace lfs::vis {
         }
 
         beginShutdown();
+        if (data_loader_)
+            data_loader_->discardStartupCheckpoint();
+
+        // Retire any in-flight Vulkan frames and detach VkSplat/viewport descriptors
+        // from CUDA external memory BEFORE hiding the window or destroying the trainer.
+        // Otherwise destroying Trainer/SplatData/GlobalArenaManager while a Vulkan frame
+        // is still executing causes VK_ERROR_DEVICE_LOST (-4) and a multi-second GPU reset.
+        if (gui_manager_) {
+            gui_manager_->shutdownViewportCompositors();
+        }
+        offscreen_renderer_.reset();
+        if (rendering_manager_) {
+            rendering_manager_->releaseSceneModelResources();
+        }
+        if (window_manager_) {
+            window_manager_->hideWindow();
+        }
 
         if (trainer_manager_) {
             trainer_manager_.reset();
@@ -3722,9 +4345,17 @@ namespace lfs::vis {
         if (parameter_manager_) {
             parameter_manager_->setSessionDefaults(params);
         }
-        pending_auto_train_ = params.optimization.auto_train;
+        pending_auto_train_ = params.optimization.auto_train && !params.slam_capture_path.has_value();
+        if (options_.deferred_startup) {
+            pending_startup_camera_import_ = params.import_cameras_path;
+            pending_startup_checkpoint_ = params.resume_checkpoint;
+        }
         pending_view_paths_ = params.view_paths;
         pending_dataset_path_ = params.dataset.data_path;
+        pending_slam_capture_path_ = params.slam_capture_path.value_or(std::filesystem::path{});
+        pending_slam_calibration_path_ = params.slam_capture_path ? params.slam_calibration : std::filesystem::path{};
+        pending_slam_output_path_ = params.slam_capture_path ? params.dataset.output_path : std::filesystem::path{};
+        pending_slam_auto_start_ = params.slam_capture_path.has_value() && params.optimization.auto_train;
 
         if (params.cli_bg_color_set && rendering_manager_) {
             auto render_settings = rendering_manager_->getSettings();
@@ -3802,11 +4433,18 @@ namespace lfs::vis {
 
         LOG_INFO("Loading checkpoint for training: {}", lfs::core::path_to_utf8(path));
         auto result = data_loader_->loadCheckpointForTraining(path);
-        if (result) {
-            pending_view_paths_.clear();
-            pending_dataset_path_.clear();
-        }
+        if (result)
+            clearPendingStartupScenePaths();
         return result;
+    }
+
+    void VisualizerImpl::clearPendingStartupScenePaths() {
+        pending_view_paths_.clear();
+        pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
     }
 
     void VisualizerImpl::consolidateModels() {
@@ -3825,6 +4463,8 @@ namespace lfs::vis {
             }))
             return {};
         if (scene_manager_ && scene_manager_->canClearScene()) {
+            if (rendering_manager_ && op::modelAlignmentSession())
+                op::operators().cancelModalOperator();
             data_loader_->cancelPendingImports();
             if (gui_manager_)
                 gui_manager_->asyncTasks().cancelImport(false);
@@ -3908,7 +4548,7 @@ namespace lfs::vis {
                    SceneManager::ContentType::Dataset;
     }
 
-    bool VisualizerImpl::resetUntitledSessionForReplaceLoad() {
+    bool VisualizerImpl::resetUntitledSessionForReplaceLoad(const bool cancel_pending_import) {
         if (!project_lifecycle_) {
             return true;
         }
@@ -3918,15 +4558,17 @@ namespace lfs::vis {
         if (project_lifecycle_->isBlankUntitledSession()) {
             return true;
         }
-        if (gui_manager_) {
+        if (gui_manager_ && cancel_pending_import) {
             gui_manager_->asyncTasks().cancelImport();
         }
         std::optional<lfs::io::project::ParameterManagerSnapshot>
             parameter_snapshot;
+        std::optional<ParameterManager::CameraMaskAutoState> camera_mask_auto_state;
         bool parameters_dirty = false;
         if (auto* const param_mgr = getParameterManager();
             param_mgr && param_mgr->ensureLoaded()) {
             parameters_dirty = param_mgr->isDirty();
+            camera_mask_auto_state = param_mgr->captureCameraMaskAutoState();
             if (auto captured =
                     param_mgr->capturePendingProjectState();
                 captured) {
@@ -3938,7 +4580,7 @@ namespace lfs::vis {
             loader_params = data_loader_->getParameters();
         }
         if (auto created = project_lifecycle_->newProject(
-                ProjectSwitchDisposition::DiscardChanges);
+                ProjectSwitchDisposition::DiscardChanges, project::ProjectLifecycle::NewProjectPurpose::ReplaceLoad);
             !created) {
             LOG_ERROR(
                 "Replace-load session reset failed: {}",
@@ -3949,6 +4591,9 @@ namespace lfs::vis {
             param_mgr && parameter_snapshot) {
             param_mgr->installValidatedPendingProjectState(
                 *parameter_snapshot);
+            if (camera_mask_auto_state) {
+                param_mgr->restoreCameraMaskAutoState(*camera_mask_auto_state);
+            }
             if (parameters_dirty) {
                 param_mgr->markDirty();
             }
@@ -3985,11 +4630,22 @@ namespace lfs::vis {
                 cmd.is_dataset, cmd.replace, cmd.discard_changes)) {
             return false;
         }
+        std::function<void(bool)> continue_load;
+        // Replay a single dataset request with its options after confirmation.
+        if (cmd.preserve_view || cmd.ply_sequence_fps > 0.0f || (cmd.is_dataset && cmd.paths.empty())) {
+            continue_load = [cmd](bool stop_training) {
+                auto confirmed = cmd;
+                confirmed.discard_changes = true;
+                confirmed.stop_training = stop_training;
+                confirmed.emit();
+            };
+        }
         lfs::core::events::cmd::ShowLoadFileConfirmation{
             .paths = cmd.paths.empty() ? std::vector<std::filesystem::path>{cmd.path} : cmd.paths,
             .is_dataset = cmd.is_dataset,
             .replace = cmd.replace,
-            .user_batch = cmd.user_batch}
+            .user_batch = cmd.user_batch,
+            .continue_load = std::move(continue_load)}
             .emit();
         return true;
     }
@@ -4058,6 +4714,10 @@ namespace lfs::vis {
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_open_path_.clear();
         if (pending_training_action_ == PendingTrainingAction::Reset) {
@@ -4190,6 +4850,10 @@ namespace lfs::vis {
         }
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         if (shouldDeferProjectSwitchForTraining()) {
             pending_training_action_ =
@@ -4356,22 +5020,47 @@ namespace lfs::vis {
         }
     }
 
+    void VisualizerImpl::resetDepthFilters() {
+        if (selection_tool_)
+            selection_tool_->resetDepthFilterForNewScene();
+        if (!rendering_manager_)
+            return;
+        const ViewSettings defaults;
+        for (const auto id : screen_service_.screen().views()) {
+            rendering_manager_->editViewSettings(id.value, [&](ViewSettings& settings) {
+                settings.depth_filter_enabled = defaults.depth_filter_enabled;
+                settings.depth_filter_transform = defaults.depth_filter_transform;
+                settings.depth_filter_min = defaults.depth_filter_min;
+                settings.depth_filter_max = defaults.depth_filter_max;
+            });
+        }
+    }
+
     void VisualizerImpl::resetProjectState(const bool reset_panel_registry) {
         if (input_controller_)
             input_controller_->setNavigationUpAxis(NavigationUpAxis::LegacyY);
+        resetDepthFilters();
         if (trainer_manager_) {
             trainer_manager_->clearRestoredProjectMetrics();
         }
         if (auto* const param_mgr = services().paramsOrNull()) {
             param_mgr->clearSession();
         }
+        // Every project reset clears native schedule state, independent of panel-registry lifetime.
+        if (trainer_manager_)
+            trainer_manager_->clearAutoScheduleSession();
 
         if (data_loader_) {
             data_loader_->setParameters({});
         }
+        python::bump_scene_generation();
 
         pending_view_paths_.clear();
         pending_dataset_path_.clear();
+        pending_slam_capture_path_.clear();
+        pending_slam_calibration_path_.clear();
+        pending_slam_output_path_.clear();
+        pending_slam_auto_start_ = false;
         pending_auto_train_ = false;
         pending_training_action_ = PendingTrainingAction::None;
         pending_training_action_posted_ = false;
@@ -4506,6 +5195,8 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::deactivateProjectTools() {
+        if (rendering_manager_ && op::modelAlignmentSession())
+            op::operators().cancelModalOperator();
         lfs::core::events::tools::SetToolbarTool{
             .tool_mode = static_cast<int>(ToolType::None)}
             .emit();
@@ -4720,14 +5411,30 @@ namespace lfs::vis {
             !preflight) {
             return std::unexpected(std::string(preflight.error().user_message()));
         }
+        if (trainer_manager_->hasTrainer() && !trainer_manager_->hasInitializedTrainer()) {
+            if (auto preflight = trainer_manager_->preflightFreshStart(); !preflight) {
+                const std::string message(preflight.error().user_message());
+                lfs::ErrorBus::instance().publish(makeFrameNotification(
+                    preflight.error().code(),
+                    lfs::ErrorDomain::Training,
+                    lfs::Severity::Error,
+                    lfs::ErrorSurface::Modal,
+                    message, message, {}, LFS_SOURCE_SITE_CURRENT(), "training.start"));
+                return std::unexpected(message);
+            }
+        }
         if (project_lifecycle_) {
             if (auto prepared =
                     project_lifecycle_
                         ->prepareTrainingStartProjectAsync([this]() -> lfs::Result<void> {
                             if (!trainer_manager_->startTraining()) {
+                                const std::string reason =
+                                    trainer_manager_->getLastError().empty()
+                                        ? "The training manager rejected the start request."
+                                        : trainer_manager_->getLastError();
                                 return visualizerFailure<void>(
                                     lfs::ErrorCode::FailedPrecondition,
-                                    "The training manager rejected the start request.",
+                                    reason,
                                     "Training start rejected after project preparation", "training.start");
                             }
                             return {};
@@ -4913,14 +5620,9 @@ namespace lfs::vis {
         if (auto saved =
                 projectSaveAsFromDialog(path, false);
             !saved) {
-            lfs::Error contextual = saved.error();
-            lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-                .error = std::move(contextual).with_context(gui::error_op::kSave, LFS_SOURCE_SITE_CURRENT()),
-                .surface = lfs::ErrorSurface::Toast,
-                .actions = {},
-                .operation_id = lfs::OperationId::generate(),
-            });
             abandonSaveAndExitAttempt();
+            if (project_lifecycle_)
+                project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .regenerate_preview = false, .replace_approved = true});
             return;
         }
         if (gui_manager_) {
@@ -5000,6 +5702,8 @@ namespace lfs::vis {
 
     void VisualizerImpl::projectMarkSessionChapterCommitted(
         const std::string_view chapter) {
+        if (chapter == "VIEW" && rendering_manager_ && op::modelAlignmentSession())
+            return;
         if (project_lifecycle_ &&
             !applying_project_session_restore_.load(
                 std::memory_order_acquire)) {
@@ -5212,51 +5916,80 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::performReset() {
-        assert(scene_manager_ && scene_manager_->hasDataset());
+        assert(scene_manager_ && scene_manager_->hasDataset() && project_lifecycle_);
 
-        const auto path = scene_manager_->getDatasetPath();
-        if (path.empty()) {
-            LOG_ERROR("Cannot reset: empty path");
+        const auto report_failure = [](lfs::Error error) {
+            LOG_ERROR("Reset failed: {}", lfs::format_for_developer(error));
+            lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                .error = std::move(error).with_context("training.reset", LFS_SOURCE_SITE_CURRENT()),
+                .surface = lfs::ErrorSurface::Toast,
+                .actions = {},
+                .operation_id = lfs::OperationId::generate(),
+            });
+        };
+        // Reset rebuilds from the dataset and never hydrates a stored checkpoint. The stored
+        // session, trainer and loader settings change only once the replacement is in place.
+        project::ProjectLifecycle::TrainingAdmission admission(*project_lifecycle_);
+        if (!admission)
+            return;
+        if (isTrainingStartPending())
+            return;
+        // The restore worker would install the old trainer into the reset scene, and
+        // hydration would capture the stored session Reset abandons.
+        if (project_lifecycle_ && (project_lifecycle_->trainingSessionState().restoring ||
+                                   project_lifecycle_->hydrationInFlight())) {
+            LOG_WARN("Cannot reset while the project's stored training session is loading");
             return;
         }
+        // A checkpoint paused before its first step stays intact until its replacement is ready.
+        if (trainer_manager_ && !trainer_manager_->isPausedBeforeFirstStep() &&
+            (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending())) {
+            trainer_manager_->suppressCompletionNotification();
+            if (pending_training_action_ == PendingTrainingAction::None) {
+                pending_training_action_ = PendingTrainingAction::Reset;
+            }
+            if (trainer_manager_->canStop()) {
+                trainer_manager_->stopTraining();
+            }
+            return;
+        }
+        auto snapshot = project_lifecycle_->prepareTrainerReplacement();
+        if (!snapshot) {
+            report_failure(snapshot.error());
+            return;
+        }
+        auto source = project_lifecycle_->resolveTrainingResetSource();
+        if (!source) {
+            report_failure(source.error());
+            return;
+        }
+        PreparedTrainingReset replacement{*project_lifecycle_, std::move(*snapshot), project_lifecycle_->trainingSessionState().available, {}};
+        const auto previous_params = data_loader_->getParameters();
+        const bool temporal = source->params.temporal_training;
+        const auto& path = source->path;
 
         const auto preserved_camera = getViewport().camera;
-        const auto preserved_transforms = collectResetTransforms(scene_manager_->getScene());
-        // Reloading the source dataset reconstructs cameras, but project-only
-        // masks belong to those images, not to the newly generated node UUIDs.
-        struct CameraMask {
-            core::Uuid asset;
-            std::filesystem::path path;
-            std::shared_ptr<const void> owner;
-        };
-        std::map<std::filesystem::path, CameraMask> preserved_masks;
-        for (const auto* node : scene_manager_->getScene().getNodes()) {
-            if (!node || !node->camera || !node->camera->mask_asset_uuid())
-                continue;
-            const auto asset = *node->camera->mask_asset_uuid();
-            auto materialized = project_lifecycle_->materializeCameraMask(asset);
-            if (!materialized) {
-                LOG_ERROR("Reset could not preserve camera mask: {}", lfs::format_for_developer(materialized.error()));
-                return;
-            }
-            preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
-        }
-
-        const auto& previous_params = data_loader_->getParameters();
-        const auto& init_path = previous_params.init_path;
-        std::optional<lfs::core::param::TrainingParameters> reset_params;
+        const auto init_path = previous_params.init_path;
+        auto reset_params = source->params;
         if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
             reset_params = param_mgr->createForDataset(path, {});
+            reset_params.temporal_training = temporal;
             if (trainer_manager_) {
-                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
-                reset_params->dataset.data_path = path;
-                reset_params->init_path = init_path;
-                reset_params->add_splat_paths = previous_params.add_splat_paths;
-                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
-                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
-                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
+                reset_params.dataset = trainer_manager_->getEditableDatasetParams();
+                reset_params.dataset.data_path = path;
+                reset_params.init_path = init_path;
+                reset_params.add_splat_paths = previous_params.add_splat_paths;
+                reset_params.add_splat_freeze = previous_params.add_splat_freeze;
+                reset_params.freeze_lr_scale = previous_params.freeze_lr_scale;
+                reset_params.exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
             }
-            data_loader_->setParameters(*reset_params);
+        }
+
+        if (temporal)
+            reset_params.apply_temporal_defaults();
+        if (const auto error = reset_params.validate(); !error.empty()) {
+            LOG_ERROR("Reset rejected invalid training parameters: {}", error);
+            return;
         }
 
         const auto restore_camera = [this, &preserved_camera]() {
@@ -5274,79 +6007,238 @@ namespace lfs::vis {
             wakeMainLoop();
         };
 
-        auto result = data_loader_->loadDataset(path);
-        if (!result && reset_params && init_path && !init_path->empty()) {
-            // A failed training initialization can leave an invalid init path
-            // in the editable parameters. Reset must still reconstruct the
-            // dataset/trainer, while preserving that setting for the UI.
-            LOG_WARN("Reset reload with initialization file '{}' failed; retrying without it",
-                     *init_path);
-            auto retry_params = *reset_params;
-            retry_params.init_path.reset();
-            data_loader_->setParameters(retry_params);
-            result = data_loader_->loadDataset(path);
-            data_loader_->setParameters(*reset_params);
+        std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
+        if (trainer_manager_)
+            schedule_suspension.emplace(
+                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
+        const auto finish_reset = [&] {
+            data_loader_->setParameters(reset_params);
+            schedule_suspension.reset();
+            restore_camera();
+        };
+
+        // These options change the loaded dataset rather than the next training run.
+        const bool reload_for_dataset_options = !temporal &&
+                                                (reset_params.dataset.min_track_length != previous_params.dataset.min_track_length ||
+                                                 reset_params.dataset.images != previous_params.dataset.images ||
+                                                 reset_params.dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
+        struct CameraMask {
+            core::Uuid asset;
+            std::filesystem::path path;
+            std::shared_ptr<const void> owner;
+        };
+        const auto bind_mask = [](core::SceneNode& node, const CameraMask& mask) {
+            node.camera->set_mask_path(mask.path, mask.asset, mask.owner);
+            node.mask_path = core::path_to_utf8(mask.path);
+        };
+        // A checkpoint paused before its first step has no dataset seed to reset in place.
+        if (trainer_manager_ && !reload_for_dataset_options &&
+            !trainer_manager_->isPausedBeforeFirstStep()) {
+            auto& scene = scene_manager_->getScene();
+            std::vector<std::pair<core::Uuid, CameraMask>> missing_masks;
+            for (const auto* node : scene.getNodes()) {
+                if (!node || !node->camera || !node->camera->mask_asset_uuid())
+                    continue;
+                std::error_code error;
+                if (lfs::core::native_fs::is_regular_file(node->camera->mask_path(), error))
+                    continue;
+                const auto asset = *node->camera->mask_asset_uuid();
+                auto materialized = project_lifecycle_->materializeCameraMask(asset);
+                if (!materialized) {
+                    LOG_ERROR("Reset could not preserve camera mask: {}", lfs::format_for_developer(materialized.error()));
+                    return;
+                }
+                missing_masks.emplace_back(node->uuid, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
+            }
+            if (const auto reset = trainer_manager_->resetFromCurrentDataset(reset_params, replacement)) {
+                if (*reset) {
+                    if (!missing_masks.empty()) {
+                        core::Scene::Transaction transaction(scene);
+                        for (const auto& [uuid, mask] : missing_masks) {
+                            if (auto* node = scene.getNodeByUuid(uuid); node && node->camera)
+                                bind_mask(*node, mask);
+                        }
+                        scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
+                    }
+                    scene_manager_->clearSelection();
+                    scene_manager_->syncLearnedSkyboxNode();
+                    scene_manager_->showDatasetPointCloud();
+                    // Undo entries from the old training graph cannot be replayed after reset.
+                    op::undoHistory().clear();
+                    finish_reset();
+                } else {
+                    LOG_ERROR("Reset could not restore the training source while preserving the scene");
+                    lfs::ErrorBus::instance().publish(makeFrameNotification(
+                        lfs::ErrorCode::Unavailable, lfs::ErrorDomain::App, lfs::Severity::Warning,
+                        lfs::ErrorSurface::Toast, LOC("selection.operation_failed_generic"),
+                        "Reset could not restore the training source while preserving the scene", {},
+                        LFS_SOURCE_SITE_CURRENT(), "training.reset"));
+                }
+                return;
+            }
+        }
+
+        const auto preserved_transforms = collectResetTransforms(scene_manager_->getScene());
+        // A moved project's live cameras still name the dataset root it was saved with.
+        const auto reload_image_path = [&source](const core::Camera& camera) {
+            auto image = camera.image_path().lexically_normal();
+            if (source->moved_from.empty())
+                return image;
+            const auto relative = image.lexically_relative(source->moved_from);
+            if (relative.empty() || *relative.begin() == "..")
+                return image;
+            return (source->moved_to / relative).lexically_normal();
+        };
+        const auto ordered_cameras = [](const core::Scene& scene) {
+            std::vector<const core::SceneNode*> nodes;
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::CAMERA && node->camera && !node->isExternalPreview())
+                    nodes.push_back(node);
+            }
+            std::stable_sort(nodes.begin(), nodes.end(), [](const auto* a, const auto* b) {
+                return core::CameraReloadIdentities::less(*a->camera, *b->camera);
+            });
+            return nodes;
+        };
+        core::CameraSplitByIdentity preserved_split;
+        std::set<core::CameraReloadIdentity> disabled;
+        std::map<core::CameraReloadIdentity, CameraMask> masks;
+        core::CameraReloadIdentities identities;
+        for (const auto* node : ordered_cameras(scene_manager_->getScene())) {
+            const auto identity = identities.next(*node->camera, reload_image_path(*node->camera));
+            preserved_split.emplace(identity, node->camera->split());
+            if (!node->training_enabled)
+                disabled.insert(identity);
+            if (!node->camera->mask_asset_uuid())
+                continue;
+            const auto asset = *node->camera->mask_asset_uuid();
+            auto materialized = project_lifecycle_->materializeCameraMask(asset);
+            if (!materialized) {
+                report_failure(materialized.error());
+                return;
+            }
+            masks.emplace(identity, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
+        }
+
+        // The saved split survives unchanged evaluation settings. Changed settings apply the
+        // editable stride as given, as an explicit stride would.
+        const bool keep_split = (reset_params.optimization.holds_out_eval_images() ==
+                                     source->params.optimization.holds_out_eval_images() &&
+                                 reset_params.dataset.test_every == source->params.dataset.test_every);
+        if (!keep_split) {
+            core::param::merge_explicit_json_overlay(
+                reset_params.overrides.dataset_json,
+                std::format(R"({{"test_every":{}}})", reset_params.dataset.test_every));
+        }
+        const auto* const split = keep_split && !temporal ? &preserved_split : nullptr;
+
+        replacement.prepare_scene = [&](core::Scene& scene) -> lfs::Status {
+            const auto prepare_error = [](const std::string_view message) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::FailedPrecondition,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = std::string(message),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+            core::Scene::Transaction transaction(scene);
+            for (const auto& [name, transform] : preserved_transforms) {
+                if (scene.getNode(name))
+                    scene.setNodeTransform(name, transform);
+            }
+            core::CameraReloadIdentities restored;
+            std::vector<core::Scene::CameraTrainingFlag> flags;
+            size_t bound = 0;
+            for (const auto* node : ordered_cameras(scene)) {
+                const auto key = restored.next(*node->camera, node->camera->image_path());
+                if (disabled.contains(key))
+                    flags.push_back({.camera_id = node->id, .enabled = false});
+                if (const auto mask = masks.find(key); mask != masks.end()) {
+                    bind_mask(*scene.getNodeByUuid(node->uuid), mask->second);
+                    if (node->camera->mask_asset_uuid() != mask->second.asset ||
+                        node->camera->mask_path() != mask->second.path)
+                        return prepare_error("Reset could not bind a project camera mask");
+                    ++bound;
+                }
+            }
+            if (flags.size() != disabled.size() || bound != masks.size())
+                return prepare_error("Reset could not match all disabled or masked cameras");
+            if (!flags.empty()) {
+                if (const auto result = scene.setCameraTrainingFlags(flags); !result)
+                    return prepare_error(cameraTrainingMaskErrorName(result.error()));
+            }
+            return {};
+        };
+
+        auto result = scene_manager_->loadDataset(path, reset_params, split, &replacement);
+        if (!result && init_path && !init_path->empty()) {
+            auto retry = reset_params;
+            retry.init_path.reset();
+            result = scene_manager_->loadDataset(path, retry, split, &replacement);
+            reset_params.optimization.mask_mode = retry.optimization.mask_mode;
         }
         if (!result) {
             LOG_ERROR("Reset reload failed: {}", result.error());
             restore_camera();
             return;
         }
-
-        if (!preserved_transforms.empty()) {
-            auto& scene = scene_manager_->getScene();
-            for (const auto& [name, transform] : preserved_transforms) {
-                if (scene.getNode(name)) {
-                    scene.setNodeTransform(name, transform);
-                }
-            }
-        }
-
-        if (!preserved_masks.empty()) {
-            auto& scene = scene_manager_->getScene();
-            core::Scene::Transaction transaction(scene);
-            bool restored = false;
-            for (auto* node : scene.getNodes()) {
-                if (!node || !node->camera)
-                    continue;
-                const auto found = preserved_masks.find(node->camera->image_path().lexically_normal());
-                if (found == preserved_masks.end())
-                    continue;
-                node->camera->set_mask_path(found->second.path, found->second.asset, found->second.owner);
-                scene.getNodeByUuid(node->uuid)->mask_path = core::path_to_utf8(found->second.path);
-                restored = true;
-            }
-            if (restored)
-                scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
-        }
-
-        restore_camera();
+        finish_reset();
     }
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {
         const bool dataset_editable = !trainer_manager_ || trainer_manager_->isDatasetEditable();
-        auto result = parameter_manager_->importConfigFile(path, dataset_editable);
-        if (!result) {
-            state::ConfigLoadFailed{.path = path, .error = std::string(result.error().detail())}.emit();
+        const bool is_temporal = trainer_manager_ && trainer_manager_->isTemporalTraining();
+        auto candidate = parameter_manager_->previewConfigFileImport(path, dataset_editable, is_temporal);
+        if (!candidate) {
+            state::ConfigLoadFailed{.path = path, .error = std::string(candidate.error().detail())}.emit();
             return;
         }
+        if (dataset_editable && scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            if (auto status = scene_manager_->reconcileCameraMasksForConfigImport(
+                    candidate->dataset.camera_masks, candidate->dataset.images);
+                !status) {
+                state::ConfigLoadFailed{.path = path, .error = std::string(status.error().user_message())}.emit();
+                return;
+            }
+        }
+        parameter_manager_->importTrainingParams(
+            *candidate, candidate->overrides.has_optimization_key("mask_mode"));
+        if (scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            scene_manager_->reconcileAutoMaskModeAfterConfigImport();
+        } else {
+            parameter_manager_->syncCameraMaskAutoMode(
+                !candidate->dataset.camera_masks.empty(), false, false);
+        }
+        parameter_manager_->markDirty();
 
         // Bump scene generation so all panels (e.g. training panel) pick up
         // the new parameter values.  Without this, importing a config after a
         // dataset is already loaded leaves the UI showing stale defaults.
         python::bump_scene_generation();
+        if (trainer_manager_)
+            trainer_manager_->requestAutoScheduleReconciliation();
         // The scene generation is a view input: refresh it once after import.
         if (rendering_manager_)
             rendering_manager_->markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
     }
 
     void VisualizerImpl::handleTrainingCompleted([[maybe_unused]] const state::TrainingCompleted& event) {
+        if (!isOnViewerThread()) {
+            (void)postWork({
+                .run = [this, event] { handleTrainingCompleted(event); },
+                .cancel = {},
+            });
+            return;
+        }
         if (scene_manager_) {
             auto& scene = scene_manager_->getScene();
             if (const auto* model_node = scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
                 model_node && !model_node->visible) {
                 scene.setNodeVisibility(model_node->id, true);
             }
+            scene_manager_->syncLearnedSkyboxNode();
         }
 
         pending_training_completion_refresh_frames_ = 3;

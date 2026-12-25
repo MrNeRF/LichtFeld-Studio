@@ -254,6 +254,7 @@ kernel void training_image_canny(constant CannyParams& p [[buffer(0)]],
     const int lane = int(local.y) * kBlock + int(local.x);
 
     threadgroup float pixels[kPixels][kPixels];
+    threadgroup bool kept[kPixels][kPixels];
     for (int batch = 0; batch < kPixels * kPixels; batch += kBlock * kBlock) {
         const int t = batch + lane;
         if (t < kPixels * kPixels) {
@@ -263,6 +264,7 @@ kernel void training_image_canny(constant CannyParams& p [[buffer(0)]],
             const int xi = min(max(int(group.x) * kBlock + x - kHalo, 0), p.width - 1);
             const int i = yi * p.width + xi;
             const bool keep = p.mask == nullptr || p.mask[i] > 0.0f;
+            kept[y][x] = keep;
             pixels[y][x] = keep ? 0.299f * canny_value(p, i) + 0.587f * canny_value(p, i + plane) +
                                       0.114f * canny_value(p, i + 2 * plane)
                                 : 0.0f;
@@ -316,10 +318,12 @@ kernel void training_image_canny(constant CannyParams& p [[buffer(0)]],
             magnitude = 0.0f;
     }
     if (y_id < p.height && x_id < p.width) {
-        if (p.mask != nullptr && p.mask[y_id * p.width + x_id] <= 0.0f) {
-            p.output[y_id * p.width + x_id] = 0.0f;
-            return;
-        }
+        // The border of the mask is no edge: drop every pixel whose filters reach over it.
+        if (p.mask != nullptr)
+            for (int dy = 0; dy <= 2 * kHalo; ++dy)
+                for (int dx = 0; dx <= 2 * kHalo; ++dx)
+                    if (!kept[int(local.y) + dy][int(local.x) + dx])
+                        magnitude = 0.0f;
         p.output[y_id * p.width + x_id] = magnitude;
     }
 }

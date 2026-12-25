@@ -10,7 +10,8 @@
 struct Parameters {
     // Per-vertex float4 records; `vertexStride` records per vertex.
     Ptr<float4, Access.Read> vertices;
-    // Frustum instances: four model columns and a color, 5 records each.
+    // Frustum instances: four model columns, a color and the lens, 6 records each.
+    // Environment: spherical harmonics color coefficients of a learned skybox.
     Ptr<float4, Access.Read> instances;
     Ptr<uint8_t, Access.Read> texture;
     // Linear view depth of the splats, [depthSize.y, depthSize.x].
@@ -18,7 +19,8 @@ struct Parameters {
     column_major float4x4 view;
     // Framebuffer pixel rectangle of the viewport panel.
     float4 viewportRect;
-    // x: splat depth available, y: flip depth V, z: line thickness, w: projection mode.
+    // x: splat depth available, y: flip depth V, z: line thickness,
+    // w: projection mode (0 perspective, 1 orthographic, 2 equirectangular).
     float4 depthParams;
     // Valid depth UV region: xy scale, zw clamp max.
     float4 uvRegion;
@@ -47,18 +49,34 @@ float4 ndcPosition(float2 position) {
     return float4(position.x, -position.y, 0.0, 1.0);
 }
 
-// Splat depth at a framebuffer pixel; 0 when none covers it.
+static const float EMPTY_DEPTH = 1.0e10;
+
+// Orthographic view depth is signed: geometry at and behind the eye plane is drawn.
+bool orthographicView() {
+    return abs(p.depthParams.w - 1.0) < 0.5;
+}
+
+bool validSurfaceDepth(float depth) {
+    return depth < 1.0e9 && (orthographicView() ? depth > -1.0e9 : depth > 0.0);
+}
+
+// Splat depth at a framebuffer pixel; empty when none covers it.
 float splatDepth(float2 fragCoord) {
     if (p.depthParams.x < 0.5 || p.sizes.z == 0 || p.sizes.w == 0)
-        return 0.0;
+        return EMPTY_DEPTH;
     float2 viewport = max(p.viewportRect.zw, float2(1.0));
     float2 uv = (fragCoord - p.viewportRect.xy) / viewport;
     if (p.depthParams.y > 0.5)
         uv.y = 1.0 - uv.y;
     uv = min(uv * p.uvRegion.xy, p.uvRegion.zw);
     uint2 q = uint2(clamp(uv, 0.0, 1.0) * float2(p.sizes.zw - 1u) + 0.5);
-    float value = p.depth[q.y * p.sizes.z + q.x];
-    return value > 0.0 && value < 1.0e9 ? value : 0.0;
+    return p.depth[q.y * p.sizes.z + q.x];
+}
+
+// viewDepth: x view depth, y above 0.5 for geometry the splats can hide. Interface
+// overlays leave it at 0, so an orthographic depth of exactly 0 is still tested.
+bool depthTested(float2 viewDepth) {
+    return viewDepth.y > 0.5 && (orthographicView() || viewDepth.x > 0.0);
 }
 
 // --- Flat triangles -----------------------------------------------------------
@@ -90,7 +108,7 @@ struct ShapeOutput {
     float2 p1 : TEXCOORD2;
     float4 color : COLOR0;
     float4 shape : TEXCOORD3;
-    float viewDepth : TEXCOORD4;
+    float2 viewDepth : TEXCOORD4;
 };
 
 [shader("vertex")]
@@ -103,7 +121,7 @@ ShapeOutput shapeVertex(uint vertexId : SV_VertexID) {
     result.p1 = b.zw;
     result.color = record(vertexId, 2);
     result.shape = record(vertexId, 3);
-    result.viewDepth = record(vertexId, 4).x;
+    result.viewDepth = record(vertexId, 4).xy;
     return result;
 }
 
@@ -127,11 +145,10 @@ float4 shapeFragment(ShapeOutput input) : SV_Target {
         distance = abs(length(input.screen - input.p0) - radius) - thickness * 0.5;
     float alpha = input.color.a * smoothstep(aa, -aa, distance);
     // Lines behind dense splats fade to a quarter so outlines stay readable.
-    // View depth 0 marks UI overlays, which always draw in front.
-    if (input.viewDepth > 0.0) {
+    if (depthTested(input.viewDepth)) {
         float splat = splatDepth(input.position.xy);
-        if (splat > 0.0)
-            alpha *= lerp(1.0, 0.25, smoothstep(0.01, 0.15, input.viewDepth - splat));
+        if (validSurfaceDepth(splat))
+            alpha *= lerp(1.0, 0.25, smoothstep(0.01, 0.15, input.viewDepth.x - splat));
     }
     if (alpha <= 0.001)
         discard;
@@ -139,15 +156,155 @@ float4 shapeFragment(ShapeOutput input) : SV_Target {
 }
 
 // --- Camera frusta: thick edge quads per instance --------------------------------
+// The wireframe follows the lens: pinhole pyramid, orthographic prism, fisheye dome or
+// equirectangular sphere, each with an arrow along the view direction.
 
-static const float3 FRUSTUM_POINTS[5] = {
-    float3(-0.5, -0.5, -1.0), float3(0.5, -0.5, -1.0), float3(0.5, 0.5, -1.0),
-    float3(-0.5, 0.5, -1.0), float3(0.0, 0.0, 0.0)
+static const uint FRUSTUM_RECORDS = 6u;
+static const float FISHEYE_MAX_HALF_ANGLE = 2.18166156;
+
+// Visualizer cameras look along -Z; the scene transform converts optical +Z.
+static const float3 PINHOLE_POINTS[10] = {
+    float3(-0.5, -0.5, -1.0), float3(0.5, -0.5, -1.0), float3(0.5, 0.5, -1.0), float3(-0.5, 0.5, -1.0),
+    float3(0.0, 0.0, 0.0), float3(0.0, 0.0, -1.7),
+    float3(-0.09, 0.0, -1.4), float3(0.09, 0.0, -1.4), float3(0.0, -0.09, -1.4), float3(0.0, 0.09, -1.4)
 };
-static const int2 FRUSTUM_EDGES[8] = {
+static const int2 PINHOLE_EDGES[13] = {
     int2(0, 1), int2(1, 2), int2(2, 3), int2(3, 0),
-    int2(0, 4), int2(1, 4), int2(2, 4), int2(3, 4)
+    int2(0, 4), int2(1, 4), int2(2, 4), int2(3, 4),
+    int2(4, 5), int2(5, 6), int2(5, 7), int2(5, 8), int2(5, 9)
 };
+static const float3 ORTHO_POINTS[14] = {
+    float3(-0.5, -0.5, -1.0), float3(0.5, -0.5, -1.0), float3(0.5, 0.5, -1.0), float3(-0.5, 0.5, -1.0),
+    float3(-0.5, -0.5, 0.0), float3(0.5, -0.5, 0.0), float3(0.5, 0.5, 0.0), float3(-0.5, 0.5, 0.0),
+    float3(0.0, 0.0, 0.0), float3(0.0, 0.0, -1.6),
+    float3(-0.09, 0.0, -1.35), float3(0.09, 0.0, -1.35), float3(0.0, -0.09, -1.35), float3(0.0, 0.09, -1.35)
+};
+static const int2 ORTHO_EDGES[17] = {
+    int2(0, 1), int2(1, 2), int2(2, 3), int2(3, 0),
+    int2(4, 5), int2(5, 6), int2(6, 7), int2(7, 4),
+    int2(0, 4), int2(1, 5), int2(2, 6), int2(3, 7),
+    int2(8, 9), int2(9, 10), int2(9, 11), int2(9, 12), int2(9, 13)
+};
+
+float3 fisheyeDomePoint(float radialFraction, float phi, float thetaX, float thetaY, float radius) {
+    float c = cos(phi), s = sin(phi);
+    float inverseRim = length(float2(c / max(thetaX, 1e-4), s / max(thetaY, 1e-4)));
+    float rim = clamp(1.0 / max(inverseRim, 1e-4), 0.05, FISHEYE_MAX_HALF_ANGLE);
+    float theta = radialFraction * rim;
+    return float3(radius * sin(theta) * c, radius * sin(theta) * s, -radius * cos(theta));
+}
+
+// Edges 0..4 of the view direction arrow of a dome or sphere.
+void lensArrow(uint edge, float radius, float wing, out float3 a, out float3 b) {
+    float3 tip = float3(0.0, 0.0, -radius * 1.55);
+    float w = radius * wing, z = -radius * 1.32;
+    a = tip;
+    if (edge == 0u) {
+        a = float3(0.0, 0.0, -radius);
+        b = tip;
+    } else if (edge == 1u)
+        b = float3(-w, 0.0, z);
+    else if (edge == 2u)
+        b = float3(w, 0.0, z);
+    else if (edge == 3u)
+        b = float3(0.0, -w, z);
+    else
+        b = float3(0.0, w, z);
+}
+
+// Camera-space ends of one wireframe edge; false past the shape's last edge.
+bool lensEdge(float4 lens, uint edge, out float3 a, out float3 b, out bool arrow) {
+    uint shape = uint(lens.x + 0.5);
+    a = b = float3(0.0);
+    arrow = false;
+    if (shape == 0u) {
+        if (edge >= 13u)
+            return false;
+        a = PINHOLE_POINTS[PINHOLE_EDGES[edge].x];
+        b = PINHOLE_POINTS[PINHOLE_EDGES[edge].y];
+        arrow = edge >= 8u;
+        return true;
+    }
+    if (shape == 1u) {
+        if (edge >= 17u)
+            return false;
+        a = ORTHO_POINTS[ORTHO_EDGES[edge].x];
+        b = ORTHO_POINTS[ORTHO_EDGES[edge].y];
+        arrow = edge >= 12u;
+        return true;
+    }
+    const uint RING = 24u;
+    const float STEP = 2.0 * PI / float(RING);
+    if (shape == 2u) {
+        const uint MERIDIAN = 5u;
+        float thetaX = max(lens.y, 0.15), thetaY = max(lens.z, 0.15);
+        float radius = lens.w > 0.0 ? lens.w : 0.75;
+        if (edge < 2u * RING) {
+            float fraction = edge < RING ? 1.0 : 0.55;
+            uint segment = edge % RING;
+            a = fisheyeDomePoint(fraction, float(segment) * STEP, thetaX, thetaY, radius);
+            b = fisheyeDomePoint(fraction, float(segment + 1u) * STEP, thetaX, thetaY, radius);
+            return true;
+        }
+        edge -= 2u * RING;
+        if (edge < 4u * MERIDIAN) {
+            float phi = float(edge / MERIDIAN) * (0.5 * PI);
+            uint segment = edge % MERIDIAN;
+            a = fisheyeDomePoint(float(segment) / float(MERIDIAN), phi, thetaX, thetaY, radius);
+            b = fisheyeDomePoint(float(segment + 1u) / float(MERIDIAN), phi, thetaX, thetaY, radius);
+            return true;
+        }
+        edge -= 4u * MERIDIAN;
+        if (edge < 4u) {
+            b = fisheyeDomePoint(1.0, (float(edge) + 0.5) * (0.5 * PI), thetaX, thetaY, radius);
+            return true;
+        }
+        edge -= 4u;
+        if (edge >= 5u)
+            return false;
+        lensArrow(edge, radius, 0.10, a, b);
+        arrow = true;
+        return true;
+    }
+    if (shape == 3u) {
+        const uint LATITUDE = 16u;
+        float radius = lens.w > 0.0 ? lens.w : 0.55;
+        if (edge < 3u * RING) {
+            uint segment = edge % RING;
+            float phi0 = float(segment) * STEP, phi1 = float(segment + 1u) * STEP;
+            float2 e0 = radius * float2(sin(phi0), cos(phi0)), e1 = radius * float2(sin(phi1), cos(phi1));
+            if (edge < RING) {
+                a = float3(e0.x, 0.0, -e0.y);
+                b = float3(e1.x, 0.0, -e1.y);
+            } else if (edge < 2u * RING) {
+                a = float3(0.0, e0.x, -e0.y);
+                b = float3(0.0, e1.x, -e1.y);
+            } else {
+                a = float3(e0.y, e0.x, 0.0);
+                b = float3(e1.y, e1.x, 0.0);
+            }
+            return true;
+        }
+        edge -= 3u * RING;
+        if (edge < 2u * LATITUDE) {
+            const float LATITUDE_STEP = 2.0 * PI / float(LATITUDE);
+            float ring = radius * 0.70710678;
+            float y = edge < LATITUDE ? ring : -ring;
+            float phi0 = float(edge % LATITUDE) * LATITUDE_STEP, phi1 = float(edge % LATITUDE + 1u) * LATITUDE_STEP;
+            a = float3(ring * sin(phi0), y, -ring * cos(phi0));
+            b = float3(ring * sin(phi1), y, -ring * cos(phi1));
+            return true;
+        }
+        edge -= 2u * LATITUDE;
+        if (edge >= 5u)
+            return false;
+        lensArrow(edge, radius, 0.12, a, b);
+        arrow = true;
+        return true;
+    }
+    return false;
+}
+
 static const float2 EDGE_QUAD[6] = {
     float2(0.0, 1.0), float2(1.0, 1.0), float2(1.0, -1.0),
     float2(0.0, 1.0), float2(1.0, -1.0), float2(0.0, -1.0)
@@ -159,7 +316,7 @@ ShapeOutput degenerateShape() {
     result.screen = result.p0 = result.p1 = float2(0.0);
     result.color = float4(0.0);
     result.shape = float4(0.0, 1.0, 0.0, 1.0);
-    result.viewDepth = 0.0;
+    result.viewDepth = float2(0.0);
     return result;
 }
 
@@ -185,14 +342,19 @@ bool segmentOutsidePanel(float2 a, float2 b, float2 panelPos, float2 panelSize, 
 [shader("vertex")]
 ShapeOutput frustumVertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID) {
     uint edge = vertexId / 6u, corner = vertexId % 6u;
-    uint base = (instanceId + p.flags.z) * 5u;
+    uint base = (instanceId + p.flags.z) * FRUSTUM_RECORDS;
     float4x4 model = float4x4(p.instances[base], p.instances[base + 1u], p.instances[base + 2u], p.instances[base + 3u]);
     // Records are columns; float4x4(rows) needs a transpose.
     model = transpose(model);
     float4 color = p.instances[base + 4u];
-    int2 e = FRUSTUM_EDGES[edge];
-    float3 viewA = mul(p.view, mul(model, float4(FRUSTUM_POINTS[e.x], 1.0))).xyz;
-    float3 viewB = mul(p.view, mul(model, float4(FRUSTUM_POINTS[e.y], 1.0))).xyz;
+    float3 localA, localB;
+    bool arrow;
+    if (!lensEdge(p.instances[base + 5u], edge, localA, localB, arrow))
+        return degenerateShape();
+    if (arrow)
+        color.rgb = float3(0.15, 0.8, 1.0);
+    float3 viewA = mul(p.view, mul(model, float4(localA, 1.0))).xyz;
+    float3 viewB = mul(p.view, mul(model, float4(localB, 1.0))).xyz;
 
     float2 panelPos = p.panel.xy;
     float2 panelSize = max(p.panel.zw, float2(1.0));
@@ -202,7 +364,9 @@ ShapeOutput frustumVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Inst
     bool equirectangular = p.depthParams.w > 1.5;
     bool ortho = p.depthParams.w > 0.5 && p.depthParams.w < 1.5;
 
-    if (!equirectangular) {
+    // Orthographic projection has no singularity at the eye plane: geometry behind the eye
+    // still projects, so only perspective clips against it.
+    if (!equirectangular && !ortho) {
         const float minViewZ = -1e-4;
         bool aBehind = viewA.z >= minViewZ, bBehind = viewB.z >= minViewZ;
         if (aBehind && bBehind)
@@ -230,8 +394,8 @@ ShapeOutput frustumVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Inst
         float orthoScale = max(p.projection.z, 1.0e-6);
         screenA = panelPos + float2(center.x + viewA.x * orthoScale, center.y - viewA.y * orthoScale) * scale;
         screenB = panelPos + float2(center.x + viewB.x * orthoScale, center.y - viewB.y * orthoScale) * scale;
-        depthA = max(-viewA.z, 0.0);
-        depthB = max(-viewB.z, 0.0);
+        depthA = -viewA.z;
+        depthB = -viewB.z;
     } else {
         float perspectiveA = max(-viewA.z, 1.0e-6), perspectiveB = max(-viewB.z, 1.0e-6);
         screenA = panelPos + float2(center.x + viewA.x * p.projection.z / perspectiveA,
@@ -260,7 +424,7 @@ ShapeOutput frustumVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Inst
     result.p1 = screenB;
     result.color = color;
     result.shape = float4(0.0, thickness, 0.0, 1.0);
-    result.viewDepth = quad.x < 0.5 ? depthA : depthB;
+    result.viewDepth = float2(quad.x < 0.5 ? depthA : depthB, 1.0);
     float2 ndc = (screen - panelPos) / panelSize * 2.0 - 1.0;
     result.position = ndcPosition(ndc);
     return result;
@@ -271,7 +435,7 @@ ShapeOutput frustumVertex(uint vertexId : SV_VertexID, uint instanceId : SV_Inst
 struct TexturedOutput {
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
-    float viewDepth : TEXCOORD1;
+    float2 viewDepth : TEXCOORD1;
 };
 
 [shader("vertex")]
@@ -280,7 +444,7 @@ TexturedOutput texturedVertex(uint vertexId : SV_VertexID) {
     TexturedOutput result;
     result.position = ndcPosition(a.xy);
     result.uv = a.zw;
-    result.viewDepth = record(vertexId, 1).x;
+    result.viewDepth = record(vertexId, 1).xy;
     return result;
 }
 
@@ -312,10 +476,10 @@ float4 sampleBilinear(float2 uv) {
 
 [shader("fragment")]
 float4 texturedFragment(TexturedOutput input) : SV_Target {
-    // Thumbnails hide behind dense splats; view depth 0 is always in front.
-    if (input.viewDepth > 0.0) {
+    // Thumbnails hide behind dense splats.
+    if (depthTested(input.viewDepth)) {
         float splat = splatDepth(input.position.xy);
-        if (splat > 0.0 && input.viewDepth > splat + 0.01)
+        if (validSurfaceDepth(splat) && input.viewDepth.x > splat + 0.01)
             discard;
     }
     float4 sampled = sampleBilinear(input.uv);
@@ -377,7 +541,10 @@ float4 pivotFragment(PivotOutput input) : SV_Target {
 // --- Environment background, ported from resources/viewport/environment.frag ---
 // view: camera-to-world rotation (upper 3x3); projection: focal x/y, principal
 // point; panel: render size, exposure, rotation; effects.x: equirectangular
-// view; texture: Float16 RGBA equirectangular map of size sizes.xy.
+// view, y: orthographic view (projection.xy is then the lens shear), z: learned skybox,
+// whose colors need no tone mapping; texture: Float16 RGBA equirectangular map of size
+// sizes.xy. A skybox without a map is its spherical harmonics: flags.x is the degree
+// and `instances` holds the coefficients.
 
 static const float2 FULLSCREEN[6] = {
     float2(-1.0, -1.0), float2(1.0, -1.0), float2(1.0, 1.0),
@@ -404,6 +571,34 @@ float4 environmentTexel(int2 q) {
     return float4(texels[index], texels[index + 1], texels[index + 2], texels[index + 3]);
 }
 
+// eval_skybox_sh_rgb of core/skybox_sh_snapshot.hpp.
+float3 skyboxColor(float3 d) {
+    uint degree = min(p.flags.x, 3u);
+    float3 color = 0.5 + p.instances[0].rgb * 0.28209479177387814;
+    if (degree >= 1u) {
+        const float C1 = 0.4886025119029199;
+        color += p.instances[1].rgb * (-C1 * d.y) + p.instances[2].rgb * (C1 * d.z) + p.instances[3].rgb * (-C1 * d.x);
+    }
+    float xx = d.x * d.x, yy = d.y * d.y, zz = d.z * d.z;
+    if (degree >= 2u) {
+        color += p.instances[4].rgb * (1.0925484305920792 * d.x * d.y);
+        color += p.instances[5].rgb * (-1.0925484305920792 * d.y * d.z);
+        color += p.instances[6].rgb * (0.31539156525252005 * (2.0 * zz - xx - yy));
+        color += p.instances[7].rgb * (-1.0925484305920792 * d.x * d.z);
+        color += p.instances[8].rgb * (0.5462742152960396 * (xx - yy));
+    }
+    if (degree >= 3u) {
+        color += p.instances[9].rgb * (-0.5900435899266435 * d.y * (3.0 * xx - yy));
+        color += p.instances[10].rgb * (2.890611442640554 * d.x * d.y * d.z);
+        color += p.instances[11].rgb * (-0.4570457994644658 * d.y * (4.0 * zz - xx - yy));
+        color += p.instances[12].rgb * (0.3731763325901154 * d.z * (2.0 * zz - 3.0 * xx - 3.0 * yy));
+        color += p.instances[13].rgb * (-0.4570457994644658 * d.x * (4.0 * zz - xx - yy));
+        color += p.instances[14].rgb * (1.445305721320277 * d.z * (xx - yy));
+        color += p.instances[15].rgb * (-0.5900435899266435 * d.x * (xx - 3.0 * yy));
+    }
+    return max(color, 0.0);
+}
+
 float3 acesTonemap(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
@@ -418,6 +613,8 @@ float4 environmentFragment(EnvironmentOutput input) : SV_Target {
         float lon = (uv.x - 0.5) * (2.0 * PI);
         float lat = (uv.y - 0.5) * PI;
         local = normalize(float3(sin(lon) * cos(lat), sin(lat), -cos(lon) * cos(lat)));
+    } else if (p.effects.y > 0.5) {
+        local = normalize(float3(-p.projection.xy, -1.0));
     } else {
         float2 pixel = uv * p.panel.xy;
         local = normalize(float3((pixel.x - p.projection.z) / max(p.projection.x, 1e-6),
@@ -426,6 +623,9 @@ float4 environmentFragment(EnvironmentOutput input) : SV_Target {
     float3 world = normalize(mul(float3x3(p.view[0].xyz, p.view[1].xyz, p.view[2].xyz), local));
     float c = cos(p.panel.w), s = sin(p.panel.w);
     world = normalize(float3(c * world.x + s * world.z, world.y, -s * world.x + c * world.z));
+    const bool skybox = p.effects.z > 0.5;
+    if (skybox && p.sizes.x == 0u)
+        return float4(skyboxColor(world) * exp2(p.panel.z), 1.0);
     float2 mapUv = float2(atan2(world.x, -world.z) / (2.0 * PI) + 0.5,
                           0.5 - asin(clamp(world.y, -1.0, 1.0)) / PI);
     mapUv.x = frac(mapUv.x);
@@ -437,6 +637,8 @@ float4 environmentFragment(EnvironmentOutput input) : SV_Target {
     float4 top = lerp(environmentTexel(q), environmentTexel(q + int2(1, 0)), f.x);
     float4 bottom = lerp(environmentTexel(q + int2(0, 1)), environmentTexel(q + int2(1, 1)), f.x);
     float3 color = lerp(top, bottom, f.y).rgb * exp2(p.panel.z);
+    if (skybox)
+        return float4(max(color, 0.0), 1.0);
     color = pow(acesTonemap(color), float3(1.0 / 2.2));
     return float4(color, 1.0);
 }

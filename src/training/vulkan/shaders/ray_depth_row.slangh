@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef LFS_RAY_DEPTH_ROW_SLANGH
+#define LFS_RAY_DEPTH_ROW_SLANGH
+// The depth step of one splat along its viewing ray. `state` is the row's 6 floats: the running mean of the camera
+// positions that saw it, the spread across the ray, and the two moments of the gradient along it. Shared by the
+// separate step (ops/ray_depth.slang) and the fused FastGS backward.
+static const float kRayUnobserved = 1e30;
+
+// The log-depth step for gradient `g` of a splat at `x`, or kRayUnobserved. `bound` is the mean step it may not exceed.
+float rayDepthProposal(Ptr<float, Access.ReadWrite> state, float3 x, float3 scales, uint64_t rotation, float3 g,
+                       float3 camera, float mask, float bound, float lr) {
+    if (!any(g != 0) || !(bound > 0)) return kRayUnobserved;
+    float3 anchor;
+    [unroll] for (uint d = 0; d < 3; ++d)
+        anchor[d] = state[d];
+    float prevV = state[5];
+    if (prevV < 0) {
+        [unroll] for (uint d = 0; d < 3; ++d) {
+            state[d] = camera[d];
+            state[3+d] = 0;
+        }
+        return kRayUnobserved;
+    }
+    float3 b = camera - anchor, r = x - camera;
+    float d2 = dot(r,r);
+    if (!(d2 > 0)) return kRayUnobserved;
+    r *= rsqrt(d2);
+    float rb = dot(r,b), gRay = dot(b,g);
+    float across = max(dot(b,b)-rb*rb, 0.);
+    float spread = state[3];
+    state[3] = spread == 0 && across > 0 ? across : spread + (across - spread) / 32.;
+    float m = 0.9f * state[4] + (1.f-0.9f)*gRay;
+    float v = prevV == 0 ? gRay*gRay : 0.999f*prevV + (1.f-0.999f)*gRay*gRay;
+    state[4] = m;
+    state[5] = v;
+    if (!(v > 0)) return 0;
+    float4 q;
+    [unroll] for(uint j=0;j<4;++j) q[j] = ((Ptr<float, Access.Read>)rotation)[j];
+    float qq = dot(q,q), s = qq > 0 ? 2/qq : 0;
+    float3 axes[3] = {
+        float3(1-s*(q.z*q.z+q.w*q.w), s*(q.y*q.z+q.x*q.w), s*(q.y*q.w-q.x*q.z)),
+        float3(s*(q.y*q.z-q.x*q.w), 1-s*(q.y*q.y+q.w*q.w), s*(q.z*q.w+q.x*q.y)),
+        float3(s*(q.y*q.w+q.x*q.z), s*(q.z*q.w-q.x*q.y), 1-s*(q.y*q.y+q.z*q.z))};
+    float variance = 0;
+    [unroll] for(uint d=0;d<3;++d) {
+        float3 a = cross(axes[d], r);
+        variance += exp(2*scales[d])*dot(a,a);
+    }
+    float resolution = spread / max(variance*0.5f, 1e-30f);
+    float dt = -lr*mask*clamp(m*rsqrt(v), -1., 1.);
+    dt = dt > 0 && resolution < 0.01f ? 0 : dt/(1+resolution);
+    float ratio = sqrt(max(spread, across))*dt/bound;
+    return dt*rsqrt(1+ratio*ratio);
+}
+
+// Moves a splat that took its Adam step by the proposed depth step, away from the mean camera, and scales it along.
+void rayDepthCommit(Ptr<float, Access.ReadWrite> state, Ptr<float, Access.ReadWrite> mean, Ptr<float, Access.ReadWrite> scale,
+                    float dt, float3 camera, float farLimit) {
+    if (dt == kRayUnobserved) return;
+    float3 anchor, x;
+    [unroll] for(uint d=0;d<3;++d) {
+        x[d] = mean[d];
+        anchor[d] = state[d];
+        state[d] = anchor[d] + (camera[d]-anchor[d])/32.;
+    }
+    // Preserve small displacements when exp(dt) rounds to one.
+    float e = abs(dt) < 1e-3f ? dt*(1+dt*(0.5f+dt/6)) : exp(dt)-1;
+    float3 moved = x + e*(x-anchor);
+    float halfFar = farLimit*0.5f;
+    if (dt > 0 && dot(moved-camera,moved-camera) > halfFar*halfFar) return;
+    [unroll] for(uint d=0;d<3;++d) {
+        mean[d] = moved[d];
+        scale[d] += dt;
+    }
+}
+#endif

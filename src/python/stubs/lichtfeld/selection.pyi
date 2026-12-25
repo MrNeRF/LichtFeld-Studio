@@ -73,6 +73,7 @@ def set_depth_filter(enabled: bool, depth_far: float = 100.0, frustum_half_width
     """
     Deprecated. Set selection depth filter in camera space.
     frustum_half_width is converted to a screen-space window scale:
+    - 0 or less: the whole viewport
     - pinhole: scale = clamp(half_width / (tan(hfov/2) * far), 0.05, 1.0) when far > 1e-3 and a viewport is available; otherwise scale = 0.35
     - ortho: scale = clamp(half_width / (0.5 * ortho_width), 0.05, 1.0)
     - equirect or no viewport: scale = 0.35 (no single equivalent exists)
@@ -82,7 +83,9 @@ def set_depth_filter(enabled: bool, depth_far: float = 100.0, frustum_half_width
 def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 100.0, frustum_half_width: float = 50.0) -> None:
     """
     Deprecated. Set selection depth filter range in camera space as (near, far, width).
+    An orthographic view accepts a negative near.
     frustum_half_width is converted to a screen-space window scale:
+    - 0 or less: the whole viewport
     - pinhole: scale = clamp(half_width / (tan(hfov/2) * far), 0.05, 1.0) when far > 1e-3 and a viewport is available; otherwise scale = 0.35
     - ortho: scale = clamp(half_width / (0.5 * ortho_width), 0.05, 1.0)
     - equirect or no viewport: scale = 0.35 (no single equivalent exists)
@@ -92,14 +95,16 @@ def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: fl
 def set_depth_filter_window(enabled: bool, depth_near: float = 0.0, depth_far: float = 100.0, scale: float = 0.3499999940395355, offset_x: float = 0.0, offset_y: float = 0.0, scale_y: float | None = None) -> None:
     """
     Set the screen-space selection depth window.
-    scale is the X-axis on-screen fraction of the viewport (0.05-1.0, default 0.35).
-    scale_y is the Y-axis fraction; None uses scale for isotropic compatibility.
-    offset_x/offset_y are fractions of available travel (-1 to 1, default 0).
-    When the Selection tool exists but is not active/enabled, enable/modify
-    requests (enabled=True) raise RuntimeError because they cannot be applied
-    atomically; disable requests (enabled=False) are silent atomic no-ops,
-    matching the legacy calls' contract.
+    scale is the X-axis on-screen fraction of the viewport (clamped to [0.05, 1.0], default 0.35).
+    scale_y is the Y-axis fraction; None uses scale for compatibility.
+    offset_x/offset_y are fractions of available travel (clamped to [-1, 1], default 0).
     The window belongs to the active 3D view.
+    """
+
+def set_depth_filter_panel_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 6.0) -> None:
+    """
+    Set the selection depth range and keep the window's size and offset.
+    An orthographic view accepts a negative near.
     """
 
 def get_depth_filter() -> tuple[bool, float, float]:
@@ -117,6 +122,21 @@ def get_depth_filter_range() -> tuple[bool, float, float, float]:
 def get_depth_filter_window() -> tuple[bool, float, float, float, float, float, float]:
     """
     Get the active view's selection depth window: (enabled, near, far, scale_x, scale_y, offset_x, offset_y).
+    """
+
+def set_depth_filter_enabled(enabled: bool) -> None:
+    """
+    Enable or disable the selection depth filter. The first enable picks a range that fits the scene.
+    """
+
+def get_depth_filter_reference_distance() -> float:
+    """
+    Return the active view's stable scene-scale reference distance for depth filter sliders.
+    """
+
+def is_depth_filter_orthographic() -> bool:
+    """
+    Return whether the selection depth filter's view uses orthographic projection.
     """
 
 def set_crop_filter(enabled: bool) -> None:
@@ -152,7 +172,7 @@ class PickResult:
 
 def pick_at_screen(screen_x: float, screen_y: float) -> PickResult | None:
     """
-    Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. The index field reflects the gaussian under the current cursor, not the queried coordinates.
+    Pick at screen coordinates. Returns PickResult with depth and world_position at the given coords. Depth is measured along the view axis; in an orthographic view it can be zero or negative. The index field reflects the gaussian under the current cursor, not the queried coordinates.
     """
 
 def get_active_group() -> int:

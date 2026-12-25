@@ -351,8 +351,16 @@ namespace lfs::vis::gui::native_panels {
         const auto& vp = *target.viewport;
         const auto view = vp.getViewMatrix();
         auto* rm = ctx.ui->viewer->getRenderingManager();
+        // Handlers place annotations with this matrix, so it is the projection the viewport
+        // is drawn with: its lens or its orthographic zoom, and its depth interval.
         const auto settings = rm->settingsForView(target.id);
-        const auto proj = lfs::rendering::createProjectionMatrixFromFocal(glm::ivec2(target.size), settings.focal_length_mm, settings.orthographic, settings.ortho_scale);
+        const bool orthographic = settings.orthographic && !settings.equirectangular;
+        const float far_plane = settings.depth_clip_enabled
+                                    ? lfs::rendering::effectiveFarPlane(settings.depth_clip_far)
+                                    : lfs::rendering::DEFAULT_FAR_PLANE;
+        const auto proj = lfs::rendering::createProjectionMatrixFromFocal(
+            glm::max(glm::ivec2(target.size), glm::ivec2(1)), settings.focal_length_mm, orthographic,
+            vp.effectiveOrthoScale(settings.ortho_scale), lfs::rendering::defaultNearPlane(orthographic), far_plane);
         const float vp_pos[] = {ctx.viewport->pos.x, ctx.viewport->pos.y};
         const float vp_size[] = {ctx.viewport->size.x, ctx.viewport->size.y};
         const float cam_pos[] = {vp.camera.t.x, vp.camera.t.y, vp.camera.t.z};

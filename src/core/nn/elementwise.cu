@@ -1,18 +1,23 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
+#include "dense_map_math.hpp"
 #include "nn_device.cuh"
 #include "nn_kernels.hpp"
 #include "nn_nvtx.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <float.h>
 #include <math_constants.h>
+#include <mutex>
+#include <vector>
 
 namespace lfs::core::nn::kernels {
     namespace {
@@ -23,9 +28,16 @@ namespace lfs::core::nn::kernels {
                 return;
             const int x = i % width;
             int nearest = radius + 1;
-            for (int dx = -radius; dx <= radius; ++dx)
-                if (x + dx >= 0 && x + dx < width && input[i + dx] > 0)
-                    nearest = min(nearest, abs(dx));
+            if (input[i] > 0.0f) {
+                nearest = 0;
+            } else {
+                for (int d = 1; d <= radius; ++d) {
+                    if ((x - d >= 0 && input[i - d] > 0.0f) || (x + d < width && input[i + d] > 0.0f)) {
+                        nearest = d;
+                        break;
+                    }
+                }
+            }
             distance[i] = float(nearest * nearest);
         }
 
@@ -34,12 +46,16 @@ namespace lfs::core::nn::kernels {
             if (i >= count)
                 return;
             const int y = i / width % height;
-            bool inside = false;
-            for (int dy = -radius; dy <= radius; ++dy)
-                if (y + dy >= 0 && y + dy < height && distance[i + dy * width] + dy * dy <= radius * radius) {
+            const float r2 = float(radius * radius);
+            bool inside = distance[i] <= r2;
+            for (int d = 1; !inside && d <= radius; ++d) {
+                const float d2 = float(d * d);
+                if ((y - d >= 0 && distance[i - d * width] + d2 <= r2) ||
+                    (y + d < height && distance[i + d * width] + d2 <= r2)) {
                     inside = true;
                     break;
                 }
+            }
             output[i] = inside ? 1.0f : 0.0f;
         }
 
@@ -89,6 +105,99 @@ namespace lfs::core::nn::kernels {
             output[pixel] = fill;
         }
 
+        template <bool kIsHalf>
+        __global__ void rotary_embedding_2d_table_kernel(const void* __restrict__ input,
+                                                         void* __restrict__ output,
+                                                         const float2* __restrict__ cs_table,
+                                                         int total_pairs, int tokens, int dim,
+                                                         int height, int width, int excluded) {
+            const int pair = int(blockIdx.x * blockDim.x + threadIdx.x);
+            if (pair >= total_pairs)
+                return;
+            const int half_dim = dim >> 1;
+            const int quarter_dim = dim >> 2;
+            const int pair_in_token = pair % half_dim;
+            const int token = (pair / half_dim) % tokens;
+            float real = 0.0f;
+            float imaginary = 0.0f;
+            if constexpr (kIsHalf) {
+                const float2 f = __half22float2(reinterpret_cast<const __half2*>(input)[pair]);
+                real = f.x;
+                imaginary = f.y;
+            } else {
+                const float2 f = reinterpret_cast<const float2*>(input)[pair];
+                real = f.x;
+                imaginary = f.y;
+            }
+            float out_r = real;
+            float out_i = imaginary;
+            if (token < tokens - excluded) {
+                const int spatial = token % (height * width);
+                const bool is_x = pair_in_token < quarter_dim;
+                const int axis = is_x ? (spatial % width) : (spatial / width);
+                const int freq = is_x ? pair_in_token : (pair_in_token - quarter_dim);
+                const float2 cs = __ldg(&cs_table[axis * quarter_dim + freq]);
+                out_r = fmaf(real, cs.x, -imaginary * cs.y);
+                out_i = fmaf(real, cs.y, imaginary * cs.x);
+            }
+            if constexpr (kIsHalf) {
+                reinterpret_cast<__half2*>(output)[pair] = __float22half2_rn(make_float2(out_r, out_i));
+            } else {
+                reinterpret_cast<float2*>(output)[pair] = make_float2(out_r, out_i);
+            }
+        }
+
+        const float2* get_or_build_rope2d_table(int max_extent, int dim) {
+            const int quarter_dim = dim / 4;
+            const int entries = max_extent * quarter_dim;
+            if (max_extent <= 0 || quarter_dim <= 0 || entries > 65536) {
+                return nullptr;
+            }
+            int device = 0;
+            if (cudaGetDevice(&device) != cudaSuccess) {
+                return nullptr;
+            }
+            struct RopeTableEntry {
+                int device = 0;
+                int max_extent = 0;
+                int dim = 0;
+                float2* table = nullptr;
+            };
+            static std::mutex mutex;
+            static std::vector<RopeTableEntry> cache;
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto& entry : cache) {
+                if (entry.device == device && entry.dim == dim && entry.max_extent >= max_extent) {
+                    return entry.table;
+                }
+            }
+            if (cache.size() >= 8) {
+                return nullptr;
+            }
+            std::vector<float2> host(static_cast<std::size_t>(entries));
+            for (int freq = 0; freq < quarter_dim; ++freq) {
+                const float inv_freq = 1.0f / std::pow(10000.0f, static_cast<float>(freq * 4) / static_cast<float>(dim));
+                for (int pos = 0; pos < max_extent; ++pos) {
+                    const float angle = static_cast<float>(pos) * inv_freq;
+                    host[static_cast<std::size_t>(pos) * quarter_dim + freq] =
+                        make_float2(std::cos(angle), std::sin(angle));
+                }
+            }
+            float2* d_table = nullptr;
+            const std::size_t bytes = host.size() * sizeof(float2);
+            if (cudaMalloc(&d_table, bytes) != cudaSuccess) {
+                return nullptr;
+            }
+            if (cudaMemcpy(d_table, host.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                if (cudaFree(d_table) != cudaSuccess) {
+                    return nullptr;
+                }
+                return nullptr;
+            }
+            cache.push_back({device, max_extent, dim, d_table});
+            return d_table;
+        }
+
         __global__ void rotary_embedding_2d_kernel(const void* input, void* output, int count, int tokens,
                                                    int dim, int height, int width, int excluded, bool is_half) {
             const int pair = int(blockIdx.x * blockDim.x + threadIdx.x);
@@ -114,6 +223,304 @@ namespace lfs::core::nn::kernels {
                 v += __shfl_xor_sync(0xffffffffu, v, offset);
             }
             return v;
+        }
+
+        // Single-pass vectorized LayerNorm for even cols <= 2048: loads input pairs once into registers,
+        // reduces sum & sumsq in one shared-memory barrier, and writes normalized pairs coalesced.
+        template <bool kIsHalf, int kThreads, int kMaxPairs>
+        __global__ void __launch_bounds__(kThreads)
+            layer_norm_vec2_kernel(const void* __restrict__ x, const void* __restrict__ weight,
+                                   const void* __restrict__ bias, void* __restrict__ y,
+                                   int rows, int cols, float eps) {
+            const int row = static_cast<int>(blockIdx.x);
+            if (row >= rows) {
+                return;
+            }
+            const int tid = static_cast<int>(threadIdx.x);
+            const int pairs = cols >> 1;
+            const long long row_pair_base = static_cast<long long>(row) * pairs;
+
+            float2 vals[kMaxPairs];
+            float sum = 0.0f;
+            float sumsq = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kMaxPairs; ++i) {
+                const int p = tid + i * kThreads;
+                if (p < pairs) {
+                    float2 v;
+                    if constexpr (kIsHalf) {
+                        v = __half22float2(__ldg(reinterpret_cast<const __half2*>(x) + row_pair_base + p));
+                    } else {
+                        v = __ldg(reinterpret_cast<const float2*>(x) + row_pair_base + p);
+                    }
+                    vals[i] = v;
+                    sum += v.x + v.y;
+                    sumsq = fmaf(v.x, v.x, fmaf(v.y, v.y, sumsq));
+                }
+            }
+
+            constexpr int kWarps = kThreads / 32;
+            __shared__ float red_sum[kWarps];
+            __shared__ float red_sq[kWarps];
+            float ws = warp_sum(sum);
+            float wq = warp_sum(sumsq);
+            if ((tid & 31) == 0) {
+                red_sum[tid >> 5] = ws;
+                red_sq[tid >> 5] = wq;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const float vs = (tid < kWarps) ? red_sum[tid] : 0.0f;
+                const float vq = (tid < kWarps) ? red_sq[tid] : 0.0f;
+                ws = warp_sum(vs);
+                wq = warp_sum(vq);
+                if (tid == 0) {
+                    const float inv_cols = 1.0f / static_cast<float>(cols);
+                    const float mean = ws * inv_cols;
+                    const float var = fmaxf(0.0f, wq * inv_cols - mean * mean);
+                    red_sum[0] = mean;
+                    red_sq[0] = rsqrtf(var + eps);
+                }
+            }
+            __syncthreads();
+            const float mean = red_sum[0];
+            const float inv = red_sq[0];
+
+#pragma unroll
+            for (int i = 0; i < kMaxPairs; ++i) {
+                const int p = tid + i * kThreads;
+                if (p < pairs) {
+                    float2 g, b;
+                    if constexpr (kIsHalf) {
+                        g = __half22float2(__ldg(reinterpret_cast<const __half2*>(weight) + p));
+                        b = __half22float2(__ldg(reinterpret_cast<const __half2*>(bias) + p));
+                    } else {
+                        g = __ldg(reinterpret_cast<const float2*>(weight) + p);
+                        b = __ldg(reinterpret_cast<const float2*>(bias) + p);
+                    }
+                    const float ox = fmaf((vals[i].x - mean) * inv, g.x, b.x);
+                    const float oy = fmaf((vals[i].y - mean) * inv, g.y, b.y);
+                    if constexpr (kIsHalf) {
+                        reinterpret_cast<__half2*>(y)[row_pair_base + p] = __floats2half2_rn(ox, oy);
+                    } else {
+                        reinterpret_cast<float2*>(y)[row_pair_base + p] = make_float2(ox, oy);
+                    }
+                }
+            }
+        }
+
+        // Coalesced NCHW LayerNorm2d: one thread per (n, y, x) pixel across C channels.
+        // Single-pass in registers for C <= 32, two-pass for C > 32 (zero transposes, 100% active threads).
+        template <bool kIsHalf, int kMaxC>
+        __global__ void layer_norm_2d_reg_kernel(const void* __restrict__ x, const void* __restrict__ weight,
+                                                 const void* __restrict__ bias, void* __restrict__ y,
+                                                 int n, int c, long long spatial, float eps) {
+            const long long total = static_cast<long long>(n) * spatial;
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= total) {
+                return;
+            }
+            const int ni = static_cast<int>(idx / spatial);
+            const long long s = idx - static_cast<long long>(ni) * spatial;
+            const long long n_base = static_cast<long long>(ni) * c * spatial + s;
+
+            float vals[kMaxC];
+            float sum = 0.0f;
+            for (int ch = 0; ch < c; ++ch) {
+                const long long off = n_base + static_cast<long long>(ch) * spatial;
+                const float v = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(x) + off))
+                                        : __ldg(static_cast<const float*>(x) + off);
+                vals[ch] = v;
+                sum += v;
+            }
+            const float inv_c = 1.0f / static_cast<float>(c);
+            const float mean = sum * inv_c;
+            float var_sum = 0.0f;
+            for (int ch = 0; ch < c; ++ch) {
+                const float d = vals[ch] - mean;
+                var_sum = fmaf(d, d, var_sum);
+            }
+            const float inv = rsqrtf(var_sum * inv_c + eps);
+            for (int ch = 0; ch < c; ++ch) {
+                const float g = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(weight) + ch))
+                                        : __ldg(static_cast<const float*>(weight) + ch);
+                const float b = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(bias) + ch))
+                                        : __ldg(static_cast<const float*>(bias) + ch);
+                const float out = fmaf((vals[ch] - mean) * inv, g, b);
+                const long long off = n_base + static_cast<long long>(ch) * spatial;
+                if constexpr (kIsHalf) {
+                    static_cast<__half*>(y)[off] = __float2half_rn(out);
+                } else {
+                    static_cast<float*>(y)[off] = out;
+                }
+            }
+        }
+
+        template <bool kIsHalf>
+        __global__ void layer_norm_2d_2pass_kernel(const void* __restrict__ x, const void* __restrict__ weight,
+                                                   const void* __restrict__ bias, void* __restrict__ y,
+                                                   int n, int c, long long spatial, float eps) {
+            const long long total = static_cast<long long>(n) * spatial;
+            const long long idx = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (idx >= total) {
+                return;
+            }
+            const int ni = static_cast<int>(idx / spatial);
+            const long long s = idx - static_cast<long long>(ni) * spatial;
+            const long long n_base = static_cast<long long>(ni) * c * spatial + s;
+
+            float sum = 0.0f;
+            float sumsq = 0.0f;
+            for (int ch = 0; ch < c; ++ch) {
+                const long long off = n_base + static_cast<long long>(ch) * spatial;
+                const float v = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(x) + off))
+                                        : __ldg(static_cast<const float*>(x) + off);
+                sum += v;
+                sumsq = fmaf(v, v, sumsq);
+            }
+            const float inv_c = 1.0f / static_cast<float>(c);
+            const float mean = sum * inv_c;
+            const float var = fmaxf(0.0f, sumsq * inv_c - mean * mean);
+            const float inv = rsqrtf(var + eps);
+            for (int ch = 0; ch < c; ++ch) {
+                const long long off = n_base + static_cast<long long>(ch) * spatial;
+                const float v = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(x) + off))
+                                        : __ldg(static_cast<const float*>(x) + off);
+                const float g = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(weight) + ch))
+                                        : __ldg(static_cast<const float*>(weight) + ch);
+                const float b = kIsHalf ? __half2float(__ldg(static_cast<const __half*>(bias) + ch))
+                                        : __ldg(static_cast<const float*>(bias) + ch);
+                const float out = fmaf((v - mean) * inv, g, b);
+                if constexpr (kIsHalf) {
+                    static_cast<__half*>(y)[off] = __float2half_rn(out);
+                } else {
+                    static_cast<float*>(y)[off] = out;
+                }
+            }
+        }
+
+        template <bool kIsHalf>
+        __global__ void sam2_candidate_areas_kernel(const void* __restrict__ low_res,
+                                                    float* __restrict__ areas_out,
+                                                    int pixels) {
+            const int cand = static_cast<int>(blockIdx.x);
+            const int tid = static_cast<int>(threadIdx.x);
+            const long long base = static_cast<long long>(cand) * pixels;
+            int local_pos = 0;
+            for (int i = tid; i < pixels; i += 256) {
+                const float v = kIsHalf ? __half2float(static_cast<const __half*>(low_res)[base + i])
+                                        : static_cast<const float*>(low_res)[base + i];
+                local_pos += (v > 0.0f) ? 1 : 0;
+            }
+            float wf = warp_sum(static_cast<float>(local_pos));
+            __shared__ float red[8];
+            if ((tid & 31) == 0) {
+                red[tid >> 5] = wf;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const float v = (tid < 8) ? red[tid] : 0.0f;
+                wf = warp_sum(v);
+                if (tid == 0) {
+                    areas_out[cand] = wf / static_cast<float>(pixels);
+                }
+            }
+        }
+
+        template <bool kIsHalf>
+        __global__ void sam2_choose_single_idx_kernel(const void* __restrict__ low_res,
+                                                      const void* __restrict__ iou,
+                                                      int* __restrict__ out_idx,
+                                                      float* __restrict__ out_iou,
+                                                      int pixels, float stability_delta,
+                                                      float min_stability) {
+            const int tid = static_cast<int>(threadIdx.x);
+            int local_inter = 0;
+            int local_union = 0;
+            for (int i = tid; i < pixels; i += 256) {
+                const float v = kIsHalf ? __half2float(static_cast<const __half*>(low_res)[i])
+                                        : static_cast<const float*>(low_res)[i];
+                local_inter += (v > stability_delta) ? 1 : 0;
+                local_union += (v > -stability_delta) ? 1 : 0;
+            }
+            float wi = warp_sum(static_cast<float>(local_inter));
+            float wu = warp_sum(static_cast<float>(local_union));
+            __shared__ float red_i[8];
+            __shared__ float red_u[8];
+            if ((tid & 31) == 0) {
+                red_i[tid >> 5] = wi;
+                red_u[tid >> 5] = wu;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const float vi = (tid < 8) ? red_i[tid] : 0.0f;
+                const float vu = (tid < 8) ? red_u[tid] : 0.0f;
+                wi = warp_sum(vi);
+                wu = warp_sum(vu);
+                if (tid == 0) {
+                    int chosen = 0;
+                    if (wu > 0.0f && (wi / wu) < min_stability) {
+                        chosen = 1;
+                        float best = kIsHalf ? __half2float(static_cast<const __half*>(iou)[1])
+                                             : static_cast<const float*>(iou)[1];
+                        for (int c = 2; c < 4; ++c) {
+                            const float s = kIsHalf ? __half2float(static_cast<const __half*>(iou)[c])
+                                                    : static_cast<const float*>(iou)[c];
+                            if (s > best) {
+                                best = s;
+                                chosen = c;
+                            }
+                        }
+                    }
+                    out_idx[0] = chosen;
+                    out_iou[0] = kIsHalf ? __half2float(static_cast<const __half*>(iou)[chosen])
+                                         : static_cast<const float*>(iou)[chosen];
+                }
+            }
+        }
+
+        template <bool kIsHalf>
+        __global__ void sam2_copy_selected_mask_kernel(const void* __restrict__ low_res,
+                                                       const int* __restrict__ chosen_idx,
+                                                       float* __restrict__ out_mask_f32,
+                                                       int pixels) {
+            const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (i >= pixels) {
+                return;
+            }
+            const int idx = chosen_idx[0];
+            const long long off = static_cast<long long>(idx) * pixels + i;
+            out_mask_f32[i] = kIsHalf ? __half2float(static_cast<const __half*>(low_res)[off])
+                                      : static_cast<const float*>(low_res)[off];
+        }
+
+        __global__ void select_better_mask_f32_kernel(const float* __restrict__ low_a,
+                                                      const float* __restrict__ iou_a,
+                                                      const float* __restrict__ low_b,
+                                                      const float* __restrict__ iou_b,
+                                                      float* __restrict__ out_low,
+                                                      float* __restrict__ out_iou,
+                                                      int pixels) {
+            const bool take_b = iou_b[0] > iou_a[0];
+            const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (i < pixels) {
+                out_low[i] = take_b ? low_b[i] : low_a[i];
+            }
+            if (i == 0) {
+                out_iou[0] = isnan(iou_b[0]) ? iou_b[0] : (take_b ? iou_b[0] : iou_a[0]);
+            }
+        }
+
+        __global__ void bool_mask_to_u8_kernel(const bool* __restrict__ object,
+                                               const bool* __restrict__ circle,
+                                               std::uint8_t* __restrict__ out,
+                                               std::size_t count,
+                                               bool keep_subject) {
+            for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 i < count; i += static_cast<std::size_t>(blockDim.x) * gridDim.x) {
+                const bool keep = (keep_subject ? object[i] : !object[i]) && circle[i];
+                out[i] = keep ? static_cast<std::uint8_t>(255) : static_cast<std::uint8_t>(0);
+            }
         }
 
         __global__ void layer_norm_kernel(const void* __restrict__ x, const void* __restrict__ weight,
@@ -373,6 +780,107 @@ namespace lfs::core::nn::kernels {
             }
         }
 
+        __global__ void add_channel_bias_half_kernel(__half* values, const __half* bias,
+                                                     int channels, int pixels) {
+            const int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index < channels * pixels)
+                values[index] = __hadd(values[index], bias[index / pixels]);
+        }
+
+        __global__ void normalize_rgb_kernel(const float* input, const float* mean,
+                                             const float* stddev, void* output, int pixels,
+                                             bool is_half) {
+            const int index = blockIdx.x * blockDim.x + threadIdx.x;
+            if (index < 3 * pixels) {
+                const int channel = index / pixels;
+                const float normalized = __fdiv_rn(input[index] - mean[channel], stddev[channel]);
+                device::st_strided(output, index, normalized, is_half);
+            }
+        }
+
+        struct Moments {
+            float mean = 0.0f;
+            float m2 = 0.0f;
+            float count = 0.0f;
+        };
+
+        __device__ Moments combine_moments(Moments right, Moments left) {
+            const float count = left.count + right.count;
+            if (count == 0.0f)
+                return {};
+            const float inverse = __frcp_rn(count);
+            const float left_share = left.count * inverse;
+            const float right_share = right.count * inverse;
+            const float delta = right.mean - left.mean;
+            return {left_share * left.mean + right_share * right.mean,
+                    left.m2 + right.m2 + delta * delta * left.count * right_share, count};
+        }
+
+        __global__ void layer_norm_welford_kernel(const float* x, const float* weight,
+                                                  const float* bias, float* y, int cols,
+                                                  float eps) {
+            const int tid = threadIdx.x;
+            const int lane = tid % 32;
+            const int warp = tid / 32;
+            const int base = blockIdx.x * cols;
+            Moments moments;
+            for (int start = tid * 4; start < cols; start += 512) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float value = x[base + start + j];
+                    const float delta = value - moments.mean;
+                    moments.count += 1.0f;
+                    moments.mean += delta * __frcp_rn(moments.count);
+                    moments.m2 += delta * (value - moments.mean);
+                }
+            }
+            for (int offset = 16; offset > 0; offset /= 2) {
+                const Moments other{__shfl_down_sync(0xffffffffu, moments.mean, offset),
+                                    __shfl_down_sync(0xffffffffu, moments.m2, offset),
+                                    __shfl_down_sync(0xffffffffu, moments.count, offset)};
+                moments = combine_moments(moments, other);
+            }
+            __shared__ Moments shared[4];
+            if (lane == 0)
+                shared[warp] = moments;
+            __syncthreads();
+            for (int offset = 2; offset > 0; offset /= 2) {
+                if (lane == 0 && warp < offset) {
+                    moments = combine_moments(moments, shared[warp + offset]);
+                    shared[warp] = moments;
+                }
+                __syncthreads();
+            }
+            const float mean = shared[0].mean;
+            const float inverse = rsqrtf(shared[0].m2 * __frcp_rn(static_cast<float>(cols)) + eps);
+            for (int col = tid; col < cols; col += 128)
+                y[base + col] = weight[col] * (inverse * (x[base + col] - mean)) + bias[col];
+        }
+
+        __global__ void resize2d_scaled_kernel(const void* __restrict__ input,
+                                               void* __restrict__ output, int n, int c,
+                                               int in_h, int in_w, int out_h, int out_w,
+                                               int mode, float inverse_scale_h,
+                                               float inverse_scale_w, bool is_half) {
+            const int total = n * c * out_h * out_w;
+            for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < total;
+                 idx += static_cast<int>(blockDim.x * gridDim.x)) {
+                const int ow = idx % out_w;
+                const int oh = (idx / out_w) % out_h;
+                const int ch = (idx / (out_w * out_h)) % c;
+                const int ni = idx / (out_w * out_h * c);
+                float fy = (static_cast<float>(oh) + 0.5f) * inverse_scale_h - 0.5f;
+                float fx = (static_cast<float>(ow) + 0.5f) * inverse_scale_w - 0.5f;
+                if (mode == 1) {
+                    fy = fmaxf(0.0f, fy);
+                    fx = fmaxf(0.0f, fx);
+                }
+                const float value =
+                    sample_nchw(input, n, c, in_h, in_w, ni, ch, fy, fx, mode, is_half);
+                device::st_strided(output, idx, value, is_half);
+            }
+        }
+
         int unary_grid(const std::size_t n) {
             const int block = 256;
             const int max_blocks = 2048;
@@ -389,10 +897,174 @@ namespace lfs::core::nn::kernels {
         if (rows <= 0 || cols <= 0) {
             return;
         }
+        const bool is_half = dtype == DataType::Float16;
+        const std::uintptr_t align_mask = is_half ? 3u : 7u;
+        const bool vec2_ok =
+            (cols % 2 == 0) && cols <= 2048 &&
+            ((reinterpret_cast<std::uintptr_t>(x) & align_mask) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(weight) & align_mask) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(bias) & align_mask) == 0) &&
+            ((reinterpret_cast<std::uintptr_t>(y) & align_mask) == 0);
+        if (vec2_ok) {
+            const int pairs = cols >> 1;
+            if (pairs <= 128) {
+                if (is_half) {
+                    layer_norm_vec2_kernel<true, 128, 1><<<rows, 128, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                } else {
+                    layer_norm_vec2_kernel<false, 128, 1><<<rows, 128, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                }
+            } else if (pairs <= 256) {
+                if (is_half) {
+                    layer_norm_vec2_kernel<true, 128, 2><<<rows, 128, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                } else {
+                    layer_norm_vec2_kernel<false, 128, 2><<<rows, 128, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                }
+            } else if (pairs <= 512) {
+                if (is_half) {
+                    layer_norm_vec2_kernel<true, 256, 2><<<rows, 256, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                } else {
+                    layer_norm_vec2_kernel<false, 256, 2><<<rows, 256, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                }
+            } else {
+                if (is_half) {
+                    layer_norm_vec2_kernel<true, 256, 4><<<rows, 256, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                } else {
+                    layer_norm_vec2_kernel<false, 256, 4><<<rows, 256, 0, stream>>>(x, weight, bias, y, rows, cols, eps);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_vec2");
+                }
+            }
+            return;
+        }
         const int threads = cols >= 256 ? 256 : 128;
         layer_norm_kernel<<<rows, threads, 0, stream>>>(
-            x, weight, bias, y, rows, cols, eps, dtype == DataType::Float16);
+            x, weight, bias, y, rows, cols, eps, is_half);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer");
+    }
+
+    void layer_norm_2d(const void* x, const void* weight, const void* bias, void* y,
+                       int n, int c, int h, int w, float eps, DataType dtype, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/layer_norm_2d");
+        const long long spatial = static_cast<long long>(h) * w;
+        const long long total = static_cast<long long>(n) * spatial;
+        if (total <= 0 || c <= 0) {
+            return;
+        }
+        const int blocks = static_cast<int>((total + 255) / 256);
+        const bool is_half = dtype == DataType::Float16;
+        if (c <= 16) {
+            if (is_half) {
+                layer_norm_2d_reg_kernel<true, 16><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            } else {
+                layer_norm_2d_reg_kernel<false, 16><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            }
+        } else if (c <= 32) {
+            if (is_half) {
+                layer_norm_2d_reg_kernel<true, 32><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            } else {
+                layer_norm_2d_reg_kernel<false, 32><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            }
+        } else {
+            if (is_half) {
+                layer_norm_2d_2pass_kernel<true><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            } else {
+                layer_norm_2d_2pass_kernel<false><<<blocks, 256, 0, stream>>>(x, weight, bias, y, n, c, spatial, eps);
+                LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer2d");
+            }
+        }
+    }
+
+    void sam2_candidate_areas(const void* low_res, float* areas_out, int num_candidates,
+                              int pixels, DataType dtype, cudaStream_t stream) {
+        if (num_candidates <= 0 || pixels <= 0) {
+            return;
+        }
+        if (dtype == DataType::Float16) {
+            sam2_candidate_areas_kernel<true><<<num_candidates, 256, 0, stream>>>(low_res, areas_out, pixels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.candidate_areas");
+        } else {
+            sam2_candidate_areas_kernel<false><<<num_candidates, 256, 0, stream>>>(low_res, areas_out, pixels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.candidate_areas");
+        }
+    }
+
+    void sam2_select_single_mask(const void* low_res, const void* iou, float* out_mask_f32,
+                                 float* out_iou_f32, int* scratch_idx, int pixels,
+                                 float stability_delta, float min_stability, DataType dtype,
+                                 cudaStream_t stream) {
+        if (pixels <= 0) {
+            return;
+        }
+        const int blocks = (pixels + 255) / 256;
+        if (dtype == DataType::Float16) {
+            sam2_choose_single_idx_kernel<true><<<1, 256, 0, stream>>>(
+                low_res, iou, scratch_idx, out_iou_f32, pixels, stability_delta, min_stability);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.choose_single_idx");
+            sam2_copy_selected_mask_kernel<true><<<blocks, 256, 0, stream>>>(
+                low_res, scratch_idx, out_mask_f32, pixels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.copy_selected_mask");
+        } else {
+            sam2_choose_single_idx_kernel<false><<<1, 256, 0, stream>>>(
+                low_res, iou, scratch_idx, out_iou_f32, pixels, stability_delta, min_stability);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.choose_single_idx");
+            sam2_copy_selected_mask_kernel<false><<<blocks, 256, 0, stream>>>(
+                low_res, scratch_idx, out_mask_f32, pixels);
+            LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.copy_selected_mask");
+        }
+    }
+
+    void select_better_mask_f32(const float* low_a, const float* iou_a,
+                                const float* low_b, const float* iou_b,
+                                float* out_low, float* out_iou, int pixels,
+                                cudaStream_t stream) {
+        if (pixels <= 0) {
+            return;
+        }
+        const int blocks = (pixels + 255) / 256;
+        select_better_mask_f32_kernel<<<blocks, 256, 0, stream>>>(
+            low_a, iou_a, low_b, iou_b, out_low, out_iou, pixels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.sam2.select_better_mask");
+    }
+
+    void bool_mask_to_u8(const bool* object, const bool* circle, std::uint8_t* out,
+                         std::size_t count, bool keep_subject, cudaStream_t stream) {
+        if (count == 0) {
+            return;
+        }
+        bool_mask_to_u8_kernel<<<unary_grid(count), 256, 0, stream>>>(
+            object, circle, out, count, keep_subject);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.bool_mask_to_u8");
+    }
+
+    void add_channel_bias_half(void* values, const void* bias, int channels, int pixels,
+                               cudaStream_t stream) {
+        add_channel_bias_half_kernel<<<(channels * pixels + 255) / 256, 256, 0, stream>>>(
+            static_cast<__half*>(values), static_cast<const __half*>(bias), channels, pixels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.add_channel_bias_half");
+    }
+
+    void normalize_rgb(const float* input, const float* mean, const float* stddev,
+                       void* output, int pixels, DataType dtype, cudaStream_t stream) {
+        normalize_rgb_kernel<<<(3 * pixels + 255) / 256, 256, 0, stream>>>(
+            input, mean, stddev, output, pixels, dtype == DataType::Float16);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.normalize_rgb");
+    }
+
+    void layer_norm_fp32_welford(const float* x, const float* weight, const float* bias,
+                                 float* y, int rows, int cols, float eps, cudaStream_t stream) {
+        layer_norm_welford_kernel<<<rows, 128, 0, stream>>>(x, weight, bias, y, cols, eps);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.norm.layer_welford");
     }
 
     void rms_norm(const void* x, const void* weight, void* y, int rows, int cols, float eps,
@@ -492,8 +1164,31 @@ namespace lfs::core::nn::kernels {
     void rotary_embedding_2d(const void* input, void* output, int sequences, int tokens, int dim,
                              int height, int width, int excluded_tokens, DataType dtype, cudaStream_t stream) {
         const int count = sequences * tokens * dim;
-        rotary_embedding_2d_kernel<<<(count / 2 + 255) / 256, 256, 0, stream>>>(
-            input, output, count, tokens, dim, height, width, excluded_tokens, dtype == DataType::Float16);
+        const int total_pairs = count / 2;
+        if (total_pairs <= 0) {
+            return;
+        }
+        const bool is_half = dtype == DataType::Float16;
+        const std::uintptr_t align_mask = is_half ? 3u : 7u;
+        const bool aligned = ((reinterpret_cast<std::uintptr_t>(input) & align_mask) == 0) &&
+                             ((reinterpret_cast<std::uintptr_t>(output) & align_mask) == 0);
+        if (aligned) {
+            if (const float2* table = get_or_build_rope2d_table(std::max(height, width), dim)) {
+                const int blocks = (total_pairs + 255) / 256;
+                if (is_half) {
+                    rotary_embedding_2d_table_kernel<true><<<blocks, 256, 0, stream>>>(
+                        input, output, table, total_pairs, tokens, dim, height, width, excluded_tokens);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.rotary_embedding_2d");
+                } else {
+                    rotary_embedding_2d_table_kernel<false><<<blocks, 256, 0, stream>>>(
+                        input, output, table, total_pairs, tokens, dim, height, width, excluded_tokens);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "nn.rotary_embedding_2d");
+                }
+                return;
+            }
+        }
+        rotary_embedding_2d_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
+            input, output, count, tokens, dim, height, width, excluded_tokens, is_half);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.rotary_embedding_2d");
     }
 
@@ -524,6 +1219,24 @@ namespace lfs::core::nn::kernels {
             input, output, n, c, in_h, in_w, out_h, out_w, mode, coord,
             dtype == DataType::Float16);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.resize2d");
+    }
+
+    void resize2d_scaled(const void* input, void* output, int n, int c, int in_h, int in_w,
+                         int out_h, int out_w, int mode, float inverse_scale_h,
+                         float inverse_scale_w, DataType dtype, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/resize2d_scaled");
+        const int total = n * c * out_h * out_w;
+        if (total <= 0)
+            return;
+        LFS_ASSERT_MSG(std::isfinite(inverse_scale_h) && inverse_scale_h > 0.0f &&
+                           std::isfinite(inverse_scale_w) && inverse_scale_w > 0.0f,
+                       "resize2d_scaled requires finite positive scales");
+        const int block = 256;
+        const int grid = std::min(2048, (total + block - 1) / block);
+        resize2d_scaled_kernel<<<grid, block, 0, stream>>>(
+            input, output, n, c, in_h, in_w, out_h, out_w, mode, inverse_scale_h,
+            inverse_scale_w, dtype == DataType::Float16);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.resize2d_scaled");
     }
 
     __global__ void split_qkv_kernel(const void* __restrict__ qkv, void* __restrict__ q,
@@ -1163,6 +1876,101 @@ namespace lfs::core::nn::kernels {
         fourier_pe_grid_kernel<<<grid, block, 0, stream>>>(gaussian, output, height, width, feats,
                                                            dtype == DataType::Float16);
         LFS_CUDA_LAUNCH_CHECK(stream, "nn.fourier_pe_grid");
+    }
+
+    namespace {
+
+        __global__ void depth_to_normal_kernel(const dense_map::DepthView view, float* __restrict__ normal,
+                                               const float edge_rel_thresh) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= view.width || y >= view.height)
+                return;
+            const auto n = dense_map::normal_at(view, x, y, edge_rel_thresh);
+            float* out = normal + (static_cast<long long>(y) * view.width + x) * 3;
+            out[0] = n.x;
+            out[1] = n.y;
+            out[2] = n.z;
+        }
+
+        __global__ void suppress_depth_edges_kernel(const float* __restrict__ depth,
+                                                    const float* __restrict__ mask_in,
+                                                    float* __restrict__ mask_out,
+                                                    const int height, const int width,
+                                                    const float rel_lo, const float rel_hi) {
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= width || y >= height)
+                return;
+            mask_out[static_cast<long long>(y) * width + x] =
+                dense_map::suppressed_mask_at(depth, mask_in, height, width, x, y, rel_lo, rel_hi);
+        }
+
+        __global__ void convex_upsample_expmap_kernel(const float* __restrict__ tangent_low,
+                                                      const float* __restrict__ weight_logits,
+                                                      float* __restrict__ rays_out,
+                                                      float* __restrict__ tangent_out,
+                                                      const int lh, const int lw,
+                                                      const int up_factor) {
+            const int out_w = lw * up_factor;
+            const int out_h = lh * up_factor;
+            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            if (x >= out_w || y >= out_h)
+                return;
+            const auto pixel =
+                dense_map::convex_upsample_at(tangent_low, weight_logits, lh, lw, up_factor, x, y);
+            const long long index = static_cast<long long>(y) * out_w + x;
+            if (tangent_out != nullptr) {
+                tangent_out[index * 2 + 0] = pixel.tangent[0];
+                tangent_out[index * 2 + 1] = pixel.tangent[1];
+            }
+            rays_out[index * 3 + 0] = pixel.ray.x;
+            rays_out[index * 3 + 1] = pixel.ray.y;
+            rays_out[index * 3 + 2] = pixel.ray.z;
+        }
+
+    } // namespace
+
+    void depth_to_normal(const float* depth, const float* mask, float* normal,
+                         int height, int width, float fx, float fy, float cx, float cy,
+                         float edge_rel_thresh, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/depth_to_normal");
+        if (height <= 0 || width <= 0)
+            return;
+        const dim3 block(16, 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        const dense_map::DepthView view{.depth = depth, .mask = mask, .height = height, .width = width, .inv_fx = 1.0f / fx, .inv_fy = 1.0f / fy, .cx = cx, .cy = cy};
+        depth_to_normal_kernel<<<grid, block, 0, stream>>>(view, normal, edge_rel_thresh);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.depth_to_normal");
+    }
+
+    void suppress_depth_edges(const float* depth, const float* mask_in, float* mask_out,
+                              int height, int width, float rel_lo, float rel_hi,
+                              cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/suppress_depth_edges");
+        if (height <= 0 || width <= 0)
+            return;
+        const dim3 block(16, 16);
+        const dim3 grid((width + 15) / 16, (height + 15) / 16);
+        suppress_depth_edges_kernel<<<grid, block, 0, stream>>>(
+            depth, mask_in, mask_out, height, width, rel_lo, rel_hi);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.suppress_depth_edges");
+    }
+
+    void convex_upsample_expmap(const float* tangent_low, const float* weight_logits,
+                                float* rays_out, float* tangent_out,
+                                int lh, int lw, int up_factor, cudaStream_t stream) {
+        NvtxRange nvtx("nn.op/convex_upsample_expmap");
+        if (lh <= 0 || lw <= 0 || up_factor <= 0)
+            return;
+        const int out_w = lw * up_factor;
+        const int out_h = lh * up_factor;
+        const dim3 block(16, 16);
+        const dim3 grid((out_w + 15) / 16, (out_h + 15) / 16);
+        convex_upsample_expmap_kernel<<<grid, block, 0, stream>>>(
+            tangent_low, weight_logits, rays_out, tangent_out, lh, lw, up_factor);
+        LFS_CUDA_LAUNCH_CHECK(stream, "nn.convex_upsample_expmap");
     }
 
 } // namespace lfs::core::nn::kernels

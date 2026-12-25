@@ -5,6 +5,7 @@
 
 #include "project/session_state.hpp"
 #include "core/native_fs.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
@@ -27,6 +28,7 @@
 #include "io/video/video_export_options.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
 #include "screen/screen.hpp"
 #include "screen/view3d_space.hpp"
@@ -676,6 +678,30 @@ namespace lfs::vis::project {
         const auto& render_settings_fields() {
             static const std::vector<JsonField<RenderSettings>> fields{
                 skip_if_missing(required_field("focal_length_mm", &RenderSettings::focal_length_mm)),
+                optional_field("haze_enabled", &RenderSettings::haze_enabled),
+                optional_field("haze_mode", &RenderSettings::haze_mode),
+                optional_field("haze_strength", &RenderSettings::haze_strength),
+                optional_field("haze_visibility", &RenderSettings::haze_visibility),
+                optional_field("haze_start", &RenderSettings::haze_start),
+                optional_field("haze_variation", &RenderSettings::haze_variation),
+                optional_field("haze_scale", &RenderSettings::haze_scale),
+                optional_field("haze_turbulence", &RenderSettings::haze_turbulence),
+                optional_field("haze_direction", &RenderSettings::haze_direction),
+                optional_field("haze_speed", &RenderSettings::haze_speed),
+                optional_field("haze_offset_x", &RenderSettings::haze_offset_x),
+                optional_field("haze_offset_z", &RenderSettings::haze_offset_z),
+                optional_vec3_field("haze_color", &RenderSettings::haze_color),
+                optional_field("chromatic_aberration_enabled", &RenderSettings::chromatic_aberration_enabled),
+                optional_field("chromatic_shift", &RenderSettings::chromatic_shift),
+                optional_field("chromatic_edge_bias", &RenderSettings::chromatic_edge_bias),
+                optional_field("chromatic_reverse", &RenderSettings::chromatic_reverse),
+                optional_field("depth_of_field", &RenderSettings::depth_of_field),
+                optional_field("focus_distance", &RenderSettings::focus_distance),
+                optional_field("aperture_fstop", &RenderSettings::aperture_fstop),
+                optional_field("lens_scene_units_per_meter", &RenderSettings::lens_scene_units_per_meter),
+                optional_field("focus_point_locked", &RenderSettings::focus_point_locked),
+                optional_field("show_focus_point", &RenderSettings::show_focus_point),
+                optional_vec3_field("focus_point", &RenderSettings::focus_point),
                 required_field("scaling_modifier", &RenderSettings::scaling_modifier),
                 required_field("antialiasing", &RenderSettings::antialiasing),
                 required_field("mip_filter", &RenderSettings::mip_filter),
@@ -766,8 +792,45 @@ namespace lfs::vis::project {
                             ppisp_override_fields());
                     }),
                 vec3_field("background_color", &RenderSettings::background_color),
-                enum_field("environment_mode", &RenderSettings::environment_mode,
-                           0, 1),
+                // Keep legacy environment_mode in [0, 1] so v0.5.4 readers accept projects with
+                // an active skysphere; legacy nightlies that wrote 2 remain readable.
+                custom_field<RenderSettings>(
+                    "environment_mode",
+                    [](const RenderSettings& settings) {
+                        return Json(static_cast<int>(
+                            settings.environment_mode == EnvironmentBackgroundMode::Equirectangular
+                                ? EnvironmentBackgroundMode::Equirectangular
+                                : EnvironmentBackgroundMode::SolidColor));
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view prefix, std::string_view field) {
+                        int value = 0;
+                        if (auto status = assign_required(json, field, value, prefix); !status)
+                            return status;
+                        if (value >= 0 && value <= 2) {
+                            settings.environment_mode = static_cast<EnvironmentBackgroundMode>(value);
+                        } else {
+                            settings.environment_mode = RenderSettings{}.environment_mode;
+                        }
+                        return lfs::Result<void>{};
+                    }),
+                custom_field<RenderSettings>(
+                    "environment_mode_skysphere",
+                    [](const RenderSettings& settings) {
+                        return Json(settings.environment_mode == EnvironmentBackgroundMode::Skysphere);
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view, std::string_view field) {
+                        // Only upgrade when legacy environment_mode is explicitly 0 (SolidColor) so
+                        // an older build switching to Equirectangular (1) or a future out-of-range
+                        // mode while retaining this flag is never overridden on reopen.
+                        if (scalar<bool>(json, field).value_or(false) &&
+                            scalar<int>(json, "environment_mode").value_or(-1) == 0 &&
+                            settings.environment_mode == EnvironmentBackgroundMode::SolidColor) {
+                            settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+                        }
+                        return lfs::Result<void>{};
+                    }),
                 custom_field<RenderSettings>(
                     "environment_reference_uuid",
                     [](const RenderSettings&) { return Json(nullptr); },
@@ -1005,6 +1068,31 @@ namespace lfs::vis::project {
         RenderSettings settings = base;
         // Native-size comparison is temporary inspection state, never project state.
         settings.gt_comparison_actual_size = false;
+        const RenderSettings defaults;
+        settings.chromatic_aberration_enabled = defaults.chromatic_aberration_enabled;
+        settings.chromatic_shift = defaults.chromatic_shift;
+        settings.chromatic_edge_bias = defaults.chromatic_edge_bias;
+        settings.haze_enabled = defaults.haze_enabled;
+        settings.haze_mode = defaults.haze_mode;
+        settings.haze_strength = defaults.haze_strength;
+        settings.haze_visibility = defaults.haze_visibility;
+        settings.haze_start = defaults.haze_start;
+        settings.haze_variation = defaults.haze_variation;
+        settings.haze_scale = defaults.haze_scale;
+        settings.haze_turbulence = defaults.haze_turbulence;
+        settings.haze_direction = defaults.haze_direction;
+        settings.haze_speed = defaults.haze_speed;
+        settings.haze_offset_x = defaults.haze_offset_x;
+        settings.haze_offset_z = defaults.haze_offset_z;
+        settings.haze_color = defaults.haze_color;
+        settings.chromatic_reverse = defaults.chromatic_reverse;
+        settings.depth_of_field = defaults.depth_of_field;
+        settings.aperture_fstop = defaults.aperture_fstop;
+        settings.focus_distance = defaults.focus_distance;
+        settings.lens_scene_units_per_meter = defaults.lens_scene_units_per_meter;
+        settings.focus_point_locked = defaults.focus_point_locked;
+        settings.show_focus_point = defaults.show_focus_point;
+        settings.focus_point = defaults.focus_point;
         if (auto status = read_fields(
                 json,
                 settings,
@@ -1019,6 +1107,16 @@ namespace lfs::vis::project {
             settings.selection_outline_color = settings.selection_color_center_marker;
         settings.gut = lfs::rendering::isGutBackend(settings.raster_backend);
         return settings;
+    }
+
+    bool isProjectEnvironmentModeExplicit(
+        const SessionJson& render_settings_json,
+        const EnvironmentBackgroundMode mode) {
+        if (const auto explicit_flag =
+                scalar<bool>(render_settings_json, "environment_mode_explicit")) {
+            return *explicit_flag;
+        }
+        return mode != EnvironmentBackgroundMode::SolidColor;
     }
 
     PanelCameraProjectState
@@ -1056,6 +1154,7 @@ namespace lfs::vis::project {
             .ortho_scale =
                 scale,
             .ortho_extent_world = extent,
+            .home_ortho_extent_world = camera.home_ortho_extent_world,
         };
     }
 
@@ -1075,6 +1174,7 @@ namespace lfs::vis::project {
         camera.home_pivot =
             array_vector(state.home_pivot);
         camera.home_saved = state.home_saved;
+        camera.home_ortho_extent_world = state.home_ortho_extent_world;
         camera.zoomSpeed = state.zoom_speed;
         camera.maxZoomSpeed = state.max_zoom_speed;
         camera.rotateSpeed = state.rotate_speed;
@@ -1100,6 +1200,8 @@ namespace lfs::vis::project {
         append_fields(result, state, panel_camera_fields());
         if (state.ortho_extent_world)
             result["ortho_extent_world"] = *state.ortho_extent_world;
+        if (state.home_ortho_extent_world)
+            result["home_ortho_extent_world"] = *state.home_ortho_extent_world;
         return result;
     }
 
@@ -1123,11 +1225,21 @@ namespace lfs::vis::project {
             return std::move(status).error();
         }
 
-        if (const auto extent = json.find("ortho_extent_world"); extent != json.end() && !extent->is_null()) {
+        // Optional world extents: of the view, and of a home view saved in orthographic
+        // projection. Projects from before either was saved have none.
+        const std::pair<const char*, std::optional<float> PanelCameraProjectState::*> extents[] = {
+            {"ortho_extent_world", &PanelCameraProjectState::ortho_extent_world},
+            {"home_ortho_extent_world", &PanelCameraProjectState::home_ortho_extent_world},
+        };
+        for (const auto& [key, member] : extents) {
+            const auto extent = json.find(key);
+            if (extent == json.end() || extent->is_null())
+                continue;
             if (!extent->is_number() || !std::isfinite(extent->get<float>()) || extent->get<float>() <= 0.0f)
                 return fail<PanelCameraProjectState>(lfs::ErrorCode::DataLoss,
-                                                     "Orthographic view extent must be positive and finite", "VIEW.panel_cameras.ortho_extent_world");
-            state.ortho_extent_world = extent->get<float>();
+                                                     "Orthographic view extent must be positive and finite",
+                                                     std::string("VIEW.panel_cameras.") + key);
+            state.*member = extent->get<float>();
         }
 
         constexpr std::array positive_speeds = {
@@ -1636,37 +1748,19 @@ namespace lfs::vis::project {
             const auto clips_json =
                 prepared.chapters.sequencer.dom()
                     .get_json("ply_sequences");
-            if (clips_json && clips_json->is_array() &&
-                !clips_json->empty() &&
-                (*clips_json)[0].is_object()) {
-                const auto& clip = (*clips_json)[0];
-                const auto ref = clip.find(
-                    "directory_reference_uuid");
-                const auto hint =
-                    clip.value("directory_hint",
-                               std::string{});
-                if (ref != clip.end() &&
-                    ref->is_string()) {
-                    if (const auto uuid =
-                            lfs::core::Uuid::
-                                from_string(
-                                    ref->get<
-                                        std::string>());
-                        uuid && !uuid->is_nil()) {
-                        prepared
-                            .ply_sequence_directory =
-                            lfs::io::project::
-                                resolve_path_reference(
-                                    *references,
-                                    project_root,
-                                    *uuid,
-                                    lfs::core::
-                                        utf8_to_path(
-                                            hint));
+            if (clips_json && clips_json->is_array()) {
+                auto& directories = prepared.ply_sequence_directories;
+                directories.reserve(clips_json->size());
+                for (const auto& clip : *clips_json) {
+                    const auto hint = lfs::core::utf8_to_path(scalar<std::string>(clip, "directory_hint").value_or(std::string{}));
+                    std::optional<std::filesystem::path> directory;
+                    if (const auto ref = clip.find("directory_reference_uuid"); ref != clip.end() && ref->is_string()) {
+                        if (const auto uuid = lfs::core::Uuid::from_string(ref->get<std::string>()); uuid && !uuid->is_nil())
+                            directory = lfs::io::project::resolve_path_reference(*references, project_root, *uuid);
                     }
-                } else if (!hint.empty()) {
-                    prepared.ply_sequence_directory =
-                        lfs::core::utf8_to_path(hint);
+                    if (!directory && !hint.empty())
+                        directory = hint.is_relative() && !project_root.empty() ? project_root / hint : hint;
+                    directories.push_back(std::move(directory));
                 }
             }
         }
@@ -2134,7 +2228,7 @@ namespace lfs::vis::project {
                 {"VIEW", "render_settings.camera_metrics_mode", integers({0, 1, 2}), static_cast<int>(Metrics::Off)},
                 {"VIEW", "render_settings.transparency_mode", integers({0, 1, 2}), 0},
                 {"VIEW", "render_settings.ppisp_mode", integers({0, 1}), static_cast<int>(PPISP::AUTO)},
-                {"VIEW", "render_settings.environment_mode", integers({0, 1}), static_cast<int>(Environment::SolidColor)},
+                {"VIEW", "render_settings.environment_mode", integers({0, 1, 2}), static_cast<int>(Environment::SolidColor)},
                 {"VIEW", "render_settings.split_view_mode", integers({0, 1, 2, 3}), static_cast<int>(SplitViewMode::Disabled)},
                 {"VIEW", "render_settings.gt_comparison_mode", integers({0, 1, 2, 3}), static_cast<int>(Comparison::RGB)},
                 {"VIEW", "render_settings.depth_visualization_mode", integers({0, 1}), static_cast<int>(Depth::Palette)},
@@ -2145,7 +2239,7 @@ namespace lfs::vis::project {
                 {"VIEW", "tools.active_tool_id", string_parser([](const std::string_view value) {
                      static constexpr std::array builtins{
                          "builtin.select", "builtin.translate", "builtin.rotate",
-                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox"};
+                         "builtin.scale", "builtin.mirror", "builtin.align", "builtin.cropbox", "builtin.crop", "builtin.roi"};
                      const auto tools = UnifiedToolRegistry::instance().getAllTools();
                      return std::ranges::find(builtins, value) != builtins.end() ||
                             std::ranges::any_of(tools, [&](const auto* tool) {
@@ -2214,6 +2308,13 @@ namespace lfs::vis::project {
                     }
                 }
             }
+            const auto panel_known_for_space = [](const std::string& id,
+                                                  const gui::PanelSpace expected_space) {
+                const auto details = gui::PanelRegistry::instance().get_panel(id);
+                return details.has_value() &&
+                       details->space == expected_space &&
+                       details->parent_id.empty();
+            };
             if (const auto* panels = find_space_payload(gui, "panel_registry"); panels && panels->is_object()) {
                 if (const auto entries = find_required_array(*panels, "panels"); entries != panels->end()) {
                     for (std::size_t index = 0; index < entries->size(); ++index) {
@@ -2240,7 +2341,8 @@ namespace lfs::vis::project {
                                                        gui::PanelSpace::MainPanelTab);
                         if (std::ranges::none_of(available, [&](const auto& panel) {
                                 return panel.id == *active;
-                            })) {
+                            }) &&
+                            !panel_known_for_space(*active, gui::PanelSpace::MainPanelTab)) {
                             result.push_back({"GUIL.panel_registry.active_tabs.main_panel",
                                               *active,
                                               available.empty() ? std::string{} : available.front().id,
@@ -2259,7 +2361,8 @@ namespace lfs::vis::project {
                                                    gui::PanelSpace::BottomArea);
                     if (std::ranges::none_of(available, [&](const auto& panel) {
                             return panel.id == *bottom_tab;
-                        })) {
+                        }) &&
+                        !panel_known_for_space(*bottom_tab, gui::PanelSpace::BottomArea)) {
                         result.push_back({"GUIL.fixed_arrangement.bottom_dock_active_tab",
                                           *bottom_tab,
                                           available.empty() ? std::string{} : available.front().id,
@@ -2391,7 +2494,11 @@ namespace lfs::vis::project {
                 const auto current = destination_dom
                                          ? unsupported_value(*destination_dom, *destination_roots[index], setting)
                                          : std::nullopt;
-                if (original && current && setting_text(*original) == setting.value &&
+                const bool changed_to_skysphere =
+                    setting.chapter == "VIEW" && setting.path == "render_settings.environment_mode" &&
+                    destination_dom &&
+                    destination_dom->get<bool>("render_settings.environment_mode_skysphere").value_or(false);
+                if (!changed_to_skysphere && original && current && setting_text(*original) == setting.value &&
                     setting_text(*current) == setting.fallback)
                     (void)restore_unsupported_value(*destination_dom, setting, *original);
             }
@@ -2455,6 +2562,60 @@ namespace lfs::vis::project {
 
     } // namespace
 
+    SessionJson selectionToolProjectStateToJson(const SelectionToolProjectState& state) {
+        return Json{
+            {"brush_radius", state.brush_radius},
+            {"crop_filter", state.crop_filter},
+            {"depth_filter", state.depth_filter},
+            // The configured range, kept while the filter is off.
+            {"depth_near", state.depth_near},
+            {"depth_far", state.depth_far},
+            {"depth_range_configured", state.depth_range_configured},
+            {"restrict_to_selected_nodes", state.restrict_to_selected_nodes},
+        };
+    }
+
+    SelectionToolProjectState selectionToolProjectStateFromJson(const SessionJson& selection_json) {
+        SelectionToolProjectState state{};
+        state.brush_radius = scalar<float>(selection_json, "brush_radius").value_or(20.0f);
+        state.crop_filter = scalar<bool>(selection_json, "crop_filter").value_or(false);
+        state.depth_filter = scalar<bool>(selection_json, "depth_filter").value_or(false);
+        const auto depth_near = scalar<float>(selection_json, "depth_near");
+        const auto depth_far = scalar<float>(selection_json, "depth_far");
+        if (depth_near && depth_far) {
+            const auto clamped = clampDepthFilterRange(*depth_near, *depth_far, true);
+            state.depth_near = clamped.depth_near;
+            state.depth_far = clamped.depth_far;
+        }
+        const auto configured = scalar<bool>(selection_json, "depth_range_configured");
+        state.depth_range_configured =
+            configured.has_value() ? *configured : (depth_near.has_value() && depth_far.has_value());
+        state.restrict_to_selected_nodes =
+            scalar<bool>(selection_json, "restrict_to_selected_nodes").value_or(true);
+        return state;
+    }
+
+    RenderSettings restoreSelectionDepthFilterRenderSettings(
+        const RenderSettings& current_settings,
+        const RenderSettings& saved_settings,
+        const SelectionToolProjectState& tool_state) {
+        auto restored = current_settings;
+        restored.crop_filter_for_selection = saved_settings.crop_filter_for_selection;
+        restored.depth_filter_enabled = saved_settings.depth_filter_enabled;
+        restored.depth_filter_min = saved_settings.depth_filter_min;
+        restored.depth_filter_max = saved_settings.depth_filter_max;
+        // The tool's range is the state. A box is restored as saved only where the tool does
+        // not produce it: a filter an API caller enabled without the tool.
+        if (tool_state.depth_filter || !saved_settings.depth_filter_enabled) {
+            const auto range = clampDepthFilterRange(
+                tool_state.depth_near, tool_state.depth_far, saved_settings.orthographic);
+            restored.depth_filter_min.z = -range.depth_far;
+            restored.depth_filter_max.z = -range.depth_near;
+        }
+        restored.depth_filter_transform = saved_settings.depth_filter_transform;
+        return restored;
+    }
+
     lfs::Result<
         lfs::io::project::ProjectSessionChapters>
     captureGuiSession(
@@ -2496,8 +2657,24 @@ namespace lfs::vis::project {
 
         const auto& window_states =
             gui_manager->getWindowStates();
-        Json screen_payload =
-            viewer.screens().read([](const screen::Screen& s) { return s.save(); });
+        const auto alignment = op::ModelAlignmentOperator::savedViewSession();
+        // Alignment drives the camera, split and orthographic zoom of its view while it runs.
+        // The project keeps the state that view returns to.
+        const screen::Screen saved_screen = viewer.screens().read([&](const screen::Screen& live) {
+            screen::Screen copy = live;
+            auto* const view = alignment ? copy.view(screen::AreaId{alignment->view}) : nullptr;
+            if (view) {
+                view->camera = alignment->previous_primary;
+                view->settings.split_view_mode = alignment->previous_mode;
+                view->settings.split_position = alignment->previous_position;
+                view->settings.split_view_offset = alignment->previous_offset;
+                view->settings.split_view_left_node_id = alignment->previous_left_node_id;
+                view->settings.split_view_right_node_id = alignment->previous_right_node_id;
+                view->settings.ortho_scale = alignment->previous_ortho_scale;
+            }
+            return copy;
+        });
+        Json screen_payload = saved_screen.save();
         screen_payload["properties"] = Json{
             {"active_tab", gui_manager->screenHost().properties().activeTab()},
             {"scroll", gui_manager->screenHost().properties().scroll()},
@@ -2811,8 +2988,20 @@ namespace lfs::vis::project {
             }
         }
 
-        const auto settings =
-            rendering_manager->getSettings();
+        auto settings = rendering_manager->getSettings();
+        if (const auto* const view = saved_screen.view(saved_screen.activeView())) {
+            settings = RenderSettings(settings.scene(), view->settings);
+        }
+        const auto split_node_uuid_json = [&](const std::optional<int32_t> id) -> Json {
+            if (!id || *id == core::NULL_NODE) {
+                return Json(nullptr);
+            }
+            const auto* const node = viewer.getScene().getNodeById(*id);
+            if (!node || node->uuid.is_nil() || omit_filter.omits(node->uuid)) {
+                return Json(nullptr);
+            }
+            return Json(node->uuid.to_string());
+        };
         Json bookmarks_json = Json::array();
         for (const auto& bookmark : bookmarks) {
             auto item =
@@ -2842,6 +3031,8 @@ namespace lfs::vis::project {
         }
         auto project_render_settings =
             renderSettingsToProjectJson(settings);
+        project_render_settings["environment_mode_explicit"] =
+            rendering_manager->isEnvironmentModeExplicit();
         if (!settings.environment_map_path.empty() &&
             !is_builtin_environment(settings.environment_map_path)) {
             std::optional<lfs::core::Uuid>
@@ -2885,16 +3076,15 @@ namespace lfs::vis::project {
         }
         // Earlier readers require both panel cameras. GUIL retains every
         // independent view; these entries provide their two-panel fallback.
-        const auto legacy_cameras = viewer.screens().read([](const screen::Screen& screen) {
-            const auto views = screen.views();
-            const auto* primary = screen.view(views.front());
-            const auto* secondary = screen.view(views.size() > 1 ? views[1] : views.front());
-            return Json::array({
-                panelCameraProjectStateToJson(
-                    "primary", capturePanelCameraProjectState(primary->camera, primary->settings.ortho_scale)),
-                panelCameraProjectStateToJson(
-                    "secondary", capturePanelCameraProjectState(secondary->camera, secondary->settings.ortho_scale)),
-            });
+        const auto legacy_views = saved_screen.views();
+        const auto* const primary = saved_screen.view(legacy_views.front());
+        const auto* const secondary =
+            saved_screen.view(legacy_views.size() > 1 ? legacy_views[1] : legacy_views.front());
+        const Json legacy_cameras = Json::array({
+            panelCameraProjectStateToJson(
+                "primary", capturePanelCameraProjectState(primary->camera, primary->settings.ortho_scale)),
+            panelCameraProjectStateToJson(
+                "secondary", capturePanelCameraProjectState(secondary->camera, secondary->settings.ortho_scale)),
         });
         Json view_known{
             {"version", 1},
@@ -2926,6 +3116,8 @@ namespace lfs::vis::project {
                             rendering_manager
                                 ->getCurrentCameraId())
                       : Json(nullptr)},
+                 {"left_node_uuid", split_node_uuid_json(settings.split_view_left_node_id)},
+                 {"right_node_uuid", split_node_uuid_json(settings.split_view_right_node_id)},
              }},
             {"camera_bookmarks",
              std::move(bookmarks_json)},
@@ -2962,25 +3154,15 @@ namespace lfs::vis::project {
                  {"crop_operation",
                   gizmo.cropToolOperation()},
                  {"selection",
-                  {
-                      {"brush_radius",
-                       selection_tool
-                           ? selection_tool
-                                 ->getBrushRadius()
-                           : 20.0f},
-                      {"crop_filter",
-                       selection_tool &&
-                           selection_tool
-                               ->isCropFilterEnabled()},
-                      {"depth_filter",
-                       selection_tool &&
-                           selection_tool
-                               ->isDepthFilterEnabled()},
-                      {"restrict_to_selected_nodes",
-                       !selection_tool ||
-                           selection_tool
-                               ->restrictToSelectedNodes()},
-                  }},
+                  selectionToolProjectStateToJson(SelectionToolProjectState{
+                      .brush_radius = selection_tool ? selection_tool->getBrushRadius() : 20.0f,
+                      .crop_filter = selection_tool && selection_tool->isCropFilterEnabled(),
+                      .depth_filter = selection_tool && selection_tool->isDepthFilterEnabled(),
+                      .depth_near = selection_tool ? selection_tool->getDepthNear() : 0.0f,
+                      .depth_far = selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar,
+                      .depth_range_configured = selection_tool && selection_tool->isDepthRangeConfigured(),
+                      .restrict_to_selected_nodes = !selection_tool || selection_tool->restrictToSelectedNodes(),
+                  })},
              }},
             {"sequencer_view",
              {
@@ -3042,10 +3224,10 @@ namespace lfs::vis::project {
         Json timeline = Json::parse(
             controller.saveToJson().dump());
         Json clips = Json::array();
-        if (const auto* clip =
-                controller.plySequence();
-            clip &&
-            !omit_filter.omits(clip->node_uuid)) {
+        const auto numbered_sequences = gui_manager->sequencerUI().numberedPlyClips();
+        for (const auto* clip : numbered_sequences) {
+            if (omit_filter.omits(clip->node_uuid))
+                continue;
             const auto retained_clips =
                 result.sequencer.dom()
                     .get_json("ply_sequences");
@@ -3064,6 +3246,7 @@ namespace lfs::vis::project {
                 });
             }
             Json saved_clip{
+                {"primary", clip == controller.plySequence()},
                 {"node_name", clip->node_name},
                 {"node_uuid",
                  clip->node_uuid.to_string()},
@@ -3085,9 +3268,7 @@ namespace lfs::vis::project {
                         *retained_clips,
                         [&](const Json& item) {
                             return item.is_object() &&
-                                   item.value(
-                                       "node_uuid",
-                                       std::string{}) ==
+                                   scalar<std::string>(item, "node_uuid") ==
                                        clip->node_uuid
                                            .to_string();
                         });
@@ -3238,23 +3419,15 @@ namespace lfs::vis::project {
             merged_clips &&
             merged_clips->is_array()) {
             Json current_clips = Json::array();
-            if (const auto* clip =
-                    controller.plySequence();
-                clip &&
-                !omit_filter.omits(clip->node_uuid)) {
-                const auto clip_uuid =
-                    clip->node_uuid.to_string();
-                for (auto& entry :
-                     *merged_clips) {
-                    if (entry.is_object() &&
-                        entry.value(
-                            "node_uuid",
-                            std::string{}) ==
-                            clip_uuid) {
-                        current_clips.push_back(
-                            std::move(entry));
-                    }
-                }
+            for (const auto* clip : numbered_sequences) {
+                if (omit_filter.omits(clip->node_uuid))
+                    continue;
+                const auto uuid = clip->node_uuid.to_string();
+                auto entry = std::ranges::find_if(*merged_clips, [&](const Json& item) {
+                    return scalar<std::string>(item, "node_uuid") == uuid;
+                });
+                if (entry != merged_clips->end())
+                    current_clips.push_back(std::move(*entry));
             }
             if (auto set =
                     result.sequencer.dom()
@@ -3931,6 +4104,39 @@ namespace lfs::vis::project {
                     lfs::core::path_to_utf8(
                         *environment_map_path);
             }
+            const auto resolve_split_node_uuid = [&](const char* key) -> std::optional<int32_t> {
+                const auto split = find_required_object(root, "split");
+                if (split == root.end()) {
+                    return std::nullopt;
+                }
+                const auto uuid_str = scalar<std::string>(*split, key);
+                if (!uuid_str || uuid_str->empty()) {
+                    return std::nullopt;
+                }
+                const auto uuid = lfs::core::Uuid::from_string(*uuid_str);
+                if (!uuid || uuid->is_nil()) {
+                    return std::nullopt;
+                }
+                const auto id = viewer.getScene().getNodeIdByUuid(*uuid);
+                if (id == core::NULL_NODE) {
+                    return std::nullopt;
+                }
+                const auto* const node = viewer.getScene().getNodeById(id);
+                if (!node || !isNodeComparable(viewer.getScene(), *node)) {
+                    return std::nullopt;
+                }
+                return id;
+            };
+            restored->split_view_left_node_id = resolve_split_node_uuid("left_node_uuid");
+            restored->split_view_right_node_id = resolve_split_node_uuid("right_node_uuid");
+            if (restored->split_view_left_node_id &&
+                restored->split_view_left_node_id == restored->split_view_right_node_id) {
+                restored->split_view_right_node_id.reset();
+            }
+            // The split of two free cameras only exists while models are aligned.
+            if (restored->split_view_mode == SplitViewMode::IndependentDual) {
+                restored->split_view_mode = SplitViewMode::Disabled;
+            }
             restored->gut =
                 lfs::rendering::isGutBackend(
                     restored->raster_backend);
@@ -3947,8 +4153,12 @@ namespace lfs::vis::project {
             }
             ViewSettings view_settings =
                 view3d ? view3d->settings : restored->view();
+            // Node ids are only valid in this session, so views are saved without them.
+            view_settings.split_view_left_node_id = restored->split_view_left_node_id;
+            view_settings.split_view_right_node_id = restored->split_view_right_node_id;
             rendering->restoreSettingsFromProject(
-                RenderSettings(restored->scene(), view_settings));
+                RenderSettings(restored->scene(), view_settings),
+                isProjectEnvironmentModeExplicit(*settings_json, restored->environment_mode));
             if (auto* selection_tool =
                     viewer.getSelectionTool()) {
                 selection_tool
@@ -4100,7 +4310,7 @@ namespace lfs::vis::project {
                                     "active_tool_id")
                     .value_or(std::string{});
 
-            if (active_tool == "builtin.cropbox") {
+            if (active_tool == "builtin.cropbox" || active_tool == "builtin.crop" || active_tool == "builtin.roi") {
                 const auto operation =
                     scalar<std::string>(*tools,
                                         "crop_operation")
@@ -4108,10 +4318,8 @@ namespace lfs::vis::project {
                 const auto gizmo_type =
                     operation == "rotate" ? "rotate" : operation == "scale" ? "scale"
                                                                             : "translate";
-                editor.setActiveOperator(
-                    "builtin.cropbox", gizmo_type);
-                registry.setActiveTool(
-                    "builtin.cropbox");
+                editor.setActiveOperator(active_tool, gizmo_type);
+                registry.setActiveTool(active_tool);
                 gui_manager->gizmo()
                     .setCropToolShape(
                         scalar<std::string>(
@@ -4202,70 +4410,41 @@ namespace lfs::vis::project {
                         find_required_object(*tools,
                                              "selection");
                     selection != tools->end()) {
+                    auto tool_state = selectionToolProjectStateFromJson(*selection);
                     selection_tool->restoreProjectPreferences(
-                        scalar<float>(*selection,
-                                      "brush_radius")
-                            .value_or(20.0f),
-                        scalar<bool>(*selection,
-                                     "crop_filter")
-                            .value_or(false),
-                        scalar<bool>(*selection,
-                                     "depth_filter")
-                            .value_or(false),
-                        scalar<bool>(
-                            *selection,
-                            "restrict_to_selected_nodes")
-                            .value_or(true));
+                        tool_state.brush_radius,
+                        tool_state.crop_filter,
+                        tool_state.depth_filter,
+                        tool_state.restrict_to_selected_nodes);
                     const auto render_json =
                         find_required_object(
                             root, "render_settings");
+                    // The range is saved on its own and outlives a disabled filter.
+                    // Always apply the parsed range so projects without saved range keys cannot
+                    // inherit one from the project that was open before.
+                    const bool has_depth_range =
+                        scalar<float>(*selection, "depth_near").has_value() &&
+                        scalar<float>(*selection, "depth_far").has_value();
+                    selection_tool->restoreDepthFilterRange(
+                        tool_state.depth_near, tool_state.depth_far,
+                        tool_state.depth_range_configured);
                     if (render_json != root.end()) {
                         if (auto settings =
                                 renderSettingsFromProjectJson(
                                     *render_json,
                                     rendering->getSettings())) {
-                            auto restored =
-                                rendering->getSettings();
-                            restored.crop_filter_for_selection =
-                                settings->crop_filter_for_selection;
-                            restored.depth_filter_enabled =
-                                settings->depth_filter_enabled;
-                            restored.depth_filter_min =
-                                settings->depth_filter_min;
-                            restored.depth_filter_max =
-                                settings->depth_filter_max;
-                            restored.depth_filter_transform =
-                                settings->depth_filter_transform;
-                            rendering->updateSettings(restored);
-
-                            // Seed the tool from what the manager actually kept,
-                            // never from the saved box. A project written while
-                            // the filter was enabled can still hold the legacy
-                            // positive-Z box; decoding that raw yields near 0 /
-                            // far 0.01, and the tool's per-frame writer would
-                            // then stamp that 1cm band back over the migrated
-                            // settings. updateSettings normalizes it first, so
-                            // read the applied copy - `restored` is this
-                            // function's own local and still holds the raw box.
-                            const auto applied =
-                                rendering->getSettings();
-                            if (applied.depth_filter_enabled) {
-                                const float near_plane =
-                                    std::max(0.0f,
-                                             -applied.depth_filter_max.z);
-                                const float far_plane =
-                                    std::max(near_plane + 0.01f,
-                                             -applied.depth_filter_min.z);
-                                const float half_width =
-                                    std::max(
-                                        std::abs(applied.depth_filter_min.x),
-                                        std::abs(applied.depth_filter_max.x));
+                            // Projects from before the range was saved hold it only in an
+                            // enabled box. Their disabled boxes are constructor defaults.
+                            if (!has_depth_range && settings->depth_filter_enabled) {
                                 selection_tool
-                                    ->setDepthFilterRange(
-                                        applied.depth_filter_enabled,
-                                        near_plane, far_plane,
-                                        half_width);
+                                    ->restoreDepthFilterBox(
+                                        settings->depth_filter_min,
+                                        settings->depth_filter_max);
                             }
+                            tool_state.depth_near = selection_tool->getDepthNear();
+                            tool_state.depth_far = selection_tool->getDepthFar();
+                            rendering->updateSettings(restoreSelectionDepthFilterRenderSettings(
+                                rendering->getSettings(), *settings, tool_state));
                         }
                     }
                 }
@@ -4276,9 +4455,7 @@ namespace lfs::vis::project {
         void apply_sequencer(
             VisualizerImpl& viewer,
             const Json& root,
-            const std::optional<
-                std::filesystem::path>&
-                resolved_directory) {
+            const std::vector<std::optional<std::filesystem::path>>& resolved_directories) {
             auto* gui_manager =
                 viewer.getGuiManager();
             if (!gui_manager)
@@ -4287,6 +4464,7 @@ namespace lfs::vis::project {
                 gui_manager->sequencer();
             controller.stop();
             controller.clearPlySequence();
+            gui_manager->sequencerUI().resetNumberedPlyStreams();
 
             if (const auto timeline =
                     find_required_object(
@@ -4299,94 +4477,48 @@ namespace lfs::vis::project {
                     shader_restore_warning(viewer, {"SEQR.timeline: timeline could not be restored"});
             }
 
-            if (const auto clips =
-                    find_required_array(
-                        root, "ply_sequences");
-                clips != root.end() &&
-                !clips->empty()) {
-                const auto& clip =
-                    clips->front();
-                const auto frames =
-                    find_required_array(
-                        clip, "frames");
-                if (frames != clip.end()) {
-                    std::vector<
-                        std::filesystem::path>
-                        paths;
-                    std::vector<std::string>
-                        names;
-                    std::vector<lfs::core::Uuid>
-                        uuids;
+            if (const auto clips = find_required_array(root, "ply_sequences"); clips != root.end()) {
+                auto& manager = gui_manager->sequencerUI();
+                for (size_t index = 0; index < clips->size(); ++index) {
+                    const auto& item = (*clips)[index];
+                    const auto frames = find_required_array(item, "frames");
+                    if (frames == item.end() || frames->empty())
+                        continue;
+                    if (std::ranges::any_of(*frames, [](const Json& frame) {
+                            const auto locator = scalar<std::string>(frame, "locator");
+                            return !locator || !lfs::io::project::isPortablePlySequenceLocator(*locator);
+                        })) {
+                        shader_restore_warning(viewer, {"SEQR.ply_sequences.frames: skipped playback for a clip with a non-portable frame locator"});
+                        continue;
+                    }
+                    const auto directory = index < resolved_directories.size() && resolved_directories[index]
+                                               ? *resolved_directories[index]
+                                               : lfs::core::utf8_to_path(scalar<std::string>(item, "directory_hint").value_or(std::string{}));
+                    const float fps = item.value("fps", DEFAULT_SEQUENCE_FPS);
+                    const auto name = scalar<std::string>(item, "node_name").value_or(std::string{});
+                    const auto uuid = lfs::core::Uuid::from_string(scalar<std::string>(item, "node_uuid").value_or(std::string{})).value_or(lfs::core::Uuid{});
+                    std::vector<std::filesystem::path> paths;
+                    std::vector<std::string> names;
+                    std::vector<lfs::core::Uuid> uuids;
                     paths.reserve(frames->size());
                     names.reserve(frames->size());
                     uuids.reserve(frames->size());
-                    const auto directory_hint =
-                        scalar<std::string>(
-                            clip,
-                            "directory_hint")
-                            .value_or(
-                                std::string{});
-                    const auto directory =
-                        resolved_directory &&
-                                !resolved_directory
-                                     ->empty()
-                            ? *resolved_directory
-                            : lfs::core::utf8_to_path(
-                                  directory_hint);
-                    for (const auto& frame :
-                         *frames) {
-                        const auto locator =
-                            scalar<std::string>(
-                                frame,
-                                "locator")
-                                .value_or(
-                                    std::string{});
-                        paths.push_back(
-                            directory /
-                            lfs::core::utf8_to_path(
-                                locator));
-                        names.push_back(
-                            scalar<std::string>(
-                                frame,
-                                "node_name")
-                                .value_or(
-                                    std::string{}));
-                        const auto uuid_text =
-                            scalar<std::string>(
-                                frame,
-                                "node_uuid")
-                                .value_or(
-                                    std::string{});
-                        uuids.push_back(
-                            lfs::core::Uuid::
-                                from_string(
-                                    uuid_text)
-                                    .value_or(
-                                        lfs::core::
-                                            Uuid{}));
+                    for (const auto& frame : *frames) {
+                        paths.push_back(directory / lfs::core::utf8_to_path(frame.value("locator", std::string{})));
+                        names.push_back(frame.value("node_name", std::string{}));
+                        uuids.push_back(lfs::core::Uuid::from_string(frame.value("node_uuid", std::string{})).value_or(lfs::core::Uuid{}));
                     }
-                    const auto clip_uuid_text =
-                        scalar<std::string>(
-                            clip, "node_uuid")
-                            .value_or(
-                                std::string{});
-                    controller.setPlySequence(
-                        directory,
-                        scalar<std::string>(
-                            clip, "node_name")
-                            .value_or(
-                                std::string{}),
-                        std::move(paths),
-                        std::move(names),
-                        scalar<float>(
-                            clip, "fps")
-                            .value_or(
-                                DEFAULT_SEQUENCE_FPS),
-                        lfs::core::Uuid::from_string(
-                            clip_uuid_text)
-                            .value_or(
-                                lfs::core::Uuid{}),
-                        std::move(uuids));
+                    if (item.value("primary", index == 0)) {
+                        controller.setPlySequence(directory, name, std::move(paths), std::move(names), fps, uuid, std::move(uuids));
+                        manager.restorePrimaryPlyStream();
+                    } else {
+                        PlySequenceClip clip{.directory = directory, .node_name = name, .node_uuid = uuid, .fps = fps};
+                        clip.frames.reserve(paths.size());
+                        for (size_t frame = 0; frame < paths.size(); ++frame)
+                            clip.frames.push_back({std::move(paths[frame]), std::move(names[frame]), uuids[frame]});
+                        if (!manager.restoreAppendedPlyClip(std::move(clip)))
+                            shader_restore_warning(viewer, {"SEQR.ply_sequences: appended PLY sequence could not be restored"});
+                    }
                 }
             }
 
@@ -4606,7 +4738,7 @@ namespace lfs::vis::project {
         }
         apply_sequencer(
             viewer, *sequencer,
-            prepared.ply_sequence_directory);
+            prepared.ply_sequence_directories);
         if (auto* scene_manager = viewer.getSceneManager()) {
             const auto bytes = prepared.chapters.nodes.to_bytes();
             try {
@@ -4629,8 +4761,7 @@ namespace lfs::vis::project {
             else
                 shader_restore_warning(viewer, {std::string(restored.error().user_message())});
         }
-        if (auto* trainer =
-                viewer.getTrainerManager()) {
+        if (auto* trainer = viewer.getTrainerManager(); trainer && prepared.restore_metrics) {
             trainer->restoreProjectMetrics(
                 prepared.chapters.metrics);
         }

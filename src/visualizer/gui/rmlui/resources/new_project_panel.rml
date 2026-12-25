@@ -24,8 +24,14 @@
           <input type="text" class="impdlg-input" data-value="source_path" />
           <button type="button" class="btn btn--secondary impdlg-browse-btn" data-event-click="browse_folder">@tr:new_project.browse_folder</button>
           <button type="button" class="btn btn--secondary impdlg-browse-btn" data-event-click="browse_file">@tr:new_project.browse_file</button>
+          <button type="button" class="btn btn--secondary impdlg-browse-btn" data-event-click="browse_sequence">@tr:new_project.browse_sequence</button>
         </div>
       </div>
+    </div>
+
+    <div class="impdlg-info-row" data-if="source_is_temporal">
+      <span class="impdlg-value text-default">@tr:new_project.temporal_dataset</span>
+      <span class="impdlg-meta text-muted">{{temporal_summary}}</span>
     </div>
 
     <span class="impdlg-status status-error" data-if="create_hint != ''">{{create_hint}}</span>
@@ -105,7 +111,7 @@
           </select>
         </div>
       </div>
-      <div class="impdlg-control-group" data-if="source_is_dataset">
+      <div class="impdlg-control-group" data-if="show_max_width">
         <span class="impdlg-field-label text-muted">@tr:load_dataset_popup.max_width</span>
         <div class="impdlg-control-main">
           <div class="impdlg-control-row">

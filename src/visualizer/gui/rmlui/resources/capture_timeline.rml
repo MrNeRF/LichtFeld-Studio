@@ -1,0 +1,228 @@
+<rml>
+<head>
+  <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/rcss" href="capture_timeline.rcss"/>
+  <link type="text/rcss" href="capture_preview_badges.rcss"/>
+  <link type="text/rcss" href="capture_mask_tools.rcss"/>
+  <link type="text/template" href="capture_mask_tools.rml"/>
+</head>
+<body template="docked-panel" data-model="capture_timeline">
+  <div id="cs-dock" class="cs-dock" data-class-preview-expanded="preview_expanded">
+
+    <div id="cs-media" class="cs-media">
+      <div class="cs-preview-chrome">
+        <div class="cs-preview-badges">
+          <span class="cs-preview-badge" data-if="has_video_color" data-class-is-hdr="video_is_hdr" data-attr-title="video_color_detail">{{video_color}}</span>
+          <span class="cs-preview-badge is-projection" data-if="has_video_projection" data-attr-title="panorama_label">{{video_projection}}</span>
+        </div>
+        <span class="cs-spacer"></span>
+        <button class="btn btn--secondary cs-panorama-toggle" data-if="can_panorama"
+                data-event-click="panorama" data-class-active="panorama_active"
+                data-attr-aria-pressed="panorama_active ? 'true' : 'false'" data-attr-title="panorama_label"
+                data-attr-aria-label="panorama_label"><img src="../icon/world.png"/></button>
+        <button class="btn btn--secondary cs-panorama-toggle" data-if="can_expand"
+                data-event-click="expand_preview" data-class-active="preview_expanded"
+                data-attr-title="expanded_label" data-attr-aria-label="expanded_label"
+                data-attr-aria-pressed="preview_expanded ? 'true' : 'false'"><img src="../icon/arrows-maximize.png"/></button>
+      </div>
+      <div class="cs-panorama-view" data-if="dock_panorama">
+        <panorama-preview id="cs-panorama" class="cs-panorama"/>
+        <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+      </div>
+      <div class="cs-wells" data-if="dock_wells">
+        <div id="cs-well-0" class="cs-well" data-class-is-degraded="lens0_degraded" data-class-is-ref="hold_ref">
+          <span class="cs-well-label" data-if="!match_mode">{{lens0_label}}</span>
+          <div id="cs-img-0" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-0-cursor" class="capture-brush-cursor"></div></div>
+          <div class="cs-match-top" data-if="match_mode">
+            <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge0}}</span>
+            <span id="cs-hold-ref" class="cs-match-hint" data-class-is-active="hold_ref"><span class="cs-keycap">R</span><span>@tr:capture.hold_ref_short</span></span>
+          </div>
+          <div class="cs-match-bot" data-if="match_mode">
+            <span class="cs-match-count" data-class-is-degraded="lens0_degraded"><span class="cs-match-inl">{{lens0_inliers}}</span><span class="cs-match-tot">{{lens0_total}}</span></span>
+          </div>
+          <div class="cs-match-meter-track" data-if="match_mode"><div id="cs-meter-0" class="cs-match-meter-fill" data-class-is-degraded="lens0_degraded"></div></div>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
+          <span class="cs-well-foot" data-if="show_foot">{{lens0_foot}}</span>
+        </div>
+        <div id="cs-well-1" class="cs-well" data-if="show_second_well" data-class-is-degraded="lens1_degraded" data-class-is-ref="hold_ref">
+          <span class="cs-well-label" data-if="!match_mode">{{lens1_label}}</span>
+          <div id="cs-img-1" class="cs-well-img" data-pointer-drag="0"><div id="cs-img-1-cursor" class="capture-brush-cursor"></div></div>
+          <div class="cs-match-top" data-if="match_mode">
+            <span class="cs-match-badge" data-class-is-ref="hold_ref">{{match_badge1}}</span>
+          </div>
+          <div class="cs-match-bot" data-if="match_mode">
+            <span class="cs-match-count" data-class-is-degraded="lens1_degraded"><span class="cs-match-inl">{{lens1_inliers}}</span><span class="cs-match-tot">{{lens1_total}}</span></span>
+          </div>
+          <div class="cs-match-meter-track" data-if="match_mode"><div id="cs-meter-1" class="cs-match-meter-fill" data-class-is-degraded="lens1_degraded"></div></div>
+          <span class="cs-spinner cs-preview-spinner" data-if="preview_pending" data-class-is-spinning="preview_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+          <span class="cs-well-empty" data-if="!has_frames">{{empty_text}}</span>
+          <span class="cs-well-foot" data-if="show_foot">{{lens1_foot}}</span>
+        </div>
+      </div>
+      <div class="cs-legend" data-if="!match_mode">
+        <span data-attr-title="legend_left">{{legend_left}}</span>
+        <span class="cs-spacer"></span>
+        <span data-attr-title="legend_right">{{legend_right}}</span>
+      </div>
+    </div>
+
+    <div class="capture-mask-tools" data-if="show_mask_tools"><template src="capture-mask-tools"></template></div>
+    <div id="cs-lanes" class="cs-lanes">
+      <div class="cs-transport">
+        <button class="btn btn--secondary cs-tbtn preview-transport" data-event-click="step_back" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_backward" data-attr-aria-label="step_back_label"><img class="cs-step-icon" src="../icon/sequencer/skip-back.png"/></button>
+        <button class="btn btn--secondary cs-tbtn preview-transport cs-play" data-event-click="play" data-if="scrub_mode" data-attrif-disabled="!can_transport" data-attr-title="play_label" data-attr-aria-label="play_label"><img class="cs-step-icon" data-if="!playing" src="../icon/sequencer/play.png"/><img class="cs-step-icon" data-if="playing" src="../icon/sequencer/pause.png"/></button>
+        <button class="btn btn--secondary cs-tbtn preview-transport" data-event-click="step_fwd" data-if="scrub_mode" data-attrif-disabled="!can_transport" title="@tr:video_extractor.step_forward" data-attr-aria-label="step_fwd_label"><img class="cs-step-icon" src="../icon/sequencer/skip-forward.png"/></button>
+        <span class="cs-state-dot" data-if="!scrub_mode" data-class-is-live="slam_live"></span>
+        <span class="cs-state" data-if="!scrub_mode">{{slam_state}}</span>
+        <span class="cs-tsep" data-if="match_mode"></span>
+        <span class="cs-match-clock" data-if="match_mode">{{match_clock}}</span>
+        <span class="cs-time" data-if="scrub_mode">{{time_text}}</span>
+        <span class="cs-tsep" data-if="show_kept"></span>
+        <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
+        <span class="cs-tsep" data-if="show_range"></span>
+        <label class="cs-tdim" for="cs-density" data-if="show_range" data-attr-title="density_tooltip">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" data-attr-title="density_tooltip">
+          <option value="all">@tr:capture.density_all</option>
+          <option value="every2">@tr:capture.density_every2</option>
+          <option value="every3">@tr:capture.density_every3</option>
+          <option value="every4">@tr:capture.density_every4</option>
+          <option value="every5">@tr:capture.density_every5</option>
+          <option value="every10">@tr:capture.density_every10</option>
+          <option value="dist_0_25" data-if="show_distance_density">@tr:capture.density_0_25m</option>
+          <option value="distance" data-if="show_distance_density">@tr:capture.density_half_m</option>
+          <option value="dist_1" data-if="show_distance_density">@tr:capture.density_1m</option>
+          <option value="dist_2" data-if="show_distance_density">@tr:capture.density_2m</option>
+          <option value="dist_5" data-if="show_distance_density">@tr:capture.density_5m</option>
+          <option value="fps_0_25" data-if="show_fps_0_25">@tr:capture.density_fps_0_25</option>
+          <option value="fps_0_5" data-if="show_fps_0_5">@tr:capture.density_fps_0_5</option>
+          <option value="fps_1" data-if="show_fps_1">@tr:capture.density_fps_1</option>
+          <option value="fps_2" data-if="show_fps_2">@tr:capture.density_fps_2</option>
+          <option value="fps_5" data-if="show_fps_5">@tr:capture.density_fps_5</option>
+          <option value="fps_10" data-if="show_fps_10">@tr:capture.density_fps_10</option>
+          <option value="fps_15" data-if="show_fps_15">@tr:capture.density_fps_15</option>
+        </select>
+        <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span><span class="cs-phase-sub" data-if="match_mode">{{match_phase_sub}}</span></div>
+        <div class="cs-interval-tools cs-interval-tools--toolbar" data-if="show_interval_tools">
+          <span class="cs-interval-instruction" data-if="range_tool_active">@tr:video_extractor.draw_interval_hint</span>
+          <button type="button" class="btn btn--secondary cs-tbtn cs-interval-action cs-interval-action--add" data-event-click="range_tool_add"
+                  data-class-is-active="range_add_active" data-attr-aria-pressed="range_add_active ? 'true' : 'false'" data-attr-title="range_add_hint" data-attr-aria-label="range_add_label"><img class="cs-interval-check" src="../icon/check.png" aria-hidden="true"/><img class="cs-step-icon cs-interval-compact-icon" src="../icon/cursor/select-add.png" aria-hidden="true"/><span class="cs-interval-label">@tr:video_extractor.add_interval</span></button>
+          <button type="button" class="btn btn--secondary cs-tbtn cs-interval-action cs-interval-action--cut" data-event-click="range_tool_cut"
+                  data-class-is-active="range_cut_active" data-attr-aria-pressed="range_cut_active ? 'true' : 'false'" data-attr-title="range_cut_hint" data-attr-aria-label="range_cut_label"><img class="cs-interval-check" src="../icon/check.png" aria-hidden="true"/><img class="cs-step-icon cs-interval-compact-icon" src="../icon/cursor/select-remove.png" aria-hidden="true"/><span class="cs-interval-label">@tr:video_extractor.exclude_interval</span></button>
+        </div>
+        <div class="cs-stage-stepper" data-if="match_mode">
+          <span class="cs-step-pill" data-class-is-active="step0_active" data-class-is-done="step0_done"><span class="cs-step-dot"></span><span class="cs-step-num">1</span><span>@tr:capture.crumb_track</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step1_active" data-class-is-done="step1_done"><span class="cs-step-dot"></span><span class="cs-step-num">2</span><span>@tr:capture.crumb_loops</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step2_active" data-class-is-done="step2_done"><span class="cs-step-dot"></span><span class="cs-step-num">3</span><span>@tr:capture.crumb_refine</span></span>
+          <span class="cs-step-arrow">→</span>
+          <span class="cs-step-pill" data-class-is-active="step3_active" data-class-is-done="step3_done"><span class="cs-step-dot"></span><span class="cs-step-num">4</span><span>@tr:capture.crumb_color</span></span>
+        </div>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_back" data-attrif-disabled="!can_clip_back" title="@tr:image_preview.previous"><img class="cs-step-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
+        <span class="cs-tv" data-if="show_clip_selector" data-attr-title="status_text">{{clip_number}}</span>
+        <button class="btn btn--secondary cs-tbtn" data-if="show_clip_selector" data-event-click="clip_fwd" data-attrif-disabled="!can_clip_fwd" title="@tr:image_preview.next"><img class="cs-step-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
+        <span class="cs-suggest-chip" data-if="show_chip" data-event-click="accept_suggestion">{{chip_text}}</span>
+        <span class="cs-tdim" data-if="!show_chip && !match_mode">{{right_text}}</span>
+      </div>
+      <div class="cs-stack">
+        <div class="cs-tracks">
+          <div class="cs-lane cs-lane-film" data-if="show_film">
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_lens1</span><span class="cs-gut-sub" data-if="film0_size != ''">{{film0_size}}</span></span>
+            <div id="cs-tex-film" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-film" data-if="show_film2">
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="film_pending"><span class="cs-spinner" data-if="film_pending" data-class-is-spinning="film_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_lens2</span><span class="cs-gut-sub" data-if="film1_size != ''">{{film1_size}}</span></span>
+            <div id="cs-tex-film2" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-slam-loops" data-if="show_slam_lane">
+            <div class="cs-gut">
+              <div class="cs-gut-title">@tr:capture.lane_loops</div>
+              <div class="cs-gut-val" data-class-is-ok="loops_has_any">{{loops_now}}</div>
+              <div class="cs-gut-sub">{{loops_sub}}</div>
+            </div>
+            <div class="cs-tex-wrap">
+              <div id="cs-tex-slam_loops" class="cs-tex"></div>
+              <span class="cs-lane-empty" data-if="!loops_has_any">@tr:capture.loops_empty</span>
+            </div>
+          </div>
+          <div class="cs-lane cs-lane-motion" data-class-review-motion="!match_mode" data-if="show_motion">
+            <span class="cs-gut cs-gut--review" data-if="!match_mode"><span class="cs-gut-title">@tr:capture.lane_motion</span><span class="cs-gut-sub" data-if="motion_detail != ''">{{motion_detail}}</span></span>
+            <div class="cs-gut" data-if="match_mode">
+              <div class="cs-gut-title">@tr:capture.lane_speed</div>
+              <div class="cs-gut-val is-primary">{{speed_now}}</div>
+              <div class="cs-gut-sub">{{speed_sub}}</div>
+            </div>
+            <div class="cs-tex-wrap">
+              <div id="cs-tex-motion" class="cs-tex"></div>
+              <span class="cs-scale-label" data-if="match_mode">{{motion_scale_label}}</span>
+              <span class="cs-scale-zero" data-if="match_mode">0</span>
+            </div>
+          </div>
+          <div class="cs-lane cs-lane-sharp" data-if="show_sharp">
+            <span class="cs-gut cs-gut--review cs-lab-progress" data-class-pending="sharp_pending"><span class="cs-spinner" data-if="sharp_pending" data-class-is-spinning="sharp_pending" title="@tr:status.loading"><progress direction="clockwise" start-edge="top" value="0.72"/></span><span class="cs-gut-title">@tr:capture.lane_sharpness</span><span class="cs-gut-sub" data-if="sharp_detail != ''">{{sharp_detail}}</span></span>
+            <div id="cs-tex-sharp" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-mask" data-if="show_mask_lane">
+            <div class="cs-gut cs-gut--review cs-gut--mask" data-attr-title="mask_lane_hint">
+              <div class="cs-mask-gut-main">
+                <span class="cs-gut-title">@tr:capture.lane_mask</span>
+                <div class="cs-mask-gap-nav" data-if="mask_gap_count > 0">
+                  <button class="cs-mask-gap-btn" data-event-click="mask_prev_gap" data-attr-title="mask_prev_gap_label" data-attr-aria-label="mask_prev_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-back" src="../icon/dropdown-arrow.png"/></button>
+                  <span class="cs-mask-gap-count" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label">{{mask_gap_text}}</span>
+                  <button class="cs-mask-gap-btn" data-event-click="mask_next_gap" data-attr-title="mask_next_gap_label" data-attr-aria-label="mask_next_gap_label"><img class="cs-mask-gap-icon cs-clip-arrow-forward" src="../icon/dropdown-arrow.png"/></button>
+                </div>
+                <span class="cs-gut-sub cs-mask-ok" data-if="mask_gap_count == 0 && mask_detail != ''">{{mask_detail}}</span>
+              </div>
+              <div class="cs-mask-lens-col" data-if="show_film2">
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens1_short</span>
+                <span class="cs-mask-lens-tag">@tr:capture.lane_lens2_short</span>
+              </div>
+            </div>
+            <div id="cs-tex-mask" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-range" data-if="show_range" data-class-is-adding="range_add_active" data-class-is-excluding="range_cut_active">
+            <span class="cs-gut cs-gut--review">
+              <span class="cs-gut-title" data-if="!range_tool_active">@tr:capture.lane_range</span>
+              <span class="cs-gut-title" data-if="range_add_active" data-attr-title="range_add_hint">@tr:video_extractor.add_interval</span>
+              <span class="cs-gut-title" data-if="range_cut_active" data-attr-title="range_cut_hint">@tr:video_extractor.exclude_interval</span>
+              <span class="cs-gut-sub" data-if="!range_tool_active &amp;&amp; range_detail != ''">{{range_detail}}</span>
+            </span>
+            <div id="cs-tex-range" class="cs-tex"></div>
+          </div>
+          <div class="cs-lane cs-lane-slam-fit" data-if="show_slam_lane">
+            <div class="cs-gut">
+              <div class="cs-gut-title">{{fit_title}}</div>
+              <div class="cs-gut-val" data-class-is-ok="fit_health == 0" data-class-is-warn="fit_health == 1" data-class-is-bad="fit_health == 2">{{fit_now}}</div>
+              <div class="cs-gut-sub" data-class-is-ok="fit_health == 0" data-class-is-warn="fit_health == 1" data-class-is-bad="fit_health == 2">{{fit_sub}}</div>
+            </div>
+            <div class="cs-tex-wrap">
+              <div id="cs-tex-slam_fit" class="cs-tex"></div>
+              <span class="cs-scale-label" data-if="match_mode">{{fit_scale_label}}</span>
+              <span class="cs-scale-zero" data-if="match_mode">0</span>
+              <span id="cs-fit-thresh" class="cs-thresh-pill" data-if="match_mode">{{fit_thresh_label}}</span>
+            </div>
+          </div>
+          <div id="cs-texcol" class="cs-track-overlay">
+            <div id="cs-playhead" class="cs-playhead" data-if="can_transport"><div class="cs-playhead-cap"></div></div>
+            <div id="cs-hover-line" class="cs-hover-line"></div>
+            <div id="cs-hover-chip" class="cs-hover-chip">{{hover_text}}</div>
+            <div id="cs-hit" class="cs-hit" data-pointer-drag="0">
+              <div id="cs-interval-feedback" class="cs-interval-selection"></div>
+              <div id="cs-range-targets"></div>
+            </div>
+            <div id="cs-inset" class="cs-inset">
+              <div id="cs-inset-tex" class="cs-inset-tex"></div>
+              <span class="cs-inset-label">{{inset_text}}</span>
+            </div>
+          </div>
+          <div class="cs-axis-rule"></div>
+        </div>
+        <div id="cs-axis" class="cs-axis"></div>
+        <div class="cs-gutter-rule"></div>
+      </div>
+      <span class="cs-status" data-if="!match_mode">{{status_text}}</span>
+    </div>
+  </div>
+</body>
+</rml>

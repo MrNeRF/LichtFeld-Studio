@@ -18,6 +18,7 @@ namespace lfs::vis::detail {
         int camera_uid = -1;
         std::filesystem::path image_path;
         std::uint64_t calibration_revision = 0;
+        int camera_view_index = -1; // the shown pinhole view of a panorama or wide photo
 
         friend bool operator==(const GTComparisonSourceKey&,
                                const GTComparisonSourceKey&) = default;
@@ -41,6 +42,7 @@ namespace lfs::vis::detail {
         glm::ivec2 framebuffer_extent{0, 0};
         GTComparisonCrop crop{};
         bool distorted = false;
+        std::uint64_t input_lut_hash = 0;
 
         friend bool operator==(const GTComparisonTileKey&,
                                const GTComparisonTileKey&) = default;

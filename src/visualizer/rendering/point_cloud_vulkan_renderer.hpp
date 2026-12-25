@@ -41,7 +41,7 @@ namespace lfs::vis {
         using CropEllipsoid = PointSceneRenderer::CropEllipsoid;
         using CropPolygon = PointSceneRenderer::CropPolygon;
 
-        static constexpr float kDepthSamplePending = PointSceneRenderer::kDepthSamplePending;
+        using ViewVolume = PointSceneRenderer::ViewVolume;
         using DepthSampleRequest = PointSceneRenderer::DepthSampleRequest;
 
         PointCloudVulkanRenderer();
@@ -62,7 +62,7 @@ namespace lfs::vis {
 
         [[nodiscard]] bool hasRenderTarget(RenderTargetId target) const;
         [[nodiscard]] bool releaseRenderTarget(RenderTargetId target);
-        [[nodiscard]] lfs::Result<float> sampleDepthAtPixel(
+        [[nodiscard]] lfs::Result<lfs::rendering::DepthSample> sampleDepthAtPixel(
             VulkanContext& context, const DepthSampleRequest& request);
         [[nodiscard]] bool takeRefinementRequest();
 

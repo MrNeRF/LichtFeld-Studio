@@ -130,6 +130,7 @@ class SplatSimplifyPanel(Panel):
         model.bind_func("simplify_target_count", lambda: f"{self._compute_simplify_target_count():,}")
         model.bind_func("simplify_output_name", self._simplify_output_name)
         model.bind_func("simplify_can_apply", self._can_run_simplify)
+        model.bind_func("simplify_temporal_source", self._temporal_source_selected)
         model.bind_func("simplify_show_progress", lambda: self._simplify_task_active)
         model.bind_func("simplify_progress_value", lambda: self._simplify_progress_value)
         model.bind_func("simplify_progress_pct", self._simplify_progress_pct)
@@ -167,7 +168,7 @@ class SplatSimplifyPanel(Panel):
         self._handle = None
 
     def _active_splat_node(self):
-        return active_splat_node()
+        return active_splat_node(allow_sequence_frame=True)
 
     def _refresh_simplify_source(self, force: bool) -> bool:
         _node, source_name, source_count = self._active_splat_node()
@@ -247,7 +248,13 @@ class SplatSimplifyPanel(Panel):
     def _compute_simplify_ratio(self) -> float:
         if self._simplify_original_count <= 0:
             return 0.0
-        return float(self._compute_simplify_target_count()) / float(self._simplify_original_count)
+        target = self._compute_simplify_target_count()
+        ratio = float(target) / float(self._simplify_original_count)
+        # The native side keeps ceil(count * ratio) splats; rounding in the division can push
+        # the product just above the target (e.g. 600000 * (3 / 600000) -> 3.0000000000000004).
+        while ratio > 0.0 and math.ceil(self._simplify_original_count * ratio) > target:
+            ratio = math.nextafter(ratio, 0.0)
+        return ratio
 
     def _clamp_simplify_lod_base(self, value):
         try:
@@ -290,6 +297,11 @@ class SplatSimplifyPanel(Panel):
         if not self._simplify_source_name:
             return ""
         return f"{self._simplify_source_name}_{self._compute_simplify_target_count()}"
+
+    def _temporal_source_selected(self):
+        scene = lf.get_scene()
+        node = scene.get_node(self._simplify_source_name) if scene and self._simplify_source_name else None
+        return node is not None and getattr(node.splat_data(), "is_temporal", False)
 
     def _can_run_simplify(self) -> bool:
         return bool(
@@ -360,12 +372,13 @@ class SplatSimplifyPanel(Panel):
         return True
 
     def _start_simplify(self):
+        self._refresh_simplify_source(force=False)
         if not self._can_run_simplify():
             return
         self._simplify_error_text = ""
         self._dirty_model("simplify_show_error", "simplify_error_text")
         lf.simplify_splats(
-            self._simplify_source_name,
+            lf.get_selected_node_name(),
             ratio=self._compute_simplify_ratio(),
             lod_base=self._compute_simplify_lod_base(),
             opacity_prune_threshold=self._compute_simplify_opacity_prune_threshold(),

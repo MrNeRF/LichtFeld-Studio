@@ -13,8 +13,10 @@
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/export.hpp"
+#include "core/temporal_playback.hpp"
 #include "core/tensor.hpp"
 #include "core/tensor_image.hpp"
+#include "core/uuid.hpp"
 #include "depth_window_state.hpp"
 #include "dirty_flags.hpp"
 #include "frame_demand.hpp"
@@ -46,6 +48,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -60,6 +63,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -69,10 +73,15 @@
 namespace lfs::core {
     class Camera;
     class Scene;
+    class SceneNode;
     class SplatData;
     struct SplatLodTree;
     class Tensor;
 } // namespace lfs::core
+
+namespace lfs::io::video {
+    class CubeLut;
+}
 
 namespace lfs::core::events::ui {
     struct GridSettingsChanged;
@@ -100,6 +109,21 @@ namespace lfs::vis {
         RestoreRememberedForBackend,
     };
 
+    struct ExportImageRequest {
+        glm::mat3 rotation{1.0f};
+        glm::vec3 translation{0.0f};
+        float focal_length_mm = 0.0f;
+        int width = 0;
+        int height = 0;
+        // Positive for viewport exports: ortho_scale_override is the source
+        // viewport scale. Zero keeps native-resolution rasterization and scale.
+        int reference_height = 0;
+        std::optional<bool> orthographic_override;
+        std::optional<float> ortho_scale_override;
+        ExportPostProcessMode mode = ExportPostProcessMode::Opaque;
+        bool equirectangular = false;
+    };
+
     class LFS_VIS_API RenderingManager {
     public:
         struct RenderContext {
@@ -111,9 +135,18 @@ namespace lfs::vis {
             SceneManager* scene_manager = nullptr;
             GraphicsContext* graphics_context = nullptr;
             bool deterministic_export = false;
+            // Set for a capture outside the window: the detached state it renders into.
+            ViewRenderState* offscreen_view = nullptr;
+            int offscreen_reference_height = 0;
+            float offscreen_render_scale = 1.0f;
+            std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in offscreen pixels.
+            glm::vec2 ortho_shear{0.0f};
+            float ortho_focus_distance = 0.0f;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
+
+            [[nodiscard]] bool offscreenCapture() const { return offscreen_view != nullptr; }
         };
 
         explicit RenderingManager(ViewSource& views);
@@ -159,14 +192,33 @@ namespace lfs::vis {
             Polygon = 2,
             Ring = 3,
         };
-        [[nodiscard]] std::expected<lfs::core::Tensor, std::string> buildVksplatSelectionMask(
+        enum class MaskEligibility : std::uint8_t {
+            Unfiltered,
+            Eligible,
+        };
+        enum class ExactRingStatus : std::uint8_t {
+            NotRequested,
+            Unavailable,
+            Hit,
+            Miss,
+        };
+        struct SelectionCandidateMask {
+            lfs::core::Tensor mask;
+            MaskEligibility eligibility = MaskEligibility::Unfiltered;
+            ExactRingStatus exact_ring = ExactRingStatus::NotRequested;
+        };
+        [[nodiscard]] std::expected<SelectionCandidateMask, std::string> buildVksplatSelectionMask(
             SceneManager& scene_manager,
             const lfs::rendering::FrameView& frame_view,
             bool equirectangular,
             VksplatSelectionMaskShape shape,
             const std::vector<glm::vec4>& primitives,
             const std::vector<glm::vec2>& polygon_vertices = {},
-            std::uint32_t* picked_ring_id_out = nullptr);
+            std::uint32_t* picked_ring_id_out = nullptr,
+            const std::optional<lfs::rendering::BoundingBox>& view_volume = std::nullopt,
+            const lfs::core::Tensor* eligibility_mask = nullptr,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            ViewId view = kNoView);
 
         // Render preview image without touching the shared viewport presentation textures.
         // Custom effects see `scene_time`, the scene time by default.
@@ -180,7 +232,8 @@ namespace lfs::vis {
                                                               std::optional<float> ortho_scale_override = std::nullopt,
                                                               bool equirectangular = false,
                                                               bool deterministic_export = true,
-                                                              std::optional<float> scene_time = std::nullopt);
+                                                              std::optional<float> scene_time = std::nullopt,
+                                                              int reference_height = 0);
         // Renders the scene from a dataset camera's pose and intrinsics, as the GT comparison
         // view does, at max(image, camera) size: the size selection projects that camera at.
         // Returns a CPU float [H,W,3] image without touching the viewport presentation, or
@@ -216,7 +269,10 @@ namespace lfs::vis {
                                                float focal_length_mm,
                                                int width, int height,
                                                bool expected_depth = false,
-                                               std::optional<glm::vec3> background_color_override = std::nullopt);
+                                               std::optional<glm::vec3> background_color_override = std::nullopt,
+                                               std::optional<bool> orthographic_override = std::nullopt,
+                                               std::optional<float> ortho_scale_override = std::nullopt,
+                                               int reference_height = 0);
         std::shared_ptr<lfs::core::Tensor> renderPreviewImageRgba8(SceneManager* scene_manager,
                                                                    const glm::mat3& camera_rotation,
                                                                    const glm::vec3& camera_position,
@@ -262,20 +318,7 @@ namespace lfs::vis {
         // post-process (PPISP correction and, for EnvironmentComposite, HDRI
         // background compositing). Returns the final CPU u8 HWC image. Must run
         // on the viewer thread.
-        struct ExportImageRequest {
-            glm::mat3 rotation{1.0f};
-            glm::vec3 translation{0.0f};
-            float focal_length_mm = 0.0f;
-            int width = 0;
-            int height = 0;
-            // Positive for viewport exports: ortho_scale_override is the source
-            // viewport scale. Zero keeps native-resolution rasterization and scale.
-            int reference_height = 0;
-            std::optional<bool> orthographic_override;
-            std::optional<float> ortho_scale_override;
-            ExportPostProcessMode mode = ExportPostProcessMode::Opaque;
-            bool equirectangular = false;
-        };
+        using ExportImageRequest = vis::ExportImageRequest;
         // Raw raster/tone output before UInt8, PPISP and environment post-process.
         // CPU Float32 HWC linear BT709/straight RGBA; must run on the viewer thread.
         [[nodiscard]] Result<core::Tensor> renderLinearImage(SceneManager*, const ExportImageRequest&);
@@ -347,6 +390,8 @@ namespace lfs::vis {
         void syncCustomPrograms();
         [[nodiscard]] std::uint64_t customEffectGeneration() const { return custom_effect_generation_; }
         void setSceneTime(float seconds);
+        using TemporalSplatPreviewTimes = std::unordered_map<core::Uuid, double>;
+        void setTemporalSplatTime(std::optional<double> seconds, const TemporalSplatPreviewTimes& previews = {});
         using ExportLease = shaders::ShaderService::ExportLease;
         template <class T>
         static T shaderPreparationValue() {
@@ -361,6 +406,25 @@ namespace lfs::vis {
         [[nodiscard]] Result<bool> prepareShaderExport(const ExportLease& lease, const core::SplatData* model = nullptr, const RenderSettings* settings = nullptr);
         // The frame of renderExportImage: its size, and banded splat depth when meshes are on screen.
         [[nodiscard]] ExportFrame exportImageFrame(SceneManager* scene_manager, const ExportImageRequest& request);
+        // Live inputs of an offscreen frame that its copied settings do not freeze.
+        struct OffscreenRevision {
+            std::uint64_t render_generation = 0;
+            std::uint64_t selection_generation = 0;
+            std::uint64_t replacement_epoch = 0;
+            std::uint64_t custom_effect_generation = 0;
+            float scene_time = 0.0f;
+            std::optional<double> temporal_seconds;
+            TemporalSplatPreviewTimes temporal_previews;
+            std::optional<lfs::rendering::GaussianRevealState> reveal;
+            std::optional<shaders::CustomRevealContext> custom_reveal;
+            std::shared_ptr<const std::filesystem::path> environment_map;
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+            float rasterization_scale = 1.0f; // Follows the height of the live view.
+            bool orthographic = false;
+            float ortho_scale = 0.0f;
+            bool operator==(const OffscreenRevision&) const = default;
+        };
+        [[nodiscard]] OffscreenRevision offscreenRevision(const SceneManager& scene_manager, int target_height, int reference_height) const;
         Status selectExportPrograms(std::string_view host);
         template <class Post, class Draw>
         auto drawWithShaders(const ExportLease* lease, Post&& post, Draw&& draw, std::stop_token stop = {}, const std::function<Result<bool>()>& prepare = {}) -> std::invoke_result_t<Draw&>;
@@ -391,6 +455,36 @@ namespace lfs::vis {
             CustomEffect, // the frame on screen ran a custom program, which may move them
         };
         [[nodiscard]] SplatMotion displayedSplatMotion() const;
+        [[nodiscard]] SceneRenderState buildSelectionRenderState(
+            SceneManager& scene_manager,
+            bool match_isolation = false,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            ViewId view = kNoView);
+        [[nodiscard]] bool selectionIsolationEnabled() const;
+        [[nodiscard]] core::Tensor selectionVisibility(SceneManager& scene_manager, bool match_isolation);
+        struct SelectionVisibilityRevision {
+            bool isolation_enabled = false;
+            SplitViewMode split_view_mode = SplitViewMode::Disabled;
+            std::uint64_t isolation_revision = 0;
+            bool temporal_active = false;
+            double temporal_seconds = 0.0;
+            std::uint64_t temporal_revision = 0;
+        };
+        [[nodiscard]] SelectionVisibilityRevision selectionVisibilityRevision() const;
+        [[nodiscard]] std::optional<int32_t> resolveComparisonPanelNodeId(
+            const core::Scene& scene, SplitViewPanelId panel, ViewId view = kNoView) const;
+        [[nodiscard]] std::optional<RayPickScope> resolvePanelRayPickScope(
+            const core::Scene& scene, SplitViewPanelId panel, ViewId view = kNoView) const;
+        [[nodiscard]] std::optional<std::vector<bool>> panelSelectionNodeMask(
+            const SceneManager& scene_manager,
+            std::optional<SplitViewPanelId> panel,
+            ViewId view = kNoView) const;
+        void applyPanelSelectionScope(
+            const SceneManager& scene_manager,
+            SceneRenderState& scene_state,
+            std::optional<SplitViewPanelId> panel,
+            ViewId view = kNoView) const;
+        [[nodiscard]] static bool validateSelectionTransformMapping(const SceneRenderState& scene_state);
 
         // Interactive edits validate changed environment maps before committing settings.
         [[nodiscard]] lfs::Result<void> updateSettingsFromUser(const RenderSettings& settings,
@@ -398,8 +492,17 @@ namespace lfs::vis {
         [[nodiscard]] lfs::Result<void> validateSettingsFromUser(const RenderSettings& settings) const;
 
         // Settings management (also used for restoring saved state).
-        void restoreSettingsFromProject(const RenderSettings& settings);
+        void restoreSettingsFromProject(const RenderSettings& settings,
+                                        bool explicit_environment_mode = true);
+        [[nodiscard]] bool isEnvironmentModeExplicit() const;
         void updateSettings(const RenderSettings& settings);
+        void setLearnedSkybox(std::shared_ptr<const lfs::core::SkyboxSHSnapshot> snapshot,
+                              bool auto_enable_from_solid = false,
+                              bool force_from_solid = false);
+        void deactivateAutoSkyboxMode();
+        void clearLearnedSkybox();
+        [[nodiscard]] bool hasLearnedSkybox() const;
+        [[nodiscard]] std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learnedSkyboxSnapshot() const;
         bool setViewportRenderMode(std::string_view mode);
         void updateSettings(
             const RenderSettings& settings,
@@ -421,9 +524,17 @@ namespace lfs::vis {
         [[nodiscard]] SceneUpscalerSelection sceneUpscalerRuntimeSelection(ViewId view = kNoView) const;
         [[nodiscard]] bool sceneUpscalerModeUnsupported(ViewId view) const;
 
-        // Entering computes ortho_scale so the view at the pivot matches the current
-        // lens. Leaving ortho keeps the focal length the user set.
-        void setOrthographic(bool enabled, float viewport_height, float distance_to_pivot);
+        // Projection switch for a view. Entering derives each panel's scale from
+        // the axial depth of its pivot; leaving moves each eye along its view axis so the
+        // pivot plane keeps its on-screen size. Clears the primary panel's scale override.
+        void setOrthographic(bool enabled, Viewport& primary_viewport, ViewId view = kNoView);
+        // Orthographic scale (raster pixels per world unit) at which a target of
+        // target_height pixels shows the world extent of the live panel (focused panel
+        // in independent split by default, or primary panel otherwise).
+        [[nodiscard]] float liveOrthoScaleForHeight(
+            int target_height,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            ViewId view = kNoView) const;
 
         float getFocalLengthMm() const;
         void setFocalLength(float focal_mm);
@@ -433,7 +544,9 @@ namespace lfs::vis {
         [[nodiscard]] std::optional<SplitViewInfo> getSplitViewInfoIfChanged(std::uint64_t& generation) const;
         [[nodiscard]] bool isGTComparisonActive() const;
         [[nodiscard]] bool hasGTComparisonAvailable() const;
-        [[nodiscard]] bool isPLYComparisonActive() const;
+        [[nodiscard]] bool isNodeComparisonActive(ViewId view = kNoView) const;
+        // True when the split panels have separate camera viewports.
+        [[nodiscard]] bool isIndependentSplitViewActive(ViewId view = kNoView) const;
         [[nodiscard]] bool depthWindowDragPreview(ViewId view = kNoView) const;
         void beginDepthWindowDrag(ViewId view, uint64_t& out_drag_token);
         void endDepthWindowDrag(ViewId view, uint64_t drag_token);
@@ -441,6 +554,39 @@ namespace lfs::vis {
         void endDepthWindowPreview(ViewId view);
         [[nodiscard]] GTComparisonMode getGTComparisonMode() const;
         [[nodiscard]] SplitViewMode getSplitViewMode() const;
+        bool setSplitViewMode(SplitViewMode mode, const Viewport* primary_viewport = nullptr, ViewId view = kNoView);
+        bool setSplitViewNode(SplitViewPanelId panel, std::optional<int32_t> node_id, bool enter_comparison = true,
+                              ViewId view = kNoView);
+        bool setSplitViewNodes(std::optional<int32_t> left_node_id,
+                               std::optional<int32_t> right_node_id,
+                               bool enter_comparison = true,
+                               ViewId view = kNoView);
+        [[nodiscard]] std::pair<std::optional<int32_t>, std::optional<int32_t>> getSplitViewNodes(ViewId view = kNoView) const;
+        // Project restore may only enter/leave split modes through the service
+        // transition path; it must never assign RenderSettings::split_view_mode.
+        void restoreSplitViewMode(SplitViewMode mode,
+                                  Viewport& primary_viewport,
+                                  std::optional<float> position = std::nullopt,
+                                  std::optional<size_t> offset = std::nullopt,
+                                  std::optional<std::optional<int32_t>> left_node_id = std::nullopt,
+                                  std::optional<std::optional<int32_t>> right_node_id = std::nullopt,
+                                  ViewId view = kNoView);
+        using IndependentPanelOverride = vis::IndependentPanelOverride;
+        using IndependentSplitOverrides = vis::IndependentSplitOverrides;
+        // Viewer-thread rendering inputs, borrowed from the active workflow's state.
+        void setIndependentPanelOverrides(std::optional<IndependentSplitOverrides> overrides, ViewId view = kNoView);
+        [[nodiscard]] const std::optional<IndependentSplitOverrides>& independentPanelOverrides(ViewId view = kNoView) const {
+            return viewState(view == kNoView ? activeViewId() : view).independent_panel_overrides_;
+        }
+        [[nodiscard]] bool isSplitWipeActive(const ViewId view = kNoView) const {
+            const auto& overrides = independentPanelOverrides(view);
+            return overrides && overrides->wipe;
+        }
+        // The second camera of a split with separate viewports.
+        [[nodiscard]] const Viewport& projectSecondaryViewport(ViewId view = kNoView) const;
+        [[nodiscard]] Viewport& projectSecondaryViewport(ViewId view = kNoView);
+        void setFocusedSplitPanel(SplitViewPanelId panel, ViewId view = kNoView);
+        [[nodiscard]] SplitViewPanelId getFocusedSplitPanel(ViewId view = kNoView) const;
         [[nodiscard]] float getSplitPosition() const;
         [[nodiscard]] std::optional<float> getSplitDividerScreenX(ViewId view, const glm::vec2& viewport_pos,
                                                                   const glm::vec2& viewport_size) const;
@@ -467,8 +613,17 @@ namespace lfs::vis {
                                                uint64_t expected_epoch);
         [[nodiscard]] uint64_t depthWindowProjectionGeneration() const;
 
+        enum class ViewerArtifactSlot : std::uint8_t {
+            None,
+            Main,
+            SplitLeft,
+            SplitRight,
+        };
+
         struct ViewerPanelInfo {
+            // `panel` is the content panel under the point. The camera may be shared.
             SplitViewPanelId panel = SplitViewPanelId::Left;
+            SplitViewPanelId camera_panel = SplitViewPanelId::Left;
             const Viewport* viewport = nullptr;
             float x = 0.0f;
             float y = 0.0f;
@@ -476,6 +631,11 @@ namespace lfs::vis {
             float height = 0.0f;
             int render_width = 0;
             int render_height = 0;
+            float raster_ortho_scale = 0.0f;
+            ViewerArtifactSlot depth_slot = ViewerArtifactSlot::Main;
+            std::optional<int32_t> content_node_id;
+            bool equirectangular = false;
+            std::optional<lfs::rendering::FrameView> sampling_frame;
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr &&
@@ -484,9 +644,18 @@ namespace lfs::vis {
                        render_width > 0 &&
                        render_height > 0;
             }
+
+            // Orthographic zoom of this panel for a projection sized to its render target.
+            // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
+            [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                if (std::isfinite(raster_ortho_scale) && raster_ortho_scale > 0.0f)
+                    return raster_ortho_scale;
+                return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
+            }
         };
         struct MutableViewerPanelInfo {
             SplitViewPanelId panel = SplitViewPanelId::Left;
+            SplitViewPanelId camera_panel = SplitViewPanelId::Left;
             Viewport* viewport = nullptr;
             float x = 0.0f;
             float y = 0.0f;
@@ -494,6 +663,11 @@ namespace lfs::vis {
             float height = 0.0f;
             int render_width = 0;
             int render_height = 0;
+            float raster_ortho_scale = 0.0f;
+            ViewerArtifactSlot depth_slot = ViewerArtifactSlot::Main;
+            std::optional<int32_t> content_node_id;
+            bool equirectangular = false;
+            std::optional<lfs::rendering::FrameView> sampling_frame;
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr &&
@@ -501,6 +675,14 @@ namespace lfs::vis {
                        height > 0.0f &&
                        render_width > 0 &&
                        render_height > 0;
+            }
+
+            // Orthographic zoom of this panel for a projection sized to its render target.
+            // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
+            [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                if (std::isfinite(raster_ortho_scale) && raster_ortho_scale > 0.0f)
+                    return raster_ortho_scale;
+                return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
             }
         };
         [[nodiscard]] std::optional<MutableViewerPanelInfo> resolveViewerPanel(
@@ -534,7 +716,17 @@ namespace lfs::vis {
 
         // Current camera tracking for GT comparison
         void setCurrentCameraId(int cam_id);
+        void setCurrentCameraViewIndex(int view_index) {
+            const bool changed = camera_interaction_service_.currentCameraViewIndex() != view_index;
+            camera_interaction_service_.setCurrentCameraViewIndex(view_index);
+            if (changed) {
+                invalidateCameraMetricsRequests(true);
+                markDirty(DirtyFlag::SPLIT_VIEW | DirtyFlag::PPISP | DirtyFlag::OVERLAY,
+                          lfs::vis::FrameReason::SettingsChange);
+            }
+        }
         int getCurrentCameraId() const { return camera_interaction_service_.currentCameraId(); }
+        int getCurrentCameraViewIndex() const { return camera_interaction_service_.currentCameraViewIndex(); }
         int getHoveredCameraId() const { return camera_interaction_service_.hoveredCameraId(); }
         [[nodiscard]] bool isGTComparisonActualSizeAvailable(
             const SceneManager* scene_manager, ViewId view = kNoView) const;
@@ -616,23 +808,38 @@ namespace lfs::vis {
         // Camera frustum picking
         int pickCameraFrustum(ViewId view, const glm::vec2& mouse_pos);
 
-        // Depth access for tools (returns camera-space depth at pixel, or -1 if invalid).
-        float getDepthAtPixel(ViewId view, int x, int y, std::optional<SplitViewPanelId> panel = std::nullopt, bool nonblocking = false) const;
+        // Depth access for tools: camera-space depth along the view axis at a pixel. The
+        // sample carries its own validity, so a signed orthographic depth (the eye setback
+        // draws geometry at and behind the eye plane, including depths of -2, -1 and 0)
+        // never reads as a failed or pending query.
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAt(
+            ViewId view,
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            bool nonblocking = false) const;
         // GUI-thread surface tools require exact published coverage or a pending retry.
-        float getSurfaceDepthAtPixel(int x, int y, glm::ivec2 source_size, std::optional<SplitViewPanelId> panel = std::nullopt);
+        [[nodiscard]] lfs::rendering::DepthSample sampleSurfaceDepthAt(
+            ViewId view,
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt);
         struct ExpectedDepthSampleRequest {
+            ExpectedDepthSampleRequest(const glm::ivec2 sample_pixel,
+                                       const glm::ivec2 sample_source_size,
+                                       lfs::rendering::FrameView sample_frame)
+                : pixel(sample_pixel), source_size(sample_source_size), frame_view(std::move(sample_frame)) {}
+
             ViewId view = kNoView;
             SceneManager* scene_manager = nullptr;
-            const Viewport* viewport = nullptr;
-            glm::ivec2 render_size{0, 0};
             glm::ivec2 pixel{0, 0};
-            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-            bool orthographic = false;
-            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+            glm::ivec2 source_size;
+            lfs::rendering::FrameView frame_view;
+            bool equirectangular = false;
             std::optional<SplitViewPanelId> panel;
         };
         // Renders a fresh expected-depth preview for precise picking on sparse or low-opacity splats.
-        float renderExpectedDepthAtPixel(const ExpectedDepthSampleRequest& request);
+        [[nodiscard]] lfs::rendering::DepthSample renderExpectedDepthSampleAt(const ExpectedDepthSampleRequest& request);
         glm::ivec2 getRenderedSize() const { return this->state().viewport_artifact_service_.renderedSize(); }
         std::shared_ptr<lfs::core::Tensor> getViewportImageIfAvailable() const;
         std::shared_ptr<lfs::core::Tensor> captureViewportImage();
@@ -729,6 +936,16 @@ namespace lfs::vis {
             return this->state().viewport_overlay_service_.lassoTracksCursor();
         }
 
+        // The active view's last frame contains meshes.
+        [[nodiscard]] bool hasVulkanMeshItems() const;
+        // The active view's last frame published depth that matches its colour.
+        [[nodiscard]] bool hasViewportDepthOfFieldSource() const;
+        [[nodiscard]] static bool viewportDepthOfFieldTrainingBlocked(const SceneManager*);
+        [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, const SceneManager*);
+        [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, const SceneManager*);
+        [[nodiscard]] static bool viewportCameraEffectsActive(const RenderSettings&, const SceneManager*);
+        void advanceCameraAtmosphere(double seconds);
+
         // Preview selection
         void setPreviewSelection(lfs::core::Tensor* preview, bool add_mode = true) {
             this->state().viewport_overlay_service_.setPreviewSelection(preview, add_mode);
@@ -753,7 +970,11 @@ namespace lfs::vis {
             exact_surface_picking_ = enabled;
             markDirty(DirtyFlag::VIEWPORT, FrameReason::SettingsChange);
         }
-        void configureSurfacePicking(FrameContext& frame) const;
+        [[nodiscard]] bool exactSurfacePicking(const ViewId view = kNoView) const {
+            const auto& overrides = independentPanelOverrides(view);
+            return overrides ? overrides->exact_surface_picking : exact_surface_picking_;
+        }
+        void configureSurfacePicking(FrameContext& frame, ViewId view = kNoView) const;
 
         void setGaussianSelectionVisible(const bool visible) {
             if (gaussian_selection_visible_ == visible)
@@ -764,28 +985,33 @@ namespace lfs::vis {
         [[nodiscard]] int getHoveredGaussianId() const { return this->state().viewport_overlay_service_.hoveredGaussianId(); }
 
         void setCropboxGizmoState(bool active, const glm::vec3& min, const glm::vec3& max,
-                                  const glm::mat4& transform, bool affects_render, int parent_node_index) {
+                                  const glm::mat4& transform, bool affects_render, int parent_node_index,
+                                  core::NodeId node_id) {
             gizmo_state_.cropbox_active = active;
             gizmo_state_.cropbox_min = min;
             gizmo_state_.cropbox_max = max;
             gizmo_state_.cropbox_transform = transform;
             gizmo_state_.cropbox_affects_render = affects_render;
             gizmo_state_.cropbox_parent_node_index = parent_node_index;
+            gizmo_state_.cropbox_node_id = node_id;
         }
         void setEllipsoidGizmoState(bool active, const glm::vec3& radii,
-                                    const glm::mat4& transform, bool affects_render, int parent_node_index) {
+                                    const glm::mat4& transform, bool affects_render, int parent_node_index,
+                                    core::NodeId node_id) {
             gizmo_state_.ellipsoid_active = active;
             gizmo_state_.ellipsoid_radii = radii;
             gizmo_state_.ellipsoid_transform = transform;
             gizmo_state_.ellipsoid_affects_render = affects_render;
             gizmo_state_.ellipsoid_parent_node_index = parent_node_index;
+            gizmo_state_.ellipsoid_node_id = node_id;
         }
         void setCropPolygonGizmoState(bool active, const std::vector<glm::vec2>& vertices, float half_depth,
                                       const glm::mat4& world_transform, bool affects_render,
-                                      int parent_node_index) {
+                                      int parent_node_index, core::NodeId node_id) {
             gizmo_state_.crop_polygon_active = active;
             gizmo_state_.crop_polygon_affects_render = affects_render;
             gizmo_state_.crop_polygon_parent_node_index = parent_node_index;
+            gizmo_state_.crop_polygon_node_id = node_id;
             if (active) {
                 gizmo_state_.crop_polygon_vertices = vertices;
                 gizmo_state_.crop_polygon_half_depth = half_depth;
@@ -800,6 +1026,7 @@ namespace lfs::vis {
                 gizmo_state_.crop_polygon_vertices.clear();
                 gizmo_state_.crop_polygon_affects_render = true;
                 gizmo_state_.crop_polygon_parent_node_index = -1;
+                gizmo_state_.crop_polygon_node_id = core::NULL_NODE;
             }
         }
         // Polygon outline being drawn (visualizer world); empty clears the preview.
@@ -807,8 +1034,22 @@ namespace lfs::vis {
             gizmo_state_.crop_polygon_draft = std::move(points);
             gizmo_state_.crop_polygon_draft_cursor = cursor;
         }
-        void setCropboxGizmoActive(bool active) { gizmo_state_.cropbox_active = active; }
-        void setEllipsoidGizmoActive(bool active) { gizmo_state_.ellipsoid_active = active; }
+        void setCropboxGizmoActive(bool active) {
+            gizmo_state_.cropbox_active = active;
+            if (!active) {
+                gizmo_state_.cropbox_affects_render = true;
+                gizmo_state_.cropbox_parent_node_index = -1;
+                gizmo_state_.cropbox_node_id = core::NULL_NODE;
+            }
+        }
+        void setEllipsoidGizmoActive(bool active) {
+            gizmo_state_.ellipsoid_active = active;
+            if (!active) {
+                gizmo_state_.ellipsoid_affects_render = true;
+                gizmo_state_.ellipsoid_parent_node_index = -1;
+                gizmo_state_.ellipsoid_node_id = core::NULL_NODE;
+            }
+        }
         // Return whether the drawn state changed, so callers redraw only then.
         bool setNodeBoxGizmoState(bool active, const glm::mat4& transform,
                                   const glm::mat4& falloff_transform, bool has_falloff) {
@@ -887,12 +1128,18 @@ namespace lfs::vis {
 
     private:
         ViewRenderState& state() const;
+        // Every view with a state, visible or not.
+        [[nodiscard]] std::vector<ViewId> knownViews() const;
         bool releaseViewTargets(ViewRenderState& view);
         mutable std::recursive_mutex views_mutex_;
         mutable std::unordered_map<ViewId, std::unique_ptr<ViewRenderState>> view_states_;
         std::vector<std::unique_ptr<ViewRenderState>> retired_view_states_;
         std::uint64_t screen_epoch_ = 0;
         std::uint64_t view_lifetime_epoch_ = 0;
+        // Image generations never restart: a view that is dropped and created again
+        // counts on from here, so no cache takes a new image for one it has seen.
+        std::uint64_t image_generation_floor_ = 0;
+        void noteImageGenerations(const ViewRenderState& view);
         mutable std::unordered_map<ViewId, std::pair<uint64_t, uint64_t>> depth_window_epochs_;
         std::shared_ptr<lfs::core::Tensor> mesh_only_split_background_;
         glm::vec4 mesh_only_split_background_color_{-1.0f};
@@ -918,6 +1165,10 @@ namespace lfs::vis {
         void clearViewportImageState(ViewRenderState& view, glm::ivec2 size = {0, 0},
                                      bool flip_y = false,
                                      glm::ivec2 alloc_size = {0, 0});
+        // Drops every reference to the scene renderer's output images, in every view and
+        // interop slot. Must run before a renderer that owns such images is destroyed.
+        void retireViewportOutput();
+        void retireViewOutput(ViewRenderState& view);
         [[nodiscard]] float exportRasterizationScale(int target_height, int reference_height) const;
         [[nodiscard]] std::optional<float> exportOrthoScale(std::optional<float> scale, int target_height, int reference_height) const;
         // Draws the visible meshes over a finished export image, depth-tested against the splats.
@@ -966,7 +1217,7 @@ namespace lfs::vis {
             std::optional<bool> transparent_background_override,
             float rasterization_scale = 1.0f,
             bool deterministic_export = false, bool capture_float_color = false, bool equirectangular = false,
-            bool gaussian_selection_visible = true);
+            bool gaussian_selection_visible = true, bool require_exact_depth = false);
         [[nodiscard]] std::expected<void, std::string> renderDepthCaptureToPreviewSlotWithState(
             const RenderSettings& settings,
             SceneManager* scene_manager,
@@ -979,9 +1230,11 @@ namespace lfs::vis {
             int height,
             bool render_lock_held,
             bool expected_depth,
+            std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override,
             std::optional<glm::vec3> background_color_override,
             std::optional<bool> orthographic_override,
-            std::optional<float> ortho_scale_override);
+            std::optional<float> ortho_scale_override,
+            bool equirectangular);
         Result<std::shared_ptr<core::Tensor>> renderPreviewImageTiledWithState(
             SceneManager* scene_manager,
             const lfs::core::SplatData& model,
@@ -1014,6 +1267,7 @@ namespace lfs::vis {
             uint64_t calibration_revision = 0;
             uint64_t generation = 0;
             int camera_uid = -1;
+            int camera_view_index = -1;
             GTComparisonMode mode = GTComparisonMode::RGB;
             std::filesystem::path image_path;
             int preview_max_dimension = 0;
@@ -1024,6 +1278,7 @@ namespace lfs::vis {
                 lfs::rendering::DepthVisualizationMode::Palette;
             glm::vec3 background_color{0.0f};
             std::shared_ptr<lfs::core::Camera> camera;
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // color conversion of the photos; RGB only
             std::chrono::steady_clock::time_point queued_at{};
         };
 
@@ -1071,10 +1326,17 @@ namespace lfs::vis {
         };
 
         static constexpr auto CAMERA_METRICS_REFRESH_INTERVAL = std::chrono::milliseconds(500);
+        // Each refresh runs a full trainer forward and SSIM pass, which competes with running training.
+        static constexpr auto CAMERA_METRICS_TRAINING_REFRESH_INTERVAL = std::chrono::milliseconds(2000);
         static constexpr auto GT_COMPARISON_IMAGE_GRACE_PERIOD = std::chrono::milliseconds(300);
         static constexpr auto GT_COMPARISON_IMAGE_RETRY_COOLDOWN = std::chrono::seconds(2);
 
-        void applySplitModeChange(const SplitViewService::ModeChangeResult& result);
+        using SplitModeChange = std::function<SplitViewService::ModeChangeResult(SplitViewService&, RenderSettings&)>;
+        // Runs `change` on a view's settings and applies what follows from it. With a target
+        // mode, a depth-window drag ends first if the change enters or leaves the GT comparison.
+        SplitViewService::ModeChangeResult changeSplitMode(ViewId view, std::optional<SplitViewMode> target_mode,
+                                                           const SplitModeChange& change);
+        void applySplitModeChange(ViewRenderState& view, const SplitViewService::ModeChangeResult& result);
         void queueCameraMetricsRefreshIfStale(ViewId view, SceneManager* scene_manager);
         void invalidateCameraMetricsRequests(bool clear_latest = false);
         void requestViewFollowUp(ViewRenderState& view, DirtyMask flags, FrameReason reason = FrameReason::AsyncCompletion);
@@ -1096,13 +1358,38 @@ namespace lfs::vis {
                                std::vector<std::uint32_t>& lod_touched_chunks);
         void noteLodPageGeneration(std::uint64_t generation);
         void cameraMetricsWorkerLoop(std::stop_token stop_token);
+        // Null when the camera has no reference image for the mode.
+        [[nodiscard]] static std::optional<GTComparisonPreviewRequest> buildGTComparisonImageRequest(
+            ViewId owner,
+            int camera_uid,
+            int active_view_index,
+            const std::shared_ptr<lfs::core::Camera>& active_camera,
+            glm::ivec2 preview_gt_size,
+            const RenderSettings& settings,
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut = {});
+        // The color conversion of the photos the GT comparison shows.
+        struct ShownInputLut {
+            std::shared_ptr<const lfs::io::video::CubeLut> lut;
+            std::string error; // why the setting is unusable
+        };
+        [[nodiscard]] ShownInputLut shownInputLut() const;
+        // The camera whose photo the GT comparison shows: `camera` or one of its pinhole views.
+        [[nodiscard]] static detail::ResolvedGTCameraView shownGTCameraView(
+            const std::shared_ptr<lfs::core::Camera>& camera, int requested_view_index);
+        // Training blended this camera's transparent photo onto a solid color, so no sky belongs behind it.
+        [[nodiscard]] static bool gtReferenceHasSolidBackground(const SceneManager& scene_manager,
+                                                                const lfs::core::Camera& camera);
+        // The selected pinhole view, while `view` shows the camera it belongs to.
+        [[nodiscard]] int shownCameraViewIndex(const ViewRenderState& view) const;
         [[nodiscard]] GTComparisonImageLookup getOrQueueGTComparisonImage(
             GTComparisonPreviewRequest request);
         [[nodiscard]] GTComparisonFullSourceLookup getOrQueueGTComparisonFullSource(
             GTComparisonFullSourceRequest request);
         [[nodiscard]] GTComparisonActualFrame prepareGTActualFrame(ViewRenderState& view,
                                                                    const lfs::core::Camera& camera,
-                                                                   glm::ivec2 physical_viewport);
+                                                                   glm::ivec2 physical_viewport,
+                                                                   int camera_view_index = -1,
+                                                                   const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut = {});
         void queueGTComparisonImagePrefetch(GTComparisonPreviewRequest request);
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> ensureCudaGTViewportImage(ViewRenderState& view,
                                                                                    std::shared_ptr<lfs::core::Tensor> image,
@@ -1149,8 +1436,10 @@ namespace lfs::vis {
         void handleTrainingCompleted();
         void handleSceneLoaded();
         void handleSceneChanged(uint32_t mutation_flags);
+        // Drops compared nodes that are gone or hidden, in every view. True if a view left the comparison.
+        bool updateNodeComparisons();
         void handleSceneCleared();
-        void handlePLYVisibilityChanged();
+        void handleNodeVisibilityChanged();
         void handlePLYAdded();
         void handlePLYRemoved();
         void handleCropBoxChanged(bool enabled);
@@ -1201,13 +1490,24 @@ namespace lfs::vis {
         lfs::core::Tensor point_cloud_colors_cache_;
         const void* point_cloud_colors_cache_key_ = nullptr;
         std::size_t point_cloud_colors_cache_size_ = 0;
-        std::uint64_t point_cloud_data_revision_ = 0;
-        std::uint64_t point_cloud_preview_selection_revision_ = 0;
+        std::uint64_t point_cloud_colors_cache_revision_ = 0;
+        std::atomic<std::uint64_t> point_cloud_data_revision_{0};
+        std::atomic<std::uint64_t> point_cloud_preview_selection_revision_{0};
+        // Advances the revisions above: only a settings change leaves the data as it was.
+        void notePointCloudContent(DirtyMask flags, FrameReason reason);
+        // `standalone` is the scene point cloud, or null when splats draw as points.
+        [[nodiscard]] std::uint64_t pointCloudContentRevision(
+            const lfs::rendering::PointCloudRenderRequest& request, const core::PointCloud* standalone) const;
         GraphicsContext* last_graphics_context_ = nullptr;
         std::atomic<bool> vksplat_terminal_release_pending_{false};
         ViewportFrameLifecycleService::ModelSource renderer_model_source_ = ViewportFrameLifecycleService::ModelSource::Scene;
 
         std::chrono::steady_clock::time_point vksplat_idle_since_{};
+        bool vksplat_scratch_released_ = false;
+        // The arena pressure query takes the CUDA driver lock, so idle passes reuse its result.
+        static constexpr auto ARENA_PRESSURE_CHECK_INTERVAL = std::chrono::milliseconds(250);
+        std::chrono::steady_clock::time_point last_arena_pressure_check_{};
+        bool last_arena_under_pressure_ = false;
         static constexpr std::uint64_t SPLIT_LEFT_GENERATION_BIT = 1ULL << 63;
         const lfs::core::Scene* gt_camera_index_scene_ = nullptr;
         std::uint64_t gt_camera_index_generation_ = 0;
@@ -1233,9 +1533,11 @@ namespace lfs::vis {
             uint64_t cache_epoch = 0;
             uint64_t calibration_revision = 0;
             int camera_uid = -1;
+            int camera_view_index = -1;
             GTComparisonMode mode = GTComparisonMode::RGB;
             bool undistort_requested = false;
             std::filesystem::path image_path;
+            std::uint64_t input_lut_hash = 0; // CubeLut::contentHash(), 0 without a LUT
             glm::ivec2 image_size{0, 0};
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
@@ -1262,6 +1564,14 @@ namespace lfs::vis {
         static constexpr std::size_t GT_COMPARISON_IMAGE_CACHE_MAX_ENTRIES = 6;
         static constexpr std::size_t GT_COMPARISON_IMAGE_CACHE_MAX_BYTES = 128ULL * 1024ULL * 1024ULL;
         static constexpr std::size_t GT_COMPARISON_IMAGE_PREFETCH_MAX_ENTRIES = 4;
+        // The LUT of a dataset that is not loaded for training yet, kept so that frames do not reread its file.
+        struct UntrainedInputLut {
+            std::string spec;
+            ShownInputLut shown;
+            std::chrono::steady_clock::time_point resolved_at{};
+        };
+        mutable std::mutex untrained_input_lut_mutex_;
+        mutable UntrainedInputLut untrained_input_lut_;
         std::list<GTComparisonImageCacheEntry> gt_comparison_image_cache_;
         std::size_t gt_comparison_image_cache_bytes_ = 0;
         mutable std::mutex gt_comparison_image_mutex_;
@@ -1293,6 +1603,50 @@ namespace lfs::vis {
         std::uint64_t custom_effect_generation_ = 0;
         bool custom_frame_drawing_ = false; // the frame being drawn ran a custom effect
         float scene_time_ = 0.0f;
+        std::optional<double> temporal_splat_seconds_;
+        TemporalSplatPreviewTimes temporal_preview_times_;
+        struct TemporalMotionSlotKey {
+            core::Uuid uuid{};
+            const core::SplatData* model = nullptr;
+            size_t count = 0;
+            const void* rows = nullptr;
+            const void* timeline = nullptr;
+            bool operator==(const TemporalMotionSlotKey&) const = default;
+        };
+        std::vector<TemporalMotionSlotKey> temporal_motion_slots_;
+        std::vector<std::tuple<core::Uuid, size_t, std::shared_ptr<const core::TemporalPlaybackTimeline>>> temporal_motion_ranges_;
+        const core::SplatData* temporal_source_ = nullptr;
+        uint64_t temporal_source_generation_ = 0;
+        core::Tensor temporal_motion_gpu_;
+        std::optional<double> temporal_sample_seconds_;
+        std::optional<std::uint64_t> temporal_sample_live_revision_;
+        std::shared_ptr<const core::SplatData> temporal_sample_;
+        std::uint64_t temporal_sample_revision_ = 0;
+        struct IsolationViewKey {
+            const core::SplatData* source = nullptr;
+            std::shared_ptr<const core::Tensor> selection;
+            std::uint64_t selection_generation = 0;
+            std::uint64_t scene_generation = 0;
+            std::uint64_t deleted_version = 0;
+            std::uint64_t temporal_revision = 0;
+            bool operator==(const IsolationViewKey&) const = default;
+        };
+        mutable std::mutex isolation_mutex_;
+        IsolationViewKey isolation_view_key_;
+        std::shared_ptr<const core::SplatData> isolation_view_;
+        // Use a disjoint range from the canonical model's deletion revisions.
+        std::uint64_t isolation_revision_ = std::uint64_t{1} << 63;
+        void clearSelectionIsolationView();
+        void disableSelectionIsolation();
+        // `picked_ring` is the exact ring query's result, null when none was asked for.
+        [[nodiscard]] static SelectionCandidateMask selectionCandidateMask(core::Tensor mask, bool filtered,
+                                                                           const std::uint32_t* picked_ring);
+        [[nodiscard]] std::pair<bool, SplitViewMode> selectionIsolationSettings() const;
+        [[nodiscard]] bool applySelectionIsolation(SceneManager& scene_manager, SceneRenderState& state,
+                                                   bool enabled, SplitViewMode split_mode);
+        void applyTemporalPoseToSceneState(SceneManager* scene_manager, SceneRenderState& scene_state);
+        // Follows the trainer's learned sky. True when that changed the background mode.
+        bool syncLearnedSkybox(const SceneManager* scene_manager);
         std::array<RenderTargetId, 2> vr_render_targets_{};
 
         CameraInteractionService camera_interaction_service_;
@@ -1301,10 +1655,19 @@ namespace lfs::vis {
         void storeActiveSettingsLocked(const RenderSettings& settings);
 
         // Settings
+        // Writes a view's settings. A change of haze settings normally restarts the drift of the air.
+        [[nodiscard]] bool applyViewSettings(ViewId view, const RenderSettings& settings, DirtyMask dirty_flags,
+                                             SceneUpscalerPresetUpdate preset_update, bool preserve_atmosphere_phase);
         ViewSource& view_source_;
         SceneRenderSettings settings_;
         std::shared_ptr<const std::filesystem::path> environment_map_path_ =
             std::make_shared<const std::filesystem::path>(settings_.environment_map_path);
+        std::shared_ptr<const lfs::core::SkyboxSHSnapshot> learned_skybox_;
+        bool learned_skybox_visible_ = true;
+        const void* learned_skybox_trainer_ = nullptr;
+        const void* auto_enabled_skybox_trainer_ = nullptr;
+        bool skybox_auto_enabled_on_open_ = false;
+        bool project_environment_mode_explicit_ = false;
         mutable std::mutex settings_mutex_;
         // Serializes release commit/undo/publication with mode transitions.
         // Acquire transition before settings; never while holding settings/history locks.
@@ -1330,11 +1693,25 @@ namespace lfs::vis {
         GizmoState gizmo_state_;
         bool gaussian_selection_visible_ = true;
         bool exact_surface_picking_ = false;
-        float sampleDepthAtPixel(ViewId view, int x, int y, std::optional<SplitViewPanelId> panel, bool nonblocking, bool require_exact_depth, glm::ivec2 source_size = {0, 0}) const;
+        [[nodiscard]] std::optional<ViewerPanelInfo> resolveViewerPanelCore(
+            ViewId view,
+            const Viewport& primary_viewport,
+            const glm::vec2& viewport_pos,
+            const glm::vec2& viewport_size,
+            std::optional<glm::vec2> screen_point,
+            std::optional<SplitViewPanelId> panel_override) const;
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAtPixel(
+            ViewId view,
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel,
+            bool nonblocking,
+            bool require_exact_depth) const;
 
         lfs::event::ScopedHandler event_handlers_;
 
         friend struct SplitOutputLifetimeTestAccess;
+        friend class DepthFilterContract_BoxUsesTheDatasetCameraOnScreenInAGTComparison_Test;
         friend class RenderingManagerEventsTest_SceneClearedResetsFrustumLoaderSyncCache_Test;
         friend class RenderingManagerActualSizeStateTest_PublishesOnlyAtCommitAndRetainsAcrossResourceInvalidation_Test;
         friend class RenderingManagerActualSizeCacheTest_RetainsReadySourceAcrossTogglesAndClearsOnContextChanges_Test;
@@ -1343,6 +1720,7 @@ namespace lfs::vis {
         friend class RenderingManagerActualSizeFailureTest_PinholeUploadFailureRetriesAndReusesCache_Test;
         friend class RenderingManagerGTComparisonGenerationTest_SplitLeftGenerationRemainsMonotonicAcrossInvalidations_Test;
         friend class RenderingManagerGTComparisonReviewTest;
+        friend class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
         friend class SceneManager;
         friend class AlignDepthIntegrationTest;
         friend struct HiGSExportTestAccess;

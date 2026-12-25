@@ -27,6 +27,7 @@ namespace lfs::training {
         try {
             auto& model = strategy.get_model();
             const size_t old_size = model.size();
+            LFS_DEBUG_ASSERT_MSG(!strategy.get_optimizer().has_unsettled_rows(), "postprocess compaction requires a settled model");
             LFS_ASSERT_MSG(keep_indices.is_valid() && keep_indices.ndim() == 1 &&
                                keep_indices.dtype() == core::DataType::Int64 &&
                                keep_indices.device() == core::Device::GPU &&
@@ -86,6 +87,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 q16 ? core::SplatData::ShNLayout::Swizzled : core::SplatData::ShNLayout::Canonical);
             staged_model.set_active_sh_degree(model.get_active_sh_degree(), std::move(sh_bounds));
+            staged_model.set_antialiased(model.is_antialiased());
             staged_model.set_frozen_ranges(model.frozen_ranges());
             remap_frozen_ranges_after_compaction(staged_model, keep_indices, old_size);
 

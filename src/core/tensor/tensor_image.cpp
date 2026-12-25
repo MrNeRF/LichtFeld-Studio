@@ -2,12 +2,15 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/tensor_image.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
+#include "core/device/lens_sampling.hpp"
 #include "core/shared_image_ops.hpp"
 #include "core/tensor_execution.hpp"
 #include "internal/image_resample.hpp"
 #include "internal/tensor_impl.hpp"
 #include "internal/undistort_resample.hpp"
+#include <climits>
 #include <format>
+#include <limits>
 #include <stdexcept>
 
 namespace lfs::core::internal {
@@ -26,6 +29,7 @@ namespace lfs::core::internal {
             int64_t(destination_y) + height > params.dst_height) {
             throw std::invalid_argument("undistort_image destination region is outside the full output");
         }
+        detail::validate_undistort_lens(params);
         // Match the full-image fast path: a crop of an identity warp must not
         // enter the area filter and blur pixels that the full call copies exactly.
         if (warp_math::is_identity_resample(params)) {
@@ -86,21 +90,42 @@ namespace lfs::core::internal {
         const bool scalar = input.ndim() == 2;
         const int channels = scalar ? 1 : int(input.size(0));
         auto output = Tensor::zeros(scalar ? TensorShape{size_t(p.dst_height), size_t(p.dst_width)} : TensorShape{size_t(channels), size_t(p.dst_height), size_t(p.dst_width)}, Device::CPU);
-        const int quadrature = warp_math::area_quadrature(p);
         for (int y = 0; y < p.dst_height; ++y) {
             for (int x = 0; x < p.dst_width; ++x) {
                 if (mode == 0) {
                     if (rgb8)
-                        warp_math::undistort_image_kernel(source.ptr<uint8_t>(), output.ptr<float>(), channels, x, y, quadrature, p);
+                        lens::undistort_image_pixel<true>(source.ptr<uint8_t>(), output.ptr<float>(), channels, x, y, p);
                     else
-                        warp_math::undistort_image_kernel(source.ptr<float>(), output.ptr<float>(), channels, x, y, quadrature, p);
+                        lens::undistort_image_pixel<true>(source.ptr<float>(), output.ptr<float>(), channels, x, y, p);
                 } else {
-                    const auto filter = static_cast<warp_math::AreaFilterMode>(mode - 1);
-                    warp_math::undistort_area_kernel(source.ptr<float>(), output.ptr<float>(), channels, filter, x, y, quadrature, p);
+                    const auto filter = static_cast<lens::AreaFilterMode>(mode - 1);
+                    lens::undistort_area_pixel(source.ptr<float>(), output.ptr<float>(), channels, filter, x, y, p);
                 }
             }
         }
         return output;
+    }
+
+    // A sample of the continuous warp over one class's coverage is that class's share of the sample's labelled
+    // taps, so the largest of the three warped coverages is the class that covers the most of the pixel.
+    Tensor GpuBackendOps::image_warp_three_class(const Tensor& mask, const UndistortParams& params, ExecContext context) {
+        const GpuBackendScope scope(*gpu_backend_of(mask));
+        const auto labelled = mask.isfinite();
+        const auto coverage = [&](const Tensor& in_class) {
+            // Unlabelled texels stay nonfinite, which leaves them out of the warp's weights.
+            const auto values = in_class.to(DataType::Float32).masked_fill(labelled.logical_not(), std::numeric_limits<float>::quiet_NaN());
+            return image_warp(values, params, 1, false, nullptr, context);
+        };
+        const auto ignored = coverage(mask.lt(kMaskIgnoreSegmentThreshold));
+        const auto kept = coverage(mask.gt(kMaskSegmentKeepThreshold));
+        const auto segmented = coverage(mask.ge(kMaskIgnoreSegmentThreshold).logical_and(mask.le(kMaskSegmentKeepThreshold)));
+        // Coverages are float means of at most 64 x 64 samples; closer ones are the ties of dominant_three_class.
+        constexpr float tie = 1.0e-5f;
+        const auto top = ignored.maximum(kept).maximum(segmented);
+        const auto keeps = top.sub(kept).le(tie);
+        return Tensor::full(top.shape(), kMaskSegmentCanonical, Device::GPU, DataType::Float32)
+            .masked_fill(keeps, kMaskKeepCanonical)
+            .masked_fill(top.sub(ignored).le(tie), 0.0f);
     }
 
     Tensor GpuBackendOps::image_warp_region(const Tensor& source, const UndistortParams& params,
@@ -172,6 +197,9 @@ namespace lfs::core {
         Tensor warp(const Tensor& input, const UndistortParams& params, int mode, bool inverse,
                     Tensor* validity, void* stream) {
             LFS_ASSERT_MSG(!inverse || !params.view, "A camera view only supports forward resampling");
+            const int channels = detail::validated_undistort_channels(input, params, !inverse);
+            if ((mode == 2 && input.ndim() != 2) || (mode == 3 && (input.ndim() != 3 || channels != 3)))
+                throw std::invalid_argument("Undistortion input has the wrong channel layout");
             if (input.device() == Device::CPU)
                 return internal::warp_image_tensor(input, params, mode, inverse, validity);
             const auto source = input.contiguous();
@@ -182,6 +210,7 @@ namespace lfs::core {
     } // namespace
 
     Tensor inverse_distortion_sample_map(const UndistortParams& params, void* stream) {
+        detail::validate_undistort_lens(params);
         LFS_ASSERT_MSG(!params.view, "A camera view only supports forward resampling");
         auto source = Tensor::empty({1}, Device::GPU);
         return internal::backend_ops_for(source).image_warp(source, params, 4, true, nullptr, {static_cast<cudaStream_t>(stream)});
@@ -202,8 +231,37 @@ namespace lfs::core {
         return undistort_mask_area(src, params, stream);
     }
 
-    Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, void* stream) {
-        return warp(src, params, 1, false, nullptr, stream);
+    Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, void* stream, const MaskSampling sampling) {
+        if (sampling == MaskSampling::Continuous)
+            return warp(src, params, 1, false, nullptr, stream);
+        if (src.ndim() != 2)
+            throw std::invalid_argument("Undistortion input has the wrong channel layout");
+        detail::validated_undistort_channels(src, params, true);
+        if (src.device() == Device::CPU)
+            return internal::warp_image_tensor(src, params, 1 + static_cast<int>(lens::AreaFilterMode::THREE_CLASS), false, nullptr);
+        const auto source = src.contiguous();
+        pin_operands({&source});
+        const auto queue = prepare_inputs_for_stream({&source}, static_cast<cudaStream_t>(stream));
+        return internal::backend_ops_for(source).image_warp_three_class(source, params, {queue});
+    }
+
+    Tensor resize_three_class_mask(const Tensor& mask, const int height, const int width, void* stream) {
+        if (!mask.is_valid() || mask.ndim() != 2 || mask.numel() == 0 || height <= 0 || width <= 0 ||
+            mask.size(0) > static_cast<size_t>(INT_MAX) || mask.size(1) > static_cast<size_t>(INT_MAX))
+            throw std::invalid_argument("A three-class mask resize needs an HW mask and positive dimensions");
+        // Scaling is the undistortion of a lens without distortion whose image plane is the unit square.
+        UndistortParams scale{};
+        scale.model_type = CameraModelType::PINHOLE;
+        scale.src_width = static_cast<int>(mask.size(1));
+        scale.src_height = static_cast<int>(mask.size(0));
+        scale.dst_width = width;
+        scale.dst_height = height;
+        scale.src_fx = static_cast<float>(scale.src_width);
+        scale.src_fy = static_cast<float>(scale.src_height);
+        scale.dst_fx = static_cast<float>(width);
+        scale.dst_fy = static_cast<float>(height);
+        const auto values = mask.dtype() == DataType::UInt8 ? mask.to(DataType::Float32).div(255.0f) : mask;
+        return undistort_mask_area(values, scale, stream, MaskSampling::ThreeClass);
     }
 
     Tensor undistort_depth_area(const Tensor& src, const UndistortParams& params, void* stream) {

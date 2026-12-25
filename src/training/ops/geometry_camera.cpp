@@ -6,12 +6,17 @@
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
 #include "geometry_camera_program.hpp"
+#include "program_portable.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
 namespace lfs::training {
     std::vector<gpu_ops::AnchorSample> collect_camera_anchor_samples(gpu_ops::In points, gpu_ops::In view, gpu_ops::In prior, const gpu_ops::AnchorParams& params) {
         using namespace core;
+        LFS_ASSERT_MSG(!params.collect.visibility && params.collect.min_samples == kernels::kMinAnchorSamples,
+                       "Portable Geometry anchor collection does not support custom collect options");
+        LFS_ASSERT_MSG(params.projection.native.kind == core::ProjectionKind::Pinhole,
+                       "Portable Geometry anchor collection does not support native distorted lenses");
         constexpr size_t capacity = 262144;
         const size_t count = points.shape()[0];
         if (!count)
@@ -20,9 +25,6 @@ namespace lfs::training {
         const auto backend = gpu_backend_of(points).value_or(default_gpu_backend());
         const GpuBackendScope scope(backend);
         const size_t stride = std::max(size_t(1), count / capacity), samples = (count + stride - 1) / stride;
-        auto loaded = GpuKernelModule::load(geometry_camera_program_entries(), backend);
-        if (!loaded)
-            throw Exception(std::move(loaded).error());
         auto camera = Tensor::empty({64}, Device::GPU);
         auto radial = Tensor::from_vector(std::vector<float>(params.projection.radial, params.projection.radial + 6), {6}, Device::GPU);
         auto tangent = Tensor::from_vector(std::vector<float>(params.projection.tangential, params.projection.tangential + 2), {2}, Device::GPU);
@@ -46,11 +48,9 @@ namespace lfs::training {
         const std::array bindings{GpuKernelModule::Binding{0, &camera, GpuKernelModule::Access::ReadWrite},
                                   GpuKernelModule::Binding{8, &view}, GpuKernelModule::Binding{16, &radial}, GpuKernelModule::Binding{24, &tangent}, GpuKernelModule::Binding{32, &prism},
                                   GpuKernelModule::Binding{40, &points}, GpuKernelModule::Binding{48, &prior}, GpuKernelModule::Binding{56, &pairs, GpuKernelModule::Access::ReadWrite}, GpuKernelModule::Binding{64, &found, GpuKernelModule::Access::ReadWrite}};
-        for (const auto entry : {"setup", "collect"}) {
-            auto result = (*loaded)->dispatch({.function = entry, .arguments = {std::as_bytes(std::span(&p, 1)), bindings}, .groups = {entry == std::string_view("setup") ? 1u : uint32_t((samples + 255) / 256), 1, 1}, .group = {256, 1, 1}});
-            if (!result)
-                throw Exception(std::move(result).error());
-        }
+        static constexpr portable::Program program(geometry_camera_program_entries);
+        program.run("setup", points, std::as_bytes(std::span(&p, 1)), bindings, {1, 1, 1});
+        program.run("collect", points, std::as_bytes(std::span(&p, 1)), bindings, {uint32_t((samples + 255) / 256), 1, 1});
         const int n = std::min(found.item<int>(), int(capacity));
         if (n < kernels::kMinAnchorSamples)
             return {};

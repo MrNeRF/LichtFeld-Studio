@@ -61,6 +61,22 @@ float opacityRegularization(BackPush back, uint i) {
     const float derivative = fastSigmoidDerivativeFromLogit(loadFloat(back.forward.opacities, i));
     return back.opacityWeight * derivative / float(back.opacityElements);
 }
+// Gradient by the position from the gradient by the unit viewing direction, both of the colour.
+float3 directionToPosition(float3 raw_direction, float3 grad_direction) {
+    const float x_raw = raw_direction.x, y_raw = raw_direction.y, z_raw = raw_direction.z;
+    const float xx_raw = x_raw * x_raw, yy_raw = y_raw * y_raw, zz_raw = z_raw * z_raw;
+    const float xy_raw = x_raw * y_raw, xz_raw = x_raw * z_raw, yz_raw = y_raw * z_raw;
+    const float norm_sq = xx_raw + yy_raw + zz_raw;
+    const float NORM_SQ_GRAD_MIN = 1e-6f;
+    const float INV_NORM_CUBED_MAX = 1e6f;
+    const float norm_sq_safe = max(norm_sq, NORM_SQ_GRAD_MIN);
+    const float inv_norm_cubed = min(rsqrt(norm_sq_safe * norm_sq_safe * norm_sq_safe), INV_NORM_CUBED_MAX);
+    return float3(
+               (yy_raw + zz_raw) * grad_direction.x - xy_raw * grad_direction.y - xz_raw * grad_direction.z,
+               -xy_raw * grad_direction.x + (xx_raw + zz_raw) * grad_direction.y - yz_raw * grad_direction.z,
+               -xz_raw * grad_direction.x - yz_raw * grad_direction.y + (xx_raw + yy_raw) * grad_direction.z) *
+           inv_norm_cubed;
+}
 float3 shPositionGradient(FastPush p, uint primitive_idx, float3 grad_color) {
     float3 position = load3(p.means, primitive_idx), cam_position = load3(p.camera, 0), dcolor_dposition = 0;
     if (p.activeBases <= 1)
@@ -108,325 +124,29 @@ float3 shPositionGradient(FastPush p, uint primitive_idx, float3 grad_color) {
         dot(grad_direction_x, grad_color),
         dot(grad_direction_y, grad_color),
         dot(grad_direction_z, grad_color));
-    const float xx_raw = x_raw * x_raw, yy_raw = y_raw * y_raw, zz_raw = z_raw * z_raw;
-    const float xy_raw = x_raw * y_raw, xz_raw = x_raw * z_raw, yz_raw = y_raw * z_raw;
-    const float norm_sq = xx_raw + yy_raw + zz_raw;
-    const float NORM_SQ_GRAD_MIN = 1e-6f;
-    const float INV_NORM_CUBED_MAX = 1e6f;
-    const float norm_sq_safe = max(norm_sq, NORM_SQ_GRAD_MIN);
-    const float inv_norm_cubed = min(rsqrt(norm_sq_safe * norm_sq_safe * norm_sq_safe), INV_NORM_CUBED_MAX);
-    dcolor_dposition = float3(
-                           (yy_raw + zz_raw) * grad_direction.x - xy_raw * grad_direction.y - xz_raw * grad_direction.z,
-                           -xy_raw * grad_direction.x + (xx_raw + zz_raw) * grad_direction.y - yz_raw * grad_direction.z,
-                           -xz_raw * grad_direction.x - yz_raw * grad_direction.y + (xx_raw + yy_raw) * grad_direction.z) *
-                       inv_norm_cubed;
-
-    return dcolor_dposition;
+    return directionToPosition(raw_direction, grad_direction);
 }
-void projectionBackward(BackPush back, uint primitive_idx) {
-    FastPush p = back.forward;
-    uint work_idx = loadUint(p.originalToWork, primitive_idx);
-    float mean_grads[3] = {0, 0, 0}, scale_grads[3] = {0, 0, 0}, rotation_grads[4] = {0, 0, 0, 0}, opacity_grads[1] = {0};
-    bool visible = work_idx != 0xffffffffu;
-    // The quadrant blend flags contributing splats in the spent tile counts.
-    bool contributed = visible && ((fastStage & kFastQuadrants) == 0 || loadUint(p.counts, 2 * work_idx) != 0);
-    if (contributed) {
-        float4 w2c[3];
-        [unroll] for (uint j = 0; j < 3; ++j)
-            w2c[j] = ((Ptr<float4, Access.Read>)p.view)[j];
-        float3 gc = screen3(back, work_idx, 6);
-        // The blend clamps colour at zero. Below it, keep only the image
-        // gradients that brighten the splat; the forward never saw the rest.
-        const Projected shaded = projectedAt(p, work_idx);
-        if (shaded.red < 0 && gc.x >= 0) gc.x = 0;
-        if (shaded.green < 0 && gc.y >= 0) gc.y = 0;
-        if (shaded.blue < 0 && gc.z >= 0) gc.z = 0;
-        float3 dL_dmean3d_from_color = shPositionGradient(p, primitive_idx, gc);
-        store3(back.dcGradient, primitive_idx, 0.28209479177387814f * gc);
-        float basis[16];
-        shBasis(direction(load3(p.means, primitive_idx) - load3(p.camera, 0)), basis);
-        // The SH gradient row's 64-bit address (see shRowAddress), with its slots as small indices.
-        Ptr<float4, Access.ReadWrite> shGradientRow = (Ptr<float4, Access.ReadWrite>)shRowAddress(back.shGradient, 1, p.rest, primitive_idx);
-        [unroll] for (uint slot = 0; slot < 12; ++slot) if (slot < (p.rest * 3 + 3) / 4) {
-            float4 value;
-            [unroll] for (uint c = 0; c < 4; ++c) {
-                uint a = slot * 4 + c;
-                value[c] = a < p.rest * 3 && a / 3 + 1 < p.activeBases ? basis[min(a / 3 + 1, 15u)] * gc[a % 3] : 0;
-            }
-            shGradientRow[slot * 32] = value;
-        }
-        const float3 mean3d = load3(p.means, primitive_idx);
-
-        const float4 w2c_r3 = w2c[2];
-        const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
-        const float depth_safe = max(depth, 1e-4f);
-        const float inv_depth = 1.0f / depth_safe;
-        const float4 w2c_r1 = w2c[0];
-        const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
-        const float4 w2c_r2 = w2c[1];
-        const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
-
-        // compute 3d covariance from raw scale and rotation
-        const float3 raw_scale = load3(p.scales, primitive_idx);
-        const float3 clamped_scale = float3(
-            min(raw_scale.x, 20.0f),
-            min(raw_scale.y, 20.0f),
-            min(raw_scale.z, 20.0f));
-        const float3 variance = float3(exp(2.0f * clamped_scale.x), exp(2.0f * clamped_scale.y), exp(2.0f * clamped_scale.z));
-        const float4 raw_rotation = load4(p.rotations, primitive_idx);
-        const float qr = raw_rotation.x;
-        const float qx = raw_rotation.y;
-        const float qy = raw_rotation.z;
-        const float qz = raw_rotation.w;
-        const float qrr_raw = qr * qr, qxx_raw = qx * qx, qyy_raw = qy * qy, qzz_raw = qz * qz;
-        const float q_norm_sq = qrr_raw + qxx_raw + qyy_raw + qzz_raw;
-        const float q_norm_sq_safe = max(q_norm_sq, 1e-8f);
-        const float inv_q_norm_sq = 2.0f / q_norm_sq_safe;
-        const float qxx = qxx_raw * inv_q_norm_sq, qyy = qyy_raw * inv_q_norm_sq, qzz = qzz_raw * inv_q_norm_sq;
-        const float qxy = qx * qy * inv_q_norm_sq, qxz = qx * qz * inv_q_norm_sq, qyz = qy * qz * inv_q_norm_sq;
-        const float qrx = qr * qx * inv_q_norm_sq, qry = qr * qy * inv_q_norm_sq, qrz = qr * qz * inv_q_norm_sq;
-        const mat3x3 rotation = mat3x3(
-            1.0f - (qyy + qzz), qxy - qrz, qry + qxz,
-            qrz + qxy, 1.0f - (qxx + qzz), qyz - qrx,
-            qxz - qry, qrx + qyz, 1.0f - (qxx + qyy));
-        const mat3x3 rotation_scaled = mat3x3(
-            rotation.m11 * variance.x, rotation.m12 * variance.y, rotation.m13 * variance.z,
-            rotation.m21 * variance.x, rotation.m22 * variance.y, rotation.m23 * variance.z,
-            rotation.m31 * variance.x, rotation.m32 * variance.y, rotation.m33 * variance.z);
-        const mat3x3_triu cov3d = mat3x3_triu(
-            rotation_scaled.m11 * rotation.m11 + rotation_scaled.m12 * rotation.m12 + rotation_scaled.m13 * rotation.m13,
-            rotation_scaled.m11 * rotation.m21 + rotation_scaled.m12 * rotation.m22 + rotation_scaled.m13 * rotation.m23,
-            rotation_scaled.m11 * rotation.m31 + rotation_scaled.m12 * rotation.m32 + rotation_scaled.m13 * rotation.m33,
-            rotation_scaled.m21 * rotation.m21 + rotation_scaled.m22 * rotation.m22 + rotation_scaled.m23 * rotation.m23,
-            rotation_scaled.m21 * rotation.m31 + rotation_scaled.m22 * rotation.m32 + rotation_scaled.m23 * rotation.m33,
-            rotation_scaled.m31 * rotation.m31 + rotation_scaled.m32 * rotation.m32 + rotation_scaled.m33 * rotation.m33, );
-
-        // ewa splatting gradient helpers (clip box is grid-uniform; computed once on the host)
-        const float tx = clamp(x, p.clipLeft, p.clipRight);
-        const float ty = clamp(y, p.clipTop, p.clipBottom);
-        const float j11 = p.fx * inv_depth;
-        const float j13 = -j11 * tx;
-        const float j22 = p.fy * inv_depth;
-        const float j23 = -j22 * ty;
-        const float3 jw_r1 = float3(
-            j11 * w2c_r1.x + j13 * w2c_r3.x,
-            j11 * w2c_r1.y + j13 * w2c_r3.y,
-            j11 * w2c_r1.z + j13 * w2c_r3.z);
-        const float3 jw_r2 = float3(
-            j22 * w2c_r2.x + j23 * w2c_r3.x,
-            j22 * w2c_r2.y + j23 * w2c_r3.y,
-            j22 * w2c_r2.z + j23 * w2c_r3.z);
-        const float3 jwc_r1 = float3(
-            jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
-            jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
-            jw_r1.x * cov3d.m13 + jw_r1.y * cov3d.m23 + jw_r1.z * cov3d.m33);
-        const float3 jwc_r2 = float3(
-            jw_r2.x * cov3d.m11 + jw_r2.y * cov3d.m12 + jw_r2.z * cov3d.m13,
-            jw_r2.x * cov3d.m12 + jw_r2.y * cov3d.m22 + jw_r2.z * cov3d.m23,
-            jw_r2.x * cov3d.m13 + jw_r2.y * cov3d.m23 + jw_r2.z * cov3d.m33);
-
-        // 2d covariance gradient (use same dilation as forward pass)
-        const float kernel_size = (p.mip & 1u) != 0 ? 0.1f : 0.3f;
-        const float raw_a = dot(jwc_r1, jw_r1);
-        const float raw_b = dot(jwc_r1, jw_r2);
-        const float raw_c = dot(jwc_r2, jw_r2);
-        const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
-        const float aa = a * a, bb = b * b, cc = c * c;
-        const float ac = a * c, ab = a * b, bc = b * c;
-        const float determinant = ac - bb;
-        const float determinant_safe = max(determinant, 1e-6f);
-        const float determinant_rcp = 1.0f / determinant_safe;
-        const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
-        const float3 dL_dconic = screen3(back, work_idx, 2);
-        float3 dL_dcov2d = determinant_rcp_sq * float3(
-                                                    2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
-                                                    bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
-                                                    2.0f * ab * dL_dconic.y - bb * dL_dconic.x - aa * dL_dconic.z);
-
-        const float grad_compensated_opacity = screen(back, work_idx, 5);
-        float opacity_compensation = 1.0f;
-        if ((p.mip & 1u) != 0) {
-            const float det_raw = raw_a * raw_c - raw_b * raw_b;
-            if (det_raw > 1e-6f && determinant > 1e-6f) {
-                opacity_compensation = sqrt(det_raw * determinant_rcp);
-            } else {
-                opacity_compensation = 0.0f;
-            }
-        }
-
-        const float sigmoid_derivative = fastSigmoidDerivativeFromLogit(loadFloat(p.opacities, primitive_idx));
-        opacity_grads[0] = grad_compensated_opacity * opacity_compensation * sigmoid_derivative +
-                           opacityRegularization(back, primitive_idx);
-
-        // 3d covariance gradient
-        const mat3x3_triu dL_dcov3d = mat3x3_triu(
-            (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
-            (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
-            (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
-            (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
-            (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
-            (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z, );
-
-        // gradient of J * W
-        const float3 dL_djw_r1 = 2.0f * float3(
-                                            jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
-                                            jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
-                                            jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
-        const float3 dL_djw_r2 = 2.0f * float3(
-                                            jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
-                                            jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
-                                            jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
-
-        // gradient of non-zero entries in J
-        const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
-        const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
-        const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
-        const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
-
-        // mean3d camera space gradient from J and mean2d (accounts for tx/ty clipping)
-        const float2 dL_dmean2d = float2(screen(back, work_idx, 0), screen(back, work_idx, 1));
-        const float dL_ddepth = screen(back, work_idx, 9);
-        float3 dL_dmean3d_cam = float3(
-            j11 * dL_dmean2d.x,
-            j22 * dL_dmean2d.y,
-            -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
-        const bool valid_x = x >= p.clipLeft && x <= p.clipRight;
-        const bool valid_y = y >= p.clipTop && y <= p.clipBottom;
-        if (valid_x)
-            dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
-        if (valid_y)
-            dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
-        const float factor_x = 1.0f + (valid_x ? 1.0f : 0.0f);
-        const float factor_y = 1.0f + (valid_y ? 1.0f : 0.0f);
-        dL_dmean3d_cam.z += (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
-
-        // Combine the splatting gradient with the saved SH color gradient.
-        const float3 dL_dmean3d_from_splatting = float3(
-            w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
-            w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
-            w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
-
-        const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
-        const float3 clamped_mean = clampGradient3(dL_dmean3d);
-        mean_grads[0] = clamped_mean.x;
-        mean_grads[1] = clamped_mean.y;
-        mean_grads[2] = clamped_mean.z;
-
-        // raw scale gradient (zero gradient for clamped scales)
-        const float dL_dvariance_x = rotation.m11 * rotation.m11 * dL_dcov3d.m11 + rotation.m21 * rotation.m21 * dL_dcov3d.m22 + rotation.m31 * rotation.m31 * dL_dcov3d.m33 +
-                                     2.0f * (rotation.m11 * rotation.m21 * dL_dcov3d.m12 + rotation.m11 * rotation.m31 * dL_dcov3d.m13 + rotation.m21 * rotation.m31 * dL_dcov3d.m23);
-        const float dL_dvariance_y = rotation.m12 * rotation.m12 * dL_dcov3d.m11 + rotation.m22 * rotation.m22 * dL_dcov3d.m22 + rotation.m32 * rotation.m32 * dL_dcov3d.m33 +
-                                     2.0f * (rotation.m12 * rotation.m22 * dL_dcov3d.m12 + rotation.m12 * rotation.m32 * dL_dcov3d.m13 + rotation.m22 * rotation.m32 * dL_dcov3d.m23);
-        const float dL_dvariance_z = rotation.m13 * rotation.m13 * dL_dcov3d.m11 + rotation.m23 * rotation.m23 * dL_dcov3d.m22 + rotation.m33 * rotation.m33 * dL_dcov3d.m33 +
-                                     2.0f * (rotation.m13 * rotation.m23 * dL_dcov3d.m12 + rotation.m13 * rotation.m33 * dL_dcov3d.m13 + rotation.m23 * rotation.m33 * dL_dcov3d.m23);
-        const float3 dL_draw_scale = float3(
-            (raw_scale.x < 20.0f) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
-            (raw_scale.y < 20.0f) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
-            (raw_scale.z < 20.0f) ? 2.0f * variance.z * dL_dvariance_z : 0.0f);
-        const float3 clamped_scale_grad = clampGradient3(dL_draw_scale);
-        const uint scale_base = primitive_idx * 3;
-        scale_grads[0] = clamped_scale_grad.x + scaleRegularization(back, scale_base + 0);
-        scale_grads[1] = clamped_scale_grad.y + scaleRegularization(back, scale_base + 1);
-        scale_grads[2] = clamped_scale_grad.z + scaleRegularization(back, scale_base + 2);
-        flattenRegularization(back, primitive_idx, scale_grads);
-
-        // raw rotation gradient
-        mat3x3 dL_drotation = mat3x3(
-            2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13),
-            2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13),
-            2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13),
-            2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23),
-            2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23),
-            2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23),
-            2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33),
-            2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33),
-            2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33));
-
-        float3 normalWorld = 0, gradNormal = 0;
-        if (p.renderNormal != 0) {
-            const float3 g_cam = screen3(back, work_idx, 10);
-            gradNormal = g_cam;
-            const float3 g_world = float3(
-                w2c_r1.x * g_cam.x + w2c_r2.x * g_cam.y + w2c_r3.x * g_cam.z,
-                w2c_r1.y * g_cam.x + w2c_r2.y * g_cam.y + w2c_r3.y * g_cam.z,
-                w2c_r1.z * g_cam.x + w2c_r2.z * g_cam.y + w2c_r3.z * g_cam.z);
-            const float3 view_dir = mean3d - load3(p.camera, 0);
-            if (variance.x <= variance.y && variance.x <= variance.z) {
-                const float axis_dot = rotation.m11 * view_dir.x + rotation.m21 * view_dir.y + rotation.m31 * view_dir.z;
-                const float sign = axis_dot > 0.0f ? -1.0f : 1.0f;
-                normalWorld = sign * float3(rotation.m11, rotation.m21, rotation.m31);
-                dL_drotation.m11 += sign * g_world.x;
-                dL_drotation.m21 += sign * g_world.y;
-                dL_drotation.m31 += sign * g_world.z;
-            } else if (variance.y <= variance.z) {
-                const float axis_dot = rotation.m12 * view_dir.x + rotation.m22 * view_dir.y + rotation.m32 * view_dir.z;
-                const float sign = axis_dot > 0.0f ? -1.0f : 1.0f;
-                normalWorld = sign * float3(rotation.m12, rotation.m22, rotation.m32);
-                dL_drotation.m12 += sign * g_world.x;
-                dL_drotation.m22 += sign * g_world.y;
-                dL_drotation.m32 += sign * g_world.z;
-            } else {
-                const float axis_dot = rotation.m13 * view_dir.x + rotation.m23 * view_dir.y + rotation.m33 * view_dir.z;
-                const float sign = axis_dot > 0.0f ? -1.0f : 1.0f;
-                normalWorld = sign * float3(rotation.m13, rotation.m23, rotation.m33);
-                dL_drotation.m13 += sign * g_world.x;
-                dL_drotation.m23 += sign * g_world.y;
-                dL_drotation.m33 += sign * g_world.z;
-            }
-        }
-
-        if (back.gradW2c != 0) {
-            float3 covGradient[3] = {j11 * dL_djw_r1, j22 * dL_djw_r2, j13 * dL_djw_r1 + j23 * dL_djw_r2};
-            [unroll] for (uint r = 0; r < 3; ++r) {
-                float3 dW = dL_dmean3d_cam[r] * mean3d + covGradient[r] + gradNormal[r] * normalWorld;
-                [unroll] for (uint c = 0; c < 3; ++c)
-                    atomicFloat(back.gradW2c, r * 4 + c, dW[c]);
-                atomicFloat(back.gradW2c, r * 4 + 3, dL_dmean3d_cam[r]);
-                atomicFloat(back.gradPosition, r, -dL_dmean3d_from_color[r]);
-            }
-        }
-        const float dL_dqxx = -dL_drotation.m22 - dL_drotation.m33;
-        const float dL_dqyy = -dL_drotation.m11 - dL_drotation.m33;
-        const float dL_dqzz = -dL_drotation.m11 - dL_drotation.m22;
-        const float dL_dqxy = dL_drotation.m12 + dL_drotation.m21;
-        const float dL_dqxz = dL_drotation.m13 + dL_drotation.m31;
-        const float dL_dqyz = dL_drotation.m23 + dL_drotation.m32;
-        const float dL_dqrx = dL_drotation.m32 - dL_drotation.m23;
-        const float dL_dqry = dL_drotation.m13 - dL_drotation.m31;
-        const float dL_dqrz = dL_drotation.m21 - dL_drotation.m12;
-        const float dL_dq_norm_helper = qxx * dL_dqxx + qyy * dL_dqyy + qzz * dL_dqzz + qxy * dL_dqxy + qxz * dL_dqxz + qyz * dL_dqyz + qrx * dL_dqrx + qry * dL_dqry + qrz * dL_dqrz;
-        const float4 dL_draw_rotation = float4(qx * dL_dqrx + qy * dL_dqry + qz * dL_dqrz - qr * dL_dq_norm_helper, 2.0f * qx * dL_dqxx + qy * dL_dqxy + qz * dL_dqxz + qr * dL_dqrx - qx * dL_dq_norm_helper, 2.0f * qy * dL_dqyy + qx * dL_dqxy + qz * dL_dqyz + qr * dL_dqry - qy * dL_dq_norm_helper, 2.0f * qz * dL_dqzz + qx * dL_dqxz + qy * dL_dqyz + qr * dL_dqrz - qz * dL_dq_norm_helper) * inv_q_norm_sq;
-        const float4 clamped_rotation = clampGradient4(dL_draw_rotation);
-        rotation_grads[0] = clamped_rotation.x;
-        rotation_grads[1] = clamped_rotation.y;
-        rotation_grads[2] = clamped_rotation.z;
-        rotation_grads[3] = clamped_rotation.w;
-
-        // Visibility statistics without blend densification (fastgs backward.cu).
-        if (back.densify == 0 && back.densification != 0) {
-            Ptr<float, Access.ReadWrite> stats = (Ptr<float, Access.ReadWrite>)back.densification;
-            stats[primitive_idx] += 1.0f;
-            stats[p.count + primitive_idx] += length(dL_dmean2d * float2(0.5f * p.width, 0.5f * p.height));
-        }
-    } else {
-        if (visible && back.densify == 0 && back.densification != 0) {
-            Ptr<float, Access.ReadWrite> stats = (Ptr<float, Access.ReadWrite>)back.densification;
-            stats[primitive_idx] += 1.0f;
-        }
-        store3(back.dcGradient, primitive_idx, float3(0));
-        Ptr<float4, Access.ReadWrite> shGradientRow = (Ptr<float4, Access.ReadWrite>)shRowAddress(back.shGradient, 1, p.rest, primitive_idx);
-        [unroll] for (uint slot = 0; slot < 12; ++slot) if (slot < (p.rest * 3 + 3) / 4)
-            shGradientRow[slot * 32] = float4(0);
-        if (!back.regRenderedOnly) {
-            [unroll] for (uint a = 0; a < 3; ++a)
-                scale_grads[a] = scaleRegularization(back, primitive_idx * 3 + a);
-            flattenRegularization(back, primitive_idx, scale_grads);
-        }
-        opacity_grads[0] = opacityRegularization(back, primitive_idx);
-    }
-    if (back.renderedCount != 0 && work_idx != 0xffffffffu)
-        storeFloat(back.renderedCount, primitive_idx, loadFloat(back.renderedCount, primitive_idx) + 1.0f);
-    float3 rawScales = load3(p.scales, primitive_idx);
+// Whether the blend used a visible row; the quadrant blend flags such rows in the spent tile counts.
+bool blended(FastPush p, uint work_idx) {
+    return work_idx != kInvisible && ((fastStage & kFastQuadrants) == 0 || loadUint(p.counts, 2 * work_idx) != 0);
+}
+// The blend clamps colour at zero. Below it, keep only the image gradients that brighten the splat; the forward
+// never saw the rest.
+float3 colourGradient(BackPush back, uint work_idx) {
+    float3 gc = screen3(back, work_idx, 6);
+    const Projected shaded = projectedAt(back.forward, work_idx);
+    if (shaded.red < 0 && gc.x >= 0) gc.x = 0;
+    if (shaded.green < 0 && gc.y >= 0) gc.y = 0;
+    if (shaded.blue < 0 && gc.z >= 0) gc.z = 0;
+    return gc;
+}
+// Gradient of value `a` of an SH-rest row.
+float shValueGradient(FastPush p, float basis[16], float3 gc, uint a) {
+    return a < p.rest * 3 && a / 3 + 1 < p.activeBases ? basis[min(a / 3 + 1, 15u)] * gc[a % 3] : 0;
+}
+// Adds what the shape regularizers cost a row to their losses, and the gradient of its effective rank if it `pulls`.
+void shapeLosses(BackPush back, uint primitive_idx, bool pulls, inout float scale_grads[3]) {
+    float3 rawScales = load3(back.forward.scales, primitive_idx);
     float scaleLoss = 0;
     if (back.scaleWeight > 0 && back.scaleElements > 0) {
         float3 value = back.logScale != 0 ? max(rawScales, float3(-40.0f)) * (0.01f / back.scaleNormalizer) : exp(rawScales);
@@ -436,59 +156,405 @@ void projectionBackward(BackPush back, uint primitive_idx) {
     float erankLoss = 0;
     if (back.erankWeight > 0) {
         EffectiveRankPenalty penalty = effective_rank_penalty(rawScales.x, rawScales.y, rawScales.z);
-        float coef = back.erankWeight / float(p.count);
+        float coef = back.erankWeight / float(back.forward.count);
         erankLoss = coef * penalty.value;
-        if (contributed || !back.regRenderedOnly) {
+        if (pulls) {
             [unroll] for (uint a = 0; a < 3; ++a)
                 scale_grads[a] += coef * penalty.gradient[a];
         }
     }
     regularizerLoss(back.erankLoss, erankLoss);
-    float dcLoss = 0, shLoss = 0;
-    if (back.dcWeight > 0 || back.shWeight > 0) {
-        float3 colour;
-        float3 imageGradient = float3(0);
-        if (work_idx != 0xffffffffu) {
-            Projected shaded = projectedAt(p, work_idx);
-            colour = float3(shaded.red, shaded.green, shaded.blue);
-            imageGradient = screen3(back, work_idx, 6);
+}
+// Gradients of a splat's projection, in parts that a shader can spend one after the other: what the later parts need
+// is small, and they read the row again.
+struct SplattingGradients {
+    mat3x3 rotation;
+    float3 variance;
+    mat3x3_triu covariance; // gradient of the 3D covariance
+    float3 mean;
+    float opacity;
+};
+struct RotationProducts {
+    float xx, yy, zz, xy, xz, yz, rx, ry, rz, scale;
+    __init(float4 q) {
+        scale = 2.0f / max(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w, 1e-8f);
+        xx = q.y * q.y * scale;
+        yy = q.z * q.z * scale;
+        zz = q.w * q.w * scale;
+        xy = q.y * q.z * scale;
+        xz = q.y * q.w * scale;
+        yz = q.z * q.w * scale;
+        rx = q.x * q.y * scale;
+        ry = q.x * q.z * scale;
+        rz = q.x * q.w * scale;
+    }
+};
+// The normal of a splat in the world, its shortest axis turned to the camera: the axis, and the sign of the turn.
+uint normalAxis(float3 variance) {
+    return variance.x <= variance.y && variance.x <= variance.z ? 0 : variance.y <= variance.z ? 1 : 2;
+}
+float3 axisOf(mat3x3 r, uint axis) {
+    return axis == 0 ? float3(r.m11, r.m21, r.m31) : axis == 1 ? float3(r.m12, r.m22, r.m32) : float3(r.m13, r.m23, r.m33);
+}
+SplattingGradients splattingGradients(BackPush back, uint primitive_idx, uint work_idx, float3 dL_dmean3d_from_color) {
+    const FastPush p = back.forward;
+    SplattingGradients result;
+    const float3 mean3d = load3(p.means, primitive_idx);
+    float4 w2c[3];
+    [unroll] for (uint j = 0; j < 3; ++j)
+        w2c[j] = ((Ptr<float4, Access.Read>)p.view)[j];
+    const float4 w2c_r1 = w2c[0], w2c_r2 = w2c[1], w2c_r3 = w2c[2];
+    const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+    const float inv_depth = 1.0f / max(depth, 1e-4f);
+    const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
+    const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
+
+    // 3d covariance from raw scale and rotation
+    const float3 variance = exp(2.0f * min(load3(p.scales, primitive_idx), float3(20.0f)));
+    const RotationProducts q = RotationProducts(load4(p.rotations, primitive_idx));
+    const mat3x3 rotation = mat3x3(
+        1.0f - (q.yy + q.zz), q.xy - q.rz, q.ry + q.xz,
+        q.rz + q.xy, 1.0f - (q.xx + q.zz), q.yz - q.rx,
+        q.xz - q.ry, q.rx + q.yz, 1.0f - (q.xx + q.yy));
+    result.rotation = rotation;
+    result.variance = variance;
+    const mat3x3 scaled = mat3x3(
+        rotation.m11 * variance.x, rotation.m12 * variance.y, rotation.m13 * variance.z,
+        rotation.m21 * variance.x, rotation.m22 * variance.y, rotation.m23 * variance.z,
+        rotation.m31 * variance.x, rotation.m32 * variance.y, rotation.m33 * variance.z);
+    const mat3x3_triu cov3d = mat3x3_triu(
+        scaled.m11 * rotation.m11 + scaled.m12 * rotation.m12 + scaled.m13 * rotation.m13,
+        scaled.m11 * rotation.m21 + scaled.m12 * rotation.m22 + scaled.m13 * rotation.m23,
+        scaled.m11 * rotation.m31 + scaled.m12 * rotation.m32 + scaled.m13 * rotation.m33,
+        scaled.m21 * rotation.m21 + scaled.m22 * rotation.m22 + scaled.m23 * rotation.m23,
+        scaled.m21 * rotation.m31 + scaled.m22 * rotation.m32 + scaled.m23 * rotation.m33,
+        scaled.m31 * rotation.m31 + scaled.m32 * rotation.m32 + scaled.m33 * rotation.m33, );
+
+    // ewa splatting gradient helpers (clip box is grid-uniform; computed once on the host)
+    const float tx = clamp(x, p.clipLeft, p.clipRight);
+    const float ty = clamp(y, p.clipTop, p.clipBottom);
+    const float j11 = p.fx * inv_depth;
+    const float j13 = -j11 * tx;
+    const float j22 = p.fy * inv_depth;
+    const float j23 = -j22 * ty;
+    const float3 jw_r1 = float3(
+        j11 * w2c_r1.x + j13 * w2c_r3.x,
+        j11 * w2c_r1.y + j13 * w2c_r3.y,
+        j11 * w2c_r1.z + j13 * w2c_r3.z);
+    const float3 jw_r2 = float3(
+        j22 * w2c_r2.x + j23 * w2c_r3.x,
+        j22 * w2c_r2.y + j23 * w2c_r3.y,
+        j22 * w2c_r2.z + j23 * w2c_r3.z);
+    const float3 jwc_r1 = float3(
+        jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
+        jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
+        jw_r1.x * cov3d.m13 + jw_r1.y * cov3d.m23 + jw_r1.z * cov3d.m33);
+    const float3 jwc_r2 = float3(
+        jw_r2.x * cov3d.m11 + jw_r2.y * cov3d.m12 + jw_r2.z * cov3d.m13,
+        jw_r2.x * cov3d.m12 + jw_r2.y * cov3d.m22 + jw_r2.z * cov3d.m23,
+        jw_r2.x * cov3d.m13 + jw_r2.y * cov3d.m23 + jw_r2.z * cov3d.m33);
+
+    // 2d covariance gradient (use same dilation as forward pass)
+    const float kernel_size = (p.mip & 1u) != 0 ? 0.1f : 0.3f;
+    const float raw_a = dot(jwc_r1, jw_r1);
+    const float raw_b = dot(jwc_r1, jw_r2);
+    const float raw_c = dot(jwc_r2, jw_r2);
+    const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
+    const float aa = a * a, bb = b * b, cc = c * c;
+    const float ac = a * c, ab = a * b, bc = b * c;
+    const float determinant = ac - bb;
+    const float determinant_safe = max(determinant, 1e-6f);
+    const float determinant_rcp = 1.0f / determinant_safe;
+    const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
+    const float3 dL_dconic = screen3(back, work_idx, 2);
+    float3 dL_dcov2d = determinant_rcp_sq * float3(
+                                                2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
+                                                bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
+                                                2.0f * ab * dL_dconic.y - bb * dL_dconic.x - aa * dL_dconic.z);
+
+    const float grad_compensated_opacity = screen(back, work_idx, 5);
+    float opacity_compensation = 1.0f;
+    if ((p.mip & 1u) != 0) {
+        const float det_raw = raw_a * raw_c - raw_b * raw_b;
+        if (det_raw > 1e-6f && determinant > 1e-6f) {
+            opacity_compensation = sqrt(det_raw * determinant_rcp);
         } else {
-            float basis[16];
-            shBasis(direction(load3(p.means, primitive_idx) - load3(p.camera, 0)), basis);
-            colour = 0.5f + basis[0] * load3(p.sh0, primitive_idx);
-            for (uint k = 1; k < p.activeBases; ++k)
-                colour += basis[k] * shColor(p, primitive_idx, k - 1);
+            opacity_compensation = 0.0f;
         }
-        float3 dc = load3(p.sh0, primitive_idx);
-        float3 dcGradient = load3(back.dcGradient, primitive_idx);
-        const float limit = 0.5f / 0.28209479177387814f;
-        for (uint c = 0; c < 3; ++c) {
-            bool allowed = colour[c] >= 0 || imageGradient[c] < 0;
-            float delta = dc[c] > limit ? dc[c] - limit : dc[c] < -limit ? dc[c] + limit
-                                                                         : 0;
-            if (allowed)
-                dcGradient[c] += (2.0f * back.dcWeight / 3.0f) * delta;
-            dcLoss += (back.dcWeight / (3.0f * float(p.count))) * delta * delta;
-            if (back.shWeight > 0 && p.activeBases > 1) {
-                float coef = back.shWeight / (float(p.count) * float((p.activeBases - 1) * 3));
-                for (uint k = 0; k < p.activeBases - 1; ++k) {
-                    float v = shColor(p, primitive_idx, k)[c];
-                    uint a = k * 3 + c;
-                    if (allowed)
-                        ((Ptr<float, Access.ReadWrite>)shRowAddress(back.shGradient, 1, p.rest, primitive_idx))[shRowIndex(1, a)] += 2.0f * coef * v;
-                    shLoss += coef * v * v;
-                }
+    }
+
+    const float sigmoid_derivative = fastSigmoidDerivativeFromLogit(loadFloat(p.opacities, primitive_idx));
+    result.opacity = grad_compensated_opacity * opacity_compensation * sigmoid_derivative +
+                       opacityRegularization(back, primitive_idx);
+
+    // 3d covariance gradient
+    result.covariance = mat3x3_triu(
+        (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
+        (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
+        (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
+        (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
+        (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
+        (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z, );
+
+    // gradient of J * W
+    const float3 dL_djw_r1 = 2.0f * float3(
+                                        jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
+                                        jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
+                                        jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
+    const float3 dL_djw_r2 = 2.0f * float3(
+                                        jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
+                                        jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
+                                        jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
+
+    // gradient of non-zero entries in J
+    const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
+    const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
+    const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
+    const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
+
+    // mean3d camera space gradient from J and mean2d (accounts for tx/ty clipping)
+    const float2 dL_dmean2d = float2(screen(back, work_idx, 0), screen(back, work_idx, 1));
+    const float dL_ddepth = sideGradient(back, work_idx).x;
+    float3 dL_dmean3d_cam = float3(
+        j11 * dL_dmean2d.x,
+        j22 * dL_dmean2d.y,
+        -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
+    const bool valid_x = x >= p.clipLeft && x <= p.clipRight;
+    const bool valid_y = y >= p.clipTop && y <= p.clipBottom;
+    if (valid_x)
+        dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
+    if (valid_y)
+        dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
+    const float factor_x = 1.0f + (valid_x ? 1.0f : 0.0f);
+    const float factor_y = 1.0f + (valid_y ? 1.0f : 0.0f);
+    dL_dmean3d_cam.z += (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
+
+    // Combine the splatting gradient with the saved SH color gradient.
+    const float3 dL_dmean3d_from_splatting = float3(
+        w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
+        w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
+        w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
+
+    const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
+    result.mean = clampGradient3(dL_dmean3d);
+
+    if (back.gradW2c != 0) {
+        float3 normalWorld = 0, gradNormal = 0;
+        if (p.renderNormal != 0) {
+            gradNormal = sideGradient(back, work_idx).yzw;
+            const float3 axis = axisOf(rotation, normalAxis(variance));
+            normalWorld = (dot(axis, mean3d - load3(p.camera, 0)) > 0.0f ? -1.0f : 1.0f) * axis;
+        }
+        float3 covGradient[3] = {j11 * dL_djw_r1, j22 * dL_djw_r2, j13 * dL_djw_r1 + j23 * dL_djw_r2};
+        [unroll] for (uint r = 0; r < 3; ++r) {
+            float3 dW = dL_dmean3d_cam[r] * mean3d + covGradient[r] + gradNormal[r] * normalWorld;
+            [unroll] for (uint c = 0; c < 3; ++c)
+                atomicFloat(back.gradW2c, r * 4 + c, dW[c]);
+            atomicFloat(back.gradW2c, r * 4 + 3, dL_dmean3d_cam[r]);
+            atomicFloat(back.gradPosition, r, -dL_dmean3d_from_color[r]);
+        }
+    }
+
+    return result;
+}
+float3 scaleGradients(BackPush back, uint primitive_idx, SplattingGradients s) {
+    const float dL_dvariance_x = s.rotation.m11 * s.rotation.m11 * s.covariance.m11 + s.rotation.m21 * s.rotation.m21 * s.covariance.m22 + s.rotation.m31 * s.rotation.m31 * s.covariance.m33 +
+                                 2.0f * (s.rotation.m11 * s.rotation.m21 * s.covariance.m12 + s.rotation.m11 * s.rotation.m31 * s.covariance.m13 + s.rotation.m21 * s.rotation.m31 * s.covariance.m23);
+    const float dL_dvariance_y = s.rotation.m12 * s.rotation.m12 * s.covariance.m11 + s.rotation.m22 * s.rotation.m22 * s.covariance.m22 + s.rotation.m32 * s.rotation.m32 * s.covariance.m33 +
+                                 2.0f * (s.rotation.m12 * s.rotation.m22 * s.covariance.m12 + s.rotation.m12 * s.rotation.m32 * s.covariance.m13 + s.rotation.m22 * s.rotation.m32 * s.covariance.m23);
+    const float dL_dvariance_z = s.rotation.m13 * s.rotation.m13 * s.covariance.m11 + s.rotation.m23 * s.rotation.m23 * s.covariance.m22 + s.rotation.m33 * s.rotation.m33 * s.covariance.m33 +
+                                 2.0f * (s.rotation.m13 * s.rotation.m23 * s.covariance.m12 + s.rotation.m13 * s.rotation.m33 * s.covariance.m13 + s.rotation.m23 * s.rotation.m33 * s.covariance.m23);
+    // Zero for scales beyond the limit.
+    const float3 raw_scale = load3(back.forward.scales, primitive_idx);
+    const float3 dL_draw_scale = float3(
+        (raw_scale.x < 20.0f) ? 2.0f * s.variance.x * dL_dvariance_x : 0.0f,
+        (raw_scale.y < 20.0f) ? 2.0f * s.variance.y * dL_dvariance_y : 0.0f,
+        (raw_scale.z < 20.0f) ? 2.0f * s.variance.z * dL_dvariance_z : 0.0f);
+    float grads[3];
+    const float3 clamped = clampGradient3(dL_draw_scale);
+    [unroll] for (uint a = 0; a < 3; ++a)
+        grads[a] = clamped[a] + scaleRegularization(back, primitive_idx * 3 + a);
+    flattenRegularization(back, primitive_idx, grads);
+    return float3(grads[0], grads[1], grads[2]);
+}
+// Reads the mean, so it goes before the mean's step.
+float4 rotationGradients(BackPush back, uint primitive_idx, uint work_idx, SplattingGradients s) {
+    const FastPush p = back.forward;
+    const mat3x3 r = s.rotation;
+    const mat3x3_triu g = s.covariance;
+    const float3 variance = s.variance;
+    mat3x3 dL_drotation = mat3x3(
+        2.0f * ((r.m11 * variance.x) * g.m11 + (r.m21 * variance.x) * g.m12 + (r.m31 * variance.x) * g.m13),
+        2.0f * ((r.m12 * variance.y) * g.m11 + (r.m22 * variance.y) * g.m12 + (r.m32 * variance.y) * g.m13),
+        2.0f * ((r.m13 * variance.z) * g.m11 + (r.m23 * variance.z) * g.m12 + (r.m33 * variance.z) * g.m13),
+        2.0f * ((r.m11 * variance.x) * g.m12 + (r.m21 * variance.x) * g.m22 + (r.m31 * variance.x) * g.m23),
+        2.0f * ((r.m12 * variance.y) * g.m12 + (r.m22 * variance.y) * g.m22 + (r.m32 * variance.y) * g.m23),
+        2.0f * ((r.m13 * variance.z) * g.m12 + (r.m23 * variance.z) * g.m22 + (r.m33 * variance.z) * g.m23),
+        2.0f * ((r.m11 * variance.x) * g.m13 + (r.m21 * variance.x) * g.m23 + (r.m31 * variance.x) * g.m33),
+        2.0f * ((r.m12 * variance.y) * g.m13 + (r.m22 * variance.y) * g.m23 + (r.m32 * variance.y) * g.m33),
+        2.0f * ((r.m13 * variance.z) * g.m13 + (r.m23 * variance.z) * g.m23 + (r.m33 * variance.z) * g.m33));
+    if (p.renderNormal != 0) {
+        const float3 g_cam = sideGradient(back, work_idx).yzw;
+        Ptr<float4, Access.Read> w2c = (Ptr<float4, Access.Read>)p.view;
+        const uint axis = normalAxis(variance);
+        const float sign = dot(axisOf(r, axis), load3(p.means, primitive_idx) - load3(p.camera, 0)) > 0.0f ? -1.0f : 1.0f;
+        const float3 g_world = sign * (w2c[0].xyz * g_cam.x + w2c[1].xyz * g_cam.y + w2c[2].xyz * g_cam.z);
+        if (axis == 0) {
+            dL_drotation.m11 += g_world.x;
+            dL_drotation.m21 += g_world.y;
+            dL_drotation.m31 += g_world.z;
+        } else if (axis == 1) {
+            dL_drotation.m12 += g_world.x;
+            dL_drotation.m22 += g_world.y;
+            dL_drotation.m32 += g_world.z;
+        } else {
+            dL_drotation.m13 += g_world.x;
+            dL_drotation.m23 += g_world.y;
+            dL_drotation.m33 += g_world.z;
+        }
+    }
+    const float4 raw_rotation = load4(p.rotations, primitive_idx);
+    const RotationProducts q = RotationProducts(raw_rotation);
+    const float qr = raw_rotation.x, qx = raw_rotation.y, qy = raw_rotation.z, qz = raw_rotation.w;
+    const float dL_dqxx = -dL_drotation.m22 - dL_drotation.m33;
+    const float dL_dqyy = -dL_drotation.m11 - dL_drotation.m33;
+    const float dL_dqzz = -dL_drotation.m11 - dL_drotation.m22;
+    const float dL_dqxy = dL_drotation.m12 + dL_drotation.m21;
+    const float dL_dqxz = dL_drotation.m13 + dL_drotation.m31;
+    const float dL_dqyz = dL_drotation.m23 + dL_drotation.m32;
+    const float dL_dqrx = dL_drotation.m32 - dL_drotation.m23;
+    const float dL_dqry = dL_drotation.m13 - dL_drotation.m31;
+    const float dL_dqrz = dL_drotation.m21 - dL_drotation.m12;
+    const float dL_dq_norm_helper = q.xx * dL_dqxx + q.yy * dL_dqyy + q.zz * dL_dqzz + q.xy * dL_dqxy + q.xz * dL_dqxz + q.yz * dL_dqyz + q.rx * dL_dqrx + q.ry * dL_dqry + q.rz * dL_dqrz;
+    const float4 dL_draw_rotation = float4(qx * dL_dqrx + qy * dL_dqry + qz * dL_dqrz - qr * dL_dq_norm_helper, 2.0f * qx * dL_dqxx + qy * dL_dqxy + qz * dL_dqxz + qr * dL_dqrx - qx * dL_dq_norm_helper, 2.0f * qy * dL_dqyy + qx * dL_dqxy + qz * dL_dqyz + qr * dL_dqry - qy * dL_dq_norm_helper, 2.0f * qz * dL_dqzz + qx * dL_dqxz + qy * dL_dqyz + qr * dL_dqrz - qz * dL_dq_norm_helper) * q.scale;
+    return clampGradient4(dL_draw_rotation);
+}
+// Visibility statistics without blend densification (fastgs backward.cu), and the rows' counts of their renders.
+void countVisible(BackPush back, uint primitive_idx, uint work_idx, bool contributed) {
+    if (back.densify == 0 && back.densification != 0) {
+        elementAt<float>(back.densification, primitive_idx)[0] += 1.0f;
+        if (contributed)
+            elementAt<float>(back.densification, uint64_t(back.forward.count) + primitive_idx)[0] +=
+                length(float2(screen(back, work_idx, 0), screen(back, work_idx, 1)) * float2(0.5f * back.forward.width, 0.5f * back.forward.height));
+    }
+    if (back.renderedCount != 0)
+        elementAt<float>(back.renderedCount, primitive_idx)[0] += 1.0f;
+}
+struct RowGradients {
+    float mean[3], scale[3], rotation[4], opacity;
+};
+// Gradients of a row's geometry with their regularizers, and the statistics and losses every row adds to.
+RowGradients rowGradients(BackPush back, uint primitive_idx, uint work_idx, bool contributed, float3 dL_dmean3d_from_color) {
+    float3 mean = 0, scale = 0;
+    float4 rotation = 0;
+    float opacity = 0;
+    if (contributed) {
+        const SplattingGradients s = splattingGradients(back, primitive_idx, work_idx, dL_dmean3d_from_color);
+        mean = s.mean;
+        opacity = s.opacity;
+        scale = scaleGradients(back, primitive_idx, s);
+        rotation = rotationGradients(back, primitive_idx, work_idx, s);
+    } else {
+        if (back.regRenderedOnly == 0) {
+            float grads[3];
+            [unroll] for (uint a = 0; a < 3; ++a)
+                grads[a] = scaleRegularization(back, primitive_idx * 3 + a);
+            flattenRegularization(back, primitive_idx, grads);
+            scale = float3(grads[0], grads[1], grads[2]);
+        }
+        opacity = opacityRegularization(back, primitive_idx);
+    }
+    if (work_idx != kInvisible)
+        countVisible(back, primitive_idx, work_idx, contributed);
+    RowGradients result;
+    result.mean = {mean.x, mean.y, mean.z};
+    result.scale = {scale.x, scale.y, scale.z};
+    result.rotation = {rotation.x, rotation.y, rotation.z, rotation.w};
+    result.opacity = opacity;
+    shapeLosses(back, primitive_idx, contributed || back.regRenderedOnly == 0, result.scale);
+    return result;
+}
+// Channels whose colour regularizers may act: those that show a colour, and those the image wants brighter.
+bool3 regularizedChannels(BackPush back, uint primitive_idx, uint work_idx) {
+    FastPush p = back.forward;
+    float3 colour, imageGradient = float3(0);
+    if (work_idx != kInvisible) {
+        Projected shaded = projectedAt(p, work_idx);
+        colour = float3(shaded.red, shaded.green, shaded.blue);
+        imageGradient = screen3(back, work_idx, 6);
+    } else {
+        float basis[16];
+        shBasis(direction(load3(p.means, primitive_idx) - load3(p.camera, 0)), basis);
+        colour = 0.5f + basis[0] * load3(p.sh0, primitive_idx);
+        for (uint k = 1; k < p.activeBases; ++k)
+            colour += basis[k] * shColor(p, primitive_idx, k - 1);
+    }
+    return bool3(colour.x >= 0 || imageGradient.x < 0, colour.y >= 0 || imageGradient.y < 0, colour.z >= 0 || imageGradient.z < 0);
+}
+// Largest DC coefficient that still shows a displayable colour.
+static const float kDcLimit = 0.5f / 0.28209479177387814f;
+// Pulls a DC colour beyond the displayable range back into it.
+float3 dcRegularization(BackPush back, uint primitive_idx, bool3 allowed) {
+    float3 dc = load3(back.forward.sh0, primitive_idx), gradient = float3(0);
+    float loss = 0;
+    [unroll] for (uint c = 0; c < 3; ++c) {
+        float delta = dc[c] > kDcLimit ? dc[c] - kDcLimit : dc[c] < -kDcLimit ? dc[c] + kDcLimit : 0;
+        if (allowed[c])
+            gradient[c] = (2.0f * back.dcWeight / 3.0f) * delta;
+        loss += (back.dcWeight / (3.0f * float(back.forward.count))) * delta * delta;
+    }
+    regularizerLoss(back.dcLoss, loss);
+    return gradient;
+}
+float shRegularizationScale(BackPush back) {
+    return back.shWeight / (float(back.forward.count) * float((back.forward.activeBases - 1) * 3));
+}
+// Writes a row's gradients to the dense buffers a separate optimizer step reads.
+void denseGradients(BackPush back, uint primitive_idx) {
+    FastPush p = back.forward;
+    const uint work_idx = workOf(p, primitive_idx);
+    const bool contributed = blended(p, work_idx);
+    float3 gc = float3(0), meanFromColour = float3(0);
+    float basis[16];
+    [unroll] for (uint k = 0; k < 16; ++k)
+        basis[k] = 0;
+    if (contributed) {
+        gc = colourGradient(back, work_idx);
+        meanFromColour = shPositionGradient(p, primitive_idx, gc);
+        shBasis(direction(load3(p.means, primitive_idx) - load3(p.camera, 0)), basis);
+    }
+    float3 dcGradient = 0.28209479177387814f * gc;
+    // The SH gradient row's 64-bit address (see shRowAddress), with its slots as small indices.
+    const uint64_t shGradient = shRowAddress(back.shGradient, 1, p.rest, primitive_idx);
+    [unroll] for (uint slot = 0; slot < 12; ++slot) if (slot < (p.rest * 3 + 3) / 4) {
+        float4 value;
+        [unroll] for (uint c = 0; c < 4; ++c)
+            value[c] = shValueGradient(p, basis, gc, slot * 4 + c);
+        ((Ptr<float4, Access.ReadWrite>)shGradient)[slot * 32] = value;
+    }
+    const RowGradients g = rowGradients(back, primitive_idx, work_idx, contributed, meanFromColour);
+    if (back.dcWeight > 0 || back.shWeight > 0) {
+        const bool3 allowed = regularizedChannels(back, primitive_idx, work_idx);
+        if (back.dcWeight > 0)
+            dcGradient += dcRegularization(back, primitive_idx, allowed);
+        float shLoss = 0;
+        if (back.shWeight > 0 && p.activeBases > 1) {
+            const float coef = shRegularizationScale(back);
+            for (uint a = 0; a < (p.activeBases - 1) * 3; ++a) {
+                const float v = shReadCell(p.sh, p.shBounds, p.shFormat, p.rest, p.count, primitive_idx, a);
+                if (allowed[a % 3])
+                    ((Ptr<float, Access.ReadWrite>)shGradient)[shRowIndex(1, a)] += 2.0f * coef * v;
+                shLoss += coef * v * v;
             }
         }
-        store3(back.dcGradient, primitive_idx, dcGradient);
+        regularizerLoss(back.shLoss, shLoss);
     }
-    regularizerLoss(back.dcLoss, dcLoss);
-    regularizerLoss(back.shLoss, shLoss);
+    store3(back.dcGradient, primitive_idx, dcGradient);
     [unroll] for (uint a = 0; a < 3; ++a) {
-        storeFloat(back.meanGradient, primitive_idx * 3 + a, mean_grads[a]);
-        storeFloat(back.scaleGradient, primitive_idx * 3 + a, scale_grads[a]);
+        storeFloat(back.meanGradient, uint64_t(primitive_idx) * 3 + a, g.mean[a]);
+        storeFloat(back.scaleGradient, uint64_t(primitive_idx) * 3 + a, g.scale[a]);
     }
     [unroll] for (uint a = 0; a < 4; ++a)
-        storeFloat(back.rotationGradient, primitive_idx * 4 + a, rotation_grads[a]);
-    storeFloat(back.opacityGradient, primitive_idx, opacity_grads[0]);
+        storeFloat(back.rotationGradient, uint64_t(primitive_idx) * 4 + a, g.rotation[a]);
+    storeFloat(back.opacityGradient, primitive_idx, g.opacity);
 }

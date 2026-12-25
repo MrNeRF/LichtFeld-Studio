@@ -4,6 +4,7 @@
 #pragma once
 
 #include "core/tensor.hpp"
+#include "core/tensor_image.hpp"
 #include "lfs/training/ops/types.hpp"
 
 #include <array>
@@ -51,7 +52,9 @@ namespace lfs::training::kernels::blob_seeding {
     };
 
     // The returned peaks and bitmap are views into the workspace, valid until its next use.
-    ViewPeaks detect_peaks(const lfs::core::Tensor& image, int view, DetectionWorkspace& workspace);
+    // A lens resamples peaks and bitmap onto its undistorted view, for a photograph that keeps its own distortion.
+    ViewPeaks detect_peaks(const lfs::core::Tensor& image, int view, DetectionWorkspace& workspace,
+                           const lfs::core::UndistortParams* lens = nullptr);
 
     // Averages factor x factor pixel blocks of a GPU [C, H, W] uint8 or float32 image (C >= 3) into a
     // float32 [3, H / factor, W / factor] image in [0, 1], stored in workspace.rgb.
@@ -73,5 +76,8 @@ namespace lfs::gpu_ops {
         training::kernels::blob_seeding::ViewPeaks (*detect)(In, int, training::kernels::blob_seeding::DetectionWorkspace&);
         Tensor (*downsample)(In, int, training::kernels::blob_seeding::DetectionWorkspace&);
         Tensor (*sweep)(In, In, In, In);
+        // detect for a photograph seen through a lens. Null: only undistorted photographs are supported.
+        training::kernels::blob_seeding::ViewPeaks (*detect_lens)(In, int, training::kernels::blob_seeding::DetectionWorkspace&,
+                                                                  const core::UndistortParams&) = nullptr;
     };
 } // namespace lfs::gpu_ops

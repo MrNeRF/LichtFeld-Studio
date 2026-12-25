@@ -136,7 +136,13 @@ silently drop them.
   first vendoring). The reason for the `vec.h` line split is not recorded in #550; it is carried as is.
 - **Re-check:** drop each one once upstream includes what it uses.
 
-### Formatting only
+### Primary context release at process exit
 
-- `src/imgproc/device_guard.h` differs from upstream only by clang-format 18 vs 19 output
-  (`(intptr_t) - 1` vs `(intptr_t)-1`).
+- **File:** `src/imgproc/device_guard.h` (`~PrimaryContext`)
+- **Why:** The cached primary contexts are static, so they can be destroyed at process exit after the CUDA driver has
+  shut down. `cuDevicePrimaryCtxRelease` then returns `CUDA_ERROR_DEINITIALIZED` (4), which upstream prints as a
+  failure once per retained context (every source file that includes the header has its own cache). There is nothing
+  left to release at that point, so LichtFeld ignores that code; every other error is still printed. The file
+  also differs from upstream by clang-format 18 vs 19 output (`(intptr_t) - 1` vs `(intptr_t)-1`).
+- **Re-check:** the error check in `~PrimaryContext`. Drop this patch once upstream ignores `CUDA_ERROR_DEINITIALIZED`
+  there.

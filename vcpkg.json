@@ -6,6 +6,7 @@
     "expat",
     "curl",
     "args",
+    "eigen3",
     {
       "name": "assimp",
       "features": [
@@ -138,6 +139,10 @@
     }
   },
   "overrides": [
+    {
+      "name": "eigen3",
+      "version": "3.4.1#1"
+    },
     {
       "name": "cppzmq",
       "version": "4.11.0"

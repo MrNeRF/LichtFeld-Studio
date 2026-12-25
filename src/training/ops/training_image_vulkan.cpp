@@ -9,6 +9,7 @@
 #include "core/tensor/backend/vulkan/vk_ops_common.hpp"
 #include "core/tensor/backend/vulkan/vk_recorder.hpp"
 #include "core/tensor/internal/tensor_impl.hpp"
+#include "training_image_portable.hpp"
 #include "training_shader_table.hpp"
 
 #include <algorithm>
@@ -277,7 +278,7 @@ namespace lfs::training {
         Tensor upload_image_chw(In cpu_hwc) {
             return cpu_hwc.to(core::Device::GPU).permute({2, 0, 1}).contiguous();
         }
-        const TrainingImageOps kVulkanTrainingImageOps{.heatmap = heatmap, .roi = roi, .resize_background = resize_background, .random_background = random_background, .canny = canny, .normalize_scalar = normalize_scalar, .upload_image_chw = upload_image_chw, .flip_error_map = vulkan_flip_error_map, .flip_error_image = vulkan_flip_error_image, .roi_polygon = true};
+        const TrainingImageOps kVulkanTrainingImageOps{.heatmap = heatmap, .roi = roi, .resize_background = resize_background, .random_background = random_background, .canny = canny, .normalize_scalar = normalize_scalar, .upload_image_chw = upload_image_chw, .flip_error_map = vulkan_flip_error_map, .flip_error_image = vulkan_flip_error_image, .roi_polygon = true, .downsample = portable_downsample, .camera_loss = portable_camera_loss, .reset_camera_loss_trends = portable_reset_camera_loss_trends};
     } // namespace
     const TrainingImageOps& vulkan_training_image_ops() { return kVulkanTrainingImageOps; }
 } // namespace lfs::training

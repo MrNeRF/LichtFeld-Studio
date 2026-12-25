@@ -3,16 +3,26 @@
 
 #include "rendering_manager.hpp"
 
+#include "core/events.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/path_utils.hpp"
+#include "core/services.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_image.hpp"
+#include "core/training_manager.hpp"
 #include "display_tensors.hpp"
 #include "gt_comparison_cache_utils.hpp"
+#include "io/video/cube_lut.cuh"
+#include "io/video/video_color.hpp"
 #include "rendering/image_layout.hpp"
+#include "scene/scene_manager.hpp"
+#if LFS_BUILD_TRAINER
+#include "training/trainer.hpp"
+#endif
 #include "visualizer/app_store.hpp"
 
 #include <algorithm>
@@ -21,6 +31,8 @@
 #include <cstdint>
 #include <format>
 #include <stdexcept>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -28,6 +40,35 @@
 namespace lfs::vis {
 
     namespace {
+        [[nodiscard]] std::uint64_t inputLutHash(const std::shared_ptr<const lfs::io::video::CubeLut>& lut) {
+            return lut ? lut->contentHash() : 0;
+        }
+
+        // A CHW RGB tile with the color conversion of the photos applied, as CPU UInt8.
+        [[nodiscard]] lfs::core::Tensor convertTileColors(const lfs::core::Tensor& tile,
+                                                          const lfs::io::video::CubeLut& lut) {
+            assert(tile.ndim() == 3 && tile.size(0) == 3);
+            const auto source = (tile.dtype() == lfs::core::DataType::UInt8
+                                     ? tile.to(lfs::core::DataType::Float32).div(255.0f)
+                                     : tile)
+                                    .cpu()
+                                    .contiguous();
+            auto converted = lfs::core::Tensor::empty(source.shape(), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+            const auto view = lfs::io::video::cubeLutView(lut);
+            const std::size_t pixels = source.size(1) * source.size(2);
+            const float* const in = source.ptr<float>();
+            std::uint8_t* const out = converted.ptr<std::uint8_t>();
+            tbb::parallel_for(tbb::blocked_range<std::size_t>(0, pixels, 4096), [&](const auto& range) {
+                for (std::size_t i = range.begin(); i != range.end(); ++i) {
+                    const auto rgb = lfs::io::video::sampleCubeLut(view, {in[i], in[pixels + i], in[2 * pixels + i]});
+                    out[i] = lfs::io::video::roundToRgb8(rgb.r);
+                    out[pixels + i] = lfs::io::video::roundToRgb8(rgb.g);
+                    out[2 * pixels + i] = lfs::io::video::roundToRgb8(rgb.b);
+                }
+            });
+            return converted;
+        }
+
         [[nodiscard]] std::shared_ptr<lfs::core::Tensor> resizePreview(
             const std::shared_ptr<lfs::core::Tensor>& image,
             const glm::ivec2 target_size) {
@@ -189,14 +230,119 @@ namespace lfs::vis {
         }
     } // namespace
 
+    RenderingManager::ShownInputLut RenderingManager::shownInputLut() const {
+        const auto* const params = services().paramsOrNull();
+        std::string spec = params ? params->copyDatasetConfig().loading_params.input_lut : std::string{};
+#if LFS_BUILD_TRAINER
+        const auto* const manager = services().trainerOrNull();
+        if (const auto* const trainer = manager ? manager->getTrainer() : nullptr) {
+            if (auto config = trainer->getGTLoadConfigSnapshot(); config.dataset_loaded)
+                return {.lut = std::move(config.input_lut), .error = {}};
+            spec = trainer->getParams().dataset.loading_params.input_lut;
+        }
+#endif
+
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(untrained_input_lut_mutex_);
+        auto& known = untrained_input_lut_;
+        if (known.spec != spec || (!known.shown.error.empty() && now - known.resolved_at >= GT_COMPARISON_IMAGE_RETRY_COOLDOWN)) {
+            known.spec = spec;
+            known.resolved_at = now;
+            try {
+                known.shown = {.lut = lfs::io::video::loadInputLut(spec), .error = {}};
+            } catch (const std::exception& e) {
+                // LFS-CENSUS-OK(empty-catch): shown as the error of the GT comparison
+                known.shown = {.lut = nullptr, .error = std::format("Cannot use the input LUT: {}", e.what())};
+            }
+        }
+        return known.shown;
+    }
+
+    detail::ResolvedGTCameraView RenderingManager::shownGTCameraView(
+        const std::shared_ptr<lfs::core::Camera>& camera, const int requested_view_index) {
+        const auto* const params = services().paramsOrNull();
+        return detail::resolveGTComparisonCameraView(
+            camera, requested_view_index, params && params->getActiveParams().undistort);
+    }
+
+    bool RenderingManager::gtReferenceHasSolidBackground([[maybe_unused]] const SceneManager& scene_manager,
+                                                         [[maybe_unused]] const lfs::core::Camera& camera) {
+#if LFS_BUILD_TRAINER
+        if (!camera.has_alpha())
+            return false;
+        const auto* const trainer_manager = scene_manager.getTrainerManager();
+        const auto* const trainer = trainer_manager ? trainer_manager->getTrainer() : nullptr;
+        if (!trainer)
+            return false;
+        const auto& optimization = trainer->getParams().optimization;
+        return optimization.mask_mode == lfs::core::param::MaskMode::None && optimization.use_alpha_as_mask;
+#else
+        return false;
+#endif
+    }
+
+    int RenderingManager::shownCameraViewIndex(const ViewRenderState& view) const {
+        const bool other_camera = view.gt_comparison_camera_uid_ >= 0 &&
+                                  view.gt_comparison_camera_uid_ != camera_interaction_service_.currentCameraId();
+        return other_camera ? lfs::core::events::cmd::kDefaultCameraViewIndex
+                            : camera_interaction_service_.currentCameraViewIndex();
+    }
+
+    std::optional<RenderingManager::GTComparisonPreviewRequest> RenderingManager::buildGTComparisonImageRequest(
+        const ViewId owner,
+        const int camera_uid,
+        const int active_view_index,
+        const std::shared_ptr<lfs::core::Camera>& active_camera,
+        const glm::ivec2 preview_gt_size,
+        const RenderSettings& settings,
+        std::shared_ptr<const lfs::io::video::CubeLut> input_lut) {
+        const auto mode = settings.gt_comparison_mode;
+        const bool rgb = gtComparisonUsesRGBReference(mode);
+        const bool depth = mode == GTComparisonMode::Depth;
+        if (!active_camera || !(rgb     ? active_camera->has_image() && !active_camera->image_path().empty()
+                                : depth ? active_camera->has_depth()
+                                        : active_camera->has_normal())) {
+            return std::nullopt;
+        }
+        GTComparisonPreviewRequest request;
+        request.owner = owner;
+        request.camera_uid = camera_uid;
+        request.camera_view_index = active_view_index;
+        request.mode = mode;
+        request.image_path = rgb     ? active_camera->image_path()
+                             : depth ? active_camera->depth_path()
+                                     : active_camera->normal_path();
+        request.preview_max_dimension = std::max(preview_gt_size.x, preview_gt_size.y);
+        request.image_size = preview_gt_size;
+        // Panoramas have no lens correction of their own; only their pinhole views are resampled.
+        const bool resampled = active_camera->is_undistort_precomputed() &&
+                               active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR;
+        request.undistort_requested =
+            rgb ? resampled || (active_camera->is_undistort_precomputed() &&
+                                lfs::core::is_view(active_camera->undistort_params()))
+                : resampled && !active_camera->is_undistort_prepared();
+        if (request.undistort_requested)
+            request.undistort_params = active_camera->undistort_params();
+        if (rgb || depth) {
+            request.depth_visualization_mode = settings.depth_visualization_mode;
+            request.background_color = settings.background_color;
+        }
+        if (rgb)
+            request.input_lut = std::move(input_lut);
+        request.camera = active_camera;
+        return request;
+    }
+
     bool RenderingManager::gtRequestMatches(
         const GTComparisonPreviewRequest& lhs,
         const GTComparisonPreviewRequest& rhs) {
         return lhs.cache_epoch == rhs.cache_epoch &&
                lhs.calibration_revision == rhs.calibration_revision &&
                lhs.camera_uid == rhs.camera_uid &&
+               lhs.camera_view_index == rhs.camera_view_index &&
                lhs.mode == rhs.mode &&
                lhs.image_path == rhs.image_path &&
+               inputLutHash(lhs.input_lut) == inputLutHash(rhs.input_lut) &&
                lhs.image_size == rhs.image_size &&
                lhs.undistort_requested == rhs.undistort_requested &&
                lhs.depth_visualization_mode == rhs.depth_visualization_mode &&
@@ -209,8 +355,10 @@ namespace lfs::vis {
         return entry.cache_epoch == request.cache_epoch &&
                entry.calibration_revision == request.calibration_revision &&
                entry.camera_uid == request.camera_uid &&
+               entry.camera_view_index == request.camera_view_index &&
                entry.mode == request.mode &&
                entry.image_path == request.image_path &&
+               entry.input_lut_hash == inputLutHash(request.input_lut) &&
                entry.image_size == request.image_size &&
                entry.undistort_requested == request.undistort_requested &&
                entry.depth_visualization_mode == request.depth_visualization_mode &&
@@ -237,9 +385,11 @@ namespace lfs::vis {
                 .cache_epoch = request.cache_epoch,
                 .calibration_revision = request.calibration_revision,
                 .camera_uid = request.camera_uid,
+                .camera_view_index = request.camera_view_index,
                 .mode = request.mode,
                 .undistort_requested = request.undistort_requested,
                 .image_path = request.image_path,
+                .input_lut_hash = inputLutHash(request.input_lut),
                 .image_size = request.image_size,
                 .depth_visualization_mode = request.depth_visualization_mode,
                 .background_color = request.background_color,
@@ -251,9 +401,11 @@ namespace lfs::vis {
             gt_comparison_image_cache_.push_back({.cache_epoch = request.cache_epoch,
                                                   .calibration_revision = request.calibration_revision,
                                                   .camera_uid = request.camera_uid,
+                                                  .camera_view_index = request.camera_view_index,
                                                   .mode = request.mode,
                                                   .undistort_requested = request.undistort_requested,
                                                   .image_path = request.image_path,
+                                                  .input_lut_hash = inputLutHash(request.input_lut),
                                                   .image_size = request.image_size,
                                                   .depth_visualization_mode = request.depth_visualization_mode,
                                                   .background_color = request.background_color,
@@ -293,7 +445,8 @@ namespace lfs::vis {
         const auto now = std::chrono::steady_clock::now();
         const detail::GTComparisonSourceKey source_key{
             .camera_uid = request.camera_uid,
-            .image_path = request.image_path};
+            .image_path = request.image_path,
+            .camera_view_index = request.camera_view_index};
         {
             std::lock_guard lock(gt_comparison_image_mutex_);
             request.owner = request.owner == kNoView ? activeViewId() : request.owner;
@@ -384,6 +537,7 @@ namespace lfs::vis {
             for (const auto& entry : gt_comparison_image_cache_) {
                 if (entry.image && entry.image->is_valid() &&
                     entry.camera_uid == source_key.camera_uid &&
+                    entry.camera_view_index == source_key.camera_view_index &&
                     entry.image_path == source_key.image_path &&
                     (!stale || stale->last_used < entry.last_used)) {
                     stale = &entry;
@@ -538,6 +692,8 @@ namespace lfs::vis {
         gt_comparison_cuda_undistorted_ = false;
         gt_comparison_loading_placeholder_.reset();
         gt_comparison_failed_placeholder_.reset();
+        std::lock_guard lut_lock(untrained_input_lut_mutex_);
+        untrained_input_lut_ = {};
     }
 
     std::shared_ptr<lfs::core::Tensor> RenderingManager::ensureCudaGTViewportImage(ViewRenderState& view,
@@ -730,7 +886,9 @@ namespace lfs::vis {
     RenderingManager::GTComparisonActualFrame
     RenderingManager::prepareGTActualFrame(ViewRenderState& view,
                                            const lfs::core::Camera& camera,
-                                           const glm::ivec2 physical_viewport) {
+                                           const glm::ivec2 physical_viewport,
+                                           const int camera_view_index,
+                                           const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut) {
         GTComparisonActualFrame frame;
         std::optional<detail::GTComparisonTileKey> attempted_tile_key;
         const auto fail_tile = [&](std::string error) {
@@ -751,7 +909,8 @@ namespace lfs::vis {
         const detail::GTComparisonSourceKey source_key{
             .camera_uid = camera.uid(),
             .image_path = camera.image_path(),
-            .calibration_revision = camera.calibration_revision()};
+            .calibration_revision = camera.calibration_revision(),
+            .camera_view_index = camera_view_index};
 
         if (view.gt_comparison_actual_size_state_.source_key != source_key) {
             const auto requested_at = view.gt_comparison_actual_size_state_.requested_at;
@@ -784,6 +943,7 @@ namespace lfs::vis {
                     const auto rank = [&source_key](const auto& entry) {
                         return entry.mode == GTComparisonMode::RGB &&
                                        entry.camera_uid == source_key.camera_uid &&
+                                       entry.camera_view_index == source_key.camera_view_index &&
                                        entry.image_path == source_key.image_path &&
                                        entry.image && entry.image->is_valid()
                                    ? 1
@@ -797,6 +957,7 @@ namespace lfs::vis {
             if (fallback != gt_comparison_image_cache_.end() &&
                 fallback->mode == GTComparisonMode::RGB &&
                 fallback->camera_uid == source_key.camera_uid &&
+                fallback->camera_view_index == source_key.camera_view_index &&
                 fallback->image_path == source_key.image_path && fallback->image &&
                 fallback->image->is_valid()) {
                 view.gt_comparison_actual_size_state_.fit_fallback = fallback->image;
@@ -805,6 +966,7 @@ namespace lfs::vis {
             gt_comparison_image_cache_.remove_if(
                 [&source_key](const GTComparisonImageCacheEntry& entry) {
                     return entry.camera_uid != source_key.camera_uid ||
+                           entry.camera_view_index != source_key.camera_view_index ||
                            entry.image_path != source_key.image_path;
                 });
             gt_comparison_image_cache_bytes_ = 0;
@@ -849,7 +1011,7 @@ namespace lfs::vis {
             const glm::ivec2 source_extent{
                 static_cast<int>(lookup.source->shape()[2]),
                 static_cast<int>(lookup.source->shape()[1])};
-            const bool distorted = camera.has_distortion();
+            const bool distorted = camera.has_distortion() || lfs::core::is_view(camera.undistort_params());
             std::optional<lfs::core::UndistortParams> scaled_undistort;
             glm::ivec2 full_extent = source_extent;
             if (distorted) {
@@ -896,7 +1058,8 @@ namespace lfs::vis {
                 .full_extent = full_extent,
                 .framebuffer_extent = physical_viewport,
                 .crop = crop,
-                .distorted = distorted};
+                .distorted = distorted,
+                .input_lut_hash = inputLutHash(input_lut)};
             attempted_tile_key = tile_key;
             const bool needs_tile =
                 !view.gt_comparison_actual_size_state_.tile_key ||
@@ -945,6 +1108,8 @@ namespace lfs::vis {
                                           crop.origin.x + crop.extent.x))
                                   .contiguous();
                 }
+                if (input_lut)
+                    visible = convertTileColors(visible, *input_lut);
                 view.gt_comparison_actual_size_state_.visible_tile =
                     std::make_shared<lfs::core::Tensor>(std::move(visible));
                 view.gt_comparison_actual_size_state_.tile_key = tile_key;
@@ -1160,7 +1325,18 @@ namespace lfs::vis {
                     std::get<GTComparisonPreviewRequest>(request);
                 try {
                     lfs::core::Tensor gt_tensor;
-                    if (gtComparisonUsesRGBReference(preview.mode)) {
+                    // The image loader corrects the lens ahead of the LUT, as for training.
+                    const bool converted_by_loader = preview.input_lut != nullptr;
+                    if (gtComparisonUsesRGBReference(preview.mode) && converted_by_loader) {
+                        gt_tensor = lfs::core::load_image_cached(
+                            {.path = preview.image_path,
+                             .resize_factor = -1,
+                             .max_width = preview.preview_max_dimension,
+                             .undistort = preview.undistort_requested ? &preview.undistort_params : nullptr,
+                             .output_uint8 = true,
+                             .skip_blob_cache = true,
+                             .input_lut = preview.input_lut});
+                    } else if (gtComparisonUsesRGBReference(preview.mode)) {
                         std::shared_ptr<lfs::core::Tensor> retained;
                         {
                             std::lock_guard lock(gt_comparison_image_mutex_);
@@ -1170,7 +1346,8 @@ namespace lfs::vis {
                                 gt_comparison_full_source_slot_->source_key == detail::GTComparisonSourceKey{
                                                                                    .camera_uid = preview.camera_uid,
                                                                                    .image_path = preview.image_path,
-                                                                                   .calibration_revision = preview.calibration_revision})
+                                                                                   .calibration_revision = preview.calibration_revision,
+                                                                                   .camera_view_index = preview.camera_view_index})
                                 retained = gt_comparison_full_source_slot_->cpu_source;
                         }
                         if (retained) {
@@ -1202,7 +1379,7 @@ namespace lfs::vis {
                             if (gt_layout != lfs::rendering::ImageLayout::Unknown) {
                                 const bool undistort_gt =
                                     gt_layout == lfs::rendering::ImageLayout::CHW &&
-                                    preview.undistort_requested;
+                                    preview.undistort_requested && !converted_by_loader;
                                 if (undistort_gt) {
                                     if (gt_tensor.device() != lfs::core::Device::GPU) {
                                         gt_tensor = gt_tensor.to(lfs::core::Device::GPU);
@@ -1210,10 +1387,11 @@ namespace lfs::vis {
                                     if (gt_tensor.dtype() == lfs::core::DataType::UInt8) {
                                         gt_tensor = gt_tensor.to(lfs::core::DataType::Float32) / 255.0f;
                                     }
-                                    const auto scaled = lfs::core::scale_undistort_params(
+                                    const auto scaled = lfs::core::prepare_undistort_params(
                                         preview.undistort_params,
                                         lfs::rendering::imageWidth(gt_tensor, gt_layout),
                                         lfs::rendering::imageHeight(gt_tensor, gt_layout),
+                                        1,
                                         preview.preview_max_dimension);
                                     gt_tensor = lfs::core::undistort_image(
                                         gt_tensor.clamp(0.0f, 1.0f).contiguous(), scaled,
@@ -1229,14 +1407,15 @@ namespace lfs::vis {
                         }
                     } else if (preview.camera) {
                         if (preview.mode == GTComparisonMode::Depth) {
-                            auto depth = preview.camera->load_and_get_depth(
+                            auto depth = preview.camera->read_depth_prior(
                                 -1, preview.preview_max_dimension);
                             if (depth.is_valid() && depth.ndim() == 2) {
                                 if (preview.undistort_requested) {
-                                    const auto scaled = lfs::core::scale_undistort_params(
+                                    const auto scaled = lfs::core::prepare_undistort_params(
                                         preview.undistort_params,
                                         static_cast<int>(depth.shape()[1]),
                                         static_cast<int>(depth.shape()[0]),
+                                        1,
                                         preview.preview_max_dimension);
                                     depth = lfs::core::undistort_depth_area(
                                         depth, scaled, nullptr);
@@ -1251,16 +1430,17 @@ namespace lfs::vis {
                                 }
                             }
                         } else {
-                            auto normal = preview.camera->load_and_get_normal(
+                            auto normal = preview.camera->read_normal_prior(
                                 -1, preview.preview_max_dimension, lfs::core::Camera::NormalPriorDecode{});
                             if (normal.is_valid() && normal.ndim() == 3) {
                                 const auto normal_layout = lfs::rendering::detectImageLayout(normal);
                                 if (preview.undistort_requested &&
                                     normal_layout != lfs::rendering::ImageLayout::Unknown) {
-                                    const auto scaled = lfs::core::scale_undistort_params(
+                                    const auto scaled = lfs::core::prepare_undistort_params(
                                         preview.undistort_params,
                                         lfs::rendering::imageWidth(normal, normal_layout),
                                         lfs::rendering::imageHeight(normal, normal_layout),
+                                        1,
                                         preview.preview_max_dimension);
                                     normal = lfs::core::undistort_normal_area(
                                         normal, scaled, nullptr);

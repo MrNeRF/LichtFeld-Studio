@@ -19,11 +19,11 @@
 namespace lfs::training::camera_pose {
 
     // Rotate the top three rows of a homogeneous pose or its gradient. The stored matrix maps draw to owner.
-    template <bool Transpose>
-    LFS_POSE_HD void rotate_rows(const float rotation[9], const float in[16], float out[16]) {
+    template <bool Transpose, class T = float>
+    LFS_POSE_HD void rotate_rows(const T rotation[9], const T in[16], T out[16]) {
         bool identity = true;
         for (int i = 0; i < 9; ++i)
-            identity = identity && rotation[i] == (i % 4 == 0 ? 1.0f : 0.0f);
+            identity = identity && rotation[i] == (i % 4 == 0 ? T(1) : T(0));
         for (int i = 0; i < 16; ++i)
             out[i] = in[i];
         if (identity)
@@ -60,6 +60,49 @@ namespace lfs::training::camera_pose {
         E[6] = B * x * z - A * y;
         E[7] = B * y * z + A * x;
         E[8] = T(1) + B * (z * z - th2);
+    }
+
+    // Rigidly derive a child draw's world-to-camera pose and optical center from owner pose (W | b, c_owner),
+    // fixed offset o (in owner camera frame), lens_to_owner R_lens, optional shared lens rotation rho
+    // (applied as exp(-[rho]x) on lens_slot==1), and face draw_to_lens F:
+    //   W_draw = F^T exp(-[rho]x) R_lens^T W
+    //   b_draw = F^T exp(-[rho]x) R_lens^T (b - o)
+    //   c_draw = c_owner + W^T o
+    template <class T = float>
+    LFS_POSE_HD void compose_rigid_draw(
+        const T owner_pose[16],
+        const T owner_center[3],
+        const T draw_to_lens[9],
+        const T lens_to_owner[9],
+        const T offset_in_owner[3],
+        const T* shared_rho,
+        const bool use_shared_rho,
+        T out_w2c[16],
+        T out_center[3]) {
+        T shifted[16];
+        for (int i = 0; i < 16; ++i)
+            shifted[i] = owner_pose[i];
+        shifted[3] -= offset_in_owner[0];
+        shifted[7] -= offset_in_owner[1];
+        shifted[11] -= offset_in_owner[2];
+
+        T lens0[16];
+        rotate_rows<true>(lens_to_owner, shifted, lens0);
+        if (use_shared_rho && shared_rho != nullptr) {
+            T S[9];
+            exp_so3(shared_rho, S); // S = exp([rho]x) -> S^T = exp(-[rho]x)
+            T lens_rot[16];
+            rotate_rows<true>(S, lens0, lens_rot);
+            rotate_rows<true>(draw_to_lens, lens_rot, out_w2c);
+        } else {
+            rotate_rows<true>(draw_to_lens, lens0, out_w2c);
+        }
+
+        for (int j = 0; j < 3; ++j) {
+            out_center[j] = owner_center[j] + owner_pose[j] * offset_in_owner[0] +
+                            owner_pose[4 + j] * offset_in_owner[1] +
+                            owner_pose[8 + j] * offset_in_owner[2];
+        }
     }
 
     template <class T>

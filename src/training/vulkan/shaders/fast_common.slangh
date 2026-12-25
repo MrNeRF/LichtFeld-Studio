@@ -2,18 +2,20 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
+#include "sh_basis.slangh"
+#include "read_only.slangh"
 struct FastPush {
     uint64_t means, scales, rotations, opacities, sh0, sh, view, camera;
     uint64_t background, backgroundImage, screenShare;
-    uint64_t projected, visibility, offsets, originalToWork, workToOriginal;
+    uint64_t projected, control, offsets, visibleWords, workToOriginal;
     uint64_t counts, keys, values, ranges, image, alpha, depth, normal, transmittance, last;
     uint64_t status;
     uint count, visible, width, height, gridWidth, gridHeight, activeBases, rest;
-    uint depthBits, mip, renderNormal, renderDepth, stage, instances;
+    uint deferred, mip, renderNormal, renderDepth, stage, instances;
     float fx, fy, cx, cy, clipLeft, clipRight, clipTop, clipBottom;
     uint64_t shBounds;
-    uint shFormat, padding;
-    uint64_t depthOrder, orderedCounts, contributors;
+    uint shFormat, maxGroups;
+    uint64_t depthOrder, orderedCounts, contributors, tileOrder;
 };
 void specializeFast(inout FastPush p, uint bits) {
     p.stage = bits & 15;
@@ -29,12 +31,75 @@ float3 shColor(FastPush p, uint row, uint basis) {
                   shReadCell(p.sh, p.shBounds, p.shFormat, p.rest, p.count, row, basis * 3 + 1),
                   shReadCell(p.sh, p.shBounds, p.shFormat, p.rest, p.count, row, basis * 3 + 2));
 }
+// Words of the control buffer. The sorts and the indirect dispatches read their counts from it as well.
+static const uint kControlLive = 0;     // pairs of the sort that runs next
+static const uint kControlStatus = 1;   // kStatus bits; not zero: the frame was cut off and draws the background only
+static const uint kControlWork = 2;     // whether any tile instance exists
+static const uint kControlEmit = 4, kControlSort = 8, kControlRanges = 12, kControlScan = 16, kControlRaster = 20;
+static const uint kControlInstances = 24; // required tile instances, two words
+static const uint kControlDigits = 28;
+static const uint kControlVisible = 32, kControlRequired = 33; // rows in this frame, rows it needs
+static const uint kStatusInstances = 1, kStatusRange = 2, kStatusVisible = 4;
+
+// One splat that reaches the screen. Rows are compact, in the order of the original splats.
 struct Projected {
     float mx, my, a, b, c, opacity, red, green, blue, depth, nx, ny, nz;
-    uint xmin, xmax, ymin, ymax, depthKey;
 };
+// Tiles that a splat may touch, or regions of 8x4 pixels; the upper ends are exclusive.
+struct TileBox {
+    uint xmin, xmax, ymin, ymax;
+};
+TileBox tilesOf(TileBox regions) {
+    TileBox box;
+    box.xmin = regions.xmin / 2;
+    box.xmax = (regions.xmax + 1) / 2;
+    box.ymin = regions.ymin / 4;
+    box.ymax = (regions.ymax + 3) / 4;
+    return box;
+}
+// The record is split so that every pass loads only what it needs, all in one buffer of p.visible rows:
+// 16 bytes of centre and region box, 32 bytes of conic, opacity, colour and depth, and 16 bytes of normal if rendered.
+uint64_t attributeRow(FastPush p, uint work) { return p.projected + (uint64_t(p.visible) + uint64_t(work) * 2) * 16; }
+uint64_t normalRow(FastPush p, uint work) { return p.projected + (uint64_t(p.visible) * 3 + work) * 16; }
+float4 centreRecord(FastPush p, uint work) { return readOnly<float4>(p.projected + uint64_t(work) * 16); }
 Projected projectedAt(FastPush p, uint work) {
-    return elementAt<Projected>(p.projected, work)[0];
+    Projected o = (Projected)0;
+    float2 mean = centreRecord(p, work).xy;
+    float4 shape = readOnly<float4>(attributeRow(p, work)), colour = readOnly<float4>(attributeRow(p, work) + 16);
+    o.mx = mean.x;
+    o.my = mean.y;
+    o.a = shape.x;
+    o.b = shape.y;
+    o.c = shape.z;
+    o.opacity = shape.w;
+    o.red = colour.x;
+    o.green = colour.y;
+    o.blue = colour.z;
+    o.depth = colour.w;
+    if (p.renderNormal != 0) {
+        float3 normal = readOnly<float4>(normalRow(p, work)).xyz;
+        o.nx = normal.x;
+        o.ny = normal.y;
+        o.nz = normal.z;
+    }
+    return o;
+}
+TileBox unpackBox(uint2 packed) {
+    TileBox box;
+    box.xmin = packed.x & 0xffff;
+    box.xmax = packed.x >> 16;
+    box.ymin = packed.y & 0xffff;
+    box.ymax = packed.y >> 16;
+    return box;
+}
+TileBox regionBoxAt(FastPush p, uint work) { return unpackBox(asuint(centreRecord(p, work).zw)); }
+void storeProjected(FastPush p, uint work, Projected o, TileBox box) {
+    elementAt<uint4>(p.projected, work)[0] = uint4(asuint(o.mx), asuint(o.my), box.xmin | (box.xmax << 16), box.ymin | (box.ymax << 16));
+    Ptr<float4, Access.ReadWrite> attributes = (Ptr<float4, Access.ReadWrite>)attributeRow(p, work);
+    attributes[0] = float4(o.a, o.b, o.c, o.opacity);
+    attributes[1] = float4(o.red, o.green, o.blue, o.depth);
+    if (p.renderNormal != 0)
+        ((Ptr<float4, Access.ReadWrite>)normalRow(p, work))[0] = float4(o.nx, o.ny, o.nz, 0);
 }
 // Closed pixel-center rectangle test, conservative at the contribution boundary.
 bool overlapsSubtile(Projected o, float2 origin) {
@@ -75,10 +140,10 @@ Projected broadcastProjected(Projected o, uint lane, bool depth, bool normal) {
     }
     return result;
 }
-float loadFloat(uint64_t a, uint i) { return elementAt<float>(a, i)[0]; }
+float loadFloat(uint64_t a, uint64_t i) { return elementAt<float>(a, i)[0]; }
 float3 load3(uint64_t a, uint i) { return loadFloat3(a, i); }
 float4 load4(uint64_t a, uint i) { return elementAt<float4>(a, i)[0]; }
-void storeFloat(uint64_t a, uint i, float v) { elementAt<float>(a, i)[0] = v; }
+void storeFloat(uint64_t a, uint64_t i, float v) { elementAt<float>(a, i)[0] = v; }
 void store3(uint64_t a, uint i, float3 v) {
     Ptr<float, Access.ReadWrite> o = rowAt<float>(a, i, 3);
     o[0] = v.x;
@@ -87,46 +152,44 @@ void store3(uint64_t a, uint i, float3 v) {
 }
 uint loadUint(uint64_t a, uint i) { return ((Ptr<uint, Access.Read>)a)[i]; }
 void storeUint(uint64_t a, uint i, uint v) { ((Ptr<uint, Access.ReadWrite>)a)[i] = v; }
-uint instanceTile(FastPush p, uint i) {
-    return p.depthOrder != 0 ? loadUint(p.keys, i) : uint(((Ptr<uint64_t, Access.Read>)p.keys)[i] >> 32);
+uint loadControl(FastPush p, uint word) { return loadUint(p.control, word); }
+// Every 32 rows share a mask of the visible ones and the number of visible rows before them.
+static const uint kInvisible = 0xffffffffu;
+uint workOf(FastPush p, uint row) {
+    uint2 word = elementAt<uint2>(p.visibleWords, row / 32)[0];
+    uint bit = 1u << (row % 32);
+    return (word.x & bit) != 0 ? word.y + countbits(word.x & (bit - 1)) : kInvisible;
 }
+// A deferred frame that was cut off or shows nothing must leave no trace; the caller replays or skips the step.
+bool frameDropped(FastPush p) {
+    return p.deferred != 0 && (loadControl(p, kControlStatus) != 0 || loadControl(p, kControlWork) == 0);
+}
+// Splats sorted by depth beforehand leave the tile alone as the key of an instance, in 16 bits if it fits.
+bool shortTileKeys(FastPush p) { return p.gridWidth * p.gridHeight <= 65536; }
+uint instanceTile(FastPush p, uint i) {
+    if (p.depthOrder == 0)
+        return uint(((Ptr<uint64_t, Access.Read>)p.keys)[i] >> 32);
+    return shortTileKeys(p) ? uint(elementAt<uint16_t>(p.keys, i)[0]) : loadUint(p.keys, i);
+}
+// The raster passes start with the tiles that have the most instances, so that none of those runs on alone at the end.
+uint tileInOrder(FastPush p, uint position) { return p.tileOrder != 0 ? readOnlyUint(p.tileOrder, position) : position; }
 // Bit test, immune to fast-math NaN folding.
 bool finiteValue(float x) { return (asuint(x) & 0x7fffffffu) < 0x7f800000u; }
-float minNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a
-                                                                   : min(a, b); }
-float maxNumber(float a, float b) { return isnan(a) ? b : isnan(b) ? a
-                                                                   : max(a, b); }
+// The other value if one is NaN. A single instruction, where isnan() takes four.
+float minNumber(float a, float b) {
+    return spirv_asm { result:$$float = OpExtInst glsl450 NMin $a $b; };
+}
+float maxNumber(float a, float b) {
+    return spirv_asm { result:$$float = OpExtInst glsl450 NMax $a $b; };
+}
 float clampGradient(float g) { return minNumber(maxNumber(g, -1e4f), 1e4f); }
 float3 clampGradient3(float3 g) { return float3(clampGradient(g.x), clampGradient(g.y), clampGradient(g.z)); }
-float3 direction(float3 v) {
-    float q = fma(v.z, v.z, fma(v.y, v.y, v.x * v.x));
-    return q < 1e-12f ? float3(0, 0, 1) : v * rsqrt(q);
-}
 float3x3 rotation(float4 q) {
     float k = 2 / max(dot(q, q), 1e-8f);
     float xx = q.y * q.y * k, yy = q.z * q.z * k, zz = q.w * q.w * k;
     float xy = q.y * q.z * k, xz = q.y * q.w * k, yz = q.z * q.w * k;
     float wx = q.x * q.y * k, wy = q.x * q.z * k, wz = q.x * q.w * k;
     return float3x3(1 - (yy + zz), xy - wz, wy + xz, wz + xy, 1 - (xx + zz), yz - wx, xz - wy, wx + yz, 1 - (xx + yy));
-}
-void shBasis(float3 v, out float basis[16]) {
-    float x = v.x, y = v.y, z = v.z, xx = x * x, yy = y * y, zz = z * z;
-    basis[0] = 0.28209479177387814f;
-    basis[1] = -0.48860251190291987f * y;
-    basis[2] = 0.48860251190291987f * z;
-    basis[3] = -0.48860251190291987f * x;
-    basis[4] = 1.0925484305920792f * x * y;
-    basis[5] = -1.0925484305920792f * y * z;
-    basis[6] = fma(0.94617469575755997f, zz, -0.31539156525251999f);
-    basis[7] = -1.0925484305920792f * x * z;
-    basis[8] = fma(0.54627421529603959f, xx, -(0.54627421529603959f * yy));
-    basis[9] = 0.59004358992664352f * y * fma(-3.0f, xx, yy);
-    basis[10] = 2.8906114426405538f * x * y * z;
-    basis[11] = 0.45704579946446572f * y * fma(-5.0f, zz, 1.0f);
-    basis[12] = 0.3731763325901154f * z * fma(5.0f, zz, -3.0f);
-    basis[13] = 0.45704579946446572f * x * fma(-5.0f, zz, 1.0f);
-    basis[14] = 1.4453057213202769f * z * (xx - yy);
-    basis[15] = 0.59004358992664352f * x * fma(3.0f, yy, -xx);
 }
 float2 ellipseRange(float3 conic, float radius, float y0, float y1) {
     float a = conic.x, b = conic.y, c = conic.z;
@@ -137,13 +200,13 @@ float2 ellipseRange(float3 conic, float radius, float y0, float y1) {
     return float2((bv0 - sqrt(max(bv0 * bv0 - a * (c * v0 * v0 - radius), 0.0f))) / a,
                   (bv1 + sqrt(max(bv1 * bv1 - a * (c * v1 * v1 - radius), 0.0f))) / a);
 }
-uint2 tileSpan(Projected p, bool alongX, uint scan) {
+uint2 tileSpan(Projected p, TileBox box, bool alongX, uint scan) {
     float2 mean = float2(p.mx, p.my) - 0.5f;
     float3 conic = alongX ? float3(p.a, p.b, p.c) : float3(p.c, p.b, p.a);
     float start = float(scan * 16) - (alongX ? mean.y : mean.x);
     float2 b = ellipseRange(conic, 2 * log(p.opacity * 255), start, start + 16);
     float cross = alongX ? mean.x : mean.y;
-    uint lo = alongX ? p.xmin : p.ymin, hi = alongX ? p.xmax : p.ymax;
+    uint lo = alongX ? box.xmin : box.ymin, hi = alongX ? box.xmax : box.ymax;
     return uint2(clamp(int(floor((b.x + cross) / 16)), int(lo), int(hi)),
                  clamp(int(floor((b.y + cross) / 16)) + 1, int(lo), int(hi)));
 }
@@ -160,37 +223,14 @@ float3 background(FastPush p, uint pixel) {
                                                                                                                                                                                           : float3(0);
 }
 
-// Set on every Fast pipeline when wave32 can be required (dispatch.cpp). The
-// blend then runs as four 32-lane subgroups, each owning an 8x8 quadrant of a
-// 16x16 tile with two vertically adjacent pixels per lane; without it all
-// stages keep the subgroup-size independent layout.
+// Set on every Fast pipeline when wave32 can be required (dispatch.cpp). The blend and its backward then run as eight
+// 32-lane subgroups per 16x16 tile, one pixel per lane, in fast_blend.slang and fast_walk.slang; without it all stages
+// keep the subgroup-size independent layout.
 static const uint kFastQuadrants = 1u << 25;
-uint quadrantRank(uint thread, uint row) {
-    uint warp = thread / 32, lane = thread % 32;
-    return ((warp / 2) * 8 + 2 * (lane / 8) + row) * 16 + (warp % 2) * 8 + lane % 8;
-}
-uint quadrantPixel(FastPush p, uint tile, uint rank) {
-    uint x = (tile % p.gridWidth) * 16 + rank % 16;
-    uint y = (tile / p.gridWidth) * 16 + rank / 16;
-    return x < p.width && y < p.height ? y * p.width + x : 0xffffffffu;
-}
-// Rows are evaluated in base 2, exp(-q) = exp2(-log2(e) q), through these two
-// functions only, so the forward and backward blends accept the same splats.
-// Terms that depend on the pixel column are shared by both rows of a lane.
-struct AlphaColumn {
-    float constant, slope, c, opacity;
-};
-AlphaColumn alphaColumn(Projected o, float dx) {
-    AlphaColumn v;
-    v.constant = ((-0.7213475204444817f * o.a) * dx) * dx;
-    v.slope = (-1.4426950408889634f * o.b) * dx;
-    v.c = -0.7213475204444817f * o.c;
-    v.opacity = o.opacity;
-    return v;
-}
-float columnAlpha(AlphaColumn v, float dy) {
-    return v.opacity * exp2(fma(fma(v.c, dy, v.slope), dy, v.constant));
-}
+// These two evaluate a splat in base 2, exp(-q) = exp2(-log2(e) q). Both blends use them and take the row from the upper
+// one of its pair, so they accept the same splats.
+float3 scaledConic(float3 conic) { return float3(-0.7213475204444817f, -1.4426950408889634f, -0.7213475204444817f) * conic; }
+float splatExponent(float3 scaled, float dx, float dy) { return fma(fma(scaled.z, dy, scaled.y * dx), dy, (scaled.x * dx) * dx); }
 // Shared staging is private to a subgroup; make its writes visible before reuse.
 void subgroupBarrier() {
     spirv_asm {

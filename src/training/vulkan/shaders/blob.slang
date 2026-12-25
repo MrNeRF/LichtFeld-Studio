@@ -16,10 +16,7 @@ struct SweepView {
     float density[2], z_min, z_max;
 };
 
-struct Push {
-    uint64_t parameters;
-};
-[[vk::push_constant]] Push push;
+[[vk::binding(0, 0)]] ConstantBuffer<Params, Std430DataLayout> parameters;
 float bs_read(uint64_t a, int i) { return ((Ptr<float, Access.Read>)a)[i]; }
 uint bs_byte(uint64_t a, int i) { return uint(((Ptr<uint8_t, Access.Read>)a)[i]); }
 uint bs_uint(uint64_t a, uint64_t i) { return ((Ptr<uint, Access.Read>)a)[i]; }
@@ -35,15 +32,14 @@ uint bs_add(uint64_t a, int i, uint v) {
 SweepView bs_view(uint64_t a, int i) { return ((Ptr<SweepView, Access.Read>)a)[i]; }
 groupshared float score[1024], visible[1024], smoothed[1024];
 int bs_reflect(int i, int n) {
-    i %= 2 * n;
-    if (i < 0)
-        i += 2 * n;
+    // Mirrored before the remainder, which Vulkan leaves undefined for negative operands.
+    i = (i < 0 ? -1 - i : i) % (2 * n);
     return i < n ? i : 2 * n - 1 - i;
 }
 
 [numthreads(256, 1, 1)] void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     uint group = gid.x;
-    Params p = ((Ptr<Params, Access.Read>)push.parameters)[0];
+    Params p = parameters;
     uint i = group * 256u + lane;
     int n = p.width * p.height;
     if (operation == 0) {

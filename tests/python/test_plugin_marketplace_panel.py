@@ -1244,6 +1244,21 @@ def test_panel_layout_buttons_save_preferences_and_follow_external_changes(plugi
     assert writes == ["card", "list"]
 
 
+@pytest.mark.parametrize("label,expected", [("SpaceMouse", "SpaceMouse"), ("", "spacemouse")])
+def test_local_card_display_name_preserves_plugin_id(plugin_marketplace_module, tmp_path, label, expected):
+    module, _ = plugin_marketplace_module
+    panel = module.PluginMarketplacePanel()
+    panel._discover_cache = [SimpleNamespace(name="spacemouse", display_name=label, description="Device")]
+    entry = module.MarketplacePluginEntry(
+        source_url=str(tmp_path / "spacemouse"), github_url="", owner="", repo="spacemouse",
+        name="spacemouse", description="Device",
+    )
+    mgr = SimpleNamespace(get_state=lambda _: module.PluginState.ACTIVE, is_restart_required=lambda _: False)
+    record = panel._build_card_record(entry, "local", mgr, {"spacemouse": "spacemouse"}, {}, {"spacemouse"})
+    assert record["name"] == expected
+    assert record["plugin_name"] == "spacemouse"
+
+
 def test_build_card_record_uses_status_restart_required_translation(plugin_marketplace_module):
     module, state = plugin_marketplace_module
     panel = module.PluginMarketplacePanel()

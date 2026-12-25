@@ -26,6 +26,7 @@ namespace lfs::mcp {
         bool expose_network = false;
         int port = 45677;
         bool request_logging = false;
+        bool allow_port_fallback = false;
     };
 
     enum class McpHttpPhase : std::uint8_t {

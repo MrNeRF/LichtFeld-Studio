@@ -168,10 +168,10 @@ TEST_F(MaskedSSIMMetricTest, AllSupportedMapsMatchUnmaskedMaps) {
             const auto mask = Tensor::ones({H, W}, Device::GPU).to(mask_type);
             const auto actual = ops->masked_metric_map(pred, target, mask).to(Device::CPU).contiguous();
             ASSERT_EQ(actual.shape(), reference.shape());
+            // The Vulkan compiler rounds the two shaders differently in the last bits.
+            const float tolerance = lfs::core::default_gpu_backend() == lfs::core::GpuBackend::CUDA ? 0.0f : 2.0e-6f;
             for (size_t i = 0; i < actual.numel(); ++i)
-                ASSERT_EQ(std::bit_cast<uint32_t>(actual.ptr<float>()[i]),
-                          std::bit_cast<uint32_t>(reference.ptr<float>()[i]))
-                    << "element=" << i;
+                ASSERT_NEAR(actual.ptr<float>()[i], reference.ptr<float>()[i], tolerance) << "element=" << i;
         }
     }
 }

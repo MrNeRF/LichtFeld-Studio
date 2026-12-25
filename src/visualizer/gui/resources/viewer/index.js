@@ -78228,12 +78228,16 @@ bool initCornerCov(SplatSource source, SplatCenter center, out SplatCorner corne
 	mat3 cov = transpose(T) * Vrk * T;
 	#if GSPLAT_AA
 		float detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
-		float detBlur = (cov[0][0] + 0.3) * (cov[1][1] + 0.3) - cov[0][1] * cov[0][1];
+		float detBlur = (cov[0][0] + 0.1) * (cov[1][1] + 0.1) - cov[0][1] * cov[0][1];
 		corner.aaFactor = sqrt(max(detOrig / detBlur, 0.0));
+		float diagonal1 = cov[0][0] + 0.1;
+		float offDiagonal = cov[0][1];
+		float diagonal2 = cov[1][1] + 0.1;
+	#else
+		float diagonal1 = cov[0][0] + 0.3;
+		float offDiagonal = cov[0][1];
+		float diagonal2 = cov[1][1] + 0.3;
 	#endif
-	float diagonal1 = cov[0][0] + 0.3;
-	float offDiagonal = cov[0][1];
-	float diagonal2 = cov[1][1] + 0.3;
 	float mid = 0.5 * (diagonal1 + diagonal2);
 	float radius = length(vec2((diagonal1 - diagonal2) / 2.0, offDiagonal));
 	float lambda1 = mid + radius;
@@ -78471,7 +78475,9 @@ void main(void) {
 		clr.a *= corner.aaFactor;
 	#endif
 	#if SH_BANDS > 0
-		vec3 dir = normalize(center.view * mat3(center.modelView));
+		// Orthographic rays are parallel: every splat is seen along the view axis.
+		vec3 viewDir = camera_params.w == 1.0 ? vec3(0.0, 0.0, -1.0) : center.view;
+		vec3 dir = normalize(viewDir * mat3(center.modelView));
 		vec3 sh[SH_COEFFS];
 		float scale;
 		readSHData(source, sh, scale);
@@ -78963,12 +78969,16 @@ fn initCornerCov(source: ptr<function, SplatSource>, center: ptr<function, Splat
 	let cov = transpose(T) * Vrk * T;
 	#if GSPLAT_AA
 		let detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0];
-		let detBlur = (cov[0][0] + 0.3) * (cov[1][1] + 0.3) - cov[0][1] * cov[1][0];
-		corner.aaFactor = sqrt(detOrig / detBlur);
+		let detBlur = (cov[0][0] + 0.1) * (cov[1][1] + 0.1) - cov[0][1] * cov[1][0];
+		corner.aaFactor = sqrt(max(detOrig / detBlur, 0.0));
+		let diagonal1 = cov[0][0] + 0.1;
+		let offDiagonal = cov[0][1];
+		let diagonal2 = cov[1][1] + 0.1;
+	#else
+		let diagonal1 = cov[0][0] + 0.3;
+		let offDiagonal = cov[0][1];
+		let diagonal2 = cov[1][1] + 0.3;
 	#endif
-	let diagonal1 = cov[0][0] + 0.3;
-	let offDiagonal = cov[0][1];
-	let diagonal2 = cov[1][1] + 0.3;
 	let mid = 0.5 * (diagonal1 + diagonal2);
 	let radius = length(vec2f((diagonal1 - diagonal2) / 2.0, offDiagonal));
 	let lambda1 = mid + radius;
@@ -79267,7 +79277,9 @@ fn vertexMain(input: VertexInput) -> VertexOutput {
 	#endif
 	#if SH_BANDS > 0
 		let modelView3x3 = mat3x3f(center.modelView[0].xyz, center.modelView[1].xyz, center.modelView[2].xyz);
-		let dir = normalize(center.view * modelView3x3);
+		// Orthographic rays are parallel: every splat is seen along the view axis.
+		let viewDir = select(center.view, vec3f(0.0, 0.0, -1.0), uniform.camera_params.w == 1.0);
+		let dir = normalize(viewDir * modelView3x3);
 		var sh: array<vec3f, SH_COEFFS>;
 		var scale: f32;
 		readSHData(&source, &sh, &scale);
@@ -99875,6 +99887,7 @@ const initUI = (global) => {
         'hqCheck', 'hqOption', 'lqCheck', 'lqOption',
         'reset', 'frame',
         'fovSlider', 'fovValue', 'fovReset',
+        'rotateSlider', 'rotateValue', 'zoomSlider', 'zoomValue', 'moveSlider', 'moveValue', 'sensReset',
         'loadingText', 'loadingBar',
         'joystickBase', 'joystick',
         'tooltip'
@@ -100574,6 +100587,40 @@ const initUI = (global) => {
     });
     events.on('fov:changed', updateFovSlider);
     updateFovSlider();
+    // navigation sensitivity sliders (issue #4265)
+    const sensControls = [
+        ['rotsens', dom.rotateSlider, dom.rotateValue],
+        ['zoomsens', dom.zoomSlider, dom.zoomValue],
+        ['movesens', dom.moveSlider, dom.moveValue]
+    ];
+    let resettingSens = false;
+    for (const [name, slider, label] of sensControls) {
+        const updateSens = () => {
+            slider.value = state[name];
+            label.textContent = `${Math.round(state[name] * 100)}%`;
+        };
+        slider.addEventListener('input', () => {
+            state[name] = parseFloat(slider.value);
+        });
+        events.on(`${name}:changed`, (value) => {
+            updateSens();
+            // do not persist the programmatic reset back into storage
+            if (!resettingSens) {
+                saveControlPref(name, value);
+            }
+        });
+        updateSens();
+    }
+    dom.sensReset.addEventListener('click', () => {
+        // clear the saved prefs and return to the export defaults (URL
+        // parameter or 1), like Reset FOV does for defaultFov
+        clearControlPrefs();
+        resettingSens = true;
+        for (const [name] of sensControls) {
+            state[name] = state.sensDefaults[name];
+        }
+        resettingSens = false;
+    });
     // update UI based on touch joystick updates
     events.on('touchJoystickUpdate', (base, stick) => {
         if (base === null) {
@@ -100607,6 +100654,10 @@ const initUI = (global) => {
     tooltip.register(dom.frame, 'Frame Scene', 'bottom');
     tooltip.register(dom.fovSlider, 'Camera Field of View', 'top');
     tooltip.register(dom.fovReset, 'Reset FOV', 'bottom');
+    tooltip.register(dom.rotateSlider, 'Orbit / Look Sensitivity', 'top');
+    tooltip.register(dom.zoomSlider, 'Zoom Sensitivity', 'top');
+    tooltip.register(dom.moveSlider, 'Fly Move Speed', 'top');
+    tooltip.register(dom.sensReset, 'Reset Navigation Sensitivity', 'bottom');
     tooltip.register(dom.settings, 'Settings', 'top');
     tooltip.register(dom.screenshot, 'Export View as JPG', 'top');
     tooltip.register(dom.info, 'Help', 'top');
@@ -101898,6 +101949,10 @@ class InputController {
         const { leftStick, rightStick } = this._gamepadInput.read();
         const { events, state } = this.global;
         const { camera } = this.global.camera;
+        // navigation sensitivity multipliers (issue #4265)
+        const rotateScale = state.rotsens;
+        const zoomScale = state.zoomsens;
+        const moveScale = state.movesens;
         // update state
         this._state.axis.add(tmpV1.set((key[keyCode.D] - key[keyCode.A]) + (key[keyCode.RIGHT] - key[keyCode.LEFT]), (key[keyCode.E] - key[keyCode.Q]), (key[keyCode.W] - key[keyCode.S]) + (key[keyCode.UP] - key[keyCode.DOWN])));
         this._state.touches += count[0];
@@ -101918,43 +101973,43 @@ class InputController {
         // desktop move
         const v = tmpV1.set(0, 0, 0);
         const keyMove = this._state.axis.clone().normalize();
-        v.add(keyMove.mulScalar(fly * this.moveSpeed * (this._state.shift ? 4 : this._state.ctrl ? 0.25 : 1) * dt));
+        v.add(keyMove.mulScalar(fly * this.moveSpeed * moveScale * (this._state.shift ? 4 : this._state.ctrl ? 0.25 : 1) * dt));
         const panMove = screenToWorld(camera, mouse[0], mouse[1], distance);
         v.add(panMove.mulScalar(pan));
         const wheelMove = new Vec3(0, 0, -wheel[0]);
-        v.add(wheelMove.mulScalar(this.wheelSpeed * dt));
+        v.add(wheelMove.mulScalar(this.wheelSpeed * zoomScale * dt));
         // FIXME: need to flip z axis for orbit camera
         deltas.move.append([v.x, v.y, orbit ? -v.z : v.z]);
         // desktop rotate
         v.set(0, 0, 0);
         mouseRotate.set(mouse[0], mouse[1], 0);
-        v.add(mouseRotate.mulScalar((1 - pan) * this.orbitSpeed * orbitFactor * dt));
+        v.add(mouseRotate.mulScalar((1 - pan) * this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // mobile move
         v.set(0, 0, 0);
         const orbitMove = screenToWorld(camera, touch[0], touch[1], distance);
         v.add(orbitMove.mulScalar(orbit * pan));
         flyMove.set(leftInput[0], 0, -leftInput[1]);
-        v.add(flyMove.mulScalar(fly * this.moveSpeed * dt));
+        v.add(flyMove.mulScalar(fly * this.moveSpeed * moveScale * dt));
         pinchMove.set(0, 0, pinch[0]);
-        v.add(pinchMove.mulScalar(orbit * double * this.pinchSpeed * dt));
+        v.add(pinchMove.mulScalar(orbit * double * this.pinchSpeed * zoomScale * dt));
         deltas.move.append([v.x, v.y, v.z]);
         // mobile rotate
         v.set(0, 0, 0);
         orbitRotate.set(touch[0], touch[1], 0);
-        v.add(orbitRotate.mulScalar(orbit * (1 - pan) * this.orbitSpeed * dt));
+        v.add(orbitRotate.mulScalar(orbit * (1 - pan) * this.orbitSpeed * rotateScale * dt));
         flyRotate.set(rightInput[0], rightInput[1], 0);
-        v.add(flyRotate.mulScalar(fly * this.orbitSpeed * orbitFactor * dt));
+        v.add(flyRotate.mulScalar(fly * this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // gamepad move
         v.set(0, 0, 0);
         stickMove.set(leftStick[0], 0, -leftStick[1]);
-        v.add(stickMove.mulScalar(this.moveSpeed * dt));
+        v.add(stickMove.mulScalar(this.moveSpeed * moveScale * dt));
         deltas.move.append([v.x, v.y, v.z]);
         // gamepad rotate
         v.set(0, 0, 0);
         stickRotate.set(rightStick[0], rightStick[1], 0);
-        v.add(stickRotate.mulScalar(this.orbitSpeed * orbitFactor * dt));
+        v.add(stickRotate.mulScalar(this.orbitSpeed * orbitFactor * rotateScale * dt));
         deltas.rotate.append([v.x, v.y, v.z]);
         // update touch joystick UI
         if (state.cameraMode === 'fly') {
@@ -102938,6 +102993,51 @@ const loadSkybox = (app, url) => {
         app.assets.load(asset);
     });
 };
+// Navigation sensitivity prefs (issue #4265): orbit/look, zoom and fly-move
+// speed multipliers. Defaults to 1 (current behavior). Precedence: explicit
+// URL parameters (rotsens/zoomsens/movesens, e.g. ?zoomsens=0.5) win over
+// values persisted in localStorage, so an export with baked parameters keeps
+// working even though file:// exports all share one localStorage bucket.
+const controlPrefsKey = 'lichtfeld-viewer-control-prefs';
+const isPlainObject = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
+const loadControlPrefs = () => {
+    try {
+        const prefs = JSON.parse(localStorage.getItem(controlPrefsKey));
+        return isPlainObject(prefs) ? prefs : {};
+    } catch (err) {
+        return {};
+    }
+};
+const saveControlPref = (name, value) => {
+    try {
+        const prefs = loadControlPrefs();
+        prefs[name] = value;
+        localStorage.setItem(controlPrefsKey, JSON.stringify(prefs));
+    } catch (err) {
+        // storage unavailable (private mode, sandboxed iframe), ignore
+    }
+};
+const clearControlPrefs = () => {
+    try {
+        localStorage.removeItem(controlPrefsKey);
+    } catch (err) {
+        // storage unavailable, nothing to clear
+    }
+};
+const clampSensitivity = (value) => math.clamp(value, 0.1, 3);
+const getSensitivityDefault = (urlValue) => {
+    return Number.isFinite(urlValue) ? clampSensitivity(urlValue) : 1;
+};
+const getSensitivity = (name, urlValue) => {
+    if (Number.isFinite(urlValue)) {
+        return clampSensitivity(urlValue);
+    }
+    const prefs = loadControlPrefs();
+    if (Number.isFinite(prefs[name])) {
+        return clampSensitivity(prefs[name]);
+    }
+    return 1;
+};
 const main = (app, camera, settingsJson, config) => {
     const events = new EventHandler();
     const settings = importSettings(settingsJson);
@@ -102957,7 +103057,17 @@ const main = (app, camera, settingsJson, config) => {
         isFullscreen: false,
         controlsHidden: false,
         fov: initialFov,
-        defaultFov: initialFov
+        defaultFov: initialFov,
+        rotsens: getSensitivity('rotsens', config.rotsens),
+        zoomsens: getSensitivity('zoomsens', config.zoomsens),
+        movesens: getSensitivity('movesens', config.movesens),
+        // reset target for the sensitivity sliders (like defaultFov):
+        // the URL parameter when present, otherwise 1
+        sensDefaults: {
+            rotsens: getSensitivityDefault(config.rotsens),
+            zoomsens: getSensitivityDefault(config.zoomsens),
+            movesens: getSensitivityDefault(config.movesens)
+        }
     });
     const global = {
         app,

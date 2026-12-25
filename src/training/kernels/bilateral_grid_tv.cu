@@ -27,7 +27,7 @@ namespace lfs::training::kernels {
     __global__ void bilateral_grid_tv_forward_stage1_kernel(
         const float* __restrict__ grids, // [N,C,L,H,W]
         float* __restrict__ partial_sums,
-        int N, int C, int L, int H, int W, int norm_n) {
+        int N, int C, int L, int H, int W, int norm_n, bool periodic) {
 
         int tid = blockIdx.x * blockDim.x + threadIdx.x;
         int stride = gridDim.x * blockDim.x;
@@ -55,10 +55,10 @@ namespace lfs::training::kernels {
                 float val = load_cs(&grids[cell_idx]);
 
                 // X-direction
-                if (wi > 0) {
-                    float val0 = load_cs(&grids[cell_idx - 1]);
+                if (wi > 0 || periodic) {
+                    float val0 = load_cs(&grids[cell_idx + (wi ? -1 : W - 1)]);
                     float diff = val - val0;
-                    local_sum += diff * diff / (L * H * (W - 1));
+                    local_sum += diff * diff / (L * H * (periodic ? W : W - 1));
                 }
 
                 // Y-direction
@@ -124,7 +124,7 @@ namespace lfs::training::kernels {
         const float* __restrict__ grids, // [N,C,L,H,W]
         const float grad_output,         // scalar gradient dL/d(tv_loss)
         float* __restrict__ grad_grids,  // [N,C,L,H,W]
-        int N, int C, int L, int H, int W, int norm_n) {
+        int N, int C, int L, int H, int W, int norm_n, bool periodic) {
 
         int wi = blockIdx.x * blockDim.x + threadIdx.x;
         int hi = blockIdx.y * blockDim.y + threadIdx.y;
@@ -137,7 +137,7 @@ namespace lfs::training::kernels {
         int ni = idx;
 
         float s = 2.0f * grad_output / static_cast<float>(C * norm_n);
-        float sx = s / (float)(L * H * (W - 1));
+        float sx = s / (float)(L * H * (periodic ? W : W - 1));
         float sy = s / (float)(L * (H - 1) * W);
         float sz = s / (float)((L - 1) * H * W);
 
@@ -148,12 +148,12 @@ namespace lfs::training::kernels {
             // Use read-only cache for grid (shared across threads)
             float val = load_ro(&grids[cell_idx]);
 
-            if (wi > 0) {
-                float val0 = load_ro(&grids[cell_idx - 1]);
+            if (wi > 0 || periodic) {
+                float val0 = load_ro(&grids[cell_idx + (wi ? -1 : W - 1)]);
                 half_grad += (val - val0) * sx;
             }
-            if (wi < W - 1) {
-                float val0 = load_ro(&grids[cell_idx + 1]);
+            if (wi < W - 1 || periodic) {
+                float val0 = load_ro(&grids[cell_idx + (wi + 1 < W ? 1 : 1 - W)]);
                 half_grad += (val - val0) * sx;
             }
             if (hi > 0) {
@@ -177,12 +177,53 @@ namespace lfs::training::kernels {
         }
     }
 
+    // Single-block fast path for N=1 small grids (e.g. 16x16x8 = 2048 cells): 1 launch instead of memset+stage1+stage2.
+    __global__ void bilateral_grid_tv_forward_single_block_kernel(
+        const float* __restrict__ grids,
+        float* __restrict__ tv_loss,
+        int C, int L, int H, int W, int norm_n, bool periodic) {
+        const int total = L * H * W;
+        const float inv_x = 1.0f / static_cast<float>(L * H * (periodic ? W : W - 1));
+        const float inv_y = 1.0f / static_cast<float>(L * (H - 1) * W);
+        const float inv_z = 1.0f / static_cast<float>((L - 1) * H * W);
+        float local_sum = 0.0f;
+
+        for (int idx = static_cast<int>(threadIdx.x); idx < total; idx += static_cast<int>(blockDim.x)) {
+            int tmp = idx;
+            const int wi = tmp % W;
+            tmp /= W;
+            const int hi = tmp % H;
+            const int li = tmp / H;
+            for (int ci = 0; ci < C; ++ci) {
+                const int cell_idx = ci * total + idx;
+                const float val = load_cs(&grids[cell_idx]);
+                if (wi > 0 || periodic) {
+                    const float diff = val - load_cs(&grids[cell_idx + (wi ? -1 : W - 1)]);
+                    local_sum += diff * diff * inv_x;
+                }
+                if (hi > 0) {
+                    const float diff = val - load_cs(&grids[cell_idx - W]);
+                    local_sum += diff * diff * inv_y;
+                }
+                if (li > 0) {
+                    const float diff = val - load_cs(&grids[cell_idx - W * H]);
+                    local_sum += diff * diff * inv_z;
+                }
+            }
+        }
+        local_sum /= static_cast<float>(C * norm_n);
+        const float result = warp_ops::block_reduce_sum(local_sum);
+        if (threadIdx.x == 0) {
+            *tv_loss = result;
+        }
+    }
+
     void launch_bilateral_grid_tv_forward(
         const float* grids,
         float* tv_loss,
         float* temp_buffer,
         int N, int C, int L, int H, int W, int norm_n,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool periodic) {
         assert(N > 0 && C > 0 && L > 0 && H > 0 && W > 0);
         stream = resolve_stream(stream);
         if (norm_n <= 0)
@@ -190,11 +231,17 @@ namespace lfs::training::kernels {
 
         const int threads = 256;
         const int total = N * L * H * W;
+        if (N == 1 && total <= 8192) {
+            bilateral_grid_tv_forward_single_block_kernel<<<1, threads, 0, stream>>>(
+                grids, tv_loss, C, L, H, W, norm_n, periodic);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.tv_forward_single");
+            return;
+        }
         const int num_blocks = min((total + threads - 1) / threads, 2048);
 
         // Stage 1: Each block reduces to a partial sum (NO ATOMICS!)
         bilateral_grid_tv_forward_stage1_kernel<<<num_blocks, threads, 0, stream>>>(
-            grids, temp_buffer, N, C, L, H, W, norm_n);
+            grids, temp_buffer, N, C, L, H, W, norm_n, periodic);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.tv_forward_stage1");
 
         // Stage 2: Single block aggregates partial sums (DETERMINISTIC!)
@@ -208,7 +255,7 @@ namespace lfs::training::kernels {
         float grad_output,
         float* grad_grids,
         int N, int C, int L, int H, int W, int norm_n,
-        cudaStream_t stream) {
+        cudaStream_t stream, bool periodic) {
         assert(N > 0 && C > 0 && L > 0 && H > 0 && W > 0);
         stream = resolve_stream(stream);
         if (norm_n <= 0)
@@ -222,7 +269,7 @@ namespace lfs::training::kernels {
             (N * L + block.z - 1) / block.z);
 
         bilateral_grid_tv_backward_kernel<<<grid_dim, block, 0, stream>>>(
-            grids, grad_output, grad_grids, N, C, L, H, W, norm_n);
+            grids, grad_output, grad_grids, N, C, L, H, W, norm_n, periodic);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.tv_backward");
     }
 

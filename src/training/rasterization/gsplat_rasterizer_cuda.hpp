@@ -10,6 +10,7 @@
 #include "lfs/training/ops/gsplat_cuda.hpp"
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <memory>
 #include <vector>
 
 namespace lfs::training {
@@ -24,15 +25,17 @@ namespace lfs::training {
         float* means2d_ptr = nullptr;        // [C, N, 2]
         float* depths_ptr = nullptr;         // [C, N]
         float* colors_ptr = nullptr;         // [C, N, channels]
-        float* dirs_ptr = nullptr;           // [C, N, 3]
         int32_t* tile_offsets_ptr = nullptr; // [C, tile_height, tile_width]
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]
-        float* dilations_ptr = nullptr;
-        float* compensations_ptr = nullptr; // [C, N] or nullptr
+        float* compensations_ptr = nullptr;  // [C, N] or nullptr
+        float* dilations_ptr = nullptr;      // [C, N] or nullptr
+        float* conics_ptr = nullptr;         // [C, N, 3] footprint slabs for batched replay
+
+        // The owner's scratch, which a batched replay of this frame needs again.
+        gsplat_lfs::Workspace* workspace = nullptr;
 
         // Borrowed from the gsplat owner-held VMM intersection cache (do NOT free).
         // Valid from forward through backward for this owner; released at its cache boundary or destruction.
-        int64_t* isect_ids_ptr = nullptr;
         int32_t* flatten_ids_ptr = nullptr;
         int64_t n_isects = 0;
         std::vector<gsplat_lfs::TileBatch> batches;
@@ -64,6 +67,9 @@ namespace lfs::training {
         lfs::core::Tensor radial_cuda;
         lfs::core::Tensor tangential_cuda;
         lfs::core::Tensor thin_prism_cuda;
+        // Cached camera-space rays the forward used; null when it computed its own. Keeps them
+        // alive for the backward and PopScores even if the cache evicts them meanwhile.
+        std::shared_ptr<const gsplat_lfs::CameraRayOctEntry> camera_rays_oct_ref;
 
         // Dimensions
         uint32_t N = 0;
@@ -79,12 +85,9 @@ namespace lfs::training {
         uint32_t image_width = 0;
         uint32_t image_height = 0;
         uint32_t tile_size = 0;
-        float eps2d = 0.0f;
-        float near_plane = 0.0f;
         float far_plane = 0.0f;
-        float radius_clip = 0.0f;
         float scaling_modifier = 1.0f;
-        bool calc_compensations = false;
+        bool surface_depth = false;
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         CameraModelType camera_model = PINHOLE;
 
@@ -92,6 +95,9 @@ namespace lfs::training {
         uint64_t frame_id = 0;
         // Forward producer queue; backward joins it before consuming retained storage.
         cudaStream_t stream = nullptr;
+        // Adaptive macro-bin tuner correlation token (0 = not tracked).
+        uint64_t tuner_token = 0;
+        uint32_t tuner_requested_tile_size = 0;
 
         // Tile-based training (0 = full image)
         int render_tile_x_offset = 0;
@@ -101,6 +107,17 @@ namespace lfs::training {
 
         // Background image for per-pixel blending (optional, empty = use bg_color)
         lfs::core::Tensor bg_image;
+    };
+
+    // State of the adaptive macro-bin tuner of one owner (diagnostics and tests).
+    struct GsplatMacroBinTunerStats {
+        uint32_t active_bin = 16u;
+        uint64_t completed_steps = 0;
+        uint64_t completed_probes = 0;
+        uint64_t rollbacks = 0;
+        uint64_t pair_trims = 0;
+        int32_t last_n_sort = 0;
+        bool probe_active = false;
     };
 
     lfs::gpu_ops::State gsplat_create();
@@ -115,9 +132,16 @@ namespace lfs::training {
         const core::Tensor& error_map, const core::Tensor& edge_map,
         core::Tensor& edge_scores, core::Tensor& max_screen_share);
     void gsplat_release(lfs::gpu_ops::GsplatSaved&) noexcept;
+    // Hands out the forward's dead sort scratch between forward and backward, then arena memory of the frame.
+    // Calling it again rewinds, so the space of finished loss terms is reused.
+    lfs::gpu_ops::StepScratchAllocator gsplat_begin_loss_phase(lfs::gpu_ops::GsplatSaved&);
+    [[nodiscard]] size_t gsplat_loss_phase_available_bytes(const lfs::gpu_ops::GsplatSaved&);
     void gsplat_record_vram(
         const lfs::gpu_ops::GsplatSaved&, const core::Tensor& image, const core::Tensor& alpha,
         const core::Tensor& gt_tile, const core::Tensor& bg_tile, const core::Tensor& error_map);
     bool gsplat_release_caches(lfs::gpu_ops::GsplatSaved&) noexcept;
     const GsplatRasterizeContext& cuda_gsplat_frame(const lfs::gpu_ops::GsplatSaved&);
+    gsplat_lfs::Workspace& cuda_gsplat_workspace(lfs::gpu_ops::GsplatSaved&);
+    uint32_t cuda_gsplat_macro_bin_size(const lfs::gpu_ops::GsplatSaved&);
+    GsplatMacroBinTunerStats cuda_gsplat_macro_bin_stats(const lfs::gpu_ops::GsplatSaved&);
 } // namespace lfs::training

@@ -23,6 +23,7 @@ struct Parameters {
     Ptr<float, Access.ReadWrite> out_edge;
     Ptr<float, Access.Read> alpha, background, stable_background;
     Ptr<float, Access.ReadWrite> stable, grad, partials;
+    Ptr<float, Access.Read> gpu_values; // one float in place of `values`
     int width, height, x, y, w, h, side; // the Tile, flattened for the tensor binding ABI
     float sx, sy;
     int wrap;
@@ -222,7 +223,7 @@ void accumulate(uint3 groupId : SV_GroupID, uint laneId : SV_GroupIndex) {
     const bool byte_weight = present(p.mask_u8), float_weight = present(p.mask);
     const bool has_grad = present(p.grad);
     int chunks = p.chunks, margin = p.margin;
-    float values = p.values;
+    const float values = present(p.gpu_values) ? p.gpu_values[0] : p.values;
     let image = p.photo;
     let rendered = p.render;
     let grad = p.grad;
@@ -261,6 +262,12 @@ void accumulate(uint3 groupId : SV_GroupID, uint laneId : SV_GroupIndex) {
                 continue;
         }
         const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+        Source s_nbr;
+        if (!source(locate(t, t.x + xx + left, y), t, s_nbr) ||
+            !source(locate(t, t.x + xx + right, y), t, s_nbr) ||
+            !source(locate(t, x, y - 1), t, s_nbr) ||
+            !source(locate(t, x, y + 1), t, s_nbr))
+            continue;
         float q[5] = {0, 0, 0, 0, 0}, ss = 0;
         for (int c = 0; c < 3; ++c) {
             const int i = c * t.w * t.h + a;

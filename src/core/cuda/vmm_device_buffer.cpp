@@ -246,8 +246,12 @@ namespace lfs::core {
                                   status, chunk.bytes));
                 }
                 chunk.mapped = false;
+                chunk.bytes = 0;
+                // Update committed_bytes_ immediately once unmapped so a later
+                // cuMemRelease or chunk failure cannot leave committed_bytes_
+                // pointing into unmapped virtual address space.
+                committed_bytes_ = chunk.offset;
             }
-            chunk.bytes = 0;
             if (const CUresult status = LFS_CUDA_DRIVER(cuMemRelease)(chunk.handle); status != CUDA_SUCCESS) {
                 return Status::failure(
                     vmm_error(ErrorCode::Internal, label_, "cuMemRelease decommit chunk",

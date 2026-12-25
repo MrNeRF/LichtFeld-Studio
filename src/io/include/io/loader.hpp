@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include "io/error.hpp"
 #include <array>
@@ -15,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,13 +47,13 @@ namespace lfs::io {
 
     // Progress callback type
     using ProgressCallback = std::function<void(float percentage, const std::string& message)>;
-    using CancelCallback = std::function<bool()>;
 
     // Dataset type enum
     enum class DatasetType {
         Unknown,
         COLMAP,
-        Transforms
+        Transforms,
+        OPF
     };
 
     // Centralize dataset enum
@@ -59,6 +61,12 @@ namespace lfs::io {
         Off,
         ByPointCloud,
         ByCameras
+    };
+
+    struct ColmapTimedObservation {
+        std::string camera_name;
+        std::string relative_image;
+        double seconds;
     };
 
     // Public types that clients need
@@ -90,11 +98,12 @@ namespace lfs::io {
         // When true, and splat_tensor_allocator is set, PLY SH-rest is encoded to
         // q16 on the way in (no float32 SplatData.shN GPU workspace).
         bool shN_q16 = false;
-    };
-
-    class LoadCancelledError : public std::runtime_error {
-    public:
-        using std::runtime_error::runtime_error;
+        // A temporal initializer needs observed seed points or an explicit
+        // external seed. Synthetic fallback points do not belong to a capture.
+        bool allow_random_seed = true;
+        bool load_seed_points = true;
+        std::vector<ColmapTimedObservation> colmap_timed_observations = {};
+        std::vector<lfs::core::param::CameraMaskSpec> camera_masks = {};
     };
 
     // Re-home a splat's tensors into renderer storage: Vulkan-backend tensors, or CUDA-exportable
@@ -148,6 +157,8 @@ namespace lfs::io {
 
     struct LoadResult {
         std::variant<std::shared_ptr<SplatData>, LoadedScene, std::shared_ptr<MeshData>> data;
+        // A distant skybox that came with the splats; the viewer adds it as its own hidden node.
+        std::shared_ptr<SplatData> environment;
         Tensor scene_center;
         bool images_have_alpha = false;
         std::string loader_used;
@@ -247,5 +258,11 @@ namespace lfs::io {
     /// Use this for PLY files that are NOT Gaussian splats
     LFS_IO_API std::expected<PointCloud, std::string> load_ply_point_cloud(const std::filesystem::path& filepath,
                                                                            const LoadOptions& options = {});
+
+    /// Collect core files referenced by an OPF dataset (manifest, OPF JSONs,
+    /// selected point cloud glTF + buffers, and images) for dataset embedding.
+    [[nodiscard]] LFS_IO_API std::vector<std::pair<std::filesystem::path, std::string>>
+    collect_opf_embeddable_files(const std::filesystem::path& path,
+                                 const std::string& images_folder = {});
 
 } // namespace lfs::io

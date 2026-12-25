@@ -35,6 +35,8 @@ namespace lfs::app {
                 return "COLMAP";
             case lfs::io::DatasetType::Transforms:
                 return "Transforms";
+            case lfs::io::DatasetType::OPF:
+                return "OPF";
             case lfs::io::DatasetType::Unknown:
                 return "Unknown";
             }
@@ -59,7 +61,7 @@ namespace lfs::app {
                 }
                 transforms += marker;
             }
-            return std::format("COLMAP layouts: {}; Transforms markers: {}",
+            return std::format("COLMAP layouts: {}; Transforms markers: {}; OPF markers: *.opf",
                                layouts, transforms);
         }
 
@@ -245,11 +247,16 @@ namespace lfs::app {
             auto resolved = lfs::io::project::resolve_path_reference(
                 document->references(), project.parent_path(), **existing_reference);
             if (resolved) {
+                if (lfs::core::native_fs::is_regular_file(*resolved) &&
+                    lfs::io::Loader::isDatasetPath(*resolved)) {
+                    resolved = lfs::io::resolve_dataset_root(*resolved);
+                }
                 previous_dataset = std::filesystem::absolute(*resolved).lexically_normal();
             }
         }
 
         std::filesystem::path dataset;
+        std::filesystem::path explicit_dataset_path;
         if (mode.dataset_path) {
             dataset = *mode.dataset_path;
         } else {
@@ -259,6 +266,11 @@ namespace lfs::app {
             }
             auto resolved = lfs::io::project::resolve_path_reference(
                 document->references(), project.parent_path(), **existing_reference);
+            if (resolved && lfs::core::native_fs::is_regular_file(*resolved) &&
+                lfs::io::Loader::isDatasetPath(*resolved)) {
+                explicit_dataset_path = *resolved;
+                resolved = lfs::io::resolve_dataset_root(*resolved);
+            }
             if (!resolved || !lfs::core::native_fs::is_directory(*resolved)) {
                 return print_error(
                     "The referenced dataset folder is unavailable. Specify --embed <dataset>.");
@@ -270,6 +282,11 @@ namespace lfs::app {
             dataset = lfs::core::native_fs::current_path() / dataset;
         }
         dataset = std::filesystem::absolute(dataset).lexically_normal();
+        if (lfs::core::native_fs::is_regular_file(dataset) &&
+            lfs::io::Loader::isDatasetPath(dataset)) {
+            explicit_dataset_path = dataset;
+            dataset = lfs::io::resolve_dataset_root(dataset);
+        }
         std::error_code equivalence_error;
         const bool same_dataset = previous_dataset &&
                                   lfs::core::native_fs::equivalent(
@@ -282,9 +299,10 @@ namespace lfs::app {
 
         const auto type = lfs::io::Loader::getDatasetType(dataset);
         if (type != lfs::io::DatasetType::COLMAP &&
-            type != lfs::io::DatasetType::Transforms) {
+            type != lfs::io::DatasetType::Transforms &&
+            type != lfs::io::DatasetType::OPF) {
             return print_error(std::format(
-                "Unsupported dataset type '{}'. Accepted kinds are COLMAP and Transforms ({}).",
+                "Unsupported dataset type '{}'. Accepted kinds are COLMAP, Transforms, and OPF ({}).",
                 dataset_type_name(type), dataset_layouts(dataset)));
         }
 
@@ -335,9 +353,11 @@ namespace lfs::app {
 
         TerminalProgressBar bar("Embedding");
         auto embedded = lfs::io::project::embed_dataset_file(
-            project, [&bar](const float value, const std::string& stage) {
+            project,
+            [&bar](const float value, const std::string& stage) {
                 return bar.report(value, stage);
-            });
+            },
+            {}, explicit_dataset_path);
         if (!embedded) {
             bar.abort();
             return print_io_error(embedded.error());

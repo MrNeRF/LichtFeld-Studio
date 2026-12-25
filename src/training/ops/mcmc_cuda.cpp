@@ -49,8 +49,21 @@ namespace lfs::training {
             }
         }
         void fold_error(Tensor& error_max, Tensor& densification) {
-            mcmc::launch_max_error_and_zero_densification(error_max.ptr<float>(), densification.ptr<float>(),
-                                                          error_max.numel(), core::getCurrentCUDAStream());
+            const size_t rows = error_max.numel();
+            const bool weighted = densification.ndim() == 2 && densification.shape()[0] == 2;
+            float* const first = densification.ptr<float>();
+            mcmc::launch_max_error_and_zero_densification(error_max.ptr<float>(), weighted ? first + rows : first,
+                                                          weighted ? first : nullptr, rows, core::getCurrentCUDAStream());
+        }
+        void fold_error_sparse(const Tensor& visible, Tensor& error_max, Tensor& densification, const Tensor& frozen) {
+            // Error alone in [N], or coverage above it in [2, N].
+            const size_t rows = error_max.numel();
+            const bool weighted = densification.ndim() == 2 && densification.shape()[0] == 2;
+            float* const first = densification.ptr<float>();
+            mcmc::launch_max_error_and_zero_densification_sparse(
+                visible.ptr<uint32_t>(), visible.numel(), error_max.ptr<float>(), weighted ? first + rows : first,
+                weighted ? first : nullptr, frozen.is_valid() ? frozen.ptr<bool>() : nullptr,
+                frozen.is_valid() ? frozen.numel() : 0, rows, core::getCurrentCUDAStream());
         }
         bool sample_rows(const Tensor& weights, const float min_weight, const Tensor& excluded, Tensor& indices,
                          const uint64_t seed) {
@@ -84,6 +97,7 @@ namespace lfs::training {
             .fold_error = fold_error,
             .sample_rows = sample_rows,
             .relocate_copies = relocate_copies,
+            .max_error_and_zero_densification_sparse = fold_error_sparse,
         };
     } // namespace
 

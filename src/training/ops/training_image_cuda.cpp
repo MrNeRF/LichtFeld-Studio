@@ -5,6 +5,7 @@
 
 #include "core/tensor_cuda_interop.hpp"
 #include "kernels/camera_loss_heatmap.cuh"
+#include "kernels/coarse_downsample.cuh"
 #include "kernels/grad_alpha.hpp"
 #include "kernels/image_kernels.hpp"
 #include "kernels/roi_weight_map.hpp"
@@ -19,10 +20,38 @@ namespace lfs::training {
         using lfs::gpu_ops::RoiParams;
         using lfs::gpu_ops::Tensor;
 
+        // camera_loss replaces it; the two-tensor form remains for callers without loss trends.
         void heatmap(const Tensor& loss, Tensor& latest, Tensor& ema, int slot, float ema_alpha) {
-            kernels::launch_update_camera_loss_heatmap(
-                loss.ptr<float>(), slot, ema_alpha, latest.ptr<float>(), ema.ptr<float>(),
-                latest.numel(), core::getCurrentCUDAStream());
+            const auto value = loss.reshape({1});
+            auto average = ema.slice(0, slot, slot + 1);
+            average.copy_from(core::Tensor::where(average.ge(0.f), average + (value - average) * ema_alpha, value));
+            latest.slice(0, slot, slot + 1).copy_from(value);
+        }
+
+        void camera_loss(const Tensor& total_loss, const Tensor& image_loss, const Tensor& mask_penalty, Tensor& records,
+                         const gpu_ops::CameraLossUpdate& update) {
+            using Record = kernels::CameraLossRecord;
+            static_assert(sizeof(Record) == gpu_ops::CameraLossUpdate::kRecordBytes);
+            const auto stream = core::getCurrentCUDAStream();
+            for (const auto* loss : {&total_loss, &image_loss, &mask_penalty}) {
+                if (loss->is_valid())
+                    loss->sync_to_stream(stream);
+            }
+            kernels::launch_update_camera_loss(
+                total_loss.ptr<float>(), image_loss.is_valid() ? image_loss.ptr<float>() : nullptr,
+                mask_penalty.is_valid() ? mask_penalty.ptr<float>() : nullptr,
+                reinterpret_cast<Record*>(records.ptr<uint8_t>()) + update.slot, stream,
+                {.ema = update.ema, .fast = update.fast, .slow = update.slow});
+        }
+
+        void reset_camera_loss_trends(Tensor& records) {
+            using Record = kernels::CameraLossRecord;
+            kernels::reset_camera_loss_trends(reinterpret_cast<Record*>(records.ptr<uint8_t>()),
+                                              records.numel() / sizeof(Record), core::getCurrentCUDAStream());
+        }
+
+        void downsample(const Tensor& source, Tensor& destination, const gpu_ops::DownsampleKind kind) {
+            kernels::coarse_downsample_into(source, destination, kind, core::getCurrentCUDAStream());
         }
 
         void roi(const Tensor& view, const Tensor& camera_position, const Tensor& camera_rays,
@@ -99,6 +128,9 @@ namespace lfs::training {
             .flip_error_map = cuda_flip_error_map,
             .flip_error_image = cuda_flip_error_image,
             .roi_polygon = true,
+            .downsample = downsample,
+            .camera_loss = camera_loss,
+            .reset_camera_loss_trends = reset_camera_loss_trends,
         };
     } // namespace
 

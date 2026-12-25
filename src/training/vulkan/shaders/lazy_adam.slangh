@@ -1,0 +1,416 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_LAZY_ADAM_SLANGH
+#define LFS_LAZY_ADAM_SLANGH
+// Lazy joint Adam, the counterpart of lazy_adam.cuh. A row without a gradient is left alone and catches up in
+// closed form when it next contributes, or before anything reads the whole model. Its 16-bit tag is the step it
+// was last brought up to: 0 never stepped, otherwise 1 + (step - 1) % 65535. The bounds of a 256-row block only
+// ever grow here, so that untouched rows keep their codes.
+#include "adam_group.slangh"
+static const uint kLazyStepPeriod = 65535;
+static const uint kMaxPendingSteps = 4096;
+static const float kMomentEps = 1e-15f;
+
+bool lazyFinite(float x) { return (asuint(x) & 0x7fffffffu) < 0x7f800000u; }
+uint encodeLazyStep(uint step) { return step == 0 ? 0 : 1 + (step - 1) % kLazyStepPeriod; }
+uint lazyStepDistance(uint stored, uint current) {
+    if (stored == 0)
+        return 0;
+    uint now = encodeLazyStep(current);
+    return now >= stored ? now - stored : kLazyStepPeriod - stored + now;
+}
+uint lazyTag(uint64_t lastStep, uint row) { return elementAt<uint16_t>(lastStep, row)[0]; }
+void storeLazyTag(uint64_t lastStep, uint rows, uint row, uint step) {
+    if (lastStep != 0 && step != 0 && row < rows)
+        elementAt<uint16_t>(lastStep, row)[0] = uint16_t(encodeLazyStep(step));
+}
+// Steps to catch up to `current`, including it: before the whole model is read.
+uint lazyFlushSteps(uint64_t lastStep, uint rows, uint row, uint current) {
+    if (lastStep == 0 || current == 0 || row >= rows)
+        return 0;
+    return min(lazyStepDistance(lazyTag(lastStep, row), current), kMaxPendingSteps);
+}
+// Steps to catch up before `current` itself is applied: for a row that contributes to it.
+uint lazyMissedSteps(uint64_t lastStep, uint rows, uint row, uint current) {
+    if (lastStep == 0 || current == 0 || row >= rows)
+        return 0;
+    uint distance = lazyStepDistance(lazyTag(lastStep, row), current);
+    return distance <= 1 ? 0 : min(distance - 1, kMaxPendingSteps);
+}
+struct LazyFactors {
+    float decay1;     // beta1^dt
+    float decay2Half; // beta2^(dt / 2)
+    float coast;      // r (1 - r^dt) / (1 - r), r = beta1 / sqrt(beta2)
+    float reg;        // dt - beta1 (1 - beta1^dt) / (1 - beta1)
+};
+LazyFactors lazyFactors(uint dt, float beta1, float beta2) {
+    LazyFactors f = {1, 1, 0, 0};
+    if (dt == 0)
+        return f;
+    float root = sqrt(beta2);
+    if (dt == 1) {
+        f.decay1 = beta1;
+        f.decay2Half = root;
+        f.coast = beta1 / root;
+        f.reg = 1 - beta1;
+        return f;
+    }
+    float d1 = pow(beta1, float(dt)), d2 = pow(root, float(dt)), r = beta1 / root;
+    f.decay1 = d1;
+    f.decay2Half = d2;
+    f.coast = r * (1 - d1 / max(d2, 1e-30f)) / max(1 - r, 1e-6f);
+    f.reg = max(float(dt) - beta1 * (1 - d1) / max(1 - beta1, 1e-6f), 0.0f);
+    return f;
+}
+// Per-cell random bits for the unbiased rounding of decayed moments.
+uint roundingBits(uint seed, uint row, uint tag) {
+    uint h = (seed * 0x9e3779b9u) ^ (row * 0x85ebca6bu) ^ (tag * 0xc2b2ae35u);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    h *= 0x846ca68bu;
+    h ^= h >> 16;
+    return h;
+}
+float inverseSqrtG2(float logS) {
+    float e = logS > 0.118f ? roundedSub(exp2(roundedMul(logS, 1.4426950408889634f)), 1.0f)
+                            : logS * (1 + logS * (0.5f + logS * (0.166666672f + logS * (0.041666668f + 0.008333334f * logS))));
+    return kMomentEps * e;
+}
+float forwardSqrtG2(float root) {
+    float x = max(root, 0.0f) * (1.0f / kMomentEps);
+    return x > 0.125f ? log2(1.0f + x) * 0.6931471805599453f
+                      : x * (1 - x * (0.5f - x * (0.333333343f - x * (0.25f - 0.2f * x))));
+}
+
+// Bounds of a block whose rows are stepped alone. The upper u bound is a hair smaller than the lower one, so that
+// the centre code decodes to exactly zero and decayed momentum reaches true zero.
+static const float kSparseMinU = 8;
+float sparseMinS(uint bits) { return bits == 16 ? 44.0f : 36.0f; }
+float sparseCentre(uint bits) { return bits == 16 ? 32768.0f : 128.0f; }
+float4 sparseBounds(float u, float s, uint bits) {
+    float centre = sparseCentre(bits);
+    return float4(-u, u * ((centre - 1) / centre), 0, s);
+}
+float4 initialSparseBounds(uint bits) { return sparseBounds(kSparseMinU, sparseMinS(bits), bits); }
+bool unsetBounds(float4 mm) { return all(mm == 0); }
+// Bounds that cannot represent zero momentum, or have no width.
+bool degenerateBounds(float4 mm) {
+    return mm.x > 0 || mm.y < 0 || mm.z > 0 || mm.y <= mm.x + 1e-6f || mm.w <= mm.z + 1e-6f;
+}
+float sparseHalfWidth(float4 mm, uint bits) {
+    float centre = sparseCentre(bits);
+    return max(abs(mm.x), abs(mm.y) * (centre / (centre - 1)));
+}
+float4 widenedBounds(float4 mm, uint bits) {
+    return sparseBounds(max(sparseHalfWidth(mm, bits), kSparseMinU), max(mm.w, sparseMinS(bits)), bits);
+}
+// Widened with headroom to hold |u| = needU and log s = needS. Compilers may not merge the two constants, which would
+// change the last bit of the bounds and with it how a code halfway between two others rounds.
+float4 widenedBounds(float4 mm, float needU, float needS, uint bits) {
+    float centre = sparseCentre(bits);
+    return sparseBounds(max(sparseHalfWidth(mm, bits), max(roundedMul(roundedMul(needU, centre / (centre - 1)), 1.25f), kSparseMinU)),
+                        max(mm.w, max(needS + 2, sparseMinS(bits))), bits);
+}
+uint requantized(uint word, float4 from, float4 to, uint bits) {
+    uint mask = bits == 16 ? 0xffffu : 0xffu;
+    return qCode(qDecode(word & mask, from.x, from.y, bits), to.x, to.y, bits) |
+           (qCode(qDecode((word >> bits) & mask, from.z, from.w, bits), to.z, to.w, bits) << bits);
+}
+
+// What `lazy` skipped steps did to a cell: its momentum coasted, and a pull of `miss` brought the value towards a
+// target `delta` away, without crossing it. `root` is the square root of g2.
+void coast(inout float value, inout float g1, inout float g2, float root, float miss, float delta, LazyFactors lazy,
+           float step, float bc2, float eps, bool hold) {
+    float move = g2 > 0 ? step * (g1 / (root * bc2 + eps)) * lazy.coast : 0, kept = miss;
+    if (miss != 0) {
+        const float middle = g2 * lazy.decay2Half + miss * miss * (1 - lazy.decay2Half);
+        float pulled = step * (miss / (sqrt(middle) * bc2 + eps)) * lazy.reg;
+        if (abs(pulled) >= abs(delta)) {
+            pulled = pulled < 0 ? -abs(delta) : abs(delta);
+            kept = 0;
+        }
+        move += pulled;
+    }
+    if (!hold && move != 0)
+        value -= move;
+    const float decay2 = lazy.decay2Half * lazy.decay2Half;
+    g1 = g1 * lazy.decay1 + kept * (1 - lazy.decay1);
+    g2 = g2 * decay2 + miss * miss * (1 - decay2);
+}
+float2 encodeLazy(float m, float v) {
+    const float root = sqrt(max(v, 0.0f));
+    return float2(m / (root + kMomentEps), forwardSqrtG2(root));
+}
+// (u, log s) as fractional codes under a block's bounds.
+float2 lazyCodes(float2 us, float4 mm, float top) {
+    return float2(roundedMul(us.x - mm.x, top / max(mm.y - mm.x, kMomentEps)),
+                  roundedMul(us.y - mm.z, top / max(mm.w - mm.z, kMomentEps)));
+}
+
+static const uint kMomentSlots = 6;
+// Largest moments a block could not hold: per slot a flag, |u| and log s as float bits.
+groupshared uint momentOverflow[kMomentSlots * 3];
+groupshared float4 lazyStored[kMomentSlots], lazyBounds[kMomentSlots]; // bounds the codes have, bounds in force
+groupshared uint anyLane;
+bool groupAny(bool value) {
+    if (WaveIsFirstLane())
+        anyLane = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (WaveActiveMax(value ? 1u : 0u) != 0 && WaveIsFirstLane()) {
+        uint previous;
+        InterlockedOr(anyLane, 1u, previous);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const bool result = anyLane != 0;
+    GroupMemoryBarrierWithGroupSync();
+    return result;
+}
+void noteOverflow(uint slot, float2 us) {
+    uint previous;
+    InterlockedOr(momentOverflow[slot * 3], 1u, previous);
+    if (lazyFinite(us.x))
+        InterlockedMax(momentOverflow[slot * 3 + 1], asuint(abs(us.x)), previous);
+    if (us.y > 0 && lazyFinite(us.y))
+        InterlockedMax(momentOverflow[slot * 3 + 2], asuint(us.y), previous);
+}
+// Reads the bounds of a block's lazy groups, `slots` a mask of them, and makes unset or unusable ones fit.
+void prepareBounds(uint slots, uint block, uint lane) {
+    if (lane < kMomentSlots) {
+        [unroll] for (uint i = 0; i < 3; ++i)
+            momentOverflow[lane * 3 + i] = 0;
+        float4 mm = float4(0), to = float4(0);
+        if (((slots >> lane) & 1) != 0) {
+            const AdamGroup g = adamGroup(lane);
+            Ptr<float4, Access.ReadWrite> at = elementAt<float4>(g.bounds, block);
+            const float4 found = at[0];
+            // The codes of unset bounds belong to moments that are 0 under any.
+            to = unsetBounds(found) ? initialSparseBounds(g.bits) : degenerateBounds(found) ? widenedBounds(found, g.bits) : found;
+            mm = unsetBounds(found) ? to : found;
+            if (any(to != found))
+                at[0] = to;
+        }
+        lazyStored[lane] = mm;
+        lazyBounds[lane] = to;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+// Widens the bounds of the groups whose rows overflowed, after which the rows are in lazyStored's.
+void widenBounds(uint slots, uint block, uint lane) {
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < kMomentSlots && ((slots >> lane) & 1) != 0 && momentOverflow[lane * 3] != 0) {
+        const AdamGroup g = adamGroup(lane);
+        const float4 to = widenedBounds(lazyBounds[lane], asfloat(momentOverflow[lane * 3 + 1]),
+                                        asfloat(momentOverflow[lane * 3 + 2]), g.bits);
+        elementAt<float4>(g.bounds, block)[0] = to;
+        lazyStored[lane] = to;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+void requantizeRow(uint64_t packed, uint width, float4 from, float4 to) {
+    Ptr<uint, Access.ReadWrite> cells = (Ptr<uint, Access.ReadWrite>)packed;
+    for (uint i = 0; i < width; ++i) {
+        const uint before = cells[i], after = requantized(before, from, to, 16);
+        if (after != before)
+            cells[i] = after;
+    }
+}
+uint64_t packedRow(uint slot, uint row) {
+    return adamGroup(slot).packed + uint64_t(row) * slotWidth(slot) * 4;
+}
+// Bounds of the 16-bit groups before their rows step; every lane calls this and finishRows.
+void prepareRows(uint slots, uint block, uint row, bool valid, uint lane) {
+    prepareBounds(slots, block, lane);
+    [unroll] for (uint slot = 0; slot < kRestSlot; ++slot)
+        if (((slots >> slot) & 1) != 0 && valid && any(lazyStored[slot] != lazyBounds[slot]))
+            requantizeRow(packedRow(slot, row), slotWidth(slot), lazyStored[slot], lazyBounds[slot]);
+}
+void finishRows(uint slots, uint block, uint row, bool valid, uint lane) {
+    widenBounds(slots, block, lane);
+    [unroll] for (uint slot = 0; slot < kRestSlot; ++slot)
+        if (((slots >> slot) & 1) != 0 && valid && momentOverflow[slot * 3] != 0)
+            requantizeRow(packedRow(slot, row), slotWidth(slot), lazyBounds[slot], lazyStored[slot]);
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// v[i] for an index the compiler does not know, without a trip through memory.
+float pick(float4 v, uint i) { return i < 2 ? (i == 0 ? v.x : v.y) : i == 2 ? v.z : v.w; }
+// Pull of a DC colour beyond the displayable range back to `limit`, per channel. Off at scale 0.
+struct DcPull {
+    float limit;
+    float3 scale;
+    float scaleOf(uint i) { return pick(float4(scale, 0), i); }
+    float delta(float value) { return value > limit ? value - limit : value < -limit ? value + limit : 0; }
+};
+DcPull noPull() {
+    DcPull pull = {0, float3(0)};
+    return pull;
+}
+struct AdamHyper {
+    float beta1, beta2, eps;
+    uint seed; // of the moments' stochastic rounding
+};
+// One row of a group with 16-bit moments under the block's bounds.
+struct LazyRow {
+    uint64_t parameter, packed; // the row's first cell
+    float4 mm;
+    float step, bc2;
+    float hinge; // of shareHinge(), for the scales
+    AdamHyper hyper;
+    uint row, slot, width;
+    // A row without a gradient decays its moments but does not move.
+    bool hold;
+
+    uint word(uint i) { return ((Ptr<uint, Access.Read>)packed)[i]; }
+    float value(uint i) { return ((Ptr<float, Access.Read>)parameter)[i]; }
+    void setValue(uint i, float v) { ((Ptr<float, Access.ReadWrite>)parameter)[i] = v; }
+    void store(uint i, uint before, float2 codes) {
+        const uint2 q = uint2(clamp(codes, 0.0f, 65535.0f));
+        const uint after = q.x | (q.y << 16);
+        if (after != before)
+            ((Ptr<uint, Access.ReadWrite>)packed)[i] = after;
+    }
+    float uDecode() { return (mm.y - mm.x) * (1.0f / 65535.0f); }
+    float2 decode(uint word) {
+        return float2(mm.x + float(word & 0xffff) * uDecode(), mm.z + float(word >> 16) * ((mm.w - mm.z) * (1.0f / 65535.0f)));
+    }
+    // Decayed moments round stochastically: fixed bounds would otherwise freeze u or bias the decay of log s.
+    void storeDecayed(uint i, uint before, float2 us, float2 old, bool exact) {
+        static const uint tags[kMomentSlots] = {0, 2, 3, 4, 1, 5};
+        const float2 codes = lazyCodes(us, mm, 65535.0f);
+        const uint h = roundingBits(hyper.seed, row, (tags[slot] << 3) | i);
+        const bool randomS = !exact && old.y > 16 && codes.y >= 2;
+        const bool randomU = randomS && us.x != 0 && abs(old.x) < 16 * uDecode();
+        store(i, before, float2(randomU ? floor(codes.x + float(h & 0xffff) * (1.0f / 65536)) : qRound(codes.x),
+                                randomS && us.y != 0 ? floor(codes.y + float(h >> 16) * (1.0f / 65536)) : qRound(codes.y)));
+    }
+    // Moments of a cell whose log s is stored, with a u of nearly 0 taken as 0.
+    float2 decodeResting(uint word) {
+        float2 us = decode(word);
+        if (abs(us.x) <= 1e-3f * uDecode())
+            us.x = 0;
+        return us;
+    }
+    // Brings the row up to date after `missed` steps without a gradient.
+    void catchUp(LazyFactors lazy, uint missed, DcPull pull) {
+        if (mm.y - mm.x <= 1e-6f || mm.w - mm.z <= 1e-6f)
+            return;
+        for (uint i = 0; i < width; ++i) {
+            const uint before = word(i);
+            const float scale = pull.scaleOf(i);
+            float p = 0, delta = 0;
+            if (scale > 0) {
+                p = value(i);
+                delta = pull.delta(p);
+            }
+            const float miss = scale * delta;
+            if ((before >> 16) == 0 && mm.z == 0 && miss == 0)
+                continue;
+            const float2 old = decodeResting(before);
+            float2 us;
+            if (miss == 0 && hyper.eps <= 1e-14f && old.y > 16) {
+                if (!hold && old.x != 0)
+                    setValue(i, value(i) - (step / bc2) * lazy.coast * old.x);
+                us = float2(old.x * (lazy.decay1 / max(lazy.decay2Half, 1e-30f)),
+                            max(old.y + float(missed) * logRootBeta2(), 0.0f));
+            } else {
+                const float root = inverseSqrtG2(old.y);
+                float g2 = root * root, g1 = g2 == 0 ? 0 : old.x * (root + kMomentEps);
+                const float from = value(i);
+                p = from;
+                coast(p, g1, g2, root, miss, delta, lazy, step, bc2, hyper.eps, hold);
+                if (p != from)
+                    setValue(i, p);
+                us = encodeLazy(g1, g2);
+            }
+            storeDecayed(i, before, us, old, miss != 0);
+        }
+    }
+    float logRootBeta2() { return log2(sqrt(hyper.beta2)) * 0.6931471805599453f; }
+    // The step of a row that contributes, after `lazy` caught it up. Returns the sum of the squared distances the DC
+    // pull still sees.
+    float contribute(float4 gradients, LazyFactors lazy, DcPull pull) {
+        float squares = 0;
+        for (uint i = 0; i < width; ++i) {
+            const uint before = word(i);
+            const float scale = pull.scaleOf(i);
+            float g1 = 0, g2 = 0, root = 0;
+            if ((before >> 16) != 0 || mm.z != 0) {
+                const float2 us = decode(before);
+                root = inverseSqrtG2(us.y);
+                g2 = root * root;
+                g1 = g2 == 0 ? 0 : us.x * (root + kMomentEps);
+            }
+            const float gradient = pick(gradients, i);
+            if (g2 == 0 && gradient == 0 && pull.limit == 0 && hinge == 0)
+                continue;
+            const float from = value(i);
+            float p = from, delta = pull.delta(p);
+            if (lazy.decay1 < 1 && (g2 > 0 || scale * delta != 0))
+                coast(p, g1, g2, root, scale * delta, delta, lazy, step, bc2, hyper.eps, hold);
+            if (pull.limit > 0)
+                delta = pull.delta(p);
+            squares += pull.limit > 0 ? delta * delta : 0;
+            const float g = gradient + scale * delta;
+            const float m = fma(hyper.beta1, g1, (1 - hyper.beta1) * (g + hinge * (root * bc2 + hyper.eps)));
+            const float v = fma(hyper.beta2, g2, roundedMul(roundedMul(1 - hyper.beta2, g), g));
+            if (m != 0 && step != 0)
+                p = adamUpdate(p, step, m, v, bc2, hyper.eps);
+            if (p != from)
+                setValue(i, p);
+            const float2 us = encodeLazy(m, v), codes = lazyCodes(us, mm, 65535.0f);
+            if (any(codes < 0) || any(codes > 65535))
+                noteOverflow(slot, us);
+            store(i, before, float2(qRound(codes.x), qRound(codes.y)));
+        }
+        return squares;
+    }
+    // One step of a row the view did not reach, with what the regularizers still ask of it.
+    void decay(float3 gradient) {
+        for (uint i = 0; i < width; ++i) {
+            const uint before = word(i);
+            const float g = pick(float4(gradient, 0), i);
+            const bool pulled = g != 0 || hinge != 0;
+            if ((before >> 16) == 0 && mm.z == 0 && !pulled)
+                continue;
+            const float2 old = decodeResting(before);
+            const float ratio = hyper.beta1 * (1 / sqrt(hyper.beta2));
+            float2 us;
+            if (!pulled && hyper.eps <= 1e-14f && old.y > 16) {
+                if (!hold && old.x != 0)
+                    setValue(i, value(i) - step * (ratio / bc2) * old.x);
+                us = float2(old.x * ratio, old.y + logRootBeta2());
+            } else {
+                const float root = inverseSqrtG2(old.y), g2 = root * root, g1 = g2 == 0 ? 0 : old.x * (root + kMomentEps);
+                const float m = fma(hyper.beta1, g1, (1 - hyper.beta1) * (g + hinge * (root * bc2 + hyper.eps)));
+                const float v = fma(hyper.beta2, g2, roundedMul(roundedMul(1 - hyper.beta2, g), g));
+                if (!hold && m != 0)
+                    setValue(i, adamUpdate(value(i), step, m, v, bc2, hyper.eps));
+                us = encodeLazy(m, v);
+            }
+            if (pulled) {
+                const float2 codes = lazyCodes(us, mm, 65535.0f);
+                if (any(codes < 0) || any(codes > 65535))
+                    noteOverflow(slot, us);
+            }
+            storeDecayed(i, before, us, old, pulled);
+        }
+    }
+};
+// A group's row, or false when its masks keep it from stepping.
+bool lazyRow(uint slot, uint row, AdamHyper hyper, float4 mm, out LazyRow result) {
+    const AdamGroup g = adamGroup(slot);
+    result.parameter = g.parameter + uint64_t(row) * slotWidth(slot) * 4;
+    result.packed = packedRow(slot, row);
+    result.mm = mm;
+    result.bc2 = g.bc2;
+    result.hinge = slot == 1 ? shareHinge(g, row) : 0;
+    result.hyper = hyper;
+    result.row = row;
+    result.slot = slot;
+    // As the slot's width, but unknown to the compiler: unrolled, a row takes twice the registers.
+    result.width = g.attributes;
+    result.hold = g.hold != 0;
+    return rowStep(g, row, result.step);
+}
+#endif

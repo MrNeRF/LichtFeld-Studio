@@ -46,7 +46,12 @@ namespace lfs::rendering {
         float near_plane = DEFAULT_NEAR_PLANE;
         float far_plane = DEFAULT_FAR_PLANE;
         bool orthographic = false;
+        // Pixels per world unit of this frame's raster target (cameraSize), not of the
+        // on-screen viewport: see orthoScaleForRasterHeight.
         float ortho_scale = DEFAULT_ORTHO_SCALE;
+        // Oblique orthographic shear around the focus plane (camera right, up per unit axial depth offset).
+        glm::vec2 ortho_shear{0.0f};
+        float ortho_focus_distance = 0.0f;
         glm::vec3 background_color{0.0f, 0.0f, 0.0f};
 
         [[nodiscard]] glm::mat4 getViewMatrix() const {
@@ -68,9 +73,7 @@ namespace lfs::rendering {
                 return *intrinsics_override;
             }
             if (orthographic) {
-                const float scale = std::isfinite(ortho_scale) && ortho_scale > 1.0e-5f
-                                        ? ortho_scale
-                                        : DEFAULT_ORTHO_SCALE;
+                const float scale = sanitizeRasterOrthoScale(ortho_scale);
                 return {.focal_x = scale,
                         .focal_y = scale,
                         .center_x = static_cast<float>(camera_size.x) * 0.5f,
@@ -83,16 +86,43 @@ namespace lfs::rendering {
                     .center_y = static_cast<float>(camera_size.y) * 0.5f};
         }
 
+        // Raster coordinates use pixel indices: (0, 0) names the cell whose
+        // continuous camera-space sample is (0.5, 0.5).
+        [[nodiscard]] glm::vec3 unprojectRasterPixel(const glm::vec2 pixel,
+                                                     const float view_depth) const {
+            const auto intrinsics = getCameraIntrinsics();
+            const glm::vec2 sample = pixel + glm::vec2(0.5f);
+            const float x = orthographic
+                                ? (sample.x - intrinsics.center_x) / intrinsics.focal_x
+                                : (sample.x - intrinsics.center_x) * view_depth / intrinsics.focal_x;
+            const float y = orthographic
+                                ? (intrinsics.center_y - sample.y) / intrinsics.focal_y
+                                : (intrinsics.center_y - sample.y) * view_depth / intrinsics.focal_y;
+            return rotation * glm::vec3{x, y, -view_depth} + translation;
+        }
+
+        [[nodiscard]] glm::mat4 getProjectionMatrix() const {
+            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane),
+                                       effectiveFarPlane(far_plane));
+        }
+
         [[nodiscard]] glm::mat4 getProjectionMatrix(
-            const float near_plane_override = DEFAULT_NEAR_PLANE,
+            const float near_plane_override,
             const float far_plane_override = DEFAULT_FAR_PLANE) const {
+            // Intrinsics and projection resolve an unusable scale identically.
             glm::mat4 projection = createProjectionMatrix(
                 cameraSize(),
                 focalLengthToVFov(focal_length_mm),
                 orthographic,
-                ortho_scale,
+                sanitizeRasterOrthoScale(ortho_scale),
                 near_plane_override,
                 far_plane_override);
+            if (orthographic && (ortho_shear.x != 0.0f || ortho_shear.y != 0.0f)) {
+                projection[2][0] -= projection[0][0] * ortho_shear.x;
+                projection[3][0] -= projection[0][0] * ortho_shear.x * ortho_focus_distance;
+                projection[2][1] -= projection[1][1] * ortho_shear.y;
+                projection[3][1] -= projection[1][1] * ortho_shear.y * ortho_focus_distance;
+            }
             if (!orthographic && intrinsics_override) {
                 const auto camera_size = cameraSize();
                 const auto intrinsics = getCameraIntrinsics();

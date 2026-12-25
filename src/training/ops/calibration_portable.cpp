@@ -5,6 +5,7 @@
 #include "core/gpu_kernel_module.hpp"
 #include "core/tensor_backend.hpp"
 #include "lfs/training/ops/calibration.hpp"
+#include "program_portable.hpp"
 #include <array>
 #include <cstddef>
 
@@ -14,14 +15,14 @@ namespace lfs::training {
         using core::GpuKernelModule;
         using Tile = CalibrationTile;
 
-        // Parameters in calibration.slang: 19 tensor pointers, then the scalars.
+        // Parameters in calibration.slang: 20 tensor pointers, then the scalars.
         struct Parameters {
-            uint64_t pointers[19]{};
+            uint64_t pointers[20]{};
             Tile tile{};
             int slot = 0, background_image = 0, chunks = 0, margin = 0, first = 0, channels = 0;
             float values = 0, step = 0;
         };
-        static_assert(sizeof(Parameters) == 224 && offsetof(Parameters, tile) == 152);
+        static_assert(sizeof(Parameters) == 232 && offsetof(Parameters, tile) == 160);
         enum Slot { Field,
                     Photo,
                     PhotoBytes,
@@ -41,6 +42,7 @@ namespace lfs::training {
                     Stable,
                     Grad,
                     Partials,
+                    GpuValues,
                     SlotCount };
         struct Tensors {
             std::array<const Tensor*, SlotCount> slots{};
@@ -54,22 +56,14 @@ namespace lfs::training {
         };
         bool bytes(const Tensor& t) { return t.dtype() != core::DataType::Float32; }
 
+        const portable::Program program(calibration_program_entries);
+
         void run(const char* function, In field, Parameters p, const Tensors& tensors, uint32_t groups) {
-            const auto backend = core::gpu_backend_of(field).value_or(core::default_gpu_backend());
-            const core::GpuBackendScope scope(backend);
-            auto program = GpuKernelModule::load(calibration_program_entries(), backend);
-            if (!program)
-                throw lfs::Exception(std::move(program).error());
             std::array<GpuKernelModule::Binding, SlotCount> bindings;
             for (uint32_t s = 0; s < SlotCount; ++s)
                 bindings[s] = {s * 8, tensors.slots[s],
                                tensors.writes & (1u << s) ? GpuKernelModule::Access::ReadWrite : GpuKernelModule::Access::Read};
-            auto result = (*program)->dispatch({.function = function,
-                                                .arguments = {std::as_bytes(std::span(&p, 1)), bindings},
-                                                .groups = {groups, 1, 1},
-                                                .group = {128, 1, 1}});
-            if (!result)
-                throw lfs::Exception(std::move(result).error());
+            program.run(function, field, std::as_bytes(std::span(&p, 1)), bindings, {groups, 1, 1}, {128, 1, 1});
         }
 
         Parameters parameters(const Tile& t, int slot) {
@@ -112,7 +106,7 @@ namespace lfs::training {
         }
 
         void accumulate(const Tile& t, In field, int slot, In image, In render, In grad, In weight,
-                        float values, int margin, int chunks, bool first, Out partials) {
+                        float values, In gpu_values, int margin, int chunks, bool first, Out partials) {
             Tensors s;
             s.read(Field, &field);
             s.read(Photo, &image);
@@ -120,6 +114,7 @@ namespace lfs::training {
             s.read(Grad, &grad);
             if (weight.is_valid())
                 s.read(bytes(weight) ? MaskBytes : Mask, &weight);
+            s.read(GpuValues, &gpu_values);
             s.write(Partials, &partials);
             auto p = parameters(t, slot);
             p.chunks = chunks;

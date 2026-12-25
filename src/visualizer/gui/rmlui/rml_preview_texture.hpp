@@ -28,15 +28,23 @@ namespace lfs::vis::gui {
         std::filesystem::path path;
         // `memory=` names encoded mask bytes held by the app instead of a file.
         std::string memory_key;
+        // `cam=`, `face=` and `ud=` ask for the undistorted view training uses.
+        int camera_uid = -1;
+        int view_index = -1;
+        bool undistort = false;
         int max_size = 0;
         int width = 0;
         int height = 0;
         bool embedded_project_preview = false;
         bool mask_overlay = false;
+        // Filled by PreviewTextureLoader::resolveCameraView.
+        std::optional<lfs::core::UndistortParams> undistort_params;
 
         // RmlUi builds and caches cover/contain geometry from the dimensions
         // LoadTexture reports, so report the decoded aspect up front.
         [[nodiscard]] Rml::Vector2i layoutDimensions() const {
+            if (undistort_params && undistort_params->dst_width > 0 && undistort_params->dst_height > 0)
+                return {undistort_params->dst_width, undistort_params->dst_height};
             return width > 0 && height > 0 ? Rml::Vector2i{width, height} : Rml::Vector2i{1, 1};
         }
     };
@@ -53,7 +61,8 @@ namespace lfs::vis::gui {
     [[nodiscard]] LFS_VIS_API std::optional<PreviewTextureRequest> parsePreviewTextureRequest(std::string_view source);
     [[nodiscard]] LFS_VIS_API PreviewTexturePixels decodePreviewTexture(
         std::filesystem::path path, int max_size, bool embedded_project_preview, bool mask_overlay = false,
-        std::shared_ptr<const std::vector<std::byte>> encoded = {});
+        std::shared_ptr<const std::vector<std::byte>> encoded = {},
+        std::optional<lfs::core::UndistortParams> undistort_params = std::nullopt);
 
     // Decode workers and the decoded previews waiting for upload. Everything except
     // the workers runs on the render thread.
@@ -64,6 +73,8 @@ namespace lfs::vis::gui {
                                           PreviewTexturePixels& pixels)>;
 
         ~PreviewTextureLoader(); // stop()
+        // Render thread, before layoutDimensions() and load().
+        void resolveCameraView(PreviewTextureRequest& request) const;
         void load(Rml::TextureHandle texture, const Rml::String& source, const PreviewTextureRequest& request);
         void cancel(Rml::TextureHandle texture); // call before the texture is released
         void stop() noexcept;                    // join workers, drop pending; a later load() restarts them
@@ -71,6 +82,10 @@ namespace lfs::vis::gui {
         [[nodiscard]] std::uint64_t generation() const;
         // Render thread; resolves `memory=` sources when they are loaded.
         void setMemoryProvider(PreviewMemoryProvider provider) { memory_provider_ = std::move(provider); }
+        // Render thread; resolves the undistorted views of `cam=` sources when they are loaded.
+        void setCameraUndistortResolver(PreviewCameraUndistortResolver resolver) {
+            camera_undistort_resolver_ = std::move(resolver);
+        }
         // Render thread; the source identity is the complete revisioned preview URL.
         [[nodiscard]] PreviewTextureStatus status(const Rml::String& source) const;
 
@@ -91,6 +106,7 @@ namespace lfs::vis::gui {
             bool mask_overlay = false;
             // Workers lock these bytes only while decoding; a discarded proposal is not retained.
             std::weak_ptr<const std::vector<std::byte>> encoded;
+            std::optional<lfs::core::UndistortParams> undistort_params;
         };
         struct SourceStatus {
             Rml::TextureHandle texture = 0;
@@ -102,6 +118,7 @@ namespace lfs::vis::gui {
         std::vector<std::shared_ptr<State>> pending_;
         std::unordered_map<Rml::String, SourceStatus> statuses_;
         PreviewMemoryProvider memory_provider_;
+        PreviewCameraUndistortResolver camera_undistort_resolver_;
         std::mutex queue_mutex_;
         std::condition_variable queue_cv_;
         std::deque<Work> queue_;

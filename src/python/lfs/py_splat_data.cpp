@@ -113,9 +113,39 @@ namespace lfs::python {
         notify_changed();
     }
 
+    void PySplatData::set_antialiased(const bool antialiased) {
+        if (scene_ && scene_->isConsolidated() && scene_->getCombinedModel() == data_) {
+            scene_->setConsolidatedAntialiased(antialiased);
+            return;
+        }
+        if (data_->is_antialiased() == antialiased)
+            return;
+        data_->set_antialiased(antialiased);
+        notify_changed();
+    }
+
     void PySplatData::notify_changed() const {
-        if (scene_)
+        if (scene_) {
+            bool matched_node = false;
+            for (const auto* node : scene_->getNodes()) {
+                if (node && node->model.get() == data_) {
+                    scene_->markPayloadDiverged(node->id);
+                    matched_node = true;
+                    break;
+                }
+            }
+            if (!matched_node && scene_->isConsolidated() && scene_->getCombinedModel() == data_) {
+                for (const auto* node : scene_->getNodes()) {
+                    if (node && node->type == core::NodeType::SPLAT) {
+                        scene_->markPayloadDiverged(node->id);
+                    }
+                }
+            }
             scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
+            if (scene_->isConsolidated() && !matched_node) {
+                static_cast<void>(scene_->getCombinedModel());
+            }
+        }
     }
 
     // Soft deletion
@@ -192,6 +222,8 @@ namespace lfs::python {
                          "Maximum SH degree")
             .def_prop_ro("scene_scale", &PySplatData::scene_scale,
                          "Scene scale factor")
+            .def_prop_rw("antialiased", &PySplatData::antialiased, &PySplatData::set_antialiased,
+                         "Whether the splats were trained for mip-filtered anti-aliased rendering")
             .def_prop_ro("num_points", &PySplatData::num_points,
                          "Number of Gaussians")
 
@@ -224,7 +256,9 @@ namespace lfs::python {
                  "Reserve capacity for Gaussians (for densification). "
                  "Raises if the model is renderer-backed.")
             .def("shN_rows", [](const PySplatData& self, const PyTensor& rows, int degree) { return PyTensor(self.data()->shN_canonical_cpu_rows(rows.tensor(), degree), true); }, nb::arg("rows"), nb::arg("degree"), nb::call_guard<nb::gil_scoped_release>(), "Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. "
-                                                                                                                                                                                                                                                                 "Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.");
+                                                                                                                                                                                                                                                                 "Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.")
+            .def_prop_ro("has_temporal_frame_rate", [](const PySplatData& splat) { return splat.data() && splat.data()->playback_timeline != nullptr; }, "Whether the temporal asset already defines a frame rate")
+            .def_prop_ro("is_temporal", [](const PySplatData& splat) { return splat.data() && splat.data()->temporal_time_range.has_value(); }, "Whether this splat uses per-Gaussian temporal motion");
     }
 
 } // namespace lfs::python

@@ -125,6 +125,7 @@ def _install_lichtfeld_stub(monkeypatch):
         has_gaussian_selection=lambda: state["has_gaussian_selection"],
         has_gaussian_clipboard=lambda: state["has_gaussian_clipboard"],
         get_split_view_mode=lambda: "independent_dual",
+        get_model_alignment_state=lambda: SimpleNamespace(active=False),
         get_vr_state=lambda: dict(state["vr"]),
         get_vr_preferences=lambda: {"enabled": state.get("vr_support", False)},
         get_active_tool=lambda: state["active_tool"],
@@ -261,6 +262,22 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
     }
 
     edit_items = edit_mod.EditMenu().menu_items()
+    lf = sys.modules["lichtfeld"]
+    original_split_mode = lf.ui.get_split_view_mode
+    monkeypatch.setattr(lf.ui, "get_split_view_mode", lambda: "independent_dual")
+    local_actions = []
+    monkeypatch.setattr(lf.ui, "get_model_alignment_state", lambda: SimpleNamespace(active=True, can_undo=True), raising=False)
+    monkeypatch.setattr(lf.ui, "undo_model_alignment", lambda: local_actions.append("undo"), raising=False)
+    alignment_items = edit_mod.EditMenu().menu_items()
+    assert alignment_items[0]["enabled"]
+    assert not alignment_items[1]["enabled"]
+    alignment_items[0]["callback"]()
+    assert local_actions == ["undo"]
+    assert not state["undo_called"]
+    monkeypatch.setattr(lf.ui, "get_model_alignment_state", lambda: SimpleNamespace(active=True, can_undo=False))
+    assert not edit_mod.EditMenu().menu_items()[0]["enabled"]
+    monkeypatch.setattr(lf.ui, "get_split_view_mode", original_split_mode)
+    monkeypatch.setattr(lf.ui, "get_model_alignment_state", lambda: SimpleNamespace(active=False))
     assert [item.get("label") for item in edit_items] == [
         "Undo", "Redo", None, "tr:menu.select.cut_selection",
         "tr:menu.select.copy_selection", "tr:menu.select.paste_selection",
@@ -280,34 +297,37 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
 
     assert edit_mod.EditMenu.order < select_mod.SelectMenu.order < view_mod.ViewMenu.order < tools_mod.ToolsMenu.order
     tools_items = tools_mod.ToolsMenu().menu_items()
-    python_console = tools_items[5]["items"][0]
+    developer = next(item for item in tools_items if item.get("label") == "tr:menu.tools.developer")
+    python_console = developer["items"][0]
     assert python_console["shortcut"] == "Ctrl+`"
     python_console["callback"]()
     assert state["python_console_shown"] == 1
 
+    settings = SimpleNamespace(isolate_selected_gaussians=False)
+    monkeypatch.setattr(select_mod.lf, "get_render_settings", lambda: settings, raising=False)
     select_items = select_mod.SelectMenu().menu_items()
-    assert len(select_items) == 5
-    assert select_items[0]["label"] == "tr:menu.select.select_all"
+    assert [item.get("label") for item in select_items] == [
+        "tr:menu.select.select_all", "tr:menu.select.deselect_all",
+        "tr:menu.select.invert_selection", "tr:menu.select.isolate_gaussians", None, "tr:menu.select.selection_groups",
+    ]
     assert select_items[0]["shortcut"] == "Ctrl+A"
-    select_items[0]["callback"]()
-    assert state["select_all_called"] is True
-    assert select_items[1]["label"] == "tr:menu.select.deselect_all"
     assert select_items[1]["shortcut"] == "Ctrl+D"
-    assert select_items[1]["enabled"] is True
-    select_items[1]["callback"]()
-    assert state["deselect_all_called"] is True
-    assert select_items[2]["label"] == "tr:menu.select.invert_selection"
-    assert select_items[2]["enabled"] is True
-    select_items[2]["callback"]()
-    assert state["invert_called"] is True
-    assert select_items[3]["type"] == "separator"
-    assert select_items[4]["label"] == "tr:menu.select.selection_groups"
-    assert select_items[4]["enabled"] is True
+    assert select_items[4]["type"] == "separator"
+    assert all(select_items[index]["enabled"] is True for index in (1, 2, 5))
+    for index, flag in [(0, "select_all_called"), (1, "deselect_all_called"), (2, "invert_called")]:
+        select_items[index]["callback"]()
+        assert state[flag] is True
     revealed = []
     state["panels"]["lfs.rendering"] = SimpleNamespace(
         reveal_selection_groups=lambda: revealed.append(True) or True
     )
-    assert select_items[4]["callback"]() is True
+    select_items[3]["callback"]()
+    assert settings.isolate_selected_gaussians
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(select_mod.lf, "get_render_settings", lambda: None)
+        select_items[3]["callback"]()
+        assert not select_mod.SelectMenu().menu_items()[3]["enabled"]
+    assert select_items[5]["callback"]() is True
     assert state["main_panel_active_tab"] == "lfs.rendering"
     assert revealed == [True]
     assert state["panel_enabled"] == []
@@ -322,7 +342,7 @@ def test_menu_helpers_and_builtin_schemas(monkeypatch):
     state["active_tool"] = "builtin.translate"
     select_items = select_mod.SelectMenu().menu_items()
     assert select_items[0]["enabled"] is False
-    assert select_items[4]["callback"]() is True
+    assert select_items[5]["callback"]() is True
     assert revealed == [True, True]
 
     state["active_tool"] = "builtin.select"
@@ -496,11 +516,14 @@ def test_tools_menu_contains_processing_and_python_tools(monkeypatch):
     items = tools_mod.ToolsMenu().menu_items()
     labels = [item.get("label") for item in items]
     assert labels == ["tr:menu.file.mesh_to_splat", "tr:menu.file.extract_video_frames",
-                      "tr:rendering_panel.section_simplify", "tr:collision.title", None, "tr:menu.tools.developer", "tr:menu.tools.plugin_marketplace"]
-    items[5]["items"][0]["callback"]()
-    items[2]["callback"]()
+                      "tr:menu.file.camera_tracking", "tr:rendering_panel.section_simplify",
+                      "tr:collision.title", None, "tr:menu.tools.developer", "tr:menu.tools.plugin_marketplace"]
+    by_label = {item.get("label"): item for item in items}
+    assert by_label["tr:menu.file.camera_tracking"]["operator_id"] == "lfs_plugins.file_menu.CameraTrackingOperator"
+    by_label["tr:menu.tools.developer"]["items"][0]["callback"]()
+    by_label["tr:rendering_panel.section_simplify"]["callback"]()
     state["panels"]["lfs.collision"] = SimpleNamespace(show=lambda export=False: state.__setitem__("collision_export", export))
-    items[3]["callback"]()
+    by_label["tr:collision.title"]["callback"]()
     assert state["collision_export"] is False
 
     assert state["python_console_shown"] == 1
@@ -511,7 +534,9 @@ def test_developer_system_console_is_windows_only(monkeypatch, platform):
     state = _install_lichtfeld_stub(monkeypatch)
     monkeypatch.setattr(sys, "platform", platform)
     tools_mod = _import_tools_menu(monkeypatch)
-    items = tools_mod.ToolsMenu().menu_items()[5]["items"]
+    menu = tools_mod.ToolsMenu().menu_items()
+    developer = next(item for item in menu if item.get("label") == "tr:menu.tools.developer")
+    items = developer["items"]
     assert items[0]["label"] == "tr:menu.tools.python_console"
     assert len(items) == (2 if platform == "win32" else 1)
     if platform == "win32":

@@ -1,0 +1,300 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <core/error.hpp>
+#include <core/tensor.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace lfs::slam {
+
+    // Frame numbering of one clip on the capture timeline that CaptureMaskSpec is indexed by.
+    struct SourceFrameClock {
+        uint64_t start_frame = 0;
+        double fps = 30.0;
+        [[nodiscard]] uint64_t at(double local_seconds) const noexcept {
+            return start_frame + static_cast<uint64_t>(std::max(0.0, std::round(local_seconds * fps)));
+        }
+    };
+
+    enum class OperatorMaskStatus : uint8_t { Off,
+                                              Masked,
+                                              Partial,
+                                              NotFound,
+                                              MissingWeights,
+                                              Failed,
+                                              Cancelled };
+
+    [[nodiscard]] constexpr const char* operatorMaskStatusName(const OperatorMaskStatus status) {
+        switch (status) {
+        case OperatorMaskStatus::Off:
+            return "off";
+        case OperatorMaskStatus::Masked:
+            return "masked";
+        case OperatorMaskStatus::Partial:
+            return "partial";
+        case OperatorMaskStatus::NotFound:
+            return "not_found";
+        case OperatorMaskStatus::MissingWeights:
+            return "missing_weights";
+        case OperatorMaskStatus::Failed:
+            return "failed";
+        case OperatorMaskStatus::Cancelled:
+            return "cancelled";
+        }
+        return "off";
+    }
+
+    // Unified per-lens + per-frame valid-pixel mask stack shared across Stage 3 masking,
+    // Stage 4 SLAM feature extraction/matching/colorization/BA, and Stage 5 dataset export.
+    // Convention: 255 (nonzero) = valid pixel kept for tracking & training; 0 = masked/ignored.
+    struct CaptureMaskSpec {
+        bool enable_lens_circle = true;
+        double lens_circle_radius_fraction = 0.455;
+        bool enable_rim_occluder = true;
+
+        static constexpr size_t kMaxMaskLenses = 32;
+
+        // Static per-lens valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Applies to every frame of that lens (e.g. static brush paint over rig/hand/stick).
+        // Default-sized to 2 for backward compatibility; grows up to kMaxMaskLenses for N-camera rigs.
+        std::vector<core::Tensor> static_lens_valid_mask{2};
+
+        // Static per-lens unmask mask (CPU uint8 [H, W], nonzero=explicitly erased across all frames).
+        // Restores pixels masked by static/rim/tracked-SAM layers while preserving the optical base
+        // lens circle, external file-backed static masks, and explicit per-frame painted masks.
+        std::vector<core::Tensor> static_lens_unmask_mask{2};
+
+        // External file-backed static lens mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Stored separately from static_lens_valid_mask so attaching a lens mask PNG does not
+        // overwrite static brush paint or rim occluders, and per-frame brush erasers do not
+        // erase the external lens mask.
+        std::vector<core::Tensor> external_static_lens_valid_mask{2};
+        // Additional additive external file-backed static lens mask layers per lens, retained at
+        // their native resolution and resampled once at composition time so stacking is associative.
+        std::vector<std::vector<core::Tensor>> extra_external_static_lens_masks{2};
+
+        struct ClipMask {
+            size_t lens;
+            uint64_t first;
+            uint64_t stop;
+            core::Tensor valid;
+        };
+        std::vector<ClipMask> clip_masks;
+        std::vector<ClipMask> clip_unmask_masks;
+
+        // Per-lens, per-source-frame-index valid-pixel mask (CPU uint8 [H, W], 255=keep, 0=masked).
+        // Combines tracked SAM 2 masks and per-frame brush touch-ups.
+        struct FrameMask {
+            core::Tensor valid;
+            // An edited frame can already include the static contribution after erasing.
+            bool replaces_static = false;
+            // Keep the baked clip paint even when a separate lens mask is supplied.
+            bool includes_edited_paint = false;
+            // Apply valid on top of an existing disk-backed frame_mask_paths PNG
+            // (used for explicit user paint/SAM edits; false for preview copies of disk SAM masks).
+            bool apply_over_file_mask = false;
+            // Optional per-frame explicit user erasure mask (CPU uint8 [H, W], nonzero = erased).
+            core::Tensor unmask;
+        };
+        std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
+
+        [[nodiscard]] const core::Tensor* clipMask(size_t lens, uint64_t frame) const noexcept;
+        [[nodiscard]] const core::Tensor* clipUnmaskMask(size_t lens, uint64_t frame) const noexcept;
+
+        [[nodiscard]] const FrameMask* frameMask(size_t lens, uint64_t frame) const noexcept;
+
+        // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
+        // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
+        std::vector<std::unordered_map<uint64_t, std::filesystem::path>> frame_mask_paths{2};
+
+        // Bit-packed kAutomaticSide^2 occluder mask of one source frame, bit set = masked.
+        struct AutomaticMask {
+            uint64_t frame = 0;
+            std::vector<uint64_t> masked;
+            uint64_t clip_first = 0;
+            uint64_t clip_stop = std::numeric_limits<uint64_t>::max();
+            // Maximum frame gap across which two adjacent samples may interpolate or extrapolate
+            // (0 disables gap bounding for legacy direct test fixtures).
+            uint64_t max_gap = 0;
+        };
+        static constexpr int kAutomaticSide = 512;
+        static constexpr size_t kAutomaticWords = size_t(kAutomaticSide) * kAutomaticSide / 64;
+        // Automatic operator masks per lens, ascending by frame within each clip span.
+        // User unmask layers restore pixels masked here.
+        std::vector<std::vector<AutomaticMask>> automatic_masks{2};
+        bool automatic_masks_partial = false;
+
+        // Per-clip source-frame spans [first, stop) where fixed rig calibration swaps
+        // calibrated lens 0 <-> lens 1 relative to source-stream order.
+        struct LensSwapSpan {
+            uint64_t first = 0;
+            uint64_t stop = 0;
+        };
+        std::vector<LensSwapSpan> swapped_dual_lens_spans;
+        // True when automatic_masks were generated directly in calibrated lens order.
+        bool automatic_masks_in_calibrated_order = false;
+
+        [[nodiscard]] size_t sourceLensFor(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] size_t automaticLensFor(size_t lens, uint64_t source_frame_index) const noexcept;
+
+        [[nodiscard]] CaptureMaskSpec clone() const;
+        [[nodiscard]] std::shared_ptr<const CaptureMaskSpec> snapshot() const;
+        [[nodiscard]] bool isFrozen() const noexcept { return frozen_; }
+        void markFrozen() noexcept { frozen_ = true; }
+
+        void ensureLensCount(size_t n);
+        bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        // Combines another static mask file additively (pixel-wise min) onto `lens`.
+        bool addStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        size_t loadFrameMasksFromDirectory(size_t lens, const std::filesystem::path& dir_path);
+
+        [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
+        [[nodiscard]] bool hasExternalMasks() const noexcept;
+        [[nodiscard]] bool hasAutomaticMasks() const noexcept;
+        [[nodiscard]] bool hasFrameMask(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] bool hasDynamicMaskForFrame(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] bool hasStaticOverrideForLens(size_t src_lens) const noexcept;
+
+        // Composes only the frame-independent static layers for `src_lens` (optical base_native_mask,
+        // external static lens masks, and — unless overridden per-frame/per-clip — static brush paint/erase).
+        // Returns an invalid tensor when no static mask layer applies.
+        [[nodiscard]] core::Tensor composeStaticLensValidMask(
+            size_t src_lens,
+            int native_w,
+            int native_h,
+            const core::Tensor& base_native_mask) const;
+
+        // Renders the clip-scoped, gap-bounded automatic operator mask for (lens, source_frame_index)
+        // into a CPU uint8 [height, width] valid-pixel tensor (255 = keep, 0 = masked), or invalid if none.
+        [[nodiscard]] core::Tensor renderAutomaticMask(size_t lens,
+                                                       uint64_t source_frame_index,
+                                                       int width,
+                                                       int height) const;
+
+        // Evaluates whether normalized image coordinate (u_norm, v_norm) in [0, 1]^2 is valid
+        // across base_mask (if provided), static_lens_valid_mask[lens], and frame_valid_masks[lens][frame].
+        // clearance_norm_px is expressed in the coordinate space of base_w (or 364 if base_w == 0).
+        [[nodiscard]] bool isPixelValid(size_t lens,
+                                        uint64_t source_frame_index,
+                                        double u_norm,
+                                        double v_norm,
+                                        const uint8_t* base_mask = nullptr,
+                                        int base_w = 0,
+                                        int base_h = 0,
+                                        int clearance_px = 0) const noexcept;
+
+        // Composes base_lowres (size lw*lh, or empty for all-valid) with static and per-frame masks.
+        [[nodiscard]] std::vector<uint8_t> composeLowresValidMask(
+            size_t lens,
+            uint64_t source_frame_index,
+            int lw,
+            int lh,
+            const std::vector<uint8_t>& base_lowres) const;
+
+        // Composes base_native_mask ([native_h, native_w] CPU uint8, or invalid for all-valid)
+        // with static and per-frame masks (preferring native-resolution frame_mask_paths if present).
+        [[nodiscard]] core::Tensor composeNativeValidMask(
+            size_t lens,
+            uint64_t source_frame_index,
+            int native_w,
+            int native_h,
+            const core::Tensor& base_native_mask) const;
+
+    private:
+        bool frozen_ = false;
+    };
+
+    // Builds a CPU uint8 [height, width] circular fisheye valid mask (255 inside, 0 outside).
+    [[nodiscard]] core::Tensor buildFisheyeCircleMask(int width,
+                                                      int height,
+                                                      double cx,
+                                                      double cy,
+                                                      double radius_fraction = 0.455);
+
+    // Normalizes any valid 2D CPU uint8 tensor to contiguous binary 0/255 values.
+    [[nodiscard]] core::Tensor normalizeBinaryMaskU8(const core::Tensor& mask);
+
+    // Configuration for automatic dynamic-object and operator/tripod masking applied
+    // before SLAM feature extraction and depth fusion.
+    struct AutoMaskOptions {
+        bool enable_static_operator_tripod = true;
+        bool enable_dynamic_motion = true;
+        int work_width = 160;
+        int work_height = 90;
+        size_t static_warmup_frames = 8;
+        float static_std_threshold = 4.5f; // Grayscale temporal std cutoff for camera-attached static occluders.
+        float nadir_band_fraction = 0.42f; // Bottom vertical band where static operator/tripod may anchor.
+        float motion_residual_threshold = 24.0f;
+        float min_blob_fraction = 0.004f;  // Minimum connected moving blob area fraction to mask.
+        float max_masked_fraction = 0.40f; // Safety guard against masking whole-frame exposure/static camera.
+        int dilation_radius = 2;           // Low-res dilation safety halo around masked blobs.
+    };
+
+    // Detects a camera-attached static operator/tripod/selfie-stick silhouette anchored to the
+    // bottom/nadir border across a sequence of RGB frames. Returns a CPU uint8 [mask_h, mask_w]
+    // valid-pixel mask (255 = valid scene, 0 = masked occluder), or invalid tensor if none detected.
+    [[nodiscard]] core::Tensor detectStaticOperatorTripodMask(
+        const std::vector<core::Tensor>& frames_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Detects moving foreground objects between two consecutive RGB frames using ego-motion-
+    // compensated block residual + morphological connected-component filtering. Returns a CPU
+    // uint8 [mask_h, mask_w] valid-pixel mask (255 = static scene, 0 = dynamic foreground), or
+    // invalid tensor if no significant dynamic region is detected.
+    [[nodiscard]] core::Tensor detectDynamicMotionMask(
+        const core::Tensor& prev_rgb_u8,
+        const core::Tensor& curr_rgb_u8,
+        const AutoMaskOptions& options = {});
+
+    // Stateful online masker maintaining per-lens previous frames and static operator/tripod
+    // accumulators to synthesize valid-pixel masks before tracking and depth fusion.
+    class AutoDynamicMasker {
+    public:
+        explicit AutoDynamicMasker(AutoMaskOptions options = {});
+
+        // Synthesizes automatic static-occluder + dynamic-object valid mask for `rgb_u8` and
+        // composes (logical AND) with `existing_valid_mask` (if valid) at native image resolution.
+        [[nodiscard]] core::Tensor processFrame(size_t lens,
+                                                const core::Tensor& rgb_u8,
+                                                const core::Tensor& existing_valid_mask = {},
+                                                core::Tensor* automatic_only = nullptr);
+
+        void reset();
+
+    private:
+        struct LensState {
+            std::vector<uint8_t> prev_gray;
+            std::vector<std::vector<uint8_t>> warmup_grays;
+            core::Tensor cached_static_mask;
+            size_t static_warmup_attempts = 0;
+            bool static_evaluated = false;
+        };
+        AutoMaskOptions options_;
+        std::vector<LensState> lenses_;
+    };
+
+    // Resolves a CLI --camera-mask selector against the active SLAM capture layout.
+    [[nodiscard]] lfs::Result<size_t> resolveSlamCameraMaskTarget(
+        std::string_view camera,
+        size_t lens_count,
+        std::span<const std::string> lens_names = {},
+        std::span<const std::filesystem::path> lens_paths = {});
+
+    // Loads an external mask image from disk as a CPU uint8 [H, W] valid-pixel tensor (255=valid, 0=masked).
+    [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path);
+
+} // namespace lfs::slam

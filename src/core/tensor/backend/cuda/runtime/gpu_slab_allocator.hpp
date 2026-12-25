@@ -101,6 +101,20 @@ namespace lfs::core {
             }
         }
 
+        // Drops a stream's free-list entries without returning them to virgin when
+        // the stream could not be synchronized before destruction.
+        void quarantine_stream(cudaStream_t stream) {
+            for (auto& lists : free_lists_) {
+                std::lock_guard<std::mutex> lock(lists.mutex);
+                auto it = lists.per_stream.find(stream);
+                if (it == lists.per_stream.end()) {
+                    continue;
+                }
+                lists.count.fetch_sub(it->second.size(), std::memory_order_release);
+                lists.per_stream.erase(it);
+            }
+        }
+
         // Same, for every stream. Caller must have synchronized the device.
         void merge_all_streams_into_virgin() {
             for (auto& lists : free_lists_) {
@@ -485,7 +499,8 @@ namespace lfs::core {
             void* ptr = victim->second.back();
             victim->second.pop_back();
             lists.count.fetch_sub(1, std::memory_order_release);
-            bridgeStreams(victim->first, stream);
+            if (!bridgeStreams(victim->first, stream))
+                return nullptr;
             stats_.steal_count.fetch_add(1, std::memory_order_relaxed);
             return ptr;
         }

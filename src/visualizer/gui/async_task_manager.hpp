@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "core/temporal_export_options.hpp"
 
 #include <condition_variable>
 #include <cstdint>
@@ -52,6 +53,7 @@ namespace lfs::core {
 
 namespace lfs::vis {
     class VisualizerImpl;
+    class McpSceneExportTest;
     class VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
 
     namespace gui {
@@ -60,6 +62,22 @@ namespace lfs::vis {
         struct VideoExportEnvironmentState;
         struct VideoExportMeshRendererState;
         class AssistedMasking;
+
+        struct SceneExportOptions {
+            bool rad_flip_y = false;
+            bool rad_streamable = true;
+            int spz_version = 4;
+            bool include_provenance = true;
+            bool apply_modifiers = true; // Export the evaluated modifier result where a node has one.
+            int lod_levels = 4;
+            float lod_ratio = 0.5f;
+            int chunk_count_k = 512;
+            float chunk_extent = 16.0f;
+            int chunk_min_k = 8;
+            int kmeans_iterations = 10;
+            lfs::core::TemporalExportOptions temporal{};
+            bool export_stored_sh = false;
+        };
 
         class LFS_VIS_API AsyncTaskManager {
         public:
@@ -97,6 +115,7 @@ namespace lfs::vis {
             [[nodiscard]] bool collisionWorkerActive() const;
             void dropSceneReplacement();
             bool deferSceneReplacement(lfs::core::MoveOnlyFunction<void()> replacement);
+            [[nodiscard]] bool deferUntilSceneReplacement(lfs::core::MoveOnlyFunction<void()> action);
             [[nodiscard]] bool sceneReplacementRequired() const { return collision_worker_.valid() || collision_replacement_; }
             [[nodiscard]] bool sceneReplacementPending() const { return bool(collision_replacement_); }
             [[nodiscard]] std::optional<JobSnapshot> collisionJob() const { return jobs_.peek(collision_job_); }
@@ -120,15 +139,14 @@ namespace lfs::vis {
             [[nodiscard]] const AprilTagSceneApplyResult& aprilTagScanResult() const { return apriltag_state_.result; }
 
             // Export
-            void performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                               const std::vector<std::string>& node_names, int sh_degree,
-                               bool rad_flip_y = false,
-                               bool rad_streamable = true,
-                               int spz_version = 4,
-                               bool include_provenance = true,
-                               int lod_levels = 4, float lod_ratio = 0.5f, int chunk_count_k = 512,
-                               float chunk_extent = 16.0f, int chunk_min_k = 8, int kmeans_iterations = 10,
-                               bool apply_modifiers = true);
+            using ExportCompletion = lfs::core::MoveOnlyFunction<void(std::string)>;
+            lfs::Status performExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                      const std::vector<std::string>& node_names, int sh_degree,
+                                      const SceneExportOptions& options = {}, ExportCompletion completion = {});
+            lfs::Status performMcpExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         const std::vector<std::string>& node_names, int sh_degree,
+                                         const SceneExportOptions& options, ExportCompletion completion);
+            void shutdownExport();
             [[nodiscard]] bool isExporting() const {
                 return jobs_.anyRunning(JobType::Export);
             }
@@ -215,6 +233,10 @@ namespace lfs::vis {
             bool requestGalleryImportCancel();
             [[nodiscard]] bool canCancelImport() const;
             bool requestImportCancel();
+            [[nodiscard]] bool canCancelDatasetImport() const;
+            bool requestDatasetImportCancel();
+            bool queueSynchronizedColmapImport(const std::filesystem::path& path,
+                                               lfs::core::param::TrainingParameters params);
 
             [[nodiscard]] bool startSplatLoad(
                 std::vector<std::filesystem::path> paths,
@@ -314,6 +336,7 @@ namespace lfs::vis {
             void pollCameraSelectionCompletion();
             void cancelCameraSelection();
             [[nodiscard]] std::optional<JobSnapshot> cameraSelectionStatus() const { return jobs_.peek(camera_selection_state_.job); }
+            [[nodiscard]] bool activeCameraSelectionMutatesTrainingMask() const;
 
         private:
             bool startExternalPreviewWorker(std::shared_ptr<ExternalPreviewUpdate> update);
@@ -323,6 +346,7 @@ namespace lfs::vis {
             std::mutex external_preview_retirement_mutex_;
             std::vector<std::shared_ptr<ExternalPreviewUpdate>> external_preview_retired_;
             friend class CollisionJobsTest;
+            friend class lfs::vis::McpSceneExportTest;
             bool import_cancel_pending_ = false;
             bool importWorkersFinished() const;
             friend class lfs::vis::VisualizerImplResetTest_ImportWorkerFailureSettlesFailed_Test;
@@ -332,25 +356,24 @@ namespace lfs::vis {
                 glm::mat4 transform{1.0f};
                 // The training model with "Crop to ROI at end" on: exported cropped to its crop box.
                 std::optional<lfs::training::TrainingCropBoxGeometry> crop;
+                std::unique_ptr<lfs::core::SplatData> snapshot;
             };
 
-            void startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
-                                  std::vector<ExportSplatSource> splats,
-                                  int sh_degree,
-                                  bool borrow_single_identity,
-                                  std::shared_mutex* model_mutex,
-                                  bool rad_flip_y,
-                                  bool rad_streamable,
-                                  int spz_version,
-                                  lfs::core::ProvenanceStamp provenance,
-                                  int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-                                  std::optional<glm::vec3> background_color = std::nullopt);
+            lfs::Status startAsyncExport(lfs::core::ExportFormat format, const std::filesystem::path& path,
+                                         std::vector<ExportSplatSource> splats,
+                                         int sh_degree,
+                                         bool borrow_single_identity,
+                                         std::shared_mutex* model_mutex,
+                                         core::ProvenanceStamp provenance, std::optional<glm::vec3> background_color,
+                                         const SceneExportOptions& options, ExportCompletion completion);
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
             void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
-            void startAsyncImport(const std::filesystem::path& path,
-                                  const lfs::core::param::TrainingParameters& params);
+            bool startAsyncImport(const std::filesystem::path& path,
+                                  const lfs::core::param::TrainingParameters& params,
+                                  bool replace_on_commit = false, bool preserve_view = false,
+                                  const lfs::core::param::ExplicitTrainingOverrides& command_line = {});
             struct SplatLoadRequest {
                 std::filesystem::path path;
                 std::string name_hint;
@@ -388,6 +411,7 @@ namespace lfs::vis {
                 bool consolidation_pending = false;
                 std::optional<SplatLoadRequest> pending_render_request;
                 core::Uuid pending_render_node;
+                std::shared_ptr<core::SplatData> pending_environment; // joins the scene once its scan is accepted
                 std::vector<core::Uuid> previous_selection;
                 uint32_t attachment_selection_generation = 0;
                 bool validate_batch = false;
@@ -428,6 +452,7 @@ namespace lfs::vis {
             [[nodiscard]] bool
             beginJob(JobHandle& handle, JobType type,
                      std::string stage);
+            bool settlePendingJob(JobHandle handle);
             void settlePendingJobs();
             void settleAprilTagScan() noexcept;
 
@@ -453,7 +478,7 @@ namespace lfs::vis {
             JobHandle collision_job_;
             std::future<void> collision_worker_;
             std::stop_source collision_stop_;
-            lfs::core::MoveOnlyFunction<void()> collision_replacement_;
+            lfs::core::MoveOnlyFunction<bool()> collision_replacement_;
             std::shared_ptr<const core::CollisionVolume> collision_result_;
             uint64_t collision_epoch_ = 0;
             std::optional<core::Scene::CollisionSourceIdentity> collision_source_;
@@ -496,7 +521,9 @@ namespace lfs::vis {
                 size_t num_points{0};
                 bool success{false};
                 bool is_mesh{false};
+                bool replace_on_commit{false};
                 std::atomic<bool> apply_auto_crop{false};
+                bool preserve_view = false;
                 std::atomic<std::uint64_t> completion_generation{0};
                 std::chrono::steady_clock::time_point completion_time;
                 std::optional<lfs::io::LoadResult> load_result;
@@ -541,11 +568,12 @@ namespace lfs::vis {
                     Apply,
                     Settle,
                 };
-                struct CameraSnapshot {
+                struct CameraRecord {
                     core::Uuid uuid;
-                    std::filesystem::path image_path;
                     bool has_image = true;
                     bool training_enabled = false;
+                };
+                struct CameraGeometry {
                     glm::vec3 center{0.0f};
                     glm::vec3 forward{0.0f, 0.0f, 1.0f};
                     float fov = 0.0f;
@@ -558,6 +586,22 @@ namespace lfs::vis {
                     core::CameraModelType model = core::CameraModelType::PINHOLE;
                     glm::mat4 world_to_camera{1.0f};
                     bool pose_valid = false;
+                };
+                struct SelectionSnapshot {
+                    uint64_t document_epoch = 0;
+                    CameraSelectionOperation operation = CameraSelectionOperation::Random;
+                    core::Uuid camera_group_uuid;
+                    core::Uuid cropbox_uuid;
+                    bool has_cropbox = false;
+                    std::vector<glm::vec3> cropbox_points;
+                    glm::mat4 cropbox_world_to_local{1.0F};
+                    glm::vec3 cropbox_min{0.0F};
+                    glm::vec3 cropbox_max{0.0F};
+                    std::vector<CameraRecord> records;
+                    std::vector<std::filesystem::path> image_paths;
+                    std::vector<CameraGeometry> geometries;
+                    // EveryN only: the camera each record belongs to.
+                    std::vector<std::string> camera_keys;
                 };
                 struct SharpnessStamp {
                     std::uintmax_t size;
@@ -575,22 +619,20 @@ namespace lfs::vis {
                 JobHandle job;
                 std::atomic<Completion> completion{Completion::Idle};
                 mutable std::mutex mutex;
-                uint64_t document_epoch = 0;
-                uint64_t scene_generation = 0;
-                std::vector<core::Uuid> camera_uuids;
-                std::vector<CameraSnapshot> cameras;
-                core::Uuid camera_group_uuid;
-                core::Uuid cropbox_uuid;
-                std::vector<glm::vec3> cropbox_points;
-                glm::mat4 cropbox_world_to_local{1.0F};
-                glm::vec3 cropbox_min{0.0F};
-                glm::vec3 cropbox_max{0.0F};
-                bool has_cropbox = false;
-                bool select_nodes = false;
+                std::shared_ptr<const SelectionSnapshot> snapshot;
                 std::vector<size_t> selected_indices;
                 std::optional<std::jthread> thread;
             };
             CameraSelectionState camera_selection_state_;
+            [[nodiscard]] static constexpr bool cameraSelectionSelectsNodes(
+                const CameraSelectionOperation operation) noexcept {
+                return operation == CameraSelectionOperation::Blurry;
+            }
+            [[nodiscard]] static CameraSelectionState::CameraGeometry snapshotCameraSelectionGeometry(
+                const core::Scene& scene, const core::SceneNode& node);
+            [[nodiscard]] static bool sameCameraSelectionGeometry(
+                const CameraSelectionState::CameraGeometry& first,
+                const CameraSelectionState::CameraGeometry& second);
         };
 
     } // namespace gui

@@ -36,6 +36,13 @@ namespace lfs::core::nn::device {
         }
     }
 
+    // apply_activation compiled once per kernel instead of once per call site. For
+    // epilogues unrolled per accumulator where inlining GELU/SiLU into every copy makes
+    // the kernel several times larger (see store_c_f16).
+    inline __device__ __noinline__ float apply_activation_out_of_line(const float x, const int act) {
+        return apply_activation(x, act);
+    }
+
     __device__ __forceinline__ float ld_strided(const void* base, const long long index,
                                                 const bool is_half) {
         if (is_half) {

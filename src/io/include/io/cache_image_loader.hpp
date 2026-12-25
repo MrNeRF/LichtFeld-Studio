@@ -6,6 +6,8 @@
 
 #include "core/export.hpp"
 #include "core/image_sharpen.hpp"
+#include "core/tensor_image.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -18,15 +20,26 @@
 
 namespace lfs::core {
     class Tensor;
-    struct UndistortParams;
 } // namespace lfs::core
+
+namespace lfs::io::video {
+    class CubeLut;
+} // namespace lfs::io::video
 
 namespace lfs::io {
     struct MaskedImageFill;
 
     // Memory info
+    struct HostMemorySnapshot {
+        std::size_t total_ram = 0;
+        std::size_t available_ram = 0;
+        std::size_t total_swap = 0;
+        std::size_t free_swap = 0;
+    };
+
     std::size_t get_total_physical_memory();
     std::size_t get_available_physical_memory();
+    HostMemorySnapshot get_host_memory_snapshot();
 
     // Constants
     inline constexpr std::size_t BYTES_PER_GB = 1024ULL * 1024 * 1024;
@@ -49,11 +62,17 @@ namespace lfs::io {
         // Keeps floating-point files (EXR, float TIFF) at float precision instead of an integer decode.
         bool decode_float = false;
         bool mask_grayscale = false;
-        // Applied by the pipelined loader after resize and undistortion, before caching.
+        // Color conversion of RGB images, applied in floating point after resize and undistortion and before the
+        // result is rounded to the requested format.
+        std::shared_ptr<const video::CubeLut> input_lut;
+        // Applied by the pipelined loader after resize, undistortion and the input LUT, before caching.
         lfs::core::SharpenParams sharpen;
         // Cold staging only; never stored in queued requests or cache entries.
         const MaskedImageFill* masked_fill = nullptr;
     };
+
+    // Tells the user once per `warned` that converting 8-bit images can band. Other images leave it unset.
+    LFS_IO_API void warn_about_8bit_input_lut(const std::filesystem::path& path, std::atomic<bool>& warned);
 
     // CPU decode at native resolution, then the same GPU Lanczos downscale the nvImageCodec
     // path uses. Returns [3, H, W] in the requested dtype; decode_16bit keeps 16-bit samples
@@ -71,11 +90,13 @@ namespace lfs::io {
                                                   const LoadParams& params);
     LFS_IO_API lfs::core::Tensor upload_rgb_image(const std::uint16_t* data, int width, int height, int channels,
                                                   const LoadParams& params);
-    // Same for RGBA sources; returns float32 [4, H, W] with alpha in [0, 1].
+    // Same for RGBA sources; returns float32 [4, H, W] with alpha in [0, 1]. decode_float keeps the colors of
+    // float files unclamped, while alpha follows the 16-bit decode.
     LFS_IO_API lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, int resize_factor, int max_width, void* cuda_stream = nullptr,
         bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr,
-        bool force_masked_fill = false);
+        lfs::core::MaskSampling mask_sampling = lfs::core::MaskSampling::Continuous,
+        bool invert_three_class_alpha = false, bool decode_float = false);
 
     struct CachedImageData {
         std::shared_ptr<lfs::core::Tensor> tensor;
@@ -154,6 +175,8 @@ namespace lfs::io {
         std::unordered_map<std::string, CachedImageData> cpu_cache_;
         std::mutex cpu_cache_mutex_;
         std::set<std::string> image_being_loaded_cpu_;
+
+        std::atomic<bool> warned_8bit_input_lut_ = false;
 
         // JPEG blob cache
         std::unordered_map<std::string, CachedJpegBlob> jpeg_blob_cache_;

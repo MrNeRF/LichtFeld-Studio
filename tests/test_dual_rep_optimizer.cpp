@@ -221,15 +221,13 @@ TEST_F(DualRepOptimizer, JointEncodeZeroUnderBoundsExcludingZero) {
     std::memcpy(idx.ptr<int64_t>(), idx_h.data(), idx_h.size() * sizeof(int64_t));
     idx = idx.to(Device::GPU);
 
-    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(idx_h.size()),
-        n_attr,
-        bits,
-        n,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = n_attr,
+        .bits = bits};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(idx_h.size()), n);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     // Bounds must have been widened to include 0.
@@ -759,10 +757,11 @@ TEST_F(DualRepOptimizer, StepAndGradientResetUseExecutionQueue) {
             EXPECT_EQ(state->joint_bounds.stream(), consumer.native_handle());
         }
     }
+    // The step clears the gradients it used on its own queue, so nothing is left to reset here.
     optimizer.zero_grad(2);
     for (auto type : {ParamType::Means, ParamType::Sh0, ParamType::ShN,
                       ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
-        EXPECT_EQ(optimizer.get_grad(type).stream(), producer.native_handle());
+        EXPECT_EQ(optimizer.get_grad(type).stream(), consumer.native_handle());
         EXPECT_EQ(optimizer.get_grad(type).abs().max().item<float>(), 0.0f);
     }
 }

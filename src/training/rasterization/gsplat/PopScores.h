@@ -4,6 +4,7 @@
 
 #pragma once
 #include "Common.h"
+#include "TileBatch.h"
 #include <cuda_runtime.h>
 
 namespace gsplat_lfs {
@@ -26,6 +27,8 @@ namespace gsplat_lfs {
         const int32_t* ids;
         uint32_t width, height, tile_size, channels;
         CameraModelType camera_model;
+        TileRange tiles = {};
+        const float2* camera_rays_oct = nullptr; // optional cached camera rays, as in the forward
     };
-    void launch_pop_scores(const PopScoreInputs& inputs, double* scores, cudaStream_t stream);
+    void launch_pop_scores(Workspace& saved, const PopScoreInputs& inputs, double* scores, cudaStream_t stream);
 } // namespace gsplat_lfs

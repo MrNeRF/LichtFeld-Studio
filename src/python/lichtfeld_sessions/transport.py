@@ -10,6 +10,7 @@ import math
 import mmap
 import os
 import stat
+import sys
 from _lfs_path_io import Path, native_path
 import threading
 import time
@@ -196,6 +197,17 @@ def session_liveness(record):
     return "responsive"
 
 
+def _validate_temporal(record):
+    if "temporal" in record:
+        sample = record["temporal"]
+        if (not isinstance(sample, dict) or type(sample.get("frame_index")) is not int
+                or type(sample.get("frame_count")) is not int
+                or not 1 <= sample["frame_index"] <= sample["frame_count"] <= 2**31 - 1
+                or type(sample.get("capture_seconds")) not in (int, float)
+                or not 0 <= sample["capture_seconds"] <= sys.float_info.max):
+            raise ValueError("Invalid temporal training sample")
+
+
 def validate_session(record, expected_id=None):
     if not isinstance(record, dict) or not record:
         raise ValueError("Training session metadata is unavailable")
@@ -206,6 +218,7 @@ def validate_session(record, expected_id=None):
         raise ValueError("Invalid training session identity")
     if expected_id is not None and record["id"] != expected_id:
         raise ValueError("Training session identity changed; select the trainer again")
+    _validate_temporal(record)
     for key in ("iteration", "iterations", "count"):
         if key in record and (type(record[key]) is not int or not 0 <= record[key] <= 2**63 - 1):
             raise ValueError("Invalid training session counter: " + key)
@@ -427,6 +440,7 @@ def read_snapshot(record):
     if (not isinstance(record, dict) or type(record.get("protocol")) is not int
             or record["protocol"] != PROTOCOL):
         raise ValueError("Unsupported snapshot protocol")
+    _validate_temporal(record)
     for key in ("iteration", "count", "sh_degree", "bytes"):
         if type(record.get(key)) is not int or record[key] < 0:
             raise ValueError("Invalid snapshot counter: " + key)
@@ -526,8 +540,10 @@ class SessionPublisher:
         """Heartbeat-maintained demand; safe-boundary hooks do no filesystem IO."""
         return bool(self._clients_cache)
 
-    def publish(self, arrays, iteration, kind="preview", *, update_progress=True):
+    def publish(self, arrays, iteration, kind="preview", *, update_progress=True, temporal=None):
         snapshot = self.pool.write(arrays, iteration, kind)
+        if temporal is not None:
+            snapshot["temporal"] = temporal
         values = {"snapshot": snapshot}
         if update_progress:
             values.update(iteration=iteration, count=snapshot["count"])

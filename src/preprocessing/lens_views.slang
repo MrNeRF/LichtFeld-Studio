@@ -49,9 +49,16 @@ LensFace load_face() {
                 rays[3 * i + c] = valid ? ray[c] : asfloat(0x7fc00000u);
         }
 
-        void sample_face_kernel(const GsplatCamera model, Ptr<float, Access.ReadWrite> lens_rgb,
-                                           const int width, const int height, const LensFace face,
-                                           Ptr<float, Access.ReadWrite> face_rgb, uint tid) {
+        float read_channel<let kBytes : bool>(Ptr<float, Access.ReadWrite> image, const uint i) {
+            return kBytes ? float(((Ptr<uint8_t, Access.ReadWrite>)image)[i]) : image[i];
+        }
+
+        // kBytes: the images hold 8-bit RGB instead of floats; valid_mask and face_mask, 8-bit each, may be null.
+        void sample_face_kernel<let kBytes : bool>(const GsplatCamera model, Ptr<float, Access.ReadWrite> lens_rgb,
+                                                   Ptr<uint8_t, Access.ReadWrite> valid_mask,
+                                                   const int width, const int height, const LensFace face,
+                                                   Ptr<float, Access.ReadWrite> face_rgb,
+                                                   Ptr<uint8_t, Access.ReadWrite> face_mask, uint tid) {
             const uint i = tid;
             const int size = face.size;
             if (i >= uint(size) * size)
@@ -60,27 +67,42 @@ LensFace load_face() {
             const float3 face_ray = float3((float(i % size) + 0.5f - half) / face.focal,
                                       (float(i / size) + 0.5f - half) / face.focal, 1.0f);
             float2 uv;
-            const bool valid = gsplat_camera_to_image(model, to_camera(face, face_ray), uv);
+            const bool projected = gsplat_camera_to_image(model, to_camera(face, face_ray), uv);
+            const bool panorama = model.model == kGsplatEquirect;
             const float sx = uv.x - 0.5f;
-            const float sy = uv.y - 0.5f;
-            float rgb[3] = {0.5f, 0.5f, 0.5f};
-            if (valid && sx >= 0.0f && sy >= 0.0f && sx <= width - 1.0f && sy <= height - 1.0f) {
-                const int x0 = min(int(sx), width - 2 > 0 ? width - 2 : 0);
+            const float sy = panorama ? clamp(uv.y - 0.5f, 0.0f, height - 1.0f) : uv.y - 0.5f;
+            const float grey = kBytes ? 127.5f : 0.5f;
+            float rgb[3] = {grey, grey, grey};
+            uint valid = 0;
+            if (projected && isfinite(sx) && isfinite(uv.y) &&
+                (panorama || (sx >= 0.0f && sx <= width - 1.0f)) && sy >= 0.0f && sy <= height - 1.0f) {
+                // Longitude is periodic. Interpolate across the two outer columns.
+                const int x_floor = int(floor(sx));
+                const int x0 = panorama ? (x_floor + width) % width : min(int(sx), width - 2 > 0 ? width - 2 : 0);
                 const int y0 = min(int(sy), height - 2 > 0 ? height - 2 : 0);
-                const int x1 = min(x0 + 1, width - 1);
+                const int x1 = panorama ? (x0 + 1) % width : min(x0 + 1, width - 1);
                 const int y1 = min(y0 + 1, height - 1);
-                const float fx = sx - x0;
+                const float fx = sx - (panorama ? x_floor : x0);
                 const float fy = sy - y0;
+                valid = 255;
+                if ((uint64_t)valid_mask != 0)
+                    valid = uint(valid_mask[uint(fy < 0.5f ? y0 : y1) * width + (fx < 0.5f ? x0 : x1)]);
                 for (int c = 0; c < 3; ++c) {
-                    const float top = lens_rgb[(uint(y0) * width + x0) * 3 + c] * (1.0f - fx) +
-                                      lens_rgb[(uint(y0) * width + x1) * 3 + c] * fx;
-                    const float bottom = lens_rgb[(uint(y1) * width + x0) * 3 + c] * (1.0f - fx) +
-                                         lens_rgb[(uint(y1) * width + x1) * 3 + c] * fx;
+                    const float top = read_channel<kBytes>(lens_rgb, (uint(y0) * width + x0) * 3 + c) * (1.0f - fx) +
+                                      read_channel<kBytes>(lens_rgb, (uint(y0) * width + x1) * 3 + c) * fx;
+                    const float bottom = read_channel<kBytes>(lens_rgb, (uint(y1) * width + x0) * 3 + c) * (1.0f - fx) +
+                                         read_channel<kBytes>(lens_rgb, (uint(y1) * width + x1) * 3 + c) * fx;
                     rgb[c] = top * (1.0f - fy) + bottom * fy;
                 }
             }
-            for (int c = 0; c < 3; ++c)
-                face_rgb[3 * i + c] = rgb[c];
+            for (int c = 0; c < 3; ++c) {
+                if (kBytes)
+                    ((Ptr<uint8_t, Access.ReadWrite>)face_rgb)[3 * i + c] = uint8_t(floor(rgb[c] + 0.5f));
+                else
+                    face_rgb[3 * i + c] = rgb[c];
+            }
+            if ((uint64_t)face_mask != 0)
+                face_mask[i] = uint8_t(valid);
         }
 
         void project_face_kernel(const GsplatCamera model, const int width, const int height,
@@ -187,7 +209,9 @@ void setup(uint3 id : SV_DispatchThreadID) {
 [shader("compute")][numthreads(256,1,1)]
 void rays(uint3 id : SV_DispatchThreadID) { if (id.x < p.pixels) store_ray(gsplat_camera_load(p.camera), float2(id.x % p.width, id.x / p.width) + 0.5f, p.a, id.x); }
 [shader("compute")][numthreads(256,1,1)]
-void sampleFace(uint3 id : SV_DispatchThreadID) { sample_face_kernel(gsplat_camera_load(p.camera),p.a,p.width,p.height,load_face(),p.b,id.x); }
+void sampleFace(uint3 id : SV_DispatchThreadID) { sample_face_kernel<false>(gsplat_camera_load(p.camera),p.a,(Ptr<uint8_t, Access.ReadWrite>)0,p.width,p.height,load_face(),p.b,(Ptr<uint8_t, Access.ReadWrite>)0,id.x); }
+[shader("compute")][numthreads(256,1,1)]
+void sampleFaceU8(uint3 id : SV_DispatchThreadID) { sample_face_kernel<true>(gsplat_camera_load(p.camera),p.a,(Ptr<uint8_t, Access.ReadWrite>)p.b,p.width,p.height,load_face(),p.c,(Ptr<uint8_t, Access.ReadWrite>)p.d,id.x); }
 [shader("compute")][numthreads(256,1,1)]
 void projectFace(uint3 id : SV_DispatchThreadID) { project_face_kernel(gsplat_camera_load(p.camera),p.width,p.height,load_face(),p.a,p.b,p.c,p.d,p.e,p.f,id.x); }
 [shader("compute")][numthreads(256,1,1)]

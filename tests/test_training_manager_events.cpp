@@ -141,7 +141,7 @@ namespace {
             params.iterations = 12345;
             params.max_cap = 123456;
         });
-        manager_.applyPendingParams();
+        EXPECT_TRUE(manager_.applyPendingParams().empty());
         EXPECT_EQ(manager_.getTrainer()->getParams().optimization.to_json(),
                   before.optimization.to_json());
     }
@@ -152,7 +152,7 @@ namespace {
             params.means_lr = 0.00012f;
         });
         const auto expected = params_.copyActiveParams();
-        manager_.applyPendingParams();
+        EXPECT_TRUE(manager_.applyPendingParams().empty());
         EXPECT_EQ(manager_.getTrainer()->getParams().optimization.to_json(), expected.to_json());
     }
 
@@ -164,7 +164,7 @@ namespace {
             params.max_cap = 123456;
         });
         const auto expected = params_.copyActiveParams();
-        manager_.applyPendingParams();
+        EXPECT_TRUE(manager_.applyPendingParams().empty());
         EXPECT_EQ(manager_.getTrainer()->getParams().optimization.to_json(), expected.to_json());
     }
 

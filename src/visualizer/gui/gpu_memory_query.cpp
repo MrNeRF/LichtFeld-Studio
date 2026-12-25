@@ -8,10 +8,12 @@
 #include "core/tensor_backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #if LFS_HAS_CUDA
@@ -34,6 +36,9 @@
 namespace lfs::vis::gui {
 
     namespace {
+
+        std::mutex latest_memory_mutex;
+        GpuMemoryInfo latest_memory;
 
         std::string shortenGpuDeviceName(std::string name) {
             if (name.rfind("NVIDIA ", 0) == 0)
@@ -400,7 +405,7 @@ namespace lfs::vis::gui {
         return info.device_estimated ? "ui.vram_device_cuda_tooltip" : "ui.vram_device_nvml_tooltip";
     }
 
-    GpuMemoryInfo queryGpuMemory(const lfs::core::GpuBackend backend) {
+    static GpuMemoryInfo sampleGpuMemory(const lfs::core::GpuBackend backend) {
         const auto device = lfs::core::gpu_backend_device_info(backend);
 #ifdef __APPLE__
         // Metal and MoltenVK share one GPU and the host's memory.
@@ -442,8 +447,8 @@ namespace lfs::vis::gui {
 #else
         // NVML and the driver are sampled at most every 500 ms.
         static std::mutex cache_mutex;
-        static GpuMemoryInfo cached;
         static auto last_sample = std::chrono::steady_clock::time_point{};
+        static GpuMemoryInfo cached;
         std::lock_guard lock(cache_mutex);
         const auto now = std::chrono::steady_clock::now();
         if (last_sample != std::chrono::steady_clock::time_point{} &&
@@ -473,6 +478,18 @@ namespace lfs::vis::gui {
         last_sample = now;
         return info;
 #endif
+    }
+
+    GpuMemoryInfo queryGpuMemory(const lfs::core::GpuBackend backend) {
+        auto info = sampleGpuMemory(backend);
+        std::lock_guard lock(latest_memory_mutex);
+        latest_memory = info;
+        return info;
+    }
+
+    GpuMemoryInfo cachedGpuMemory() {
+        std::lock_guard lock(latest_memory_mutex);
+        return latest_memory;
     }
 
     float queryGpuUtilization() {

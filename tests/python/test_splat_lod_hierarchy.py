@@ -178,6 +178,68 @@ def test_build_splat_lod_hierarchy_tracks_global_node_ids_across_levels(monkeypa
     ]
 
 
+@pytest.mark.parametrize(("ratio", "expected_calls"), [(0.25, 1), (0.5, 2)])
+def test_temporal_hierarchy_stops_at_playback_group_floor(monkeypatch, ratio, expected_calls):
+    source = _FakeSplatData("temporal", 4)
+    source.is_temporal = True
+    coarsest = _FakeSplatData("coarsest", 2)
+    coarsest.is_temporal = True
+    calls = []
+
+    def simplify(data, *, ratio, **kwargs):
+        calls.append(data)
+        leaf_count = data.visible_count()
+        first_level = data is source
+        return _FakeSimplifyResult(
+            coarsest,
+            _FakeMergeTree(
+                leaf_count=leaf_count,
+                target_count=2,
+                post_prune_count=2,
+                requested_ratio=ratio,
+                final_roots=[0, 2] if first_level else [0, 1],
+                pruned_leaf_ids=[1, 3] if first_level else [],
+                merge_children=[],
+                merge_pass=[],
+            ),
+        )
+
+    module, _ = _import_hierarchy_module(monkeypatch, simplify, lambda *args, **kwargs: None)
+    hierarchy = module.build_splat_lod_hierarchy(source, ratio=ratio)
+
+    assert len(calls) == expected_calls
+    assert [level.row_node_ids for level in hierarchy.levels] == [[0, 1, 2, 3], [0, 2]]
+    assert hierarchy.levels[-1].target_count == 2
+    assert hierarchy.merge_node_ids == []
+
+
+def test_temporal_hierarchy_distinguishes_native_rounding_from_group_floor(monkeypatch):
+    source = _FakeSplatData("temporal", 25)
+    source.is_temporal = True
+
+    def simplify(data, *, ratio, **kwargs):
+        leaf_count = data.visible_count()
+        # 25 * (7 / 25) is slightly above seven, so native ceil gives eight.
+        keep_count = 8 if leaf_count == 25 else 3
+        return _FakeSimplifyResult(
+            _FakeSplatData("reduced", keep_count),
+            _FakeMergeTree(
+                leaf_count=leaf_count,
+                target_count=keep_count,
+                post_prune_count=keep_count,
+                requested_ratio=ratio,
+                final_roots=list(range(keep_count)),
+                pruned_leaf_ids=list(range(keep_count, leaf_count)),
+                merge_children=[],
+                merge_pass=[],
+            ),
+        )
+
+    module, _ = _import_hierarchy_module(monkeypatch, simplify, lambda *args, **kwargs: None)
+    hierarchy = module.build_splat_lod_hierarchy(source, ratio=0.279, max_levels=3)
+    assert [level.count for level in hierarchy.levels] == [25, 8, 3]
+
+
 def test_hierarchy_save_writes_sidecar_and_node_id_attributes(monkeypatch, tmp_path, numpy):
     source = _FakeSplatData("lod0", 4)
     lod1 = _FakeSplatData("lod1", 2)
@@ -231,6 +293,18 @@ def test_hierarchy_save_writes_sidecar_and_node_id_attributes(monkeypatch, tmp_p
     assert saved_plys[1]["name"] == "lod1"
     numpy.testing.assert_array_equal(saved_plys[0]["extra_attributes"]["node_id"], numpy.array([0, 1, 2, 3], dtype=numpy.float32))
     numpy.testing.assert_array_equal(saved_plys[1]["extra_attributes"]["node_id"], numpy.array([4, 5], dtype=numpy.float32))
+
+
+def test_save_creates_sidecar_directory_when_no_ply_levels_are_written(monkeypatch, tmp_path):
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("A level-zero-only hierarchy should write only its JSON sidecar")
+
+    module, _ = _import_hierarchy_module(monkeypatch, unexpected_call, unexpected_call)
+    hierarchy = module.build_splat_lod_hierarchy(_FakeSplatData("source", 4), max_levels=1)
+    result = hierarchy.save(tmp_path / "new", include_level0=False)
+
+    assert result["ply_paths"] == []
+    assert Path(result["json_path"]).is_file()
 
 
 def test_lichtfeld_module_exposes_build_splat_lod_hierarchy(lf):

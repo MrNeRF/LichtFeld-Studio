@@ -107,8 +107,7 @@ namespace lfs::training {
                 lfs::core::resolve_exportable_device_ptr(bounds));
             const auto* perm_ptr = perm.ptr<std::int64_t>();
 
-            Tensor dest_bounds = Tensor::empty_exact({n_bound_floats}, DataType::Float32);
-            dest_bounds.set_stream(stream);
+            Tensor dest_bounds = scratch.take_bounds({n_bound_floats});
             dest_bounds.zero_();
             auto* dest_mm = static_cast<float*>(
                 lfs::core::resolve_exportable_device_ptr(dest_bounds));
@@ -175,7 +174,7 @@ namespace lfs::training {
             auto* gathered = static_cast<float*>(scratch.zeroed(logical * sizeof(float)));
             if (gathered == nullptr) {
                 fallback = Tensor::zeros_direct(
-                    TensorShape({logical}), logical, Device::CUDA, DataType::Float32);
+                    TensorShape({logical}), logical, Device::GPU, DataType::Float32);
                 fallback.set_stream(stream);
                 gathered = fallback.ptr<float>();
             }
@@ -207,6 +206,13 @@ namespace lfs::training {
             core::shN_swizzled_gather_self_i64(source.ptr<float>(), destination.ptr<float>(), perm.ptr<int64_t>(),
                                                perm.numel(), 0, rest, static_cast<cudaStream_t>(target.native_handle()));
         }
+        const lfs::gpu_ops::MortonSortOps kCudaMortonSortOps{
+            .scratch_bytes = kernels::morton_permutation_scratch_bytes,
+            .permutation = [](const Tensor& means, const Tensor& scratch) {
+                return kernels::launch_morton_permutation(means, core::getCurrentCUDAStream(),
+                                                          const_cast<void*>(scratch.data_ptr()), scratch.bytes());
+            },
+        };
         const lfs::gpu_ops::MortonOps kCudaMortonOps{
             .permutation = permutation,
             .permute_joint = permute_joint,
@@ -220,5 +226,9 @@ namespace lfs::training {
 
     const lfs::gpu_ops::MortonOps& cuda_morton_ops() {
         return kCudaMortonOps;
+    }
+
+    const lfs::gpu_ops::MortonSortOps& cuda_morton_sort_ops() {
+        return kCudaMortonSortOps;
     }
 } // namespace lfs::training

@@ -7,6 +7,8 @@
 #include "core/export.hpp"
 #include "core/uuid.hpp"
 #include "gui/ui_texture.hpp"
+#include "io/video/video_color.hpp"
+#include "media/media_ingest.hpp"
 #include "media/video_frame_extractor.hpp"
 #include "media/video_player.hpp"
 #include "preprocessing/video_mask_extraction.hpp"
@@ -71,7 +73,8 @@ namespace lfs::gui {
         bool sharpness_enabled = false;
         preprocessing::VideoMaskExtractionOptions masking;
         bool generate_metadata = false;
-        bool convert_hdr_to_sdr = false;
+        io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode();
+        io::video::VideoSourceColor source_color;
         int rotation = 0; // 0, 90, 180, 270
     };
 
@@ -82,6 +85,7 @@ namespace lfs::gui {
 
         [[nodiscard]] bool isVideoPlaying() const override;
         [[nodiscard]] bool openVideoPath(const std::filesystem::path& path) override;
+        [[nodiscard]] bool openVideoPaths(const std::vector<std::filesystem::path>& paths) override;
         void shutdown() override;
         void suspendInput() override;
         [[nodiscard]] bool supportsDirectDraw() const override { return true; }
@@ -122,7 +126,8 @@ namespace lfs::gui {
 
         enum class TimelineDragTarget {
             None,
-            Playhead,
+            PlayheadPress,
+            PlayheadScrub,
             TrimStart,
             TrimEnd,
         };
@@ -158,8 +163,8 @@ namespace lfs::gui {
             int rotation = 0;
             double source_fps = 0.0;
             double duration = 0.0;
-            bool is_hdr = false;
-            bool hdr_to_sdr_supported = false;
+            io::video::VideoSourceColor source_color;
+            io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode();
             bool has_existing_output = false;
             BatchItemStatus status = BatchItemStatus::Pending;
             std::string error;
@@ -195,8 +200,12 @@ namespace lfs::gui {
         void clearStatusMessage();
         void clearErrorMessage();
 
-        void updatePreviewTexture();
-        [[nodiscard]] bool openVideo(const std::filesystem::path& path);
+        bool updatePreviewTexture();
+        [[nodiscard]] bool openVideo(const std::filesystem::path& path,
+                                     io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode());
+        void applyInputColor(io::video::VideoColorOptions color);
+        void selectInputColor(io::video::VideoColorOptions color); // the user's choice, stored with the queued video
+        void chooseCubeLut();
         [[nodiscard]] int calculateEstimatedFrames() const;
 
         bool ensureInitialized(lfs::vis::gui::RmlUIManager* manager);
@@ -208,7 +217,7 @@ namespace lfs::gui {
         void syncVideoPreview();
         void syncTimeline();
         void syncControls();
-        bool syncHdrControls();
+        bool syncColorControls();
         void syncExtractionStatus();
         void syncOutputPreview();
         void syncOverwritePrompt();
@@ -216,7 +225,8 @@ namespace lfs::gui {
         void handleClick(const std::string& id);
         void handleChange(const std::string& id, bool explicit_edit = true);
         void handleTimelineEvent(Rml::Event& event);
-        void seekFromTimeline(float mouse_x);
+        void seekFromTimeline(double time, bool scrubbing);
+        [[nodiscard]] double playheadTime() const;
         [[nodiscard]] double timelineTime(float mouse_x) const;
         void setTrimFromTimeline(TimelineDragTarget target, float mouse_x);
         void moveSegmentEdge(TimelineDragTarget target, std::size_t segment, double time);
@@ -330,6 +340,7 @@ namespace lfs::gui {
         bool texture_needs_update_ = true;
 
         TimelineDragTarget timeline_drag_target_ = TimelineDragTarget::None;
+        std::optional<double> timeline_seek_time_;
         std::size_t timeline_drag_segment_ = 0;
 
         std::optional<std::jthread> extraction_thread_;
@@ -449,15 +460,18 @@ namespace lfs::gui {
         Rml::Element* window_candidates_readout_el_ = nullptr;
         Rml::Element* generate_metadata_el_ = nullptr;
         Rml::Element* continue_batch_on_failure_el_ = nullptr;
-        Rml::Element* hdr_to_sdr_el_ = nullptr;
-        Rml::Element* hdr_to_sdr_row_el_ = nullptr;
+        Rml::ElementFormControlSelect* input_color_select_el_ = nullptr;
+        Rml::Element* input_color_row_el_ = nullptr;
+        Rml::Element* input_color_note_el_ = nullptr;
+        Rml::Element* choose_cube_btn_el_ = nullptr;
         Rml::Element* overwrite_overlay_el_ = nullptr;
         Rml::Element* overwrite_message_el_ = nullptr;
         Rml::Element* overwrite_cancel_btn_el_ = nullptr;
         Rml::Element* overwrite_delete_btn_el_ = nullptr;
         Rml::Element* overwrite_proceed_btn_el_ = nullptr;
         int rotation_deg_ = 0;
-        bool hdr_to_sdr_ = false;
+        // Belongs to the previewed video; every queued video keeps its own.
+        io::video::VideoColorOptions color_ = io::video::VideoColorOptions::autoMode();
         Rml::Element* rotation_cw_btn_el_ = nullptr;
         Rml::Element* rotation_ccw_btn_el_ = nullptr;
         Rml::Element* rotation_value_el_ = nullptr;

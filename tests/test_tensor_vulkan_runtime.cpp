@@ -287,9 +287,10 @@ namespace {
     }
 
     TEST_F(TensorVulkanRuntime, RecorderProtectsReadAllocationsUntilTimelineCompletion) {
-        // Catches a recorder that stamps allocation lifetime only for writes.
+        // Catches a recorder that stamps allocation lifetime only for writes. A freed buffer may be handed out again
+        // before its commands complete, as long as its next user runs after them.
         GpuBackendScope scope(GpuBackend::Vulkan);
-        Tensor source = Tensor::empty({4099}, Device::GPU);
+        Tensor source = Tensor::full({4099}, 3.f, Device::GPU);
         const uint64_t source_allocation =
             internal::storage_ref(source).meta->gpu_descriptor.native_allocation;
         const uint64_t completed_before =
@@ -297,20 +298,15 @@ namespace {
         const Tensor copy = source.clone();
         source = Tensor{};
 
-        const Tensor before_completion = Tensor::empty({4099}, Device::GPU);
-        EXPECT_NE(internal::storage_ref(before_completion)
+        const Tensor before_completion = Tensor::full({4099}, 7.f, Device::GPU);
+        EXPECT_EQ(internal::storage_ref(before_completion)
                       .meta->gpu_descriptor.native_allocation,
                   source_allocation);
-        EXPECT_EQ(internal::vulkan_completed_timeline_for_testing(),
-                  completed_before);
 
-        static_cast<void>(copy.cpu());
+        EXPECT_EQ(copy.to_vector(), std::vector<float>(4099, 3.f));
+        EXPECT_EQ(before_completion.to_vector(), std::vector<float>(4099, 7.f));
         EXPECT_GT(internal::vulkan_completed_timeline_for_testing(),
                   completed_before);
-        const Tensor after_completion = Tensor::empty({4099}, Device::GPU);
-        EXPECT_EQ(internal::storage_ref(after_completion)
-                      .meta->gpu_descriptor.native_allocation,
-                  source_allocation);
     }
 
 #if LFS_HAS_CUDA

@@ -227,7 +227,7 @@ namespace lfs::io {
             spz::GaussianCloud cloud;
             cloud.numPoints = num_points;
             cloud.shDegree = sh_degree;
-            cloud.antialiased = false;
+            cloud.antialiased = splat.is_antialiased();
 
             LOG_TIMER_DEBUG("SPZ export: pack");
             cloud.positions.resize(point_count * 3);
@@ -718,6 +718,7 @@ namespace lfs::io {
                     std::move(rotation),
                     std::move(opacity),
                     SCENE_SCALE);
+                splat.set_antialiased(packed.antialiased);
             }
             if (glb_transform) {
                 lfs::core::transform(splat, *glb_transform);
@@ -738,6 +739,8 @@ namespace lfs::io {
     }
 
     Result<void> save_spz(const SplatData& splat_data, const SpzSaveOptions& options_in) {
+        if (splat_data.temporal_time_range.has_value())
+            return make_error(ErrorCode::UNSUPPORTED_FORMAT, "This format cannot preserve temporal splat motion", options_in.output_path);
         SpzSaveOptions options = options_in;
         if (options.glb) {
             options.version = 3; // KHR_gaussian_splatting_compression_spz_2 readers expect gzip SPZ
@@ -788,6 +791,19 @@ namespace lfs::io {
         glm::dvec3 glb_half_extent{0.0};
         if (options.glb) {
             glb_center = recenter_for_glb(cloud, pack_options, glb_half_extent);
+        } else {
+            // Keep default fractionalBits=12 (<= +/-2048m) for normal scenes, but reduce
+            // precision gracefully when large-extent scenes (e.g., merged skybox shells)
+            // exceed the signed 24-bit fixed-point range.
+            double max_abs = 0.0;
+            for (const float coord : cloud.positions) {
+                if (std::isfinite(coord))
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(coord)));
+            }
+            if (max_abs > 2000.0) {
+                pack_options.fractionalBits = static_cast<uint8_t>(
+                    std::clamp(std::floor(std::log2(8300000.0 / max_abs)), 0.0, 12.0));
+            }
         }
 
 #ifdef SPZ_BUILD_EXTENSIONS

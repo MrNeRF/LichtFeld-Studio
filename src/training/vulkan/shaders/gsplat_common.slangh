@@ -1,24 +1,27 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Gsplat camera and unscented projection math. Matrices store columns as rows
+// Gsplat camera and splat math. Matrices store columns as rows
 // so indexed quaternion derivatives agree with the CUDA implementation.
 #include "../../../core/include/core/gpu_address.slangh"
 #include "../../../core/tensor/backend/vulkan/shaders/sh_decode.slangh"
 static const uint kGsplatTile = 16u;
-static const uint kGsplatBatch = 64u;
-static const uint kGsplatGradStride = 14u; // mean 3, scale 3, quat 4, opacity 1, rgb 3
+// Columns of a visible splat's gradient row: colour 3, unit-frame camera position 3, world-to-unit matrix 9, opacity 1.
+// A frame with a depth or normal gradient appends depth 1 and normal 3.
+static const uint kGsplatRowColumns = 16u;
+static const uint kGsplatGeometryRowColumns = 20u;
 static const float kGsplatAlphaMin = 1.0f / 255.0f;
 static const float kGsplatPi = 3.14159265358979323846f;
 static const float kGsplatNear = 0.01f;
 static const float kGsplatFar = 10000.0f;
-static const float kGsplatEps2d = 0.3f;
+static const float kGsplatMipPixels = 0.1f; // variance of the mip filter
 static const float kGsplatMargin = 0.1f;
 
 static const uint kGsplatPinhole = 0u;
 static const uint kGsplatFisheye = 2u;
 static const uint kGsplatEquirect = 3u;
 static const uint kGsplatThinPrism = 4u;
+static const uint kGsplatDistorted = 5u; // for shaders built per camera: a pinhole with coefficients
 
 // Written once per forward by gsplat_camera_setup; read by every other kernel.
 // Keep camera addresses as integers in parameter blocks, then cast after loading.
@@ -133,46 +136,50 @@ struct GsplatRay {
 // ---------------------------------------------------------------------------
 // Camera models (Cameras.cuh)
 
-static float gsplat_cbrt(const float x) {
-    return sign(x) * pow(abs(x), 1.0f / 3.0f);
+// The derivative of the given order of 1 + c.x s + c.y s^2 + c.z s^3 + c.w s^4.
+static float gsplat_quartic(const float4 c, const float s, const uint order) {
+    if (order == 0u)
+        return 1.0f + s * (c.x + s * (c.y + s * (c.z + s * c.w)));
+    if (order == 1u)
+        return c.x + s * (2.0f * c.y + s * (3.0f * c.z + s * 4.0f * c.w));
+    return order == 2u ? 2.0f * c.y + s * (6.0f * c.z + s * 12.0f * c.w) : 6.0f * c.z + s * 24.0f * c.w;
 }
 
-// Smallest positive root of 1 + a x + b x^2 + c x^3.
-static float gsplat_fisheye_max_angle(const float a, const float b, const float c) {
-    if (c == 0.0f) {
-        if (b == 0.0f)
-            return a >= 0.0f ? 3.402823466e38f : -1.0f / a;
-        float delta = a * a - 4.0f * b;
-        if (delta >= 0.0f) {
-            delta = sqrt(delta) - a;
-            if (delta > 0.0f)
-                return 2.0f / delta;
-        }
-        return 3.402823466e38f;
+// Halves [lo, hi], over which the derivative changes its sign once, down to that point.
+static float2 gsplat_quartic_root(const float4 c, float lo, float hi, const uint order) {
+    const bool positive = gsplat_quartic(c, lo, order) > 0.0f;
+    for (uint i = 0; i < 32u; ++i) {
+        const float middle = 0.5f * (lo + hi);
+        if ((gsplat_quartic(c, middle, order) > 0.0f) == positive)
+            lo = middle;
+        else
+            hi = middle;
     }
-    const float boc = b / c;
-    const float boc2 = boc * boc;
-    const float t1 = (9.0f * a * boc - 2.0f * b * boc2 - 27.0f) / c;
-    const float t2 = 3.0f * a / c - boc2;
-    const float delta = t1 * t1 + 4.0f * t2 * t2 * t2;
-    if (delta >= 0.0f) {
-        const float cube_root = gsplat_cbrt((sqrt(delta) + t1) / 2.0f);
-        if (cube_root != 0.0f) {
-            const float soln = (cube_root - (t2 / cube_root) - boc) / 3.0f;
-            if (soln > 0.0f)
-                return soln;
-        }
-        return 3.402823466e38f;
+    return float2(lo, hi);
+}
+
+// The first angle at which the radius theta + k1 theta^3 + ... + k4 theta^9 stops growing, at most pi. Its slope is a
+// quartic of s = theta^2. Between the roots of one derivative the next lower one only rises or only falls, so it has at
+// most one root there.
+static float gsplat_fisheye_fold(const float k1, const float k2, const float k3, const float k4) {
+    const float4 c = float4(3.0f * k1, 5.0f * k2, 7.0f * k3, 9.0f * k4);
+    const float end = kGsplatPi * kGsplatPi;
+    float points[6] = {0.0f, end, end, end, end, end};
+    uint count = 2;
+    for (uint order = 3; order > 0; --order) {
+        float roots[6] = {0.0f, end, end, end, end, end};
+        uint found = 1;
+        for (uint i = 0; i + 1u < count; ++i)
+            if ((gsplat_quartic(c, points[i], order) > 0.0f) != (gsplat_quartic(c, points[i + 1u], order) > 0.0f))
+                roots[found++] = gsplat_quartic_root(c, points[i], points[i + 1u], order).y;
+        for (uint i = 0; i < 6u; ++i)
+            points[i] = roots[i];
+        count = found + 1u;
     }
-    const float theta = atan2(sqrt(-delta), t1) / 3.0f;
-    const float t3 = 2.0f * sqrt(-t2);
-    float soln = 3.402823466e38f;
-    for (int i = -1; i <= 1; ++i) {
-        const float s = (t3 * cos(theta + float(i) * (2.0f * kGsplatPi / 3.0f)) - boc) / 3.0f;
-        if (s > 0.0f)
-            soln = min(soln, s);
-    }
-    return soln;
+    for (uint i = 0; i + 1u < count; ++i)
+        if (!(gsplat_quartic(c, points[i + 1u], 0u) > 0.0f))
+            return sqrt(gsplat_quartic_root(c, points[i], points[i + 1u], 0u).x);
+    return kGsplatPi;
 }
 
 // theta + k1 theta^3 + ... + k4 theta^9 and its derivative.
@@ -323,8 +330,13 @@ static float2 gsplat_undistort(GsplatCamera cam, const float2 uv0, out bool conv
     return float2(x, y);
 }
 
-// World ray through a render-space pixel position.
-static GsplatRay gsplat_pixel_ray(GsplatCamera cam, const float2 pixel) {
+struct GsplatCameraRay {
+    float3 dir; // unit length, camera space
+    bool valid;
+};
+
+// Camera-space ray through a render-space pixel position.
+static GsplatCameraRay gsplat_camera_ray(GsplatCamera cam, const float2 pixel) {
     float3 ray = float3(0.0f, 0.0f, 1.0f);
     bool valid = true;
     if (cam.model == kGsplatEquirect) {
@@ -371,10 +383,50 @@ static GsplatRay gsplat_pixel_ray(GsplatCamera cam, const float2 pixel) {
             }
         }
     }
-    if (!valid)
+    return GsplatCameraRay(valid ? ray : float3(0.0f), valid);
+}
+
+// Camera rays are cached as octahedral unit vectors, whose coordinates stay within [-1, 1]. A first
+// coordinate with every exponent bit set marks a pixel without a ray.
+static const uint kGsplatNoRay = 0x7fc00000u;
+
+static float2 gsplat_encode_ray(const GsplatCameraRay ray) {
+    const float l1 = abs(ray.dir.x) + abs(ray.dir.y) + abs(ray.dir.z);
+    if (!ray.valid || !(l1 > 0.0f) || !isfinite(l1))
+        return float2(asfloat(kGsplatNoRay), asfloat(kGsplatNoRay));
+    const float2 oct = ray.dir.xy / l1;
+    if (ray.dir.z < 0.0f)
+        return float2((1.0f - abs(oct.y)) * (oct.x >= 0.0f ? 1.0f : -1.0f), (1.0f - abs(oct.x)) * (oct.y >= 0.0f ? 1.0f : -1.0f));
+    return oct;
+}
+
+static GsplatCameraRay gsplat_decode_ray(const float2 oct) {
+    if ((asuint(oct.x) & 0x7f800000u) == 0x7f800000u)
+        return GsplatCameraRay(float3(0.0f), false);
+    float3 ray = float3(oct, 1.0f - abs(oct.x) - abs(oct.y));
+    if (ray.z < 0.0f) {
+        ray.x += ray.x >= 0.0f ? ray.z : -ray.z;
+        ray.y += ray.y >= 0.0f ? ray.z : -ray.z;
+    }
+    return GsplatCameraRay(ray * rsqrt(dot(ray, ray)), true);
+}
+
+static GsplatRay gsplat_world_ray(GsplatCamera cam, const GsplatCameraRay ray) {
+    if (!ray.valid)
         return GsplatRay(float3(0.0f), float3(0.0f), false);
-    const float3x3 R = cam.R;
-    return GsplatRay(cam.origin, mul(ray, transpose(R)), true);
+    return GsplatRay(cam.origin, mul(ray.dir, transpose(cam.R)), true);
+}
+
+// World ray through a render-space pixel position.
+static GsplatRay gsplat_pixel_ray(GsplatCamera cam, const float2 pixel) {
+    return gsplat_world_ray(cam, gsplat_camera_ray(cam, pixel));
+}
+
+// The world ray of a pixel of a render `width` wide, from the cached camera rays when `rays` is not null.
+static GsplatRay gsplat_frame_ray(GsplatCamera cam, const uint64_t rays, const uint width, const uint2 pixel) {
+    if (rays != 0)
+        return gsplat_world_ray(cam, gsplat_decode_ray(elementAt<float2>(rays, uint64_t(pixel.y) * width + pixel.x)[0]));
+    return gsplat_pixel_ray(cam, float2(pixel) + 0.5f);
 }
 
 struct GsplatSetupParams {
@@ -421,27 +473,7 @@ void gsplat_camera_setup(GsplatSetupParams p) {
         const float max_x = max(res.x - p.cx, p.cx);
         const float max_y = max(res.y - p.cy, p.cy);
         const float max_radius = sqrt(max_x * max_x + max_y * max_y);
-        float max_angle;
-        if (k4 == 0.0f) {
-            max_angle = sqrt(gsplat_fisheye_max_angle(3.0f * k1, 5.0f * k2, 7.0f * k3));
-        } else {
-            // Newton on the derivative polynomial from 1.57.
-            float x = 1.57f;
-            bool converged = false;
-            for (int j = 0; j < 20; ++j) {
-                const float x2 = x * x;
-                const float f = 1.0f + x2 * (3.0f * k1 + x2 * (5.0f * k2 + x2 * (7.0f * k3 + x2 * (9.0f * k4))));
-                const float df = x * (6.0f * k1 + x2 * (20.0f * k2 + x2 * (42.0f * k3 + x2 * (72.0f * k4))));
-                const float dx = f / df;
-                x -= dx;
-                if (abs(dx) < 1e-6f) {
-                    converged = true;
-                    break;
-                }
-            }
-            max_angle = (!converged || x <= 0.0f) ? 3.402823466e38f : x;
-        }
-        cam.max_angle = min(min(max_angle, kGsplatPi), max(max_radius / p.fx, max_radius / p.fy));
+        cam.max_angle = min(gsplat_fisheye_fold(k1, k2, k3, k4), max(max_radius / p.fx, max_radius / p.fy));
         // Newton seeds on the line through the origin and the radius the lens reaches at
         // max_angle, so it starts below the turning point for every radius up to it: a lens
         // whose widest angle lies beyond half the image width keeps its rim.
@@ -581,32 +613,7 @@ static void gsplat_sh_basis(const float3 dir, const uint degree, out float b[16]
 }
 
 // ---------------------------------------------------------------------------
-// Projection, SH colour and tile count per gaussian (ProjectionUT3DGSFused.cu,
-// IntersectTile.cu first pass, spherical_harmonics_swizzled_fwd).
-
-struct GsplatProjectParams {
-    uint64_t camera;
-    Ptr<float, Access.ReadWrite> means;
-    Ptr<float, Access.ReadWrite> scales;
-    Ptr<float, Access.ReadWrite> quats;
-    Ptr<float, Access.ReadWrite> opacities;
-    Ptr<float, Access.ReadWrite> sh0;
-    uint64_t sh_rest;                           // swizzled float storage
-    Ptr<uint16_t, Access.ReadWrite> sh_codes;   // swizzled Q16 storage
-    uint64_t sh_bounds;                         // Q16 bounds, float2 per 256 primitives
-    Ptr<int, Access.ReadWrite> radii;           // [N, 2]
-    Ptr<float, Access.ReadWrite> means2d;       // [N, 2]
-    Ptr<float, Access.ReadWrite> colors;        // [N, 3]
-    Ptr<uint, Access.ReadWrite> depth_keys;     // [N]
-    Ptr<int64_t, Access.ReadWrite> tile_counts; // [N]
-    uint count;
-    uint width, height;
-    uint tiles_x, tiles_y;
-    uint degree;
-    uint layout_rest;
-    uint sh_format;
-    uint64_t mip;
-};
+// Mip filter: the variance added to every squared scale and the factor on the opacity, one pair per splat.
 
 float3 gsplat_filtered_scale(float3 scale, uint64_t mip, uint i) {
     if (mip == 0) return scale;
@@ -617,143 +624,6 @@ float gsplat_filter_compensation(uint64_t mip, uint i) {
     return ((Ptr<float2, Access.Read>)mip)[i].y;
 }
 
-struct GsplatTileRect {
-    uint x0, y0, x1, y1;
-};
-
-static GsplatTileRect gsplat_tile_rect(const float2 mean, const int2 radius, const uint tiles_x, const uint tiles_y) {
-    const float tile = float(kGsplatTile);
-    const float rx = float(radius.x) / tile, ry = float(radius.y) / tile;
-    const float tx = mean.x / tile, ty = mean.y / tile;
-    return GsplatTileRect(uint(clamp(floor(tx - rx), 0.0f, float(tiles_x))), uint(clamp(floor(ty - ry), 0.0f, float(tiles_y))),
-                          uint(clamp(ceil(tx + rx), 0.0f, float(tiles_x))), uint(clamp(ceil(ty + ry), 0.0f, float(tiles_y))));
-}
-
-void gsplat_project(GsplatProjectParams p, uint g) {
-    if (g >= p.count)
-        return;
-    GsplatCamera cam = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
-    p.radii[g * 2u] = 0;
-    p.radii[g * 2u + 1u] = 0;
-    p.tile_counts[g] = 0;
-    p.depth_keys[g] = 0xffffffffu;
-
-    const float3 mean = gsplat_load3(p.means, g);
-    const float3x3 view_R = cam.R;
-    const float3 mean_c = mul(mean, view_R) + cam.t;
-    if ((cam.model==kGsplatPinhole?mean_c.z:length(mean_c)) < kGsplatNear || (cam.model==kGsplatPinhole?mean_c.z:length(mean_c)) > kGsplatFar)
-        return;
-
-    const float3 scale = exp(gsplat_load3(p.scales, g));
-    float4 quat = gsplat_load4(p.quats, g);
-    const float quat_length = length(quat);
-    quat = quat_length > 0.0f ? quat / quat_length : float4(1.0f, 0.0f, 0.0f, 0.0f);
-    const float3x3 rotation = gsplat_rotmat(quat);
-
-    // Unscented transform: alpha 0.1, beta 2, kappa 0, all sigma points valid.
-    const float D = 3.0f, ut_alpha = 0.1f, ut_beta = 2.0f;
-    const float lambda = ut_alpha * ut_alpha * D - D;
-    const float spread = sqrt(D + lambda);
-    const float w_mean0 = lambda / (D + lambda);
-    const float w_cov0 = lambda / (D + lambda) + (1.0f - ut_alpha * ut_alpha + ut_beta);
-    const float w_i = 1.0f / (2.0f * (D + lambda));
-
-    float2 image_points[7];
-    float2 image_mean = float2(0.0f);
-    for (uint i = 0; i < 7u; ++i) {
-        float3 point = mean;
-        if (i > 0u) {
-            const uint axis = (i - 1u) % 3u;
-            const float3 delta = spread * scale[axis] * rotation[axis];
-            point = i <= 3u ? mean + delta : mean - delta;
-        }
-        if (!gsplat_camera_to_image(cam, mul(point, view_R) + cam.t, image_points[i]))
-            return;
-        image_mean += (i == 0u ? w_mean0 : w_i) * image_points[i];
-    }
-    float c00 = 0.0f, c01 = 0.0f, c11 = 0.0f;
-    for (uint i = 0; i < 7u; ++i) {
-        const float2 d = image_points[i] - image_mean;
-        const float w = i == 0u ? w_cov0 : w_i;
-        c00 += w * d.x * d.x;
-        c01 += w * d.x * d.y;
-        c11 += w * d.y * d.y;
-    }
-    if (cam.model == kGsplatEquirect)
-        image_mean -= cam.offset;
-
-    const float det_orig = c00 * c11 - c01 * c01;
-    float blur = kGsplatEps2d;
-    float mipCompensation = 1;
-    if (p.mip != 0) {
-        const float3 direction = normalize(mean_c);
-        const float3 u = normalize(cross(direction, abs(direction.x) < 0.9f ? float3(1,0,0) : float3(0,1,0)));
-        float h = 1e-3f * length(mean_c);
-        float2 pu, pv;
-        float sigma2 = 0;
-        blur = 0.1f;
-        if (gsplat_camera_to_image(cam, mean_c + h * u, pu) &&
-            gsplat_camera_to_image(cam, mean_c + h * cross(direction,u), pv)) {
-            float2 ju = (pu - image_points[0]) / h, jv = (pv - image_points[0]) / h;
-            float determinant = ju.x*jv.y - jv.x*ju.y;
-            if (abs(determinant) > 0 && isfinite(blur / abs(determinant))) {
-                sigma2 = blur / abs(determinant);
-                float halfTrace = 0.5f * (dot(ju,ju) + dot(jv,jv));
-                blur = max(blur, sigma2 * (halfTrace + sqrt(max(0.f,halfTrace*halfTrace-determinant*determinant))));
-            }
-        }
-        float3 d = mul(rotation, normalize(mean-cam.origin));
-        float3 a = scale*scale, b = a + sigma2;
-        float original = dot(d*d, a.yzx*a.zxy);
-        float dilated = dot(d*d, b.yzx*b.zxy);
-        mipCompensation = dilated > 0 ? sqrt(original / dilated) : 1;
-        ((Ptr<float2, Access.ReadWrite>)p.mip)[g] = float2(sigma2, mipCompensation);
-    }
-    c00 += blur;
-    c11 += blur;
-    const float det = c00 * c11 - c01 * c01;
-    const float compensation = p.mip != 0 ? mipCompensation : sqrt(max(0.0f, det_orig / det));
-    if (det <= 0.0f)
-        return;
-    const float opacity = gsplat_sigmoid(p.opacities[g]) * compensation;
-    if (opacity < kGsplatAlphaMin)
-        return;
-    const float extend = min(3.33f, sqrt(2.0f * log(opacity / kGsplatAlphaMin)));
-    const float b = 0.5f * (c00 + c11);
-    const float r1 = extend * sqrt(b + sqrt(max(0.01f, b * b - det)));
-    const float radius_x = ceil(min(extend * sqrt(c00), r1));
-    const float radius_y = ceil(min(extend * sqrt(c11), r1));
-    if (radius_x <= 0.0f && radius_y <= 0.0f)
-        return;
-    if (image_mean.x + radius_x <= 0.0f || image_mean.x - radius_x >= float(p.width) ||
-        image_mean.y + radius_y <= 0.0f || image_mean.y - radius_y >= float(p.height))
-        return;
-
-    const int2 radius = int2(int(radius_x), int(radius_y));
-    p.radii[g * 2u] = radius.x;
-    p.radii[g * 2u + 1u] = radius.y;
-    p.means2d[g * 2u] = image_mean.x;
-    p.means2d[g * 2u + 1u] = image_mean.y;
-    p.depth_keys[g] = asuint(cam.model == kGsplatPinhole ? mean_c.z : length(mean_c));
-    if (radius.x > 0 && radius.y > 0) {
-        const GsplatTileRect rect = gsplat_tile_rect(image_mean, radius, p.tiles_x, p.tiles_y);
-        p.tile_counts[g] = int((rect.y1 - rect.y0) * (rect.x1 - rect.x0));
-    }
-
-    float basis[16];
-    gsplat_sh_basis(mean - cam.origin, p.degree, basis);
-    const uint bases = (p.degree + 1u) * (p.degree + 1u);
-    const Ptr<float, Access.ReadWrite> sh0_row = rowAt(p.sh0, g, 3u), color_row = rowAt(p.colors, g, 3u);
-    for (uint c = 0; c < 3u; ++c) {
-        float color = basis[0] * sh0_row[c];
-        for (uint k = 1; k < bases; ++k) {
-            color += basis[k] * shReadCell(p.sh_rest, p.sh_bounds, p.sh_format,
-                                           p.layout_rest, p.count, g, (k - 1u) * 3u + c);
-        }
-        color_row[c] = color + 0.5f;
-    }
-}
-
 // The smallest scale defines the surface normal; orient it toward the camera.
 uint gsplat_normal_axis(float3 scales) { return scales.x <= scales.y && scales.x <= scales.z ? 0u : scales.y <= scales.z ? 1u : 2u; }
 float3 gsplat_geometry_normal(GsplatCamera cam,float3 mean,float3 scales,float4 quat) {
@@ -761,4 +631,81 @@ float3 gsplat_geometry_normal(GsplatCamera cam,float3 mean,float3 scales,float4 
     float3 normal=mul(world,cam.R);
     float3 position=mul(mean,cam.R)+cam.t;
     return normal*(dot(normal,position)>0 ? -1.f : 1.f);
+}
+
+// ---------------------------------------------------------------------------
+// Tile raster, shared by the forward and the backward walk so both blend the same splats with the same alpha.
+
+// 8x8 quadrants of the 16x16 tile at `corner` that the box around a projected splat touches; bit y * 2 + x.
+uint gsplat_quadrants(const float2 mean, const int2 radius, const float2 corner) {
+    if (any(radius <= 0))
+        return 15u;
+    const float2 lo = mean - float2(radius) - corner, hi = mean + float2(radius) - corner;
+    const uint columns = (hi.x >= 0.0f && lo.x <= 8.0f ? 5u : 0u) | (hi.x >= 8.0f && lo.x <= 16.0f ? 10u : 0u);
+    const uint rows = (hi.y >= 0.0f && lo.y <= 8.0f ? 3u : 0u) | (hi.y >= 8.0f && lo.y <= 16.0f ? 12u : 0u);
+    return columns & rows;
+}
+
+// The pixel pair of a lane: lanes 32q..32q+31 hold quadrant q, each two neighbours of a row.
+uint2 gsplat_lane_pixel(const uint tile, const uint tiles_x, const uint lane) {
+    const uint quadrant = lane >> 5;
+    return uint2((tile % tiles_x) * kGsplatTile + (quadrant & 1u) * 8u + (lane & 3u) * 2u,
+                 (tile / tiles_x) * kGsplatTile + (quadrant >> 1) * 8u + ((lane >> 2) & 7u));
+}
+
+// Squared unit-frame distance up to which a splat stays visible, or -2 for sizes whose squares leave the float range.
+float gsplat_reach(const float opacity, const float3 scale, const float3 gro) {
+    const float smallest = min(scale.x, min(scale.y, scale.z)), largest = max(scale.x, max(scale.y, scale.z));
+    const float far = max(abs(gro.x), max(abs(gro.y), abs(gro.z)));
+    if (smallest >= 1e-7f && largest <= 1e7f && far >= 1e-7f && far <= 1e7f)
+        return 2.0f * log(opacity * 255.0f) + 1e-3f;
+    return -2.0f;
+}
+
+// Opacity of a splat along a ray before the 0.999 limit, or 0 when it adds nothing to the pixel: too faint, or behind the
+// camera. `grd` and `gro` are the ray's direction and origin in the splat's unit frame.
+float gsplat_ray_alpha(float3 grd, const float3 gro, const float opacity, const float reach, out float falloff) {
+    falloff = 0.0f;
+    float distance;
+    if (reach >= 0.0f) {
+        if (!(dot(grd, gro) < 0.0f))
+            return 0.0f;
+        const float squared = dot(grd, grd);
+        const float3 crossed = cross(grd, gro);
+        const float offset = dot(crossed, crossed);
+        if (!(offset <= reach * squared))
+            return 0.0f;
+        distance = offset / squared;
+    } else {
+        grd = gsplat_safe_normalize(grd);
+        if (!(dot(grd, gro) < 0.0f))
+            return 0.0f;
+        const float3 crossed = cross(grd, gro);
+        distance = dot(crossed, crossed);
+    }
+    if (!(distance >= 0.0f))
+        return 0.0f;
+    falloff = exp(-0.5f * distance);
+    const float alpha = opacity * falloff;
+    return alpha >= kGsplatAlphaMin ? alpha : 0.0f;
+}
+
+// A splat as every ray of the frame meets it.
+struct GsplatUnit {
+    float3x3 M; // world to unit frame
+    float3 gro; // the camera there
+    float opacity, reach;
+};
+// False for a splat too faint to be seen.
+bool gsplat_load_unit(const Ptr<float, Access.ReadWrite> means, const Ptr<float, Access.ReadWrite> scales, const Ptr<float, Access.ReadWrite> quats,
+                      const Ptr<float, Access.ReadWrite> opacities, const uint64_t mip, const uint g, const float3 origin, out GsplatUnit unit) {
+    unit = (GsplatUnit)0;
+    unit.opacity = gsplat_sigmoid(elementAt(opacities, g)[0]) * gsplat_filter_compensation(mip, g);
+    if (!(unit.opacity >= kGsplatAlphaMin))
+        return false;
+    const float3 scale = gsplat_filtered_scale(exp(loadFloat3(scales, g)), mip, g);
+    unit.M = gsplat_world_to_unit(gsplat_load4(quats, g), scale);
+    unit.gro = mul(origin - loadFloat3(means, g), unit.M);
+    unit.reach = gsplat_reach(unit.opacity, scale, unit.gro);
+    return true;
 }

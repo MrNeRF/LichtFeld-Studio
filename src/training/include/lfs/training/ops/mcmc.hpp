@@ -42,6 +42,8 @@ namespace lfs::gpu_ops {
         // sources[i] is row first_copy + i.
         void (*relocate_copies)(In sources, In copies, int64_t first_copy, In ratios, float min_opacity,
                                 Out raw_scales, Out raw_opacity);
+        // fold_error for the UInt32 rows `visible` only. Frozen rows, if given, get an error_max of 0.
+        void (*max_error_and_zero_densification_sparse)(In visible, Out error_max, Out densification, In frozen) = nullptr;
     };
 
 } // namespace lfs::gpu_ops

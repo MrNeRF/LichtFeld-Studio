@@ -13,6 +13,7 @@
 #include "py_prop.hpp"
 #include "py_splat_data.hpp"
 #include "py_tensor.hpp"
+#include "visualizer/core/editor_context.hpp"
 #include "visualizer/scene/external_preview.hpp"
 #include "visualizer/scene/point_cloud_updates.hpp"
 #include <cstdint>
@@ -61,6 +62,7 @@ namespace lfs::python {
         }
         [[nodiscard]] nb::list python_dir() const {
             nb::list result;
+            result.append("role");
             result.append("prop_info");
             result.append("get");
             result.append("set");
@@ -100,6 +102,7 @@ namespace lfs::python {
         }
         [[nodiscard]] nb::list python_dir() const {
             nb::list result;
+            result.append("role");
             result.append("prop_info");
             result.append("get");
             result.append("set");
@@ -148,6 +151,7 @@ namespace lfs::python {
         }
         [[nodiscard]] nb::list python_dir() const {
             nb::list result;
+            result.append("role");
             result.append("prop_info");
             result.append("get");
             result.append("set");
@@ -259,6 +263,15 @@ namespace lfs::python {
             return node_uuid_.to_string();
         }
         int32_t parent_id() const { return node().parent_id; }
+        [[nodiscard]] std::optional<std::string> crop_role() const {
+            const auto& live = node();
+            const auto role = live.cropRole();
+            const auto* owner = scene_->getNodeById(live.parent_id);
+            // Only the dataset point cloud's volumes and the training ROI have a pre-training role.
+            if (!role || !owner || (!vis::isPreTrainingPointCloud(*scene_, *owner) && !vis::isTrainingRoi(*scene_, live)))
+                return std::nullopt;
+            return *role == core::CropRole::Secondary ? "crop" : "roi";
+        }
         std::vector<int32_t> children() const { return node().children; }
         core::NodeType type() const { return node().type; }
         bool read_only() const { return node().isExternalPreview(); }
@@ -407,7 +420,7 @@ namespace lfs::python {
         nb::list python_dir() const {
             (void)node();
             nb::list result;
-            for (const char* attr : {"id", "uuid", "parent_id", "children", "type",
+            for (const char* attr : {"id", "uuid", "parent_id", "children", "type", "crop_role",
                                      "local_transform", "world_transform", "set_local_transform",
                                      "gaussian_count", "centroid", "read_only",
                                      "splat_data", "point_cloud", "mesh", "cropbox", "ellipsoid", "crop_polygon",
@@ -520,6 +533,8 @@ namespace lfs::python {
         bool is_valid() const;
         uint64_t generation() const;
         uint64_t render_generation() const;
+        uint64_t camera_list_generation() const;
+        uint64_t camera_training_generation() const;
 
         // Node CRUD
         int32_t add_group(const std::string& name, int32_t parent = core::NULL_NODE);
@@ -621,6 +636,7 @@ namespace lfs::python {
 
         // Selection (auto-invalidate + redraw for UI update)
         std::optional<PyTensor> selection_mask() const;
+        std::optional<PyTensor> visible_selection_mask() const;
         void set_selection(const std::vector<size_t>& indices);
         void set_selection_mask(const PyTensor& mask);
         void preview_selection_mask(const PyTensor& mask);
@@ -649,10 +665,16 @@ namespace lfs::python {
 
         // Camera training control
         void set_camera_training_enabled(const std::string& name, bool enabled);
+        void set_camera_training_flags(const std::vector<std::pair<std::string, bool>>& flags);
         size_t active_camera_count() const { return scene_->getActiveCameraCount(); }
+        size_t active_training_view_count(bool undistort) const {
+            return scene_->getActiveTrainingViewCount(undistort);
+        }
         std::vector<PySceneNode> get_active_cameras();
         bool has_active_distorted_cameras() const;
         bool can_undistort_active_cameras() const;
+        bool can_use_gut_active_cameras() const;
+        bool has_active_native_non_pinhole_cameras() const;
 
         // Training data
         bool has_training_data() const { return scene_->hasTrainingData(); }
@@ -667,6 +689,7 @@ namespace lfs::python {
 
         // Operations
         size_t apply_deleted() { return scene_->applyDeleted(); }
+        size_t refresh_sidecars();
         void invalidate_cache() { scene_->invalidateCache(); }
         void notify_changed() { scene_->notifyMutation(core::Scene::MutationType::MODEL_CHANGED); }
         std::string duplicate_node(const std::string& name);

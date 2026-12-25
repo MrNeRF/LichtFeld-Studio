@@ -132,18 +132,20 @@ set(TENSOR_SOURCES
         tensor/tensor_row_proxy.cpp
         tensor/tensor_nn_ops.cpp
         tensor/backend/cuda/runtime/pinned_memory_allocator.cpp
-        tensor/backend/cuda/kernels/tensor_exports.cu
         tensor/backend/cuda/kernels/where_scalar.cu
         nn/ops.cpp
         nn/weight_file.cpp
         nn/weight_file_open.cpp
         nn/activation_arena.cpp
+        nn/model_ops.cpp
         nn/models/bert_text.cpp
         nn/models/swin_tiny.cpp
         nn/models/llmdet_encoder.cpp
         nn/models/llmdet_decoder.cpp
         nn/models/llmdet.cpp
-        nn/models/moge2.cpp
+        nn/models/semantic_mask.cpp
+        nn/models/da3.cpp
+        nn/models/anycalib.cpp
         nn/models/sam2.cpp
         nn/models/sam2_video.cpp
         nn/models/lpips.cpp
@@ -299,6 +301,7 @@ set(CORE_SOURCES
         camera_views.cpp
         collision_volume.cpp
         collision_walk.cpp
+        colored_voxels.cpp
         $<$<BOOL:${LFS_HAS_CUDA}>:collision_voxelization.cpp>
         $<$<BOOL:${LFS_TENSOR_METAL}>:collision_voxelization_metal.mm>
         checkpoint_format.cpp
@@ -314,6 +317,8 @@ set(CORE_SOURCES
         reactive_store.cpp
         scene.cpp
         selection_ops.cpp
+        schedule_policy.cpp
+        skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp
         splat_simplify.cpp
@@ -422,7 +427,9 @@ target_include_directories(lfs_core BEFORE PRIVATE "${LFS_CORE_ABI_INCLUDE_DIR}"
 
 target_compile_definitions(lfs_core PRIVATE LFS_CORE_EXPORTS LFS_TENSOR_PRIVATE_ACCESS)
 if(LFS_HAS_CUDA)
-    target_compile_definitions(lfs_core PRIVATE LFS_MIN_SM=${LFS_RUNTIME_MIN_SM})
+    target_compile_definitions(lfs_core PRIVATE
+        LFS_MIN_SM=${LFS_RUNTIME_MIN_SM}
+        $<$<BOOL:${BUILD_CUDA_PTX_ONLY}>:LFS_BUILD_CUDA_PTX_ONLY=1>)
 endif()
 
 # Keep headless descriptors and the English UI catalogue identical, including
@@ -448,7 +455,7 @@ target_include_directories(lfs_core
         ${CMAKE_CURRENT_SOURCE_DIR}/tensor  # For internal/ headers
         ${CMAKE_CURRENT_SOURCE_DIR}/nn
 )
-target_include_directories(lfs_core SYSTEM PRIVATE
+target_include_directories(lfs_core SYSTEM PUBLIC
     ${CMAKE_SOURCE_DIR}/external
 )
 

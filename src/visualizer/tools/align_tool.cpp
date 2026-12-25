@@ -8,12 +8,15 @@
 #include "gui/string_keys.hpp"
 #include "operator/operator_registry.hpp"
 #include "operator/ops/align_ops.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "point_pick_overlay.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "scene/scene_manager.hpp"
 #include "theme/theme.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 
 namespace lfs::vis::tools {
@@ -75,13 +78,16 @@ namespace lfs::vis::tools {
     }
 
     void AlignTool::update(const ToolContext& ctx) {
-        if (isEnabled() && op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint)) {
+        if ((isEnabled() && op::operators().isModal(op::BuiltinOp::AlignPickPoint)) ||
+            op::operators().isModal(op::BuiltinOp::ModelAlignment)) {
             op::ModalEvent event{};
             event.type = op::ModalEvent::Type::NONE;
             op::operators().dispatchModalEvent(event);
         }
         auto* const rm = ctx.getRenderingManager();
-        const bool has_status = services().alignPointPick().getStatusMessage() != nullptr;
+        const auto* alignment = op::ModelAlignmentOperator::active();
+        const auto& state = alignment ? alignment->pointState() : services().alignPointPick();
+        const bool has_status = state.getStatusMessage() != nullptr;
         if (had_align_status_ && !has_status && rm) {
             rm->markDirty(DirtyFlag::OVERLAY, lfs::vis::FrameReason::Overlay);
         }
@@ -99,6 +105,40 @@ namespace lfs::vis::tools {
     }
 
     namespace {
+        lfs::rendering::OverlayColor alignmentPairColor(const size_t slot) {
+            using lfs::rendering::OverlayColor;
+            static constexpr std::array pair_colors{
+                OverlayColor{0.30f, 0.79f, 1.00f, 1.0f}, // cyan
+                OverlayColor{1.00f, 0.71f, 0.24f, 1.0f}, // amber
+                OverlayColor{0.82f, 0.58f, 1.00f, 1.0f}, // violet
+                OverlayColor{0.51f, 0.88f, 0.39f, 1.0f}, // lime
+                OverlayColor{1.00f, 0.46f, 0.62f, 1.0f}, // rose
+                OverlayColor{0.20f, 0.86f, 0.69f, 1.0f}, // mint
+                OverlayColor{1.00f, 0.91f, 0.37f, 1.0f}, // yellow
+                OverlayColor{0.52f, 0.65f, 1.00f, 1.0f}, // blue
+                OverlayColor{1.00f, 0.53f, 0.30f, 1.0f}, // orange
+                OverlayColor{0.96f, 0.57f, 0.94f, 1.0f}, // magenta
+            };
+
+            return pair_colors[slot % pair_colors.size()];
+        }
+
+        void drawAlignmentPairs(lfs::rendering::ScreenOverlayRenderer& overlay, const PanelProjection& projection,
+                                const op::ModelAlignmentOperator& alignment, SplitViewPanelId panel, float label_size) {
+            const auto& points = alignment.pointState().getPickedPoints();
+            const auto selected = alignment.pointState().getSelectedPoint();
+            const auto side = splitViewPanelIndex(panel);
+            for (const auto& pair : alignment.pairs()) {
+                const auto point = pair.endpoints[side];
+                if (!point)
+                    continue;
+                const bool highlighted = selected &&
+                                         (pair.endpoints[0] == static_cast<size_t>(*selected) ||
+                                          pair.endpoints[1] == static_cast<size_t>(*selected));
+                drawPointMarker(overlay, projection, points[*point], highlighted, alignmentPairColor(pair.slot),
+                                label_size, std::to_string(pair.slot + 1), true);
+            }
+        }
 
         void drawEdgeLengthLabels(lfs::rendering::ScreenOverlayRenderer& overlay,
                                   const PanelProjection& panel_proj,
@@ -158,7 +198,7 @@ namespace lfs::vis::tools {
                                  const glm::vec3& p0,
                                  const glm::vec3& p1,
                                  const glm::vec3& p2,
-                                 const glm::vec3& camera_pos,
+                                 const op::AlignViewFacing& facing,
                                  const float label_size,
                                  const bool filled,
                                  const std::optional<glm::mat4>& snap_target_world) {
@@ -176,7 +216,7 @@ namespace lfs::vis::tools {
                 if (normal.y < 0.0f)
                     normal = -normal;
             } else {
-                op::faceNormalTowardCamera(normal, center, camera_pos);
+                op::faceNormalTowardViewer(normal, center, facing);
             }
 
             bool snapped = false;
@@ -187,17 +227,22 @@ namespace lfs::vis::tools {
             const float line_length = glm::max(glm::length(v01) * 0.5f, 0.1f);
             const glm::vec3 normal_end = center + normal * line_length;
 
-            if (!projectToScreenChecked(panel_proj, p0).valid ||
-                !projectToScreenChecked(panel_proj, p1).valid ||
-                !projectToScreenChecked(panel_proj, p2).valid ||
-                !projectToScreenChecked(panel_proj, normal_end).valid) {
+            const auto center_projected = projectToScreenChecked(panel_proj, center);
+            const auto normal_projected = projectToScreenChecked(panel_proj, normal_end);
+            const auto p0_projected = projectToScreenChecked(panel_proj, p0);
+            const auto p1_projected = projectToScreenChecked(panel_proj, p1);
+            const auto p2_projected = projectToScreenChecked(panel_proj, p2);
+            if (!center_projected.valid || !normal_projected.valid ||
+                !p0_projected.valid || !p1_projected.valid || !p2_projected.valid) {
                 return;
             }
-            const glm::vec2 center_screen = projectToScreen(panel_proj, center);
-            const glm::vec2 normal_screen = projectToScreen(panel_proj, normal_end);
-            const glm::vec2 p0_screen = projectToScreen(panel_proj, p0);
-            const glm::vec2 p1_screen = projectToScreen(panel_proj, p1);
-            const glm::vec2 p2_screen = projectToScreen(panel_proj, p2);
+            const glm::vec2 center_screen = center_projected.pos;
+            const glm::vec2 normal_screen = normal_projected.pos;
+            const glm::vec2 p0_screen = p0_projected.pos;
+            const glm::vec2 p1_screen = p1_projected.pos;
+            const glm::vec2 p2_screen = p2_projected.pos;
+
+            const ScopedPanelClip panel_clip(overlay, panel_proj);
 
             constexpr lfs::rendering::OverlayColor YELLOW{1.0f, 1.0f, 0.0f, 1.0f};
             constexpr lfs::rendering::OverlayColor TRI_RED{1.0f, 0.0f, 0.0f, 200.0f / 255.0f};
@@ -224,11 +269,13 @@ namespace lfs::vis::tools {
                 // Target direction for the first edge after apply: world +X from centroid.
                 const float tick_len = glm::max(line_length * 0.75f, 0.08f);
                 const glm::vec3 x_end = center + glm::vec3(tick_len, 0.0f, 0.0f);
-                const glm::vec2 x_screen = projectToScreen(panel_proj, x_end);
-                constexpr lfs::rendering::OverlayColor X_COLOR{1.0f, 0.35f, 0.35f, 1.0f};
-                overlay.addLine(center_screen, x_screen, X_COLOR, 3.0f);
-                overlay.addCircleFilled(x_screen, 7.0f, X_COLOR);
-                drawLabel(overlay, {x_screen.x + 10.0f, x_screen.y - 6.0f}, "X", X_COLOR, label_size);
+                if (const auto x_projected = projectToScreenChecked(panel_proj, x_end); x_projected.valid) {
+                    const glm::vec2 x_screen = x_projected.pos;
+                    constexpr lfs::rendering::OverlayColor X_COLOR{1.0f, 0.35f, 0.35f, 1.0f};
+                    overlay.addLine(center_screen, x_screen, X_COLOR, 3.0f);
+                    overlay.addCircleFilled(x_screen, 7.0f, X_COLOR);
+                    drawLabel(overlay, {x_screen.x + 10.0f, x_screen.y - 6.0f}, "X", X_COLOR, label_size);
+                }
             }
 
             overlay.addLine(p0_screen, p1_screen, TRI_RED, 2.0f);
@@ -242,7 +289,15 @@ namespace lfs::vis::tools {
 
     void AlignTool::renderUI([[maybe_unused]] const lfs::vis::gui::UIContext& ui_ctx,
                              [[maybe_unused]] bool* p_open) {
-        if (!isEnabled() || !tool_context_)
+        if (!tool_context_)
+            return;
+        const auto* renderer = tool_context_->getRenderingManager();
+        const auto operation = renderer
+                                   ? std::dynamic_pointer_cast<const op::ModelAlignmentOperator>(
+                                         op::operators().activeCppModal(op::BuiltinOp::ModelAlignment))
+                                   : nullptr;
+        const auto* alignment = operation ? operation->session() : nullptr;
+        if (!isEnabled() && !alignment)
             return;
 
         auto* const overlay = getOverlayRenderer(*tool_context_);
@@ -253,8 +308,8 @@ namespace lfs::vis::tools {
         const auto& panel_proj = frame.panel;
         const auto& mouse_pos = frame.mouse_pos;
         const auto& bounds = tool_context_->getViewportBounds();
-        auto* const rendering_manager = tool_context_->getRenderingManager();
 
+        // The HUD and cursor label may span the viewport; world-space geometry clips to its panel.
         const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect clip(
             *overlay,
             {bounds.x, bounds.y},
@@ -265,12 +320,103 @@ namespace lfs::vis::tools {
         const auto SPHERE_COLOR = toOverlay(t.palette.error);
         const float label_size = std::max(t.fonts.base_size, 14.0f * ui_scale);
 
-        const auto& picked_points = services().alignPointPick().getPickedPoints();
-        const auto selected_point = services().alignPointPick().getSelectedPoint();
-        const bool in_review = picked_points.size() == 3;
-        const glm::vec3 camera_pos = in_review ? services().getAlignCameraPosition()
-                                               : panel_proj.viewport.camera.t;
+        const auto& state = alignment ? operation->pointState() : services().alignPointPick();
+        const auto& picked_points = state.getPickedPoints();
+        const auto selected_point = state.getSelectedPoint();
         auto* const sm = tool_context_->getSceneManager();
+        if (alignment) {
+            // Role labels use RmlUi dp. Reserve space at the same UI scale.
+            const float role_label_space = 32.0f * getThemeDpiScale();
+            const auto& point_state = operation->pointState();
+            const auto complete = operation->completePairCount();
+            const auto unmatched = operation->pairs().size() - complete;
+            const auto progress = unmatched ? LOCF("align.pair_progress_unmatched", complete, unmatched)
+                                            : LOCF("align.pair_progress", complete);
+            if (!alignment->preview) {
+                for (const auto panel : {SplitViewPanelId::Left, SplitViewPanelId::Right}) {
+                    const auto projection = pointPickOverlayFrame(*tool_context_, panel).panel;
+                    const auto& info = projection.info;
+                    const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                        *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                    drawAlignmentPairs(*overlay, projection, *operation, panel, label_size);
+                }
+                const auto count = picked_points.size();
+                if (pointPickHoverAvailable(frame)) {
+                    if (const auto point = operation->previewPoint(frame.mouse_pos)) {
+                        const auto& info = frame.panel.info;
+                        const lfs::rendering::ScreenOverlayRenderer::ScopedClipRect pane_clip(
+                            *overlay, {info.x, info.y}, {info.x + info.width, info.y + info.height});
+                        const auto slot = operation->nextPointColorSlot(info.panel);
+                        drawPointPickPreview(*overlay, frame.panel, *point, alignmentPairColor(slot),
+                                             label_size, std::to_string(slot + 1));
+                    }
+                }
+                const auto left = SplitViewPanelId::Left;
+                const auto right = SplitViewPanelId::Right;
+                auto hint_panel = left;
+                std::string hint = LOC(complete >= 3 ? "align.pair_ready" : "align.pair_start_either");
+                const auto* target = operation->targetPair(left);
+                if (!target) {
+                    hint_panel = right;
+                    target = operation->targetPair(right);
+                }
+                if (target) {
+                    hint = LOCF(hint_panel == left ? "align.pair_match_left" : "align.pair_mobile", target->slot + 1);
+                } else {
+                    hint_panel = left;
+                }
+                auto projection = pointPickOverlayFrame(*tool_context_, hint_panel).panel;
+                projection.info.height -= role_label_space;
+                auto help = count ? LOCF("align.pair_edit_help",
+                                         pointPickShortcut(input::Action::DELETE_SELECTED),
+                                         pointPickShortcut(input::Action::UNDO),
+                                         pointPickShortcut(input::Action::CANCEL_POLYGON))
+                            : operation->canUndoPointEdit()
+                                ? LOCF("align.pair_recover_help", pointPickShortcut(input::Action::UNDO))
+                                : std::string{};
+                const auto side = splitViewPanelIndex(hint_panel);
+                if (std::ranges::count_if(operation->pairs(), [side](const auto& pair) { return !pair.endpoints[side]; }) > 1) {
+                    const auto previous = pointPickShortcut(input::Action::ALIGN_PREVIOUS_PAIR);
+                    const auto next = pointPickShortcut(input::Action::ALIGN_NEXT_PAIR);
+                    if (!previous.empty() && !next.empty())
+                        help += "\n" + LOCF("align.pair_choose_help", previous, next);
+                }
+                drawPointPickHud(*overlay, projection, hint, progress, point_state.getStatusMessage(), help);
+            } else {
+                auto projection = pointPickOverlayFrame(
+                                      *tool_context_, alignment->compositePanel().value_or(SplitViewPanelId::Right))
+                                      .panel;
+                if (alignment->display_mode == op::ModelAlignmentDisplayMode::Wipe) {
+                    auto& info = projection.info;
+                    if (const auto divider = renderer->getSplitDividerScreenX(
+                            renderer->activeViewId(), {info.x, info.y}, {info.width, info.height})) {
+                        const float left_width = *divider - info.x;
+                        const float right_width = info.width - left_width;
+                        if (right_width > left_width)
+                            info.x = *divider;
+                        info.width = std::max(left_width, right_width);
+                    }
+                }
+                projection.info.height -= role_label_space;
+                drawPointPickHud(*overlay, projection, LOC("align.pair_preview"),
+                                 progress,
+                                 &operation->feedback().summary);
+            }
+            return;
+        }
+        const bool in_review = picked_points.size() == 3;
+        // Review keeps the view captured with the picks. The live triangle uses what the next
+        // pick would capture: the pick panel's camera, whichever panel the mouse is over.
+        const auto picker = std::dynamic_pointer_cast<const op::AlignPickPointOperator>(
+            op::operators().activeCppModal(op::BuiltinOp::AlignPickPoint));
+        op::AlignViewFacing facing{panel_proj.viewport.camera.t,
+                                   lfs::rendering::cameraBackward(panel_proj.viewport.camera.R),
+                                   panel_proj.orthographic};
+        if (picker) {
+            facing = in_review ? picker->capturedFacing() : picker->pickPanelFacing();
+        } else if (in_review) {
+            facing.camera_pos = services().getAlignCameraPosition();
+        }
         const auto snap_target_world =
             sm ? op::resolveAlignSnapTargetWorld(*sm) : std::optional<glm::mat4>{};
 
@@ -279,7 +425,7 @@ namespace lfs::vis::tools {
         if (in_review) {
             drawTrianglePreview(*overlay, panel_proj,
                                 picked_points[0], picked_points[1], picked_points[2],
-                                camera_pos, label_size, true, snap_target_world);
+                                facing, label_size, true, snap_target_world);
         }
 
         const auto cancel_key = pointPickShortcut(input::Action::CANCEL_POLYGON);
@@ -298,19 +444,20 @@ namespace lfs::vis::tools {
             return;
 
         bool drew_live_triangle = false;
-        if (const auto hover = drawPointPickHover(*overlay, rendering_manager, frame,
-                                                  picked_points.size(), 3, !in_review,
+        if (const auto hover = drawPointPickHover(*overlay, op::BuiltinOp::AlignPickPoint, frame,
+                                                  picked_points.size(),
                                                   SPHERE_COLOR, label_size)) {
             const auto& preview_point = *hover;
             if (picked_points.size() == 2) {
                 drawTrianglePreview(*overlay, panel_proj,
                                     picked_points[0], picked_points[1], preview_point,
-                                    camera_pos, label_size, false, snap_target_world);
+                                    facing, label_size, false, snap_target_world);
                 drew_live_triangle = true;
             }
         }
 
         if (!in_review && !drew_live_triangle && picked_points.size() == 2) {
+            const ScopedPanelClip panel_clip(*overlay, panel_proj);
             drawEdgeLengthLabels(*overlay, panel_proj,
                                  {picked_points[0], picked_points[1]},
                                  toOverlay(t.overlay.text), label_size);

@@ -16,10 +16,15 @@ namespace lfs::core::param {
 namespace lfs::app {
 
     // Refuses drivers and GPUs this build cannot run on. Returns false after reporting the
-    // reason; callers must not continue. show_dialog is for the interactive GUI path only —
-    // a modal in a CLI or CI run blocks the process forever. viewer_only lets the GUI
-    // continue on the Vulkan tensor backend when CUDA is unusable.
+    // reason; callers must not continue. show_dialog is for the interactive GUI path only. viewer_only
+    // lets the GUI continue on the Vulkan tensor backend when CUDA is unusable.
     bool preflightGpu(bool show_dialog, bool viewer_only = false);
+
+#if LFS_HAS_CUDA
+    // Initializes the primary CUDA context, lowers the per-thread stack limit, and records
+    // baseline driver reservations in VramProfiler.
+    void analyzeCudaContextDistribution();
+#endif
 
     // Routes core image loads (masks, depth and normal sidecars) through the cache loader.
     void install_image_loader(bool use_cpu_memory);

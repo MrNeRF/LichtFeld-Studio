@@ -1,379 +1,437 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gsplat_common.slangh"
+#include "lane_exchange.slangh"
+// Backward raster of one 16x16 tile per workgroup, with the lanes of the forward raster, then the chain rule from the
+// sums of each visible splat into its parameters.
+//
+// All rays of a frame start at the camera, so a splat's unit-frame quantities are the same for every pixel. The raster
+// sums their gradients, and the rotation, scale and position take theirs once per splat instead of once per pixel.
 struct GsplatRasterParams {
     uint64_t camera;
+    uint64_t cameraRays; // cached octahedral rays, or null
     Ptr<float, Access.ReadWrite> means, scales, quats, opacities, colors;
-    Ptr<float, Access.ReadWrite> bg_color, bg_image;
-    Ptr<int, Access.ReadWrite> tile_offsets;
-    Ptr<uint, Access.ReadWrite> gaussian_ids;
-    Ptr<float, Access.ReadWrite> alpha;
-    Ptr<int, Access.ReadWrite> last_ids;
-    Ptr<float, Access.ReadWrite> v_image, v_alpha, grads, densification, error_map, edge_map, edge_scores;
-    Ptr<float, Access.ReadWrite> v_depth;
-    Ptr<uint, Access.ReadWrite> depths;
-    Ptr<float, Access.ReadWrite> rendered_depth;
-    uint count, width, height, tiles_x, tiles_y, edge_factor, mode;
-    Ptr<float, Access.ReadWrite> v_normal, pop_scores;
     uint64_t mip;
+    Ptr<float, Access.ReadWrite> means2d;
+    Ptr<int, Access.ReadWrite> radii;
+    Ptr<uint, Access.ReadWrite> depths;
+    uint64_t visible, pairs;
+    Ptr<int, Access.ReadWrite> offsets;
+    Ptr<float, Access.ReadWrite> background, backgroundImage, alpha;
+    Ptr<int, Access.ReadWrite> last;
+    Ptr<float, Access.ReadWrite> rendered_depth, v_image, v_alpha, v_depth, v_normal;
+    Ptr<float, Access.ReadWrite> rows; // [visible, columns]
+    Ptr<float, Access.ReadWrite> densification, error_map, edge_map, edge_scores, pop_scores;
+    uint count, width, height, tilesX, tilesY;
+    uint expectedDepth, columns;
 };
-float gsplat_background(GsplatRasterParams p, uint c, uint pixel) {
-    return p.bg_image != 0 ? p.bg_image[c * p.width * p.height + pixel] : p.bg_color != 0 ? p.bg_color[c]
-                                                                                          : 0;
-}
-void gsplat_atomic_add(Ptr<float, Access.ReadWrite> output, uint index, float value) {
+struct GsplatAccumulateParams {
+    uint64_t camera;
+    Ptr<float, Access.ReadWrite> means, scales, quats, opacities;
+    uint64_t mip;
+    uint64_t visible;
+    Ptr<float, Access.ReadWrite> rows;
+    Ptr<int, Access.ReadWrite> radii;
+    Ptr<float, Access.ReadWrite> means2d;
+    Ptr<float, Access.ReadWrite> means_grad, scaling_grad, rotation_grad, opacity_grad, sh0_grad;
+    uint64_t sh_rest_grad;                     // swizzled float, or null
+    Ptr<float, Access.ReadWrite> colour_grad;  // [N, 3] or null
+    Ptr<float, Access.ReadWrite> grad_norms;   // densification row 0, or null
+    Ptr<float, Access.ReadWrite> shares;       // [N] or null
+    uint count, shown, columns;
+    uint degree, layout_rest;
+    uint width, height;
+    float flatten_weight;
+};
+[[vk::binding(0, 0)]] ConstantBuffer<GsplatRasterParams, Std430DataLayout> rasterParameters;
+[[vk::binding(0, 0)]] ConstantBuffer<GsplatAccumulateParams, Std430DataLayout> accumulateParameters;
+// Low bits: the stage. kGeometry: the frame has a depth or normal gradient.
+[SpecializationConstant] const uint variant = 0;
+static const uint kRaster = 0, kAccumulate = 1, kPop = 2, kFlatten = 3, kStageMask = 15, kGeometry = 16;
+
+void atomicAdd(Ptr<float, Access.ReadWrite> output, float value) {
+    if (value == 0)
+        return;
 #if GSPLAT_NATIVE_ATOMIC
     float previous;
-    InterlockedAdd(output[index], value, previous);
+    InterlockedAdd(output[0], value, previous);
 #else
-    Ptr<uint, Access.ReadWrite> words = (Ptr<uint, Access.ReadWrite>)uint64_t(output);
-    uint observed = words[index];
+    Ptr<uint, Access.ReadWrite> word = (Ptr<uint, Access.ReadWrite>)uint64_t(output);
+    uint observed = word[0];
     for (;;) {
         uint assumed = observed;
-        InterlockedCompareExchange(words[index], assumed, asuint(asfloat(assumed) + value), observed);
+        InterlockedCompareExchange(word[0], assumed, asuint(asfloat(assumed) + value), observed);
         if (observed == assumed)
             break;
     }
 #endif
 }
-// One pixel of the backward walk.
-struct GsplatPixel {
-    float3 origin, dir, v_c, buffer, depth_axis;
-    float T, T_final, v_a, bg_accum, error, edge_weight;
-    float v_depth, depth_buffer;
-    bool pop;
-    int bin_final;
-    bool active, radial_depth;
-    float3x3 camera_R;
-    float3 v_normal, normal_buffer;
+
+static const uint kBatch = 128;
+groupshared float4 unit0[kBatch], unit1[kBatch], unit2[kBatch]; // world to unit frame, and the camera's position there
+groupshared float4 shade[kBatch];                               // colour and opacity
+groupshared float reach[kBatch], splatDepth[kBatch];
+groupshared float3 splatNormal[kBatch];
+groupshared uint splatRow[kBatch], splatSlot[kBatch];
+groupshared uint quadrantSplats[4][4]; // per quadrant, one bit per staged splat that touches it
+groupshared int waveLasts[kBatch];     // per subgroup, the last pair that any of its pixels blended
+
+// What one subgroup adds to a splat.
+struct Sums {
+    float3 colour, gro, normal;
+    float3x3 M;
+    float opacity, depth;
+    float weight, error, edge;
 };
 
-static GsplatPixel gsplat_pixel(GsplatRasterParams p, const uint i, const uint j) {
-    const uint plane = p.width * p.height;
-    const uint pixel = min(i * p.width + j, plane - 1u);
-    const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
-    const GsplatRay ray = gsplat_pixel_ray(camera, float2(float(j) + 0.5f, float(i) + 0.5f));
-    GsplatPixel px;
-    px.camera_R=camera.R;
-    px.radial_depth=camera.model!=kGsplatPinhole;
-    px.v_normal=p.v_normal!=0?float3(p.v_normal[pixel],p.v_normal[plane+pixel],p.v_normal[2*plane+pixel]):float3(0.f);
-    px.normal_buffer=0;
-    px.origin = ray.origin;
-    px.dir = ray.dir;
-    px.active = i < p.height && j < p.width && ray.valid;
-    px.T_final = 1.0f - p.alpha[pixel];
-    px.T = px.T_final;
-    px.bin_final = px.active ? p.last_ids[pixel] : 0;
-    px.pop = p.pop_scores != 0;
-    if (px.pop && p.alpha[pixel] == 0.0f)
-        px.active = false;
-    if (px.pop && px.active) {
-        // Recover the forward float product directly: 1 - rendered alpha
-        // loses relative precision near the transmittance cutoff.
-        const uint tile = (i / 16u) * p.tiles_x + j / 16u;
-        float T = 1.0f;
-        for (int idx = p.tile_offsets[tile]; idx <= px.bin_final; ++idx) {
-            const uint g = p.gaussian_ids[idx];
-            const float3x3 M = gsplat_world_to_unit(gsplat_load4(p.quats, g), gsplat_filtered_scale(exp(gsplat_load3(p.scales, g)), p.mip, g));
-            const float3 gro = mul(ray.origin - gsplat_load3(p.means, g), M);
-            const float3 grd = gsplat_safe_normalize(mul(ray.dir, M));
-            const float3 gcrod = cross(grd, gro);
-            const float alpha = min(0.999f, (gsplat_sigmoid(p.opacities[g]) * gsplat_filter_compensation(p.mip, g)) * exp(-0.5f * dot(gcrod, gcrod)));
-            if (alpha < kGsplatAlphaMin)
-                continue;
-            const float next_T = T * (1.0f - alpha);
-            if (next_T <= 1e-4f)
-                break;
-            T = next_T;
+float3 backgroundAt(GsplatRasterParams p, const uint pixel) {
+    const uint64_t plane = uint64_t(p.width) * p.height;
+    if (p.backgroundImage != 0)
+        return float3(p.backgroundImage[pixel], elementAt(p.backgroundImage, plane + pixel)[0], elementAt(p.backgroundImage, 2 * plane + pixel)[0]);
+    return p.background != 0 ? float3(p.background[0], p.background[1], p.background[2]) : float3(0);
+}
+
+// One pixel of the walk from the back to the front.
+struct Pixel {
+    float3 dir, v_c, buffer, v_normal, normalBuffer;
+    float T, tail, error, edge, v_depth, depthBuffer;
+    int last; // the last pair the forward blended here, -1 when the pixel adds nothing
+
+    // Un-blends a pair and adds its gradient. False when the forward did not blend it here.
+    [mutating] bool contribute(const uint t, const int pair, const bool pop, const bool geometry, inout Sums sums) {
+        if (pair > last)
+            return false;
+        const float3x3 M = float3x3(unit0[t].xyz, unit1[t].xyz, unit2[t].xyz);
+        const float3 gro = float3(unit0[t].w, unit1[t].w, unit2[t].w);
+        const float4 splat = shade[t];
+        const float3 grd = mul(dir, M);
+        float falloff;
+        const float raw = gsplat_ray_alpha(grd, gro, splat.w, reach[t], falloff);
+        if (raw == 0.0f)
+            return false;
+        const float alpha = min(0.999f, raw), ra = 1.0f / (1.0f - alpha);
+        T *= ra;
+        const float weight = alpha * T;
+        if (pop) {
+            const float3 delta = weight * (splat.xyz - buffer);
+            sums.edge += dot(delta, delta);
+            buffer = alpha * splat.xyz + (1.0f - alpha) * buffer;
+            return true;
         }
-        px.T_final = T;
+        sums.colour += weight * v_c;
+        sums.weight += weight;
+        sums.error += weight * error;
+        if (edge > 0.0f && isfinite(weight * edge))
+            sums.edge += weight * edge;
+        float v_alpha = dot(splat.xyz * T - buffer * ra, v_c) + tail * ra;
+        buffer += splat.xyz * weight;
+        if (geometry) {
+            const float depth = splatDepth[t];
+            const float3 normal = splatNormal[t];
+            sums.depth += weight * v_depth;
+            sums.normal += weight * v_normal;
+            v_alpha += (depth * T - depthBuffer * ra) * v_depth + dot(normal * T - normalBuffer * ra, v_normal);
+            depthBuffer += depth * weight;
+            normalBuffer += normal * weight;
+        }
+        if (raw <= 0.999f) {
+            const float3 unitDir = gsplat_safe_normalize(grd);
+            const float3 v_crossed = -(falloff * (splat.w * v_alpha)) * cross(unitDir, gro);
+            const float3 v_gro = cross(v_crossed, unitDir);
+            const float3 v_grd = gsplat_safe_normalize_bw(grd, -cross(v_crossed, gro));
+            // One overflowing pixel must not spoil the splat's sum.
+            if (isfinite(dot(v_gro, float3(1)) + dot(v_grd, float3(1)))) {
+                sums.gro += v_gro;
+                sums.M += gsplat_outer(v_grd, dir);
+            }
+            sums.opacity += falloff * v_alpha;
+        }
+        return true;
+    }
+};
+
+Pixel startPixel(GsplatRasterParams p, GsplatCamera camera, const uint tile, const uint quadrant, const uint2 at, const bool pop, const bool geometry) {
+    Pixel px = (Pixel)0;
+    px.last = -1;
+    if (at.x >= p.width || at.y >= p.height)
+        return px;
+    const uint pixel = at.y * p.width + at.x;
+    const uint64_t plane = uint64_t(p.width) * p.height;
+    const float alpha = p.alpha[pixel];
+    float v_a = 0;
+    if (!pop) {
+        px.v_c = float3(p.v_image[pixel], elementAt(p.v_image, plane + pixel)[0], elementAt(p.v_image, 2 * plane + pixel)[0]);
+        v_a = p.v_alpha[pixel];
+        px.error = p.error_map != 0 ? p.error_map[pixel] : 0.0f;
+        px.edge = p.edge_map != 0 ? p.edge_map[pixel] : 0.0f;
+        if (geometry) {
+            if (p.v_normal != 0)
+                px.v_normal = float3(p.v_normal[pixel], elementAt(p.v_normal, plane + pixel)[0], elementAt(p.v_normal, 2 * plane + pixel)[0]);
+            if (p.v_depth != 0) {
+                px.v_depth = p.v_depth[pixel];
+                if (p.expectedDepth != 0) {
+                    px.v_depth /= max(alpha, 1e-10f);
+                    if (alpha > 1e-10f)
+                        v_a -= px.v_depth * p.rendered_depth[pixel];
+                }
+            }
+        }
+        const bool wanted = any(px.v_c != 0) || v_a != 0 || p.densification != 0 || px.edge > 0 ||
+                            (geometry && (px.v_depth != 0 || any(px.v_normal != 0)));
+        if (!wanted)
+            return px;
+    } else if (alpha == 0.0f) {
+        return px;
+    }
+    const GsplatRay ray = gsplat_frame_ray(camera, p.cameraRays, p.width, at);
+    if (!ray.valid)
+        return px;
+    px.dir = ray.dir;
+    px.last = p.last[pixel];
+    px.T = 1.0f - alpha;
+    const float3 background = backgroundAt(p, pixel);
+    if (pop) {
+        px.buffer = background;
+        // Recover the forward's product: 1 - alpha loses relative precision near the transmittance cutoff.
+        const float2 corner = float2(tile % p.tilesX, tile / p.tilesX) * float(kGsplatTile);
+        float T = 1.0f;
+        for (int pair = p.offsets[tile]; pair <= px.last; ++pair) {
+            const uint g = elementAt<uint>(p.visible, elementAt<uint>(p.pairs, pair)[0])[0];
+            GsplatUnit unit;
+            const uint touched = gsplat_quadrants(elementAt<float2>(uint64_t(p.means2d), g)[0], elementAt<int2>(uint64_t(p.radii), g)[0], corner);
+            if ((touched & (1u << quadrant)) == 0 || !gsplat_load_unit(p.means, p.scales, p.quats, p.opacities, p.mip, g, camera.origin, unit))
+                continue;
+            float falloff;
+            const float next = T * (1.0f - min(0.999f, gsplat_ray_alpha(mul(px.dir, unit.M), unit.gro, unit.opacity, unit.reach, falloff)));
+            if (next <= 1e-4f)
+                break;
+            T = next;
+        }
         px.T = T;
+        return px;
     }
-    px.v_c = px.pop ? float3(0.0f) : float3(p.v_image[pixel], p.v_image[plane + pixel], p.v_image[2u * plane + pixel]);
-    px.v_a = px.pop ? 0.0f : p.v_alpha[pixel];
-    px.bg_accum = 0.0f;
-    if (p.bg_image != 0 || p.bg_color != 0) {
-        for (uint c = 0; c < 3u; ++c)
-            px.bg_accum += gsplat_background(p, c, pixel) * px.v_c[c];
-    }
-    px.error = p.error_map != 0 ? p.error_map[pixel] : 0.0f;
-    px.edge_weight = p.edge_map != 0 ? p.edge_map[pixel] : 0.0f;
-    px.buffer = px.pop ? float3(gsplat_background(p, 0u, pixel), gsplat_background(p, 1u, pixel),
-                                gsplat_background(p, 2u, pixel)) : float3(0.0f);
-    px.v_depth = p.v_depth != 0 ? p.v_depth[pixel] : 0;
-    px.depth_axis = float3(camera.R[0][2], camera.R[1][2], camera.R[2][2]);
-    if (p.v_depth != 0 && (p.mode == 2 || p.mode == 4)) {
-        px.v_depth /= max(p.alpha[pixel], 1e-10f);
-        if (p.alpha[pixel] > 1e-10f)
-            px.v_a -= px.v_depth * p.rendered_depth[pixel];
-    }
-    px.depth_buffer = 0;
+    px.tail = px.T * (v_a - dot(background, px.v_c));
     return px;
 }
 
-struct GsplatGrad {
-    float3 rgb, mean, scale;
-    float4 quat;
-    float opacity, dens_w, dens_e, edge;
-};
-
-// Un-blends one gaussian from a pixel and adds its gradient; false when the
-// gaussian did not contribute to the pixel.
-static bool gsplat_contribute(inout GsplatPixel px, const int isect, const float4 xyzo, const float4 m0,
-                              const float4 m1, const float4 m2, const float4 quat, const float3 rgb, const float depth, const bool have_bg,
-                              inout GsplatGrad grad) {
-    if (!px.active || isect > px.bin_final)
-        return false;
-    const float3x3 Mt = float3x3(m0.xyz, m1.xyz, m2.xyz);
-    const float opac = xyzo.w;
-    const float3 o_minus_mu = px.origin - xyzo.xyz;
-    const float3 gro = mul(o_minus_mu, Mt);
-    const float3 grd = mul(px.dir, Mt);
-    const float3 grd_n = gsplat_safe_normalize(grd);
-    const float3 gcrod = cross(grd_n, gro);
-    const float power = -0.5f * dot(gcrod, gcrod);
-    const float vis = exp(power);
-    const float alpha = min(0.999f, opac * vis);
-    if (power > 0.0f || alpha < kGsplatAlphaMin)
-        return false;
-    const float ra = 1.0f / (1.0f - alpha);
-    px.T *= ra;
-    const float fac = alpha * px.T;
-    if (px.pop) {
-        const float3 delta = fac * (rgb - px.buffer);
-        grad.edge += dot(delta, delta);
-        px.buffer = alpha * rgb + (1.0f - alpha) * px.buffer;
-        return true;
+// Loads a pair's splat into the lane's slot and returns the quadrants it touches.
+uint stageSplat(GsplatRasterParams p, GsplatCamera camera, const uint lane, const int pair, const float2 corner, const bool geometry) {
+    const uint slot = elementAt<uint>(p.pairs, pair)[0], g = elementAt<uint>(p.visible, slot)[0];
+    const uint touched = gsplat_quadrants(elementAt<float2>(uint64_t(p.means2d), g)[0], elementAt<int2>(uint64_t(p.radii), g)[0], corner);
+    GsplatUnit unit;
+    if (touched == 0 || !gsplat_load_unit(p.means, p.scales, p.quats, p.opacities, p.mip, g, camera.origin, unit))
+        return 0;
+    unit0[lane] = float4(unit.M[0], unit.gro.x);
+    unit1[lane] = float4(unit.M[1], unit.gro.y);
+    unit2[lane] = float4(unit.M[2], unit.gro.z);
+    shade[lane] = float4(loadFloat3(p.colors, g), unit.opacity);
+    reach[lane] = unit.reach;
+    splatRow[lane] = g;
+    splatSlot[lane] = slot;
+    if (geometry) {
+        splatDepth[lane] = asfloat(elementAt(p.depths, g)[0]);
+        splatNormal[lane] = gsplat_geometry_normal(camera, loadFloat3(p.means, g), loadFloat3(p.scales, g), gsplat_load4(p.quats, g));
     }
-    grad.rgb += fac * px.v_c;
-    grad.mean += (fac * px.v_depth) * (px.radial_depth ? normalize(xyzo.xyz-px.origin) : px.depth_axis);
-    uint axis=gsplat_normal_axis(float3(m0.w,m1.w,m2.w));
-    float3 world_normal=gsplat_quat_to_rotmat(quat)[axis];
-    float facing=dot(world_normal,xyzo.xyz-px.origin)>0?-1.f:1.f;
-    float3 normal=mul(world_normal,px.camera_R)*facing;
-    float3x3 v_R=float3x3(0.f);
-    v_R[axis]=mul(px.v_normal,transpose(px.camera_R))*(fac*facing);
-    gsplat_quat_to_rotmat_vjp(quat,v_R,grad.quat);
-    grad.dens_w += fac;
-    grad.dens_e += fac * px.error;
-    const float edge_contribution = fac * px.edge_weight;
-    if (px.edge_weight > 0.0f && isfinite(edge_contribution))
-        grad.edge += edge_contribution;
-    float v_alpha = dot(rgb * px.T - px.buffer * ra, px.v_c) + px.T_final * ra * px.v_a;
-    v_alpha += (depth * px.T - px.depth_buffer * ra) * px.v_depth;
-    v_alpha += dot(normal*px.T-px.normal_buffer*ra,px.v_normal);
-    if (have_bg)
-        v_alpha += -px.T_final * ra * px.bg_accum;
-    if (opac * vis <= 0.999f) {
-        const float v_gradDist = -0.5f * vis * (opac * v_alpha);
-        const float3 v_gcrod = 2.0f * v_gradDist * gcrod;
-        const float3 v_grd_n = -cross(v_gcrod, gro);
-        const float3 v_gro = cross(v_gcrod, grd_n);
-        const float3 v_grd = gsplat_safe_normalize_bw(grd, v_grd_n);
-        const float3x3 v_Mt = gsplat_outer(v_grd, px.dir) + gsplat_outer(v_gro, o_minus_mu);
-        grad.mean -= mul(v_gro, transpose(Mt));
-        gsplat_preci_half_vjp(quat, float3(m0.w, m1.w, m2.w), gsplat_quat_to_rotmat(quat), transpose(v_Mt), grad.quat,
-                              grad.scale);
-        grad.opacity += vis * v_alpha;
-    }
-    px.buffer += rgb * fac;
-    px.depth_buffer += depth * fac;
-    px.normal_buffer += normal*fac;
-    return true;
+    return touched;
 }
 
-struct GsplatAccumulateParams {
-    uint64_t camera;
-    Ptr<float, Access.ReadWrite> means;
-    Ptr<float, Access.ReadWrite> scales;
-    Ptr<float, Access.ReadWrite> opacities;
-    Ptr<float, Access.ReadWrite> grads;
-    Ptr<int, Access.ReadWrite> radii;
-    Ptr<float, Access.ReadWrite> means2d;
-    Ptr<float, Access.ReadWrite> means_grad;
-    Ptr<float, Access.ReadWrite> scaling_grad;
-    Ptr<float, Access.ReadWrite> rotation_grad;
-    Ptr<float, Access.ReadWrite> opacity_grad;
-    Ptr<float, Access.ReadWrite> sh0_grad;
-    Ptr<float, Access.ReadWrite> sh_rest_grad; // swizzled float, or null
-    Ptr<float, Access.ReadWrite> grad_norms;   // densification row 0, or null
-    Ptr<float, Access.ReadWrite> shares;       // [N] or null
-    uint count;
-    uint degree;
-    uint layout_rest;
-    uint width, height;
-    float flatten_weight;
-    uint64_t mip;
-};
-
-void gsplat_accumulate(GsplatAccumulateParams p, uint g) {
-    if (g >= p.count)
-        return;
-    Ptr<float, Access.ReadWrite> v = rowAt(p.grads, g, kGsplatGradStride);
-    const float3 scale = exp(gsplat_load3(p.scales, g));
-    const float3 scaleChain = p.mip != 0 ? scale * scale / gsplat_filtered_scale(scale, p.mip, g) : scale;
-    const Ptr<float, Access.ReadWrite> means_grad = rowAt(p.means_grad, g, 3u);
-    const Ptr<float, Access.ReadWrite> scaling_grad = rowAt(p.scaling_grad, g, 3u);
-    const Ptr<float, Access.ReadWrite> rotation_grad = rowAt(p.rotation_grad, g, 4u);
-    for (uint k = 0; k < 3u; ++k) {
-        means_grad[k] += v[k];
-        scaling_grad[k] += v[3u + k] * scaleChain[k];
+// Adds the subgroup's sums to the splat's row and its statistics. Every lane of the subgroup calls this.
+void store(GsplatRasterParams p, const uint t, const Sums sums, const bool geometry) {
+    const uint lane = WaveGetLaneIndex();
+    const Ptr<float, Access.ReadWrite> row = rowAt(p.rows, splatSlot[t], p.columns);
+    if (WaveGetLaneCount() == 32) {
+        // 16 sums in 31 exchanges: halves swap, and lane k ends up with the sum of column k.
+        float values[16] = {sums.colour.x, sums.colour.y, sums.colour.z, sums.gro.x, sums.gro.y, sums.gro.z,
+                            sums.M[0].x, sums.M[0].y, sums.M[0].z, sums.M[1].x, sums.M[1].y, sums.M[1].z,
+                            sums.M[2].x, sums.M[2].y, sums.M[2].z, sums.opacity};
+        [unroll] for (uint half = 8; half > 0; half >>= 1) {
+            [unroll] for (uint k = 0; k < half; ++k) {
+                const bool upper = (lane & half) != 0;
+                const float keep = upper ? values[k + half] : values[k], send = upper ? values[k] : values[k + half];
+                values[k] = keep + exchangeLanes(send, half);
+            }
+        }
+        const float sum = values[0] + exchangeLanes(values[0], 16);
+        if (lane < 16)
+            atomicAdd(row + lane, sum);
+    } else {
+        const float4 a = WaveActiveSum(float4(sums.colour, sums.gro.x)), b = WaveActiveSum(float4(sums.gro.yz, sums.M[0].xy));
+        const float4 c = WaveActiveSum(float4(sums.M[0].z, sums.M[1])), d = WaveActiveSum(float4(sums.M[2], sums.opacity));
+        if (WaveIsFirstLane()) {
+            [unroll] for (uint k = 0; k < 4; ++k) {
+                atomicAdd(row + k, a[k]);
+                atomicAdd(row + 4 + k, b[k]);
+                atomicAdd(row + 8 + k, c[k]);
+                atomicAdd(row + 12 + k, d[k]);
+            }
+        }
     }
-    uint axis=gsplat_normal_axis(scale);
-    scaling_grad[axis] += p.flatten_weight*scale[axis]/float(p.count);
-    for (uint k = 0; k < 4u; ++k)
-        rotation_grad[k] += v[6u + k];
-    p.opacity_grad[g] += v[10] * gsplat_filter_compensation(p.mip, g) * gsplat_sigmoid_derivative_from_logit(p.opacities[g]);
+    if (geometry) {
+        const float4 extra = WaveActiveSum(float4(sums.depth, sums.normal));
+        if (WaveIsFirstLane())
+            [unroll] for (uint k = 0; k < 4; ++k)
+                atomicAdd(row + kGsplatRowColumns + k, extra[k]);
+    }
+    if (p.densification != 0) {
+        const float2 statistics = WaveActiveSum(float2(sums.weight, sums.error));
+        if (WaveIsFirstLane()) {
+            atomicAdd(elementAt(p.densification, splatRow[t]), statistics.x);
+            atomicAdd(elementAt(p.densification, uint64_t(p.count) + splatRow[t]), statistics.y);
+        }
+    }
+    if (p.edge_scores != 0) {
+        const float edge = WaveActiveSum(sums.edge);
+        if (WaveIsFirstLane())
+            atomicAdd(elementAt(p.edge_scores, splatRow[t]), edge);
+    }
+}
+
+void raster(GsplatRasterParams p, GsplatCamera camera, const uint tile, const uint lane, const bool pop, const bool geometry) {
+    const uint quadrant = lane >> 5;
+    const uint2 at = gsplat_lane_pixel(tile, p.tilesX, lane);
+    const float2 corner = float2(tile % p.tilesX, tile / p.tilesX) * float(kGsplatTile);
+    Pixel left = startPixel(p, camera, tile, quadrant, at, pop, geometry), right = startPixel(p, camera, tile, quadrant, at + uint2(1, 0), pop, geometry);
+    const uint wave = lane / WaveGetLaneCount(), waves = (kBatch + WaveGetLaneCount() - 1) / WaveGetLaneCount();
+    const int waveLast = WaveActiveMax(max(left.last, right.last));
+    if (WaveIsFirstLane())
+        waveLasts[wave] = waveLast;
+    GroupMemoryBarrierWithGroupSync();
+    int tileLast = -1;
+    for (uint other = 0; other < waves; ++other)
+        tileLast = max(tileLast, waveLasts[other]);
+    // No pixel of the tile blended a later pair.
+    const int begin = p.offsets[tile], end = min(p.offsets[tile + 1], tileLast + 1);
+    for (int batchEnd = end - 1; batchEnd >= begin; batchEnd -= int(kBatch)) {
+        if (WaveGetLaneCount() != 32 && lane < 16)
+            quadrantSplats[lane >> 2][lane & 3] = 0;
+        GroupMemoryBarrierWithGroupSync();
+        const int pair = batchEnd - int(lane);
+        const uint touched = pair >= begin ? stageSplat(p, camera, lane, pair, corner, geometry) : 0u;
+        for (uint q = 0; q < 4; ++q) {
+            const bool touches = (touched & (1u << q)) != 0;
+            if (WaveGetLaneCount() == 32) {
+                const uint splats = WaveActiveBallot(touches).x;
+                if (WaveIsFirstLane())
+                    quadrantSplats[q][quadrant] = splats;
+            } else if (touches) {
+                InterlockedOr(quadrantSplats[q][quadrant], 1u << (lane & 31));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const int first = max(0, batchEnd - waveLast);
+        for (uint word = max(0, first) / 32; word < 4; ++word) {
+            // Lanes of a subgroup walk together. One wider than a quadrant takes the splats of all its quadrants.
+            const uint own = quadrantSplats[quadrant][word];
+            uint splats = WaveGetLaneCount() == 32 ? own : WaveActiveBitOr(own);
+            if (word == uint(first) / 32)
+                splats &= 0xffffffffu << (uint(first) & 31);
+            while (splats != 0) {
+                const uint bit = firstbitlow(splats), t = word * 32 + bit;
+                splats &= splats - 1;
+                Sums sums = (Sums)0;
+                bool hit = false;
+                if ((own & (1u << bit)) != 0) {
+                    hit = left.contribute(t, batchEnd - int(t), pop, geometry, sums);
+                    hit = right.contribute(t, batchEnd - int(t), pop, geometry, sums) || hit;
+                }
+                if (!WaveActiveAnyTrue(hit))
+                    continue;
+                if (pop) {
+                    const float score = WaveActiveSum(sums.edge);
+                    if (WaveIsFirstLane())
+                        atomicAdd(elementAt(p.pop_scores, splatRow[t]), score);
+                } else {
+                    store(p, t, sums, geometry);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+void accumulate(GsplatAccumulateParams p, GsplatCamera camera, const uint slot) {
+    const uint g = elementAt<uint>(p.visible, slot)[0];
+    const Ptr<float, Access.ReadWrite> row = rowAt(p.rows, slot, p.columns);
+    const float3 mean = loadFloat3(p.means, g), logScale = loadFloat3(p.scales, g), activated = exp(logScale);
+    const float3 scale = gsplat_filtered_scale(activated, p.mip, g);
+    const float4 quat = gsplat_load4(p.quats, g);
+    const float3x3 R = gsplat_quat_to_rotmat(quat), M = gsplat_world_to_unit(quat, scale);
+    const float3 v_gro = float3(row[3], row[4], row[5]);
+    float3x3 v_M = float3x3(row[6], row[7], row[8], row[9], row[10], row[11], row[12], row[13], row[14]);
+    v_M += gsplat_outer(v_gro, camera.origin - mean);
+    float3 v_mean = -mul(v_gro, transpose(M)), v_scale = float3(0);
+    float4 v_quat = float4(0);
+    gsplat_preci_half_vjp(quat, scale, R, transpose(v_M), v_quat, v_scale);
+    if (p.columns > kGsplatRowColumns) {
+        const float3 away = mean - camera.origin;
+        v_mean += row[16] * (camera.model == kGsplatPinhole ? float3(camera.R[0][2], camera.R[1][2], camera.R[2][2]) : normalize(away));
+        const uint axis = gsplat_normal_axis(logScale);
+        float3x3 v_R = float3x3(0.f);
+        v_R[axis] = mul(float3(row[17], row[18], row[19]), transpose(camera.R)) * (dot(R[axis], away) > 0 ? -1.f : 1.f);
+        gsplat_quat_to_rotmat_vjp(quat, v_R, v_quat);
+    }
+    const float3 scaleChain = p.mip != 0 ? activated * activated / scale : activated;
+    const Ptr<float, Access.ReadWrite> means_grad = rowAt(p.means_grad, g, 3), scaling_grad = rowAt(p.scaling_grad, g, 3),
+                                       rotation_grad = rowAt(p.rotation_grad, g, 4);
+    for (uint k = 0; k < 3; ++k) {
+        means_grad[k] += v_mean[k];
+        scaling_grad[k] += v_scale[k] * scaleChain[k];
+    }
+    for (uint k = 0; k < 4; ++k)
+        rotation_grad[k] += v_quat[k];
+    elementAt(p.opacity_grad, g)[0] += row[15] * gsplat_filter_compensation(p.mip, g) * gsplat_sigmoid_derivative_from_logit(elementAt(p.opacities, g)[0]);
 
     float basis[16];
-    gsplat_sh_basis(gsplat_load3(p.means, g) - gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera).origin, p.degree, basis);
+    gsplat_sh_basis(mean - camera.origin, p.degree, basis);
     const uint bases = (p.degree + 1u) * (p.degree + 1u);
     // The SH-rest gradient row's 64-bit address (see shRowAddress), with its values as small indices.
-    Ptr<float, Access.ReadWrite> sh_rest_row = (Ptr<float, Access.ReadWrite>)shRowAddress(uint64_t(p.sh_rest_grad), 1, p.layout_rest, g);
-    const Ptr<float, Access.ReadWrite> sh0_grad = rowAt(p.sh0_grad, g, 3u);
-    for (uint c = 0; c < 3u; ++c) {
-        const float v_color = v[11u + c];
+    Ptr<float, Access.ReadWrite> sh_rest_row = (Ptr<float, Access.ReadWrite>)shRowAddress(p.sh_rest_grad, 1, p.layout_rest, g);
+    const Ptr<float, Access.ReadWrite> sh0_grad = rowAt(p.sh0_grad, g, 3);
+    for (uint c = 0; c < 3; ++c) {
+        const float v_color = row[c];
         sh0_grad[c] += basis[0] * v_color;
+        if (p.colour_grad != 0)
+            rowAt(p.colour_grad, g, 3)[c] = v_color;
         for (uint k = 1; k < bases && p.sh_rest_grad != 0; ++k)
             sh_rest_row[shRowIndex(1, (k - 1u) * 3u + c)] += basis[k] * v_color;
     }
 
     if (p.grad_norms != 0)
-        p.grad_norms[g] += sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    const int rx = p.radii[g * 2u], ry = p.radii[g * 2u + 1u];
-    if (p.shares != 0 && rx > 0 && ry > 0) {
-        const float x = p.means2d[g * 2u], y = p.means2d[g * 2u + 1u];
+        elementAt(p.grad_norms, g)[0] += length(v_mean);
+    const Ptr<int, Access.ReadWrite> radius = rowAt(p.radii, g, 2);
+    if (p.shares != 0 && radius[0] > 0 && radius[1] > 0) {
+        const Ptr<float, Access.ReadWrite> center = rowAt(p.means2d, g, 2);
+        const float x = center[0], y = center[1], rx = float(radius[0]), ry = float(radius[1]);
         const float w = float(p.width), h = float(p.height);
-        const float dx = max(0.0f, min(w, x + float(rx)) - max(0.0f, x - float(rx)));
-        const float dy = max(0.0f, min(h, y + float(ry)) - max(0.0f, y - float(ry)));
-        p.shares[g] = max(p.shares[g], (dx / w) * (dy / h));
+        const float dx = max(0.0f, min(w, x + rx) - max(0.0f, x - rx));
+        const float dy = max(0.0f, min(h, y + ry) - max(0.0f, y - ry));
+        const Ptr<float, Access.ReadWrite> share = elementAt(p.shares, g);
+        share[0] = max(share[0], (dx / w) * (dy / h));
     }
 }
 
-struct Push {
-    uint64_t parameters;
-};
-[[vk::push_constant]] Push push;
-[SpecializationConstant] const uint stage = 0;
-// Stage one Gaussian per lane to amortize workgroup synchronization.
-groupshared float4 xyzo[128], m0[128], m1[128], m2[128], quats[128], colors[128];
-groupshared uint ids[128];
-groupshared float reduction[17][128];
-groupshared int last_active[128];
-void raster(GsplatRasterParams p, uint tile, uint lane) {
-    uint i = tile / p.tiles_x * 16 + lane / 8;
-    uint j = tile % p.tiles_x * 16 + (lane % 8) * 2;
-    GsplatPixel px0 = gsplat_pixel(p, i, j), px1 = gsplat_pixel(p, i, j + 1);
-    bool bg = p.bg_color != 0 || p.bg_image != 0;
-    int begin = p.tile_offsets[tile], end = p.tile_offsets[tile + 1];
-    const int wave_last = WaveActiveMax(max(px0.bin_final, px1.bin_final));
-    last_active[lane] = max(px0.bin_final, px1.bin_final);
-    GroupMemoryBarrierWithGroupSync();
-    for (uint step = 64; step != 0; step >>= 1) {
-        if (lane < step)
-            last_active[lane] = max(last_active[lane], last_active[lane + step]);
-        GroupMemoryBarrierWithGroupSync();
-    }
-    // Later intersections did not contribute to any pixel in this tile.
-    end = min(end, last_active[0] + 1);
-    for (int batch_end = end - 1; batch_end >= begin; batch_end -= 128) {
-        GroupMemoryBarrierWithGroupSync();
-        int index = batch_end - int(lane);
-        if (lane < 128 && index >= begin) {
-            uint g = p.gaussian_ids[index];
-            float3 scale = gsplat_filtered_scale(exp(gsplat_load3(p.scales, g)), p.mip, g);
-            float4 quat = gsplat_load4(p.quats, g);
-            float3x3 M = gsplat_world_to_unit(quat, scale);
-            xyzo[lane] = float4(gsplat_load3(p.means, g), (gsplat_sigmoid(p.opacities[g]) * gsplat_filter_compensation(p.mip, g)));
-            m0[lane] = float4(M[0], scale.x);
-            m1[lane] = float4(M[1], scale.y);
-            m2[lane] = float4(M[2], scale.z);
-            quats[lane] = quat;
-            colors[lane] = float4(gsplat_load3(p.colors, g), asfloat(p.depths[g]));
-            ids[lane] = g;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        // A subgroup can skip intersections beyond all of its pixels.
-        // Other subgroup widths retain the shared-memory reduction barriers.
-        const int first = WaveGetLaneCount() == 32 ? max(0, batch_end - wave_last) : 0;
-        for (int t = first; t < min(128, batch_end + 1 - begin); ++t) {
-            GsplatGrad grad = (GsplatGrad)0;
-            bool hit0 = gsplat_contribute(px0, batch_end - t, xyzo[t], m0[t], m1[t], m2[t], quats[t], colors[t].xyz, colors[t].w, bg, grad);
-            bool hit1 = gsplat_contribute(px1, batch_end - t, xyzo[t], m0[t], m1[t], m2[t], quats[t], colors[t].xyz, colors[t].w, bg, grad);
-            if (p.pop_scores != 0) {
-                const float score = WaveActiveSum(grad.edge);
-                if (WaveIsFirstLane() && score != 0.0f)
-                    gsplat_atomic_add(p.pop_scores, ids[t], score);
-                continue;
-            }
-            float values[17] = {grad.mean.x, grad.mean.y, grad.mean.z, grad.scale.x, grad.scale.y, grad.scale.z,
-                                grad.quat.x, grad.quat.y, grad.quat.z, grad.quat.w, grad.opacity, grad.rgb.x, grad.rgb.y, grad.rgb.z,
-                                grad.dens_w, grad.dens_e, grad.edge};
-            bool wave_hit = WaveActiveAnyTrue(hit0 || hit1);
-            if (WaveGetLaneCount() == 32) {
-                if (wave_hit) {
-                    const float edge = p.edge_scores != 0 ? WaveActiveSum(values[16]) : 0;
-                    // Reduce each field to its own lane using the CUDA XOR tree.
-                    const uint wl = WaveGetLaneIndex();
-                    [unroll] for (uint k = 0; k < 16; ++k)
-                        values[k] += WaveReadLaneAt(values[k], wl ^ 16);
-                    [unroll] for (uint stride = 8; stride > 0; stride >>= 1) {
-                        [unroll] for (uint k = 0; k < stride; ++k) {
-                            const float own = (wl & stride) != 0 ? values[k + stride] : values[k];
-                            const float send = (wl & stride) != 0 ? values[k] : values[k + stride];
-                            values[k] = own + WaveReadLaneAt(send, wl ^ stride);
-                        }
-                    }
-                    const uint g = ids[t];
-                    if (wl < 14 && values[0] != 0)
-                        gsplat_atomic_add(rowAt(p.grads, g, kGsplatGradStride), wl, values[0]);
-                    if (wl >= 14 && wl < 16 && p.densification != 0 && p.error_map != 0)
-                        gsplat_atomic_add(p.densification, (wl - 14) * p.count + g, values[0]);
-                    if (wl == 16 && p.edge_scores != 0)
-                        gsplat_atomic_add(p.edge_scores, g, edge * p.edge_factor);
-                }
-            } else {
-                for (uint k = 0; k < 17; ++k)
-                    reduction[k][lane] = values[k];
-                GroupMemoryBarrierWithGroupSync();
-                // Logical CUDA warps on devices with a different subgroup width.
-                for (uint step = 16; step != 0; step >>= 1) {
-                    if (lane % 32 < step)
-                        for (uint k = 0; k < 17; ++k)
-                            reduction[k][lane] += reduction[k][lane + step];
-                    GroupMemoryBarrierWithGroupSync();
-                }
-                for (uint k = 0; k < 17; ++k)
-                    values[k] = reduction[k][lane];
-                GroupMemoryBarrierWithGroupSync();
-            }
-            if (WaveGetLaneCount() != 32 && lane % 32 == 0) {
-                uint g = ids[t];
-                [unroll] for (uint k = 0; k < 14; ++k) if (values[k] != 0)
-                    gsplat_atomic_add(rowAt(p.grads, g, kGsplatGradStride), k, values[k]);
-                if (p.densification != 0 && p.error_map != 0) {
-                    gsplat_atomic_add(p.densification, g, values[14]);
-                    gsplat_atomic_add(p.densification, p.count + g, values[15]);
-                }
-                if (p.edge_scores != 0)
-                    // The CUDA RGB dual-pixel path reduces the edge sum twice.
-                    gsplat_atomic_add(p.edge_scores, g, values[16] * p.edge_factor);
-            }
-        }
-    }
-}
 [numthreads(128, 1, 1)] void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     uint3 grid = spirv_asm {
 result:
         $$uint3 = OpLoad builtin(NumWorkgroups : uint3);
     };
-    if (stage == 1) {
-        GsplatAccumulateParams p = ((Ptr<GsplatAccumulateParams, Access.Read>)push.parameters)[0];
-        for (uint i = gid.x * 128 + lane; i < p.count; i += grid.x * 128)
-            gsplat_accumulate(p, i);
+    const uint stage = variant & kStageMask;
+    if (stage == kAccumulate || stage == kFlatten) {
+        const GsplatAccumulateParams p = accumulateParameters;
+        const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
+        for (uint i = gid.x * 128 + lane; i < (stage == kFlatten ? p.count : p.shown); i += grid.x * 128) {
+            if (stage == kFlatten) {
+                const float3 scale = exp(loadFloat3(p.scales, i));
+                const uint axis = gsplat_normal_axis(scale);
+                rowAt(p.scaling_grad, i, 3)[axis] += p.flatten_weight * scale[axis] / float(p.count);
+            } else {
+                accumulate(p, camera, i);
+            }
+        }
     } else {
-        GsplatRasterParams p = ((Ptr<GsplatRasterParams, Access.Read>)push.parameters)[0];
-        for (uint tile = gid.x; tile < p.tiles_x * p.tiles_y; tile += grid.x)
-            raster(p, tile, lane);
+        const GsplatRasterParams p = rasterParameters;
+        const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
+        for (uint tile = gid.x; tile < p.tilesX * p.tilesY; tile += grid.x)
+            raster(p, camera, tile, lane, stage == kPop, (variant & kGeometry) != 0);
     }
 }

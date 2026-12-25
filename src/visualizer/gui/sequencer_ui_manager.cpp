@@ -13,6 +13,7 @@
 #include "core/splat_data.hpp"
 #include "gui/gui_focus_state.hpp"
 #include "gui/panel_input_utils.hpp"
+#include "gui/panel_registry.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/rotation_gizmo.hpp"
 #include "gui/sequencer_export_settings.hpp"
@@ -20,6 +21,7 @@
 #include "gui/translation_gizmo.hpp"
 #include "gui/utils/native_file_dialog.hpp"
 #include "io/loader.hpp"
+#include "io/session_chapters.hpp"
 #include "io/video/video_export_options.hpp"
 #include "ipc/view_context.hpp"
 #include "operation/undo_history.hpp"
@@ -34,17 +36,23 @@
 #include "sequencer/reveal_render_state.hpp"
 #include "sequencer/timeline_view_math.hpp"
 #include "theme/theme.hpp"
+#include "training/components/temporal_capture.hpp"
 #include "visualizer_impl.hpp"
+#include <unordered_set>
 
 #include <RmlUi/Core/StringUtilities.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <compare>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
+#include <map>
 #include <memory>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -56,6 +64,128 @@
 namespace lfs::vis::gui {
 
     namespace {
+        std::optional<size_t> temporalPreviewFrameCount(const double duration, const float fps) {
+            if (!SequencerController::supportsSourcePlaybackDuration(duration))
+                return std::nullopt;
+            return static_cast<size_t>(std::ceil(duration * fps)) + 1;
+        }
+
+        // Compare digit runs without converting them to bounded integers.
+        [[nodiscard]] std::strong_ordering compareNumberedFilenames(std::string_view a, std::string_view b) {
+            constexpr std::string_view digits = "0123456789";
+            while (!a.empty() && !b.empty()) {
+                if (digits.contains(a.front()) && digits.contains(b.front())) {
+                    const auto a_end = a.find_first_not_of(digits);
+                    const auto b_end = b.find_first_not_of(digits);
+                    const auto a_run = a.substr(0, a_end);
+                    const auto b_run = b.substr(0, b_end);
+                    const auto a_number = a_run.substr(std::min(a_run.find_first_not_of('0'), a_run.size()));
+                    const auto b_number = b_run.substr(std::min(b_run.find_first_not_of('0'), b_run.size()));
+                    if (a_number.size() != b_number.size())
+                        return a_number.size() <=> b_number.size();
+                    if (a_number != b_number)
+                        return a_number <=> b_number;
+                    a.remove_prefix(a_run.size());
+                    b.remove_prefix(b_run.size());
+                } else {
+                    if (a.front() != b.front())
+                        return a.substr(0, 1) <=> b.substr(0, 1);
+                    a.remove_prefix(1);
+                    b.remove_prefix(1);
+                }
+            }
+            return a.size() <=> b.size();
+        }
+
+        bool isPlyFramePath(const std::filesystem::path& path) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::ranges::transform(ext, ext.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext == ".ply";
+        }
+
+        std::vector<std::filesystem::path> listPlyFrames(const std::filesystem::path& directory, std::error_code& error) {
+            std::vector<std::filesystem::path> paths;
+            std::filesystem::directory_iterator entry(lfs::core::native_fs::traversal_path(directory), error);
+            const std::filesystem::directory_iterator end;
+            for (; !error && entry != end; entry.increment(error)) {
+                if (!isPlyFramePath(entry->path()))
+                    continue;
+                const bool regular = entry->is_regular_file(error);
+                if (error == std::errc::no_such_file_or_directory)
+                    error.clear();
+                if (!error && regular)
+                    paths.push_back(lfs::core::native_fs::entry_path(directory, entry->path()));
+            }
+            return paths;
+        }
+
+        std::optional<std::pair<std::string, std::string>> numberedPlyStem(const std::filesystem::path& path) {
+            if (!isPlyFramePath(path))
+                return std::nullopt;
+            constexpr std::string_view digits = "0123456789";
+            const auto stem = lfs::core::path_to_utf8(path.stem());
+            const size_t last = stem.find_last_of(digits);
+            if (last == std::string::npos)
+                return std::nullopt;
+            const size_t non_digit = stem.find_last_not_of(digits, last);
+            const size_t first = non_digit == std::string::npos ? 0 : non_digit + 1;
+            const auto number = std::string_view(stem).substr(first, last + 1 - first);
+            const auto significant = std::min(number.find_first_not_of('0'), number.size());
+            return std::pair{stem.substr(0, first) + '/' + stem.substr(last + 1),
+                             significant == number.size() ? std::string("0") : std::string(number.substr(significant))};
+        }
+
+        nlohmann::json readPlySequenceReference(const std::filesystem::path& directory) {
+            constexpr std::streamoff max_metadata_bytes = 1024 * 1024;
+            std::ifstream input(lfs::core::native_fs::native_path(directory / "sequence.json"),
+                                std::ios::binary | std::ios::ate);
+            if (!input)
+                return {};
+            const auto size = input.tellg();
+            if (size <= 0 || size > max_metadata_bytes)
+                return {};
+            std::string bytes(static_cast<size_t>(size), ' ');
+            input.seekg(0);
+            if (!input.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+                return {};
+            auto metadata = nlohmann::json::parse(bytes, nullptr, false);
+            if (!metadata.is_object() || !metadata.contains("frames") ||
+                !metadata["frames"].is_array() || metadata["frames"].empty())
+                return {};
+            if (metadata.contains("type")) {
+                if (metadata["type"] != "lichtfeld.splat_sequence")
+                    return {};
+            } else if (!metadata["frames"].front().is_object() ||
+                       !metadata["frames"].front().contains("ply") ||
+                       !metadata["frames"].front()["ply"].is_string()) {
+                return {};
+            }
+            return metadata;
+        }
+
+        std::optional<float> plySequenceReferenceFps(const nlohmann::json& metadata,
+                                                     const std::vector<std::filesystem::path>& frames) {
+            if (metadata.is_null() ||
+                (metadata.contains("type") && (!metadata.contains("version") || metadata["version"] != 1)) ||
+                metadata["frames"].size() != frames.size() ||
+                !metadata.contains("fps") || !metadata["fps"].is_number())
+                return std::nullopt;
+            for (size_t i = 0; i < frames.size(); ++i) {
+                const auto& entry = metadata["frames"][i];
+                const auto* filename = &entry;
+                if (!metadata.contains("type")) {
+                    if (!entry.is_object() || !entry.contains("ply"))
+                        return std::nullopt;
+                    filename = &entry["ply"];
+                }
+                if (*filename != lfs::core::path_to_utf8(frames[i].filename()))
+                    return std::nullopt;
+            }
+            const auto fps = metadata["fps"].get<float>();
+            return std::isfinite(fps) && fps >= MIN_SEQUENCE_FPS && fps <= MAX_SEQUENCE_FPS
+                       ? std::optional{fps}
+                       : std::nullopt;
+        }
 
         class RevealUndoEntry final : public op::UndoEntry {
         public:
@@ -145,22 +275,28 @@ namespace lfs::vis::gui {
         class KeyframeTimeUndoEntry final : public op::UndoEntry {
         public:
             KeyframeTimeUndoEntry(SequencerController& controller, std::weak_ptr<void> lifetime,
-                                  const sequencer::KeyframeId id, const float before, const float after)
-                : controller_(controller), lifetime_(std::move(lifetime)), generation_(controller.timelineGeneration()), id_(id), before_(before), after_(after) {}
+                                  const sequencer::KeyframeId id, const float before, const float after,
+                                  const float duration_before, const float duration_after)
+                : controller_(controller), lifetime_(std::move(lifetime)), generation_(controller.timelineGeneration()), id_(id), before_(before), after_(after), duration_before_(duration_before), duration_after_(duration_after) {}
 
-            void undo() override { apply(after_, before_); }
-            void redo() override { apply(before_, after_); }
+            void undo() override { apply(after_, before_, duration_after_, duration_before_); }
+            void redo() override { apply(before_, after_, duration_before_, duration_after_); }
             [[nodiscard]] std::string name() const override { return "Edit Keyframe Time"; }
             [[nodiscard]] size_t estimatedBytes() const override { return sizeof(*this); }
 
         private:
-            void apply(const float expected, const float desired) {
+            void apply(const float expected, const float desired,
+                       const float expected_duration, const float desired_duration) {
                 if (lifetime_.expired() || controller_.timelineGeneration() != generation_)
                     throw op::HistoryStaleEntryError("Sequencer timeline is no longer available");
                 const auto* keyframe = controller_.timeline().getKeyframeById(id_);
                 if (!keyframe || keyframe->is_loop_point || keyframe->time != expected)
                     throw op::HistoryStaleEntryError("Keyframe time changed since the recorded edit");
+                // Leave a duration the user changed after this edit alone.
+                const bool restore_duration = controller_.clipDuration() == expected_duration;
                 controller_.setKeyframeTimeById(id_, desired);
+                if (restore_duration && controller_.clipDuration() != desired_duration)
+                    controller_.setClipDuration(desired_duration);
                 lfs::core::events::state::KeyframeListChanged{
                     .count = controller_.timeline().realKeyframeCount()}
                     .emit();
@@ -172,6 +308,8 @@ namespace lfs::vis::gui {
             sequencer::KeyframeId id_;
             float before_;
             float after_;
+            float duration_before_;
+            float duration_after_;
         };
 
         class KeyframeEasingUndoEntry final : public op::UndoEntry {
@@ -269,194 +407,6 @@ namespace lfs::vis::gui {
             return {even(width), even(height)};
         }
 
-        struct PlySequenceCacheHeader {
-            uint32_t magic = PLY_SEQUENCE_CACHE_MAGIC;
-            uint32_t version = PLY_SEQUENCE_CACHE_VERSION;
-            uint64_t source_size = 0;
-            int64_t source_mtime_ns = 0;
-            uint64_t source_key = 0;
-        };
-
-        [[nodiscard]] uint64_t fnv1a64(std::string_view text) {
-            uint64_t hash = 14695981039346656037ull;
-            for (const unsigned char c : text) {
-                hash ^= static_cast<uint64_t>(c);
-                hash *= 1099511628211ull;
-            }
-            return hash;
-        }
-
-        [[nodiscard]] int64_t fileTimeNs(const std::filesystem::path& path) {
-            std::error_code ec;
-            const auto write_time = lfs::core::native_fs::last_write_time(path, ec);
-            if (ec)
-                return 0;
-            return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       write_time.time_since_epoch())
-                .count();
-        }
-
-        [[nodiscard]] std::filesystem::path stableAbsolutePath(const std::filesystem::path& path) {
-            std::error_code ec;
-            auto absolute = lfs::core::native_fs::weakly_canonical(path, ec);
-            if (!ec && !absolute.empty())
-                return absolute;
-            absolute = std::filesystem::absolute(path, ec);
-            return ec ? path : absolute;
-        }
-
-        [[nodiscard]] std::filesystem::path plySequenceCacheRoot() {
-#ifdef _WIN32
-            if (const auto local_app_data = lfs::core::environment::value("LOCALAPPDATA")) {
-                return lfs::core::utf8_to_path(*local_app_data) / "LichtFeld" / "ply_sequence_cache";
-            }
-            if (const auto temp = lfs::core::environment::value("TEMP")) {
-                return lfs::core::utf8_to_path(*temp) / "LichtFeld" / "ply_sequence_cache";
-            }
-            return std::filesystem::path("C:/Temp/LichtFeld/ply_sequence_cache");
-#else
-            if (const auto xdg_cache = lfs::core::environment::value("XDG_CACHE_HOME")) {
-                return lfs::core::utf8_to_path(*xdg_cache) / "lichtfeld" / "ply_sequence_cache";
-            }
-            if (const auto home = lfs::core::environment::value("HOME")) {
-                return lfs::core::utf8_to_path(*home) / ".cache" / "lichtfeld" / "ply_sequence_cache";
-            }
-            return lfs::core::native_fs::temp_directory_path() / "lichtfeld" / "ply_sequence_cache";
-#endif
-        }
-
-        [[nodiscard]] std::optional<PlySequenceCacheHeader> makePlySequenceCacheHeader(
-            const std::filesystem::path& source_path) {
-            std::error_code ec;
-            const uint64_t source_size = lfs::core::native_fs::file_size(source_path, ec);
-            if (ec)
-                return std::nullopt;
-
-            const auto absolute = stableAbsolutePath(source_path);
-            const int64_t source_mtime_ns = fileTimeNs(source_path);
-            const std::string key_text = std::format("{}|{}|{}",
-                                                     lfs::core::path_to_utf8(absolute),
-                                                     source_size,
-                                                     source_mtime_ns);
-            return PlySequenceCacheHeader{
-                .magic = PLY_SEQUENCE_CACHE_MAGIC,
-                .version = PLY_SEQUENCE_CACHE_VERSION,
-                .source_size = source_size,
-                .source_mtime_ns = source_mtime_ns,
-                .source_key = fnv1a64(key_text)};
-        }
-
-        [[nodiscard]] std::filesystem::path plySequenceCachePath(
-            const PlySequenceCacheHeader& header) {
-            return plySequenceCacheRoot() / std::format("{:016x}.lfs_splat", header.source_key);
-        }
-
-        [[nodiscard]] bool cacheHeaderMatches(const PlySequenceCacheHeader& actual,
-                                              const PlySequenceCacheHeader& expected) {
-            return actual.magic == PLY_SEQUENCE_CACHE_MAGIC &&
-                   actual.version == PLY_SEQUENCE_CACHE_VERSION &&
-                   actual.source_size == expected.source_size &&
-                   actual.source_mtime_ns == expected.source_mtime_ns &&
-                   actual.source_key == expected.source_key;
-        }
-
-        [[nodiscard]] std::unique_ptr<lfs::core::SplatData> loadPlySequenceCache(
-            const std::filesystem::path& source_path,
-            const lfs::io::SplatTensorAllocator& allocator,
-            std::string& error) {
-            const auto expected_header = makePlySequenceCacheHeader(source_path);
-            if (!expected_header) {
-                error = "source metadata unavailable";
-                return nullptr;
-            }
-
-            const auto cache_path = plySequenceCachePath(*expected_header);
-            std::ifstream file;
-            if (!lfs::core::open_file_for_read(cache_path, std::ios::binary, file)) {
-                error = "cache miss";
-                return nullptr;
-            }
-
-            PlySequenceCacheHeader actual_header{};
-            file.read(reinterpret_cast<char*>(&actual_header), sizeof(actual_header));
-            if (!file || !cacheHeaderMatches(actual_header, *expected_header)) {
-                error = "stale cache";
-                std::error_code ec;
-                lfs::core::native_fs::remove(cache_path, ec);
-                return nullptr;
-            }
-
-            try {
-                auto model = std::make_unique<lfs::core::SplatData>();
-                model->deserialize(file, allocator);
-                if (!file) {
-                    error = "truncated cache";
-                    std::error_code ec;
-                    lfs::core::native_fs::remove(cache_path, ec);
-                    return nullptr;
-                }
-                return model;
-            } catch (const std::exception& e) {
-                error = e.what();
-                std::error_code ec;
-                lfs::core::native_fs::remove(cache_path, ec);
-                return nullptr;
-            }
-        }
-
-        [[nodiscard]] bool writePlySequenceCache(const std::filesystem::path& source_path,
-                                                 const lfs::core::SplatData& model,
-                                                 std::string& error) {
-            const auto header = makePlySequenceCacheHeader(source_path);
-            if (!header) {
-                error = "source metadata unavailable";
-                return false;
-            }
-
-            const auto cache_path = plySequenceCachePath(*header);
-            std::error_code ec;
-            lfs::core::native_fs::create_directories(cache_path.parent_path(), ec);
-            if (ec) {
-                error = ec.message();
-                return false;
-            }
-
-            auto tmp_path = cache_path;
-            tmp_path += ".tmp";
-            std::ofstream file;
-            if (!lfs::core::open_file_for_write(tmp_path,
-                                                std::ios::binary | std::ios::trunc,
-                                                file)) {
-                error = "open failed";
-                return false;
-            }
-
-            try {
-                file.write(reinterpret_cast<const char*>(&*header), sizeof(*header));
-                model.serialize(file);
-            } catch (const std::exception& e) {
-                error = e.what();
-                lfs::core::native_fs::remove(tmp_path, ec);
-                return false;
-            }
-            file.close();
-            if (!file) {
-                error = "write failed";
-                lfs::core::native_fs::remove(tmp_path, ec);
-                return false;
-            }
-
-            lfs::core::native_fs::remove(cache_path, ec);
-            ec.clear();
-            lfs::core::native_fs::rename(tmp_path, cache_path, ec);
-            if (ec) {
-                error = ec.message();
-                lfs::core::native_fs::remove(tmp_path, ec);
-                return false;
-            }
-            return true;
-        }
-
     } // namespace
 
     SequencerUIManager::SequencerUIManager(VisualizerImpl* viewer, panels::SequencerUIState& ui_state,
@@ -477,10 +427,11 @@ namespace lfs::vis::gui {
                                                                        std::nullopt, duration_before, "Delete Keyframe"));
         });
         controller_.setKeyframeTimeCommitCallback([this](const sequencer::KeyframeId id,
-                                                         const float before, const float after) {
+                                                         const float before, const float after,
+                                                         const float duration_before, const float duration_after) {
             if (!op::undoHistory().isPlaybackActive())
                 op::undoHistory().push(std::make_unique<KeyframeTimeUndoEntry>(
-                    controller_, history_lifetime_, id, before, after));
+                    controller_, history_lifetime_, id, before, after, duration_before, duration_after));
         });
         controller_.setKeyframeEasingChangedCallback([this](const sequencer::Keyframe& before, const sequencer::EasingType after) {
             auto& history = op::undoHistory();
@@ -519,8 +470,7 @@ namespace lfs::vis::gui {
 
     void SequencerUIManager::destroyGraphicsResources() {
         stopPlySequenceStreaming();
-        last_ply_sequence_frame_ = std::nullopt;
-        loaded_ply_sequence_frames_.clear();
+
         if (panel_)
             panel_->destroyGraphicsResources();
         if (overlay_)
@@ -799,7 +749,7 @@ namespace lfs::vis::gui {
         });
 
         cmd::SequencerLoadPlySequence::when([this](const auto& event) {
-            (void)loadPlySequenceFromDirectory(lfs::core::utf8_to_path(event.directory), event.fps);
+            (void)loadPlySequenceFromDirectory(lfs::core::utf8_to_path(event.directory), event.fps, true);
         });
 
         state::KeyframeListChanged::when([this](const auto&) {
@@ -809,20 +759,38 @@ namespace lfs::vis::gui {
         // File → New Project (and any dataset swap) emits SceneCleared. Drop the camera path
         // and film-strip thumbs by wiping the timeline; the keyframes belong to the old scene.
         state::SceneCleared::when([this](const auto&) {
-            if (controller_.timeline().realKeyframeCount() == 0 &&
+            const bool temporal_preview = temporal_playback_range_.has_value();
+            temporal_frame_seconds_.clear();
+            temporal_camera_generation_.reset();
+            temporal_scene_generation_.reset();
+            temporal_playback_range_.reset();
+            temporal_target_.reset();
+            temporal_positions_.clear();
+            source_previews_.clear();
+            last_timeline_playhead_.reset();
+            temporal_selection_holds_frame_ = false;
+            object_tick_.reset();
+            ++source_transport_revision_;
+            has_visible_temporal_splats_ = false;
+            if (auto* rendering = viewer_->getRenderingManager())
+                rendering->setTemporalSplatTime(std::nullopt);
+            last_temporal_camera_ = -1;
+            controller_.setTemporalCaptureActive(false);
+            stopPlySequenceStreaming();
+            if (!temporal_preview && controller_.timeline().realKeyframeCount() == 0 &&
                 !controller_.timeline().hasAnimationClip() &&
                 !controller_.timeline().revealClip() &&
                 !controller_.hasPlySequence())
                 return;
-            stopPlySequenceStreaming();
             controller_.clear();
-            last_ply_sequence_frame_ = std::nullopt;
-            loaded_ply_sequence_frames_.clear();
             film_strip_.invalidateAll();
             state::KeyframeListChanged{.count = 0}.emit();
         });
 
         ui::NodeSelected::when([this](const auto& e) {
+            temporal_scene_generation_.reset();
+            synchronizeTemporalCapturePreview();
+            applyTemporalCaptureFrame();
             if (e.type != "KEYFRAME") {
                 viewport_edit_mode_ = SequencerViewportEditMode::None;
                 keyframe_gizmo_active_ = false;
@@ -912,7 +880,10 @@ namespace lfs::vis::gui {
 
     bool SequencerUIManager::needsAnimationFrame(const bool ui_visible) const {
         if (controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING ||
-            plySequenceStreamHasWork()) {
+            plySequenceStreamHasWork() ||
+            (!objectTransportLocked() && std::ranges::any_of(source_previews_, [](const auto& item) {
+                return item.second.clock.isPlaying();
+            }))) {
             return true;
         }
 
@@ -924,7 +895,7 @@ namespace lfs::vis::gui {
         return (panel_ && panel_->needsLocalizationFrame()) ||
                keyframe_gizmo_active_ ||
                viewport_keyframe_edit_snapshot_.has_value() ||
-               (ui_state_.show_pip_preview &&
+               (wantsKeyframePreview() &&
                 (pip_needs_update_ || !pip_last_key_ || currentPipPreviewKey() != *pip_last_key_)) ||
                (overlay_ && (overlay_->wantsInput() ||
                              overlay_->isContextMenuOpen() ||
@@ -932,557 +903,36 @@ namespace lfs::vis::gui {
     }
 
     bool SequencerUIManager::plySequenceStreamHasWork() const {
-        std::lock_guard lock(ply_stream_mutex_);
-        return ply_stream_inflight_ ||
-               !ply_stream_requests_.empty() ||
-               !ply_stream_completed_.empty();
-    }
-
-    size_t SequencerUIManager::plySequenceFrameDistance(const size_t lhs,
-                                                        const size_t rhs,
-                                                        const size_t frame_count) const {
-        if (frame_count == 0)
-            return 0;
-
-        const size_t direct = lhs > rhs ? lhs - rhs : rhs - lhs;
-        if (controller_.loopMode() != LoopMode::LOOP)
-            return direct;
-        return std::min(direct, frame_count - direct);
-    }
-
-    bool SequencerUIManager::isPlySequenceFrameInWindow(const size_t frame_index,
-                                                        const size_t center_frame,
-                                                        const size_t frame_count) const {
-        return isPlySequenceFrameInWindow(frame_index,
-                                          center_frame,
-                                          frame_count,
-                                          controller_.loopMode() == LoopMode::LOOP);
-    }
-
-    bool SequencerUIManager::isPlySequenceFrameInWindow(const size_t frame_index,
-                                                        const size_t center_frame,
-                                                        const size_t frame_count,
-                                                        const bool loop) const {
-        if (frame_count == 0 || frame_index >= frame_count || center_frame >= frame_count)
-            return false;
-        if (frame_count <= MAX_STREAM_RESIDENT_FRAMES)
-            return true;
-        if (frame_index == center_frame)
-            return true;
-
-        if (loop) {
-            const size_t forward = (frame_index + frame_count - center_frame) % frame_count;
-            const size_t backward = (center_frame + frame_count - frame_index) % frame_count;
-            return forward <= STREAM_PREFETCH_AHEAD || backward <= STREAM_PREFETCH_BEHIND;
-        }
-
-        if (frame_index > center_frame)
-            return frame_index - center_frame <= STREAM_PREFETCH_AHEAD;
-        return center_frame - frame_index <= STREAM_PREFETCH_BEHIND;
-    }
-
-    std::optional<size_t> SequencerUIManager::selectPlySequenceDisplayFrame(const size_t requested_frame) const {
-        const auto* const sequence = controller_.plySequence();
-        if (!sequence || requested_frame >= sequence->frames.size())
-            return std::nullopt;
-
-        std::lock_guard lock(ply_stream_mutex_);
-        if (requested_frame < ply_stream_states_.size() &&
-            ply_stream_states_[requested_frame] == PlyStreamFrameState::Resident) {
-            return requested_frame;
-        }
-
-        const size_t frame_count = sequence->frames.size();
-        const bool playing = controller_.isPlaying();
-        std::optional<size_t> best_frame;
-        size_t best_score = 0;
-        for (size_t frame = 0; frame < ply_stream_states_.size() && frame < frame_count; ++frame) {
-            if (ply_stream_states_[frame] != PlyStreamFrameState::Resident)
-                continue;
-
-            size_t score = 0;
-            if (!playing) {
-                score = plySequenceFrameDistance(frame, requested_frame, frame_count);
-            } else if (controller_.loopMode() == LoopMode::LOOP) {
-                score = (frame + frame_count - requested_frame) % frame_count;
-            } else if (frame >= requested_frame) {
-                score = frame - requested_frame;
-            } else {
-                score = STREAM_PREFETCH_AHEAD + 1 + requested_frame - frame;
-            }
-
-            if (!best_frame.has_value() || score < best_score) {
-                best_frame = frame;
-                best_score = score;
-            }
-        }
-
-        return best_frame;
-    }
-
-    void SequencerUIManager::requestPlySequenceFrame(const size_t frame_index, const bool priority) {
-        std::lock_guard lock(ply_stream_mutex_);
-        if (frame_index >= ply_stream_states_.size())
-            return;
-
-        auto& state = ply_stream_states_[frame_index];
-        if (state == PlyStreamFrameState::Resident || state == PlyStreamFrameState::Loading ||
-            (export_ply_frame_ && state == PlyStreamFrameState::Failed))
-            return;
-
-        if (state == PlyStreamFrameState::Queued) {
-            if (priority) {
-                std::erase(ply_stream_requests_, frame_index);
-                ply_stream_requests_.push_front(frame_index);
-            }
-            return;
-        }
-
-        state = PlyStreamFrameState::Queued;
-        if (priority)
-            ply_stream_requests_.push_front(frame_index);
-        else
-            ply_stream_requests_.push_back(frame_index);
-        ply_stream_cv_.notify_one();
-    }
-
-    void SequencerUIManager::prunePlySequenceRequests(const size_t frame_index) {
-        const auto* const sequence = controller_.plySequence();
-        if (!sequence || sequence->frames.size() <= MAX_STREAM_RESIDENT_FRAMES)
-            return;
-
-        const size_t count = sequence->frames.size();
-        std::lock_guard lock(ply_stream_mutex_);
-        for (auto it = ply_stream_requests_.begin(); it != ply_stream_requests_.end();) {
-            const size_t queued_frame = *it;
-            if (isPlySequenceFrameInWindow(queued_frame, frame_index, count)) {
-                ++it;
-                continue;
-            }
-            if (queued_frame < ply_stream_states_.size() &&
-                ply_stream_states_[queued_frame] == PlyStreamFrameState::Queued) {
-                ply_stream_states_[queued_frame] = PlyStreamFrameState::Empty;
-            }
-            it = ply_stream_requests_.erase(it);
-            ++ply_stream_stale_request_drop_count_;
-        }
-    }
-
-    void SequencerUIManager::requestPlySequenceWindow(const size_t frame_index) {
-        const auto* const sequence = controller_.plySequence();
-        if (!sequence || sequence->frames.empty())
-            return;
-
-        const size_t count = sequence->frames.size();
-        ply_stream_target_frame_.store(frame_index, std::memory_order_release);
-        ply_stream_target_loop_.store(controller_.loopMode() == LoopMode::LOOP, std::memory_order_release);
-        prunePlySequenceRequests(frame_index);
-        requestPlySequenceFrame(frame_index, true);
-
-        if (count <= MAX_STREAM_RESIDENT_FRAMES) {
-            for (size_t frame = 0; frame < count; ++frame)
-                requestPlySequenceFrame(frame, frame == frame_index);
-            return;
-        }
-
-        for (size_t offset = 1; offset <= STREAM_PREFETCH_AHEAD && offset < count; ++offset) {
-            const size_t next = controller_.loopMode() == LoopMode::LOOP
-                                    ? (frame_index + offset) % count
-                                    : frame_index + offset;
-            if (next >= count)
-                break;
-            requestPlySequenceFrame(next, false);
-        }
-
-        for (size_t offset = 1; offset <= STREAM_PREFETCH_BEHIND && offset < count; ++offset) {
-            if (controller_.loopMode() == LoopMode::LOOP) {
-                requestPlySequenceFrame((frame_index + count - offset) % count, false);
-            } else if (offset <= frame_index) {
-                requestPlySequenceFrame(frame_index - offset, false);
-            } else {
-                break;
-            }
-        }
-    }
-
-    void SequencerUIManager::plySequenceStreamWorker(const uint64_t generation) {
-        auto loader = lfs::io::Loader::create();
-
-        while (!ply_stream_stop_.load(std::memory_order_acquire) &&
-               ply_stream_generation_.load(std::memory_order_acquire) == generation) {
-            size_t frame_index = 0;
-            std::filesystem::path path;
-            lfs::io::SplatTensorAllocator allocator;
-
-            {
-                std::unique_lock lock(ply_stream_mutex_);
-                ply_stream_cv_.wait(lock, [this, generation] {
-                    return ply_stream_stop_.load(std::memory_order_acquire) ||
-                           ply_stream_generation_.load(std::memory_order_acquire) != generation ||
-                           !ply_stream_requests_.empty();
-                });
-
-                if (ply_stream_stop_.load(std::memory_order_acquire) ||
-                    ply_stream_generation_.load(std::memory_order_acquire) != generation)
-                    return;
-
-                frame_index = ply_stream_requests_.front();
-                ply_stream_requests_.pop_front();
-                if (frame_index >= ply_stream_states_.size() ||
-                    frame_index >= ply_stream_paths_.size() ||
-                    ply_stream_states_[frame_index] != PlyStreamFrameState::Queued) {
-                    continue;
-                }
-
-                ply_stream_states_[frame_index] = PlyStreamFrameState::Loading;
-                ply_stream_inflight_ = true;
-                ply_stream_inflight_frame_ = frame_index;
-                path = ply_stream_paths_[frame_index];
-                allocator = ply_stream_allocator_;
-            }
-
-            const auto start = std::chrono::steady_clock::now();
-            PlyStreamResult completed{};
-            completed.generation = generation;
-            completed.frame_index = frame_index;
-
-            try {
-                std::string cache_error;
-                completed.model = loadPlySequenceCache(path, allocator, cache_error);
-                completed.cache_hit = completed.model != nullptr;
-                completed.cache_miss = !completed.cache_hit;
-
-                if (!completed.model) {
-                    const lfs::io::LoadOptions load_options{
-                        .resize_factor = -1,
-                        .max_width = 0,
-                        .images_folder = "images",
-                        .validate_only = false,
-                        .cancel_requested = [this, generation, frame_index, frame_count = ply_stream_paths_.size()] {
-                            if (ply_stream_stop_.load(std::memory_order_acquire) ||
-                                ply_stream_generation_.load(std::memory_order_acquire) != generation) {
-                                return true;
-                            }
-                            if (frame_count <= MAX_STREAM_RESIDENT_FRAMES)
-                                return false;
-
-                            const size_t target = ply_stream_target_frame_.load(std::memory_order_acquire);
-                            if (target >= frame_count)
-                                return false;
-                            const bool loop = ply_stream_target_loop_.load(std::memory_order_acquire);
-                            return !isPlySequenceFrameInWindow(frame_index, target, frame_count, loop);
-                        },
-                        .splat_tensor_allocator = allocator,
-                        .shN_q16 = lfs::core::sh_value_quant::enabled()};
-
-                    auto load_result = loader->load(path, load_options);
-                    if (!load_result)
-                        throw std::runtime_error(load_result.error().format());
-
-                    auto* splat_data = std::get_if<std::shared_ptr<lfs::core::SplatData>>(&load_result->data);
-                    if (!splat_data || !*splat_data)
-                        throw std::runtime_error("sequence frame is not a gaussian splat PLY");
-
-                    completed.model = std::make_unique<lfs::core::SplatData>(std::move(**splat_data));
-                    std::string write_error;
-                    if (writePlySequenceCache(path, *completed.model, write_error)) {
-                        completed.cache_written = true;
-                    } else {
-                        completed.cache_write_failed = true;
-                        LOG_DEBUG("Failed to write PLY sequence cache for '{}': {}",
-                                  lfs::core::path_to_utf8(path),
-                                  write_error);
-                    }
-                }
-                // Cache deserialize always materializes fp32 swizzled shN; quantize
-                // after both hit and miss so resident frames (up to 64) stay q16.
-                quantizeViewerLoadedPlyShN(path, *completed.model);
-            } catch (const lfs::io::LoadCancelledError& e) {
-                completed.cancelled = true;
-                completed.error = e.what();
-            } catch (const std::exception& e) {
-                // Quantize can throw after the model is assigned. Drain installs
-                // any non-null model, so drop it rather than bind a broken q16 pair.
-                completed.model.reset();
-                completed.error = e.what();
-            }
-
-            completed.load_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-
-            {
-                std::lock_guard lock(ply_stream_mutex_);
-                if (ply_stream_generation_.load(std::memory_order_acquire) == generation) {
-                    ply_stream_completed_.push_back(std::move(completed));
-                }
-                ply_stream_inflight_ = false;
-                ply_stream_cv_.notify_one();
-            }
-        }
+        return ply_player_.hasWork();
     }
 
     void SequencerUIManager::startPlySequenceStreaming(std::vector<std::filesystem::path> paths,
                                                        lfs::io::SplatTensorAllocator allocator) {
-        stopPlySequenceStreaming();
-
-        const uint64_t generation = ply_stream_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        {
-            std::lock_guard lock(ply_stream_mutex_);
-            ply_stream_paths_ = std::move(paths);
-            ply_stream_allocator_ = std::move(allocator);
-            ply_stream_states_.assign(ply_stream_paths_.size(), PlyStreamFrameState::Empty);
-            ply_stream_requests_.clear();
-            ply_stream_completed_.clear();
-            ply_stream_inflight_ = false;
-            ply_stream_inflight_frame_ = 0;
-            ply_stream_last_load_ms_ = 0.0;
-            ply_stream_failed_count_ = 0;
-            ply_stream_miss_count_ = 0;
-            ply_stream_fallback_count_ = 0;
-            ply_stream_eviction_count_ = 0;
-            ply_stream_stale_request_drop_count_ = 0;
-            ply_stream_cache_hit_count_ = 0;
-            ply_stream_cache_miss_count_ = 0;
-            ply_stream_cache_write_count_ = 0;
-            ply_stream_cache_write_fail_count_ = 0;
-        }
-        ply_stream_target_frame_.store(0, std::memory_order_release);
-        ply_stream_target_loop_.store(controller_.loopMode() == LoopMode::LOOP, std::memory_order_release);
-
-        ply_stream_stop_.store(false, std::memory_order_release);
-        ply_stream_thread_ = std::thread([this, generation] {
-            plySequenceStreamWorker(generation);
-        });
-
-        requestPlySequenceWindow(0);
+        ply_player_.start(std::move(paths), std::move(allocator),
+                          controller_.loopMode() == LoopMode::LOOP, export_ply_frame_.has_value());
     }
 
     void SequencerUIManager::stopPlySequenceStreaming() {
-        ply_stream_stop_.store(true, std::memory_order_release);
-        ply_stream_generation_.fetch_add(1, std::memory_order_acq_rel);
-        ply_stream_cv_.notify_all();
-        if (ply_stream_thread_.joinable())
-            ply_stream_thread_.join();
-
-        std::lock_guard lock(ply_stream_mutex_);
-        ply_stream_paths_.clear();
-        ply_stream_allocator_ = {};
-        ply_stream_states_.clear();
-        ply_stream_failed_frames_.clear();
-        ply_stream_requests_.clear();
-        ply_stream_completed_.clear();
-        ply_stream_inflight_ = false;
-        ply_stream_inflight_frame_ = 0;
-        ply_stream_last_load_ms_ = 0.0;
-        ply_stream_failed_count_ = 0;
-        ply_stream_miss_count_ = 0;
-        ply_stream_fallback_count_ = 0;
-        ply_stream_eviction_count_ = 0;
-        ply_stream_stale_request_drop_count_ = 0;
-        ply_stream_cache_hit_count_ = 0;
-        ply_stream_cache_miss_count_ = 0;
-        ply_stream_cache_write_count_ = 0;
-        ply_stream_cache_write_fail_count_ = 0;
-        ply_stream_target_frame_.store(0, std::memory_order_release);
-        ply_stream_target_loop_.store(false, std::memory_order_release);
+        restore_primary_ply_stream_ = false;
+        ply_player_.stop();
     }
 
     void SequencerUIManager::drainPlySequenceStream() {
-        auto* const scene_manager = viewer_->getSceneManager();
-        const auto* const sequence = controller_.plySequence();
-        if (!scene_manager || !sequence)
-            return;
-
-        std::deque<PlyStreamResult> completed;
-        {
-            std::lock_guard lock(ply_stream_mutex_);
-            completed.swap(ply_stream_completed_);
-        }
-
-        if (completed.empty())
-            return;
-
-        auto& scene = scene_manager->getScene();
-        const uint64_t active_generation = ply_stream_generation_.load(std::memory_order_acquire);
-        bool current_frame_loaded = false;
-        const auto current_frame = requestedPlySequenceFrame();
-
-        // Loading or unloading a frame shifts the selection offsets of every later
-        // node. Keep the selection by node and restore it once the topology settles.
-        const auto selection = scene.hasSelection() ? scene.capturePerNodeSelectionSlices()
-                                                    : core::Scene::PerNodeSelectionSlices{};
-        core::Scene::Transaction transaction(scene);
-        bool topology_changed = false;
-
-        while (!completed.empty()) {
-            auto result = std::move(completed.front());
-            completed.pop_front();
-            if (result.generation != active_generation ||
-                result.frame_index >= sequence->frames.size()) {
-                continue;
-            }
-
-            const auto& frame = sequence->frames[result.frame_index];
-            const auto resolved_node = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);
-            if (!resolved_node) {
-                LOG_ERROR("Cannot stream PLY sequence frame {}: {}",
-                          result.frame_index,
-                          resolved_node.error().message);
-                std::lock_guard lock(ply_stream_mutex_);
-                if (result.frame_index < ply_stream_states_.size())
-                    ply_stream_states_[result.frame_index] = PlyStreamFrameState::Failed;
-                ply_stream_failed_frames_.insert(result.frame_index);
-                ++ply_stream_failed_count_;
-                continue;
-            }
-            const auto* frame_node = scene.getNodeById(*resolved_node);
-            assert(frame_node);
-            const std::string node_name = frame_node->name;
-            if (!result.model) {
-                if (result.cancelled) {
-                    std::lock_guard lock(ply_stream_mutex_);
-                    if (result.frame_index < ply_stream_states_.size())
-                        ply_stream_states_[result.frame_index] = PlyStreamFrameState::Empty;
-                    ply_stream_last_load_ms_ = result.load_ms;
-                    continue;
-                }
-
-                LOG_ERROR("Failed to stream PLY sequence frame {}: {}",
-                          result.frame_index,
-                          result.error.empty() ? "unknown error" : result.error);
-                std::lock_guard lock(ply_stream_mutex_);
-                if (result.frame_index < ply_stream_states_.size())
-                    ply_stream_states_[result.frame_index] = PlyStreamFrameState::Failed;
-                ply_stream_failed_frames_.insert(result.frame_index);
-                ++ply_stream_failed_count_;
-                ply_stream_last_load_ms_ = result.load_ms;
-                continue;
-            }
-
-            const size_t gaussian_count = result.model->size();
-            auto old_model = scene.swapNodeModel(node_name, std::move(result.model));
-            old_model.reset();
-            topology_changed = true;
-            scene.setNodeVisibility(*resolved_node, false);
-            scene_manager->setPlyPath(frame_node->uuid, frame.path);
-
-            {
-                std::lock_guard lock(ply_stream_mutex_);
-                if (result.frame_index < ply_stream_states_.size())
-                    ply_stream_states_[result.frame_index] = PlyStreamFrameState::Resident;
-                ply_stream_failed_frames_.erase(result.frame_index);
-                std::erase(loaded_ply_sequence_frames_, result.frame_index);
-                loaded_ply_sequence_frames_.push_back(result.frame_index);
-                ply_stream_last_load_ms_ = result.load_ms;
-                if (result.cache_hit)
-                    ++ply_stream_cache_hit_count_;
-                if (result.cache_miss)
-                    ++ply_stream_cache_miss_count_;
-                if (result.cache_written)
-                    ++ply_stream_cache_write_count_;
-                if (result.cache_write_failed)
-                    ++ply_stream_cache_write_fail_count_;
-            }
-
-            LOG_INFO("Streamed PLY sequence frame {} '{}' ({} gaussians, {:.1f}ms, cache={})",
-                     result.frame_index,
-                     node_name,
-                     gaussian_count,
-                     result.load_ms,
-                     result.cache_hit ? "hit" : "miss");
-            current_frame_loaded = current_frame.has_value() && *current_frame == result.frame_index;
-        }
-
-        if (current_frame_loaded)
-            last_ply_sequence_frame_ = std::nullopt;
-        if (auto* const rm = viewer_->getRenderingManager())
-            rm->markDirty(DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
-        if (current_frame.has_value() && evictPlySequenceFrames(*current_frame, selection))
-            topology_changed = true;
-        if (topology_changed && !selection.empty())
-            scene.applyPerNodeSelectionSlices(selection);
+        auto* const scene = viewer_->getSceneManager();
+        const auto* const clip = controller_.plySequence();
+        if (scene && clip)
+            ply_player_.drain(*scene, *clip, requestedPlySequenceFrame(),
+                              plyPlaybackClock().loopMode() == LoopMode::LOOP, viewer_->getRenderingManager());
     }
 
-    bool SequencerUIManager::evictPlySequenceFrames(const size_t keep_frame_index,
-                                                    const core::Scene::PerNodeSelectionSlices& selection) {
-        const auto* const sequence = controller_.plySequence();
-        auto* const scene_manager = viewer_->getSceneManager();
-        if (!sequence || !scene_manager)
-            return false;
+    void SequencerUIManager::requestPlySequenceFrame(const size_t frame, const bool priority) {
+        ply_player_.requestFrame(frame, priority, export_ply_frame_.has_value());
+    }
 
-        auto& scene = scene_manager->getScene();
-        const size_t frame_count = sequence->frames.size();
-        const size_t budget = std::min(MAX_STREAM_RESIDENT_FRAMES, frame_count);
-        if (loaded_ply_sequence_frames_.size() <= budget)
-            return false;
-
-        // A frame without a node holds no payload; drop it so it does not take a slot.
-        std::erase_if(loaded_ply_sequence_frames_, [&](const size_t frame_index) {
-            if (frame_index >= frame_count)
-                return true;
-            const auto& frame = sequence->frames[frame_index];
-            const auto resolved = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);
-            if (!resolved)
-                LOG_ERROR("Cannot evict PLY sequence frame {}: {}", frame_index, resolved.error().message);
-            return !resolved;
-        });
-
-        bool evicted = false;
-        while (loaded_ply_sequence_frames_.size() > budget) {
-            auto victim_it = loaded_ply_sequence_frames_.end();
-            bool victim_outside_window = false;
-            size_t victim_distance = 0;
-            core::NodeId victim_id = core::NULL_NODE;
-
-            for (auto it = loaded_ply_sequence_frames_.begin(); it != loaded_ply_sequence_frames_.end(); ++it) {
-                const size_t candidate = *it;
-                if (candidate == keep_frame_index ||
-                    (last_ply_sequence_frame_.has_value() && candidate == *last_ply_sequence_frame_)) {
-                    continue;
-                }
-
-                const auto& frame = sequence->frames[candidate];
-                const auto resolved = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);
-                assert(resolved);
-                const auto* node = scene.getNodeById(*resolved);
-                assert(node);
-                const auto source = scene_manager->getPlyPath(node->uuid);
-                // Reload uses frame.path, so a missing or changed source cannot
-                // recover this payload. Edited and selected frames stay resident too.
-                if (node->payload_diverged || selection.contains(node->uuid) ||
-                    frame.path.empty() || !source || *source != frame.path)
-                    continue;
-
-                const bool outside_window = !isPlySequenceFrameInWindow(candidate, keep_frame_index, frame_count);
-                const size_t distance = plySequenceFrameDistance(candidate, keep_frame_index, frame_count);
-                if (victim_it == loaded_ply_sequence_frames_.end() ||
-                    (outside_window && !victim_outside_window) ||
-                    (outside_window == victim_outside_window && distance > victim_distance)) {
-                    victim_it = it;
-                    victim_outside_window = outside_window;
-                    victim_distance = distance;
-                    victim_id = *resolved;
-                }
-            }
-
-            // Protected payloads may exceed the soft residency budget.
-            if (victim_it == loaded_ply_sequence_frames_.end())
-                break;
-
-            const size_t victim = *victim_it;
-            loaded_ply_sequence_frames_.erase(victim_it);
-            const auto* victim_node = scene.getNodeById(victim_id);
-            assert(victim_node);
-            auto old_model = scene.swapNodeModel(victim_node->name, nullptr);
-            old_model.reset();
-            evicted = true;
-            scene.setNodeVisibility(victim_id, false);
-            std::lock_guard lock(ply_stream_mutex_);
-            if (victim < ply_stream_states_.size())
-                ply_stream_states_[victim] = PlyStreamFrameState::Empty;
-            ++ply_stream_eviction_count_;
-        }
-        return evicted;
+    bool SequencerUIManager::evictPlySequenceFrames(const size_t frame, const core::Scene::PerNodeSelectionSlices& selection) {
+        auto* const scene = viewer_->getSceneManager();
+        const auto* const clip = controller_.plySequence();
+        return scene && clip && ply_player_.evict(*scene, *clip, frame, selection, plyPlaybackClock().loopMode() == LoopMode::LOOP);
     }
 
     float SequencerUIManager::advancePanelClock() {
@@ -1554,18 +1004,256 @@ namespace lfs::vis::gui {
         return true;
     }
 
+    void SequencerUIManager::synchronizeTemporalCapturePreview() {
+        auto* const manager = viewer_->getSceneManager();
+        if (!manager)
+            return;
+        auto& scene = manager->getScene();
+        const auto camera_generation = scene.cameraListGeneration();
+        const auto scene_generation = scene.renderGeneration();
+        const auto selection_generation = manager->selectionState().generation();
+        const bool scene_changed = temporal_camera_generation_ != camera_generation || temporal_scene_generation_ != scene_generation;
+        const bool selection_changed = temporal_selection_generation_ != selection_generation;
+        if (!scene_changed && (!has_visible_temporal_splats_ || !selection_changed))
+            return;
+        temporal_selection_generation_ = selection_generation;
+        const auto* selected = scene.getNode(manager->getSelectedNodeName());
+        if (!scene_changed && (!selected || !selected->model || !selected->model->has_temporal_motion() ||
+                               !scene.isNodeEffectivelyVisible(selected->id)))
+            return;
+        temporal_camera_generation_ = camera_generation;
+        temporal_scene_generation_ = scene_generation;
+        std::vector<double> seconds;
+        std::optional<std::pair<double, double>> range;
+        bool has_visible_temporal_splats = false;
+        std::optional<core::Uuid> target;
+        std::unordered_set<core::Uuid> present;
+        core::NodeId fallback_camera_group = core::NULL_NODE;
+        std::unordered_map<core::NodeId, std::unordered_map<double, int>> group_frame_cameras;
+        for (const auto* node : scene.getNodes()) {
+            if (node->camera && node->camera->capture_seconds()) {
+                const double t = *node->camera->capture_seconds();
+                seconds.push_back(t);
+                if (scene.isNodeEffectivelyVisible(node->id)) {
+                    const auto* parent = scene.getNodeById(node->parent_id);
+                    if (parent && parent->type == core::NodeType::CAMERA_GROUP &&
+                        scene.isNodeEffectivelyVisible(parent->id)) {
+                        if (fallback_camera_group == core::NULL_NODE)
+                            fallback_camera_group = parent->id;
+                        group_frame_cameras[parent->id].try_emplace(t, node->camera_uid);
+                    }
+                }
+            }
+            if (const auto* sequence = controller_.plySequence(); sequence && sequence->node_uuid == node->uuid)
+                present.insert(node->uuid);
+            else if (ply_player_.appendedClip(node->uuid))
+                present.insert(node->uuid);
+            if (node->model && node->model->has_temporal_motion()) {
+                present.insert(node->uuid);
+                const auto& bounds = *node->model->temporal_time_range;
+                temporal_positions_.try_emplace(node->uuid, bounds.first_seconds);
+                if (scene.isNodeEffectivelyVisible(node->id)) {
+                    has_visible_temporal_splats = true;
+                    if (!target || node == selected || (node->uuid == temporal_target_ && (!selected || *target != selected->uuid))) {
+                        target = node->uuid;
+                        range = {bounds.first_seconds, bounds.last_seconds};
+                    }
+                }
+            }
+        }
+        temporal_fallback_camera_group_ = fallback_camera_group;
+        temporal_group_frame_cameras_ = std::move(group_frame_cameras);
+        std::erase_if(temporal_positions_, [&](const auto& item) { return !present.contains(item.first); });
+        std::erase_if(source_previews_, [&](const auto& item) { return !present.contains(item.first); });
+        std::ranges::sort(seconds);
+        const auto duplicates = std::ranges::unique(seconds);
+        seconds.erase(duplicates.begin(), duplicates.end());
+        if (seconds.size() < 2)
+            seconds.clear();
+        // A capture is the authoritative clock when displayed with its splat.
+        if (!seconds.empty())
+            range = {seconds.front(), seconds.back()};
+        const bool changed_target = target != temporal_target_;
+        const bool switching_selection = selection_changed && temporal_target_ && selected && target == selected->uuid;
+        if (!changed_target && seconds == temporal_frame_seconds_ && range == temporal_playback_range_ &&
+            has_visible_temporal_splats == has_visible_temporal_splats_)
+            return;
+
+        last_temporal_camera_ = -1;
+        const auto duration = [](const auto& bounds) {
+            return bounds ? static_cast<float>(bounds->second - bounds->first)
+                          : sequencer::DEFAULT_CLIP_DURATION_SECONDS;
+        };
+        const float prior_duration = duration(temporal_playback_range_);
+        if (changed_target)
+            temporal_selection_holds_frame_ = switching_selection && !controller_.isPlaying() &&
+                                              controller_.state() != PlaybackState::SCRUBBING;
+        temporal_target_ = target;
+        temporal_frame_seconds_ = std::move(seconds);
+        temporal_playback_range_ = range;
+        has_visible_temporal_splats_ = has_visible_temporal_splats;
+        controller_.setTemporalCaptureActive(range.has_value());
+        if (temporal_frame_seconds_.empty())
+            scene.setTemporalCameraFrame(std::nullopt);
+
+        const auto& timeline = controller_.timeline();
+        const float capture_duration = duration(range);
+        if (timeline.empty() && !timeline.hasAnimationClip() && !timeline.revealClip() &&
+            !controller_.hasPlySequence() && controller_.clipDuration() == prior_duration &&
+            SequencerController::supportsSourcePlaybackDuration(capture_duration)) {
+            controller_.setClipDuration(capture_duration);
+        }
+        if (scene_changed && !switching_selection && changed_target && target && range && !controller_.isPlaying() &&
+            controller_.state() != PlaybackState::SCRUBBING) {
+            controller_.seek(static_cast<float>(temporal_positions_.at(*target) - range->first));
+            last_timeline_playhead_ = controller_.playhead();
+        }
+        applyTemporalCaptureFrame();
+    }
+
+    void SequencerUIManager::applyTemporalCaptureFrame() {
+        if (auto* rendering = viewer_->getRenderingManager()) {
+            if (temporal_target_ && temporal_playback_range_) {
+                const double time = std::clamp(temporal_playback_range_->first + controller_.playhead(),
+                                               temporal_playback_range_->first, temporal_playback_range_->second);
+                const auto target_preview = source_previews_.find(*temporal_target_);
+                if (!temporal_selection_holds_frame_ &&
+                    (target_preview == source_previews_.end() || !target_preview->second.owns_playhead))
+                    temporal_positions_[*temporal_target_] = time;
+                const auto& scene = viewer_->getSceneManager()->getScene();
+                for (const auto& [uuid, preview] : source_previews_) {
+                    if (!preview.owns_playhead)
+                        continue;
+                    const auto* node = scene.getNodeByUuid(uuid);
+                    if (node && node->model && node->model->has_temporal_motion()) {
+                        const auto& bounds = *node->model->temporal_time_range;
+                        temporal_positions_[uuid] = preview.clock.playhead() == preview.clock.clipDuration()
+                                                        ? bounds.last_seconds
+                                                        : std::min(bounds.first_seconds + preview.clock.playhead(), bounds.last_seconds);
+                    }
+                }
+                rendering->setTemporalSplatTime(time, temporal_positions_);
+            } else {
+                rendering->setTemporalSplatTime(std::nullopt);
+            }
+        }
+        auto* const manager = viewer_->getSceneManager();
+        if (!manager || temporal_frame_seconds_.empty())
+            return;
+        auto& scene = manager->getScene();
+        const double target = temporal_frame_seconds_.front() + controller_.playhead();
+        auto frame = std::ranges::lower_bound(temporal_frame_seconds_, target);
+        if (frame != temporal_frame_seconds_.begin() &&
+            (frame == temporal_frame_seconds_.end() || target - *std::prev(frame) <= *frame - target))
+            --frame;
+        if (frame == temporal_frame_seconds_.end())
+            return;
+        scene.setTemporalCameraFrame(*frame);
+        if (!PanelRegistry::instance().is_panel_enabled("lfs.image_preview")) {
+            last_temporal_camera_ = -1;
+            return;
+        }
+        const auto* group = scene.getNode(manager->getSelectedNodeName());
+        if (group && group->camera)
+            group = scene.getNodeById(group->parent_id);
+
+        const core::NodeId group_id =
+            (group && temporal_group_frame_cameras_.contains(group->id))
+                ? group->id
+                : temporal_fallback_camera_group_;
+        const auto group_it = temporal_group_frame_cameras_.find(group_id);
+        if (group_it == temporal_group_frame_cameras_.end())
+            return;
+        const auto cam_it = group_it->second.find(*frame);
+        if (cam_it != group_it->second.end() && cam_it->second != last_temporal_camera_) {
+            last_temporal_camera_ = cam_it->second;
+            lfs::core::events::cmd::OpenCameraPreview{.cam_id = cam_it->second}.emit();
+        }
+    }
+
+    bool SequencerUIManager::canOpenCaptureFrameAsDataset() const {
+        if (!viewer_ || !viewer_->isOnViewerThread())
+            return false;
+        const auto* scene = viewer_->getSceneManager();
+        const auto* training = viewer_->getTrainerManager();
+        return scene && training && training->isTemporalTraining() && training->getState() == TrainingState::Ready &&
+               scene->getScene().temporalCameraFrame() &&
+               training->getEditableDatasetParams().data_path.filename() != lfs::training::COLMAP_CAPTURE_TIMESTAMPS &&
+               !viewer_->projectTrainingSessionState().restoring;
+    }
+
+    bool SequencerUIManager::openCaptureFrameAsDataset() {
+        if (!canOpenCaptureFrameAsDataset())
+            return false;
+        const auto& scene = viewer_->getSceneManager()->getScene();
+        const auto seconds = *scene.temporalCameraFrame();
+        const auto& dataset = viewer_->getTrainerManager()->getEditableDatasetParams();
+        const auto capture = lfs::training::read_temporal_capture(dataset.data_path, dataset.data_path.parent_path());
+        if (!capture)
+            return false;
+        const auto frame = std::ranges::find(*capture, seconds, &lfs::training::TemporalCaptureFrame::seconds);
+        if (frame == capture->end() || frame->colmap || !io::Loader::isDatasetPath(frame->dataset))
+            return false;
+
+        // A standalone frame owns the images already loaded for this capture time.
+        // Check before replacing the scene in case the manifest was edited on disk.
+        const auto cameras = scene.getAllCameras();
+        bool found_frame = false;
+        for (const auto& camera : cameras) {
+            if (camera->capture_seconds() != seconds)
+                continue;
+            std::error_code error;
+            const auto relative = core::native_fs::relative(camera->image_path(), frame->dataset, error);
+            if (error || relative.empty() || relative == "." || *relative.begin() == "..")
+                return false;
+            found_frame = true;
+        }
+        if (!found_frame)
+            return false;
+
+        // Keep shared-world coordinates and put static output beside this frame.
+        core::events::cmd::LoadFile{
+            .path = frame->dataset,
+            .is_dataset = true,
+            .output_path = core::param::default_dataset_output_path(frame->dataset),
+            .centralize_dataset = "off",
+            .max_width = dataset.max_width,
+            .images_folder = dataset.images,
+        }
+            .emit();
+        return true;
+    }
+
     bool SequencerUIManager::scrubToTime(const float time, const bool update_camera) {
         controller_.seek(time);
+        temporal_selection_holds_frame_ = false;
+        if (temporal_target_)
+            yieldSourceToTimeline(*temporal_target_);
+        if (const auto* sequence = controller_.plySequence()) {
+            yieldSourceToTimeline(sequence->node_uuid);
+            if (const auto frame = requestedPlySequenceFrame())
+                ply_player_.retryFailedFrame(sequence->node_uuid, *frame);
+        }
+        last_timeline_playhead_ = controller_.playhead();
+        applyTemporalCaptureFrame();
         return update_camera && applyCurrentTimelineCamera();
     }
 
     void SequencerUIManager::advancePlayback(const float delta_time) {
+        synchronizeTimelinePlayback();
         controller_.update(playbackDelta(delta_time));
+        last_timeline_playhead_ = controller_.playhead();
         applyPlaybackCameraFollow();
         applyPlySequenceFrame();
+        applyTemporalCaptureFrame();
     }
 
     void SequencerUIManager::tickPlaybackBeforeSceneRender() {
+        synchronizeTemporalCapturePreview();
+        synchronizeTimelinePlayback();
+        tickObjectPlayback();
+        if (!export_ply_frame_)
+            presentAppendedPlySources();
         const auto update_reveal = [this] {
             auto* const rm = viewer_->getRenderingManager();
             auto* const sm = viewer_->getSceneManager();
@@ -1587,6 +1275,7 @@ namespace lfs::vis::gui {
             last_playback_tick_time_ = std::nullopt;
             drainPlySequenceStream();
             applyPlySequenceFrame();
+            applyTemporalCaptureFrame();
             update_reveal();
             return;
         }
@@ -1597,52 +1286,344 @@ namespace lfs::vis::gui {
         playback_ticked_before_scene_ = true;
     }
 
+    bool SequencerUIManager::objectTransportLocked() const {
+        const auto* gui = viewer_ ? viewer_->getGuiManager() : nullptr;
+        const auto* trainer = viewer_ ? viewer_->getTrainerManager() : nullptr;
+        return export_ply_frame_.has_value() || (gui && gui->isViewportExportLocked()) ||
+               (trainer && trainer->isRunning());
+    }
+
+    void SequencerUIManager::transferMergedTemporalPreview(const std::vector<core::Uuid>& sources, const core::Uuid& merged) {
+        // Prefer the active source, then an independent preview, then the first saved position.
+        std::optional<core::Uuid> source;
+        for (const auto& uuid : sources) {
+            if (uuid == temporal_target_) {
+                source = uuid;
+                break;
+            }
+            if (!source && temporal_positions_.contains(uuid))
+                source = uuid;
+            if (source_previews_.contains(uuid) && (!source || !source_previews_.contains(*source)))
+                source = uuid;
+        }
+        if (!source)
+            return;
+
+        if (auto position = temporal_positions_.extract(*source)) {
+            position.key() = merged;
+            temporal_positions_.insert(std::move(position));
+        }
+        if (auto preview = source_previews_.extract(*source)) {
+            preview.key() = merged;
+            source_previews_.insert(std::move(preview));
+        }
+        ++source_transport_revision_;
+    }
+
+    void SequencerUIManager::yieldSourceToTimeline(const core::Uuid& uuid) {
+        if (auto preview = source_previews_.find(uuid);
+            preview != source_previews_.end() && preview->second.owns_playhead) {
+            if (preview->second.clock.isPlaying())
+                ++source_transport_revision_;
+            preview->second.clock.pause();
+            preview->second.owns_playhead = false;
+        }
+    }
+
+    void SequencerUIManager::synchronizeTimelinePlayback() {
+        const float playhead = controller_.playhead();
+        const bool timeline_moved = controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING ||
+                                    (last_timeline_playhead_ && *last_timeline_playhead_ != playhead);
+        if (timeline_moved && temporal_target_) {
+            temporal_selection_holds_frame_ = false;
+            yieldSourceToTimeline(*temporal_target_);
+        }
+        if (const auto* sequence = controller_.plySequence(); timeline_moved && sequence)
+            yieldSourceToTimeline(sequence->node_uuid);
+        last_timeline_playhead_ = playhead;
+    }
+
+    const SequencerController& SequencerUIManager::plyPlaybackClock() const {
+        if (const auto* sequence = controller_.plySequence(); sequence && !controller_.isPlaying() &&
+                                                              controller_.state() != PlaybackState::SCRUBBING &&
+                                                              !objectTransportLocked()) {
+            if (const auto preview = source_previews_.find(sequence->node_uuid);
+                preview != source_previews_.end() && preview->second.owns_playhead)
+                return preview->second.clock;
+        }
+        return controller_;
+    }
+
+    std::optional<PlySourceTransport> SequencerUIManager::selectedPlySourceTransport() const {
+        const auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr;
+        const auto* node = manager ? manager->getScene().getNode(manager->getSelectedNodeName()) : nullptr;
+        while (node) {
+            if (auto state = plySourceTransport(node->uuid))
+                return state;
+            node = manager->getScene().getNodeById(node->parent_id);
+        }
+        return std::nullopt;
+    }
+
+    std::optional<PlySourceTransport> SequencerUIManager::plySourceTransport(const core::Uuid& uuid) const {
+        if (objectTransportLocked())
+            return std::nullopt;
+        const auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr;
+        const auto* node = manager ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+        if (!node || !manager->getScene().isNodeEffectivelyVisible(node->id))
+            return std::nullopt;
+        const auto it = source_previews_.find(uuid);
+        const auto* preview = it == source_previews_.end() ? nullptr : &it->second;
+        const bool active = preview && preview->owns_playhead;
+        const auto* sequence = controller_.plySequence();
+        const bool primary = sequence && sequence->node_uuid == uuid;
+        const auto* numbered = primary ? sequence : ply_player_.appendedClip(uuid);
+        if ((primary || temporal_target_ == uuid) &&
+            (controller_.isPlaying() || controller_.state() == PlaybackState::SCRUBBING))
+            return std::nullopt;
+        if (numbered) {
+            const float fps = preview ? preview->fps : numbered->fps;
+            if (!SequencerController::supportsSourcePlaybackDuration(static_cast<double>(numbered->frames.size()) / fps))
+                return std::nullopt;
+            const size_t frame = primary  ? requestedPlySequenceFrame().value_or(0)
+                                 : active ? numbered->frameIndex(preview->clock.playhead(), fps).value_or(0)
+                                          : ply_player_.appendedRequestedFrame(uuid);
+            return PlySourceTransport{
+                .uuid = uuid,
+                .requested_frame = frame,
+                .frame_count = numbered->frames.size(),
+                .fps = fps,
+                .playing = active && preview->clock.isPlaying(),
+                .loop = preview ? preview->clock.loopMode() : primary ? controller_.loopMode()
+                                                                      : LoopMode::LOOP,
+                .reverse = preview && preview->reverse,
+                .numbered_sequence = true};
+        }
+        if (!node->model || !node->model->has_temporal_motion())
+            return std::nullopt;
+        const auto& range = *node->model->temporal_time_range;
+        if (!range.valid())
+            return std::nullopt;
+        const auto saved = temporal_positions_.find(uuid);
+        const double seconds = active                               ? preview->clock.playhead()
+                               : saved != temporal_positions_.end() ? saved->second - range.first_seconds
+                                                                    : 0.0;
+        const float fps = preview ? preview->fps : DEFAULT_SEQUENCE_FPS;
+        const double duration = range.last_seconds - range.first_seconds;
+        const auto count = temporalPreviewFrameCount(duration, fps);
+        if (!count)
+            return std::nullopt;
+        const auto last = *count - 1;
+        const bool at_end = active ? preview->clock.playhead() == preview->clock.clipDuration() : seconds >= duration;
+        const auto current = at_end ? last : static_cast<size_t>(std::clamp(std::floor(seconds * fps), 0.0, static_cast<double>(last)));
+        return PlySourceTransport{
+            .uuid = uuid,
+            .requested_frame = current,
+            .frame_count = *count,
+            .fps = fps,
+            .playing = active && preview->clock.isPlaying(),
+            .loop = preview ? preview->clock.loopMode() : LoopMode::ONCE,
+            .reverse = preview && preview->reverse};
+    }
+
+    std::optional<PlySourceTransport> SequencerUIManager::applyPlySourceTransport(
+        const core::Uuid& uuid, const PlySourceTransportCommand& command) {
+        synchronizeTimelinePlayback();
+        const auto before = plySourceTransport(uuid);
+        if (!before || (command.fps && (!std::isfinite(*command.fps) || *command.fps < MIN_SEQUENCE_FPS || *command.fps > MAX_SEQUENCE_FPS)))
+            return std::nullopt;
+        if (!command.frame && !command.fps && !command.loop && !command.reverse && !command.toggle && !command.playing)
+            return before;
+        auto& scene = viewer_->getSceneManager()->getScene();
+        const auto* node = scene.getNodeByUuid(uuid);
+        const auto* sequence = controller_.plySequence();
+        const bool primary = sequence && sequence->node_uuid == uuid;
+        const bool numbered = before->numbered_sequence;
+        const float fps = command.fps.value_or(before->fps);
+        double duration;
+        double position;
+        size_t count = before->frame_count;
+        if (numbered) {
+            duration = static_cast<double>(count) / fps;
+            if (!SequencerController::supportsSourcePlaybackDuration(duration))
+                return std::nullopt;
+            position = primary ? controller_.playhead() : static_cast<double>(before->requested_frame) / fps;
+        } else {
+            const auto& range = *node->model->temporal_time_range;
+            duration = range.last_seconds - range.first_seconds;
+            const auto frame_count = temporalPreviewFrameCount(duration, fps);
+            if (!frame_count)
+                return std::nullopt;
+            count = *frame_count;
+            const auto saved = temporal_positions_.find(uuid);
+            position = saved != temporal_positions_.end() ? saved->second - range.first_seconds : 0.0;
+        }
+        if (command.frame && *command.frame >= count)
+            return std::nullopt;
+
+        auto [entry, inserted] = source_previews_.try_emplace(uuid);
+        auto& preview = entry->second;
+        auto& clock = preview.clock;
+        if (inserted)
+            clock.setLoopMode(before->loop);
+        const bool numbered_fps_changed = numbered && fps != before->fps;
+        clock.setSourcePlaybackDuration(duration);
+        const bool acquiring_playhead = !preview.owns_playhead;
+        if (acquiring_playhead) {
+            clock.seek(static_cast<float>(position));
+            clock.setPlaybackReverse(preview.reverse);
+        }
+        preview.fps = fps;
+        preview.owns_playhead = true;
+        if (command.loop) {
+            clock.setLoopMode(*command.loop);
+            clock.setPlaybackReverse(preview.reverse);
+        }
+        if (command.reverse) {
+            preview.reverse = *command.reverse;
+            clock.setPlaybackReverse(preview.reverse);
+        }
+        if (command.frame) {
+            clock.pause();
+            clock.setPlaybackReverse(preview.reverse);
+        }
+        if (command.frame || numbered_fps_changed || (numbered && acquiring_playhead)) {
+            const auto frame = command.frame.value_or(before->requested_frame);
+            const auto time = static_cast<float>(frame) / fps;
+            // Land inside the requested frame interval even if division rounds below its start.
+            clock.seek(frame == 0 ? 0.0f : std::nextafter(time, std::numeric_limits<float>::infinity()));
+        }
+        if (command.toggle || (command.playing && *command.playing != clock.isPlaying())) {
+            if (clock.isPlaying()) {
+                clock.pause();
+            } else {
+                const float start = clock.playhead();
+                const bool reverse = clock.state() == PlaybackState::STOPPED ? preview.reverse : clock.playbackReverse();
+                clock.play();
+                const float end = clock.clipDuration();
+                clock.seek(reverse && start <= 0.0f ? end : !reverse && start >= end ? 0.0f
+                                                                                     : start);
+                clock.setPlaybackReverse(reverse);
+            }
+        }
+        if (numbered && command.frame)
+            ply_player_.retryFailedFrame(uuid, *command.frame);
+        if (before->playing != clock.isPlaying())
+            ++source_transport_revision_;
+        if (primary)
+            applyPlySequenceFrame();
+        else if (numbered)
+            presentAppendedPlySources();
+        else
+            applyTemporalCaptureFrame();
+        if (auto* rendering = viewer_->getRenderingManager())
+            rendering->markDirty(DirtyFlag::OVERLAY, FrameReason::Overlay);
+        return plySourceTransport(uuid);
+    }
+
+    void SequencerUIManager::tickObjectPlayback() {
+        const auto now = std::chrono::steady_clock::now();
+        const float delta = object_tick_ ? std::chrono::duration<float>(now - *object_tick_).count() : 0.0f;
+        object_tick_.reset();
+        if (source_previews_.empty() || objectTransportLocked())
+            return;
+        const auto& scene = viewer_->getSceneManager()->getScene();
+        for (auto& [uuid, preview] : source_previews_) {
+            if (!preview.clock.isPlaying())
+                continue;
+            const auto* node = scene.getNodeByUuid(uuid);
+            if (!node || !scene.isNodeEffectivelyVisible(node->id))
+                preview.clock.pause();
+            else if (delta > 0.0f)
+                preview.clock.update(delta);
+            if (preview.clock.isPlaying())
+                object_tick_ = now;
+            else
+                ++source_transport_revision_;
+        }
+    }
+
+    std::vector<const PlySequenceClip*> SequencerUIManager::numberedPlyClips() const {
+        auto clips = ply_player_.appendedClips();
+        if (const auto* primary = controller_.plySequence())
+            clips.insert(clips.begin(), primary);
+        if (const auto* manager = viewer_ ? viewer_->getSceneManager() : nullptr) {
+            const auto& scene = manager->getScene();
+            std::erase_if(clips, [&](const auto* clip) {
+                return !resolvePlySequenceNode(scene, clip->node_uuid, clip->node_name);
+            });
+        }
+        return clips;
+    }
+
+    bool SequencerUIManager::restoreAppendedPlyClip(PlySequenceClip clip) {
+        auto* const manager = viewer_->getSceneManager();
+        return manager && ply_player_.appendSource(std::move(clip), manager->makeExternalSplatAllocator(),
+                                                   &manager->getScene());
+    }
+
+    void SequencerUIManager::removeAppendedPlyClip(const core::Uuid& uuid) {
+        ply_player_.removeAppendedSource(uuid);
+        source_previews_.erase(uuid);
+        ++source_transport_revision_;
+    }
+
+    void SequencerUIManager::resetNumberedPlyStreams() {
+        stopPlySequenceStreaming();
+        source_previews_.clear();
+        ++source_transport_revision_;
+    }
+
+    void SequencerUIManager::restorePrimaryPlyStream() {
+        restore_primary_ply_stream_ = true;
+    }
+
+    void SequencerUIManager::presentAppendedPlySources() {
+        auto* const manager = viewer_->getSceneManager();
+        if (!manager)
+            return;
+        const bool pending = viewer_->isProjectSessionRestorePending();
+        if (restore_primary_ply_stream_ && !pending) {
+            restore_primary_ply_stream_ = false;
+            if (const auto* primary = controller_.plySequence())
+                ply_player_.restorePrimary(*primary, *manager, controller_.loopMode() == LoopMode::LOOP);
+        }
+        ply_player_.tickSources(*manager, viewer_->getRenderingManager(), pending,
+                                [this](const PlySequenceClip& clip) {
+                                    const auto state = plySourceTransport(clip.node_uuid);
+                                    if (!state)
+                                        return PlySequencePlayer::SourceRequest{};
+                                    const auto preview = source_previews_.find(clip.node_uuid);
+                                    return PlySequencePlayer::SourceRequest{
+                                        .frame = state->requested_frame,
+                                        .playing = state->playing,
+                                        .loop = state->loop == LoopMode::LOOP,
+                                        .reverse = preview != source_previews_.end() && preview->second.clock.playbackReverse()};
+                                });
+    }
+
     std::string SequencerUIManager::plyPlayerStatusJson() const {
         const auto* const sequence = controller_.plySequence();
+        auto sources = nlohmann::json::array();
+        for (const auto* clip : numberedPlyClips()) {
+            if (clip == sequence)
+                continue;
+            const auto view = plySourceTransport(clip->node_uuid);
+            const auto displayed = ply_player_.appendedDisplayedFrame(clip->node_uuid);
+            sources.push_back({{"uuid", clip->node_uuid.to_string()},
+                               {"name", clip->node_name},
+                               {"frame_count", clip->frames.size()},
+                               {"fps", view ? view->fps : clip->fps},
+                               {"playing", view && view->playing},
+                               {"requested_frame", view ? nlohmann::json(view->requested_frame) : nlohmann::json(nullptr)},
+                               {"displayed_frame", displayed ? nlohmann::json(*displayed) : nlohmann::json(nullptr)}});
+        }
         if (!sequence)
-            return {};
+            return sources.empty() ? std::string{} : nlohmann::json{{"sources", std::move(sources)}}.dump();
         const auto current_frame = requestedPlySequenceFrame();
 
-        size_t resident = 0;
-        size_t queued = 0;
-        size_t failed = 0;
-        bool requested_frame_failed = false;
-        bool inflight = false;
-        double last_load_ms = 0.0;
-        size_t misses = 0;
-        size_t fallbacks = 0;
-        size_t evictions = 0;
-        size_t stale_drops = 0;
-        size_t cache_hits = 0;
-        size_t cache_misses = 0;
-        size_t cache_writes = 0;
-        size_t cache_write_failures = 0;
-        {
-            std::lock_guard lock(ply_stream_mutex_);
-            for (const auto state : ply_stream_states_) {
-                switch (state) {
-                case PlyStreamFrameState::Resident: ++resident; break;
-                case PlyStreamFrameState::Queued: ++queued; break;
-                case PlyStreamFrameState::Loading: break;
-                case PlyStreamFrameState::Failed: ++failed; break;
-                case PlyStreamFrameState::Empty: break;
-                }
-            }
-            queued = std::max(queued, ply_stream_requests_.size());
-            inflight = ply_stream_inflight_;
-            failed = std::max(failed, ply_stream_failed_count_);
-            requested_frame_failed = current_frame && ply_stream_failed_frames_.contains(*current_frame);
-            last_load_ms = ply_stream_last_load_ms_;
-            misses = ply_stream_miss_count_;
-            fallbacks = ply_stream_fallback_count_;
-            evictions = ply_stream_eviction_count_;
-            stale_drops = ply_stream_stale_request_drop_count_;
-            cache_hits = ply_stream_cache_hit_count_;
-            cache_misses = ply_stream_cache_miss_count_;
-            cache_writes = ply_stream_cache_write_count_;
-            cache_write_failures = ply_stream_cache_write_fail_count_;
-        }
-
+        const auto displayed_frame = ply_player_.displayedFrame();
+        const auto stats = ply_player_.stats(current_frame);
         return std::format(
             "{{\"frame_count\":{},\"displayed_frame\":{},\"requested_frame\":{},\"on_target\":{},"
             "\"resident\":{},\"slots\":{},\"max_slots\":{},\"decode_queue\":{},"
@@ -1650,31 +1631,33 @@ namespace lfs::vis::gui {
             "\"last_load_ms\":{:.3f},\"misses\":{},\"fallbacks\":{},"
             "\"evictions\":{},\"stale_queue_drops\":{},\"cache_hits\":{},"
             "\"cache_misses\":{},\"cache_writes\":{},\"cache_write_failures\":{},"
-            "\"streaming\":true}}",
+            "\"streaming\":true,\"primary_uuid\":\"{}\",\"sources\":{}}}",
             sequence->frames.size(),
-            last_ply_sequence_frame_.has_value() ? static_cast<long long>(*last_ply_sequence_frame_) : -1ll,
+            displayed_frame.has_value() ? static_cast<long long>(*displayed_frame) : -1ll,
             current_frame.has_value() ? static_cast<long long>(*current_frame) : -1ll,
-            last_ply_sequence_frame_.has_value() && current_frame.has_value() &&
-                    *last_ply_sequence_frame_ == *current_frame
+            displayed_frame.has_value() && current_frame.has_value() &&
+                    *displayed_frame == *current_frame
                 ? "true"
                 : "false",
-            resident,
-            resident,
-            std::min(MAX_STREAM_RESIDENT_FRAMES, sequence->frames.size()),
-            queued,
-            inflight ? 1 : 0,
-            failed,
-            requested_frame_failed ? "true" : "false",
+            stats.resident,
+            stats.resident,
+            stats.max_slots,
+            stats.queued,
+            stats.inflight ? 1 : 0,
+            stats.failed,
+            stats.requested_frame_failed ? "true" : "false",
             0.0,
-            last_load_ms,
-            misses,
-            fallbacks,
-            evictions,
-            stale_drops,
-            cache_hits,
-            cache_misses,
-            cache_writes,
-            cache_write_failures);
+            stats.last_load_ms,
+            stats.misses,
+            stats.fallbacks,
+            stats.evictions,
+            stats.stale_drops,
+            stats.cache_hits,
+            stats.cache_misses,
+            stats.cache_writes,
+            stats.cache_write_failures,
+            sequence->node_uuid.to_string(),
+            sources.dump());
     }
 
     void SequencerUIManager::setCameraAspect(const int width, const int height) {
@@ -1733,6 +1716,13 @@ namespace lfs::vis::gui {
             setCameraAspect(w, h);
         };
         modal->enqueue(std::move(request));
+    }
+
+    bool SequencerUIManager::openExportSettings() {
+        if (const auto* sm = viewer_->getSceneManager(); sm && sm->hasVisibleTemporalSplats())
+            return false;
+        showExportSettings();
+        return true;
     }
 
     void SequencerUIManager::showExportSettings() {
@@ -1982,9 +1972,11 @@ namespace lfs::vis::gui {
         }
 
         if (panel_->consumeLoadSequenceRequest()) {
+            const bool append = std::exchange(append_ply_sequence_request_, false);
             const auto path = gui::PickFolderDialog();
             if (!path.empty())
-                (void)loadPlySequenceFromDirectory(path);
+                if (const auto loaded = loadPlySequenceFromDirectory(path, 0.0f, true, append); !loaded)
+                    core::events::state::SplatFileLoadFailed{.path = path, .error = std::string(loaded.error().user_message())}.emit();
         }
 
         if (panel_->consumeDockToggleRequest()) {
@@ -1992,6 +1984,9 @@ namespace lfs::vis::gui {
             if (!PanelRegistry::instance().set_panel_space("native.sequencer", target)) {
                 LOG_ERROR("Failed to move sequencer panel to {}",
                           target == PanelSpace::Floating ? "floating" : "bottom dock");
+            } else if (target == PanelSpace::BottomArea) {
+                if (auto* const gui = viewer_->getGuiManager())
+                    gui->openPanelArea("native.sequencer");
             }
         }
 
@@ -2035,12 +2030,14 @@ namespace lfs::vis::gui {
                 if (const auto* sequence = controller_.plySequence())
                     items.push_back({sequence->node_name, "", false, true});
                 items.push_back({LOC("sequencer.load_ply_sequence"), "load_ply"});
+                if (controller_.hasPlySequence())
+                    items.push_back({LOC("sequencer.add_ply_sequence"), "append_ply"});
                 break;
             case Target::CAMERA_ASPECT: {
                 if (ui_state_.equirectangular)
                     break;
                 constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                for (const auto [w, h] : ratios)
+                for (const auto& [w, h] : ratios)
                     items.push_back({std::format("{}:{}", w, h), std::format("aspect_{}_{}", w, h), false, false, false,
                                      static_cast<int64_t>(ui_state_.camera_width) * h == static_cast<int64_t>(ui_state_.camera_height) * w});
                 items.push_back({LOC("ui.custom"), "custom_aspect"});
@@ -2133,8 +2130,10 @@ namespace lfs::vis::gui {
                                    }
                                    break;
                                case Target::PLY:
-                                   if (action == "load_ply")
+                                   if (action == "load_ply" || action == "append_ply") {
+                                       append_ply_sequence_request_ = action == "append_ply";
                                        panel_->requestLoadSequence();
+                                   }
                                    break;
                                case Target::CAMERA_ASPECT: {
                                    if (ui_state_.equirectangular)
@@ -2144,7 +2143,7 @@ namespace lfs::vis::gui {
                                        break;
                                    }
                                    constexpr std::array<std::pair<int, int>, 7> ratios{{{16, 9}, {9, 16}, {1, 1}, {4, 3}, {3, 2}, {4, 5}, {239, 100}}};
-                                   for (const auto [w, h] : ratios) {
+                                   for (const auto& [w, h] : ratios) {
                                        if (action == std::format("aspect_{}_{}", w, h)) {
                                            setCameraAspect(w, h);
                                            break;
@@ -2160,12 +2159,8 @@ namespace lfs::vis::gui {
                                        break;
                                    const bool panoramic = action == "panoramic";
                                    const bool orthographic = action == "orthographic";
-                                   if (rendering->getSettings().orthographic != orthographic) {
-                                       const auto& camera = viewer_->getViewport().camera;
-                                       rendering->setOrthographic(orthographic, viewer_->getGuiManager()->getViewportSize().y,
-                                                                  glm::length(camera.pivot - camera.t));
-                                       lfs::vis::apply_set_ortho_scale(std::nullopt);
-                                   }
+                                   if (rendering->getSettings().orthographic != orthographic)
+                                       rendering->setOrthographic(orthographic, viewer_->getViewport());
                                    ui_state_.equirectangular = panoramic;
                                    core::events::ui::RenderSettingsChanged{.equirectangular = panoramic}.emit();
                                    viewer_->projectMarkSessionChapterCommitted("VIEW");
@@ -2282,6 +2277,28 @@ namespace lfs::vis::gui {
         std::vector<CameraPathPanel> panels;
         panels.reserve(2);
 
+        // Align Models shows two panels, each with a camera of its own.
+        if (rm->isIndependentSplitViewActive(viewport.view)) {
+            for (const auto side : {SplitViewPanelId::Left, SplitViewPanelId::Right}) {
+                const auto info = std::as_const(*rm).resolveViewerPanel(
+                    viewport.view, vp, viewport.pos, viewport.size, std::nullopt, side);
+                if (!info || !info->valid())
+                    continue;
+                panels.push_back(CameraPathPanel{
+                    .viewport = info->viewport,
+                    .projection_pos = {info->x, info->y},
+                    .projection_size = {info->width, info->height},
+                    .render_size = {info->render_width, info->render_height},
+                    .clip_rect = {
+                        static_cast<int>(std::round(info->x)),
+                        static_cast<int>(std::round(info->y)),
+                        static_cast<int>(std::round(info->width)),
+                        static_cast<int>(std::round(info->height)),
+                    },
+                });
+            }
+        }
+
         if (panels.empty()) {
             const int clip_x = static_cast<int>(std::round(viewport.pos.x));
             const int clip_y = static_cast<int>(std::round(viewport.pos.y));
@@ -2329,6 +2346,12 @@ namespace lfs::vis::gui {
             }
         }
 
+        // The stored zoom counts on-screen pixels per world unit; the path is projected in
+        // the panel's render pixels.
+        const auto pathPanelOrthoScale = [&](const CameraPathPanel& panel) {
+            return panel.viewport->rasterOrthoScale(settings.ortho_scale, panel.render_size.y, panel.projection_size.y);
+        };
+
         const auto projectToScreen = [&](const CameraPathPanel& panel,
                                          const glm::vec3& pos) -> glm::vec2 {
             const auto projected = lfs::rendering::projectWorldPoint(
@@ -2338,7 +2361,7 @@ namespace lfs::vis::gui {
                 pos,
                 settings.focal_length_mm,
                 settings.orthographic,
-                settings.ortho_scale);
+                pathPanelOrthoScale(panel));
             if (!projected)
                 return {-10000.0f, -10000.0f};
             const float scale_x =
@@ -2360,7 +2383,7 @@ namespace lfs::vis::gui {
                 pos,
                 settings.focal_length_mm,
                 settings.orthographic,
-                settings.ortho_scale);
+                pathPanelOrthoScale(panel));
             if (!projected)
                 return false;
             const float margin_x =
@@ -2637,6 +2660,22 @@ namespace lfs::vis::gui {
         glm::ivec2 render_size(static_cast<int>(std::round(viewport.size.x)),
                                static_cast<int>(std::round(viewport.size.y)));
 
+        if (rendering_manager->isIndependentSplitViewActive(viewport.view)) {
+            const auto resolve = [&](const std::optional<glm::vec2> point, const std::optional<SplitViewPanelId> side) {
+                return std::as_const(*rendering_manager)
+                    .resolveViewerPanel(viewport.view, primary_viewport, viewport.pos, viewport.size, point, side);
+            };
+            auto panel = resolve(screen_point, std::nullopt);
+            if (!panel || !panel->valid())
+                panel = resolve(std::nullopt, rendering_manager->getFocusedSplitPanel(viewport.view));
+            if (panel && panel->valid()) {
+                gizmo_viewport = panel->viewport;
+                rect_pos = {panel->x, panel->y};
+                rect_size = {panel->width, panel->height};
+                render_size = {panel->render_width, panel->render_height};
+            }
+        }
+
         if (!gizmo_viewport || rect_size.x <= 0.0f || rect_size.y <= 0.0f ||
             render_size.x <= 0 || render_size.y <= 0) {
             return;
@@ -2647,7 +2686,7 @@ namespace lfs::vis::gui {
             render_size,
             settings.focal_length_mm,
             settings.orthographic,
-            settings.ortho_scale);
+            gizmo_viewport->rasterOrthoScale(settings.ortho_scale, render_size.y, rect_size.y));
 
         const glm::mat3 rot_mat = glm::mat3_cast(kf->rotation);
         glm::mat4 gizmo_matrix(rot_mat);
@@ -2746,8 +2785,116 @@ namespace lfs::vis::gui {
         draw_list.PopClipRect();
     }
 
+    std::optional<std::filesystem::path> SequencerUIManager::datasetCaptureManifest(const std::filesystem::path& directory) {
+        if (lfs::training::is_synchronized_colmap_capture_manifest(directory))
+            return directory;
+        auto manifest = lfs::training::temporal_capture_manifest_in_directory(directory);
+        if (manifest && manifest->filename() == "sequence.json" && !readPlySequenceReference(directory).is_null())
+            return std::nullopt;
+        return manifest;
+    }
+
+    bool SequencerUIManager::couldBeNumberedPlyDrop(const std::vector<std::filesystem::path>& paths) {
+        return std::ranges::any_of(paths, [](const auto& path) {
+            return numberedPlyStem(path).has_value();
+        });
+    }
+
+    PlyDropProbe SequencerUIManager::detectDroppedPlySequences(
+        const std::vector<std::filesystem::path>& paths) {
+        if (paths.empty())
+            return {};
+        std::error_code ec;
+        const auto& first = paths.front();
+        const bool directory = paths.size() == 1 && lfs::core::native_fs::is_directory(first, ec);
+        const auto picked_stem = paths.size() == 1 && !directory ? numberedPlyStem(first) : std::nullopt;
+        if (ec || (paths.size() == 1 && !directory && !picked_stem))
+            return {};
+
+        const auto parent_directory = [](const auto& path) {
+            return path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
+        };
+        auto folder_metadata = directory ? readPlySequenceReference(first) : nlohmann::json{};
+        auto candidates = directory || picked_stem
+                              ? listPlyFrames(directory ? first : parent_directory(first), ec)
+                              : paths;
+        if (ec)
+            return {};
+        using Key = std::pair<std::filesystem::path, std::string>;
+        using Frame = std::pair<std::string, std::filesystem::path>;
+        std::map<Key, std::vector<Frame>> groups;
+        for (const auto& path : candidates) {
+            const auto stem = numberedPlyStem(path);
+            if (stem && (!picked_stem || stem->first == picked_stem->first))
+                groups[{parent_directory(path).lexically_normal(), stem->first}].emplace_back(stem->second, path);
+        }
+
+        PlyDropProbe result;
+        if (directory) {
+            std::ranges::sort(candidates);
+            result.separate = candidates;
+        } else {
+            result.separate = paths;
+        }
+        std::map<std::filesystem::path, nlohmann::json> metadata_by_directory;
+        for (auto& [key, group] : groups) {
+            std::ranges::sort(group, [](const Frame& a, const Frame& b) {
+                if (a.first.size() != b.first.size())
+                    return a.first.size() < b.first.size();
+                return a < b;
+            });
+            group.erase(std::unique(group.begin(), group.end()), group.end());
+            if (group.size() < 2 || !lfs::io::is_gaussian_splat_ply(group.front().second) ||
+                !lfs::io::is_gaussian_splat_ply(group.back().second))
+                continue;
+
+            auto& candidate = result.groups.emplace_back();
+            std::string next;
+            std::string previous;
+            for (auto& [number, path] : group) {
+                candidate.frames.push_back(std::move(path));
+                if (number == previous) {
+                    candidate.duplicate = true;
+                    continue;
+                }
+                candidate.gap |= !next.empty() && next != number;
+                previous = number;
+                next = number;
+                const auto last = next.find_last_not_of('9');
+                if (last == std::string::npos) {
+                    next = '1' + std::string(next.size(), '0');
+                } else {
+                    ++next[last];
+                    std::fill(next.begin() + last + 1, next.end(), '0');
+                }
+            }
+            if (candidate.duplicate)
+                continue;
+            // Dropping a single training checkpoint export like splat_30000.ply next
+            // to splat_7000.ply has large iteration gaps and is not a frame sequence.
+            if (picked_stem && candidate.gap) {
+                std::string lowered_prefix = key.second;
+                std::ranges::transform(lowered_prefix, lowered_prefix.begin(),
+                                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (lowered_prefix == "splat_" || lowered_prefix == "splat-") {
+                    result.groups.pop_back();
+                    continue;
+                }
+            }
+            if (directory) {
+                candidate.fps = plySequenceReferenceFps(folder_metadata, candidate.frames);
+            } else {
+                const auto [metadata, inserted] = metadata_by_directory.try_emplace(key.first);
+                if (inserted)
+                    metadata->second = readPlySequenceReference(key.first);
+                candidate.fps = plySequenceReferenceFps(metadata->second, candidate.frames);
+            }
+        }
+        return result;
+    }
+
     lfs::Result<void> SequencerUIManager::loadPlySequenceFromDirectory(
-        const std::filesystem::path& directory, const float fps) {
+        const std::filesystem::path& directory, const float fps, const bool numbered_order, const bool append) {
         const auto fail = [](const lfs::ErrorCode code, std::string message) {
             return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
                 .code = code,
@@ -2755,59 +2902,72 @@ namespace lfs::vis::gui {
                 .user_message = std::move(message),
                 .detection = LFS_SOURCE_SITE_CURRENT()}));
         };
-        const float sequence_fps = std::clamp(fps > 0.0f ? fps : ui_state_.sequence_fps,
-                                              MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
-        auto* const scene_manager = viewer_->getSceneManager();
-        if (!scene_manager)
-            return fail(lfs::ErrorCode::Unavailable, "Scene manager unavailable");
-
         std::error_code ec;
         if (!lfs::core::native_fs::is_directory(directory, ec)) {
             LOG_ERROR("PLY sequence path is not a directory: {}", lfs::core::path_to_utf8(directory));
             return fail(lfs::ErrorCode::InvalidArgument, std::format("PLY sequence path is not a directory: {}", lfs::core::path_to_utf8(directory)));
         }
-        std::vector<std::filesystem::path> paths;
-        const auto directory_error = [&] {
-            LOG_ERROR("Failed to read PLY sequence directory {}: {}",
-                      lfs::core::path_to_utf8(directory), ec.message());
-            return fail(lfs::ErrorCode::Unavailable,
-                        std::format("Failed to read PLY sequence directory: {}", ec.message()));
-        };
-        std::filesystem::directory_iterator entry(lfs::core::native_fs::traversal_path(directory), ec);
+        auto paths = listPlyFrames(directory, ec);
         if (ec)
-            return directory_error();
-        const std::filesystem::directory_iterator end;
-        for (; entry != end; entry.increment(ec)) {
-            if (ec)
-                return directory_error();
-            auto ext = lfs::core::path_to_utf8(entry->path().extension());
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext != ".ply")
-                continue;
-            const bool regular_file = entry->is_regular_file(ec);
-            // A dangling link or an entry removed since the listing is not a frame.
-            if (ec == std::errc::no_such_file_or_directory) {
-                ec.clear();
-                continue;
-            }
-            if (ec)
-                return directory_error();
-            if (regular_file)
-                paths.push_back(lfs::core::native_fs::entry_path(directory, entry->path()));
-        }
-        if (ec)
-            return directory_error();
+            return fail(lfs::ErrorCode::Unavailable, std::format("Failed to read PLY sequence directory: {}", ec.message()));
+        return loadPlySequenceFrames(directory, std::move(paths), fps, numbered_order, append);
+    }
 
-        std::sort(paths.begin(), paths.end());
+    lfs::Result<void> SequencerUIManager::loadPlySequenceFrames(
+        std::filesystem::path directory, std::vector<std::filesystem::path> paths,
+        const float fps, const bool numbered_order, const bool append) {
+        const auto fail = [](const lfs::ErrorCode code, std::string message) {
+            return lfs::Result<void>::failure(lfs::make_error(lfs::ErrorInit{
+                .code = code,
+                .domain = lfs::ErrorDomain::Sequencer,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT()}));
+        };
+        auto* const scene_manager = viewer_->getSceneManager();
+        if (!scene_manager)
+            return fail(lfs::ErrorCode::Unavailable, "Scene manager unavailable");
+
+        if (numbered_order) {
+            struct FrameSortKey {
+                std::string name;
+                std::filesystem::path path;
+            };
+            std::vector<FrameSortKey> frames;
+            frames.reserve(paths.size());
+            for (auto& path : paths) {
+                auto name = lfs::core::path_to_utf8(path.filename());
+                frames.push_back({std::move(name), std::move(path)});
+            }
+            std::sort(frames.begin(), frames.end(), [](const FrameSortKey& a, const FrameSortKey& b) {
+                if (const auto order = compareNumberedFilenames(a.name, b.name); order != 0)
+                    return order < 0;
+                return a.path < b.path;
+            });
+            std::transform(frames.begin(), frames.end(), paths.begin(),
+                           [](FrameSortKey& frame) { return std::move(frame.path); });
+        } else {
+            std::sort(paths.begin(), paths.end());
+        }
         if (paths.empty()) {
             LOG_WARN("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory));
             return fail(lfs::ErrorCode::InvalidArgument, std::format("No PLY files found in sequence directory: {}", lfs::core::path_to_utf8(directory)));
         }
 
-        // A PLY sequence replaces the scene. Each file gets a real scene-graph
-        // child immediately; the heavy SplatData is streamed into those nodes.
-        if (scene_manager->getContentType() != SceneManager::ContentType::Empty) {
+        for (const auto& path : paths) {
+            const auto locator = core::path_to_utf8(path.filename());
+            if (!io::project::isPortablePlySequenceLocator(locator))
+                return fail(lfs::ErrorCode::InvalidArgument, LOCF("sequencer.ply_sequence_nonportable_frame", locator));
+        }
+
+        const float sequence_fps = std::clamp(
+            fps > 0.0f ? fps : plySequenceReferenceFps(readPlySequenceReference(directory), paths).value_or(ui_state_.sequence_fps),
+            MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
+
+        if (append && !controller_.hasPlySequence())
+            return fail(lfs::ErrorCode::InvalidArgument, "Load a primary PLY sequence before appending another source");
+        if (append && (objectTransportLocked() || viewer_->isProjectSessionRestorePending()))
+            return fail(lfs::ErrorCode::Unavailable, "Cannot add a PLY sequence while the scene is busy");
+        if (!append && scene_manager->getContentType() != SceneManager::ContentType::Empty) {
             if (!scene_manager->clear())
                 return fail(lfs::ErrorCode::Internal, "Failed to clear scene for PLY sequence");
         }
@@ -2850,8 +3010,7 @@ namespace lfs::vis::gui {
             const core::NodeId frame_id = scene.addSplatPlaceholder(node_name, sequence_id);
             if (frame_id == core::NULL_NODE) {
                 LOG_ERROR("Failed to create PLY sequence frame placeholder '{}'", node_name);
-                if (!scene_manager->clear())
-                    LOG_WARN("Failed to clear partial PLY sequence after placeholder failure");
+                scene_manager->removeNode(sequence_id);
                 return fail(lfs::ErrorCode::Internal, "Failed to create PLY sequence frame placeholder");
             }
             const auto* frame_node = scene.getNodeById(frame_id);
@@ -2864,8 +3023,22 @@ namespace lfs::vis::gui {
             LOG_DEBUG("Added PLY sequence placeholder '{}'", node_name);
         }
 
+        if (append) {
+            PlySequenceClip clip{.directory = std::move(directory), .node_name = sequence_node, .node_uuid = sequence_uuid, .fps = sequence_fps};
+            clip.frames.reserve(loaded_paths.size());
+            for (size_t i = 0; i < loaded_paths.size(); ++i)
+                clip.frames.push_back({std::move(loaded_paths[i]), std::move(node_names[i]), node_uuids[i]});
+            if (!ply_player_.appendSource(std::move(clip), std::move(splat_allocator))) {
+                scene_manager->removeNode(sequence_id);
+                return fail(lfs::ErrorCode::Internal, "Failed to register appended PLY sequence");
+            }
+            scene_manager->selectNode(sequence_id);
+            (void)applyPlySourceTransport(sequence_uuid, {.loop = LoopMode::LOOP, .toggle = true});
+            return {};
+        }
+
         ui_state_.sequence_fps = sequence_fps;
-        loaded_ply_sequence_frames_.clear();
+
         controller_.setPlySequence(directory,
                                    sequence_node,
                                    std::move(loaded_paths),
@@ -2874,7 +3047,7 @@ namespace lfs::vis::gui {
                                    sequence_uuid,
                                    std::move(node_uuids));
         ui_state_.sequence_fps = controller_.plySequenceFps();
-        last_ply_sequence_frame_ = std::nullopt;
+
         startPlySequenceStreaming(paths, std::move(splat_allocator));
         applyPlySequenceFrame();
 
@@ -2910,13 +3083,10 @@ namespace lfs::vis::gui {
             return fail(lfs::ErrorCode::FailedPrecondition, "PLY sequence changed during video export");
         export_ply_frame_ = frame;
         // Inspect failure before the interactive player can retry the request.
-        {
-            std::lock_guard lock(ply_stream_mutex_);
-            if (frame < ply_stream_states_.size() && ply_stream_states_[frame] == PlyStreamFrameState::Failed)
-                return fail(lfs::ErrorCode::DataLoss, "Failed to load PLY sequence frame for video export");
-        }
+        if (ply_player_.isFailed(frame))
+            return fail(lfs::ErrorCode::DataLoss, "Failed to load PLY sequence frame for video export");
         applyPlySequenceFrame();
-        return last_ply_sequence_frame_ == frame;
+        return ply_player_.displayedFrame() == frame;
     }
 
     void SequencerUIManager::finishPlySequenceExport() {
@@ -2926,61 +3096,19 @@ namespace lfs::vis::gui {
     }
 
     void SequencerUIManager::applyPlySequenceFrame() {
-        drainPlySequenceStream();
-        auto* const scene_manager = viewer_->getSceneManager();
-        const auto* const sequence = controller_.plySequence();
-        const auto frame_index = requestedPlySequenceFrame();
-        if (!scene_manager || !sequence || !frame_index.has_value()) {
-            last_ply_sequence_frame_ = std::nullopt;
+        auto* const scene = viewer_->getSceneManager();
+        const auto* const clip = controller_.plySequence();
+        if (!scene || !clip) {
+            ply_player_.clearDisplayedFrame();
             return;
         }
-        if (*frame_index >= sequence->frames.size())
+        if (restore_primary_ply_stream_)
             return;
-
-        const size_t requested_frame = *frame_index;
-        requestPlySequenceWindow(requested_frame);
-        const auto display_frame = selectPlySequenceDisplayFrame(requested_frame);
-        if (!display_frame.has_value()) {
-            std::lock_guard lock(ply_stream_mutex_);
-            ++ply_stream_miss_count_;
-            return;
-        }
-        if (*display_frame != requested_frame) {
-            std::lock_guard lock(ply_stream_mutex_);
-            ++ply_stream_miss_count_;
-            ++ply_stream_fallback_count_;
-        }
-        if (last_ply_sequence_frame_ == display_frame)
-            return;
-
-        auto& scene = scene_manager->getScene();
-        const auto set_frame_visibility = [&](const size_t index, const bool visible) {
-            const auto& frame = sequence->frames[index];
-            const auto resolved_node = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name);
-            if (!resolved_node) {
-                LOG_ERROR("Cannot resolve PLY sequence frame {}: {}", index, resolved_node.error().message);
-                return false;
-            }
-            scene.setNodeVisibility(*resolved_node, visible);
-            return true;
-        };
-        if (last_ply_sequence_frame_.has_value() &&
-            *last_ply_sequence_frame_ < sequence->frames.size()) {
-            (void)set_frame_visibility(*last_ply_sequence_frame_, false);
-        } else {
-            for (const size_t loaded_frame : loaded_ply_sequence_frames_) {
-                if (loaded_frame == *display_frame || loaded_frame >= sequence->frames.size())
-                    continue;
-                (void)set_frame_visibility(loaded_frame, false);
-            }
-        }
-
-        if (!set_frame_visibility(*display_frame, true)) {
-            return;
-        }
-        last_ply_sequence_frame_ = display_frame;
-        if (auto* const rm = viewer_->getRenderingManager())
-            rm->markDirty(DirtyFlag::SPLATS, lfs::vis::FrameReason::SceneChange);
+        const auto& clock = plyPlaybackClock();
+        ply_player_.setReversePlayback(!export_ply_frame_ && clock.isPlaying() && clock.playbackReverse());
+        ply_player_.present(*scene, *clip, requestedPlySequenceFrame(), clock.isPlaying(),
+                            clock.loopMode() == LoopMode::LOOP, export_ply_frame_.has_value(),
+                            viewer_->getRenderingManager());
     }
 
     void SequencerUIManager::recordKeyframeAddition(std::optional<sequencer::Keyframe> before,
@@ -3144,8 +3272,7 @@ namespace lfs::vis::gui {
         if (const auto* rendering = viewer_->getRenderingManager()) {
             const auto settings = rendering->getSettings();
             key.orthographic = settings.orthographic;
-            const int reference_height = std::max(1, rendering->getRenderedSize().y);
-            key.ortho_scale = settings.ortho_scale * static_cast<float>(key.height) / reference_height;
+            key.ortho_scale = rendering->liveOrthoScaleForHeight(key.height);
             key.custom_effect_generation = rendering->customEffectGeneration();
         }
 
@@ -3174,8 +3301,15 @@ namespace lfs::vis::gui {
         pip_initialized_ = true;
     }
 
+    bool SequencerUIManager::wantsKeyframePreview() const {
+        const auto& timeline = controller_.timeline();
+        return ui_state_.show_pip_preview &&
+               (!temporal_playback_range_ || timeline.realKeyframeCount() > 0 ||
+                timeline.hasAnimationClip());
+    }
+
     void SequencerUIManager::renderKeyframePreview(const UIContext& ctx) {
-        if (!ui_state_.show_pip_preview)
+        if (!wantsKeyframePreview())
             return;
 
         auto* const rm = ctx.viewer->getRenderingManager();
@@ -3238,7 +3372,7 @@ namespace lfs::vis::gui {
         if (!overlay_)
             return;
 
-        if (!ui_state_.show_pip_preview) {
+        if (!wantsKeyframePreview()) {
             overlay_->hidePreviewWindow();
             return;
         }

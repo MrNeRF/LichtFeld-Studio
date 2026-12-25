@@ -14,6 +14,12 @@ class FloatTensor:
     data: bytes | memoryview
 
 
+@dataclass(frozen=True)
+class HalfTensor:
+    shape: tuple[int, ...]
+    data: bytes | memoryview
+
+
 def sha256_file(stream):
     digest = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -29,18 +35,30 @@ def write_lfw(path: Path, tensors: dict, meta: dict[str, object]) -> None:
         entries: dict[str, dict[str, object]] = {}
         for name, value in tensors.items():
             if isinstance(value, FloatTensor):
+                dtype_name = "float32"
                 shape = value.shape
                 blob = memoryview(value.data)
                 if any(dimension < 0 for dimension in shape) or len(blob) != prod(shape) * 4:
                     raise ValueError(f"Invalid float32 tensor extent: {name}")
+            elif isinstance(value, HalfTensor):
+                dtype_name = "float16"
+                shape = value.shape
+                blob = memoryview(value.data)
+                if any(dimension < 0 for dimension in shape) or len(blob) != prod(shape) * 2:
+                    raise ValueError(f"Invalid float16 tensor extent: {name}")
             else:
                 # NumPy-based developer exporters share the same archive layout.
-                array = value.astype("<f4", order="C", copy=False)
+                if str(getattr(value, "dtype", "")) == "float16":
+                    array = value.astype("<f2", order="C", copy=False)
+                    dtype_name = "float16"
+                else:
+                    array = value.astype("<f4", order="C", copy=False)
+                    dtype_name = "float32"
                 shape = array.shape
                 blob = memoryview(array).cast("B")
             payload_offset = (payload_offset + 63) & ~63
             entries[name] = {
-                "dtype": "float32",
+                "dtype": dtype_name,
                 "shape": [int(dimension) for dimension in shape],
                 "offset": payload_offset,
                 "length": len(blob),

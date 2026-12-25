@@ -21,6 +21,8 @@ namespace lfs::vis {
 
         [[nodiscard]] std::vector<const ToolDescriptor*> getAllTools() const;
 
+        // Whether the tool exists and is available right now.
+        [[nodiscard]] bool poll(const std::string& id) const;
         void invoke(const std::string& id);
 
         void setActiveTool(const std::string& id);

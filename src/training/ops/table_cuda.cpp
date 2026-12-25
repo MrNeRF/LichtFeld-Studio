@@ -6,11 +6,13 @@
 #include "lfs/training/ops/structure_cuda.hpp"
 
 #include "lfs/training/ops/adam_cuda.hpp"
+#include "lfs/training/ops/background_cuda.hpp"
 #include "lfs/training/ops/bilateral_cuda.hpp"
 #include "lfs/training/ops/extra_loss_cuda.hpp"
 #include "lfs/training/ops/fast_cuda.hpp"
 #include "lfs/training/ops/geometry_cuda.hpp"
 #include "lfs/training/ops/gsplat_cuda.hpp"
+#include "lfs/training/ops/lidar_cuda.hpp"
 #include "lfs/training/ops/lpips_cuda.hpp"
 #include "lfs/training/ops/masks_cuda.hpp"
 #include "lfs/training/ops/mcmc_cuda.hpp"
@@ -22,6 +24,7 @@
 #include "lfs/training/ops/refine_cuda.hpp"
 #include "lfs/training/ops/session_cuda.hpp"
 #include "lfs/training/ops/sh_cuda.hpp"
+#include "lfs/training/ops/temporal_cuda.hpp"
 #include "lfs/training/ops/training_image_cuda.hpp"
 
 namespace lfs::training {
@@ -53,6 +56,9 @@ namespace lfs::training {
             .structure = &cuda_structure_ops(),
             .blob = &cuda_blob_ops(),
             .popspa = &cuda_popspa_ops(),
+            .background = &cuda_background_ops(),
+            .lidar = &cuda_lidar_ops(),
+            .temporal = &cuda_temporal_ops(),
         };
         return table;
     }

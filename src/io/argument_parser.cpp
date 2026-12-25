@@ -5,6 +5,8 @@
 #include "io/argument_parser.hpp"
 #include "core/environment.hpp"
 #include "core/error.hpp"
+#include "core/file_extensions.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
@@ -12,6 +14,7 @@
 #include "core/path_utils.hpp"
 #include "core/project_path.hpp"
 #include "core/property_registry.hpp"
+#include "core/slam_capture_path.hpp"
 #include "core/source_site.hpp"
 #include "core/user_paths.hpp"
 #include "io/exporter.hpp"
@@ -45,7 +48,7 @@ namespace lfs::io::args {
 
         // Registry ranges are UI-clamp semantics; CLI acceptance is intentionally wider.
         constexpr std::array OPTIMIZATION_CLI_BINDINGS{
-            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; proportionally rescales the training timetable unless scaling is disabled; cannot be combined with --steps-scaler"},
+            OptimizationCliBinding{"--iter", "iterations", Integer, false, "; proportionally rescales the training timetable unless scaling is disabled; cannot be combined with --steps-scaler; setting it trains MRNF on its classic schedule instead of the automatic one"},
             OptimizationCliBinding{"--strategy", "strategy", String, false, "; legacy aliases: mnrf, lfs"},
             OptimizationCliBinding{"--sh-degree", "sh_degree", Integer},
             OptimizationCliBinding{"--sh-degree-interval", "sh_degree_interval", Integer},
@@ -71,8 +74,10 @@ namespace lfs::io::args {
             OptimizationCliBinding{"--max-screen-share", "max_screen_share", Float},
             OptimizationCliBinding{"--screen-share-penalty", "screen_share_penalty", Float},
             OptimizationCliBinding{"--no-edge-map", "use_edge_map", Bool, true},
+            OptimizationCliBinding{"--export-sky-shell", "export_sky_shell", Bool},
+            OptimizationCliBinding{"--no-export-sky-shell", "export_sky_shell", Bool, true},
             OptimizationCliBinding{"--bg-mode", "bg_mode", Enum, false,
-                                   "; values: solidcolor, modulation, image, random", "solid_color", "solidcolor"},
+                                   "; values: solidcolor, modulation, image, random, skysphere", "solid_color", "solidcolor"},
             OptimizationCliBinding{"--random", "random", Bool},
             OptimizationCliBinding{"--init-num-pts", "init_num_pts", Integer},
             OptimizationCliBinding{"--init-extent", "init_extent", Float},
@@ -89,15 +94,32 @@ namespace lfs::io::args {
             OptimizationCliBinding{"--depth-loss-weight", "depth_loss_weight", Float},
             OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", String},
             OptimizationCliBinding{"--no-depth-auto-generate", "depth_auto_generate", Bool, true},
+            OptimizationCliBinding{"--surface-depth", "surface_consistent_depth", Bool},
+            OptimizationCliBinding{"--no-surface-depth", "surface_consistent_depth", Bool, true},
+            OptimizationCliBinding{"--lidar-depth-weight", "lidar_depth_weight", Float},
+            OptimizationCliBinding{"--lidar-depth-late-floor", "lidar_depth_late_floor", Float},
             OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", Bool},
             OptimizationCliBinding{"--no-normal-auto-generate", "normal_auto_generate", Bool, true},
             OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", Float},
+            OptimizationCliBinding{"--normal-prior-depth-weight", "normal_prior_depth_weight", Float},
             OptimizationCliBinding{"--normal-consistency-weight", "normal_consistency_weight", Float},
             OptimizationCliBinding{"--normal-flatten-weight", "normal_flatten_weight", Float},
             OptimizationCliBinding{"--normal-start-fraction", "normal_start_fraction", Float},
             OptimizationCliBinding{"--normal-end-fraction", "normal_end_fraction", Float},
             OptimizationCliBinding{"--ppisp-holdout-appearance", "ppisp_holdout_appearance", Enum},
             OptimizationCliBinding{"--normal-loss-space", "normal_loss_space", Enum},
+            OptimizationCliBinding{"--profile", "training_profile", String},
+            OptimizationCliBinding{"--schedule", "training_schedule", String, false,
+                                   "; fast cannot be combined with --iter or --steps-scaler"},
+            OptimizationCliBinding{"--flat-init", "flat_init", Bool},
+            OptimizationCliBinding{"--flat-init-ratio", "flat_init_ratio", Float},
+            OptimizationCliBinding{"--flat-init-tangent-scale", "flat_init_tangent_scale", Float},
+            OptimizationCliBinding{"--max-flatness-ratio", "max_flatness_ratio", Float},
+            OptimizationCliBinding{"--max-elongation-ratio", "max_elongation_ratio", Float},
+            OptimizationCliBinding{"--use-lidar-priors", "use_lidar_priors", Bool},
+            OptimizationCliBinding{"--lidar-solid-field", "lidar_solid_field", Bool},
+            OptimizationCliBinding{"--no-lidar-solid-field", "lidar_solid_field", Bool},
+            OptimizationCliBinding{"--lidar-solid-opacity", "lidar_solid_opacity", Float},
             OptimizationCliBinding{"--enable-sparsity", "enable_sparsity", Bool},
             OptimizationCliBinding{"--popspa-target-count", "popspa_target_count", Integer},
             OptimizationCliBinding{"--enable-mip", "mip_filter", Bool},
@@ -114,6 +136,7 @@ namespace lfs::io::args {
             OptimizationCliBinding{"--eval", "enable_eval", Bool},
             OptimizationCliBinding{"--keep-all-checkpoints", "keep_all_checkpoints", Bool},
             OptimizationCliBinding{"--no-keep-all-checkpoints", "keep_all_checkpoints", Bool, true},
+            OptimizationCliBinding{"--session-colors", "session_colors", Bool},
             OptimizationCliBinding{"--eval-all", "eval_all", Bool},
             OptimizationCliBinding{"--eval-flip", "eval_flip", Bool},
             OptimizationCliBinding{"--eval-green-infill", "eval_green_infill", Bool},
@@ -373,6 +396,8 @@ namespace {
             return BackgroundMode::Image;
         if (mode == "random")
             return BackgroundMode::Random;
+        if (mode == "skysphere")
+            return BackgroundMode::Skysphere;
         return std::nullopt;
     }
 
@@ -565,13 +590,18 @@ namespace {
                 std::format("Path does not exist: {}", lfs::core::path_to_utf8(view_path)));
         }
 
-        if (lfs::io::is_ssog_path(view_path) || lfs::io::is_tiles3d_path(view_path)) {
+        if (lfs::io::is_ssog_path(view_path) || lfs::io::is_lcc2_path(view_path) ||
+            lfs::io::is_tiles3d_path(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
             params.view_paths.push_back(view_path);
             return {};
         }
 
-        constexpr std::array<std::string_view, 18> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume",
+        constexpr std::array<std::string_view, 21> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".ssog", ".lcc2", ".spz", ".rad", ".resume", ".trigsbin", ".asog",
             ".usd", ".usda", ".usdc", ".usdz",
             ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
         const auto is_supported = [&](const std::filesystem::path& p) {
@@ -581,18 +611,24 @@ namespace {
         };
 
         if (lfs::core::native_fs::is_directory(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
+            std::vector<std::filesystem::path> dir_paths;
             for (const auto& entry : lfs::core::native_fs::directory_iterator(view_path)) {
                 if (lfs::core::native_fs::entry_is_regular_file(view_path, entry) && is_supported(entry.path())) {
-                    params.view_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
+                    dir_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
                 }
             }
-            std::ranges::sort(params.view_paths);
+            std::ranges::sort(dir_paths);
 
-            if (params.view_paths.empty()) {
+            if (dir_paths.empty()) {
                 return std::unexpected(std::format(
                     "No supported files found in: {}", lfs::core::path_to_utf8(view_path)));
             }
-            LOG_DEBUG("Found {} view files in directory", params.view_paths.size());
+            params.view_paths.insert(params.view_paths.end(), dir_paths.begin(), dir_paths.end());
+            LOG_DEBUG("Found {} view files in directory", dir_paths.size());
             return {};
         }
 
@@ -607,12 +643,20 @@ namespace {
                 return std::unexpected(
                     lfs::core::project::unpublishedLichtUserMessage(view_path));
             }
+            if (params.project_path || !params.view_paths.empty()) {
+                return std::unexpected(
+                    "ERROR: Only one .licht project can be opened with --view, and it cannot be combined with other view files");
+            }
             params.project_path = view_path;
             return {};
         }
         if (!is_supported(view_path)) {
             return std::unexpected(std::format(
                 "Unsupported file format: {}", lfs::core::path_to_utf8(view_path)));
+        }
+        if (params.project_path) {
+            return std::unexpected(
+                "ERROR: A .licht project cannot be combined with other --view files");
         }
         params.view_paths.push_back(view_path);
         return {};
@@ -695,6 +739,17 @@ namespace {
         return formats;
     }
 
+    // Runs resumed from another directory must still find the file.
+    std::string input_lut_setting(const std::string& value) {
+        std::string prefix = value.substr(0, std::string_view("builtin:").size());
+        std::ranges::transform(prefix, prefix.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (value.empty() || prefix == "builtin:")
+            return value;
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(lfs::core::utf8_to_path(value), ec);
+        return ec ? value : lfs::core::path_to_utf8(absolute.lexically_normal());
+    }
+
     std::optional<std::string> validateOutputFormatSuffix(
         const std::filesystem::path& output_path,
         const lfs::core::param::OutputFormat format) {
@@ -717,6 +772,14 @@ namespace {
         return std::nullopt;
     }
 
+    std::optional<std::string> ensure_training_output_directory(const std::filesystem::path& path) {
+        std::error_code ec;
+        lfs::core::native_fs::create_directories(path, ec);
+        if (ec)
+            return std::format("Failed to create output directory '{}': {}", lfs::core::path_to_utf8(path), ec.message());
+        return {};
+    }
+
     std::expected<std::tuple<ParseResult, std::function<void()>>, std::string> parse_arguments(
         const std::vector<std::string>& args,
         lfs::core::param::TrainingParameters& params,
@@ -730,7 +793,7 @@ namespace {
                 "LichtFeld Studio: High-performance GPU implementation of 3D Gaussian Splatting.\n",
                 "\nSUBCOMMANDS:\n"
                 "convert -- Convert between .ply, .sog, .ssog, .spz, .usd/.usda/.usdc, .html\n"
-                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair\n"
+                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem)\n"
                 "compare -- Score test images against reference images\n"
                 "eval -- Score a finished model or splat file against its images\n"
                 "mesh2splat -- Convert a mesh file to Gaussian splats\n"
@@ -744,6 +807,8 @@ namespace {
                 "EXAMPLES:\n"
                 "lichtfeld-studio -d ./data -o ./output\n"
                 "lichtfeld-studio --headless -d ./data -o ./output --export ply\n"
+                "lichtfeld-studio --slam -d ./capture -o ./colmap_out\n"
+                "lichtfeld-studio --slam -d ./rig_videos -o ./colmap_out --slam-calibration ./rig.json\n"
                 "lichtfeld-studio batch-train ./datasets/ -o ./outputs/ --strategy mrnf --iter 30000\n"
                 "lichtfeld-studio batch-train --manifest batch.json\n"
                 "lichtfeld-studio -v session.licht\n"
@@ -769,7 +834,7 @@ namespace {
             ::args::Group mode_group(parser, "MODE SELECTION:");
             ::args::HelpFlag help(mode_group, "help", "Display help menu", {'h', "help"});
             ::args::Flag version(mode_group, "version", "Display version information", {'V', "version"});
-            ::args::ValueFlag<std::string> view_ply(mode_group, "path", "View file(s). Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
+            ::args::ValueFlagList<std::string> view_ply(mode_group, "path", "View file(s). Pass one or more paths (e.g. -v a.ply b.ply) or repeat -v. Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
             ::args::ValueFlag<std::string> resume_checkpoint(mode_group, "checkpoint", "Resume training from a .resume checkpoint or .licht project", {"resume"});
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
             ::args::ValueFlag<std::string> tensor_backend_selftest(
@@ -777,6 +842,21 @@ namespace {
                 "Run the tensor backend selftest and exit",
                 {"tensor-backend-selftest"},
                 ::args::Options::Hidden);
+            ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
+            ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
+            ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::ValueFlag<std::string> slam_packed_fisheye(mode_group, "layout", "Treat input video as packed dual circular fisheye ('side-by-side' or 'top-bottom') during --slam", {"slam-packed-fisheye"});
+            ::args::Flag slam_reverse_packed_lenses(mode_group, "slam-reverse-packed-lenses", "Swap front/back lens order for --slam-packed-fisheye", {"slam-reverse-packed-lenses"});
+            ::args::Flag slam_equirectangular(mode_group, "slam-equirectangular", "Treat input video as 360 equirectangular panorama during --slam (even without spherical container metadata)", {"slam-equirectangular"});
+            ::args::ValueFlag<std::string> slam_color(mode_group, "transform", "Input color conversion for --slam: auto, original (default), hdr_to_sdr, builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log), or the path of a 3D .cube LUT", {"slam-color"});
+            ::args::ValueFlag<std::string> slam_calibration(mode_group, "path", "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)", {"slam-calibration"});
+            ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
+            ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
+            ::args::Flag slam_sharp_spatial(mode_group, "slam-frame-select", "Enable sharp-only + spatially distinct pre-dataset keyframe selection on --slam export", {"slam-frame-select"});
+            ::args::ValueFlag<float> slam_min_sharpness(mode_group, "ratio", "Minimum sharpness ratio vs median (0.0..1.5, default 0.80) for --slam-frame-select", {"slam-min-sharpness"});
+            ::args::ValueFlag<float> slam_max_overlap(mode_group, "pct", "Maximum spatial-angular overlap % (0..100, default 70) for --slam-frame-select", {"slam-max-overlap"});
+            ::args::ValueFlag<size_t> slam_max_frames(mode_group, "count", "Maximum proposed keyframes (0 = auto) for --slam-frame-select", {"slam-max-frames"});
+            ::args::ValueFlag<float> slam_export_fps(mode_group, "fps", "Target extraction frame rate in fps (0.1..30, 0 = auto) for --slam-frame-select", {"slam-export-fps"});
             ::args::CompletionFlag completion(parser, {"complete"});
             (void)tensor_backend_selftest;
 
@@ -785,7 +865,8 @@ namespace {
             // =============================================================================
             ::args::Group paths_sep(parser, " ");
             ::args::Group paths_group(parser, "TRAINING PATHS:");
-            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data: a dataset folder or an untrained .licht project", {'d', "data-path"});
+            ::args::ValueFlag<std::string> data_path(paths_group, "data_path", "Path to training data (dataset folder or untrained .licht) or a SLAM capture (.mp4, .mov, .insv, .osv, .mcap, or capture/image folder)", {'d', "data-path"});
+            ::args::Flag temporal_training(paths_group, "temporal", "Train headless 4D splats from a capture manifest passed to --data-path.", {"temporal"});
             ::args::ValueFlag<std::string> output_path(paths_group, "output_path", "Directory for the project file and --export files", {'o', "output-path"});
             ::args::ValueFlag<std::string> output_name(paths_group, "output_name", "Name of the project file and --export files (default project.licht and splat_ITER)", {"output-name"});
             ::args::ValueFlag<std::string> config_file(paths_group, "config_file", "LichtFeldStudio config file (json)", {"config"});
@@ -852,7 +933,17 @@ namespace {
                     {"ssim_cs", lfs::core::param::DensifyErrorMap::SsimCs}});
             ::args::ValueFlag<float> max_screen_share(training_group, "max_screen_share", lfs::io::args::optimization_cli_help("--max-screen-share"), {"max-screen-share"});
             ::args::ValueFlag<float> screen_share_penalty(training_group, "screen_share_penalty", lfs::io::args::optimization_cli_help("--screen-share-penalty"), {"screen-share-penalty"});
+            ::args::ValueFlag<float> vis_opacity_entropy_reg(training_group, "weight", "Area-squared concave visible-footprint opacity sparsity weight (MRNF default: 0.9, 0 disables)", {"vis-opacity-entropy-reg"});
+            ::args::ValueFlag<float> sky_nullspace_reg(training_group, "weight", "Sky-nullspace color-match opacity tie-breaker weight (MRNF default: 0.025, 0 disables)", {"sky-nullspace-reg"});
+            ::args::ValueFlag<float> depth_coherence_reg(training_group, "weight", "Local truncated per-ray depth concentration weight (MRNF default: 0.05, 0 disables)", {"depth-coherence-reg"});
+            ::args::Flag lidar_solid_field(training_group, "lidar_solid_field", lfs::io::args::optimization_cli_help("--lidar-solid-field"), {"lidar-solid-field"});
+            ::args::Flag no_lidar_solid_field(training_group, "no_lidar_solid_field", lfs::io::args::optimization_cli_help("--no-lidar-solid-field"), {"no-lidar-solid-field"});
+            ::args::ValueFlag<float> lidar_solid_opacity(training_group, "weight", lfs::io::args::optimization_cli_help("--lidar-solid-opacity"), {"lidar-solid-opacity"});
             ::args::Flag no_edge_map(training_group, "no_edge_map", lfs::io::args::optimization_cli_help("--no-edge-map"), {"no-edge-map"});
+            ::args::Flag export_sky_shell(training_group, "export-sky-shell",
+                                          lfs::io::args::optimization_cli_help("--export-sky-shell"), {"export-sky-shell"});
+            ::args::Flag no_export_sky_shell(training_group, "no-export-sky-shell",
+                                             lfs::io::args::optimization_cli_help("--no-export-sky-shell"), {"no-export-sky-shell"});
             ::args::ValueFlag<std::string> bg_mode(training_group, "mode", lfs::io::args::optimization_cli_help("--bg-mode"), {"bg-mode"});
             ::args::ValueFlag<std::string> bg_color(training_group, "color", "solidcolor background color as #RRGGBB or (R,G,B) with 0-255 channels (default: #000000)", {"bg-color"});
             ::args::ValueFlag<std::string> bg_image_path(training_group, "path", "Background image path (required when --bg-mode image)", {"bg-image-path"});
@@ -889,6 +980,7 @@ namespace {
                                                                 {"8", 8}});
             ::args::ValueFlag<int> max_width(dataset_group, "max_width", "Max width of images in px; 0 disables the cap (default: 3840)", {"max-width"});
             ::args::ValueFlag<int> min_track_length(dataset_group, "min_track_length", "Minimum point track length for COLMAP sparse point import; 0 disables filtering", {"min-track-length"});
+            ::args::ValueFlag<int> dataloader_seed(dataset_group, "seed", "Seed controlling training image shuffle order (non-negative integer, default: 42)", {"seed"});
             ::args::Flag no_cpu_cache(dataset_group, "no_cpu_cache", "Disable CPU memory caching (default: enabled)", {"no-cpu-cache"});
             ::args::Flag use_16bit(dataset_group, "use_16bit", "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000 (default: 8-bit)", {"use-16bit"});
             ::args::ValueFlag<float> sharpen_amount(dataset_group, "amount", "Sharpen training images once as they are loaded and cached, 0 to 5: 0 = off, 0.25-0.5 = subtle, 1 = strong. Only brightness is sharpened; evaluation and the GT view keep the original photos (default: 0)", {"sharpen-amount"});
@@ -901,6 +993,7 @@ namespace {
                                                                                       {"laplacian8", lfs::core::SharpenKernel::Laplacian8}});
             ::args::ValueFlag<float> sharpen_radius(dataset_group, "px", "Unsharp mask blur radius (Gaussian sigma) in pixels of the resized training image, 0.3 to 10: small values sharpen fine detail, large values broader edges; usm only (default: 1)", {"sharpen-radius"});
             ::args::ValueFlag<float> sharpen_threshold(dataset_group, "threshold", "Leave brightness differences below this value (0 to 1) unsharpened so flat areas and noise stay untouched; 0.01-0.02 suits noisy photos (default: 0)", {"sharpen-threshold"});
+            ::args::ValueFlag<std::string> input_lut(dataset_group, "lut", "Convert the colors of all dataset images, evaluation and the GT view included, as they are loaded: builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log) for Log footage, or the path of a 3D .cube LUT", {"input-lut"});
             ::args::Flag undistort(dataset_group, "undistort", lfs::io::args::optimization_cli_help("--undistort"), {"undistort"});
             ::args::MapFlag<std::string, std::string> centralize(dataset_group, "mode",
                                                                  "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
@@ -926,18 +1019,35 @@ namespace {
                                                                                    {"alpha_consistent", lfs::core::param::MaskMode::AlphaConsistent}});
             ::args::Flag invert_masks(mask_group, "invert_masks", lfs::io::args::optimization_cli_help("--invert-masks"), {"invert-masks"});
             ::args::Flag no_alpha_as_mask(mask_group, "no_alpha_as_mask", lfs::io::args::optimization_cli_help("--no-alpha-as-mask"), {"no-alpha-as-mask"});
+            ::args::ValueFlagList<std::string> camera_masks(
+                mask_group, "[camera:]file",
+                "Apply one static outline mask FILE to every image of CAMERA (camera subfolder, or COLMAP camera ID for flat datasets; omit CAMERA for all images), combined additively (pixel-wise min) with per-frame masks. Repeat per camera or to stack masks; --camera-mask=none clears remembered camera masks and skips the ones a dataset keeps in its camera_masks folder",
+                {"camera-mask"});
             ::args::Flag use_depth_loss(mask_group, "use_depth_loss", lfs::io::args::optimization_cli_help("--use-depth-loss"), {"use-depth-loss"});
             ::args::ValueFlag<float> depth_loss_weight(mask_group, "depth_loss_weight", lfs::io::args::optimization_cli_help("--depth-loss-weight"), {"depth-loss-weight"});
             ::args::ValueFlag<std::string> depth_loss_mode(mask_group, "depth_loss_mode", lfs::io::args::optimization_cli_help("--depth-loss-mode"), {"depth-loss-mode"});
             ::args::Flag no_depth_auto_generate(mask_group, "no_depth_auto_generate", lfs::io::args::optimization_cli_help("--no-depth-auto-generate"), {"no-depth-auto-generate"});
+            ::args::Flag surface_depth(mask_group, "surface_depth", lfs::io::args::optimization_cli_help("--surface-depth"), {"surface-depth"});
+            ::args::Flag no_surface_depth(mask_group, "no_surface_depth", lfs::io::args::optimization_cli_help("--no-surface-depth"), {"no-surface-depth"});
+            ::args::ValueFlag<float> lidar_depth_weight(mask_group, "lidar_depth_weight", lfs::io::args::optimization_cli_help("--lidar-depth-weight"), {"lidar-depth-weight"});
+            ::args::ValueFlag<float> lidar_depth_late_floor(mask_group, "lidar_depth_late_floor", lfs::io::args::optimization_cli_help("--lidar-depth-late-floor"), {"lidar-depth-late-floor"});
             ::args::Flag use_normal_loss(mask_group, "use_normal_loss", lfs::io::args::optimization_cli_help("--use-normal-loss"), {"use-normal-loss"});
             ::args::Flag no_normal_auto_generate(mask_group, "no_normal_auto_generate", lfs::io::args::optimization_cli_help("--no-normal-auto-generate"), {"no-normal-auto-generate"});
             ::args::ValueFlag<float> normal_loss_weight(mask_group, "normal_loss_weight", lfs::io::args::optimization_cli_help("--normal-loss-weight"), {"normal-loss-weight"});
+            ::args::ValueFlag<float> normal_prior_depth_weight(mask_group, "normal_prior_depth_weight", lfs::io::args::optimization_cli_help("--normal-prior-depth-weight"), {"normal-prior-depth-weight"});
             ::args::ValueFlag<float> normal_consistency_weight(mask_group, "normal_consistency_weight", lfs::io::args::optimization_cli_help("--normal-consistency-weight"), {"normal-consistency-weight"});
             ::args::ValueFlag<float> normal_flatten_weight(mask_group, "normal_flatten_weight", lfs::io::args::optimization_cli_help("--normal-flatten-weight"), {"normal-flatten-weight"});
             ::args::ValueFlag<float> normal_start_fraction(mask_group, "normal_start_fraction", lfs::io::args::optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
             ::args::ValueFlag<float> normal_end_fraction(mask_group, "normal_end_fraction", lfs::io::args::optimization_cli_help("--normal-end-fraction"), {"normal-end-fraction"});
             ::args::ValueFlag<std::string> normal_loss_space(mask_group, "normal_loss_space", lfs::io::args::optimization_cli_help("--normal-loss-space"), {"normal-loss-space"});
+            ::args::ValueFlag<std::string> training_profile(mask_group, "profile", lfs::io::args::optimization_cli_help("--profile"), {"profile", "training-profile"});
+            ::args::ValueFlag<std::string> training_schedule(mask_group, "schedule", lfs::io::args::optimization_cli_help("--schedule"), {"schedule", "training-schedule"});
+            ::args::Flag flat_init(mask_group, "flat_init", lfs::io::args::optimization_cli_help("--flat-init"), {"flat-init"});
+            ::args::ValueFlag<float> flat_init_ratio(mask_group, "flat_init_ratio", lfs::io::args::optimization_cli_help("--flat-init-ratio"), {"flat-init-ratio"});
+            ::args::ValueFlag<float> flat_init_tangent_scale(mask_group, "flat_init_tangent_scale", lfs::io::args::optimization_cli_help("--flat-init-tangent-scale"), {"flat-init-tangent-scale"});
+            ::args::ValueFlag<float> max_flatness_ratio(mask_group, "max_flatness_ratio", lfs::io::args::optimization_cli_help("--max-flatness-ratio"), {"max-flatness-ratio"});
+            ::args::ValueFlag<float> max_elongation_ratio(mask_group, "max_elongation_ratio", lfs::io::args::optimization_cli_help("--max-elongation-ratio"), {"max-elongation-ratio"});
+            ::args::Flag use_lidar_priors(mask_group, "use_lidar_priors", lfs::io::args::optimization_cli_help("--use-lidar-priors"), {"use-lidar-priors"});
 
             // =============================================================================
             // SPARSITY OPTIMIZATION
@@ -988,6 +1098,7 @@ namespace {
             ::args::Flag no_save_eval_images(output_group, "no_save_eval_images", "Disable saving of evaluation comparison images (GT vs rendered) during eval (default: enabled)", {"no-save-eval-images"});
             ::args::Flag keep_all_checkpoints(output_group, "enabled", lfs::io::args::optimization_cli_help("--keep-all-checkpoints"), {"keep-all-checkpoints"});
             ::args::Flag no_keep_all_checkpoints(output_group, "disabled", "Replace the checkpoint superseded by each new training save, preserving existing history. Overrides the saved project setting.", {"no-keep-all-checkpoints"});
+            ::args::Flag session_colors(output_group, "session_colors", lfs::io::args::optimization_cli_help("--session-colors"), {"session-colors"});
             ::args::ValueFlagList<std::string> timelapse_images(output_group, "timelapse_images", "Image filenames to render timelapse images for", {"timelapse-images"});
             ::args::ValueFlag<int> timelapse_every(output_group, "timelapse_every", "Render timelapse image every N iterations (default: 50)", {"timelapse-every"});
             ::args::ValueFlagList<std::string> save_project_at_iteration(
@@ -1008,7 +1119,7 @@ namespace {
             ::args::Group ui_sep(parser, " ");
             ::args::Group ui_group(parser, "UI OPTIONS:");
             ::args::Flag headless(ui_group, "headless", lfs::io::args::optimization_cli_help("--headless"), {"headless"});
-            ::args::Flag auto_train(ui_group, "train", "Start training immediately on startup", {"train"});
+            ::args::Flag auto_train(ui_group, "start", "Start training or SLAM reconstruction immediately on startup", {"train", "start"});
             ::args::Flag safe_mode(ui_group, "safe_mode", "Start with user plugins disabled (recovery mode)", {"safe-mode"});
             ::args::Flag reset_preferences(ui_group, "reset_preferences", "Back up and reset application preferences", {"reset-preferences"});
             ::args::Flag reset_layout(ui_group, "reset_layout", "Back up and reset the UI layout", {"reset-layout"});
@@ -1108,6 +1219,9 @@ namespace {
 
             if (keep_all_checkpoints && no_keep_all_checkpoints) {
                 return std::unexpected("--keep-all-checkpoints and --no-keep-all-checkpoints are mutually exclusive");
+            }
+            if (export_sky_shell && no_export_sky_shell) {
+                return std::unexpected("--export-sky-shell and --no-export-sky-shell are mutually exclusive");
             }
 
             if (cli_option_present({"-i", "--iter"}) && cli_option_present({"--steps-scaler"})) {
@@ -1222,19 +1336,206 @@ namespace {
 #endif
             const std::optional<int> per_launch_mcp_port =
                 mcp_port ? std::optional<int>(::args::get(mcp_port)) : std::nullopt;
-            if (per_launch_mcp_port && (headless || render_camera_path)) {
+            if (per_launch_mcp_port && (headless || render_camera_path || slam_only)) {
                 return std::unexpected(
                     "ERROR: --mcp-port is not supported in headless mode; enable the GUI");
             }
 
-            // Viewer mode: file or directory. Bare positional paths are rewritten to
-            // -v in parse_args_and_params so they share this branch.
+            constexpr std::string_view kSlamCalibrationCaptureError =
+                "ERROR: --slam-calibration requires a SLAM capture --data-path";
+
+            auto resolve_slam_calibration_arg = [&]() -> lfs::Result<std::filesystem::path> {
+                const auto calib_path = absolute_input_path(::args::get(slam_calibration));
+                if (!lfs::core::is_slam_calibration_json(calib_path)) {
+                    return lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::InvalidArgument,
+                        .domain = lfs::ErrorDomain::Core,
+                        .user_message = std::format(
+                            "ERROR: --slam-calibration must be a camera or rig calibration JSON file: '{}'",
+                            lfs::core::path_to_utf8(calib_path)),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    });
+                }
+                return calib_path;
+            };
+
+            const bool camera_mask_given = cli_option_present({"--camera-mask"});
+            std::vector<lfs::core::param::CameraMaskSpec> parsed_camera_masks;
+            if (camera_mask_given) {
+                for (const auto& raw_spec : ::args::get(camera_masks)) {
+                    if (raw_spec == "none") {
+                        parsed_camera_masks.clear();
+                        continue;
+                    }
+                    auto parsed = lfs::core::param::parse_camera_mask_spec(raw_spec);
+                    if (!parsed) {
+                        return std::unexpected(std::format(
+                            "ERROR: Invalid --camera-mask '{}'. Expected [CAMERA:]FILE or 'none'",
+                            raw_spec));
+                    }
+                    parsed->file = absolute_input_path(lfs::core::path_to_utf8(parsed->file));
+                    std::error_code ec;
+                    if (!lfs::core::native_fs::exists(parsed->file, ec)) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask file does not exist: '{}'",
+                            lfs::core::path_to_utf8(parsed->file)));
+                    }
+                    if (!lfs::core::native_fs::is_regular_file(parsed->file, ec)) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask path is not a regular file: '{}'",
+                            lfs::core::path_to_utf8(parsed->file)));
+                    }
+                    try {
+                        const auto [w, h, c] = lfs::core::get_image_info(parsed->file);
+                        if (w < 1 || h < 1 || c < 1) {
+                            return std::unexpected(std::format(
+                                "ERROR: Camera mask file is not a readable image: '{}'",
+                                lfs::core::path_to_utf8(parsed->file)));
+                        }
+                    } catch (const std::exception& e) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask file '{}' could not be read: {}",
+                            lfs::core::path_to_utf8(parsed->file), e.what()));
+                    }
+                    parsed_camera_masks.push_back(std::move(*parsed));
+                }
+            }
+
+            if (slam_only) {
+                if (view_ply || render_camera_path || import_cameras || resume_checkpoint ||
+                    temporal_training || init_path || tcp_connection) {
+                    return std::unexpected(
+                        "ERROR: --slam cannot be combined with --view, --render-camera-path, --import-cameras, --resume, --temporal, --init, or --tcp-connection");
+                }
+                const bool has_slam_data = data_path && !::args::get(data_path).empty();
+                const bool has_slam_out = output_path && !::args::get(output_path).empty();
+                if (!has_slam_data || !has_slam_out) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam requires both --data-path and --output-path to process poses and write COLMAP\n\n{}",
+                        parser.Help()));
+                }
+                const auto resolved_capture =
+                    lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)));
+                if (!resolved_capture) {
+                    return std::unexpected(std::format(
+                        "ERROR: --slam requires a SLAM capture --data-path (.mp4, .mov, .insv, .osv, .mcap, capture directory, or image-sequence directory): '{}'",
+                        ::args::get(data_path)));
+                }
+                params.slam_only = true;
+                params.slam_capture_path = *resolved_capture;
+                if (slam_fps) {
+                    const double v = ::args::get(slam_fps);
+                    if (!std::isfinite(v) || v < 1.0 || v > 60.0) {
+                        return std::unexpected("ERROR: --slam-fps must be between 1 and 60");
+                    }
+                    params.slam_fps = v;
+                }
+                if (slam_no_dense) {
+                    params.slam_no_dense = true;
+                }
+                if (slam_packed_fisheye) {
+                    std::string layout = ::args::get(slam_packed_fisheye);
+                    std::transform(layout.begin(), layout.end(), layout.begin(),
+                                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                    std::replace(layout.begin(), layout.end(), '-', '_');
+                    if (layout != "side_by_side" && layout != "top_bottom") {
+                        return std::unexpected(
+                            "ERROR: --slam-packed-fisheye must be 'side-by-side' or 'top-bottom'");
+                    }
+                    params.slam_packed_fisheye = std::move(layout);
+                }
+                if (slam_reverse_packed_lenses) {
+                    if (params.slam_packed_fisheye.empty()) {
+                        return std::unexpected(
+                            "ERROR: --slam-reverse-packed-lenses requires --slam-packed-fisheye");
+                    }
+                    params.slam_reverse_packed_lenses = true;
+                }
+                if (slam_equirectangular) {
+                    if (!params.slam_packed_fisheye.empty()) {
+                        return std::unexpected(
+                            "ERROR: --slam-packed-fisheye and --slam-equirectangular cannot be combined");
+                    }
+                    params.slam_equirectangular = true;
+                }
+                if (slam_color) {
+                    params.slam_color = ::args::get(slam_color);
+                    if (params.slam_color.empty())
+                        return std::unexpected("ERROR: --slam-color requires a color conversion or .cube path");
+                }
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(std::string(calib_path.error().user_message()));
+                    params.slam_calibration = *calib_path;
+                }
+                if (slam_floorplan) {
+                    params.slam_floorplan = lfs::core::utf8_to_path(::args::get(slam_floorplan));
+                }
+                if (slam_floorplan_res) {
+                    const double r = ::args::get(slam_floorplan_res);
+                    if (!std::isfinite(r) || r <= 0.0 || r > 10.0) {
+                        return std::unexpected("ERROR: --slam-floorplan-resolution must be between 0 and 10");
+                    }
+                    params.slam_floorplan_resolution = r;
+                }
+                if (slam_sharp_spatial || slam_min_sharpness || slam_max_overlap || slam_max_frames || slam_export_fps) {
+                    params.slam_frame_select = true;
+                }
+                if (slam_min_sharpness) {
+                    const float v = ::args::get(slam_min_sharpness);
+                    if (!std::isfinite(v) || v < 0.0f || v > 1.5f) {
+                        return std::unexpected("ERROR: --slam-min-sharpness must be between 0.0 and 1.5");
+                    }
+                    params.slam_min_sharpness_ratio = v;
+                    params.slam_sharp_only = (v > 0.0f);
+                }
+                if (slam_max_overlap) {
+                    const float v = ::args::get(slam_max_overlap);
+                    if (!std::isfinite(v) || v < 0.0f || v > 100.0f) {
+                        return std::unexpected("ERROR: --slam-max-overlap must be between 0 and 100");
+                    }
+                    params.slam_max_overlap_pct = v;
+                    params.slam_spatial_select = (v < 100.0f);
+                }
+                if (slam_max_frames) {
+                    params.slam_max_frames = ::args::get(slam_max_frames);
+                }
+                if (slam_export_fps) {
+                    const float v = ::args::get(slam_export_fps);
+                    if (!std::isfinite(v) || (v != 0.0f && (v < 0.1f || v > 30.0f))) {
+                        return std::unexpected("ERROR: --slam-export-fps must be 0 (auto) or between 0.1 and 30");
+                    }
+                    params.slam_export_fps = v;
+                }
+                params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                params.dataset.output_path_explicit = true;
+                if (create_output_directory && !validate_only) {
+                    if (auto error = ensure_training_output_directory(params.dataset.output_path))
+                        return std::unexpected(*error);
+                }
+                params.dataset.camera_masks = parsed_camera_masks;
+                return std::make_tuple(
+                    ParseResult::Success,
+                    std::function<void()>([&params, parsed_camera_masks]() {
+                        params.optimization.headless = true;
+                        params.dataset.camera_masks = parsed_camera_masks;
+                    }));
+            }
+
+            // Viewer mode: one or more files or directories. Bare positional paths and
+            // space-separated paths after -v/--view are rewritten to repeated -v in
+            // parse_args_and_params so they share this branch.
             if (view_ply) {
-                const auto& view_path_str = ::args::get(view_ply);
-                if (!view_path_str.empty()) {
-                    const auto applied = apply_view_path(params, view_path_str);
-                    if (!applied)
-                        return std::unexpected(applied.error());
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
+                for (const auto& view_path_str : ::args::get(view_ply)) {
+                    if (!view_path_str.empty()) {
+                        const auto applied = apply_view_path(params, view_path_str);
+                        if (!applied)
+                            return std::unexpected(applied.error());
+                    }
                 }
 
                 if (selected_backend)
@@ -1264,6 +1565,9 @@ namespace {
 
             // Headless camera-path -> video render mode: no training, no window.
             if (render_camera_path) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& camera_path_str = ::args::get(render_camera_path);
                 const auto camera_path = lfs::core::utf8_to_path(camera_path_str);
                 if (!lfs::core::native_fs::exists(camera_path)) {
@@ -1304,8 +1608,15 @@ namespace {
                 return std::make_tuple(ParseResult::Success, std::function<void()>{});
             }
 
+            if (import_cameras && resume_checkpoint) {
+                return std::unexpected("--import-cameras cannot be used together with --resume");
+            }
+
             // Import COLMAP cameras only (no images required)
             if (import_cameras) {
+                if (slam_calibration) {
+                    return std::unexpected(std::string(kSlamCalibrationCaptureError));
+                }
                 const auto& import_path_str = ::args::get(import_cameras);
                 if (!import_path_str.empty()) {
                     const std::filesystem::path import_path = lfs::core::utf8_to_path(import_path_str);
@@ -1461,26 +1772,36 @@ namespace {
                     return static_cast<char>(std::tolower(character));
                 });
             const bool data_path_is_project = data_extension == ".licht";
+            if (temporal_training) {
+                if (!headless || !has_data_path || !has_output_path || data_extension != ".json" ||
+                    has_resume || init_path)
+                    return std::unexpected("--temporal requires --headless, a JSON --data-path and --output-path for a fresh training run");
+                params.temporal_training = true;
+            }
+            const auto resolved_slam_capture =
+                (has_data_path && !data_path_is_project && !has_resume && !temporal_training)
+                    ? lfs::core::resolve_slam_capture_path(absolute_input_path(::args::get(data_path)))
+                    : std::nullopt;
+
+            if (slam_calibration && !resolved_slam_capture) {
+                return std::unexpected(std::string(kSlamCalibrationCaptureError));
+            }
 
             // Training mode requires both data-path and output-path.
-            // Exceptions: a .licht carries its own destination, and resume mode
-            // can work without explicit paths (extracted from checkpoint).
-            if (has_data_path && (has_output_path || data_path_is_project)) {
-                if (data_path_is_project) {
-                    if (!lfs::core::project::isPublishedLichtPath(data_path_value)) {
-                        return std::unexpected(
-                            lfs::core::project::unpublishedLichtUserMessage(data_path_value));
-                    }
-                    params.dataset_project = data_path_value;
-                } else {
-                    params.dataset.data_path = absolute_input_path(::args::get(data_path));
+            // Exceptions: a .licht carries its own destination, a SLAM capture
+            // opens directly in Camera Tracking (or exports to -o when given),
+            // and resume mode can work without explicit paths (extracted from checkpoint).
+            if (resolved_slam_capture) {
+                params.slam_capture_path = *resolved_slam_capture;
+                if (slam_calibration) {
+                    const auto calib_path = resolve_slam_calibration_arg();
+                    if (!calib_path)
+                        return std::unexpected(std::string(calib_path.error().user_message()));
+                    params.slam_calibration = *calib_path;
                 }
-
                 if (has_output_path) {
                     params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
                     if (create_output_directory && !validate_only) {
-                        // Create output directory
                         std::error_code ec;
                         lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
                         if (ec) {
@@ -1489,6 +1810,16 @@ namespace {
                                 lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
                         }
                     }
+                }
+            } else if (has_data_path && (has_output_path || data_path_is_project)) {
+                if (data_path_is_project) {
+                    if (!lfs::core::project::isPublishedLichtPath(data_path_value)) {
+                        return std::unexpected(
+                            lfs::core::project::unpublishedLichtUserMessage(data_path_value));
+                    }
+                    params.dataset_project = data_path_value;
+                } else {
+                    params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
             } else if (has_data_path != has_output_path && !has_resume) {
                 // Only require both if not in resume mode
@@ -1500,19 +1831,12 @@ namespace {
                 if (has_data_path) {
                     params.dataset.data_path = absolute_input_path(::args::get(data_path));
                 }
-                if (has_output_path) {
-                    params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
-
-                    if (create_output_directory && !validate_only) {
-                        // Create output directory if provided
-                        std::error_code ec;
-                        lfs::core::native_fs::create_directories(params.dataset.output_path, ec);
-                        if (ec) {
-                            return std::unexpected(std::format(
-                                "Failed to create output directory '{}': {}",
-                                lfs::core::path_to_utf8(params.dataset.output_path), ec.message()));
-                        }
-                    }
+            }
+            if (has_output_path) {
+                params.dataset.output_path = lfs::core::utf8_to_path(::args::get(output_path));
+                if (create_output_directory && !validate_only && !params.temporal_training) {
+                    if (auto error = ensure_training_output_directory(params.dataset.output_path))
+                        return std::unexpected(*error);
                 }
             }
 
@@ -1528,6 +1852,30 @@ namespace {
                 // strategy must be set immediately to ensure correct JSON loading
                 // in `read_optim_params_from_json()`
                 params.optimization.strategy = std::string(lfs::core::param::canonical_strategy_name(strat));
+            }
+
+            if (training_profile) {
+                const auto prof = ::args::get(training_profile);
+                if (!lfs::core::param::is_valid_training_profile_name(prof)) {
+                    return std::unexpected(std::format(
+                        "ERROR: Invalid training profile '{}'. Valid profiles are: sfm, lidar (aliases: default, standard, lidar-flat, tersus)",
+                        prof));
+                }
+            }
+
+            if (training_schedule) {
+                const auto schedule = ::args::get(training_schedule);
+                const auto canonical = lfs::core::param::canonical_training_schedule_name(schedule);
+                if (schedule.empty() || canonical.empty()) {
+                    return std::unexpected(std::format(
+                        "ERROR: Invalid training schedule '{}'. Valid schedules are: 'fast', 'linear' (aliases: auto, default, classic)",
+                        schedule));
+                }
+                if (canonical == lfs::core::param::kTrainingScheduleFast &&
+                    cli_option_present({"-i", "--iter", "--steps-scaler"})) {
+                    return std::unexpected("--schedule fast cannot be combined with --iter or --steps-scaler; "
+                                           "use --schedule linear or omit --schedule");
+                }
             }
 
             if (config_file) {
@@ -1547,6 +1895,12 @@ namespace {
                 int min_track = ::args::get(min_track_length);
                 if (min_track < 0) {
                     return std::unexpected("ERROR: --min-track-length must be 0 or greater");
+                }
+            }
+            if (dataloader_seed) {
+                int seed = ::args::get(dataloader_seed);
+                if (seed < 0) {
+                    return std::unexpected("ERROR: --seed must be 0 or greater");
                 }
             }
             if (!valid_mcp_port(per_launch_mcp_port)) {
@@ -1595,7 +1949,7 @@ namespace {
             if (bg_mode) {
                 parsed_bg_mode = parse_bg_mode(::args::get(bg_mode));
                 if (!parsed_bg_mode) {
-                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, or random");
+                    return std::unexpected("ERROR: --bg-mode must be one of solidcolor, modulation, image, random, or skysphere");
                 }
             }
 
@@ -1663,11 +2017,13 @@ namespace {
                                         max_width_val = max_width ? std::optional<int>(::args::get(max_width)) : std::optional<int>(3840),
                                         max_width_explicit = static_cast<bool>(max_width),
                                         min_track_length_val = cli_option_present({"--min-track-length"}) ? std::optional<int>(::args::get(min_track_length)) : std::optional<int>(),
+                                        dataloader_seed_val = cli_option_present({"--seed"}) ? std::optional<int>(::args::get(dataloader_seed)) : std::optional<int>(),
                                         no_cpu_cache_flag = static_cast<bool>(no_cpu_cache),
                                         use_16bit_flag = static_cast<bool>(use_16bit),
                                         sharpen_kernel_val = cli_option_present({"--sharpen-kernel"}) ? std::optional<lfs::core::SharpenKernel>(::args::get(sharpen_kernel)) : std::optional<lfs::core::SharpenKernel>(),
                                         sharpen_amount_val = cli_option_present({"--sharpen-amount"}) ? std::optional<float>(::args::get(sharpen_amount)) : std::optional<float>(),
                                         sharpen_radius_val = cli_option_present({"--sharpen-radius"}) ? std::optional<float>(::args::get(sharpen_radius)) : std::optional<float>(),
+                                        input_lut_val = cli_option_present({"--input-lut"}) ? std::optional<std::string>(input_lut_setting(::args::get(input_lut))) : std::optional<std::string>(),
                                         sharpen_threshold_val = cli_option_present({"--sharpen-threshold"}) ? std::optional<float>(::args::get(sharpen_threshold)) : std::optional<float>(),
                                         tcp_server_connection_port_val = tcp_server_connection_port ? std::optional<int>(::args::get(tcp_server_connection_port)) : std::optional<int>(),
                                         tcp_broadcast_connection_port_val = tcp_broadcast_connection_port ? std::optional<int>(::args::get(tcp_broadcast_connection_port)) : std::optional<int>(),
@@ -1710,15 +2066,30 @@ namespace {
                                         profile_stop_val = parsed_profile_stop,
                                         // Mask parameters
                                         mask_mode_val = cli_option_present({"--mask-mode"}) ? std::optional<lfs::core::param::MaskMode>(::args::get(mask_mode)) : std::optional<lfs::core::param::MaskMode>(),
+                                        camera_mask_given,
+                                        camera_masks_val = parsed_camera_masks,
                                         depth_loss_weight_val = cli_option_present({"--depth-loss-weight"}) ? std::optional<float>(::args::get(depth_loss_weight)) : std::optional<float>(),
                                         depth_loss_mode_val = cli_option_present({"--depth-loss-mode"}) ? std::optional<std::string>(::args::get(depth_loss_mode)) : std::optional<std::string>(),
+                                        surface_depth_flag = bool(surface_depth),
+                                        no_surface_depth_flag = bool(no_surface_depth),
+                                        lidar_depth_weight_val = cli_option_present({"--lidar-depth-weight"}) ? std::optional<float>(::args::get(lidar_depth_weight)) : std::optional<float>(),
+                                        lidar_depth_late_floor_val = cli_option_present({"--lidar-depth-late-floor"}) ? std::optional<float>(::args::get(lidar_depth_late_floor)) : std::optional<float>(),
                                         normal_loss_weight_val = cli_option_present({"--normal-loss-weight"}) ? std::optional<float>(::args::get(normal_loss_weight)) : std::optional<float>(),
+                                        normal_prior_depth_weight_val = cli_option_present({"--normal-prior-depth-weight"}) ? std::optional<float>(::args::get(normal_prior_depth_weight)) : std::optional<float>(),
                                         normal_consistency_weight_val = cli_option_present({"--normal-consistency-weight"}) ? std::optional<float>(::args::get(normal_consistency_weight)) : std::optional<float>(),
                                         normal_flatten_weight_val = cli_option_present({"--normal-flatten-weight"}) ? std::optional<float>(::args::get(normal_flatten_weight)) : std::optional<float>(),
                                         normal_start_fraction_val = cli_option_present({"--normal-start-fraction"}) ? std::optional<float>(::args::get(normal_start_fraction)) : std::optional<float>(),
                                         normal_end_fraction_val = cli_option_present({"--normal-end-fraction"}) ? std::optional<float>(::args::get(normal_end_fraction)) : std::optional<float>(),
                                         ppisp_holdout_appearance_val = cli_option_present({"--ppisp-holdout-appearance"}) ? std::optional<std::string>(::args::get(ppisp_holdout_appearance)) : std::optional<std::string>(),
                                         normal_loss_space_val = parsed_normal_loss_space,
+                                        training_profile_val = cli_option_present({"--profile", "--training-profile"}) ? std::optional<std::string>(::args::get(training_profile)) : std::optional<std::string>(),
+                                        training_schedule_val = cli_option_present({"--schedule", "--training-schedule"}) ? std::optional<std::string>(::args::get(training_schedule)) : std::optional<std::string>(),
+                                        flat_init_flag = bool(flat_init),
+                                        flat_init_ratio_val = cli_option_present({"--flat-init-ratio"}) ? std::optional<float>(::args::get(flat_init_ratio)) : std::optional<float>(),
+                                        flat_init_tangent_scale_val = cli_option_present({"--flat-init-tangent-scale"}) ? std::optional<float>(::args::get(flat_init_tangent_scale)) : std::optional<float>(),
+                                        max_flatness_ratio_val = cli_option_present({"--max-flatness-ratio"}) ? std::optional<float>(::args::get(max_flatness_ratio)) : std::optional<float>(),
+                                        max_elongation_ratio_val = cli_option_present({"--max-elongation-ratio"}) ? std::optional<float>(::args::get(max_elongation_ratio)) : std::optional<float>(),
+                                        use_lidar_priors_flag = bool(use_lidar_priors),
                                         // Python scripts
                                         python_scripts_val = cli_option_present({"--python-script"}) ? std::optional<std::vector<std::string>>(::args::get(python_scripts)) : std::optional<std::vector<std::string>>(),
                                         centralize_val = cli_option_present({"--centralize"}) ? std::optional<std::string>(::args::get(centralize)) : std::optional<std::string>(),
@@ -1759,6 +2130,9 @@ namespace {
                                         no_save_eval_images_flag = bool(no_save_eval_images),
                                         keep_all_checkpoints_flag = bool(keep_all_checkpoints),
                                         no_keep_all_checkpoints_flag = bool(no_keep_all_checkpoints),
+                                        session_colors_flag = bool(session_colors),
+                                        export_shell = bool(export_sky_shell),
+                                        no_export_shell = bool(no_export_sky_shell),
                                         bg_mode_val = parsed_bg_mode,
                                         bg_color_val = parsed_bg_color,
                                         bg_image_path_val = cli_option_present({"--bg-image-path"}) ? std::optional<std::string>(::args::get(bg_image_path)) : std::optional<std::string>(),
@@ -1783,6 +2157,20 @@ namespace {
                                         screen_share_penalty_val = cli_option_present({"--screen-share-penalty"})
                                                                        ? std::optional<float>(::args::get(screen_share_penalty))
                                                                        : std::optional<float>(),
+                                        vis_opacity_entropy_reg_val = cli_option_present({"--vis-opacity-entropy-reg"})
+                                                                          ? std::optional<float>(::args::get(vis_opacity_entropy_reg))
+                                                                          : std::optional<float>(),
+                                        sky_nullspace_reg_val = cli_option_present({"--sky-nullspace-reg"})
+                                                                    ? std::optional<float>(::args::get(sky_nullspace_reg))
+                                                                    : std::optional<float>(),
+                                        depth_coherence_reg_val = cli_option_present({"--depth-coherence-reg"})
+                                                                      ? std::optional<float>(::args::get(depth_coherence_reg))
+                                                                      : std::optional<float>(),
+                                        lidar_solid_field_flag = bool(lidar_solid_field),
+                                        no_lidar_solid_field_flag = bool(no_lidar_solid_field),
+                                        lidar_solid_opacity_val = cli_option_present({"--lidar-solid-opacity"})
+                                                                      ? std::optional<float>(::args::get(lidar_solid_opacity))
+                                                                      : std::optional<float>(),
                                         no_edge_map_flag = bool(no_edge_map),
                                         eval_steps_val = std::move(eval_steps_val),
                                         freeze_lr_scale_val = cli_option_present({"--freeze-lr-scale"}) ? std::optional<float>(::args::get(freeze_lr_scale)) : std::optional<float>(),
@@ -1821,6 +2209,22 @@ namespace {
                         target = true;
                 };
 
+                if (training_profile_val) {
+                    opt.apply_training_profile(*training_profile_val);
+                }
+
+                const auto schedule = training_schedule_val
+                                          ? lfs::core::param::canonical_training_schedule_name(*training_schedule_val)
+                                          : std::string_view{};
+                if (schedule == lfs::core::param::kTrainingScheduleLinear || iterations_val || steps_scaler_val) {
+                    // Also over a config file that an automatic run saved.
+                    if (opt.fast_schedule)
+                        opt.apply_classic_mrnf_schedule_defaults();
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
+                } else if (schedule == lfs::core::param::kTrainingScheduleFast) {
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleFast);
+                }
+
                 if (iterations_val && opt.steps_scaler > 0.f) {
                     opt.steps_scaler = static_cast<float>(*iterations_val) /
                                        static_cast<float>(opt.iterations);
@@ -1842,6 +2246,9 @@ namespace {
                                              morton_reorder_interval_val.has_value() ||
                                              color_variance_warmup_iters_val.has_value() ||
                                              (eval_steps_val && !eval_steps_val->empty());
+                // The other step flags keep the linear steps too.
+                if (!training_schedule_val && params.cli_step_values_set && !opt.fast_schedule)
+                    opt.training_schedule = std::string(lfs::core::param::kTrainingScheduleLinear);
                 note_opt("iterations", iterations_val.has_value());
                 setVal(resize_factor_val, ds.resize_factor);
                 note_ds("resize_factor", resize_factor_explicit);
@@ -1849,6 +2256,8 @@ namespace {
                 note_ds("max_width", max_width_explicit);
                 setVal(min_track_length_val, ds.min_track_length);
                 note_ds("min_track_length", min_track_length_val.has_value());
+                setVal(dataloader_seed_val, ds.dataloader_seed);
+                note_ds("dataloader_seed", dataloader_seed_val.has_value());
                 if (no_cpu_cache_flag)
                     ds.loading_params.use_cpu_memory = false;
                 setFlag(use_16bit_flag, ds.loading_params.use_16bit_color);
@@ -1856,6 +2265,7 @@ namespace {
                 setVal(sharpen_amount_val, ds.loading_params.sharpen.amount);
                 setVal(sharpen_radius_val, ds.loading_params.sharpen.radius);
                 setVal(sharpen_threshold_val, ds.loading_params.sharpen.threshold);
+                setVal(input_lut_val, ds.loading_params.input_lut);
                 if (sharpen_radius_val && ds.loading_params.sharpen.kernel != lfs::core::SharpenKernel::Usm)
                     LOG_WARN("--sharpen-radius only applies to the usm kernel; {} ignores it",
                              lfs::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
@@ -1964,6 +2374,11 @@ namespace {
                     opt.keep_all_checkpoints = true;
                 if (no_keep_all_checkpoints_flag)
                     opt.keep_all_checkpoints = false;
+                setFlag(session_colors_flag, opt.session_colors);
+                if (export_shell)
+                    opt.export_sky_shell = true;
+                if (no_export_shell)
+                    opt.export_sky_shell = false;
                 if (bg_mode_val) {
                     opt.bg_mode = *bg_mode_val;
                     opt.bg_modulation = *bg_mode_val == lfs::core::param::BackgroundMode::Modulation;
@@ -1986,6 +2401,13 @@ namespace {
                 setVal(densify_error_map_val, opt.densify_error_map);
                 setVal(max_screen_share_val, opt.max_screen_share);
                 setVal(screen_share_penalty_val, opt.screen_share_penalty);
+                setVal(vis_opacity_entropy_reg_val, opt.vis_opacity_entropy_reg);
+                setVal(sky_nullspace_reg_val, opt.sky_nullspace_reg);
+                setVal(depth_coherence_reg_val, opt.depth_coherence_reg);
+                setFlag(lidar_solid_field_flag, opt.lidar_solid_field);
+                if (no_lidar_solid_field_flag)
+                    opt.lidar_solid_field = false;
+                setVal(lidar_solid_opacity_val, opt.lidar_solid_opacity);
                 if (no_edge_map_flag)
                     opt.use_edge_map = false;
                 if (eval_steps_val && !eval_steps_val->empty()) {
@@ -1999,6 +2421,13 @@ namespace {
                 setFlag(invert_masks_flag, opt.invert_masks);
                 if (no_alpha_as_mask_flag)
                     opt.use_alpha_as_mask = false;
+                if (camera_mask_given) {
+                    ds.camera_masks = camera_masks_val;
+                    if (!ds.camera_masks.empty() && !mask_mode_val.has_value() &&
+                        opt.mask_mode == lfs::core::param::MaskMode::None) {
+                        opt.mask_mode = lfs::core::param::MaskMode::Ignore;
+                    }
+                }
                 setFlag(use_depth_loss_flag, opt.use_depth_loss);
                 setVal(depth_loss_weight_val, opt.depth_loss_weight);
                 if (depth_loss_mode_val) {
@@ -2006,10 +2435,16 @@ namespace {
                 }
                 if (no_depth_auto_generate_flag)
                     opt.depth_auto_generate = false;
+                setFlag(surface_depth_flag, opt.surface_consistent_depth);
+                if (no_surface_depth_flag)
+                    opt.surface_consistent_depth = false;
+                setVal(lidar_depth_weight_val, opt.lidar_depth_weight);
+                setVal(lidar_depth_late_floor_val, opt.lidar_depth_late_floor);
                 setFlag(use_normal_loss_flag, opt.use_normal_loss);
                 if (no_normal_auto_generate_flag)
                     opt.normal_auto_generate = false;
                 setVal(normal_loss_weight_val, opt.normal_loss_weight);
+                setVal(normal_prior_depth_weight_val, opt.normal_prior_depth_weight);
                 setVal(normal_consistency_weight_val, opt.normal_consistency_weight);
                 setVal(normal_flatten_weight_val, opt.normal_flatten_weight);
                 setVal(normal_start_fraction_val, opt.normal_start_fraction);
@@ -2019,6 +2454,12 @@ namespace {
                 }
                 if (normal_loss_space_val)
                     opt.normal_loss_space = *normal_loss_space_val;
+                setFlag(flat_init_flag, opt.flat_init);
+                setVal(flat_init_ratio_val, opt.flat_init_ratio);
+                setVal(flat_init_tangent_scale_val, opt.flat_init_tangent_scale);
+                setVal(max_flatness_ratio_val, opt.max_flatness_ratio);
+                setVal(max_elongation_ratio_val, opt.max_elongation_ratio);
+                setFlag(use_lidar_priors_flag, opt.use_lidar_priors);
                 // Also propagate to dataset config for loading
                 ds.invert_masks = opt.invert_masks;
                 ds.mask_threshold = opt.mask_threshold;
@@ -2037,6 +2478,7 @@ namespace {
                 note_ds("timelapse_every", timelapse_every_val.has_value());
                 note_ds("output_name", output_name_val.has_value());
                 note_ds("invert_masks", invert_masks_flag);
+                note_ds("camera_masks", camera_mask_given);
                 note_ds("centralize_dataset", centralize_val.has_value());
                 note_opt("max_cap", max_cap_val.has_value());
                 note_opt("thin_structure_weight", thin_structure_weight_val.has_value());
@@ -2095,6 +2537,8 @@ namespace {
                 note_opt("debug_python_port", debug_python_port_val.has_value());
                 note_opt("enable_save_eval_images", no_save_eval_images_flag);
                 note_opt("keep_all_checkpoints", keep_all_checkpoints_flag || no_keep_all_checkpoints_flag);
+                note_opt("session_colors", session_colors_flag);
+                note_opt("export_sky_shell", export_shell || no_export_shell);
                 note_opt("bg_mode", bg_mode_val.has_value());
                 note_opt("bg_modulation", bg_mode_val.has_value());
                 note_opt("bg_color", bg_color_val.has_value());
@@ -2116,12 +2560,31 @@ namespace {
                 note_opt("use_depth_loss", use_depth_loss_flag);
                 note_opt("depth_loss_weight", depth_loss_weight_val.has_value());
                 note_opt("depth_loss_mode", depth_loss_mode_val.has_value());
+                note_opt("depth_loss_mode_v2", depth_loss_mode_val.has_value());
+                note_opt("depth_auto_generate", no_depth_auto_generate_flag);
+                note_opt("surface_consistent_depth", surface_depth_flag || no_surface_depth_flag);
+                note_opt("lidar_depth_weight", lidar_depth_weight_val.has_value());
+                note_opt("lidar_depth_late_floor", lidar_depth_late_floor_val.has_value());
                 note_opt("use_normal_loss", use_normal_loss_flag);
+                note_opt("normal_auto_generate", no_normal_auto_generate_flag);
                 note_opt("normal_loss_weight", normal_loss_weight_val.has_value());
+                note_opt("normal_prior_depth_weight", normal_prior_depth_weight_val.has_value());
                 note_opt("normal_consistency_weight", normal_consistency_weight_val.has_value());
                 note_opt("normal_flatten_weight", normal_flatten_weight_val.has_value());
+                note_opt("normal_start_fraction", normal_start_fraction_val.has_value());
+                note_opt("normal_end_fraction", normal_end_fraction_val.has_value());
                 note_opt("ppisp_holdout_appearance", ppisp_holdout_appearance_val.has_value());
                 note_opt("normal_loss_space", normal_loss_space_val.has_value());
+                note_opt("training_profile", training_profile_val.has_value());
+                note_opt("training_schedule", training_schedule_val.has_value());
+                note_opt("flat_init", flat_init_flag);
+                note_opt("flat_init_ratio", flat_init_ratio_val.has_value());
+                note_opt("flat_init_tangent_scale", flat_init_tangent_scale_val.has_value());
+                note_opt("max_flatness_ratio", max_flatness_ratio_val.has_value());
+                note_opt("max_elongation_ratio", max_elongation_ratio_val.has_value());
+                note_opt("use_lidar_priors", use_lidar_priors_flag);
+                note_opt("lidar_solid_field", lidar_solid_field_flag || no_lidar_solid_field_flag);
+                note_opt("lidar_solid_opacity", lidar_solid_opacity_val.has_value());
 
                 if (!opt_keys.empty()) {
                     const auto serialized = opt.to_json();
@@ -2133,15 +2596,17 @@ namespace {
                         }
                         if (std::string_view(key) == "bg_image_path")
                             cli_opt[key] = lfs::core::path_to_utf8(opt.bg_image_path);
+                        else if (std::string_view(key) == "depth_loss_mode_v2")
+                            cli_opt[key] = "";
                     }
                     if (!cli_opt.empty()) {
                         lfs::core::param::merge_explicit_json_overlay(
                             params.overrides.optimization_json, cli_opt.dump());
                     }
                 }
-                const bool sharpen_given = sharpen_kernel_val || sharpen_amount_val || sharpen_radius_val ||
-                                           sharpen_threshold_val;
-                if (!ds_keys.empty() || sharpen_given) {
+                const bool loading_given = no_cpu_cache_flag || use_16bit_flag || sharpen_kernel_val || sharpen_amount_val ||
+                                           sharpen_radius_val || sharpen_threshold_val || input_lut_val;
+                if (!ds_keys.empty() || loading_given) {
                     const auto serialized = ds.to_json();
                     nlohmann::json cli_ds;
                     for (const char* key : ds_keys) {
@@ -2149,6 +2614,8 @@ namespace {
                             cli_ds[key] = serialized[key];
                         else if (std::string_view(key) == "centralize_dataset")
                             cli_ds[key] = ds.centralize_dataset;
+                        else if (std::string_view(key) == "camera_masks")
+                            cli_ds[key] = nlohmann::json::array();
                     }
                     if (no_cpu_cache_flag)
                         cli_ds["loading_params"]["use_cpu_memory"] = false;
@@ -2163,6 +2630,8 @@ namespace {
                         cli_ds["loading_params"]["sharpen_radius"] = loading["sharpen_radius"];
                     if (sharpen_threshold_val)
                         cli_ds["loading_params"]["sharpen_threshold"] = loading["sharpen_threshold"];
+                    if (input_lut_val)
+                        cli_ds["loading_params"]["input_lut"] = loading["input_lut"];
                     if (!cli_ds.empty()) {
                         lfs::core::param::merge_explicit_json_overlay(
                             params.overrides.dataset_json, cli_ds.dump());
@@ -2174,17 +2643,6 @@ namespace {
 
         } catch (const std::exception& e) {
             return std::unexpected(std::format("Unexpected error during argument parsing: {}", e.what()));
-        }
-    }
-
-    void apply_ppisp_defaults(lfs::core::param::TrainingParameters& params) {
-        auto& opt = params.optimization;
-        if (!opt.ppisp_use_controller)
-            return;
-
-        if (opt.ppisp_controller_activation_step < 0) {
-            opt.ppisp_controller_activation_step =
-                opt.resolved_ppisp_controller_activation_step(opt.resolved_total_iterations());
         }
     }
 
@@ -2228,13 +2686,35 @@ lfs::io::args::parse_args_and_params(int argc, const char* const argv[], const b
     auto args = convert_args(argc, argv);
 
     if (args.size() >= 2 && !args[1].starts_with('-') &&
-        args[1] != "convert" && args[1] != "mesh2splat" &&
+        args[1] != "convert" && args[1] != "voxelize" && args[1] != "eval" &&
+        args[1] != "batch-train" && args[1] != "mesh2splat" &&
         args[1] != "mesh-to-splat" && args[1] != "preprocess" && args[1] != "mask-video" &&
         args[1] != "compare" && args[1] != "plugin") {
         const std::filesystem::path p = lfs::core::utf8_to_path(args[1]);
         std::error_code ec;
         if (lfs::core::native_fs::exists(p, ec))
             args.insert(args.begin() + 1, "-v");
+    }
+
+    // Allow multiple space-separated paths after -v/--view (e.g. -v a.ply b.ply)
+    // by expanding consecutive non-flag tokens into repeated -v entries.
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        const bool is_view_separate = (arg == "-v" || arg == "--view");
+        const bool is_view_joined =
+            arg.starts_with("--view=") ||
+            (arg.size() > 2 && arg[0] == '-' && arg[1] == 'v');
+        if (!is_view_separate && !is_view_joined)
+            continue;
+        if (is_view_separate) {
+            if (i + 1 >= args.size() || args[i + 1].starts_with('-'))
+                continue;
+            ++i;
+        }
+        while (i + 1 < args.size() && !args[i + 1].starts_with('-')) {
+            args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), "-v");
+            i += 2;
+        }
     }
 
     auto parse_result = parse_arguments(args, *params, create_output_directory, validate_only);
@@ -2328,6 +2808,18 @@ lfs::io::args::parse_args_and_params(int argc, const char* const argv[], const b
     if (auto error = validate_cli_nonnegative("--normal-flatten-weight", "normal_flatten_weight",
                                               params->optimization.normal_flatten_weight))
         return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--vis-opacity-entropy-reg", "vis_opacity_entropy_reg",
+                                              params->optimization.vis_opacity_entropy_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--sky-nullspace-reg", "sky_nullspace_reg",
+                                              params->optimization.sky_nullspace_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--depth-coherence-reg", "depth_coherence_reg",
+                                              params->optimization.depth_coherence_reg))
+        return std::unexpected("ERROR: " + *error);
+    if (auto error = validate_cli_nonnegative("--lidar-solid-opacity", "lidar_solid_opacity",
+                                              params->optimization.lidar_solid_opacity))
+        return std::unexpected("ERROR: " + *error);
     if (flag_given("--max-screen-share") &&
         (!std::isfinite(params->optimization.max_screen_share) ||
          params->optimization.max_screen_share < 0.0f || params->optimization.max_screen_share > 1.0f))
@@ -2352,10 +2844,23 @@ lfs::io::args::parse_args_and_params(int argc, const char* const argv[], const b
         return std::unexpected("--eval-mask-report needs --eval-mask");
     if (params->optimization.eval_all && flag_given("--test-every"))
         return std::unexpected("--test-every selects held-out images; --eval-all trains on every image and evaluates all of them");
-    apply_ppisp_defaults(*params);
+    if (params->temporal_training)
+        params->apply_temporal_defaults();
 
+    if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(*params, flag_given("--mask-mode"));
+        !cm_error.empty())
+        return std::unexpected("ERROR: " + cm_error);
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
+    const auto& input_lut = params->dataset.loading_params.input_lut;
+    if (flag_given("--input-lut") && input_lut.empty())
+        return std::unexpected("ERROR: --input-lut requires builtin:<id> or the path of a .cube file");
+    if (const auto problem = lfs::core::param::check_input_lut(input_lut))
+        return std::unexpected("ERROR: --input-lut: " + *problem);
+    if (params->temporal_training && create_output_directory && !validate_only) {
+        if (auto error = ensure_training_output_directory(params->dataset.output_path))
+            return std::unexpected(*error);
+    }
 
     return params;
 }
@@ -2373,16 +2878,18 @@ namespace {
         "\n"
         "SUPPORTED FORMATS:\n"
         "  Input:  .ply, .sog, .ssog, lod-meta.json, .spz, .glb (SPZ glTF), .usd, .usda, .usdc, .usdz, .rad, .resume (checkpoint),\n"
-        "          .licht (visible splat nodes of a project with their transforms and enabled crops)\n"
-        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad\n"
+        "          .licht (visible splat nodes of a project with their transforms and enabled crops), .trigsbin, .asog\n"
+        "  Output: .ply, .sog, .ssog, .spz, .glb, .usd, .usda, .usdc, .html, .rad, .licht, .trigsbin, .asog\n"
         "  SPZ:    --spz-version 4 (default, zstd) or 3 (legacy gzip)\n"
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "  Scripts:  --capabilities prints stable feature identifiers, one per line\n"
         "\n";
 
+    constexpr std::string_view CONVERT_OUTPUT_FORMATS = "ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad, licht, trigsbin, asog";
+
     // Identifiers for scripts and plugins. Never reword one; add a new identifier
     // when the behavior it names changes.
-    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\n";
+    constexpr const char* CONVERT_CAPABILITIES = "visible-project-splats-v1\ntemporal-training-v1\ntemporal-ply-sequence-v1\ntrigsbin-v1\n";
 
     constexpr const char* MESH2SPLAT_HELP_HEADER = "LichtFeld Studio - Convert mesh files to Gaussian splats\n";
     constexpr const char* MESH2SPLAT_HELP_FOOTER =
@@ -2400,7 +2907,7 @@ namespace {
         "  Metadata: --no-provenance strips identifying metadata; a minimal build stamp is always embedded\n"
         "\n";
 
-    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with MoGe-2\n";
+    constexpr const char* PREPROCESS_HELP_HEADER = "LichtFeld Studio - Generate dataset depth and normal maps with DA3\n";
     constexpr const char* PREPROCESS_HELP_FOOTER =
         "\n"
         "EXAMPLES:\n"
@@ -2410,17 +2917,15 @@ namespace {
         "  LichtFeld-Studio preprocess --download-only\n"
         "\n"
         "OUTPUTS:\n"
-        "  depth/<relative-image>.png   8-bit grayscale depth map\n"
-        "  normals/<relative-image>.png RGB normal map encoded from [-1,1] to [0,255]\n"
+        "  depth/<relative-image>.png   16-bit grayscale depth map\n"
+        "  normals/<relative-image>.png RGB normal map encoded from [-1,1] to [0,65535]\n"
         "  Existing outputs are skipped by default for resumable runs.\n"
         "  Use --overwrite to recreate existing outputs.\n"
-        "  PNG compression defaults to level 1; use 0 for fastest/largest files.\n"
+        "  PNG compression defaults to level 6; use 0 for fastest/largest files.\n"
         "  The auto-downloaded default model is SHA-256 verified before use.\n"
         "\n"
         "INFERENCE:\n"
-        "  Native in-tree MoGe-2 (CUDA). If only the ONNX is present, preprocess converts\n"
-        "  it once with tools/nn_export/export_onnx_weights.py (fp16) into a sibling .lfw.\n"
-        "  If conversion is not possible, it prints the command to run by hand.\n"
+        "  Native in-tree DA3METRIC-LARGE (GPU) using verified .lfw weights.\n"
         "  --inference-backend accepts native (default; auto is an alias).\n"
         "\n";
 
@@ -2429,12 +2934,16 @@ namespace {
         namespace param = lfs::core::param;
 
         ::args::ArgumentParser parser(CONVERT_HELP_HEADER, CONVERT_HELP_FOOTER);
+        ::args::ValueFlag<double> sequence_fps(parser, "fps", "Sample a temporal model into a new directory of numbered static PLYs at 1-240 FPS", {"sequence-fps"});
+        ::args::ValueFlag<double> output_fps(parser, "fps", "Frame rate of an animated delivery file", {"output-fps"});
+        ::args::ValueFlag<double> motion_tolerance(parser, "units", "Maximum sampled position error for temporal motion conversion", {"motion-tolerance"});
+        ::args::ValueFlag<double> opacity_tolerance(parser, "alpha", "Maximum alpha error from changing the temporal opacity cutoff for ASOG or PLY", {"opacity-tolerance"});
         ::args::HelpFlag help(parser, "help", "Display help menu", {'h', "help"});
         ::args::Positional<std::string> input(parser, "input", "Input file or directory");
         ::args::Positional<std::string> output(parser, "output", "Output file (optional)");
         ::args::ValueFlag<std::string> output_flag(parser, "path", "Output file or SSOG directory", {'o', "output"});
         ::args::ValueFlag<int> sh_degree(parser, "degree", "SH degree [0-3], -1 to keep original (default: -1)", {"sh-degree"});
-        ::args::ValueFlag<std::string> format(parser, "format", "Output format: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad", {'f', "format"});
+        ::args::ValueFlag<std::string> format(parser, "format", std::format("Output format: {}", CONVERT_OUTPUT_FORMATS), {'f', "format"});
         ::args::ValueFlag<int> spz_version(parser, "version", "SPZ container version: 3 (legacy gzip) or 4 (zstd, default)", {"spz-version"});
         ::args::Flag no_provenance(parser, "no-provenance", "Strip identifying metadata (export id, timestamps, training info) from outputs; a minimal build stamp is always embedded", {"no-provenance"});
         SogFlags sog_flags(parser);
@@ -2472,6 +2981,13 @@ namespace {
         if (!log_level.apply(log_level_error))
             return std::unexpected(log_level_error);
 
+        const auto convert_format = [](const std::string& value) {
+            if (value == "trigsbin" || value == ".trigsbin")
+                return std::optional{param::OutputFormat::TRIGSBIN};
+            if (value == "asog" || value == ".asog")
+                return std::optional{param::OutputFormat::ASOG};
+            return (value == "licht" || value == ".licht") ? std::optional{param::OutputFormat::LICHT} : parseFormat(value);
+        };
         param::ConvertParameters params;
         params.input_path = lfs::core::utf8_to_path(::args::get(input));
         params.sh_degree = sh_degree ? ::args::get(sh_degree) : -1;
@@ -2501,20 +3017,34 @@ namespace {
         params.overwrite = overwrite;
 
         if (format) {
-            if (const auto fmt = parseFormat(::args::get(format))) {
+            if (const auto fmt = convert_format(::args::get(format))) {
                 params.format = *fmt;
             } else {
-                return std::unexpected(std::format("Invalid format '{}'. Use: ply, sog, ssog, spz, glb, html, usd, usda, usdc, rad", ::args::get(format)));
+                return std::unexpected(std::format("Invalid format '{}'. Use: {}", ::args::get(format), CONVERT_OUTPUT_FORMATS));
             }
-        } else if (!params.output_path.empty()) {
-            if (const auto fmt = parseFormat(lfs::core::path_to_utf8(params.output_path.extension()))) {
+        } else if (!sequence_fps && !params.output_path.empty()) {
+            if (const auto fmt = convert_format(lfs::core::path_to_utf8(params.output_path.extension()))) {
                 params.format = *fmt;
             } else {
                 return std::unexpected(std::format("Unknown extension '{}'. Use --format", lfs::core::path_to_utf8(params.output_path.extension())));
             }
         }
 
-        if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
+        if (output_fps) {
+            params.output_fps = ::args::get(output_fps);
+            if ((params.format != param::OutputFormat::TRIGSBIN && params.format != param::OutputFormat::ASOG) ||
+                sequence_fps || !(*params.output_fps > 0) || !std::isfinite(*params.output_fps))
+                return std::unexpected("--output-fps requires animated output and a positive finite frame rate");
+        }
+        if (motion_tolerance)
+            params.motion_tolerance = ::args::get(motion_tolerance);
+        if (opacity_tolerance)
+            params.opacity_tolerance = ::args::get(opacity_tolerance);
+        if (sequence_fps) {
+            params.sequence_fps = ::args::get(sequence_fps);
+            if (!params.valid_sequence_output())
+                return std::unexpected("--sequence-fps requires 1-240 FPS, PLY output and an explicit new output directory");
+        } else if (auto suffix = validateOutputFormatSuffix(params.output_path, params.format)) {
             return std::unexpected(*suffix);
         }
 
@@ -2606,7 +3136,7 @@ Evaluation options:
                 return arg == flag || (arg.starts_with(flag) && arg.size() > flag.size() && arg[flag.size()] == '=');
             });
         };
-        for (const std::string_view flag : {"-i", "--iter", "--eval-steps", "--resume", "--init", "--train", "-v",
+        for (const std::string_view flag : {"-i", "--iter", "--eval-steps", "--resume", "--init", "--train", "--start", "-v",
                                             "--view", "--export", "--save-project-at-iter", "--render-camera-path"}) {
             if (given(flag)) {
                 error = std::format(
@@ -2995,7 +3525,7 @@ Evaluation options:
                                                                            {"normals", param::PreprocessOutputMode::Normals},
                                                                            {"both", param::PreprocessOutputMode::Both}});
         ::args::ValueFlag<std::string> images(parser, "folder", "Images subfolder (default: images)", {"images"});
-        ::args::ValueFlag<std::string> model(parser, "path", "Local ONNX model path; skips default cache download", {"model"});
+        ::args::ValueFlag<std::string> model(parser, "path", "Local .lfw model path; skips default cache download", {"model"});
         ::args::MapFlag<std::string, param::InferenceBackend> backend(
             parser, "backend",
             "Inference backend: native (default; auto is an alias)",
@@ -3004,7 +3534,7 @@ Evaluation options:
                 {"auto", param::InferenceBackend::Native},
                 {"native", param::InferenceBackend::Native}});
         ::args::ValueFlag<int> max_side(parser, "pixels", "Inference longest side, rounded to /14 (default: 518; 0 disables resize)", {"max-side"});
-        ::args::ValueFlag<std::int64_t> num_tokens(parser, "tokens", "MoGe dynamic-token input when present (default: 1800)", {"num-tokens"});
+        ::args::ValueFlag<std::int64_t> num_tokens(parser, "tokens", "DA3 dynamic-token input when present (default: 972)", {"num-tokens"});
         ::args::ValueFlag<int> threads(parser, "count", "Host worker threads for image load/encode (default: all available cores)", {"threads"});
         ::args::ValueFlag<int> png_compression(parser, "level", "PNG compression level 0-9 (default: 6; 0 is fastest/largest)", {"png-compression"});
         ::args::ValueFlag<int> bit_depth(parser, "bits", "Output PNG bit depth, 8 or 16 (default: 16; 8-bit depth priors quantize visibly)", {"bit-depth"});
@@ -3425,20 +3955,23 @@ lfs::io::args::parse_args(const int argc, const char* const argv[]) {
         }
 
         if (arg1 == "voxelize") {
-            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair.",
-                                          "Scene-unit distances, squared scene-unit areas. Connected filtering, fill/carve and surfaces are deferred.");
+            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem).",
+                                          "Scene-unit distances, squared scene-unit areas. Use --auto for roughly 360 blocks across a schematic.");
             parser.Prog(std::string(argv[0]) + " voxelize");
             ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
             ::args::Positional<std::string> input(parser, "input", "Gaussian splat file or SOG/SSOG folder");
-            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json");
-            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json", {'o', "output"});
+            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json or .schem");
+            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json or .schem", {'o', "output"});
             VoxelizeMode mode;
-            ::args::ValueFlag<float> size(parser, "size", "Cell edge (default 0.05)", {"voxel-size"}, mode.settings.voxel_size);
+            ::args::ValueFlag<std::string> crop(parser, "bounds", "Schematic bounds in source axes xmin,ymin,zmin,xmax,ymax,zmax", {"crop"});
+            ::args::Flag white(parser, "white", "Discard weak, unsupported bright haze while retaining solid white surfaces", {"reject-white"});
+            ::args::Flag largest(parser, "largest", "Keep only the largest connected surface", {"largest-component"});
+            ::args::ValueFlag<float> size(parser, "size", "Cell edge (0.05 for collision, 0.25 for schematic)", {"voxel-size"}, mode.settings.voxel_size);
             ::args::ValueFlag<float> opacity(parser, "opacity", "Accumulated opacity threshold [0,1)", {"voxel-opacity"}, mode.settings.opacity);
-            ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area; 0 automatic", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
+            ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area (0 disables the explicit limit)", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
             ::args::ValueFlag<std::string> filter(parser, "filter", "cleanup (default) or none", {"filter"});
             ::args::Flag automatic(parser, "auto", "Scale-relative automatic resolution", {"auto"});
-            ::args::Flag overwrite(parser, "overwrite", "Replace BOTH output files", {'y', "overwrite"});
+            ::args::Flag overwrite(parser, "overwrite", "Replace output file(s)", {'y', "overwrite"});
             LogLevelFlag log_level(parser);
             try {
                 parser.ParseArgs(std::vector<std::string>(argv + 2, argv + argc));
@@ -3450,13 +3983,33 @@ lfs::io::args::parse_args(const int argc, const char* const argv[]) {
                 mode.output_path = absolute_input_path(out ? ::args::get(out) : ::args::get(output));
                 if (!core::native_fs::exists(mode.input_path))
                     return std::unexpected("Input not found: " + core::path_to_utf8(mode.input_path));
-                if (!core::path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
-                    return std::unexpected("Output must end in .voxel.json");
+                const bool schematic = lfs::core::has_extension(mode.output_path, ".schem");
+                if ((white || largest || crop) && !schematic)
+                    return std::unexpected("Surface options require .schem output");
+                mode.surface.reject_white = white;
+                mode.surface.largest_component = largest;
+                auto parse_box = [](const std::string& value, glm::vec3& low, glm::vec3& high) {
+                    const char* p = value.data();
+                    const auto end = p + value.size();
+                    for (int a = 0; a < 6; ++a) {
+                        auto& v = a < 3 ? low[a] : high[a - 3];
+                        auto [next, ec] = std::from_chars(p, end, v);
+                        if (ec != std::errc{} || !std::isfinite(v) || (a == 5 ? next != end : next == end || *next != ','))
+                            return false;
+                        if (a < 5)
+                            p = next + 1;
+                    }
+                    return glm::all(glm::lessThan(low, high));
+                };
+                if (crop && !parse_box(::args::get(crop), mode.surface.low, mode.surface.high))
+                    return std::unexpected("Bounds require six comma-separated coordinates with minimum below maximum");
+                if (!schematic && !core::path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
+                    return std::unexpected("Output must end in .voxel.json or .schem");
                 if (filter && ::args::get(filter) != "cleanup" && ::args::get(filter) != "none")
-                    return std::unexpected("--filter supports cleanup or none; connected filtering is deferred");
+                    return std::unexpected("--filter supports cleanup or none");
                 mode.settings.cleanup = !filter || ::args::get(filter) == "cleanup";
                 mode.settings.auto_resolution = automatic;
-                mode.settings.voxel_size = ::args::get(size);
+                mode.settings.voxel_size = schematic && !size ? .25f : ::args::get(size);
                 mode.settings.opacity = ::args::get(opacity);
                 mode.settings.max_gaussian_area = ::args::get(area);
                 mode.settings.validate();

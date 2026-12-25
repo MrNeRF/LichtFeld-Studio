@@ -416,4 +416,252 @@ namespace {
                                  return info.param == lfs::core::GpuBackend::CUDA ? "CUDA" : info.param == lfs::core::GpuBackend::Vulkan ? "Vulkan"
                                                                                                                                          : "Metal";
                              });
+
+    // The skybox composite runs on CUDA only.
+    class ExportEnvCompositeSkyboxTest : public lfs::test::CudaBackendTest {};
+
+    TEST_F(ExportEnvCompositeSkyboxTest, SkyboxBandMatchesCpuReferenceForPerspectiveOrthoAndBanded) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 9;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.45f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.55f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.30f * inv_c1;
+        sky.coeffs[4] = 0.35f * inv_c1;
+        sky.coeffs[5] = 0.40f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const auto rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::GPU);
+        const auto alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::GPU);
+
+        for (const bool ortho : {false, true}) {
+            auto params = makeParams(false);
+            params.orthographic = ortho;
+            params.center_y = static_cast<float>(HEIGHT) * 0.25f; // Off-center top-origin cy
+
+            Tensor full_u8;
+            ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, full_u8));
+            const auto full_cpu = full_u8.cpu();
+            const auto* gpu_px = full_cpu.ptr<uint8_t>();
+
+            // Banded composite must match full-image composite bit-identically.
+            std::vector<uint8_t> banded_out(static_cast<size_t>(HEIGHT) * WIDTH * 3u);
+            for (int y0 = 0; y0 < HEIGHT; y0 += 13) {
+                const int bh = std::min(13, HEIGHT - y0);
+                params.y_offset = y0;
+                Tensor band_u8;
+                ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(
+                    sky, params, rgb_gpu.slice(1, y0, y0 + bh).contiguous(),
+                    alpha_gpu.slice(0, y0, y0 + bh).contiguous(), band_u8));
+                const auto band_cpu = band_u8.cpu();
+                std::memcpy(banded_out.data() + static_cast<size_t>(y0) * WIDTH * 3u,
+                            band_cpu.ptr<uint8_t>(), static_cast<size_t>(bh) * WIDTH * 3u);
+            }
+            EXPECT_EQ(std::memcmp(gpu_px, banded_out.data(), banded_out.size()), 0);
+
+            // Compare against CPU math reference.
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+            int max_diff = 0;
+            for (int y = 0; y < HEIGHT; ++y) {
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), static_cast<float>(y),
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], ortho);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 blended = envmath::mix(bg, fg, alpha_host[idx]);
+                    const uint8_t ref[3] = {quantizeU8(blended.x), quantizeU8(blended.y), quantizeU8(blended.z)};
+                    for (int c = 0; c < 3; ++c)
+                        max_diff = std::max(max_diff, std::abs(static_cast<int>(gpu_px[idx * 3u + c]) -
+                                                               static_cast<int>(ref[c])));
+                }
+            }
+            EXPECT_LE(max_diff, 1) << "ortho=" << ortho;
+        }
+    }
+
+    TEST_F(ExportEnvCompositeSkyboxTest, SkyboxOverRgbaFloatMatchesCpuReferenceForHwcChwAndFlipY) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 11;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        constexpr float inv_c1 = 1.0f / 0.4886025119029199f;
+        sky.coeffs[0] = (0.40f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.50f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.65f - 0.5f) * inv_c0;
+        sky.coeffs[3] = 0.25f * inv_c1;
+        sky.coeffs[4] = 0.30f * inv_c1;
+        sky.coeffs[5] = 0.35f * inv_c1;
+
+        const auto rgb_host = makeRgbChw();
+        const auto alpha_host = makeAlpha();
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+
+        std::vector<float> rgba_hwc(plane * 4u);
+        std::vector<float> rgba_chw(plane * 4u);
+        for (size_t i = 0; i < plane; ++i) {
+            const float r = rgb_host[i];
+            const float g = rgb_host[plane + i];
+            const float b = rgb_host[2u * plane + i];
+            const float a = alpha_host[i];
+            rgba_hwc[i * 4u + 0u] = r;
+            rgba_hwc[i * 4u + 1u] = g;
+            rgba_hwc[i * 4u + 2u] = b;
+            rgba_hwc[i * 4u + 3u] = a;
+            rgba_chw[0u * plane + i] = r;
+            rgba_chw[1u * plane + i] = g;
+            rgba_chw[2u * plane + i] = b;
+            rgba_chw[3u * plane + i] = a;
+        }
+
+        const Tensor hwc_gpu = Tensor::from_vector(rgba_hwc, {HEIGHT, WIDTH, 4}, lfs::core::Device::GPU);
+        const Tensor chw_gpu = Tensor::from_vector(rgba_chw, {4, HEIGHT, WIDTH}, lfs::core::Device::GPU);
+
+        auto params = makeParams(false);
+        params.focal_x *= 1.1f;
+        params.center_x = static_cast<float>(WIDTH) * 0.42f;
+        params.center_y = static_cast<float>(HEIGHT) * 0.31f;
+
+        for (const bool flip_y : {false, true}) {
+            auto out_hwc_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, hwc_gpu, flip_y);
+            ASSERT_TRUE(out_hwc_res.has_value()) << out_hwc_res.error();
+            auto out_chw_res = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, chw_gpu, flip_y);
+            ASSERT_TRUE(out_chw_res.has_value()) << out_chw_res.error();
+
+            const auto hwc_cpu = out_hwc_res->cpu();
+            const auto chw_cpu = out_chw_res->cpu();
+            ASSERT_EQ(hwc_cpu.shape(), lfs::core::TensorShape({HEIGHT, WIDTH, 3}));
+            ASSERT_EQ(chw_cpu.shape(), lfs::core::TensorShape({3, HEIGHT, WIDTH}));
+            const float* hp = hwc_cpu.ptr<float>();
+            const float* cp = chw_cpu.ptr<float>();
+
+            const float exposure_factor = std::exp2(params.exposure);
+            const float rot_rad = glm::radians(params.rotation_degrees);
+            for (int y = 0; y < HEIGHT; ++y) {
+                const float sample_y = flip_y ? static_cast<float>(HEIGHT - 1 - y) : static_cast<float>(y);
+                for (int x = 0; x < WIDTH; ++x) {
+                    auto dir = envmath::environmentWorldDirection(
+                        static_cast<float>(x), sample_y,
+                        static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                        false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                        &params.camera_rotation[0][0], false);
+                    dir = envmath::rotateAroundY(dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                    const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                    const envmath::Vec3 bg{
+                        std::max(sky_rgb[0] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[1] * exposure_factor, 0.0f),
+                        std::max(sky_rgb[2] * exposure_factor, 0.0f)};
+                    const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                    const envmath::Vec3 fg{rgb_host[idx], rgb_host[plane + idx], rgb_host[2u * plane + idx]};
+                    const envmath::Vec3 ref = envmath::mix(bg, fg, alpha_host[idx]);
+                    EXPECT_NEAR(hp[idx * 3u + 0u], ref.x, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 1u], ref.y, 1e-5f);
+                    EXPECT_NEAR(hp[idx * 3u + 2u], ref.z, 1e-5f);
+                    EXPECT_NEAR(cp[0u * plane + idx], ref.x, 1e-5f);
+                    EXPECT_NEAR(cp[1u * plane + idx], ref.y, 1e-5f);
+                    EXPECT_NEAR(cp[2u * plane + idx], ref.z, 1e-5f);
+                }
+            }
+        }
+    }
+
+    TEST_F(ExportEnvCompositeSkyboxTest, SkyboxBandAndRgbaFloatIncludeHighResResidualMap) {
+        lfs::core::SkyboxSHSnapshot sky{};
+        sky.degree = 1;
+        sky.revision = 42;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        sky.coeffs[0] = (0.35f - 0.5f) * inv_c0;
+        sky.coeffs[1] = (0.45f - 0.5f) * inv_c0;
+        sky.coeffs[2] = (0.55f - 0.5f) * inv_c0;
+        sky.res_width = 64;
+        sky.res_height = 32;
+        sky.res_el_min = -0.04f;
+        sky.res_e1 = {1.0f, 0.0f, 0.0f};
+        sky.res_e2 = {0.0f, 0.0f, 1.0f};
+        sky.res_u = {0.0f, 1.0f, 0.0f};
+        sky.res_rgb.resize(static_cast<size_t>(sky.res_width * sky.res_height * 3));
+        for (int y = 0; y < sky.res_height; ++y) {
+            for (int x = 0; x < sky.res_width; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * sky.res_width + x) * 3u;
+                sky.res_rgb[idx + 0] = 0.30f * std::sin(static_cast<float>(x) * 0.2f);
+                sky.res_rgb[idx + 1] = 0.25f * static_cast<float>(y) / static_cast<float>(sky.res_height - 1);
+                sky.res_rgb[idx + 2] = 0.20f * std::cos(static_cast<float>(x) * 0.15f);
+            }
+        }
+        ASSERT_TRUE(sky.has_residual());
+
+        const auto rgb_host = makeRgbChw();
+        const std::vector<float> alpha_host(static_cast<size_t>(HEIGHT) * WIDTH, 0.0f);
+        const size_t plane = static_cast<size_t>(HEIGHT) * WIDTH;
+        std::vector<float> rgba_hwc(plane * 4u, 0.0f);
+        const Tensor rgb_gpu = Tensor::from_vector(rgb_host, {3, HEIGHT, WIDTH}, lfs::core::Device::GPU);
+        const Tensor alpha_gpu = Tensor::from_vector(alpha_host, {HEIGHT, WIDTH}, lfs::core::Device::GPU);
+        const Tensor rgba_gpu = Tensor::from_vector(rgba_hwc, {HEIGHT, WIDTH, 4}, lfs::core::Device::GPU);
+
+        auto params = makeParams(false);
+        Tensor band_out;
+        ASSERT_TRUE(lfs::rendering::compositeSkyboxBand(sky, params, rgb_gpu, alpha_gpu, band_out).has_value());
+        auto float_out = lfs::rendering::compositeSkyboxOverRgbaFloat(sky, params, rgba_gpu, false);
+        ASSERT_TRUE(float_out.has_value()) << float_out.error();
+
+        const auto band_cpu = band_out.cpu();
+        const auto float_cpu = float_out->cpu();
+        const uint8_t* bp = band_cpu.ptr<uint8_t>();
+        const float* fp = float_cpu.ptr<float>();
+
+        const float exposure_factor = std::exp2(params.exposure);
+        const float rot_rad = glm::radians(params.rotation_degrees);
+        int max_u8_diff = 0;
+        float max_f_diff = 0.0f;
+        int residual_active_pixels = 0;
+        for (int y = 0; y < HEIGHT; ++y) {
+            for (int x = 0; x < WIDTH; ++x) {
+                auto dir = envmath::environmentWorldDirection(
+                    static_cast<float>(x), static_cast<float>(y),
+                    static_cast<float>(WIDTH), static_cast<float>(HEIGHT),
+                    false, params.focal_x, params.focal_y, params.center_x, params.center_y,
+                    &params.camera_rotation[0][0], false);
+                dir = envmath::rotateAroundY(dir, rot_rad);
+                const glm::vec3 data_dir = glm::normalize(
+                    params.skybox_world_to_data * glm::vec3(dir.x, dir.y, dir.z));
+                const auto sky_rgb = lfs::core::eval_skybox_sh_rgb(sky, data_dir.x, data_dir.y, data_dir.z);
+                float sh_only[3];
+                lfs::core::eval_skybox_sh_rgb_raw(sky.coeffs.data(), sky.degree, data_dir.x, data_dir.y, data_dir.z,
+                                                  sh_only);
+                if (std::abs(sky_rgb[0] - sh_only[0]) > 0.05f || std::abs(sky_rgb[1] - sh_only[1]) > 0.05f) {
+                    ++residual_active_pixels;
+                }
+                const size_t idx = static_cast<size_t>(y) * WIDTH + x;
+                for (int c = 0; c < 3; ++c) {
+                    const float ref_f = std::max(sky_rgb[c] * exposure_factor, 0.0f);
+                    max_f_diff = std::max(max_f_diff, std::abs(fp[idx * 3u + c] - ref_f));
+                    max_u8_diff = std::max(
+                        max_u8_diff, std::abs(static_cast<int>(bp[idx * 3u + c]) - static_cast<int>(quantizeU8(ref_f))));
+                }
+            }
+        }
+        EXPECT_GT(residual_active_pixels, 100);
+        EXPECT_LE(max_u8_diff, 1);
+        EXPECT_LT(max_f_diff, 1e-4f);
+        lfs::rendering::releaseEnvironmentMapCaches();
+    }
+
 } // namespace

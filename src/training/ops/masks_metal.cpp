@@ -11,6 +11,8 @@
 #include "mesh_mask_camera.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <format>
 
@@ -27,10 +29,35 @@ namespace lfs::training {
             float power, grad_scale, keep_min, segment_min;
         };
 
+        struct ErodeParams {
+            uint64_t mask, weight, temp, out;
+            uint32_t width, height, radius, mask_bytes, mode;
+            float segment_min;
+        };
+        static_assert(sizeof(ErodeParams) == 56);
+
+        struct ImageParams {
+            uint64_t image, base, corrected, out, partials;
+            uint32_t count, image_bytes, base_bytes, corrected_half;
+            float grad_scale;
+            uint32_t unused;
+        };
+        static_assert(sizeof(ImageParams) == 64);
+
+        struct TransmittanceParams {
+            uint64_t image, alpha, support, out;
+            uint32_t count, image_bytes, accumulate;
+            float weight;
+            std::array<float, 3> background;
+            uint32_t unused;
+        };
+        static_assert(sizeof(TransmittanceParams) == 64);
+
         struct ReduceParams {
             uint64_t partials, result, mask_sum;
             uint32_t count, masked;
             float channels, scale, divisor, offset;
+            float denominator = 0.f;
         };
 
         struct MeshCoverageParams {
@@ -157,6 +184,104 @@ namespace lfs::training {
             mk::launch_items("point_coverage", params, {&points, &mask}, points.shape()[0]);
             return mask;
         }
+
+        void zero_unweighted(Out values, In mask, const MaskPhotoMode mode) {
+            const Tensor none, mask_c = mask.contiguous();
+            Tensor unused;
+            const MaskParams params = params_for(none, mask_c, none, values, unused, static_cast<uint32_t>(mode));
+            if (params.count == 0)
+                return;
+            mk::launch_items("mask_zero_unweighted", params, {&mask_c, &values}, params.count);
+        }
+
+        // Bytes hold UInt8 or Bool; anything but them and floats is a caller error.
+        uint32_t byte_values(In tensor, const char* const what) {
+            const bool bytes = tensor.dtype() == core::DataType::UInt8 || tensor.dtype() == core::DataType::Bool;
+            LFS_ASSERT_MSG(bytes || tensor.dtype() == core::DataType::Float32,
+                           std::format("{} must be Float32, UInt8 or Bool (dtype={})", what, static_cast<int>(tensor.dtype())));
+            return bytes ? 1u : 0u;
+        }
+
+        void erode_ignore_halo(In weight, In mask, Out temp, Out out, const int radius, const MaskPhotoMode mode) {
+            LFS_ASSERT_MSG(mask.ndim() == 2, std::format("mask ops expect a 2D mask (shape={})", mask.shape().str()));
+            if (mask.numel() == 0 || radius <= 0)
+                return;
+            const Tensor mask_c = mask.contiguous(), weight_c = weight.contiguous();
+            const uint32_t pixels = mk::count32(mask.numel(), "mask pixel");
+            const ErodeParams params{.mask = mk::address(mask_c),
+                                     .weight = mk::address(weight_c),
+                                     .temp = mk::address(temp),
+                                     .out = mk::address(out),
+                                     .width = static_cast<uint32_t>(mask.shape()[1]),
+                                     .height = static_cast<uint32_t>(mask.shape()[0]),
+                                     .radius = static_cast<uint32_t>(radius),
+                                     .mask_bytes = byte_values(mask_c, "mask"),
+                                     .mode = static_cast<uint32_t>(mode),
+                                     .segment_min = kernels::kMaskSegmentMin};
+            mk::launch_items("mask_erode_halo_rows", params, {&mask_c, &temp}, pixels);
+            mk::launch_items("mask_erode_halo_columns", params, {&weight_c, &temp, &out}, pixels);
+        }
+
+        void censored_clipping_weight(In base_weight, In image, Out weight) {
+            const size_t pixels = image.shape()[1] * image.shape()[2];
+            if (pixels == 0)
+                return;
+            const Tensor image_c = image.contiguous();
+            const Tensor base_c = base_weight.is_valid() && base_weight.numel() > 0 ? base_weight.contiguous() : Tensor{};
+            const ImageParams params{.image = mk::address(image_c),
+                                     .base = mk::address(base_c),
+                                     .out = mk::address(weight),
+                                     .count = mk::count32(3 * pixels, "image value") / 3,
+                                     .image_bytes = byte_values(image_c, "image"),
+                                     .base_bytes = base_c.is_valid() ? byte_values(base_c, "base_weight") : 0u};
+            mk::launch_items("mask_censored_clipping_weight", params, {&image_c, &base_c, &weight}, pixels);
+        }
+
+        void censored_clipping_hinge(In corrected, In image, In base_weight, Out grad_corrected, Out reduction_temp,
+                                     Out loss, const float weight) {
+            const size_t pixels = corrected.shape()[1] * corrected.shape()[2];
+            if (pixels == 0 || weight <= 0.0f) {
+                loss.zero_();
+                return;
+            }
+            const uint32_t values = mk::count32(3 * pixels, "image value");
+            const Tensor corrected_c = corrected.contiguous(), image_c = image.contiguous();
+            const Tensor base_c = base_weight.is_valid() && base_weight.numel() > 0 ? base_weight.contiguous() : Tensor{};
+            const ImageParams params{.image = mk::address(image_c),
+                                     .base = mk::address(base_c),
+                                     .corrected = mk::address(corrected_c),
+                                     .out = mk::address(grad_corrected),
+                                     .partials = mk::address(reduction_temp),
+                                     .count = values / 3,
+                                     .image_bytes = byte_values(image_c, "image"),
+                                     .base_bytes = base_c.is_valid() ? byte_values(base_c, "base_weight") : 0u,
+                                     .corrected_half = corrected_c.dtype() == core::DataType::Float16 ? 1u : 0u,
+                                     .grad_scale = weight / static_cast<float>(values)};
+            const uint32_t groups = reduce_groups(params.count);
+            mk::launch("mask_censored_clipping_hinge", params,
+                       {&image_c, &base_c, &corrected_c, &grad_corrected, &reduction_temp}, groups);
+            finish(reduction_temp, groups, loss, weight, values);
+        }
+
+        void solid_color_transmittance_penalty(In image, In alpha, In support, Out grad_alpha,
+                                               const std::array<float, 3> background, const float weight,
+                                               const bool accumulate) {
+            if (alpha.numel() == 0 || !(weight > 0.0f) || !std::isfinite(weight))
+                return;
+            const Tensor image_c = image.contiguous(), alpha_c = alpha.contiguous();
+            const Tensor support_c = support.is_valid() && support.numel() > 0 ? support.contiguous() : Tensor{};
+            const TransmittanceParams params{.image = mk::address(image_c),
+                                             .alpha = mk::address(alpha_c),
+                                             .support = mk::address(support_c),
+                                             .out = mk::address(grad_alpha),
+                                             .count = mk::count32(3 * alpha.numel(), "image value") / 3,
+                                             .image_bytes = byte_values(image_c, "image"),
+                                             .accumulate = accumulate ? 1u : 0u,
+                                             .weight = weight,
+                                             .background = background};
+            mk::launch_items("mask_solid_color_transmittance", params, {&image_c, &alpha_c, &support_c, &grad_alpha},
+                             alpha.numel());
+        }
     } // namespace
 
     const lfs::gpu_ops::MaskOps& metal_masks_ops() {
@@ -166,6 +291,11 @@ namespace lfs::training {
             .opacity_penalty = opacity_penalty,
             .alpha_consistency = alpha_consistency,
             .mesh_coverage = mesh_coverage,
+            .zero_unweighted = zero_unweighted,
+            .erode_ignore_halo = erode_ignore_halo,
+            .censored_clipping_weight = censored_clipping_weight,
+            .censored_clipping_hinge = censored_clipping_hinge,
+            .solid_color_transmittance_penalty = solid_color_transmittance_penalty,
         };
         return ops;
     }

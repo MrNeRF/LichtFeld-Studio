@@ -370,6 +370,7 @@ namespace lfs::core {
 
         if (device_ == Device::GPU) {
             pin_operands({this, &dense_mask});
+            prepare_inputs_for_stream({this, &dense_mask}, stream());
             internal::backend_ops_for(*this).masked_fill(
                 internal::storage_ref(*this), internal::storage_ref(dense_mask),
                 internal::MaskProgram{

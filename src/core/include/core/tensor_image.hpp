@@ -3,6 +3,7 @@
 #pragma once
 #include "core/camera_types.h"
 #include "core/export.hpp"
+#include "core/mask_sampling.hpp"
 #include "core/tensor_fwd.hpp"
 
 namespace lfs::core {
@@ -22,12 +23,27 @@ namespace lfs::core {
 
     inline bool is_view(const UndistortParams& params) { return params.view; }
 
+    // True when undistorted depth priors for this camera remain in ray-distance units
+    // (split views or single-view undistorted non-pinhole lenses such as fisheye).
+    inline bool keeps_ray_distance(const UndistortParams& params) {
+        return params.view ||
+               (params.model_type != CameraModelType::PINHOLE &&
+                params.model_type != CameraModelType::ORTHO);
+    }
+
     namespace detail {
         LFS_CORE_API UndistortParams initialize_undistort_params(
             float fx, float fy, float cx, float cy,
             int width, int height,
             const Tensor& radial, const Tensor& tangential,
             CameraModelType model);
+
+        // Throws std::invalid_argument for a lens no undistortion pass can take.
+        LFS_CORE_API void validate_undistort_lens(const UndistortParams& params);
+        // Validates the lens too, then that `input` is an HW or CHW image of its source or destination grid.
+        // Returns the channel count, one to four.
+        LFS_CORE_API int validated_undistort_channels(const Tensor& input, const UndistortParams& params,
+                                                      bool input_is_source);
     } // namespace detail
 
     LFS_CORE_API UndistortParams compute_undistort_params(
@@ -75,7 +91,8 @@ namespace lfs::core {
     LFS_CORE_API Tensor distort_image_to_source(const Tensor& src, const UndistortParams& params,
                                                 Tensor& validity_mask, void* stream);
 
-    LFS_CORE_API Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, void* stream);
+    LFS_CORE_API Tensor undistort_mask_area(const Tensor& src, const UndistortParams& params, void* stream,
+                                            MaskSampling sampling = MaskSampling::Continuous);
 
     LFS_CORE_API Tensor undistort_depth_area(const Tensor& src, const UndistortParams& params, void* stream);
 
@@ -91,6 +108,9 @@ namespace lfs::core {
                                                       void* stream);
 
     LFS_CORE_API Tensor undistort_mask(const Tensor& src, const UndistortParams& params, void* stream);
+
+    // Resizes an HW label mask by the area each class covers. UInt8 or Float32 in, canonical Float32 out.
+    LFS_CORE_API Tensor resize_three_class_mask(const Tensor& mask, int height, int width, void* stream);
 
     namespace internal {
         LFS_CORE_API Tensor undistort_image_region_tensor(

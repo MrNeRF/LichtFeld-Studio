@@ -35,6 +35,15 @@ static T AlignUp(T val, T alignment) {
 
 static bool SupportsHostImageCopyDestinationLayout(VkPhysicalDevice physical_device,
                                                    VkImageLayout layout) {
+    VkFormatProperties3 format_properties3{};
+    format_properties3.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3;
+    VkFormatProperties2 format_properties2{};
+    format_properties2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+    format_properties2.pNext = &format_properties3;
+    vkGetPhysicalDeviceFormatProperties2(physical_device, VK_FORMAT_R8G8B8A8_UNORM, &format_properties2);
+    if ((format_properties3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT) == 0)
+        return false;
+
     VkPhysicalDeviceHostImageCopyPropertiesEXT host_copy_properties{};
     host_copy_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_PROPERTIES_EXT;
 
@@ -1019,9 +1028,10 @@ Rml::TextureHandle RenderInterface_VK::LoadTexture(Rml::Vector2i& texture_dimens
 }
 
 Rml::TextureHandle RenderInterface_VK::LoadAsyncPreviewTexture(Rml::Vector2i& texture_dimensions, const Rml::String& source) {
-    const auto request = lfs::vis::gui::parsePreviewTextureRequest(source);
+    auto request = lfs::vis::gui::parsePreviewTextureRequest(source);
     if (!request)
         return 0;
+    m_preview_textures.resolveCameraView(*request);
 
     static constexpr Rml::byte transparent_pixel[4] = {0, 0, 0, 0};
     const Rml::Vector2i placeholder_dimensions{1, 1};
@@ -1373,39 +1383,30 @@ void RenderInterface_VK::RenderTextureQuad(Rml::TextureHandle texture, const flo
     if (m_p_current_command_buffer == nullptr || texture == 0 || w <= 0.0f || h <= 0.0f)
         return;
 
-    if (!m_texture_quad_geometry ||
-        m_texture_quad_x != x || m_texture_quad_y != y ||
-        m_texture_quad_w != w || m_texture_quad_h != h) {
-        if (m_texture_quad_geometry) {
-            ReleaseGeometry(m_texture_quad_geometry);
-            m_texture_quad_geometry = {};
-        }
-
+    if (!m_texture_quad_geometry) {
         Rml::Vertex vertices[4];
-        vertices[0].position = {x, y};
+        vertices[0].position = {0.0f, 0.0f};
         vertices[0].tex_coord = {0.0f, 0.0f};
-        vertices[1].position = {x + w, y};
+        vertices[1].position = {1.0f, 0.0f};
         vertices[1].tex_coord = {1.0f, 0.0f};
-        vertices[2].position = {x + w, y + h};
+        vertices[2].position = {1.0f, 1.0f};
         vertices[2].tex_coord = {1.0f, 1.0f};
-        vertices[3].position = {x, y + h};
+        vertices[3].position = {0.0f, 1.0f};
         vertices[3].tex_coord = {0.0f, 1.0f};
         for (Rml::Vertex& vertex : vertices)
             vertex.colour = Rml::ColourbPremultiplied(255, 255, 255, 255);
 
         static constexpr int indices[6] = {0, 1, 2, 0, 2, 3};
         m_texture_quad_geometry = CompileGeometry({vertices, 4}, {indices, 6});
-        m_texture_quad_x = x;
-        m_texture_quad_y = y;
-        m_texture_quad_w = w;
-        m_texture_quad_h = h;
     }
 
     const shader_vertex_user_data_t user_data = m_user_data_for_vertex_shader;
     const Rml::Matrix4f rml_transform = m_rml_transform;
     const Rml::Matrix4f context_transform = m_context_transform;
     const Rml::Vector2f context_offset = m_context_offset;
-    SetTransform(nullptr);
+    const Rml::Matrix4f quad_transform =
+        Rml::Matrix4f::Translate(x, y, 0.0f) * Rml::Matrix4f::Scale(w, h, 1.0f);
+    SetTransform(&quad_transform);
     if (m_texture_quad_geometry) {
         RenderGeometry(m_texture_quad_geometry, {}, texture);
     }
@@ -1712,9 +1713,19 @@ bool RenderInterface_VK::InitializeExternal(const ExternalContext& context) {
                           "[Vulkan] Failed to initialize the external RmlUi VMA allocator.");
         return false;
     }
-    Initialize_Resources(physical_device_properties);
+    if (!Initialize_Resources(physical_device_properties)) {
+        Rml::Log::Message(Rml::Log::LT_ERROR,
+                          "[Vulkan] Failed to initialize external RmlUi Vulkan resources.");
+        ShutdownExternal();
+        return false;
+    }
     UpdateViewportState(context.extent);
-    Create_Pipelines();
+    if (!Create_Pipelines()) {
+        Rml::Log::Message(Rml::Log::LT_ERROR,
+                          "[Vulkan] Failed to create external RmlUi Vulkan graphics pipelines.");
+        ShutdownExternal();
+        return false;
+    }
     return true;
 }
 
@@ -1758,7 +1769,10 @@ void RenderInterface_VK::BeginExternalFrame(const VkCommandBuffer command_buffer
         depth_stencil_image_view == VK_NULL_HANDLE)
         return;
 
-    if (extent.width != static_cast<uint32_t>(m_width) || extent.height != static_cast<uint32_t>(m_height)) {
+    const bool viewport_resized =
+        extent.width != static_cast<uint32_t>(m_width) ||
+        extent.height != static_cast<uint32_t>(m_height);
+    if (viewport_resized) {
         m_width = static_cast<int>(extent.width);
         m_height = static_cast<int>(extent.height);
         UpdateViewportState(extent);
@@ -1769,6 +1783,9 @@ void RenderInterface_VK::BeginExternalFrame(const VkCommandBuffer command_buffer
     FreeTransientShaderAllocations(m_reclaim_resource_slot);
     Update_PendingForDeletion_Textures_By_Frame(m_reclaim_resource_slot);
     Update_PendingForDeletion_Geometries(m_reclaim_resource_slot);
+    if (viewport_resized && !m_render_layers.empty()) {
+        DestroyRenderLayers();
+    }
     ProcessAsyncPreviewUploads();
 
     m_p_current_command_buffer = command_buffer;
@@ -1828,18 +1845,21 @@ void RenderInterface_VK::ResetContextRenderState() {
     vkCmdSetStencilReference(m_p_current_command_buffer, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
 }
 
-void RenderInterface_VK::Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept {
+bool RenderInterface_VK::Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept {
     const VkDeviceSize min_buffer_alignment = physical_device_properties.limits.minUniformBufferOffsetAlignment;
-    m_memory_pool.Initialize(kVideoMemoryForAllocation, min_buffer_alignment, m_p_allocator, m_p_device);
+    if (!m_memory_pool.Initialize(kVideoMemoryForAllocation, min_buffer_alignment, m_p_allocator, m_p_device)) {
+        Rml::Log::Message(Rml::Log::LT_ERROR, "[Vulkan] Failed to initialize RmlUi memory pool.");
+        return false;
+    }
 
     m_upload_manager.Initialize(m_p_device, m_p_queue_graphics, m_queue_index_graphics);
     m_manager_descriptors.Initialize(m_p_device, 100, 100, 10, 10);
 
-    CreateShaders();
-    CreateDescriptorSetLayout();
-    CreatePipelineLayout();
-    CreateSamplers();
-    CreateDescriptorSets();
+    return CreateShaders() &&
+           CreateDescriptorSetLayout() &&
+           CreatePipelineLayout() &&
+           CreateSamplers() &&
+           CreateDescriptorSets();
 }
 
 void RenderInterface_VK::Initialize_Allocator() noexcept {
@@ -1860,7 +1880,7 @@ void RenderInterface_VK::Initialize_Allocator() noexcept {
     info.instance = m_p_instance;
     info.physicalDevice = m_p_physical_device;
     info.pVulkanFunctions = &vulkanFunctions;
-    info.preferredLargeHeapBlockSize = VkDeviceSize{8} << 20;
+    info.preferredLargeHeapBlockSize = VkDeviceSize{2} << 20;
 
     if (vmaCreateAllocator(&info, &m_p_allocator) != VK_SUCCESS)
         m_p_allocator = VK_NULL_HANDLE;
@@ -1878,13 +1898,18 @@ void RenderInterface_VK::Destroy_Resources() noexcept {
     m_overflow_shader_descriptor_sets.clear();
 
     vkDestroyDescriptorSetLayout(m_p_device, m_p_descriptor_set_layout_vertex_transform, nullptr);
+    m_p_descriptor_set_layout_vertex_transform = VK_NULL_HANDLE;
     vkDestroyDescriptorSetLayout(m_p_device, m_p_descriptor_set_layout_texture, nullptr);
+    m_p_descriptor_set_layout_texture = VK_NULL_HANDLE;
 
     vkDestroyPipelineLayout(m_p_device, m_p_pipeline_layout, nullptr);
+    m_p_pipeline_layout = VK_NULL_HANDLE;
 
     for (const auto& p_module : m_shaders) {
-        vkDestroyShaderModule(m_p_device, p_module, nullptr);
+        if (p_module != VK_NULL_HANDLE)
+            vkDestroyShaderModule(m_p_device, p_module, nullptr);
     }
+    m_shaders.clear();
 
     DestroySamplers();
     Destroy_Textures();
@@ -1900,8 +1925,10 @@ void RenderInterface_VK::Destroy_Allocator() noexcept {
     m_p_allocator = VK_NULL_HANDLE;
 }
 
-void RenderInterface_VK::CreateShaders() noexcept {
+bool RenderInterface_VK::CreateShaders() noexcept {
     RMLUI_VK_ASSERTMSG(m_p_device, "[Vulkan] you must initialize VkDevice before calling this method");
+    if (!m_p_device)
+        return false;
 
     struct shader_data_t {
         const uint32_t* m_data;
@@ -1921,18 +1948,25 @@ void RenderInterface_VK::CreateShaders() noexcept {
         info.pCode = shader_data.m_data;
         info.codeSize = shader_data.m_data_size;
 
-        VkShaderModule p_module = nullptr;
+        VkShaderModule p_module = VK_NULL_HANDLE;
         VkResult status = vkCreateShaderModule(m_p_device, &info, nullptr, &p_module);
 
         RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, "[Vulkan] failed to vkCreateShaderModule");
+        if (status != VK_SUCCESS || p_module == VK_NULL_HANDLE) {
+            Rml::Log::Message(Rml::Log::LT_ERROR, "[Vulkan] vkCreateShaderModule failed (%d).", static_cast<int>(status));
+            return false;
+        }
 
         m_shaders.push_back(p_module);
     }
+    return true;
 }
 
-void RenderInterface_VK::CreateDescriptorSetLayout() noexcept {
+bool RenderInterface_VK::CreateDescriptorSetLayout() noexcept {
     RMLUI_VK_ASSERTMSG(m_p_device, "[Vulkan] you must initialize VkDevice before calling this method");
     RMLUI_VK_ASSERTMSG(!m_p_descriptor_set_layout_vertex_transform && !m_p_descriptor_set_layout_texture, "[Vulkan] Already initialized");
+    if (!m_p_device)
+        return false;
 
     {
         VkDescriptorSetLayoutBinding binding_for_vertex_transform = {};
@@ -1948,6 +1982,8 @@ void RenderInterface_VK::CreateDescriptorSetLayout() noexcept {
 
         VkResult status = vkCreateDescriptorSetLayout(m_p_device, &info, nullptr, &m_p_descriptor_set_layout_vertex_transform);
         RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, "[Vulkan] failed to vkCreateDescriptorSetLayout");
+        if (status != VK_SUCCESS || m_p_descriptor_set_layout_vertex_transform == VK_NULL_HANDLE)
+            return false;
     }
 
     {
@@ -1964,14 +2000,19 @@ void RenderInterface_VK::CreateDescriptorSetLayout() noexcept {
 
         VkResult status = vkCreateDescriptorSetLayout(m_p_device, &info, nullptr, &m_p_descriptor_set_layout_texture);
         RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, "[Vulkan] failed to vkCreateDescriptorSetLayout");
+        if (status != VK_SUCCESS || m_p_descriptor_set_layout_texture == VK_NULL_HANDLE)
+            return false;
     }
+    return true;
 }
 
-void RenderInterface_VK::CreatePipelineLayout() noexcept {
+bool RenderInterface_VK::CreatePipelineLayout() noexcept {
     RMLUI_VK_ASSERTMSG(m_p_descriptor_set_layout_vertex_transform, "[Vulkan] You must initialize VkDescriptorSetLayout before calling this method");
     RMLUI_VK_ASSERTMSG(m_p_descriptor_set_layout_texture,
                        "[Vulkan] you must initialize VkDescriptorSetLayout for textures before calling this method!");
     RMLUI_VK_ASSERTMSG(m_p_device, "[Vulkan] you must initialize VkDevice before calling this method");
+    if (!m_p_device || !m_p_descriptor_set_layout_vertex_transform || !m_p_descriptor_set_layout_texture)
+        return false;
 
     VkDescriptorSetLayout p_layouts[] = {m_p_descriptor_set_layout_vertex_transform, m_p_descriptor_set_layout_texture};
 
@@ -1985,19 +2026,24 @@ void RenderInterface_VK::CreatePipelineLayout() noexcept {
     auto status = vkCreatePipelineLayout(m_p_device, &info, nullptr, &m_p_pipeline_layout);
 
     RMLUI_VK_ASSERTMSG(status == VK_SUCCESS, "[Vulkan] failed to vkCreatePipelineLayout");
+    return status == VK_SUCCESS && m_p_pipeline_layout != VK_NULL_HANDLE;
 }
 
-void RenderInterface_VK::CreateDescriptorSets() noexcept {
+bool RenderInterface_VK::CreateDescriptorSets() noexcept {
     RMLUI_VK_ASSERTMSG(m_p_device, "[Vulkan] you have to initialize your VkDevice before calling this method");
     RMLUI_VK_ASSERTMSG(m_p_descriptor_set_layout_vertex_transform,
                        "[Vulkan] you have to initialize your VkDescriptorSetLayout before calling this method");
+    if (!m_p_device || !m_p_descriptor_set_layout_vertex_transform)
+        return false;
 
-    m_manager_descriptors.Alloc_Descriptor(m_p_device, &m_p_descriptor_set_layout_vertex_transform, &m_p_descriptor_set);
+    if (!m_manager_descriptors.Alloc_Descriptor(m_p_device, &m_p_descriptor_set_layout_vertex_transform, &m_p_descriptor_set))
+        return false;
     m_memory_pool.SetDescriptorSet(1, sizeof(shader_vertex_user_data_t), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_p_descriptor_set);
     m_memory_pool.m_shader_descriptor_set = m_p_descriptor_set;
+    return true;
 }
 
-void RenderInterface_VK::CreateSamplers() noexcept {
+bool RenderInterface_VK::CreateSamplers() noexcept {
     auto create_sampler = [this](VkFilter filter, VkSampler* sampler) {
         VkSamplerCreateInfo info = {};
         info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -2008,17 +2054,21 @@ void RenderInterface_VK::CreateSamplers() noexcept {
         info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
-        vkCreateSampler(m_p_device, &info, nullptr, sampler);
+        return vkCreateSampler(m_p_device, &info, nullptr, sampler) == VK_SUCCESS && *sampler != VK_NULL_HANDLE;
     };
 
-    create_sampler(VK_FILTER_LINEAR, &m_p_sampler_linear);
-    create_sampler(VK_FILTER_NEAREST, &m_p_sampler_nearest);
+    return create_sampler(VK_FILTER_LINEAR, &m_p_sampler_linear) &&
+           create_sampler(VK_FILTER_NEAREST, &m_p_sampler_nearest);
 }
 
-void RenderInterface_VK::Create_Pipelines() noexcept {
+bool RenderInterface_VK::Create_Pipelines() noexcept {
     RMLUI_VK_ASSERTMSG(m_p_pipeline_layout, "must be initialized");
     RMLUI_VK_ASSERTMSG(m_swapchain_format.format != VK_FORMAT_UNDEFINED, "must have a color format");
     RMLUI_VK_ASSERTMSG(m_depth_stencil_format != VK_FORMAT_UNDEFINED, "must have a depth/stencil format");
+    if (!m_p_device || !m_p_pipeline_layout || m_shaders.size() < 3 ||
+        m_swapchain_format.format == VK_FORMAT_UNDEFINED ||
+        m_depth_stencil_format == VK_FORMAT_UNDEFINED)
+        return false;
 
     VkPipelineInputAssemblyStateCreateInfo info_assembly_state = {};
     info_assembly_state.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -2174,6 +2224,8 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
 
     auto status = vkCreateGraphicsPipelines(m_p_device, m_p_pipeline_cache, 1, &info, nullptr, &m_p_pipeline_with_textures);
     RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkCreateGraphicsPipelines");
+    if (status != VkResult::VK_SUCCESS)
+        return false;
 
     info_depth.back.passOp = VK_STENCIL_OP_KEEP;
     info_depth.back.failOp = VK_STENCIL_OP_KEEP;
@@ -2187,6 +2239,8 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
     status = vkCreateGraphicsPipelines(m_p_device, m_p_pipeline_cache, 1, &info, nullptr,
                                        &m_p_pipeline_stencil_for_regular_geometry_that_applied_to_region_with_textures);
     RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkCreateGraphicsPipelines");
+    if (status != VkResult::VK_SUCCESS)
+        return false;
 
     info_shader.module = m_shaders[static_cast<int>(shader_id_t::Fragment_WithoutTextures)];
     shaders_that_will_be_used_in_pipeline[1] = info_shader;
@@ -2201,6 +2255,8 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
 
     status = vkCreateGraphicsPipelines(m_p_device, m_p_pipeline_cache, 1, &info, nullptr, &m_p_pipeline_without_textures);
     RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkCreateGraphicsPipelines");
+    if (status != VkResult::VK_SUCCESS)
+        return false;
 
     info_depth.back.passOp = VK_STENCIL_OP_KEEP;
     info_depth.back.failOp = VK_STENCIL_OP_KEEP;
@@ -2214,6 +2270,8 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
     status = vkCreateGraphicsPipelines(m_p_device, m_p_pipeline_cache, 1, &info, nullptr,
                                        &m_p_pipeline_stencil_for_regular_geometry_that_applied_to_region_without_textures);
     RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkCreateGraphicsPipelines");
+    if (status != VkResult::VK_SUCCESS)
+        return false;
 
     info_color_blend_att.colorWriteMask = 0x0;
     info_depth.back.passOp = VK_STENCIL_OP_REPLACE;
@@ -2227,6 +2285,8 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
 
     status = vkCreateGraphicsPipelines(m_p_device, m_p_pipeline_cache, 1, &info, nullptr, &m_p_pipeline_stencil_for_region_where_geometry_will_be_drawn);
     RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkCreateGraphicsPipelines");
+    if (status != VkResult::VK_SUCCESS)
+        return false;
 
 #ifdef RMLUI_VK_DEBUG
     (void)m_debug_name_writer.set(
@@ -2248,6 +2308,7 @@ void RenderInterface_VK::Create_Pipelines() noexcept {
                                   (uint64_t)m_p_pipeline_with_textures,
                                   "pipeline_with_textures");
 #endif
+    return true;
 }
 
 void RenderInterface_VK::UpdateViewportState(const VkExtent2D& real_render_image_size) noexcept {
@@ -2944,28 +3005,8 @@ bool RenderInterface_VK::CopySwapchainToLayer(Rml::LayerHandle destination) {
 
 void RenderInterface_VK::RenderFullscreenTexture(texture_data_t& texture, Rml::BlendMode blend_mode) {
     (void)blend_mode;
-
-    Rml::Vertex vertices[4];
-    vertices[0].position = {0.0f, 0.0f};
-    vertices[0].tex_coord = {0.0f, 0.0f};
-    vertices[1].position = {static_cast<float>(m_width), 0.0f};
-    vertices[1].tex_coord = {1.0f, 0.0f};
-    vertices[2].position = {static_cast<float>(m_width), static_cast<float>(m_height)};
-    vertices[2].tex_coord = {1.0f, 1.0f};
-    vertices[3].position = {0.0f, static_cast<float>(m_height)};
-    vertices[3].tex_coord = {0.0f, 1.0f};
-    for (Rml::Vertex& vertex : vertices)
-        vertex.colour = Rml::ColourbPremultiplied(255, 255, 255, 255);
-
-    int indices[6] = {0, 1, 2, 0, 2, 3};
-
-    const Rml::Matrix4f transform = m_user_data_for_vertex_shader.m_transform;
-    SetTransform(nullptr);
-    if (Rml::CompiledGeometryHandle handle = CompileGeometry({vertices, 4}, {indices, 6})) {
-        RenderGeometry(handle, {}, reinterpret_cast<Rml::TextureHandle>(&texture));
-        ReleaseGeometry(handle);
-    }
-    m_user_data_for_vertex_shader.m_transform = transform;
+    RenderTextureQuad(reinterpret_cast<Rml::TextureHandle>(&texture),
+                      0.0f, 0.0f, static_cast<float>(m_width), static_cast<float>(m_height));
 }
 
 void RenderInterface_VK::DestroyRenderLayer(render_layer_t& layer) noexcept {

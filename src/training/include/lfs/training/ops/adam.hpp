@@ -68,6 +68,13 @@ namespace lfs::gpu_ops {
         int bits = 0;
     };
 
+    // Color gradients an SH-rest step expands itself instead of reading a dense SH-rest gradient.
+    struct ShColorGradient {
+        Tensor color_gradient; // Float32 [N, channels >= 3], RGB first
+        Tensor means;          // Float32 [N, 3], the positions the colors were evaluated at
+        Tensor view;           // Float32 [4, 4], row-major world to camera
+    };
+
     struct AdamOps {
 
         // One update over every present step. A step whose parameter binding is
@@ -84,6 +91,40 @@ namespace lfs::gpu_ops {
         // Encodes zero moments at int64 indices. Block bounds may widen.
         void (*encode_zero)(
             Out packed, Out bounds, In indices, const JointCodecParams&);
+
+        // step_batch and step_sh clear the gradients they read, so the caller need not.
+        bool clears_gradients = false;
+
+        // The backend implements every function below. While this is false they are null and callers take the
+        // dense path.
+        bool lazy = false;
+
+        // step_batch for sh0 and rotation, which share one LazyRows. Only rows with a gradient are caught up
+        // and stepped, and their gradients are cleared.
+        void (*step_lazy)(
+            const JointStep& sh0, const JointStep& rotation, const LazyRows&,
+            const AdamMasks&, const AdamHyper&, const AdamModifiers&) = nullptr;
+
+        // Catches every row up to current_step. Gradients are not read and block bounds are not changed.
+        void (*settle)(
+            const JointStep& sh0, const JointStep& rotation, const LazyRows&,
+            const AdamMasks&, const AdamHyper&, const AdamModifiers&) = nullptr;
+
+        // step_sh with lazy rows. A valid LazyRows::last_step skips rows without a gradient, an invalid one is
+        // a dense step. A non-null ShColorGradient replaces `gradient`, which may then be invalid. Otherwise the
+        // active slots of `gradient` are cleared.
+        void (*step_sh_lazy)(
+            Out parameter, Out packed, Out bounds, Out value_bounds, In gradient,
+            const ShColorGradient*, const LazyRows&, const AdamMasks&, const AdamHyper&,
+            const AdamModifiers&, const ShStepParams&) = nullptr;
+
+        void (*settle_sh)(
+            Out parameter, Out packed, Out bounds, Out value_bounds, const LazyRows&,
+            const AdamMasks&, const AdamHyper&, const AdamModifiers&, const ShStepParams&) = nullptr;
+
+        // Shrinks the block bounds of the SH-rest moments to the values they hold and re-encodes. With lazy rows
+        // callers run it every 128 steps, so that a single spike does not cost precision for good.
+        void (*tighten_sh_bounds)(Out packed, Out bounds, int primitives, int layout_slots) = nullptr;
     };
 
 } // namespace lfs::gpu_ops

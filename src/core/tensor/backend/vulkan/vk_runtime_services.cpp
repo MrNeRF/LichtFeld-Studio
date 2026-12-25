@@ -12,6 +12,7 @@
 #include "vk_context.hpp"
 #include "vk_recorder.hpp"
 #include <exception>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -77,12 +78,34 @@ namespace lfs::core::internal {
                 uint64_t queue = 0, timeline = 0;
                 bool written = false;
             };
+            struct QueryPoolOwner {
+                std::shared_ptr<VulkanContext> context;
+                std::mutex mutex;
+                VkQueryPool queries = VK_NULL_HANDLE;
+
+                void destroy() {
+                    std::lock_guard lock(mutex);
+                    if (queries != VK_NULL_HANDLE && context && context->device() != VK_NULL_HANDLE) {
+                        vkDestroyQueryPool(context->device(), queries, nullptr);
+                    }
+                    queries = VK_NULL_HANDLE;
+                }
+
+                ~QueryPoolOwner() { destroy(); }
+            };
+
             std::shared_ptr<VulkanContext> context_;
+            std::shared_ptr<QueryPoolOwner> pool_;
             VkQueryPool queries_ = VK_NULL_HANDLE;
             std::vector<Mark> marks_;
             float period_ = 0.f;
             bool read(size_t index, uint64_t& ticks, VkQueryResultFlags flags) const {
-                return vkGetQueryPoolResults(context_->device(), queries_, static_cast<uint32_t>(index), 1,
+                if (!pool_)
+                    return false;
+                std::lock_guard lock(pool_->mutex);
+                if (pool_->queries == VK_NULL_HANDLE || !context_ || context_->device() == VK_NULL_HANDLE)
+                    return false;
+                return vkGetQueryPoolResults(context_->device(), pool_->queries, static_cast<uint32_t>(index), 1,
                                              sizeof(ticks), &ticks, sizeof(ticks), flags) == VK_SUCCESS;
             }
 
@@ -104,11 +127,22 @@ namespace lfs::core::internal {
                 context_ = context;
                 if (vkCreateQueryPool(context->device(), &info, nullptr, &queries_) != VK_SUCCESS)
                     return;
+                pool_ = std::make_shared<QueryPoolOwner>();
+                pool_->context = context;
+                pool_->queries = queries_;
+                std::weak_ptr<QueryPoolOwner> weak_pool = pool_;
+                context->on_shutdown([weak_pool]() {
+                    if (auto owner = weak_pool.lock()) {
+                        owner->destroy();
+                    }
+                });
                 period_ = context_->caps().timestamp_period;
             }
             ~VulkanTimestamps() override {
-                if (queries_ != VK_NULL_HANDLE)
-                    vkDestroyQueryPool(context_->device(), queries_, nullptr);
+                if (pool_) {
+                    pool_->destroy();
+                }
+                queries_ = VK_NULL_HANDLE;
             }
             bool available() const { return queries_ != VK_NULL_HANDLE; }
             bool mark(size_t index, void* target) override {

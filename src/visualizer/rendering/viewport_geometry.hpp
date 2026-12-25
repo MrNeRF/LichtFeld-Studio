@@ -57,8 +57,9 @@ namespace lfs::vis {
             const float half_height = 1.0f / std::abs(projection[1][1]);
             const glm::vec3 right_offset = cam_right * half_width;
             const glm::vec3 up_offset = cam_up * half_height;
-            constexpr float kRayNear = -1000.0f;
-            rays.origin = cam_pos + cam_forward * kRayNear - right_offset - up_offset;
+            // Orthographic rays intersect the plane at any signed t along cam_forward,
+            // so starting on the eye plane avoids arbitrary setback cutoffs and preserves precision.
+            rays.origin = cam_pos - right_offset - up_offset;
             rays.origin_x = right_offset * 2.0f;
             rays.origin_y = up_offset * 2.0f;
             pivot_half_height = half_height;
@@ -100,5 +101,16 @@ namespace lfs::vis {
             up = glm::vec3(0.0f, 0.0f, 1.0f);
         const glm::mat4 view = glm::lookAt(center + dir * radius * 2.0f, center, up);
         return glm::ortho(-radius, radius, -radius, radius, 0.01f, radius * 4.0f) * view;
+    }
+
+    // Rotation from camera rays to a learned skybox, which lives in the training data's world.
+    [[nodiscard]] inline glm::mat3 computeSkyboxEffectiveRotation(const glm::mat3& skybox_world_to_data,
+                                                                  const float rotation_radians,
+                                                                  const glm::mat3& camera_to_world) noexcept {
+        const float c = std::cos(rotation_radians);
+        const float s = std::sin(rotation_radians);
+        // Matches the environment shaders' turn about Y: (c*x + s*z, y, -s*x + c*z).
+        const glm::mat3 rot_y(glm::vec3(c, 0.0f, -s), glm::vec3(0.0f, 1.0f, 0.0f), glm::vec3(s, 0.0f, c));
+        return skybox_world_to_data * rot_y * camera_to_world;
     }
 } // namespace lfs::vis

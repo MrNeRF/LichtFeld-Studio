@@ -15,8 +15,13 @@ namespace lfs::training::kernels::blob_seeding {
             return *result;
         }
     } // namespace
-    ViewPeaks detect_peaks(const core::Tensor& image, int view, DetectionWorkspace& workspace) {
-        return operations(image).detect(image, view, workspace);
+    ViewPeaks detect_peaks(const core::Tensor& image, int view, DetectionWorkspace& workspace, const core::UndistortParams* lens) {
+        const auto& ops = operations(image);
+        if (!lens)
+            return ops.detect(image, view, workspace);
+        if (!ops.detect_lens)
+            throw std::runtime_error("Blob seeding needs pinhole cameras or --undistort on this device");
+        return ops.detect_lens(image, view, workspace, *lens);
     }
     core::Tensor downsample_rgb(const core::Tensor& image, int factor, DetectionWorkspace& workspace) {
         return operations(image).downsample(image, factor, workspace);

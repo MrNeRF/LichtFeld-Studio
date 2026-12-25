@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -148,6 +149,12 @@ namespace lfs::core {
 
     [[noreturn]] void flush_and_exit(const int code) noexcept {
         flush_diagnostics_noexcept();
+#ifdef _WIN32
+        // The Windows CRT's _Exit still sends DLL_PROCESS_DETACH. Extension
+        // destructors can then re-enter Python after its runtime has shut down.
+        // Explicit teardown and diagnostic flushing have already completed.
+        (void)TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
         std::_Exit(code);
     }
 
@@ -169,29 +176,66 @@ namespace lfs::core {
                                nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         }
 
+        void format_windows_address(void* const addr, char* const out, const size_t out_size) noexcept {
+            HMODULE mod = nullptr;
+            if (addr != nullptr &&
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    static_cast<LPCWSTR>(addr),
+                    &mod) &&
+                mod != nullptr) {
+                wchar_t wide_path[MAX_PATH]{};
+                const DWORD chars = GetModuleFileNameW(mod, wide_path, MAX_PATH);
+                if (chars > 0 && chars < MAX_PATH) {
+                    const wchar_t* base = wide_path;
+                    for (DWORD k = 0; k < chars; ++k) {
+                        if (wide_path[k] == L'\\' || wide_path[k] == L'/')
+                            base = wide_path + k + 1;
+                    }
+                    char utf8_name[MAX_PATH]{};
+                    const int n = WideCharToMultiByte(
+                        CP_UTF8, 0, base, -1, utf8_name, static_cast<int>(sizeof(utf8_name)), nullptr, nullptr);
+                    if (n > 0) {
+                        const auto rva = static_cast<std::uintptr_t>(
+                            reinterpret_cast<const char*>(addr) - reinterpret_cast<const char*>(mod));
+                        std::snprintf(out, out_size, "%p (%s+0x%llx)",
+                                      addr, utf8_name, static_cast<unsigned long long>(rva));
+                        return;
+                    }
+                }
+            }
+            std::snprintf(out, out_size, "%p", addr);
+        }
+
         LONG WINAPI unhandled_exception_filter(EXCEPTION_POINTERS* exception) {
             const HANDLE crash_log = open_crash_log();
             if (crash_log != INVALID_HANDLE_VALUE) {
-                std::array<char, 256> header{};
+                std::array<char, 512> line{};
                 const DWORD code = exception && exception->ExceptionRecord
                                        ? exception->ExceptionRecord->ExceptionCode
                                        : 0;
+                void* const fault_addr = exception && exception->ExceptionRecord
+                                             ? exception->ExceptionRecord->ExceptionAddress
+                                             : nullptr;
+                std::array<char, 320> addr_buf{};
+                format_windows_address(fault_addr, addr_buf.data(), addr_buf.size());
                 const int length = std::snprintf(
-                    header.data(), header.size(),
-                    "LichtFeld Studio unhandled exception 0x%08lx\r\n", code);
+                    line.data(), line.size(),
+                    "LichtFeld Studio unhandled exception 0x%08lx at %s\r\n", code, addr_buf.data());
                 DWORD written = 0;
                 if (length > 0) {
-                    WriteFile(crash_log, header.data(), static_cast<DWORD>(length), &written, nullptr);
+                    WriteFile(crash_log, line.data(), static_cast<DWORD>(length), &written, nullptr);
                 }
 
                 std::array<void*, 64> frames{};
                 const USHORT count = CaptureStackBackTrace(
                     0, static_cast<DWORD>(frames.size()), frames.data(), nullptr);
                 for (USHORT i = 0; i < count; ++i) {
+                    format_windows_address(frames[i], addr_buf.data(), addr_buf.size());
                     const int frame_length = std::snprintf(
-                        header.data(), header.size(), "  #%u %p\r\n", i, frames[i]);
+                        line.data(), line.size(), "  #%u %s\r\n", i, addr_buf.data());
                     if (frame_length > 0) {
-                        WriteFile(crash_log, header.data(),
+                        WriteFile(crash_log, line.data(),
                                   static_cast<DWORD>(frame_length), &written, nullptr);
                     }
                 }
@@ -331,6 +375,10 @@ namespace lfs::core {
         }
 
     } // namespace
+
+    std::string crash_diagnostic_path() {
+        return path_to_utf8(g_crash_log_path);
+    }
 
     void write_crash_diagnostic(const std::string_view text) noexcept {
         try {

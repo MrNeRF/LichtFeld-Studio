@@ -21,6 +21,10 @@
 #include <vk_mem_alloc.h>
 #include <vulkan/vulkan.h>
 
+namespace lfs::core {
+    struct SkyboxSHSnapshot;
+}
+
 namespace lfs::vis {
 
     namespace shared_viewport_gpu_detail {
@@ -109,18 +113,27 @@ namespace lfs::vis {
         VkSampler environment_sampler = VK_NULL_HANDLE;
         VkCommandPool environment_transfer_pool = VK_NULL_HANDLE;
 
+        // What an environment image shows: a file, or the content key of a learned
+        // skybox (0 for a file).
+        struct EnvironmentSource {
+            std::filesystem::path path;
+            std::uint64_t skybox = 0;
+            bool operator==(const EnvironmentSource&) const = default;
+        };
         struct EnvironmentImage {
             VkImage image = VK_NULL_HANDLE;
             VmaAllocation alloc = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
             std::string vram_label;
-            std::filesystem::path path;
+            EnvironmentSource source;
             std::uint64_t last_used_epoch = 0;
             std::uint64_t retire_after_epoch = 0;
         };
         std::vector<EnvironmentImage> environment_images;
         std::size_t live_environment_index = std::numeric_limits<std::size_t>::max();
-        std::filesystem::path environment_failed_path;
+        // 1x1 black image for descriptors whose view draws without a texture.
+        EnvironmentImage environment_placeholder;
+        EnvironmentSource environment_failed_source;
         bool environment_load_failed = false;
         std::uint64_t environment_last_enabled_epoch = 0;
 
@@ -189,6 +202,10 @@ namespace lfs::vis {
         void destroyMesh(GpuMesh& mesh) const;
 
         [[nodiscard]] bool loadEnvironmentFromPath(const std::filesystem::path& path);
+        [[nodiscard]] bool loadEnvironmentFromSkybox(const lfs::core::SkyboxSHSnapshot& snapshot, std::uint64_t key);
+        [[nodiscard]] bool uploadEnvironmentImage(const std::vector<std::uint16_t>& rgba, int w, int h,
+                                                  const std::string& label, EnvironmentImage& image);
+        void publishEnvironmentImage(EnvironmentImage image, EnvironmentSource source);
         void destroyEnvironmentImage(EnvironmentImage& image) const;
         void abandonEnvironmentImage(EnvironmentImage& image) const;
         [[nodiscard]] bool createEnvironmentSampler();

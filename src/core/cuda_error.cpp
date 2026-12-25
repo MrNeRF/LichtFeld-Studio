@@ -23,6 +23,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace lfs::core {
     namespace {
@@ -62,11 +63,12 @@ namespace lfs::core {
         std::atomic<uint64_t> g_breadcrumb_sequence{0};
         std::once_flag g_sync_debug_log_once;
         std::once_flag g_failure_report_provider_once;
+        std::atomic<cudaError_t> g_device_loss{cudaSuccess};
         std::atomic<bool> g_cuda_unavailable{false};
         std::atomic<int> g_last_cuda_check_failure{cudaSuccess};
         thread_local uint64_t g_lfs_launch_watermark = 0;
         std::mutex g_cuda_address_ranges_mutex;
-        std::vector<RegisteredCudaAddressRange> g_live_cuda_address_ranges;
+        std::unordered_map<uint64_t, RegisteredCudaAddressRange> g_live_cuda_address_ranges;
         constexpr size_t CUDA_DEAD_ADDRESS_RANGE_CAPACITY = 32;
         constexpr size_t CUDA_ANNOTATION_BREADCRUMB_COUNT = 8;
         std::array<std::optional<DeadCudaAddressRange>, CUDA_DEAD_ADDRESS_RANGE_CAPACITY>
@@ -140,15 +142,15 @@ namespace lfs::core {
                 const uint64_t candidate = candidates[candidate_index];
                 const auto live = std::find_if(
                     g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-                    [candidate](const RegisteredCudaAddressRange& range) {
-                        return address_is_inside(candidate, range);
+                    [candidate](const auto& entry) {
+                        return address_is_inside(candidate, entry.second);
                     });
                 if (live != g_live_cuda_address_ranges.end()) {
                     annotations.push_back(CudaAddressAnnotation{
                         .candidate = candidate,
-                        .base = live->base,
-                        .bytes = live->bytes,
-                        .label = live->label,
+                        .base = live->second.base,
+                        .bytes = live->second.bytes,
+                        .label = live->second.label,
                     });
                     continue;
                 }
@@ -333,6 +335,7 @@ namespace lfs::core {
                                       const cudaError_t post_peek_error,
                                       const bool latch_unavailable) noexcept {
             try {
+                mark_cuda_device_lost(effective_error);
                 if (latch_unavailable && is_cuda_unavailable_error(effective_error)) {
                     if (!latch_cuda_unavailable(effective_error)) {
                         return;
@@ -435,21 +438,17 @@ namespace lfs::core {
         }
         const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
         std::scoped_lock lock(g_cuda_address_ranges_mutex);
-        const auto existing = std::find_if(
-            g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-            [address](const RegisteredCudaAddressRange& range) {
-                return range.base == address;
+        auto [it, inserted] = g_live_cuda_address_ranges.try_emplace(
+            address,
+            RegisteredCudaAddressRange{
+                .base = address,
+                .bytes = bytes,
+                .label = std::move(label),
             });
-        if (existing != g_live_cuda_address_ranges.end()) {
-            existing->bytes = bytes;
-            existing->label = std::move(label);
-            return;
+        if (!inserted) {
+            it->second.bytes = bytes;
+            it->second.label = std::move(label);
         }
-        g_live_cuda_address_ranges.push_back(RegisteredCudaAddressRange{
-            .base = address,
-            .bytes = bytes,
-            .label = std::move(label),
-        });
     }
 
     void unregister_cuda_address_range(const void* base) {
@@ -458,16 +457,12 @@ namespace lfs::core {
         }
         const uint64_t address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
         std::scoped_lock lock(g_cuda_address_ranges_mutex);
-        const auto existing = std::find_if(
-            g_live_cuda_address_ranges.begin(), g_live_cuda_address_ranges.end(),
-            [address](const RegisteredCudaAddressRange& range) {
-                return range.base == address;
-            });
+        const auto existing = g_live_cuda_address_ranges.find(address);
         if (existing == g_live_cuda_address_ranges.end()) {
             return;
         }
 
-        RegisteredCudaAddressRange dead_range = std::move(*existing);
+        RegisteredCudaAddressRange dead_range = std::move(existing->second);
         g_live_cuda_address_ranges.erase(existing);
         g_dead_cuda_address_ranges[g_next_dead_cuda_address_range] = DeadCudaAddressRange{
             .range = std::move(dead_range),
@@ -516,6 +511,31 @@ namespace lfs::core {
         }
     }
 
+    bool cuda_device_lost() noexcept {
+        return g_device_loss.load(std::memory_order_relaxed) != cudaSuccess;
+    }
+
+    void mark_cuda_device_lost(const cudaError_t error) noexcept {
+        switch (error) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorLaunchFailure:
+        case cudaErrorLaunchTimeout:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorHardwareStackError:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorInvalidAddressSpace:
+        case cudaErrorInvalidPc:
+        case cudaErrorAssert: {
+            auto expected = cudaSuccess;
+            g_device_loss.compare_exchange_strong(expected, error, std::memory_order_relaxed);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
     bool cuda_is_unavailable() noexcept {
         return g_cuda_unavailable.load(std::memory_order_relaxed);
     }
@@ -539,6 +559,7 @@ namespace lfs::core {
     }
 
     void reset_cuda_diagnostics_for_testing() noexcept {
+        g_device_loss.store(cudaSuccess, std::memory_order_relaxed);
         g_cuda_unavailable.store(false, std::memory_order_relaxed);
         g_last_cuda_check_failure.store(cudaSuccess, std::memory_order_relaxed);
         g_lfs_launch_watermark = 0;
@@ -595,6 +616,7 @@ namespace lfs::core {
         }
         const uint64_t first_sequence = g_lfs_launch_watermark + 1;
         g_lfs_launch_watermark = last_sequence;
+        mark_cuda_device_lost(effective);
         const cudaError_t predecessor = exchange_last_cuda_check_failure(effective);
         report_cuda_launch_check_failure(CudaFailureSeed{
             .native = effective,
@@ -612,6 +634,7 @@ namespace lfs::core {
                                    const char* tag,
                                    const SourceSite location,
                                    const uint64_t last_sequence) {
+        mark_cuda_device_lost(status);
         const cudaError_t predecessor = exchange_last_cuda_check_failure(status);
         report_cuda_await_failure(CudaFailureSeed{
             .native = status,

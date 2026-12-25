@@ -97,6 +97,7 @@ namespace lfs::core {
         case cudaErrorInvalidPc:
         case cudaErrorAssert:
         case cudaErrorCudartUnloading:
+            mark_cuda_device_lost(status);
             return ErrorCode::DeviceLost; // context-corrupting/sticky: subsystem must stop
         case cudaErrorInvalidValue:
         case cudaErrorInvalidDevice:

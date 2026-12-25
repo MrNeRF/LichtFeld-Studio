@@ -54,6 +54,37 @@ namespace lfs::core::nn::portable {
                 out = out.add(fp32(*residual).reshape(out.shape()));
             return out;
         }
+
+        // Applies one dense [in, out] weight matrix per axis. `fill(in, out, values)` writes the weights; axes that
+        // keep their size are skipped unless `always` is set.
+        template <typename FillRows, typename FillColumns>
+        Tensor resample_separable(const Tensor& input, const int height, const int width, const FillRows& fill_rows,
+                                  const FillColumns& fill_columns, const bool always) {
+            const auto matrix = [&](const int in, const int out, const auto& fill) {
+                std::vector<float> values(static_cast<size_t>(in) * out, 0.0f);
+                fill(in, out, values);
+                const TensorShape shape{static_cast<size_t>(in), static_cast<size_t>(out)};
+                auto weights = empty(input, shape);
+                weights.copy_from(Tensor::from_vector(values, shape, Device::CPU));
+                return weights;
+            };
+            const size_t planes = input.shape()[0] * input.shape()[1];
+            const int in_h = static_cast<int>(input.shape()[2]), in_w = static_cast<int>(input.shape()[3]);
+            auto out = fp32(input).reshape(TensorShape{planes * in_h, static_cast<size_t>(in_w)});
+            if (always || in_w != width)
+                out = out.mm(matrix(in_w, width, fill_columns));
+            out = out.reshape(TensorShape{planes, static_cast<size_t>(in_h), static_cast<size_t>(width)})
+                      .transpose(1, 2)
+                      .contiguous()
+                      .reshape(TensorShape{planes * width, static_cast<size_t>(in_h)});
+            if (always || in_h != height)
+                out = out.mm(matrix(in_h, height, fill_rows));
+            return out.reshape(TensorShape{planes, static_cast<size_t>(width), static_cast<size_t>(height)})
+                .transpose(1, 2)
+                .contiguous()
+                .reshape(TensorShape{input.shape()[0], input.shape()[1], static_cast<size_t>(height), static_cast<size_t>(width)})
+                .to(input.dtype());
+        }
     } // namespace
 
     Tensor activate(const Tensor& input, Activation activation) {
@@ -192,10 +223,9 @@ namespace lfs::core::nn::portable {
     }
 
     Tensor resize_antialiased(const Tensor& input, int height, int width) {
-        // Dense [in, out] weights of the triangle filter per axis: the support widens with the downscale factor and
-        // the weights renormalize at the borders, as in the CUDA kernel.
-        const auto filter = [&](const int in, const int out) {
-            std::vector<float> values(static_cast<size_t>(in) * out, 0.0f);
+        // The triangle filter widens with the downscale factor and its weights renormalize at the borders, as in
+        // the CUDA kernel.
+        const auto filter = [](const int in, const int out, std::vector<float>& values) {
             const float scale = static_cast<float>(in) / static_cast<float>(out);
             const float support = std::max(scale, 1.0f);
             for (int target = 0; target < out; ++target) {
@@ -211,27 +241,31 @@ namespace lfs::core::nn::portable {
                 for (int source = first; source < end; ++source)
                     values[static_cast<size_t>(source) * out + target] = weight(source) / total;
             }
-            auto matrix = empty(input, TensorShape{static_cast<size_t>(in), static_cast<size_t>(out)});
-            matrix.copy_from(Tensor::from_vector(values, TensorShape{static_cast<size_t>(in), static_cast<size_t>(out)},
-                                                 Device::CPU));
-            return matrix;
         };
-        const size_t planes = input.shape()[0] * input.shape()[1];
-        const int in_h = static_cast<int>(input.shape()[2]), in_w = static_cast<int>(input.shape()[3]);
-        auto out = fp32(input).reshape(TensorShape{planes * in_h, static_cast<size_t>(in_w)});
-        if (in_w != width)
-            out = out.mm(filter(in_w, width));
-        out = out.reshape(TensorShape{planes, static_cast<size_t>(in_h), static_cast<size_t>(width)})
-                  .transpose(1, 2)
-                  .contiguous()
-                  .reshape(TensorShape{planes * width, static_cast<size_t>(in_h)});
-        if (in_h != height)
-            out = out.mm(filter(in_h, height));
-        return out.reshape(TensorShape{planes, static_cast<size_t>(width), static_cast<size_t>(height)})
-            .transpose(1, 2)
-            .contiguous()
-            .reshape(TensorShape{input.shape()[0], input.shape()[1], static_cast<size_t>(height), static_cast<size_t>(width)})
-            .to(input.dtype());
+        return resample_separable(input, height, width, filter, filter, false);
+    }
+
+    Tensor resize_bicubic_scaled(const Tensor& input, int height, int width, float inverse_scale_h,
+                                 float inverse_scale_w) {
+        const auto filter = [](const float inverse_scale) {
+            return [inverse_scale](const int in, const int out, std::vector<float>& values) {
+                constexpr float a = -0.75f;
+                const auto cubic = [](const float distance) {
+                    const float t = std::abs(distance);
+                    if (t <= 1.0f)
+                        return ((a + 2.0f) * t - (a + 3.0f)) * t * t + 1.0f;
+                    return t < 2.0f ? ((a * t - 5.0f * a) * t + 8.0f * a) * t - 4.0f * a : 0.0f;
+                };
+                for (int target = 0; target < out; ++target) {
+                    const float position = (static_cast<float>(target) + 0.5f) * inverse_scale - 0.5f;
+                    const int base = static_cast<int>(std::floor(position));
+                    for (int tap = -1; tap <= 2; ++tap)
+                        values[static_cast<size_t>(std::clamp(base + tap, 0, in - 1)) * out + target] +=
+                            cubic(position - static_cast<float>(base + tap));
+                }
+            };
+        };
+        return resample_separable(input, height, width, filter(inverse_scale_h), filter(inverse_scale_w), true);
     }
 
     Tensor pool(const Tensor& input, int kh, int kw, int sh, int sw, int ph, int pw, bool average, bool count_include_pad) {

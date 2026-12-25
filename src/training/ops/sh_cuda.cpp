@@ -259,10 +259,10 @@ namespace lfs::training {
             std::span<const Tensor> parts, char* data, const core::TensorShape shape,
             const core::DataType dtype, core::TensorExecutionTarget target) {
             const auto stream = static_cast<cudaStream_t>(target.native_handle());
-            Tensor result = Tensor::from_blob(data, shape, core::Device::CUDA, dtype, stream);
+            Tensor result = Tensor::from_blob(data, shape, core::Device::GPU, dtype, stream);
             std::size_t offset = 0;
             for (const Tensor& part : parts) {
-                assert(part.is_contiguous() && part.device() == core::Device::CUDA &&
+                assert(part.is_contiguous() && part.device() == core::Device::GPU &&
                        part.dtype() == dtype);
                 core::waitForCUDAStream(stream, part.stream());
                 LFS_CUDA_CHECK(cudaMemcpyAsync(data + offset, part.data_ptr(), part.bytes(),

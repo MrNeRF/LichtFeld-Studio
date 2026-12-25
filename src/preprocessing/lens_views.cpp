@@ -69,6 +69,18 @@ namespace lfs::preprocessing {
     void sample_lens_face(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face, core::Tensor& face_rgb) {
         run("sampleFace", camera, face, {&lens_rgb, &face_rgb}, size_t(face.size) * face.size);
     }
+    void sample_lens_face_u8(const core::Tensor& lens_rgb, const core::Tensor* valid_mask, const LensCamera& camera, const LensFace& face,
+                             core::Tensor& face_rgb, core::Tensor* face_mask) {
+        const auto pixels = size_t(face.size) * face.size;
+        const auto lens_pixels = size_t(camera.width) * camera.height;
+        const auto bytes = [](const core::Tensor& tensor, const size_t count) {
+            return tensor.dtype() == core::DataType::UInt8 && tensor.numel() == count && tensor.is_contiguous();
+        };
+        LFS_ASSERT_MSG(bytes(lens_rgb, lens_pixels * 3) && bytes(face_rgb, pixels * 3) &&
+                           (!valid_mask || bytes(*valid_mask, lens_pixels)) && (!face_mask || bytes(*face_mask, pixels)),
+                       "Lens face sampling needs contiguous 8-bit images of the camera and face size");
+        run("sampleFaceU8", camera, face, {&lens_rgb, valid_mask, &face_rgb, face_mask}, pixels);
+    }
     void project_face_to_lens(const LensCamera& camera, const LensFace& face, const core::Tensor& points, const core::Tensor& normals, const core::Tensor& mask,
                               core::Tensor& distance, core::Tensor& normal, core::Tensor& weight) {
         run("projectFace", camera, face, {&points, &normals, &mask, &distance, &normal, &weight}, size_t(camera.width) * camera.height);

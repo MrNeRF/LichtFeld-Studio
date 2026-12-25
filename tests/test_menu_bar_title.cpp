@@ -14,10 +14,12 @@
 #include "screen/screen_service.hpp"
 #include "screen/view3d_space.hpp"
 #include "test_view_targets.hpp"
+#include "theme/theme.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/visualizer.hpp"
 #include <SDL3/SDL_keycode.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <nlohmann/json.hpp>
@@ -862,22 +864,27 @@ namespace {
         void SetUp() override {
             clock_.time = 1.0;
             MenuBarTitleTest::SetUp();
+            context_->ActivateTheme(lfs::vis::currentThemeId(), true);
             lfs::vis::gui::rml_theme::applyTheme(document_, resource("menubar.rcss"),
                                                  resource("menubar.theme.rcss"));
             context_->Update();
         }
         void expectImmediateSelection(Rml::Element* button) {
             ASSERT_NE(button, nullptr);
-            const auto plain = button->GetProperty("background-color")->ToString();
+            const auto fill = [button] {
+                return std::array{button->GetProperty("background-color")->ToString(),
+                                  button->GetProperty("decorator")->ToString()};
+            };
+            const auto plain = fill();
             for (bool selected : {true, true, false, false, true, false}) {
                 SCOPED_TRACE(::testing::Message() << button->GetId() << " selected=" << selected);
                 button->SetClass("selected", selected);
                 context_->Update();
-                const auto immediate = button->GetProperty("background-color")->ToString();
-                // A cached menu must already have its final color on the change frame.
+                const auto immediate = fill();
+                // A cached menu must already have its final fill on the change frame.
                 clock_.time += 1.0;
                 context_->Update();
-                const auto settled = button->GetProperty("background-color")->ToString();
+                const auto settled = fill();
                 EXPECT_EQ(immediate, settled);
                 if (selected)
                     EXPECT_NE(settled, plain);
@@ -909,6 +916,27 @@ namespace {
             const auto transition = el(id)->GetProperty("transition")->ToString();
             EXPECT_EQ(transition, "none");
         }
+    }
+
+    TEST_F(MenuBarToolbarTest, StartupOnlyConsumesWindowChromeGestures) {
+        const auto pointer = [&](const char* id, const bool pressed) {
+            auto* element = el(id);
+            const auto origin = element->GetAbsoluteOffset(Rml::BoxArea::Border);
+            const auto size = element->GetBox().GetSize(Rml::BoxArea::Border);
+            return bar_.handleStartupWindowControlPointer(
+                origin.x + size.x / 2.0f, origin.y + size.y / 2.0f, pressed);
+        };
+        for (const auto* id : {"menu-window-minimize", "menu-window-maximize", "menu-window-close"}) {
+            SCOPED_TRACE(id);
+            ASSERT_NE(el(id), nullptr);
+            EXPECT_FALSE(pointer(id, false));
+            EXPECT_TRUE(pointer(id, true));
+            EXPECT_TRUE(pointer(id, false));
+            EXPECT_FALSE(pointer(id, false));
+        }
+        ASSERT_NE(el("menu-window-toggle-ui"), nullptr);
+        EXPECT_FALSE(pointer("menu-window-toggle-ui", true));
+        EXPECT_FALSE(pointer("menu-window-toggle-ui", false));
     }
 
     TEST_F(MenuBarTitleTest, ToolbarStaysReachableAcrossWindowSizesAndScales) {

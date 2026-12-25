@@ -35,6 +35,7 @@
 #include "gui/ui_context.hpp"
 #include "gui/utils/drag_drop_native.hpp"
 #include "rendering/render_target_id.hpp"
+#include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_reference_renderer.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/gui/video_widget_interface.hpp"
@@ -57,6 +58,10 @@
 
 struct SDL_Cursor;
 
+namespace lfs::vis::op {
+    class ModelAlignmentTest;
+}
+
 namespace lfs::vis {
     class OrthographicZoomTest;
     class WindowInputDispatchTest;
@@ -64,6 +69,7 @@ namespace lfs::vis {
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
     class WindowManager;
     class GraphicsImportErrorScope;
+    struct CameraOptics;
     class VisualizerImplResetTest_RecoveryDeclineKeepsSidecarSuppressesRepeatAndExplicitSaveDeletesIt_Test;
     class VisualizerImplResetTest_NewProjectClearsRecoveryPromptPendingSoNextOpenProceeds_Test;
     class VisualizerImplResetTest_RecoveredPublishUsesRecoveredCommitKind_Test;
@@ -74,6 +80,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_StartupWithCleanLastSessionLeavesBlankSession_Test;
     class VisualizerImplResetTest_UiVisibilityWaitsForMatchingFrame_Test;
     class UiVisibilityTransitionTest_UiVisibilityWaitsForMatchingFrame_Test;
+    class UiVisibilityTransitionTest_BottomDockActivationFollowsPendingLayoutAndIgnoresFloatingPanels_Test;
     class VisualizerImplResetTest_UiVisibilityTimeoutCommitsRequestedLayout_Test;
     class UiVisibilityTransitionTest_UiVisibilityTimeoutCommitsRequestedLayout_Test;
     class UiVisibilityTransitionTest_UiVisibilityFinishesWithoutWaitingForFullscreenGuard_Test;
@@ -89,6 +96,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_StartupScansLegacyRecoveryDirectory_Test;
     class VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
     class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
+    class VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
 
     namespace gui {
         class NativeScenePanel;
@@ -110,6 +118,11 @@ namespace lfs::vis {
 
         class LFS_VIS_API GuiManager {
         public:
+            // The composition inputs of one offscreen render: background and camera effects.
+            [[nodiscard]] static ViewportFrameDesc offscreenViewportDesc(
+                const RenderSettings& settings, const glm::mat4& view, const CameraOptics& lens,
+                std::uint32_t render_height, glm::vec2 aperture_half_extent,
+                glm::vec2 ortho_shear = {0.0f, 0.0f});
             void beginImportRenderCheck();
             void endImportRenderCheck();
             std::optional<std::string> pollImportRenderCheck(const core::Uuid& provisional_node);
@@ -143,6 +156,7 @@ namespace lfs::vis {
                 return rmlui_manager_.requestNativeWindowCapture(panel_id, std::move(callback));
             }
             RmlUIManager::InputDispatchResult dispatchInputEvent(const SDL_Event& event);
+            [[nodiscard]] RmlUIManager& rmluiManager() { return rmlui_manager_; }
             void ensureCjkFontsLoaded() { rmlui_manager_.ensureCjkFontsLoaded(); }
 
             // Sub-manager access
@@ -163,6 +177,12 @@ namespace lfs::vis {
             // store change or UI event would trigger it.
             void requestViewportOverlaySync() { rml_viewport_overlay_.requestDocumentSync(); }
             void focusMainPanelTab(std::string panel_id) { revealPanel(panel_id); }
+            // Shows an enabled area panel: opens its editor unless it is open, and expands a
+            // collapsed dock around it.
+            void openPanelArea(const std::string& id);
+            // Height in window pixels of the area that shows a bottom panel; 0 without one.
+            [[nodiscard]] float bottomAreaHeight() const;
+            void setBottomAreaHeight(float height);
             [[nodiscard]] GlobalContextMenu& globalContextMenu() { return *global_context_menu_; }
             [[nodiscard]] ScreenHost& screenHost() { return screen_host_; }
             [[nodiscard]] const ScreenHost& screenHost() const { return screen_host_; }
@@ -181,6 +201,13 @@ namespace lfs::vis {
             // Viewport region access
             glm::vec2 getViewportPos() const;
             glm::vec2 getViewportSize() const;
+            // Only the active view carries the overlay with the top bar.
+            [[nodiscard]] float splitTopBarClearance(const ViewId view) const noexcept {
+                return view == viewport_layout_.view ? rml_viewport_overlay_.splitTopBarClearance() : 0.0f;
+            }
+            [[nodiscard]] float splitDividerTopClearance(const ViewId view) const noexcept {
+                return view == viewport_layout_.view ? rml_viewport_overlay_.effectiveSplitDividerClearance() : 0.0f;
+            }
             void commitUiVisibilityTransitionIfFrameReady(bool frame_ready);
             [[nodiscard]] bool isUiHidden() const { return ui_hidden_; }
             [[nodiscard]] ViewportLayout viewportLayout() const { return viewport_layout_; }
@@ -240,11 +267,12 @@ namespace lfs::vis {
             [[nodiscard]] std::optional<double> secondsUntilTooltipReveal() const;
             [[nodiscard]] bool isStartupVisible() const { return startup_overlay_.isVisible(); }
             void dismissStartupOverlay() { startup_overlay_.dismiss(); }
-            [[nodiscard]] bool isStartupBlockingInput() const {
-                return startup_overlay_.blocksUnderlayInput();
-            }
+            [[nodiscard]] bool isStartupBlockingInput() const;
+            [[nodiscard]] bool isStartupLoadPending() const;
+            [[nodiscard]] bool shouldDeferFileAssociationPrompt() const;
             void setStartupPluginLoadState(bool started, bool active, float progress,
                                            const std::string& stage);
+            void setStartupGpuProgress(std::optional<GpuProgress> progress);
             // Rebuild static @tr: RML content after a runtime language switch.
             // The reload is deferred until no RML interaction is active.
             void requestLocalizationUiRefresh();
@@ -271,6 +299,7 @@ namespace lfs::vis {
             std::string import_render_error_;
             std::unique_ptr<GraphicsImportErrorScope> import_error_capture_;
             friend class lfs::vis::WindowInputDispatchTest;
+            friend class lfs::vis::op::ModelAlignmentTest;
             friend class lfs::vis::SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoveryDeclineKeepsSidecarSuppressesRepeatAndExplicitSaveDeletesIt_Test;
             friend class lfs::vis::VisualizerImplResetTest_NewProjectClearsRecoveryPromptPendingSoNextOpenProceeds_Test;
@@ -282,6 +311,7 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_StartupWithCleanLastSessionLeavesBlankSession_Test;
             friend class lfs::vis::VisualizerImplResetTest_UiVisibilityWaitsForMatchingFrame_Test;
             friend class lfs::vis::UiVisibilityTransitionTest_UiVisibilityWaitsForMatchingFrame_Test;
+            friend class lfs::vis::UiVisibilityTransitionTest_BottomDockActivationFollowsPendingLayoutAndIgnoresFloatingPanels_Test;
             friend class lfs::vis::VisualizerImplResetTest_UiVisibilityTimeoutCommitsRequestedLayout_Test;
             friend class lfs::vis::UiVisibilityTransitionTest_UiVisibilityTimeoutCommitsRequestedLayout_Test;
             friend class lfs::vis::UiVisibilityTransitionTest_UiVisibilityFinishesWithoutWaitingForFullscreenGuard_Test;
@@ -297,6 +327,7 @@ namespace lfs::vis {
             friend class lfs::vis::VisualizerImplResetTest_StartupScansLegacyRecoveryDirectory_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverTempWithSidecarThenDiscardExitLeavesNoTempFiles_Test;
             friend class lfs::vis::VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
+            friend class lfs::vis::VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
             [[nodiscard]] ViewportLayout activeViewportLayout(const ScreenState& screen) const;
             void syncEditorFlags();
             void applyScreenCursor(screen::GestureCursor cursor);
@@ -376,6 +407,12 @@ namespace lfs::vis {
             void queueUiVisibilityToggle();
             void queueSideDockToggle(lfs::core::SideDock side);
             void revealPanel(const std::string& id);
+            // Edits the screen on the viewer thread; `edit` returns whether the layout changed.
+            void editScreenAreas(const std::function<bool(screen::Screen&)>& edit);
+            // Editors of the open areas that show bottom panels, the timeline last.
+            [[nodiscard]] std::vector<std::string> bottomPanelEditors() const;
+            // Closes every open bottom area, or opens the ones it closed before.
+            void toggleBottomAreas();
             void requestUiVisibilityToggle();
             void updateUiVisibilityTransition();
             void commitUiVisibilityTransition(bool matched_frame);
@@ -445,6 +482,7 @@ namespace lfs::vis {
 
             // Panel layout and viewport
             bool sequencer_visible_ = false;
+            std::vector<std::string> hidden_bottom_editors_;
             ViewportLayout viewport_layout_;
             bool force_exit_ = false;
             bool exit_confirmation_requested_ = false;
@@ -544,6 +582,7 @@ namespace lfs::vis {
             std::optional<bool> sequencer_flag_seen_;
             // Axis widget hover in the last drawn frame (see GizmoManager::viewportGizmoHover).
             int drawn_viewport_gizmo_hover_ = -1;
+            bool drawn_pointer_in_viewport_ = false;
             bool dock_resize_interaction_active_ = false;
             std::uint64_t last_pre_scene_panel_sync_generation_ = 0;
 

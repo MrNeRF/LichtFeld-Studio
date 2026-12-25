@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "calibration_correction.hpp"
 #include "core/assert.hpp"
+#include "core/distortion_model.hpp"
 #include "core/logger.hpp"
 #include "core/nn/ops.hpp"
 #include "core/tensor_backend.hpp"
@@ -19,6 +20,7 @@ namespace lfs::training {
         : ops_(training_ops(default_gpu_backend()).calibration), step_(step), field_(Tensor::zeros({static_cast<size_t>(slots), size_t(grid), size_t(grid), 2}, Device::GPU)) {
         if (!ops_)
             throw std::runtime_error("Calibration correction is unavailable on the selected device");
+        lens_ops_ = training_op_extensions(default_gpu_backend()).calibration_lens;
     }
 
     CalibrationCorrection::Lens CalibrationCorrection::lens(CameraModelType model, float fx, float fy, int width, int height) {
@@ -109,26 +111,40 @@ namespace lfs::training {
             if (!buffer.is_valid() || buffer.shape() != shape || buffer.dtype() != dtype)
                 buffer = Tensor::empty(shape, Device::GPU, dtype);
         }
-        int chunks_for(CalibrationCorrection::Tile t) {
-            const int cells = t.side - 1;
-            return (((t.width + cells - 1) / cells) * ((t.height + cells - 1) / cells) + 511) / 512;
-        }
     } // namespace
+
+    int CalibrationCorrection::chunks() const {
+        const int cells = tile_.side - 1;
+        const int cell_pixels = ((tile_.width + cells - 1) / cells) * ((tile_.height + cells - 1) / cells);
+        if (!lens_ops_)
+            return (cell_pixels + 511) / 512;
+        // The cells of a source lens are not rectangles of the photograph, so they are summed whole.
+        return lens_.view.view ? 1 : std::clamp((cell_pixels + 2047) / 2048, 1, 8);
+    }
 
     Tensor CalibrationCorrection::warp(int slot, float fx, float fy, int x, int y, const Tensor& photo, const Tensor& render,
                                        Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile, const Composite* composite,
-                                       bool wrap) {
-        return sample_image(slot, fx * .001f, fy * .001f, x, y, photo, render, mask, structure, edge, first_tile, composite, wrap);
+                                       bool wrap, const UndistortParams* view) {
+        return sample_image(slot, fx * .001f, fy * .001f, x, y, photo, render, mask, structure, edge, first_tile, composite, wrap, view);
     }
 
     Tensor CalibrationCorrection::sample_image(int slot, float sx, float sy, int x, int y, const Tensor& photo, const Tensor& render,
                                                Tensor& mask, Tensor& structure, Tensor& edge, bool first_tile,
-                                               const Composite* composite, bool wrap) {
+                                               const Composite* composite, bool wrap, const UndistortParams* view) {
+        LFS_ASSERT(photo.is_valid() && render.is_valid() && photo.device() == Device::GPU && render.device() == Device::GPU &&
+                   photo.ndim() == 3 && photo.shape()[0] == 3 && render.ndim() == 3 && render.shape()[0] == 3);
+        if (view && view->view && !lens_ops_)
+            throw std::runtime_error("Calibration correction of wide lenses is unavailable on the selected device");
         const auto w = render.shape()[2], h = render.shape()[1];
         tile_ = {int(photo.shape()[2]), int(photo.shape()[1]), x, y, int(w), int(h), int(field_.shape()[1]), sx, sy, wrap};
+        lens_ = {};
+        if (view) {
+            lens_.view = *view;
+            lens_.limit = fisheye_radial_limit(view->distortion);
+        }
         slot_ = slot;
         first_tile_ = first_tile;
-        LFS_ASSERT(slot >= 0 && size_t(slot) < field_.shape()[0] && x >= 0 && y >= 0 &&
+        LFS_ASSERT(slot >= 0 && size_t(slot) < field_.shape()[0] && x >= 0 && y >= 0 && w > 0 && h > 0 &&
                    x + w <= photo.shape()[2] && y + h <= photo.shape()[1] && photo.is_contiguous() && render.is_contiguous());
         reserve(image_, {3, h, w});
         if (mask.is_valid())
@@ -141,7 +157,18 @@ namespace lfs::training {
             LFS_ASSERT(composite->alpha->is_contiguous() && composite->alpha->numel() * 3 == photo.numel() &&
                        (composite->background->numel() == 3 || composite->background->numel() == photo.numel()));
         }
-        ops_->sample(tile_, field_, slot, photo, render, image_, {mask, structure, edge, mask_, structure_, edge_, composite ? composite->alpha : nullptr, composite ? composite->background : nullptr, composite ? composite->stable_background : nullptr, composite ? composite->stable : nullptr});
+        const gpu_ops::CalibrationMaps maps{mask, structure, edge, mask_, structure_, edge_,
+                                            composite ? composite->alpha : nullptr,
+                                            composite ? composite->background : nullptr,
+                                            composite ? composite->stable_background : nullptr,
+                                            composite ? composite->stable : nullptr};
+        if (lens_ops_) {
+            reserve(validity_, {h, w}, DataType::UInt8);
+            lens_ops_->sample(tile_, lens_, field_, slot, photo, render, image_, validity_, maps);
+        } else {
+            validity_ = {};
+            ops_->sample(tile_, field_, slot, photo, render, image_, maps);
+        }
         if (mask.is_valid())
             mask = mask_;
         if (structure.is_valid())
@@ -152,15 +179,36 @@ namespace lfs::training {
     }
 
     void CalibrationCorrection::accumulate(const Tensor& render, const Tensor& gradient, const Tensor& weight,
-                                           float values, int margin) {
-        const int cells = tile_.side - 1, chunks = chunks_for(tile_);
-        reserve(partials_, {size_t(cells * cells), size_t(chunks), 21});
-        ops_->accumulate(tile_, field_, slot_, image_, render, gradient, weight, values, margin, chunks, first_tile_, partials_);
+                                           float values, int margin, const Tensor& gpu_values) {
+        const int cells = tile_.side - 1, chunk_count = chunks();
+        reserve(partials_, {size_t(cells * cells), size_t(chunk_count), 21});
+        if (lens_ops_)
+            lens_ops_->accumulate(tile_, lens_, field_, slot_, image_, render, gradient, weight, validity_, values, gpu_values,
+                                  margin, chunk_count, first_tile_, partials_);
+        else
+            ops_->accumulate(tile_, field_, slot_, image_, render, gradient, weight, values, gpu_values, margin, chunk_count,
+                             first_tile_, partials_);
+    }
+
+    const Tensor& CalibrationCorrection::validity() const {
+        if (!validity_.is_valid() && image_.is_valid()) {
+            auto inside = Tensor::ones({size_t(3), size_t(tile_.h), size_t(tile_.w)}, Device::GPU);
+            ops_->clear_outside(tile_, field_, slot_, inside);
+            validity_ = inside.slice(0, 0, 1).squeeze(0).gt(0.f).to(DataType::UInt8);
+        }
+        return validity_;
     }
 
     void CalibrationCorrection::clear_outside(Tensor& gradient) const {
-        LFS_ASSERT(gradient.is_contiguous() && gradient.dtype() == DataType::Float32 && gradient.numel() == size_t(3) * tile_.w * tile_.h);
-        ops_->clear_outside(tile_, field_, slot_, gradient);
+        const size_t pixels = size_t(tile_.w) * tile_.h;
+        LFS_ASSERT(gradient.is_valid() && gradient.is_contiguous() && gradient.dtype() == DataType::Float32 &&
+                   (gradient.numel() == pixels || gradient.numel() == 3 * pixels));
+        if (lens_ops_)
+            lens_ops_->clear_outside(validity(), gradient);
+        else if (gradient.numel() == pixels)
+            gradient.copy_from(gradient * validity().to(DataType::Float32).view(gradient.shape()));
+        else
+            ops_->clear_outside(tile_, field_, slot_, gradient);
     }
 
     Tensor CalibrationCorrection::follow(const Tensor& prior, bool normal) const {
@@ -172,11 +220,27 @@ namespace lfs::training {
         // The field is read at the prior's own pixel centres, its displacement scaled to the prior's pixels.
         const Tile t{w, h, 0, 0, w, h, tile_.side, tile_.sx * w / tile_.width, tile_.sy * h / tile_.height, tile_.wrap};
         auto output = Tensor::empty(shape, Device::GPU);
-        ops_->follow(t, field_, slot_, prior, output, channels);
+        if (lens_ops_) {
+            auto lens = lens_;
+            if (lens.view.view) {
+                lens.view.dst_fx *= float(w) / tile_.width;
+                lens.view.dst_cx *= float(w) / tile_.width;
+                lens.view.dst_fy *= float(h) / tile_.height;
+                lens.view.dst_cy *= float(h) / tile_.height;
+                lens.view.dst_width = w;
+                lens.view.dst_height = h;
+            }
+            lens_ops_->follow(t, lens, field_, slot_, prior, output, channels);
+        } else {
+            ops_->follow(t, field_, slot_, prior, output, channels);
+        }
         return output;
     }
 
     void CalibrationCorrection::update() {
-        ops_->update(tile_, field_, slot_, partials_, chunks_for(tile_), step_);
+        if (lens_ops_)
+            lens_ops_->update(tile_, lens_, field_, slot_, partials_, chunks(), step_);
+        else
+            ops_->update(tile_, field_, slot_, partials_, chunks(), step_);
     }
 } // namespace lfs::training

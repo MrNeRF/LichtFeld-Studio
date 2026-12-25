@@ -5,9 +5,11 @@
 #include "gui/gallery_scene_publication.hpp"
 #include "core/native_fs.hpp"
 
+#include "core/environment_math.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/provenance.hpp"
+#include "core/skybox_shell.hpp"
 #include "core/splat_data_transform.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_completion.hpp"
@@ -15,8 +17,11 @@
 #include "io/exporter.hpp"
 #include "io/loader.hpp"
 #include "io/selection_chapter.hpp"
+#include "io/temporal_ply.hpp"
+#include "rendering/coordinate_conventions.hpp"
 #include "rendering/environment_image.hpp"
 #include "rendering/rendering_types.hpp"
+#include "training/checkpoint.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +29,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <glm/gtc/type_ptr.hpp>
 #include <nlohmann/json.hpp>
@@ -40,6 +46,24 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] bool isEncodedSplatKind(const std::string_view kind) noexcept {
             return kind == "ply" || kind == "sog" || kind == "ssog" || kind == "spz";
+        }
+
+        // Inverse of ACES filmic + gamma 1/2.2 so baked skybox equirect maps round-trip through HDR viewers.
+        [[nodiscard]] float inverseAcesSrgb(const float srgb_in) noexcept {
+            const float srgb = std::clamp(srgb_in, 0.0f, 0.995f);
+            if (!(srgb > 0.0f))
+                return 0.0f;
+            const double y = std::pow(static_cast<double>(srgb), 2.2);
+            constexpr double kA = 2.51;
+            constexpr double kB = 0.03;
+            constexpr double kC = 2.43;
+            constexpr double kD = 0.59;
+            constexpr double kE = 0.14;
+            const double qa = kA - kC * y;
+            const double qb = kB - kD * y;
+            const double qc = -kE * y;
+            const double disc = std::max(qb * qb - 4.0 * qa * qc, 0.0);
+            return static_cast<float>(std::max((-qb + std::sqrt(disc)) / (2.0 * qa), 0.0));
         }
 
         [[nodiscard]] const char* requestedFallbackExtension(const ExportFormat format) noexcept {
@@ -107,6 +131,199 @@ namespace lfs::vis::gui {
         void throwIfCanceled(const std::function<bool()>& canceled, const char* message) {
             if (canceled && canceled())
                 throw std::runtime_error(message);
+        }
+
+        [[nodiscard]] bool hasSkyboxBackgroundNode(const std::vector<GalleryScenePublishNode>& nodes) noexcept {
+            return nodes.size() > 1 &&
+                   std::ranges::any_of(nodes, [](const auto& node) {
+                       return core::is_skybox_background_node_name(node.name);
+                   });
+        }
+
+        // Materializes and merges all visible splat nodes with the Background skybox shell
+        // into a single published node so Portal uploads produce one combined file in every format.
+        void mergeSkyboxBackgroundNodes(GalleryScenePublishRequest& request,
+                                        const std::function<bool(float, const std::string&)>& report,
+                                        const std::function<bool()>& canceled,
+                                        const float progress_span,
+                                        core::TensorCompletion& completion) {
+            struct MaterializedNode {
+                std::shared_ptr<core::SplatData> data;
+                glm::mat4 world_transform{1.0f};
+                std::string name;
+                bool is_background = false;
+            };
+
+            std::vector<MaterializedNode> materialized;
+            materialized.reserve(request.nodes.size());
+            const size_t total_inputs = request.nodes.size();
+            for (size_t i = 0; i < total_inputs; ++i) {
+                throwIfCanceled(canceled, "Scene preparation canceled.");
+                if (report && !report(static_cast<float>(i) / static_cast<float>(total_inputs) * progress_span,
+                                      "Preparing scene for upload"))
+                    throw std::runtime_error("Scene preparation canceled.");
+
+                auto& published = request.nodes[i];
+                if (auto& live = published.snapshot;
+                    live.data && live.row_count == static_cast<size_t>(live.data->size())) {
+                    if (auto without_noise = core::without_noise_infill(*live.data)) {
+                        live.row_count = without_noise->size();
+                        live.data = std::make_shared<core::SplatData>(std::move(*without_noise));
+                    }
+                }
+
+                request.materialized_payload = true;
+                std::shared_ptr<core::SplatData> data;
+                if (published.load_payload) {
+                    data = published.load_payload(completion);
+                    if (!data)
+                        throw std::runtime_error("Embedded asset is not splat data.");
+                    if (data->temporal_time_range)
+                        throw std::runtime_error("Gallery publication requires static splats.");
+                    if (auto without_noise = core::without_noise_infill(*data))
+                        data = std::make_shared<core::SplatData>(std::move(*without_noise));
+                    if (published.metadata_known)
+                        data->set_active_sh_degree(published.snapshot.active_sh_degree);
+                } else {
+                    data = published.snapshot.materialize();
+                }
+                if (data)
+                    if (const auto backend = core::gpu_backend_of(data->means_raw()))
+                        completion.include(*backend);
+
+                if (!data || data->visible_count() == 0)
+                    continue;
+                materialized.push_back(MaterializedNode{
+                    .data = std::move(data),
+                    .world_transform = published.snapshot.world_transform,
+                    .name = std::move(published.name),
+                    .is_background = false,
+                });
+                materialized.back().is_background = core::is_skybox_background_node_name(materialized.back().name);
+            }
+
+            if (materialized.empty())
+                throw std::runtime_error("There are no visible splats to upload.");
+
+            // Keep the first non-background node primary so the single published asset keeps the model name.
+            if (const auto primary = std::ranges::find_if(materialized, [](const auto& item) {
+                    return !item.is_background;
+                });
+                primary != materialized.end() && primary != materialized.begin()) {
+                std::rotate(materialized.begin(), primary, primary + 1);
+            }
+
+            const bool merged_background =
+                std::ranges::any_of(materialized, [](const auto& item) { return item.is_background; });
+
+            if (materialized.size() == 1) {
+                auto& single = materialized.front();
+                GalleryScenePublishNode node;
+                node.name = std::move(single.name);
+                node.snapshot.world_transform = single.world_transform;
+                node.snapshot.row_count = single.data->size();
+                node.snapshot.active_sh_degree = single.data->get_active_sh_degree();
+                node.snapshot.antialiased = single.data->is_antialiased();
+                node.snapshot.data = std::move(single.data);
+                node.metadata_known = true;
+                request.nodes.clear();
+                request.nodes.push_back(std::move(node));
+                if (merged_background)
+                    request.skybox_sh.reset();
+                return;
+            }
+
+            throwIfCanceled(canceled, "Scene preparation canceled.");
+            const std::string merged_name = materialized.front().name;
+            const glm::mat4 first_transform = materialized.front().world_transform;
+            const bool all_same_transform = std::ranges::all_of(materialized, [&](const auto& item) {
+                return item.world_transform == first_transform;
+            });
+            const glm::mat4 merged_transform = all_same_transform ? first_transform : glm::mat4{1.0f};
+
+            int merged_sh_degree = 0;
+            bool has_non_background = false;
+            for (const auto& item : materialized) {
+                if (!item.is_background) {
+                    has_non_background = true;
+                    merged_sh_degree = std::max(merged_sh_degree, item.data->get_active_sh_degree());
+                }
+            }
+            if (!has_non_background) {
+                for (const auto& item : materialized)
+                    merged_sh_degree = std::max(merged_sh_degree, item.data->get_active_sh_degree());
+            }
+            merged_sh_degree = std::clamp(merged_sh_degree, 0, 3);
+
+            std::optional<core::SkyboxShellBounds> bg_bounds;
+            glm::mat4 world_to_bg{1.0f};
+            glm::mat4 bg_world_transform{1.0f};
+            if (merged_background) {
+                const auto bg_it = std::ranges::find_if(materialized, [](const auto& item) {
+                    return item.is_background;
+                });
+                if (bg_it != materialized.end()) {
+                    bg_bounds = core::compute_skybox_shell_bounds_from_shell(*bg_it->data);
+                    if (bg_bounds) {
+                        bg_world_transform = bg_it->world_transform;
+                        world_to_bg = glm::inverse(bg_world_transform);
+                    }
+                }
+            }
+
+            // Scene::mergeSplatsWithTransforms and Float32 shN extraction run on the GPU,
+            // so ensure each input is resident there before pruning or merging.
+            std::deque<core::SplatData> gpu_owned;
+            std::vector<std::pair<const core::SplatData*, glm::mat4>> merge_inputs;
+            merge_inputs.reserve(materialized.size());
+            for (const auto& item : materialized) {
+                const core::SplatData* src = item.data.get();
+                const bool needs_gpu =
+                    src->means_raw().device() != core::Device::GPU ||
+                    (src->shN_raw().is_valid() && src->shN_raw().numel() > 0 &&
+                     src->shN_raw().device() != core::Device::GPU);
+                if (needs_gpu)
+                    src = &gpu_owned.emplace_back(src->to(core::Device::GPU));
+                if (bg_bounds && !item.is_background) {
+                    const glm::mat4 model_to_bg =
+                        (item.world_transform == bg_world_transform)
+                            ? glm::mat4{1.0f}
+                            : (world_to_bg * item.world_transform);
+                    if (auto inside = core::with_splats_inside_skybox(*src, *bg_bounds, model_to_bg)) {
+                        if (needs_gpu) {
+                            gpu_owned.back() = std::move(*inside);
+                            src = &gpu_owned.back();
+                        } else {
+                            src = &gpu_owned.emplace_back(std::move(*inside));
+                        }
+                    }
+                }
+                merge_inputs.emplace_back(src, all_same_transform ? glm::mat4{1.0f} : item.world_transform);
+            }
+
+            auto merged = core::Scene::mergeSplatsWithTransforms(
+                merge_inputs, core::Scene::MergeStorageMode::Clone, merged_sh_degree);
+            completion.include_current_gpu();
+            // Release source tensors immediately so peak VRAM during SSOG/SOG encoding stays single-model.
+            merge_inputs.clear();
+            gpu_owned.clear();
+            materialized.clear();
+            request.nodes.clear();
+
+            if (!merged || merged->visible_count() == 0)
+                throw std::runtime_error("There are no visible splats to upload.");
+
+            GalleryScenePublishNode combined;
+            combined.name = merged_name;
+            combined.snapshot.world_transform = merged_transform;
+            combined.snapshot.row_count = merged->size();
+            combined.snapshot.active_sh_degree = merged->get_active_sh_degree();
+            combined.snapshot.antialiased = merged->is_antialiased();
+            combined.snapshot.data = std::shared_ptr<core::SplatData>(std::move(merged));
+            combined.metadata_known = true;
+            request.nodes.push_back(std::move(combined));
+            if (merged_background)
+                request.skybox_sh.reset();
         }
 
     } // namespace
@@ -383,6 +600,40 @@ namespace lfs::vis::gui {
             }
             if (publication.environment_source.empty())
                 throw std::runtime_error("gallery_project_hdr_unavailable: The HDR background file is missing.");
+        } else if (settings->environment_mode == EnvironmentBackgroundMode::Skysphere) {
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+            if (const auto ckpt_uuid = document->bound_checkpoint_uuid(); ckpt_uuid && *ckpt_uuid) {
+                if (const auto* checkpoint = document->find_checkpoint(**ckpt_uuid)) {
+                    (void)checkpoint->visit_stream(
+                        [&](std::istream& input, const std::uint64_t bytes) -> lfs::Result<void> {
+                            if (auto header = core::load_checkpoint_header(input, bytes)) {
+                                if (auto parsed = lfs::training::load_checkpoint_skybox(input, bytes, *header)) {
+                                    skybox =
+                                        std::make_shared<const lfs::core::SkyboxSHSnapshot>(std::move(*parsed));
+                                }
+                            }
+                            return {};
+                        });
+                }
+            }
+            if (skybox) {
+                publication.skybox_sh = std::move(skybox);
+                publication.skybox_exposure = settings->environment_exposure;
+                publication.skybox_rotation_degrees = settings->environment_rotation_degrees;
+                if (publication.nodes.size() == 1) {
+                    const glm::mat4 vis_transform =
+                        rendering::dataWorldTransformToVisualizerWorld(
+                            publication.nodes.front().snapshot.world_transform);
+                    publication.skybox_world_to_data =
+                        glm::transpose(rendering::orthonormalizedRotation(vis_transform));
+                } else {
+                    publication.skybox_world_to_data = rendering::DATA_TO_VISUALIZER_WORLD_AXES;
+                }
+            } else {
+                publication.published_render["environment_mode"] =
+                    static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                publication.published_render["environment_mode_skysphere"] = false;
+            }
         }
         verifyGalleryProjectCommit(source.source_path, commit_uuid);
     }
@@ -415,6 +666,23 @@ namespace lfs::vis::gui {
     void writeGalleryScenePublication(GalleryScenePublishRequest& request,
                                       const std::function<bool(float, const std::string&)>& report,
                                       const std::function<bool()>& canceled) {
+        for (const auto& node : request.nodes) {
+            if (node.snapshot.data && node.snapshot.data->temporal_time_range)
+                throw std::runtime_error("Gallery publication requires static splats.");
+            if (!node.snapshot.data && node.encoded && node.encoded->source_kind == "ply") {
+                std::optional<bool> temporal;
+                const auto inspected = node.encoded->bytes.visit_stream([&](std::istream& stream, std::uint64_t) -> lfs::Status {
+                    temporal = io::encoded_ply_is_temporal(stream);
+                    return {};
+                });
+                if (!inspected)
+                    throw std::runtime_error(std::string(inspected.error().user_message()));
+                if (!temporal)
+                    throw std::runtime_error("The embedded PLY header is invalid.");
+                if (*temporal)
+                    throw std::runtime_error("Gallery publication requires static splats.");
+            }
+        }
         // This also settles partial extraction work during cancellation/failure.
         core::TensorCompletion completion;
         if (request.published_timeline.is_object()) {
@@ -434,6 +702,14 @@ namespace lfs::vis::gui {
         request.created_directory = true;
         lfs::core::native_fs::permissions(request.path, std::filesystem::perms::owner_all,
                                           std::filesystem::perm_options::replace);
+        const bool merged_skybox_background = hasSkyboxBackgroundNode(request.nodes);
+        const float merge_progress_span = merged_skybox_background ? 0.1f : 0.0f;
+        if (merged_skybox_background) {
+            mergeSkyboxBackgroundNodes(request, report, canceled, merge_progress_span, completion);
+            LOG_INFO("gallery stage=background_merged node_name={} row_count={} sh_degree={}",
+                     request.nodes.front().name, request.nodes.front().snapshot.row_count,
+                     request.nodes.front().snapshot.active_sh_degree);
+        }
         auto nodes = nlohmann::json::array();
         std::vector<std::pair<core::Uuid, std::filesystem::path>> embedded_files;
         namespace pj = lfs::io::project;
@@ -454,6 +730,19 @@ namespace lfs::vis::gui {
         checked(document.edit_sequencer().dom().set_json("playback_speed", request.published_playback_speed));
         auto render = request.published_render.is_null() ? project::SessionJson::object() : request.published_render;
         render["environment_reference_uuid"] = nullptr;
+        if (request.skybox_sh) {
+            // Exposure, rotation, and basis are baked into environment.lfsenv for gallery HDR playback.
+            render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::Equirectangular);
+            render["environment_mode_skysphere"] = false;
+            render["environment_exposure"] = 0.0;
+            render["environment_rotation_degrees"] = 0.0;
+        } else {
+            if (render.contains("environment_mode") && render["environment_mode"].is_number_integer() &&
+                render["environment_mode"].get<int>() == static_cast<int>(EnvironmentBackgroundMode::Skysphere)) {
+                render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+            }
+            render["environment_mode_skysphere"] = false;
+        }
         checked(document.edit_view().dom().set_json("render_settings", render));
         auto published_camera =
             request.published_camera.is_null() ? project::SessionJson{{"panel", "primary"}} : request.published_camera;
@@ -473,9 +762,11 @@ namespace lfs::vis::gui {
             return id;
         };
         const auto node_count = request.nodes.size();
-        const float geometry_span = request.environment_source.empty() ? 1.0f : 0.9f;
+        const bool has_environment = !request.environment_source.empty() || request.skybox_sh != nullptr;
+        const float geometry_start = merge_progress_span;
+        const float geometry_span = (has_environment ? 0.9f : 1.0f) - geometry_start;
         for (size_t i = 0; i < node_count; ++i) {
-            if (report && !report(static_cast<float>(i) / static_cast<float>(node_count) * geometry_span,
+            if (report && !report(geometry_start + static_cast<float>(i) / static_cast<float>(node_count) * geometry_span,
                                   "Preparing scene for upload"))
                 throw std::runtime_error("Scene preparation canceled.");
             auto& published = request.nodes[i];
@@ -498,6 +789,8 @@ namespace lfs::vis::gui {
                         loaded_payload = published.load_payload(completion);
                         if (!loaded_payload)
                             throw std::runtime_error("Embedded asset is not splat data.");
+                        if (loaded_payload->temporal_time_range)
+                            throw std::runtime_error("Gallery publication requires static splats.");
                         if (auto without_noise = core::without_noise_infill(*loaded_payload))
                             loaded_payload = std::make_shared<core::SplatData>(std::move(*without_noise));
                     }
@@ -548,8 +841,9 @@ namespace lfs::vis::gui {
                     .progress_callback =
                         [&](float progress, const std::string&) {
                             return !report ||
-                                   report((static_cast<float>(i) + progress) /
-                                              static_cast<float>(node_count) * geometry_span,
+                                   report(geometry_start +
+                                              (static_cast<float>(i) + progress) /
+                                                  static_cast<float>(node_count) * geometry_span,
                                           "Preparing scene for upload");
                         },
                     .provenance = core::make_minimal_provenance_stamp()};
@@ -603,7 +897,45 @@ namespace lfs::vis::gui {
             throw std::runtime_error("There are no visible splats to upload.");
         throwIfCanceled(canceled, "Scene preparation canceled.");
         auto metadata = nlohmann::json{{"version", 1}, {"nodes", nodes}};
-        if (!request.environment_source.empty()) {
+        if (request.skybox_sh) {
+            if (report && !report(0.95f, "Preparing skybox background"))
+                throw std::runtime_error("Scene preparation canceled.");
+            constexpr uint32_t kWidth = 256;
+            constexpr uint32_t kHeight = 128;
+            static_assert(std::endian::native == std::endian::little);
+            std::ofstream background(lfs::core::native_fs::native_path(request.path / "environment.lfsenv"),
+                                     std::ios::binary);
+            background.exceptions(std::ios::badbit | std::ios::failbit);
+            background.write("LFSENV1\0", 8);
+            background.write(reinterpret_cast<const char*>(&kWidth), 4);
+            background.write(reinterpret_cast<const char*>(&kHeight), 4);
+            const float exposure_scale = std::exp2(request.skybox_exposure);
+            const float rot_rad = glm::radians(request.skybox_rotation_degrees);
+            std::vector<float> row_pixels(static_cast<size_t>(kWidth) * 3u);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                throwIfCanceled(canceled, "Scene preparation canceled.");
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(kHeight);
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(kWidth);
+                    const auto vis_dir = core::envmath::equirectDirectionForUv(u, v);
+                    const auto rotated = core::envmath::rotateAroundY(vis_dir, rot_rad);
+                    const glm::vec3 data_dir = glm::normalize(
+                        request.skybox_world_to_data * glm::vec3(rotated.x, rotated.y, rotated.z));
+                    const auto rgb = core::eval_skybox_sh_rgb(*request.skybox_sh, data_dir.x, data_dir.y, data_dir.z);
+                    row_pixels[x * 3u + 0u] = inverseAcesSrgb(std::max(rgb[0] * exposure_scale, 0.0f));
+                    row_pixels[x * 3u + 1u] = inverseAcesSrgb(std::max(rgb[1] * exposure_scale, 0.0f));
+                    row_pixels[x * 3u + 2u] = inverseAcesSrgb(std::max(rgb[2] * exposure_scale, 0.0f));
+                }
+                background.write(reinterpret_cast<const char*>(row_pixels.data()),
+                                 static_cast<std::streamsize>(row_pixels.size() * sizeof(float)));
+            }
+            background.close();
+            metadata["environment"] = "environment.lfsenv";
+            const auto environment_id = add_reference("environment.lfsenv", "environment_map");
+            embedded_files.emplace_back(environment_id, request.path / "environment.lfsenv");
+            checked(document.edit_view().dom().set_json("render_settings.environment_reference_uuid",
+                                                        environment_id.to_string()));
+        } else if (!request.environment_source.empty()) {
             if (report && !report(0.95f, "Preparing HDR background"))
                 throw std::runtime_error("Scene preparation canceled.");
             const auto loaded = rendering::loadEnvironmentImageShared(request.environment_source);

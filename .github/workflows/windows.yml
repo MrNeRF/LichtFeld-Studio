@@ -2,24 +2,23 @@ name: Windows CUDA Build
 
 on:
   push:
-    branches: [ dev, master ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-  pull_request:
-    branches: [ dev, master ]
+    branches: [ master ]
     paths-ignore:
       - '**.md'
       - 'docs/**'
   workflow_dispatch:
 
+concurrency:
+  group: windows-cuda-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   windows-preflight:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     uses: ./.github/workflows/windows-build-preflight.yml
 
   test-plugin-venv:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v7
@@ -94,7 +93,7 @@ jobs:
 
   build-windows:
     needs: windows-preflight
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -146,13 +145,20 @@ jobs:
         shell: pwsh
         run: |
           # A restore-key match also supplies a checkout, despite cache-hit=false.
-          if (-not (Test-Path -LiteralPath "$env:VCPKG_ROOT/.git" -PathType Container)) {
-            git clone https://github.com/microsoft/vcpkg.git "$env:VCPKG_ROOT"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          if (-not (Test-Path -LiteralPath "$env:VCPKG_ROOT/vcpkg.exe" -PathType Leaf)) {
-            & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The vcpkg tool download from GitHub fails now and then; retry it before failing the job.
+          $PSNativeCommandUseErrorActionPreference = $false
+          foreach ($attempt in 1..3) {
+            if (-not (Test-Path -LiteralPath "$env:VCPKG_ROOT/.git" -PathType Container)) {
+              git clone https://github.com/microsoft/vcpkg.git "$env:VCPKG_ROOT"
+            }
+            if (Test-Path -LiteralPath "$env:VCPKG_ROOT/.git" -PathType Container) {
+              if (Test-Path -LiteralPath "$env:VCPKG_ROOT/vcpkg.exe" -PathType Leaf) { exit 0 }
+              & "$env:VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            if ($attempt -eq 3) { exit 1 }
+            Write-Host "vcpkg setup failed; retrying in $($attempt * 30)s ($($attempt + 1)/3)."
+            Start-Sleep -Seconds ($attempt * 30)
           }
 
       - name: Cache vcpkg_installed

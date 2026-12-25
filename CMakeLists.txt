@@ -185,14 +185,14 @@ if(CMAKE_HOST_APPLE)
     set(LFS_ENABLE_CUDA OFF CACHE BOOL "Build the CUDA language, toolkit, and CUDA trainer kernels" FORCE)
 endif()
 if(LFS_ENABLE_CUDA)
-    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CUDA CXX C)
+    project(LichtFeld-Studio VERSION 0.5.6 LANGUAGES CUDA CXX C)
     set(LFS_HAS_CUDA ON)
 elseif(CMAKE_HOST_APPLE)
     # Objective-C++ builds the Metal tensor backend.
-    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CXX C OBJCXX)
+    project(LichtFeld-Studio VERSION 0.5.6 LANGUAGES CXX C OBJCXX)
     set(LFS_HAS_CUDA OFF)
 else()
-    project(LichtFeld-Studio VERSION 0.5.5 LANGUAGES CXX C)
+    project(LichtFeld-Studio VERSION 0.5.6 LANGUAGES CXX C)
     set(LFS_HAS_CUDA OFF)
 endif()
 
@@ -797,9 +797,10 @@ if(LFS_BUILD_TRAINER)
 endif()
 add_subdirectory(src/media)      # Shared media library and optional CLI
 add_subdirectory(src/io)         # I/O module (lfs::io namespace)
+add_subdirectory(src/slam)       # Native camera tracking
 add_subdirectory(src/rendering)  # Rendering module (lfs::rendering namespace)
 add_subdirectory(src/sequencer)  # Sequencer module (lfs::sequencer namespace)
-add_subdirectory(src/preprocessing) # CLI preprocessing module (ONNXRuntime)
+add_subdirectory(src/preprocessing) # CLI preprocessing and shared native model cache
 add_subdirectory(src/visualizer) # Visualizer module (lfs::vis namespace)
 if(LFS_AMD_FSR3_AVAILABLE)
     add_subdirectory(src/scene_upscalers/amd_fsr3)
@@ -856,9 +857,14 @@ add_executable(${PROJECT_NAME}
     src/app/licht_command.cpp
     src/app/converter_output_paths.cpp
     src/app/converter_overwrite.cpp
+    src/app/ptx_precompile.cpp
     resources/lichtfeld-studio.rc
     resources/lichtfeld-studio.manifest
 )
+# The PTX worker is the only application source that includes the CUDA headers.
+if(LFS_HAS_CUDA)
+    target_sources(${PROJECT_NAME} PRIVATE src/app/ptx_worker.cpp)
+endif()
 # Image comparison scores with the training metrics.
 if(LFS_BUILD_TRAINER)
     target_sources(${PROJECT_NAME} PRIVATE src/app/compare.cpp)
@@ -893,7 +899,12 @@ lfs_add_windows_version_resource(lfs_py "LichtFeld Studio Python module")
 
 # The binary only carries code for these architectures; the app refuses to start on anything
 # lower instead of dying inside the first kernel launch (#1540).
-target_compile_definitions(${PROJECT_NAME} PRIVATE LFS_MIN_SM=${LFS_RUNTIME_MIN_SM})
+if(LFS_HAS_CUDA)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE
+        LFS_MIN_SM=${LFS_RUNTIME_MIN_SM}
+        $<$<BOOL:${BUILD_CUDA_PTX_ONLY}>:LFS_BUILD_CUDA_PTX_ONLY=1>
+    )
+endif()
 
 foreach(_lfs_git_version_consumer IN ITEMS
         ${PROJECT_NAME}
@@ -937,8 +948,12 @@ set(LFS_APP_INTERNAL_LINK_LIBS
     lfs_io
     lfs_video
     lfs_media
+    lfs_slam_core
     lfs_python_utils
 )
+if(LFS_HAS_CUDA)
+    list(APPEND LFS_APP_INTERNAL_LINK_LIBS lfs_slam_gpu)
+endif()
 if(LFS_BUILD_TRAINER)
     list(APPEND LFS_APP_INTERNAL_LINK_LIBS lfs_training lfs_tcp)
     if(LFS_HAS_CUDA)
@@ -955,12 +970,29 @@ target_link_libraries(${PROJECT_NAME}
         ${LFS_APP_INTERNAL_LINK_LIBS}
         $<$<BOOL:${LFS_HAS_CUDA}>:CUDA::cudart>
         $<$<BOOL:${LFS_HAS_CUDA}>:CUDA::curand>
+        OpenSSL::Crypto
         spdlog::spdlog
         taywee::args
         $<$<NOT:$<PLATFORM_ID:Darwin>>:SDL3::SDL3>
 )
 if(APPLE)
     target_link_libraries(${PROJECT_NAME} PRIVATE lfs_python_embed)
+endif()
+if(LFS_HAS_CUDA)
+    if(WIN32)
+        # WerSetFlags keeps a crashed PTX worker from raising an error dialog.
+        target_link_libraries(${PROJECT_NAME} PRIVATE wer)
+    endif()
+
+    # PTX-only Windows builds point CUDA_CACHE_PATH at the application cache in
+    # main(); the driver reads it once, when nvcuda.dll loads. Delay-loading the
+    # driver in every image the EXE loads at startup keeps that load after main().
+    if(MSVC AND BUILD_CUDA_PTX_ONLY)
+        foreach(_lfs_driver_user IN ITEMS ${PROJECT_NAME} lfs_core lfs_visualizer lfs_mcp lfs_py)
+            target_link_options(${_lfs_driver_user} PRIVATE "/DELAYLOAD:nvcuda.dll")
+            target_link_libraries(${_lfs_driver_user} PRIVATE delayimp)
+        endforeach()
+    endif()
 endif()
 
 if(LFS_USE_VULKAN)
@@ -1456,6 +1488,11 @@ elseif(WIN32)
             RUNTIME_OUTPUT_DIRECTORY              "${CMAKE_BINARY_DIR}/$<CONFIG>"
         )
     endif()
+    # Match Linux's 8 MiB default stack reservation so worker threads (std::thread inherits
+    # the executable's SizeOfStackReserve) do not hit Windows' 1 MiB default limit.
+    if(MSVC)
+        target_link_options(${PROJECT_NAME} PRIVATE "/STACK:8388608")
+    endif()
 endif()
 
 if(UNIX)
@@ -1508,7 +1545,7 @@ if(BUILD_TESTS OR BUILD_UNICODE_TEST_ONLY OR BUILD_FORMAT_TESTS OR BUILD_LOCALIZ
     enable_testing()
     add_subdirectory(tests)
     if(BUILD_UNICODE_TEST_ONLY)
-        message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R UnicodePathTest'")
+        message(STATUS "Unicode path test enabled. Build with 'ninja unicode_path_test' and run with 'ctest -R unicode_path_test'")
     elseif(BUILD_LOCALIZATION_TESTS AND NOT BUILD_TESTS)
         message(STATUS "Headless localization tests enabled. Build with 'ninja test_localization_contracts' and run with 'ctest -R LocalizationContracts'")
     elseif(BUILD_TEMPORAL_CPU_TESTS AND NOT BUILD_TESTS)
@@ -1665,6 +1702,11 @@ if(LFS_MACOS_PORTABLE_APP)
 else()
     install(FILES "${CMAKE_SOURCE_DIR}/LICENSE" "${CMAKE_SOURCE_DIR}/LICENSE-EXCEPTION.txt" DESTINATION ".")
 endif()
+# Every package carries the licences of the models it can download.
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/da3/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/da3")
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/external/anycalib/"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses/anycalib")
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/licenses/"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/LichtFeld-Studio/licenses")
 
@@ -2019,4 +2061,10 @@ if(BUILD_SPLAT_TRANSFER_TESTS)
         endif()
         set_tests_properties(x11_drag_contract PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "GDK_BACKEND=x11" TIMEOUT 30)
     endif()
+endif()
+
+# Must stay last: the installed inventory is regenerated after every other
+# install step has written its binaries.
+if(LFS_HAS_CUDA AND BUILD_CUDA_PTX_ONLY)
+    include(cmake/PtxFatbinInventory.cmake)
 endif()

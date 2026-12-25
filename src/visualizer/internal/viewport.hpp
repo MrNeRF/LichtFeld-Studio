@@ -19,18 +19,22 @@
 #include <glm/gtc/constants.hpp>
 #include <glm/gtx/norm.hpp>
 #include <iostream>
+#include <limits>
 #include <optional>
 
 class Viewport {
     class CameraMotion {
     public:
         glm::vec2 prePos;
-        float zoomSpeed = 11.0f;
+        float zoomSpeed = kDefaultZoomSpeed;
         float maxZoomSpeed = 100.0f;
         float rotateSpeed = 0.001f;
         float rotateCenterSpeed = 0.002f;
         float rotateRollSpeed = 0.01f;
-        float translateSpeed = 0.0005f;
+        // Serialized project coefficient. Its default represents unit gain.
+        static constexpr float kDefaultTranslateSpeed = 0.0005f;
+        static constexpr float kPerspectivePanGain = 0.6f;
+        float translateSpeed = kDefaultTranslateSpeed;
         float wasdSpeed = 10.0f;
         float maxWasdSpeed = 100.0f;
         bool isOrbiting = false;
@@ -62,6 +66,10 @@ class Viewport {
         glm::vec3 home_pivot = glm::vec3(0.0f);
         glm::mat3 home_R = computeLookAtRotation(home_t, home_pivot);
         bool home_saved = true;
+        // Vertical world extent of the home view when it was saved in orthographic
+        // projection. Wheel zoom there leaves the pose untouched, so the pose alone cannot
+        // restore the framing. Empty for homes saved without it (older projects, perspective).
+        std::optional<float> home_ortho_extent_world;
 
         CameraMotion() = default;
 
@@ -81,11 +89,15 @@ class Viewport {
             return lfs::rendering::makeVisualizerLookAtRotation(from, to);
         }
 
-        void saveHomePosition() {
+        void saveHomePosition(const std::optional<float> ortho_extent_world = std::nullopt) {
             home_R = R;
             home_t = t;
             home_pivot = pivot;
             home_saved = true;
+            home_ortho_extent_world =
+                ortho_extent_world && std::isfinite(*ortho_extent_world) && *ortho_extent_world > 0.0f
+                    ? ortho_extent_world
+                    : std::nullopt;
         }
 
         // Restore the built-in home that Shift+H replaces.
@@ -95,6 +107,7 @@ class Viewport {
             home_t = defaults.home_t;
             home_pivot = defaults.home_pivot;
             home_saved = true;
+            home_ortho_extent_world.reset();
         }
 
         void resetToHome() {
@@ -130,9 +143,51 @@ class Viewport {
             clearTransientMotion();
         }
 
-        // Record the whole-scene radius (half the bounds diagonal). It caps pan
-        // distance; the controller feeds it the trimmed whole-scene extent. 0
-        // clears the cache.
+        // Orthographic framing. Moving the camera back does not change a parallel
+        // projection, so the bounds are fitted by zoom: the eight corners are measured
+        // along the camera's right and up axes and the returned scale (viewport pixels per
+        // world unit) fits them into panel_size with the padding. The camera keeps its
+        // orientation, is centered on the bounds and stays clear of them along the view
+        // axis. Returns nothing, and changes nothing, for degenerate bounds or panels.
+        [[nodiscard]] std::optional<float> focusOnBoundsOrthographic(const glm::vec3& bounds_min,
+                                                                     const glm::vec3& bounds_max,
+                                                                     const glm::ivec2& panel_size,
+                                                                     const float padding = 1.2f) {
+            static constexpr float MIN_BOUNDS_DIAGONAL = 0.001f;
+            static constexpr float MIN_PROJECTED_EXTENT = 1.0e-6f;
+
+            const glm::vec3 center = (bounds_min + bounds_max) * 0.5f;
+            const float diagonal = glm::length(bounds_max - bounds_min);
+            if (!finiteVector(center) || !std::isfinite(diagonal) || diagonal < MIN_BOUNDS_DIAGONAL ||
+                panel_size.x <= 0 || panel_size.y <= 0 || !(padding > 0.0f))
+                return std::nullopt;
+
+            const glm::vec3 right = R[0];
+            const glm::vec3 up = R[1];
+            glm::vec2 projected_min(std::numeric_limits<float>::max());
+            glm::vec2 projected_max(std::numeric_limits<float>::lowest());
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 point{(corner & 1) ? bounds_max.x : bounds_min.x,
+                                      (corner & 2) ? bounds_max.y : bounds_min.y,
+                                      (corner & 4) ? bounds_max.z : bounds_min.z};
+                const glm::vec2 projected(glm::dot(point - center, right), glm::dot(point - center, up));
+                projected_min = glm::min(projected_min, projected);
+                projected_max = glm::max(projected_max, projected);
+            }
+            const glm::vec2 extent = glm::max(projected_max - projected_min, glm::vec2(MIN_PROJECTED_EXTENT));
+            const float scale = std::min(static_cast<float>(panel_size.x) / (extent.x * padding),
+                                         static_cast<float>(panel_size.y) / (extent.y * padding));
+            if (!lfs::rendering::isValidOrthoScale(scale))
+                return std::nullopt;
+
+            // The bounding sphere stays in front of the eye plane at any orbit angle.
+            t = center + lfs::rendering::cameraBackward(R) * (diagonal * 0.5f * padding + lfs::rendering::DEFAULT_NEAR_PLANE);
+            pivot = center;
+            clearTransientMotion();
+            return scale;
+        }
+
+        // Trimmed radius caps analog pan only. Zero clears the cap.
         void setSceneExtent(float radius) {
             if (std::isfinite(radius) && radius >= 0.0f)
                 scene_extent_ = radius;
@@ -183,12 +238,46 @@ class Viewport {
         }
 
         // Pan rate is a fraction of the working distance per second, right/up.
-        // The scene extent caps that distance just as it does for mouse pan.
+        // The scene radius caps analog velocity independently of pointer drags.
         void advancePan(float delta_time, glm::vec2 relative_velocity) {
             if (!validRateStep(delta_time, relative_velocity))
                 return;
             const float distance = panDistance();
             const auto movement = (R[0] * relative_velocity.x + R[1] * relative_velocity.y) * distance * delta_time;
+            if (finiteVector(t + movement) && finiteVector(pivot + movement)) {
+                t += movement;
+                pivot += movement;
+            }
+        }
+
+        // Signed depth of the pivot along the view axis. Orthographic framing is defined by
+        // this depth, not by the Euclidean distance: a pivot off the view axis is farther
+        // from the eye than the plane it lies in.
+        [[nodiscard]] float pivotViewDepth() const {
+            return glm::dot(lfs::rendering::cameraForward(R), pivot - t);
+        }
+
+        // Moves the eye along the view axis until the pivot plane is at view_depth. An
+        // orthographic image does not change; a perspective one shows the pivot plane at
+        // the matching size.
+        void setPivotViewDepth(const float view_depth) {
+            if (!std::isfinite(view_depth) || view_depth <= 0.0f)
+                return;
+            const float current = pivotViewDepth();
+            if (!std::isfinite(current))
+                return;
+            const glm::vec3 position = t + lfs::rendering::cameraForward(R) * (current - view_depth);
+            if (finiteVector(position))
+                t = position;
+        }
+
+        // Orthographic pan. The projected size of the scene does not depend on the pivot
+        // distance, so the step is given directly in world units per second along
+        // right/up (the caller derives it from the visible world extent).
+        void advanceOrthographicPan(float delta_time, glm::vec2 world_velocity) {
+            if (!validRateStep(delta_time, world_velocity))
+                return;
+            const auto movement = (R[0] * world_velocity.x + R[1] * world_velocity.y) * delta_time;
             if (finiteVector(t + movement) && finiteVector(pivot + movement)) {
                 t += movement;
                 pivot += movement;
@@ -220,11 +309,21 @@ class Viewport {
         [[nodiscard]] float advanceOrthographicDolly(float delta_time, float relative_rate, float scale) const {
             if (!validRateStep(delta_time, {relative_rate, 0}) || !std::isfinite(scale) || scale <= 0 || relative_rate == 0)
                 return scale;
-            const double minimum = std::min(scale, 1.0f);
-            const double maximum = std::max(scale, 10000.0f);
+            const double minimum = std::min(scale, lfs::rendering::MIN_ORTHO_SCALE);
+            const double maximum = std::max(scale, lfs::rendering::MAX_ORTHO_SCALE);
             const double exponent = std::clamp(double(relative_rate) * delta_time,
                                                std::log(minimum / scale), std::log(maximum / scale));
             return static_cast<float>(scale * std::exp(exponent));
+        }
+
+        // Orthographic wheel zoom. One scroll unit at the default zoom speed magnifies by
+        // kOrthoZoomStep; the level scales the exponent, so a step in and the same step
+        // out return to the start at every speed.
+        static constexpr float kDefaultZoomSpeed = 11.0f;
+        static constexpr float kOrthoZoomStep = 1.1f;
+        [[nodiscard]] float zoomOrthographic(const float delta, const float scale) const {
+            return advanceOrthographicDolly(
+                1.0f, delta * (zoomSpeed / kDefaultZoomSpeed) * std::log(kOrthoZoomStep), scale);
         }
 
         void zoom(float delta, bool carry_pivot = false) {
@@ -377,15 +476,20 @@ class Viewport {
 
         float advanceOrthographicWasd(float deltaTime, bool forward, bool backward, bool left,
                                       bool right, bool up, bool down, float ortho_scale,
-                                      float perspective_scale, float distance_to_pivot,
-                                      float additional_speed = 0.0f) {
+                                      float equivalent_distance, float additional_speed = 0.0f) {
             return advanceOrthographicWasd(
                 deltaTime, lfs::vis::input::NavigationMovement::fromKeys(forward, backward, left, right, up, down),
-                ortho_scale, perspective_scale, distance_to_pivot, additional_speed);
+                ortho_scale, equivalent_distance, additional_speed);
         }
 
+        // Orthographic keyboard/stick navigation. Sliding the eye along the view axis does
+        // not change a parallel projection, so forward/backward drives the exponential
+        // scale dolly and returns the new scale, while right/up translate in world space.
+        // Neither depends on the pivot distance: equivalent_distance is the distance at
+        // which a perspective camera shows the current framing, and the dolly rate is the
+        // forward speed relative to it.
         float advanceOrthographicWasd(float deltaTime, const lfs::vis::input::NavigationMovement& input,
-                                      float ortho_scale, float perspective_scale, float distance_to_pivot,
+                                      float ortho_scale, float equivalent_distance,
                                       float additional_speed = 0.0f) {
             const glm::vec3 f = lfs::rendering::cameraForward(R);
             const glm::vec3 r = glm::normalize(R * glm::vec3(1, 0, 0));
@@ -398,14 +502,13 @@ class Viewport {
                 wasd_hold_seconds_ += deltaTime;
 
             const float effective_speed = (wasdSpeed + additional_speed) * unitsPerSecondPerLevel();
-            const float lateral_scale = perspective_scale / std::max(ortho_scale, 1e-6f);
             const glm::vec3 lateral_direction = r * side_input + u * vertical_input;
-            const glm::vec3 target_velocity =
-                f * (forward_input * effective_speed) + lateral_direction * (effective_speed * lateral_scale);
+            // The forward component carries the dolly speed through the same inertia.
+            const glm::vec3 target_velocity = (f * forward_input + lateral_direction) * effective_speed;
             const float blend = 1.0f - std::exp(-deltaTime * kWasdInertiaRate);
             wasd_velocity = glm::mix(wasd_velocity, target_velocity, blend);
 
-            const float stop_speed = kWasdStopFraction * effective_speed * std::min(1.0f, lateral_scale);
+            const float stop_speed = kWasdStopFraction * effective_speed;
             if (glm::length2(target_velocity) < 1e-8f && glm::length2(wasd_velocity) < stop_speed * stop_speed) {
                 wasd_velocity = glm::vec3(0.0f);
                 if (!held)
@@ -414,16 +517,15 @@ class Viewport {
             }
 
             const float forward_speed = glm::dot(wasd_velocity, f);
-            constexpr float kMinDistance = lfs::rendering::DEFAULT_NEAR_PLANE;
-            const float distance = std::max(distance_to_pivot, 0.01f);
-            const float next_distance = std::max(kMinDistance, distance - forward_speed * deltaTime);
-            const float next_scale = std::clamp(ortho_scale * distance / next_distance,
-                                                lfs::rendering::MIN_ORTHO_SCALE, lfs::rendering::MAX_ORTHO_SCALE);
-            const float applied_distance = distance * (1.0f - ortho_scale / next_scale);
-            const glm::vec3 lateral_velocity = wasd_velocity - f * forward_speed;
-            const glm::vec3 lateral_movement = lateral_velocity * deltaTime;
-            t += lateral_movement + f * applied_distance;
-            pivot += lateral_movement;
+            const float next_scale =
+                std::isfinite(equivalent_distance) && equivalent_distance > 1e-6f
+                    ? advanceOrthographicDolly(deltaTime, forward_speed / equivalent_distance, ortho_scale)
+                    : ortho_scale;
+            const glm::vec3 lateral_movement = (wasd_velocity - f * forward_speed) * deltaTime;
+            if (finiteVector(t + lateral_movement) && finiteVector(pivot + lateral_movement)) {
+                t += lateral_movement;
+                pivot += lateral_movement;
+            }
             return next_scale;
         }
 
@@ -621,12 +723,13 @@ class Viewport {
             orbit_last_time = time;
         }
 
-        void setPivot(const glm::vec3& new_pivot) {
+        void setPivot(const glm::vec3& new_pivot, const bool show_indicator = true) {
             if (pivot.x == new_pivot.x && pivot.y == new_pivot.y &&
                 pivot.z == new_pivot.z)
                 return;
             pivot = new_pivot;
-            pivot_set_time = std::chrono::steady_clock::now();
+            if (show_indicator)
+                pivot_set_time = std::chrono::steady_clock::now();
         }
 
         glm::vec3 getPivot() const { return pivot; }
@@ -711,12 +814,29 @@ class Viewport {
             orbit_vel_pitch = 0.0f;
         }
 
-        // Panning carries a world-space velocity so a released drag glides to
-        // rest instead of stopping dead, mirroring the orbit ease-out.
-        void startPan(const glm::vec2& pos, float time) {
+        // Panel height and scale are both measured in pointer pixels.
+        void setPanProjection(float height, float focal_mm, std::optional<float> ortho_scale = std::nullopt) {
+            pan_orthographic_ = ortho_scale && lfs::rendering::isValidOrthoScale(*ortho_scale);
+            if (pan_orthographic_) {
+                pan_scale_ = 1.0f / *ortho_scale;
+                return;
+            }
+            if (!std::isfinite(focal_mm) || focal_mm <= 0.0f)
+                focal_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+            // 1 / fy = 2 tan(vertical FOV / 2) / height.
+            pan_scale_ = std::isfinite(height) && height > 0.0f
+                             ? lfs::rendering::SENSOR_HEIGHT_35MM / (focal_mm * height)
+                             : 0.0f;
+        }
+
+        void startPan(const glm::vec2& pos, float time, lfs::rendering::DepthSample surface = {}) {
             prePos = pos;
             pan_last_time = time;
             clearPanMomentum();
+            // Lock the grabbed plane through a dolly without replacing the orbit pivot.
+            pan_anchor_.reset();
+            if (surface.hit() && surface.view_depth > 0.0f && surface.view_depth <= lfs::rendering::DEFAULT_FAR_PLANE)
+                pan_anchor_ = t + lfs::rendering::cameraForward(R) * surface.view_depth;
         }
 
         // Applies a world-space pan from the drag delta and remembers the recent
@@ -983,9 +1103,7 @@ class Viewport {
             return kWasdUnitsPerSecondPerLevel * std::min(boost, kWasdHoldMaxBoost);
         }
 
-        // Whole-scene radius (half the bounds diagonal), fed by the controller;
-        // panning is capped by it. 0 = unknown, in which case panning keeps its
-        // distance-based behavior.
+        // Analog pan uses pivot distance when the scene radius is unknown.
         float scene_extent_ = 0.0f;
         // Cap pan distance against the trimmed scene radius. A minimum tied to
         // scene size makes large scenes pan too fast when the camera/pivot is
@@ -1029,6 +1147,9 @@ class Viewport {
 
         glm::vec3 pan_velocity{0.0f};
         float pan_last_time = 0.0f;
+        std::optional<glm::vec3> pan_anchor_;
+        float pan_scale_ = 0.0f;
+        bool pan_orthographic_ = false;
         static constexpr float kPanMinSampleTime = 1.0f / 240.0f;
         static constexpr float kPanVelBlend = 0.35f;
         static constexpr float kPanCoastRate = 18.0f;
@@ -1049,11 +1170,21 @@ class Viewport {
         // callers can track momentum.
         glm::vec3 applyPanDrag(const glm::vec2& pos) {
             const glm::vec2 delta = pos - prePos;
-            const float adaptive_speed = translateSpeed * panDistance();
-            const glm::vec3 movement = -(delta.x * adaptive_speed) * R[0] + (delta.y * adaptive_speed) * R[1];
+            prePos = pos;
+            float world_per_pixel = pan_scale_;
+            if (!pan_orthographic_) {
+                float depth = pan_anchor_ ? glm::dot(lfs::rendering::cameraForward(R), *pan_anchor_ - t) : pivotViewDepth();
+                if (!std::isfinite(depth) || depth <= 0.0f)
+                    depth = 5.0f;
+                world_per_pixel *= std::min(depth, lfs::rendering::DEFAULT_FAR_PLANE) *
+                                   kPerspectivePanGain *
+                                   (translateSpeed / kDefaultTranslateSpeed);
+            }
+            const glm::vec3 movement = (-delta.x * R[0] + delta.y * R[1]) * world_per_pixel;
+            if (!finiteVector(t + movement) || !finiteVector(pivot + movement))
+                return glm::vec3(0.0f);
             t += movement;
             pivot += movement;
-            prePos = pos;
             return movement;
         }
 
@@ -1295,10 +1426,14 @@ public:
     glm::ivec2 windowSize;
     glm::ivec2 frameBufferSize;
     CameraMotion camera;
+    // Zoom of one panel whose view shows two cameras (model alignment). Every
+    // other orthographic view takes its scale from its own view settings.
+    std::optional<float> ortho_scale_override;
 
     Viewport(size_t width = 1280, size_t height = 720) {
         windowSize = glm::ivec2(width, height);
         camera = CameraMotion();
+        camera.setPanProjection(static_cast<float>(height), lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
         camera.setZoomSpeed(lfs::vis::UserPreferences::instance().zoomSpeed());
         camera.setWasdSpeed(lfs::vis::UserPreferences::instance().navigationSpeed());
     }
@@ -1330,6 +1465,33 @@ public:
         return glm::perspective(fov_radians, aspect_ratio, near_plane, far_plane);
     }
 
+    // Projection of this viewport as it is drawn. The focal-length overload above is
+    // perspective only; an orthographic panel needs its effective scale (viewport pixels
+    // per world unit, see effectiveOrthoScale).
+    [[nodiscard]] glm::mat4 getProjectionMatrix(const float focal_length_mm,
+                                                const bool orthographic,
+                                                const float ortho_scale,
+                                                const float near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                                                const float far_plane = lfs::rendering::DEFAULT_FAR_PLANE) const {
+        return lfs::rendering::createProjectionMatrixFromFocal(
+            glm::max(windowSize, glm::ivec2(1)), focal_length_mm, orthographic, ortho_scale, near_plane, far_plane);
+    }
+
+    // Orthographic zoom of this panel: its own override, else the shared setting.
+    [[nodiscard]] float effectiveOrthoScale(const float settings_ortho_scale) const {
+        return lfs::rendering::sanitizeOrthoScale(ortho_scale_override.value_or(settings_ortho_scale));
+    }
+
+    // Orthographic zoom of this panel for a projection sized to a raster target. The
+    // stored zoom counts on-screen pixels per world unit of a view screen_height pixels
+    // tall, so a target of another height rescales it and shows the same world extent.
+    [[nodiscard]] float rasterOrthoScale(const float settings_ortho_scale,
+                                         const int raster_height,
+                                         const float screen_height) const {
+        return lfs::rendering::orthoScaleForRasterHeight(
+            effectiveOrthoScale(settings_ortho_scale), raster_height, static_cast<int>(std::lround(screen_height)));
+    }
+
     [[nodiscard]] static bool isValidWorldPosition(const glm::vec3& world_pos) {
         return std::isfinite(world_pos.x) &&
                std::isfinite(world_pos.y) &&
@@ -1339,14 +1501,16 @@ public:
                 world_pos.z != INVALID_WORLD_POS);
     }
 
-    // Unproject screen pixel to world position (returns INVALID_WORLD_POS if invalid)
+    // Unproject screen pixel to world position (returns INVALID_WORLD_POS if invalid).
+    // Perspective depth must be positive. Orthographic depth is signed: geometry at or
+    // behind the eye plane is drawn and unprojects like any other. Callers holding a
+    // depth query result should pass the DepthSample overload, which never mistakes a
+    // failed query for a depth.
     [[nodiscard]] glm::vec3 unprojectPixel(float screen_x, float screen_y, float depth,
                                            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM,
                                            bool orthographic = false,
                                            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE) const {
-        constexpr float MAX_DEPTH = 1e9f;
-
-        if (depth <= 0.0f || depth > MAX_DEPTH ||
+        if (!lfs::rendering::isValidViewDepth(depth, orthographic) ||
             (orthographic && (!std::isfinite(ortho_scale) || ortho_scale <= 0.0f))) {
             return glm::vec3(INVALID_WORLD_POS);
         }
@@ -1361,5 +1525,15 @@ public:
             focal_length_mm,
             orthographic,
             ortho_scale);
+    }
+
+    [[nodiscard]] glm::vec3 unprojectPixel(float screen_x, float screen_y,
+                                           const lfs::rendering::DepthSample& depth,
+                                           float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM,
+                                           bool orthographic = false,
+                                           float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE) const {
+        if (!depth.hit())
+            return glm::vec3(INVALID_WORLD_POS);
+        return unprojectPixel(screen_x, screen_y, depth.view_depth, focal_length_mm, orthographic, ortho_scale);
     }
 };

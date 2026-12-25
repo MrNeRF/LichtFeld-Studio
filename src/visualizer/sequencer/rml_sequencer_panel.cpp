@@ -18,6 +18,7 @@
 #include "io/video/video_export_options.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "scene/scene_manager.hpp"
 #include "sequencer/interpolation.hpp"
 #include "sequencer/reveal_effect_i18n.hpp"
 #include "sequencer/timeline_view_math.hpp"
@@ -237,7 +238,7 @@ namespace lfs::vis {
             panel->selectReveal(true);
             event.StopPropagation();
         } else if (id == "btn-export")
-            panel->export_requested_ = true;
+            panel->export_requested_ = !el->IsClassSet("disabled");
         else if (id == "btn-dock-toggle")
             panel->dock_toggle_requested_ = true;
         else if (id == "btn-close-panel")
@@ -322,6 +323,7 @@ namespace lfs::vis {
 
     void RmlSequencerPanel::clearElementCache() {
         timeline_markup_.clear();
+        reveal_shader_options_rml_.clear();
         elements_cached_ = false;
         el_panel_ = nullptr;
         el_floating_header_ = nullptr;
@@ -812,7 +814,7 @@ namespace lfs::vis {
                 keyframe_elements_.pop_back();
             }
             if (el_hint_) {
-                if (controller_.hasPlySequence() || controller_.timeline().revealClip()) {
+                if (controller_.hasPlayableContent()) {
                     el_hint_->SetInnerRML("");
                 } else {
                     el_hint_->SetInnerRML(LOC(lichtfeld::Strings::Sequencer::EMPTY_HINT));
@@ -1129,6 +1131,14 @@ namespace lfs::vis {
         if (!rml_context_ || !document_)
             return;
 
+        if (auto* button = document_->GetElementById("btn-export")) {
+            const bool blocked = sm && sm->hasVisibleTemporalSplats();
+            if (button->IsClassSet("disabled") != blocked) {
+                button->SetClass("disabled", blocked);
+                button->SetAttribute("data-tooltip", blocked ? "scene.temporal_operation_unavailable" : "tooltip.seq_export");
+                last_render_signature_.reset();
+            }
+        }
         const std::size_t theme_signature = gui::rml_theme::currentThemeSignature();
         auto language = lfs::event::LocalizationManager::getInstance().getCurrentLanguage();
         const float context_x = panel_x - input.screen_x;
@@ -1216,6 +1226,13 @@ namespace lfs::vis {
     }
 
     void RmlSequencerPanel::selectReveal(const bool selected) {
+        struct ScopedRevealSync {
+            bool& flag;
+            bool previous;
+            explicit ScopedRevealSync(bool& f) : flag(f), previous(f) { flag = true; }
+            ~ScopedRevealSync() { flag = previous; }
+        } sync_guard(syncing_reveal_controls_);
+
         reveal_selected_ = selected && controller_.timeline().revealClip().has_value();
         if (reveal_selected_)
             ply_sequence_selected_ = false;
@@ -1232,12 +1249,16 @@ namespace lfs::vis {
             select->SetClass("hidden", !clip.shader_id.has_value());
             if (auto* service = controller_.shaderService(); service && clip.shader_id) {
                 std::string options;
-                for (const auto& asset : service->assets())
+                for (const auto& asset : service->assets(false))
                     options += fmt::format("<option value=\"{}\">{}</option>", asset.id.to_string(),
                                            Rml::StringUtilities::EncodeRml(asset.name));
-                if (select->GetInnerRML() != options)
+                if (reveal_shader_options_rml_ != options) {
+                    reveal_shader_options_rml_ = options;
                     select->SetInnerRML(options);
-                select->SetValue(clip.shader_id->to_string());
+                }
+                const auto target = clip.shader_id->to_string();
+                if (select->GetValue() != target || select->GetSelection() < 0)
+                    select->SetValue(target);
             }
         }
         for (const auto& [id, value] : {std::pair{"reveal-start", clip.start},
@@ -1249,11 +1270,15 @@ namespace lfs::vis {
     }
 
     void RmlSequencerPanel::RevealEditListener::ProcessEvent(Rml::Event& event) {
-        if (!panel || !panel->reveal_selected_ || !panel->controller_.timeline().revealClip())
+        if (!panel || panel->syncing_reveal_controls_ || !panel->reveal_selected_ ||
+            !panel->controller_.timeline().revealClip())
             return;
         if (auto* select = dynamic_cast<Rml::ElementFormControlSelect*>(event.GetCurrentElement())) {
             auto clip = *panel->controller_.timeline().revealClip();
-            clip.shader_id = core::Uuid::from_string(select->GetValue());
+            const auto selected_id = core::Uuid::from_string(select->GetValue());
+            if (!selected_id || selected_id == clip.shader_id)
+                return;
+            clip.shader_id = selected_id;
             if (auto changed = panel->controller_.setRevealClip(clip, true); !changed)
                 LOG_WARN("Reveal asset rejected: {}", changed.error().user_message());
             panel->selectReveal(true);
@@ -1383,10 +1408,8 @@ namespace lfs::vis {
 
         if (commit && el_sequence_fps_input_) {
             const auto text = el_sequence_fps_input_->GetAttribute<Rml::String>("value", "");
-            char* end = nullptr;
-            const float parsed = std::strtof(text.c_str(), &end);
-            if (end != text.c_str()) {
-                ui_state_.sequence_fps = std::clamp(parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
+            if (const auto parsed = parsePlySequenceFps(text)) {
+                ui_state_.sequence_fps = std::clamp(*parsed, MIN_SEQUENCE_FPS, MAX_SEQUENCE_FPS);
                 controller_.setPlySequenceFps(ui_state_.sequence_fps);
             }
         }

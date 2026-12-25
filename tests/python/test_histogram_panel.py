@@ -32,8 +32,9 @@ class _ModelStub:
 
 
 class _SceneSelectionStub:
-    def __init__(self, selection_mask=None):
+    def __init__(self, selection_mask=None, *, hidden_prefix=None):
         self.selection_mask = selection_mask
+        self.hidden_prefix = hidden_prefix
         self.selection_history = []
         self._preview_before = None
         self._preview_active = False
@@ -45,8 +46,17 @@ class _SceneSelectionStub:
     def is_valid(self):
         return True
 
+    @property
+    def visible_selection_mask(self):
+        if self.selection_mask is None or self.hidden_prefix is None:
+            return self.selection_mask
+        return self.selection_mask[int(self.hidden_prefix.numel):]
+
     def set_selection_mask(self, mask):
-        self.selection_mask = (mask.reshape([-1]) != 0).contiguous()
+        visible = (mask.reshape([-1]) != 0).contiguous()
+        self.selection_mask = (
+            visible if self.hidden_prefix is None else type(visible).cat([self.hidden_prefix, visible], 0)
+        )
 
     def preview_selection_mask(self, mask):
         if not self._preview_active:
@@ -1475,6 +1485,24 @@ def test_histogram_shift_click_adds_to_a_selection_made_outside_the_panel(histog
     assert panel._selected_histogram_bins == {2, 5}
 
 
+def test_histogram_keeps_highlight_with_hidden_model_before_visible_model(histogram_panel_module, lf, numpy, monkeypatch):
+    panel, scene = _three_bin_panel(histogram_panel_module, lf, numpy, monkeypatch)
+    scene.hidden_prefix = lf.Tensor.from_numpy(numpy.array([True, False], dtype=bool))
+
+    _click_bin(panel, 0)
+    _settle_on_update(panel, histogram_panel_module, lf, monkeypatch, selection_generation=5)
+    assert panel._selected_histogram_bins == {0}
+
+    scene.selection_mask = lf.Tensor.from_numpy(numpy.array([True, False, False, True, False], dtype=bool))
+    _settle_on_update(panel, histogram_panel_module, lf, monkeypatch, selection_generation=6)
+    assert panel._selected_histogram_bins == set()
+
+    _click_bin(panel, 5, shift=True)
+    _settle_on_update(panel, histogram_panel_module, lf, monkeypatch, selection_generation=7)
+    assert panel._selected_histogram_bins == {2, 5}
+    numpy.testing.assert_array_equal(scene.selection_mask.cpu().numpy(), [True, False, False, True, True])
+
+
 def test_histogram_ctrl_click_removes_a_bin_like_selection_tools(histogram_panel_module, lf, numpy, monkeypatch):
     panel = histogram_panel_module.HistogramPanel()
     panel._show_chart = True
@@ -1605,7 +1633,13 @@ def test_histogram_panel_preserves_and_toggles_saved_space(histogram_panel_modul
         state["space"] = space
         return True
 
+    def activate(panel_id):
+        assert panel_id == panel.id
+        assert state["space"] == lf.ui.PanelSpace.BOTTOM_DOCK
+        moves.append("activate")
+
     monkeypatch.setattr(lf.ui, "set_panel_space", set_space)
+    monkeypatch.setattr(lf.ui, "activate_bottom_dock_tab", activate, raising=False)
     assert panel._sync_panel_space_state() is (saved_space == "FLOATING")
     assert state["space"] == getattr(lf.ui.PanelSpace, saved_space)
     assert panel._sync_panel_space_state() is False
@@ -1619,16 +1653,20 @@ def test_histogram_panel_preserves_and_toggles_saved_space(histogram_panel_modul
         assert panel._is_floating == (state["space"] == lf.ui.PanelSpace.FLOATING)
         assert panel._sync_panel_space_state() is False
     assert state["space"] == getattr(lf.ui.PanelSpace, saved_space)
-    assert len(moves) == 2
+    bottom = [lf.ui.PanelSpace.BOTTOM_DOCK, "activate"]
+    floating = [lf.ui.PanelSpace.FLOATING]
+    assert moves == (bottom + floating if saved_space == "FLOATING" else floating + bottom)
 
 
 def test_histogram_failed_dock_toggle_preserves_state(histogram_panel_module, lf, monkeypatch):
     panel = histogram_panel_module.HistogramPanel()
-    monkeypatch.setattr(lf.ui, "get_panel", lambda _: SimpleNamespace(space=lf.ui.PanelSpace.BOTTOM_DOCK))
+    monkeypatch.setattr(lf.ui, "get_panel", lambda _: SimpleNamespace(space=lf.ui.PanelSpace.FLOATING))
     monkeypatch.setattr(lf.ui, "set_panel_space", lambda *_: False)
+    monkeypatch.setattr(lf.ui, "activate_bottom_dock_tab", lambda _: pytest.fail("failed move activated"), raising=False)
+    panel._sync_panel_space_state()
     panel._on_toggle_dock_mode(None, None, None)
-    assert panel._dock_toggle_label() == "Undock"
-    assert not panel._is_floating
+    assert panel._dock_toggle_label() == "Dock"
+    assert panel._is_floating
 
 
 

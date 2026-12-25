@@ -483,7 +483,8 @@ namespace lfs::core::native_fs {
     directory_iterator(const std::filesystem::path& root,
                        const std::filesystem::directory_options options = std::filesystem::directory_options::none) {
         return rethrow_logical("directory_iterator", root, nullptr, [&] {
-            return std::filesystem::directory_iterator(traversal_path(root), options);
+            std::filesystem::directory_iterator it(traversal_path(root), options);
+            return it;
         });
     }
 
@@ -491,7 +492,8 @@ namespace lfs::core::native_fs {
     recursive_directory_iterator(const std::filesystem::path& root,
                                  const std::filesystem::directory_options options = std::filesystem::directory_options::none) {
         return rethrow_logical("recursive_directory_iterator", root, nullptr, [&] {
-            return std::filesystem::recursive_directory_iterator(traversal_path(root), options);
+            std::filesystem::recursive_directory_iterator it(traversal_path(root), options);
+            return it;
         });
     }
 
@@ -727,16 +729,20 @@ namespace lfs::core::native_fs {
     }
 
     inline std::filesystem::directory_iterator directory_iterator(const path& root, std::error_code& error) {
-        return std::filesystem::directory_iterator(traversal_path(root), error);
+        std::filesystem::directory_iterator it(traversal_path(root), error);
+        return it;
     }
     inline std::filesystem::directory_iterator directory_iterator(const path& root, directory_options options, std::error_code& error) {
-        return std::filesystem::directory_iterator(traversal_path(root), options, error);
+        std::filesystem::directory_iterator it(traversal_path(root), options, error);
+        return it;
     }
     inline std::filesystem::recursive_directory_iterator recursive_directory_iterator(const path& root, std::error_code& error) {
-        return std::filesystem::recursive_directory_iterator(traversal_path(root), error);
+        std::filesystem::recursive_directory_iterator it(traversal_path(root), error);
+        return it;
     }
     inline std::filesystem::recursive_directory_iterator recursive_directory_iterator(const path& root, directory_options options, std::error_code& error) {
-        return std::filesystem::recursive_directory_iterator(traversal_path(root), options, error);
+        std::filesystem::recursive_directory_iterator it(traversal_path(root), options, error);
+        return it;
     }
 
 } // namespace lfs::core::native_fs

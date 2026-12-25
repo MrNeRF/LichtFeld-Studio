@@ -46,7 +46,7 @@ namespace lfs::io {
         static std::string key(const PipelinedImageLoader& loader, const std::filesystem::path& path, const LoadParams& params) {
             return loader.make_cache_key(path, params);
         }
-        static auto blob(PipelinedImageLoader& loader, const std::string& key) { return loader.load_cached_jpeg_blob(key); }
+        static auto blob(PipelinedImageLoader& loader, const std::string& key) { return loader.load_cached_jpeg_blob(key, {}); }
         static auto backend(const PipelinedImageLoader& loader) { return loader.config_.backend; }
         static auto png_encoded_limit() { return PipelinedImageLoader::PORTABLE_PNG_CACHE_MAX_BYTES; }
         static bool eligible(const PipelinedImageLoader& loader, const LoadParams& params) {
@@ -1036,7 +1036,7 @@ namespace {
         const auto file = path("rgb8.png");
         (void)loader.load_image_immediate(file, params);
         const auto key = CacheAccess::key(loader, file, params);
-        EXPECT_TRUE(key.starts_with(lfs::core::path_to_utf8(file) + ":udr4_"));
+        EXPECT_TRUE(key.starts_with(lfs::core::path_to_utf8(file) + ":udr5_f_"));
         EXPECT_EQ(key.find(":jpeg:"), std::string::npos);
         const auto missing = path("missing-cache-key-source.png");
         EXPECT_EQ(CacheAccess::key(loader, missing, params),

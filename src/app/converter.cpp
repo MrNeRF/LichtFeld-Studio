@@ -9,6 +9,7 @@
 #include "app/terminal_progress_bar.hpp"
 #include "core/checkpoint_format.hpp"
 #include "core/error.hpp"
+#include "core/file_extensions.hpp"
 #include "core/host_metrics.hpp"
 #include "core/logger.hpp"
 #include "core/mesh_data.hpp"
@@ -27,7 +28,12 @@
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
+#include "io/schematic.hpp"
+#include "io/temporal_export.hpp"
 #include "rendering/mesh2splat.hpp"
+#if LFS_BUILD_TRAINER
+#include "training/components/temporal_motion_state.hpp"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -35,6 +41,7 @@
 #include <fstream>
 #include <iostream>
 #include <istream>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <print>
 
@@ -43,8 +50,7 @@ namespace lfs::app {
     using namespace lfs::core;
 
     namespace {
-
-        constexpr const char* CONVERT_EXTENSIONS[] = {".ply", ".sog", ".ssog", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
+        constexpr const char* CONVERT_EXTENSIONS[] = {".trigsbin", ".asog", ".ply", ".sog", ".ssog", ".lcc2", ".spz", ".usd", ".usda", ".usdc", ".usdz", ".resume", ".rad", ".licht"};
         constexpr const char* MESH_EXTENSIONS[] = {".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".mesh", ".ply"};
 
         struct OutputTarget {
@@ -61,11 +67,12 @@ namespace lfs::app {
         template <size_t N>
         std::vector<std::filesystem::path> getInputFiles(const std::filesystem::path& path, const char* const (&valid_extensions)[N]) {
             std::vector<std::filesystem::path> files;
-            if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && lfs::io::is_ssog_path(path))
+            if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && (lfs::io::is_ssog_path(path) || lfs::io::is_lcc2_path(path)))
                 return {path};
             if (lfs::core::native_fs::is_directory(path)) {
                 for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
-                    if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && lfs::io::is_ssog_path(entry.path())) {
+                    if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] &&
+                        (lfs::io::is_ssog_path(entry.path()) || lfs::io::is_lcc2_path(entry.path()))) {
                         files.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
                         continue;
                     }
@@ -131,8 +138,13 @@ namespace lfs::app {
             const int spz_version,
             const core::ProvenanceStamp& provenance,
             lfs::io::SsogSaveOptions ssog,
-            const lfs::io::ExportProgressCallback& progress = nullptr) {
+            const lfs::io::ExportProgressCallback& progress = nullptr,
+            const core::TemporalExportOptions& temporal = {}) {
             switch (format) {
+            case param::OutputFormat::TRIGSBIN:
+                return lfs::io::save_trigsbin(splat, output, temporal.fps, progress);
+            case param::OutputFormat::ASOG:
+                return lfs::io::save_asog(splat, output, temporal.fps, progress, temporal);
             case param::OutputFormat::PLY:
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::SSOG:
@@ -160,6 +172,11 @@ namespace lfs::app {
                                                     .progress_callback = progress,
                                                     .provenance = provenance,
                                                 });
+            case param::OutputFormat::LICHT:
+                return std::unexpected(lfs::io::make_error(
+                    lfs::io::ErrorCode::UNSUPPORTED_FORMAT,
+                    "Project .licht conversion must use the project conversion path",
+                    output));
             }
             return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .progress_callback = progress, .provenance = provenance});
         }
@@ -268,7 +285,10 @@ namespace lfs::app {
             const param::OutputFormat format,
             std::shared_ptr<SplatData>& splat) {
             auto scene = lfs::io::project::load_project_splats(
-                input, format == param::OutputFormat::RAD);
+                input, format == param::OutputFormat::RAD, {},
+                (format == param::OutputFormat::PLY || format == param::OutputFormat::TRIGSBIN || format == param::OutputFormat::ASOG)
+                    ? io::project::ProjectSplatMotion::Preserve
+                    : io::project::ProjectSplatMotion::Reject);
             if (!scene) {
                 LOG_ERROR("Failed to load project splats: {}",
                           lfs::format_for_developer(scene.error()));
@@ -368,11 +388,98 @@ namespace lfs::app {
             return true;
         }
 
+        bool saveSampledSequence(const SplatData& model, const std::filesystem::path& output, const double fps,
+                                 const core::ProvenanceStamp& provenance) {
+#if LFS_BUILD_TRAINER
+            if (!model.has_temporal_motion()) {
+                std::println(stderr, "  Error: input has no temporal motion");
+                return false;
+            }
+            const auto range = *model.temporal_time_range;
+            const double steps = std::floor((range.last_seconds - range.first_seconds) * fps + 1e-8);
+            if (!range.valid() || !std::isfinite(steps) || steps >= 1000000) {
+                std::println(stderr, "  Error: capture interval at {} FPS exceeds the six-digit frame range", fps);
+                return false;
+            }
+            if (const auto parent = io::ensure_output_parent_directory(output); !parent) {
+                std::println(stderr, "  Error: {}", parent.error().message);
+                return false;
+            }
+            const auto staging = io::make_atomic_temp_output_path(output);
+            std::error_code ec;
+            if (!core::native_fs::create_directory(staging, ec)) {
+                std::println(stderr, "  Error creating sequence staging directory '{}': {}", path_to_utf8(staging), ec.message());
+                return false;
+            }
+            struct Cleanup {
+                const std::filesystem::path& directory;
+                ~Cleanup() {
+                    std::error_code ignored;
+                    core::native_fs::remove_all(directory, ignored);
+                }
+            } cleanup{staging};
+
+            const auto count = static_cast<size_t>(steps) + 1;
+            auto host = Tensor::empty({model.size(), training::temporal_motion_words}, Device::CPU, DataType::Int32);
+            training::pack_temporal_motion_rows(model, host.ptr<std::int32_t>());
+            const auto motion = host.gpu();
+            host = {};
+            const auto means = model.means_raw().gpu();
+            const auto rotations = model.rotation_raw().gpu();
+            const auto logits = model.opacity_raw().gpu();
+            const auto device = model.means_raw().device();
+            nlohmann::json frames = nlohmann::json::array();
+            for (size_t i = 0; i < count; ++i) {
+                const double time = std::min(range.last_seconds, range.first_seconds + static_cast<double>(i) / fps);
+                std::vector<training::TemporalRasterRange> ranges;
+                if (model.playback_timeline)
+                    training::append_playback_ranges(ranges, model.size(), model.playback_timeline.get(), time);
+                auto pose = training::deform_temporal_tensors(means, rotations, logits, {.motion = motion, .gradient = {}, .seconds = time, .batch_pose = nullptr}, {}, ranges);
+                auto frame = model.render_pose(pose.means.to(device), pose.rotations.to(device), pose.logits.to(device));
+                const auto name = std::format("frame_{:06}.ply", i);
+                if (auto result = io::save_ply(frame, {.output_path = staging / name, .binary = true, .provenance = provenance}); !result) {
+                    std::println(stderr, "  Error writing {}: {}", name, result.error().message);
+                    return false;
+                }
+                frames.push_back(name);
+            }
+            std::ofstream manifest(lfs::core::native_fs::native_path(staging / "sequence.json"), std::ios::binary);
+            manifest << nlohmann::json{{"type", "lichtfeld.splat_sequence"}, {"version", 1}, {"fps", fps}, {"frames", std::move(frames)}}.dump();
+            manifest.close();
+            if (!manifest || core::native_fs::exists(output)) {
+                std::println(stderr, "  Error: cannot publish sequence to '{}'", path_to_utf8(output));
+                return false;
+            }
+            core::native_fs::rename(staging, output, ec);
+            if (ec) {
+                std::println(stderr, "  Error publishing '{}': {}", path_to_utf8(output), ec.message());
+                return false;
+            }
+            std::println("  Saved {} frames at {} FPS", count, fps);
+            return true;
+#else
+            // Posing the rows runs on the training ops.
+            (void)model, (void)output, (void)fps, (void)provenance;
+            std::println(stderr, "  Error: sampling a temporal sequence needs a build with training");
+            return false;
+#endif
+        }
+
         bool convertFile(
             const std::filesystem::path& input,
             const std::filesystem::path& output,
-            const param::ConvertParameters& params) {
+            const param::ConvertParameters& params, bool replace_existing) {
 
+            if (params.format == param::OutputFormat::LICHT) {
+                if ((!isPlyExtension(input) && !core::has_extension(input, ".trigsbin") && !core::has_extension(input, ".asog")) || params.sh_degree >= 0) {
+                    std::println(stderr, "  Error: project creation requires PLY, TRiGS or Animated SOG input with its original SH degree");
+                    return false;
+                }
+                auto result = io::project::create_splat_project(input, output, replace_existing, params.include_provenance);
+                if (!result)
+                    std::println(stderr, "  Error: {}", result.error().user_message());
+                return result.has_value();
+            }
             const bool tiled = params.tiles_x > 1 || params.tiles_y > 1;
             if (tiled && (params.format != param::OutputFormat::RAD || !isPlyExtension(input))) {
                 LOG_ERROR("--tiles requires a PLY input and RAD output: {}", path_to_utf8(input));
@@ -443,6 +550,35 @@ namespace lfs::app {
                 std::println("  Set SH degree {}", params.sh_degree);
             }
 
+            if (params.sequence_fps) {
+                return saveSampledSequence(*splat, output, *params.sequence_fps, make_convert_provenance(params.include_provenance, input));
+            }
+
+            const auto format = params.format == param::OutputFormat::ASOG       ? core::ExportFormat::ASOG
+                                : params.format == param::OutputFormat::TRIGSBIN ? core::ExportFormat::TRIGSBIN
+                                : params.format == param::OutputFormat::PLY      ? core::ExportFormat::PLY
+                                                                                 : core::ExportFormat::COUNT;
+            const core::TemporalExportOptions temporal{
+                .fps = params.output_fps,
+                .motion_tolerance = params.motion_tolerance,
+                .opacity_tolerance = params.opacity_tolerance};
+            if (format != core::ExportFormat::ASOG) {
+                const auto prepared = io::prepare_temporal_export(*splat, format, temporal);
+                if (!prepared) {
+                    std::println(stderr, "  Error: {}", prepared.error().message);
+                    return false;
+                }
+                if (prepared->motion_rows)
+                    splat->temporal_rows = prepared->motion_rows;
+                if (prepared->omit_timeline)
+                    splat->playback_timeline.reset();
+                if (prepared->opacity_error)
+                    std::println("  PLY opacity cutoff approximation: alpha error bounded by {:.6g}", *prepared->opacity_error);
+                if (prepared->motion_error)
+                    std::println("  Maximum sampled motion error: {:.6g} scene units (limit {:.6g})",
+                                 *prepared->motion_error, params.motion_tolerance.value_or(1e-6));
+            }
+
             ConvertProgressBar bar;
             const auto result = saveSplat(
                 *splat, output, params.format, params.sog_iterations,
@@ -450,7 +586,8 @@ namespace lfs::app {
                 make_convert_provenance(params.include_provenance, input), ssogOptions(params),
                 [&bar](const float progress, const std::string& stage) {
                     return bar.report(progress, stage);
-                });
+                },
+                temporal);
 
             if (!result) {
                 bar.abort();
@@ -525,6 +662,36 @@ namespace lfs::app {
     } // namespace
 
     int run_converter(const param::ConvertParameters& params) {
+        if (params.motion_tolerance &&
+            (params.sequence_fps ||
+             (params.format != param::OutputFormat::ASOG && params.format != param::OutputFormat::TRIGSBIN &&
+              params.format != param::OutputFormat::PLY) ||
+             !std::isfinite(*params.motion_tolerance) || *params.motion_tolerance <= 0)) {
+            std::println(stderr, "Error: --motion-tolerance requires ASOG, TRiGS or single PLY output and a positive finite error in scene units");
+            return 1;
+        }
+        if (params.opacity_tolerance &&
+            (params.sequence_fps || (params.format != param::OutputFormat::PLY && params.format != param::OutputFormat::ASOG) ||
+             !(*params.opacity_tolerance >= 0 && *params.opacity_tolerance <= 1))) {
+            std::println(stderr, "Error: --opacity-tolerance requires ASOG or single PLY output and an alpha error from 0 to 1");
+            return 1;
+        }
+        if (params.sequence_fps) {
+            if (!params.valid_sequence_output() ||
+                (!isPlyExtension(params.input_path) && !isLichtExtension(params.input_path) &&
+                 !core::has_extension(params.input_path, ".trigsbin") && !core::has_extension(params.input_path, ".asog")) ||
+                !core::native_fs::is_regular_file(params.input_path) || core::native_fs::exists(params.output_path)) {
+                std::println(stderr, "Error: sampling requires a temporal PLY, .licht, .trigsbin or .asog file, 1-240 FPS and a new output directory");
+                return 1;
+            }
+            try {
+                return convertFile(params.input_path, params.output_path, params, false) ? 0 : 1;
+            } catch (const std::exception& error) {
+                LOG_ERROR("Temporal sequence sampling failed: {}", error.what());
+                std::println(stderr, "Error sampling temporal sequence: {}", error.what());
+                return 1;
+            }
+        }
         const auto files = getInputFiles(params.input_path, CONVERT_EXTENSIONS);
         if (files.empty()) {
             LOG_ERROR("No convertible files in: {}", path_to_utf8(params.input_path));
@@ -544,7 +711,8 @@ namespace lfs::app {
             }
             const auto output = generate_converter_output_path(input, output_template, params.format, "_converted");
 
-            if (lfs::core::native_fs::exists(output) && !overwrite_all && !params.overwrite) {
+            const bool replace_existing = lfs::core::native_fs::exists(output);
+            if (replace_existing && !overwrite_all && !params.overwrite) {
                 const auto choice = ask_overwrite(output, std::cin, std::cout);
                 if (choice == OverwriteChoice::NO) {
                     std::println("  Skipped");
@@ -556,7 +724,7 @@ namespace lfs::app {
                 }
             }
 
-            if (convertFile(input, output, params)) {
+            if (convertFile(input, output, params, replace_existing)) {
                 ++succeeded;
             } else {
                 ++failed;
@@ -619,7 +787,11 @@ namespace lfs::app {
             options.settings.validate();
             const auto binary = std::filesystem::path(options.output_path).replace_extension(".bin");
             std::filesystem::path existing;
-            for (const auto& target : {options.output_path, binary}) {
+            const bool schematic = lfs::core::has_extension(options.output_path, ".schem");
+            std::vector<std::filesystem::path> targets{options.output_path};
+            if (!schematic)
+                targets.push_back(binary);
+            for (const auto& target : targets) {
                 std::error_code ec;
                 if (target == options.input_path || core::native_fs::equivalent(target, options.input_path, ec))
                     throw std::invalid_argument("Voxel output must not replace the input splat file");
@@ -630,14 +802,22 @@ namespace lfs::app {
                 }
             }
             if (!options.overwrite && !existing.empty()) {
-                std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
-                             core::path_to_utf8(binary));
+                if (!schematic)
+                    std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
+                                 core::path_to_utf8(binary));
                 if (ask_overwrite(existing, std::cin, std::cout) == OverwriteChoice::NO)
                     return 0;
             }
             TerminalProgressBar bar("Voxelize");
             const auto stop = run.stop_token();
             const auto progress = std::bind_front(&TerminalProgressBar::report, &bar);
+            if (schematic) {
+                auto result = io::exportSchematic(options.input_path, options.output_path, options.settings, stop, progress, options.surface);
+                bar.complete();
+                std::println("Saved {} x {} x {}, {} non-air blocks, {} materials, cell size {} scene units: {}",
+                             result.dimensions.x, result.dimensions.y, result.dimensions.z, result.occupied, result.materials, result.voxel_size, core::path_to_utf8(options.output_path));
+                return 0;
+            }
             auto source = io::loadCollisionSource(options.input_path, stop, io::scale_export_progress(progress, 0, .2f));
             auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, io::checkCollisionExportMixedBlocks);
             source = {};

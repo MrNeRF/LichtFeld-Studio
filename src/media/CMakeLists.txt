@@ -7,12 +7,13 @@ add_library(lfs_media SHARED
     media_ingest.cpp media_backends.cpp hdr_renderer.cpp decoded_video_frame.cpp
     media_probe.cpp probe_source_metadata.cpp dji_timed_metadata.cpp gpmf_metadata.cpp insta360_imu.cpp xmp_metadata.cpp source_exif.cpp source_metadata.cpp xmp_sidecar.cpp srt_metadata.cpp metadata_observation.cpp image_metadata_summary.cpp frame_sink.cpp file_frame_sink.cpp image_metadata.cpp resumable_file_sink.cpp image_output.cpp image_sequence.cpp linear_frame.cpp
     sharpness_score.cpp video_frame_extractor.cpp video_player.cpp video_encode_session.cpp hdr_tonemap.cpp
-    ../io/video/video_metadata.cpp)
+    ../io/video/video_metadata.cpp ../io/video/cube_lut.cpp ../io/video/log_detection.cpp ../io/video/log_luts.cpp ../io/video/video_color.cpp)
 target_compile_definitions(lfs_media PRIVATE LFS_MEDIA_EXPORTS)
 add_dependencies(lfs_media lfs_git_version)
 target_include_directories(lfs_media PRIVATE "${CMAKE_BINARY_DIR}/include")
 target_compile_features(lfs_media PUBLIC cxx_std_23)
 target_include_directories(lfs_media PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${_media_root}/src/io/include" # io/video/{video_color,cube_lut,log_luts}.hpp
     PRIVATE "${_media_root}/src")
 target_include_directories(lfs_media SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
 if(LFS_HAS_CUDA)

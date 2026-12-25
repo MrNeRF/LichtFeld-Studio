@@ -11,6 +11,7 @@
 #include "core/material.hpp"
 #include "core/mesh_data.hpp"
 #include "core/path_utils.hpp"
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "internal/resource_paths.hpp"
@@ -21,6 +22,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -249,6 +252,32 @@ namespace lfs::vis {
 
     } // namespace shared_viewport_gpu_detail
 
+    namespace {
+        // Identifies the skybox texture: the publisher's revision, or a hash of
+        // the coefficients and a sample of the residual map without one.
+        [[nodiscard]] std::uint64_t skyboxContentKey(const lfs::core::SkyboxSHSnapshot& snapshot) {
+            if (snapshot.revision != 0)
+                return snapshot.revision;
+            std::uint64_t hash = 14695981039346656037ULL;
+            const auto mix = [&](const std::uint64_t value) {
+                hash ^= value;
+                hash *= 1099511628211ULL;
+            };
+            mix(static_cast<std::uint64_t>(snapshot.degree));
+            mix(static_cast<std::uint64_t>(snapshot.res_width));
+            mix(static_cast<std::uint64_t>(snapshot.res_height));
+            for (const float c : snapshot.coeffs)
+                mix(std::bit_cast<std::uint32_t>(c));
+            const auto& residual = snapshot.res_rgb;
+            const std::size_t step = std::max<std::size_t>(1u, residual.size() / 256u);
+            for (std::size_t i = 0; i < residual.size(); i += step)
+                mix(std::bit_cast<std::uint32_t>(residual[i]));
+            if (!residual.empty())
+                mix(std::bit_cast<std::uint32_t>(residual.back()));
+            return hash | 1u;
+        }
+    } // namespace
+
     SharedViewportGpuAssets::SharedViewportGpuAssets() : impl_(std::make_unique<Impl>()) {}
 
     SharedViewportGpuAssets::~SharedViewportGpuAssets() = default;
@@ -297,6 +326,12 @@ namespace lfs::vis {
 
     SharedEnvironmentTexture SharedViewportGpuAssets::environmentTexture() const {
         return impl_ ? impl_->environmentTexture() : SharedEnvironmentTexture{};
+    }
+
+    SharedEnvironmentTexture SharedViewportGpuAssets::environmentPlaceholder() const {
+        return impl_ ? SharedEnvironmentTexture{.image_view = impl_->environment_placeholder.view,
+                                                .sampler = impl_->environment_sampler}
+                     : SharedEnvironmentTexture{};
     }
 
     VkDescriptorSetLayout SharedViewportGpuAssets::meshMaterialLayout() const {
@@ -424,16 +459,18 @@ namespace lfs::vis {
         context->setDebugObjectName(VK_OBJECT_TYPE_COMMAND_POOL,
                                     environment_transfer_pool,
                                     "shared.environment.transfer.pool");
-        return createEnvironmentSampler();
+        return createEnvironmentSampler() &&
+               uploadEnvironmentImage({0, 0, 0, 0}, 1, 1, "placeholder", environment_placeholder);
     }
 
     void SharedViewportGpuAssets::Impl::shutdownEnvironment() {
+        destroyEnvironmentImage(environment_placeholder);
         for (auto& image : environment_images) {
             destroyEnvironmentImage(image);
         }
         environment_images.clear();
         live_environment_index = std::numeric_limits<std::size_t>::max();
-        environment_failed_path.clear();
+        environment_failed_source = {};
         environment_load_failed = false;
         environment_last_enabled_epoch = 0;
         if (environment_sampler != VK_NULL_HANDLE) {
@@ -1254,6 +1291,12 @@ namespace lfs::vis {
             live_environment_index = std::numeric_limits<std::size_t>::max();
         }
 
+        // Training republishes the learned skybox often: its old images only
+        // outlive the frames in flight. Files stay for a while, to switch back.
+        const auto retired = [&](const EnvironmentImage& image) {
+            return image.retire_after_epoch != 0 &&
+                   (force_wait || epoch > image.retire_after_epoch + (image.source.skybox != 0 ? in_flight : 120));
+        };
         bool needs_wait = false;
         for (const auto& image : environment_images) {
             if (image.image == VK_NULL_HANDLE) {
@@ -1262,7 +1305,7 @@ namespace lfs::vis {
             if (image.retire_after_epoch == 0) {
                 continue;
             }
-            if (force_wait || epoch > image.retire_after_epoch + 120) {
+            if (retired(image)) {
                 needs_wait = true;
                 break;
             }
@@ -1281,9 +1324,7 @@ namespace lfs::vis {
         std::size_t new_live = std::numeric_limits<std::size_t>::max();
         for (std::size_t read = 0; read < environment_images.size(); ++read) {
             auto& image = environment_images[read];
-            const bool retiring = image.retire_after_epoch != 0 &&
-                                  (force_wait || epoch > image.retire_after_epoch + 120);
-            if (retiring) {
+            if (retired(image)) {
                 destroyEnvironmentImage(image);
                 continue;
             }
@@ -1329,6 +1370,52 @@ namespace lfs::vis {
         lfs::core::free_image_float(source_data);
 
         EnvironmentImage image{};
+        if (!uploadEnvironmentImage(rgba, w, h, lfs::core::path_to_utf8(path), image))
+            return false;
+        publishEnvironmentImage(std::move(image), {.path = path, .skybox = 0});
+        return true;
+    }
+
+    bool SharedViewportGpuAssets::Impl::loadEnvironmentFromSkybox(const lfs::core::SkyboxSHSnapshot& snapshot,
+                                                                  const std::uint64_t key) {
+        const int w = std::clamp(snapshot.res_width, 512, 2048);
+        const int h = std::clamp(snapshot.res_height * 2, 256, 1024);
+        constexpr float kPi = 3.14159265358979323846f;
+        std::vector<std::uint16_t> rgba(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+        for (int y = 0; y < h; ++y) {
+            const float lat = (0.5f - (static_cast<float>(y) + 0.5f) / static_cast<float>(h)) * kPi;
+            const float sin_lat = std::sin(lat);
+            const float cos_lat = std::cos(lat);
+            for (int x = 0; x < w; ++x) {
+                const float lon = ((static_cast<float>(x) + 0.5f) / static_cast<float>(w) - 0.5f) * (2.0f * kPi);
+                const auto rgb = lfs::core::eval_skybox_sh_rgb(snapshot, std::sin(lon) * cos_lat, sin_lat,
+                                                               -std::cos(lon) * cos_lat);
+                const std::size_t i = (static_cast<std::size_t>(y) * w + static_cast<std::size_t>(x)) * 4u;
+                for (std::size_t c = 0; c < 3; ++c)
+                    rgba[i + c] = shared_viewport_gpu_detail::floatToHalf(rgb[c]);
+                rgba[i + 3] = shared_viewport_gpu_detail::floatToHalf(1.0f);
+            }
+        }
+        EnvironmentImage image{};
+        if (!uploadEnvironmentImage(rgba, w, h, "learned skybox", image))
+            return false;
+        publishEnvironmentImage(std::move(image), {.path = {}, .skybox = key});
+        return true;
+    }
+
+    void SharedViewportGpuAssets::Impl::publishEnvironmentImage(EnvironmentImage image, EnvironmentSource source) {
+        image.source = std::move(source);
+        image.last_used_epoch = epoch;
+        if (hasLiveEnvironmentTexture()) {
+            environment_images[live_environment_index].retire_after_epoch = epoch;
+        }
+        live_environment_index = environment_images.size();
+        environment_images.push_back(std::move(image));
+    }
+
+    bool SharedViewportGpuAssets::Impl::uploadEnvironmentImage(const std::vector<std::uint16_t>& rgba,
+                                                               const int w, const int h,
+                                                               const std::string& label, EnvironmentImage& image) {
         VkImageCreateInfo img{};
         img.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         img.imageType = VK_IMAGE_TYPE_2D;
@@ -1348,15 +1435,15 @@ namespace lfs::vis {
                 vmaCreateImage(allocator, &img, &ai, &image.image, &image.alloc, &allocation_info),
                 "vmaCreateImage(allocator, &img, &ai, &image.image, &image.alloc, &allocation_info)",
                 lfs::rendering::formatVulkanDiagnostic(
-                    "Shared environment image allocation failed (path='{}', requested_extent={}x{})",
-                    utf8, w, h),
+                    "Shared environment image allocation failed (source='{}', requested_extent={}x{})",
+                    label, w, h),
                 std::source_location::current())) {
             return false;
         }
         context->setDebugObjectNamef(VK_OBJECT_TYPE_IMAGE, image.image, "shared.environment.image[{}x{}]",
                                      w, h);
         vmaSetAllocationName(allocator, image.alloc, "Shared environment image");
-        image.vram_label = std::format("env:{}:{}x{}", lfs::core::path_to_utf8(path), w, h);
+        image.vram_label = std::format("env:{}:{}x{}", label, w, h);
         lfs::diagnostics::VramProfiler::instance().recordCurrentBytes(
             "vulkan.environment.image", image.vram_label, static_cast<std::size_t>(allocation_info.size));
 
@@ -1377,8 +1464,8 @@ namespace lfs::vis {
             return reportVkFailure(
                 "vmaCreateBuffer(allocator, &bi, &sa, &staging, &staging_alloc, nullptr)",
                 result,
-                std::format("Shared environment staging-buffer allocation failed (path='{}', requested_size={})",
-                            utf8, bytes));
+                std::format("Shared environment staging-buffer allocation failed (source='{}', requested_size={})",
+                            label, bytes));
         }
         context->setDebugObjectNamef(VK_OBJECT_TYPE_BUFFER, staging,
                                      "shared.environment.upload.staging[{}]", bytes);
@@ -1390,7 +1477,7 @@ namespace lfs::vis {
             return reportVkFailure(
                 "vmaMapMemory(allocator, staging_alloc, &mapped)",
                 result,
-                std::format("Shared environment staging allocation could not be mapped (path='{}')", utf8));
+                std::format("Shared environment staging allocation could not be mapped (source='{}')", label));
         }
         std::memcpy(mapped, rgba.data(), static_cast<std::size_t>(bytes));
         const VkResult flush_result = vmaFlushAllocation(allocator, staging_alloc, 0, bytes);
@@ -1401,7 +1488,7 @@ namespace lfs::vis {
             return reportVkFailure(
                 "vmaFlushAllocation(allocator, staging_alloc, 0, bytes)",
                 flush_result,
-                std::format("Shared environment staging flush failed (path='{}')", utf8));
+                std::format("Shared environment staging flush failed (source='{}')", label));
         }
 
         VkCommandBuffer cb = beginEnvironmentCommands();
@@ -1451,40 +1538,40 @@ namespace lfs::vis {
             return reportVkFailure(
                 "vkCreateImageView(device, &iv, nullptr, &image.view)",
                 view_result,
-                std::format("Shared environment image-view creation failed (path='{}', extent={}x{})",
-                            utf8, w, h));
+                std::format("Shared environment image-view creation failed (source='{}', extent={}x{})",
+                            label, w, h));
         }
         context->setDebugObjectNamef(VK_OBJECT_TYPE_IMAGE_VIEW, image.view,
                                      "shared.environment.image[{}x{}].view", w, h);
-        image.path = path;
-        image.last_used_epoch = epoch;
-
-        if (hasLiveEnvironmentTexture()) {
-            environment_images[live_environment_index].retire_after_epoch = epoch;
-        }
-        live_environment_index = environment_images.size();
-        environment_images.push_back(std::move(image));
         return true;
     }
 
     void SharedViewportGpuAssets::Impl::prepareEnvironment(const VulkanEnvironmentParams& params) {
-        if (!params.enabled || !params.map_path || params.map_path->empty()) {
+        EnvironmentSource source;
+        if (params.enabled && params.skybox_sh) {
+            // The harmonics alone need no texture.
+            if (params.skybox_sh->has_residual())
+                source.skybox = skyboxContentKey(*params.skybox_sh);
+        } else if (params.enabled && params.map_path) {
+            source.path = *params.map_path;
+        }
+        if (source == EnvironmentSource{}) {
             retireEnvironmentImages(false);
             return;
         }
         environment_last_enabled_epoch = epoch;
-        if (environment_load_failed && *params.map_path == environment_failed_path) {
+        if (environment_load_failed && source == environment_failed_source) {
             return;
         }
         if (hasLiveEnvironmentTexture() &&
-            environment_images[live_environment_index].path == *params.map_path) {
+            environment_images[live_environment_index].source == source) {
             environment_images[live_environment_index].last_used_epoch = epoch;
             environment_images[live_environment_index].retire_after_epoch = 0;
             retireEnvironmentImages(false);
             return;
         }
         for (std::size_t i = 0; i < environment_images.size(); ++i) {
-            if (environment_images[i].path == *params.map_path &&
+            if (environment_images[i].source == source &&
                 environment_images[i].view != VK_NULL_HANDLE) {
                 if (hasLiveEnvironmentTexture() && live_environment_index != i) {
                     environment_images[live_environment_index].retire_after_epoch = epoch;
@@ -1493,14 +1580,15 @@ namespace lfs::vis {
                 environment_images[i].last_used_epoch = epoch;
                 environment_images[i].retire_after_epoch = 0;
                 environment_load_failed = false;
-                environment_failed_path.clear();
+                environment_failed_source = {};
                 retireEnvironmentImages(false);
                 return;
             }
         }
-        const bool ok = loadEnvironmentFromPath(*params.map_path);
+        const bool ok = source.skybox != 0 ? loadEnvironmentFromSkybox(*params.skybox_sh, source.skybox)
+                                           : loadEnvironmentFromPath(source.path);
         environment_load_failed = !ok;
-        environment_failed_path = ok ? std::filesystem::path{} : *params.map_path;
+        environment_failed_source = ok ? EnvironmentSource{} : source;
         retireEnvironmentImages(false);
     }
 

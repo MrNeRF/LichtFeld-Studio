@@ -12,6 +12,8 @@
 
 namespace lfs::core {
 
+    class TensorShape;
+
     constexpr uint32_t TENSOR_FILE_MAGIC = 0x4C465354;
     constexpr uint32_t TENSOR_FILE_VERSION = 1;
     constexpr uint64_t MAX_SERIALIZED_TENSOR_BYTES = 64ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -50,6 +52,8 @@ namespace lfs::core {
 
         void read_exact(void* destination, std::size_t bytes, std::string_view field);
         void require_remaining_bytes(std::uint64_t bytes, std::string_view field);
+        // Leaves the cursor at the checked payload for a caller decoding rows in place.
+        void expect_tensor(const TensorShape& shape, DataType dtype);
         void skip_tensor();
         void read_tensor(Tensor& tensor);
         void read_host_tensor(Tensor& tensor, bool pin_memory);

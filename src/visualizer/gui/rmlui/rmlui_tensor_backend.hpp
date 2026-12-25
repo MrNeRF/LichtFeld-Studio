@@ -33,6 +33,7 @@ namespace lfs::vis::gui {
         bool currentContextUsedPreviewTexture() const override;
         PreviewTextureStatus previewTextureStatus(const std::string& source) const override;
         void setPreviewMemoryProvider(PreviewMemoryProvider provider) override;
+        void setPreviewCameraUndistortResolver(PreviewCameraUndistortResolver resolver) override;
         UiRendererMemoryStatistics memoryStatistics() const override;
 
         Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,

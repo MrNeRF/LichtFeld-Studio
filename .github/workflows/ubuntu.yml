@@ -2,21 +2,20 @@ name: Ubuntu CUDA Build
 
 on:
   push:
-    branches: [ dev, master ]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-  pull_request:
-    branches: [ dev, master ]
+    branches: [ master ]
     paths-ignore:
       - '**.md'
       - 'docs/**'
   workflow_dispatch:
 
+concurrency:
+  group: ubuntu-cuda-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   hip-native-changes:
     name: Check native HIP paths
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -204,12 +203,16 @@ jobs:
       - name: Setup vcpkg
         run: |
           # A restore-key match also supplies a checkout, despite cache-hit=false.
-          if [ ! -d "$VCPKG_ROOT/.git" ]; then
-            git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
-          fi
-          if [ ! -x "$VCPKG_ROOT/vcpkg" ]; then
-            "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
-          fi
+          # The vcpkg tool download from GitHub fails now and then; retry it before failing the job.
+          for attempt in 1 2 3; do
+            if { [ -d "$VCPKG_ROOT/.git" ] || git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"; } &&
+               { [ -x "$VCPKG_ROOT/vcpkg" ] || "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics; }; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "vcpkg setup failed; retrying in $((attempt * 30))s ($((attempt + 1))/3)."
+            sleep $((attempt * 30))
+          done
 
       - name: Configure vcpkg triplet
         run: |
@@ -476,7 +479,7 @@ jobs:
 
   # .clang-tidy is for local/IDE use only here; CI needs compile_commands.json in a later phase.
   error-debt-gate:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
 
     steps:

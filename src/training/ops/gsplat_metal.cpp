@@ -358,9 +358,15 @@ namespace lfs::training {
             else if (bg_color.is_valid() && bg_color.numel() > 0)
                 f.bg_color = float_input(bg_color, 3, "background colour");
             if (intersections == 0) {
-                // As CUDA: an empty intersection list clears the outputs, background included.
-                if (image.is_valid())
-                    state.image.zero_();
+                // As CUDA: a frame without splats shows its background with alpha 0.
+                if (image.is_valid()) {
+                    if (f.bg_image.is_valid())
+                        state.image.copy_from(f.bg_image.reshape({3, static_cast<int>(f.height), static_cast<int>(f.width)}));
+                    else if (f.bg_color.is_valid())
+                        state.image.copy_from(f.bg_color.reshape({3, 1, 1}).expand({3, static_cast<int>(f.height), static_cast<int>(f.width)}));
+                    else
+                        state.image.zero_();
+                }
                 if (depth.is_valid())
                     state.depth.zero_();
                 if (normal.is_valid())
@@ -552,9 +558,10 @@ namespace lfs::training {
 
             auto slot = [&](const ops::AdamSlot which) -> Tensor& { return gradients.get(gradients.owner, which); };
             Tensor& means_grad = gradient_output(slot(ops::AdamSlot::Means), count * 3, "means");
-            Tensor& scaling_grad = gradient_output(slot(ops::AdamSlot::Scaling), count * 3, "scaling");
             Tensor& rotation_grad = gradient_output(slot(ops::AdamSlot::Rotation), count * 4, "rotation");
+            Tensor& scaling_grad = gradient_output(slot(ops::AdamSlot::Scaling), count * 3, "scaling");
             Tensor& opacity_grad = gradient_output(slot(ops::AdamSlot::Opacity), count, "opacity");
+            Tensor& sh0_grad = gradient_output(slot(ops::AdamSlot::Sh0), count * 3, "sh0");
             // SH-rest gradient storage is resolved only once a rest band is active.
             Tensor sh_rest_grad;
             if (f.degree > 0) {
@@ -562,7 +569,6 @@ namespace lfs::training {
                 if (rest.is_valid() && rest.numel() > 0)
                     sh_rest_grad = gradient_output(rest, core::sh_swizzled_float_count(count, f.layout_rest), "SH-rest");
             }
-            Tensor& sh0_grad = gradient_output(slot(ops::AdamSlot::Sh0), count * 3, "sh0");
             const bool shares = max_screen_share.is_valid() && max_screen_share.numel() == count && count > 0;
             if (shares)
                 gradient_output(max_screen_share, count, "max screen share");

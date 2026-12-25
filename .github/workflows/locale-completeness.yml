@@ -2,13 +2,16 @@ name: Locale Completeness
 
 on:
   push:
-    branches: [master, dev]
-  pull_request:
+    branches: [master]
   workflow_dispatch:
+
+concurrency:
+  group: locale-completeness-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   locale-completeness:
-    if: github.repository == 'MrNeRF/LichtFeld-Studio' || github.event.pull_request.base.repo.full_name == 'MrNeRF/LichtFeld-Studio'
+    if: github.repository == 'MrNeRF/LichtFeld-Studio'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout source

@@ -7,6 +7,7 @@
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
+#include "core/optimization_step_schedule.hpp"
 #include "core/path_utils.hpp"
 #include "core/project_path.hpp"
 #include "core/property_registry.hpp"
@@ -244,6 +245,8 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("min_track_length", "integer", is_json_int32))
                     return error;
+                if (auto error = check("dataloader_seed", "integer", is_json_int32))
+                    return error;
                 if (auto error = check("test_every", "integer", is_json_int32))
                     return error;
                 if (auto error = check("timelapse_images", "array of strings", [](const auto& v) { return v.is_array() && std::ranges::all_of(v, [](const auto& item) { return item.is_string(); }); }))
@@ -258,6 +261,16 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("centralize_dataset", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
+                if (auto error = check("camera_masks", "array of camera mask specs", [](const nlohmann::json& v) {
+                        return v.is_array() && std::ranges::all_of(v, [](const nlohmann::json& item) {
+                                   if (item.is_string())
+                                       return parse_camera_mask_spec(item.get<std::string>()).has_value();
+                                   return item.is_object() &&
+                                          item.contains("file") && item["file"].is_string() &&
+                                          (!item.contains("camera") || item["camera"].is_string());
+                               });
+                    }))
+                    return error;
                 if (auto error = check("loading_params", "object", [](const auto& v) { return v.is_object(); }))
                     return error;
                 if (json.contains("loading_params")) {
@@ -271,6 +284,8 @@ namespace lfs::core {
                         if (loading.contains(key) && !loading.at(key).is_number())
                             return std::format("Invalid type for dataset.loading_params.{}; expected number", key);
                     }
+                    if (loading.contains("input_lut") && !loading.at("input_lut").is_string())
+                        return "Invalid type for dataset.loading_params.input_lut; expected string";
                     if (loading.contains("sharpen_kernel")) {
                         const auto& kernel = loading.at("sharpen_kernel");
                         if (!kernel.is_string() || !sharpen_kernel_from_string(kernel.get<std::string>()))
@@ -378,7 +393,9 @@ namespace lfs::core {
                         meta.setter(ref, std::any(value.get<size_t>()));
                         break;
                     case PropType::Enum: {
-                        const auto wire_value = value.get<std::string>();
+                        auto wire_value = value.get<std::string>();
+                        if (meta.id == "bg_mode" && wire_value == "skybox")
+                            wire_value = "skysphere";
                         const auto item = std::ranges::find_if(meta.enum_items, [&wire_value](const auto& candidate) {
                             const auto& candidate_wire = candidate.wire_value.empty()
                                                              ? candidate.identifier
@@ -412,6 +429,13 @@ namespace lfs::core {
                 if (text.empty() || key.empty())
                     return false;
                 return parse_overlay_object(text).contains(key);
+            }
+
+            // Whether the values hold a step count, a step list or the step factor.
+            bool sets_step_values(const nlohmann::json& json) {
+                const auto given = [&json](const auto& field) { return json.contains(field.name); };
+                return json.contains("steps_scaler") ||
+                       std::ranges::any_of(step_counts, given) || std::ranges::any_of(step_lists, given);
             }
 
             // Older builds keep both keys as unknown data while rewriting steps_scaler,
@@ -454,6 +478,23 @@ namespace lfs::core {
                         LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
                     }
                 }
+                if (skip_missing && json.contains("training_profile") && json.at("training_profile").is_string()) {
+                    const auto profile = json.at("training_profile").get<std::string>();
+                    if (const auto canonical = canonical_training_profile_name(profile); !canonical.empty()) {
+                        params.apply_training_profile(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_profile '{}' in override JSON, ignoring", profile);
+                    }
+                }
+                if (skip_missing && json.contains("training_schedule") && json.at("training_schedule").is_string()) {
+                    // Sets the steps too, before the values below replace them. A file that lists steps next to "fast"
+                    // means those steps.
+                    const auto canonical =
+                        canonical_training_schedule_name(json.at("training_schedule").get<std::string>());
+                    if (canonical == kTrainingScheduleLinear ||
+                        (canonical == kTrainingScheduleFast && !params.fast_schedule && !sets_step_values(json)))
+                        params.apply_training_schedule(canonical);
+                }
                 if (const auto removed = json.find("background_improvements");
                     removed != json.end() && removed->is_boolean() && removed->get<bool>()) {
                     LOG_WARN("Ignoring background_improvements: the option was removed and MRNF trains with its default profile");
@@ -469,8 +510,21 @@ namespace lfs::core {
                     LOG_WARN("Ignoring oversize_split_fraction: MRNF no longer reserves growth for oversized splats");
                 }
                 read_registered_optimization_properties(json, params, skip_missing);
+                if (json.contains("training_schedule")) {
+                    if (const auto canonical = canonical_training_schedule_name(params.training_schedule);
+                        !canonical.empty()) {
+                        params.training_schedule = std::string(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_schedule '{}' in JSON", params.training_schedule);
+                    }
+                }
+                if (json.contains("bg_mode")) {
+                    params.bg_modulation = (params.bg_mode == BackgroundMode::Modulation);
+                }
                 if (const auto image_count_scaler = stored_image_count_scaler(json, params.steps_scaler))
                     params.image_count_scaler = *image_count_scaler;
+                if (const auto marker = json.find("fast_schedule"); marker != json.end())
+                    params.fast_schedule = marker->get<bool>() && is_mrnf_strategy(params.strategy);
 
                 if (backend)
                     params.set_raster_backend(*backend);
@@ -512,6 +566,13 @@ namespace lfs::core {
                         params.depth_loss_mode);
                     params.depth_loss_mode = "ssi";
                 }
+                if (params.depth_loss_mode == "ssi-depth" &&
+                    json.contains("depth_loss_mode_v2") && json.at("depth_loss_mode_v2").is_string()) {
+                    const auto v2 = json.at("depth_loss_mode_v2").get<std::string>();
+                    if (!v2.empty()) {
+                        params.depth_loss_mode = v2;
+                    }
+                }
             }
 
             void apply_dataset_json_overlay(DatasetConfig& dataset, const nlohmann::json& j) {
@@ -529,6 +590,8 @@ namespace lfs::core {
                     dataset.max_width = j["max_width"].get<int>();
                 if (j.contains("min_track_length"))
                     dataset.min_track_length = j["min_track_length"].get<int>();
+                if (j.contains("dataloader_seed"))
+                    dataset.dataloader_seed = j["dataloader_seed"].get<int>();
                 if (j.contains("test_every"))
                     dataset.test_every = j["test_every"].get<int>();
                 if (j.contains("timelapse_images"))
@@ -543,6 +606,20 @@ namespace lfs::core {
                     dataset.mask_threshold = j["mask_threshold"].get<float>();
                 if (j.contains("centralize_dataset"))
                     dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
+                if (j.contains("camera_masks") && j["camera_masks"].is_array()) {
+                    dataset.camera_masks.clear();
+                    for (const auto& entry : j["camera_masks"]) {
+                        if (entry.is_object() && entry.contains("file") && entry["file"].is_string()) {
+                            dataset.camera_masks.push_back(CameraMaskSpec{
+                                .camera = entry.value("camera", std::string{}),
+                                .file = utf8_to_path(entry["file"].get<std::string>()),
+                            });
+                        } else if (entry.is_string()) {
+                            if (auto parsed = parse_camera_mask_spec(entry.get<std::string>()))
+                                dataset.camera_masks.push_back(std::move(*parsed));
+                        }
+                    }
+                }
                 if (j.contains("loading_params") && j["loading_params"].is_object()) {
                     const auto& loading = j["loading_params"];
                     auto merged = dataset.loading_params.to_json();
@@ -585,20 +662,24 @@ namespace lfs::core {
             }
         } // namespace
 
+        lfs::Result<nlohmann::json> read_config_json(const std::filesystem::path& path) {
+            auto result = read_json_file(path);
+            if (!result)
+                return config_import_error(std::move(result.error()), path);
+            return std::move(*result);
+        }
+
         namespace {
+            constexpr size_t kScheduleBaseViews = 300;
+
             template <typename Scale>
             void scale_schedule(OptimizationParameters& p, Scale scale) {
-                const auto interval = [&](size_t v) { return std::max<size_t>(1, scale(v)); };
-                p.iterations = scale(p.iterations);
-                p.start_refine = scale(p.start_refine);
-                p.stop_refine = scale(p.stop_refine);
-                p.reset_every = interval(p.reset_every);
-                p.refine_every = interval(p.refine_every);
-                p.morton_reorder_interval = scale(p.morton_reorder_interval);
-                p.sh_degree_interval = interval(p.sh_degree_interval);
-                p.grow_until_iter = scale(p.grow_until_iter);
-                p.color_variance_warmup_iters = scale(p.color_variance_warmup_iters);
-                for (auto* steps : {&p.eval_steps, &p.save_steps}) {
+                for (const auto& field : step_counts) {
+                    auto& count = p.*field.member;
+                    count = std::max(field.minimum, scale(count));
+                }
+                for (const auto& field : step_lists) {
+                    auto* steps = &(p.*field.member);
                     std::set<size_t> unique;
                     for (const size_t step : *steps) {
                         if (const size_t scaled = scale(step); scaled > 0)
@@ -608,6 +689,99 @@ namespace lfs::core {
                 }
             }
         } // namespace
+
+        nlohmann::json capture_step_schedule(const OptimizationParameters& p) {
+            nlohmann::json fields = {{"steps_scaler", p.steps_scaler}, {"image_count_scaler", p.image_count_scaler}};
+            for (const auto& field : core::param::step_counts)
+                fields[field.name] = p.*field.member;
+            for (const auto& field : core::param::step_lists)
+                fields[field.name] = p.*field.member;
+            // The automatic schedule also sets two warm-ups that step scaling leaves alone.
+            if (p.fast_schedule) {
+                fields["fast_schedule"] = true;
+                fields["exposure_correction_grid_start_iter"] = p.exposure_correction_grid_start_iter;
+                fields["ppisp_warmup_steps"] = p.ppisp_warmup_steps;
+            }
+            return fields;
+        }
+
+        void restore_step_schedule(OptimizationParameters& p, const nlohmann::json& fields) {
+            fields.at("steps_scaler").get_to(p.steps_scaler);
+            fields.at("image_count_scaler").get_to(p.image_count_scaler);
+            for (const auto& field : core::param::step_counts)
+                fields.at(field.name).get_to(p.*field.member);
+            for (const auto& field : core::param::step_lists)
+                fields.at(field.name).get_to(p.*field.member);
+            const bool automatic = fields.value("fast_schedule", false);
+            if (automatic) {
+                fields.at("exposure_correction_grid_start_iter").get_to(p.exposure_correction_grid_start_iter);
+                fields.at("ppisp_warmup_steps").get_to(p.ppisp_warmup_steps);
+            } else if (p.fast_schedule) {
+                const auto defaults = OptimizationParameters::defaults_for_strategy(p.strategy);
+                p.exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+                p.ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            }
+            p.fast_schedule = automatic;
+        }
+
+        bool valid_temporal_step_source(const std::string_view strategy, const nlohmann::json& fields) {
+            if (!fields.is_object() || !is_valid_strategy_name(strategy))
+                return false;
+            try {
+                auto source = OptimizationParameters::defaults_for_strategy(strategy);
+                const auto is_step = [](const nlohmann::json& value) {
+                    return value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0);
+                };
+                for (const auto& field : step_counts) {
+                    if (!is_step(fields.at(field.name)))
+                        return false;
+                }
+                for (const auto& field : step_lists) {
+                    const auto& list = fields.at(field.name);
+                    if (!list.is_array() || !std::ranges::all_of(list, is_step))
+                        return false;
+                }
+                restore_step_schedule(source, fields);
+                return fields.at("steps_scaler").is_number() &&
+                       fields.at("image_count_scaler").is_number() &&
+                       source.validate().empty();
+            } catch (const nlohmann::json::exception&) {
+                return false;
+            }
+        }
+
+        float image_count_scaler_for_views(const size_t num_train_views) noexcept {
+            return num_train_views <= kScheduleBaseViews
+                       ? 1.0f
+                       : static_cast<float>(num_train_views) / static_cast<float>(kScheduleBaseViews);
+        }
+
+        size_t views_for_image_count_scaler(const float image_count_scaler) noexcept {
+            const double views = static_cast<double>(image_count_scaler) * static_cast<double>(kScheduleBaseViews);
+            if (!std::isfinite(views) || views <= static_cast<double>(kScheduleBaseViews))
+                return kScheduleBaseViews;
+            return static_cast<size_t>(std::llround(std::min(views, 0x1p53)));
+        }
+
+        size_t automatic_mrnf_target_iterations(const size_t num_train_views) noexcept {
+            if (num_train_views <= kScheduleBaseViews)
+                return kAutomaticMrnfBaseIterations;
+            constexpr double quantum = static_cast<double>(kAutomaticMrnfStepQuantum);
+            const double scaler = static_cast<double>(num_train_views) / static_cast<double>(kScheduleBaseViews);
+            const double raw =
+                static_cast<double>(kAutomaticMrnfBaseIterations) * std::pow(scaler, kAutomaticMrnfScaleExponent);
+            const double target = std::round(raw / quantum) * quantum;
+            return static_cast<size_t>(std::min(target, static_cast<double>(std::numeric_limits<int>::max())));
+        }
+
+        size_t fast_schedule_refine_every(const size_t target_iterations) noexcept {
+            const double interval = 125.0 * std::pow(static_cast<double>(target_iterations) / 16000.0, 0.35);
+            return static_cast<size_t>(std::llround(std::clamp(interval, 100.0, 240.0)));
+        }
+
+        bool has_explicit_steps(const ExplicitTrainingOverrides& overrides) {
+            return sets_step_values(parse_overlay_object(overrides.optimization_json));
+        }
 
         void OptimizationParameters::scale_steps(const float ratio) {
             scale_schedule(*this, [ratio](const size_t step) {
@@ -655,17 +829,103 @@ namespace lfs::core {
                        : 0.0f;
         }
 
-        int OptimizationParameters::calibration_correction_start_iteration() const {
-            // A scaler of zero or below means no step scaling; the field never starts on the untrained scene.
-            const float scaler = steps_scaler > 0.f ? steps_scaler : 1.f;
-            return std::max(1, static_cast<int>(std::lround(CALIBRATION_CORRECTION_START_ITER * scaler)));
-        }
-
         void OptimizationParameters::apply_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;
             LOG_INFO("Scaling training steps by factor: {}", steps_scaler);
             scale_steps(steps_scaler);
+        }
+
+        bool OptimizationParameters::supports_automatic_schedule() const {
+            return is_mrnf_strategy(strategy) && !gut && !use_lidar_priors && !colors_only &&
+                   canonical_training_profile_name(training_profile) != kTrainingProfileLidar;
+        }
+
+        void OptimizationParameters::apply_automatic_schedule(
+            const size_t num_train_views, const ExplicitTrainingOverrides* const overrides) {
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto given = [overrides](const std::string_view key) {
+                return overrides && overrides->has_optimization_key(key);
+            };
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts) {
+                if (!given(field.name))
+                    this->*field.member = defaults.*field.member;
+            }
+
+            training_schedule = std::string(kTrainingScheduleFast);
+            fast_schedule = true;
+            image_count_scaler = steps_scaler = image_count_scaler_for_views(num_train_views);
+            iterations = automatic_mrnf_target_iterations(num_train_views);
+            const auto share = [this](const double fraction) {
+                return static_cast<size_t>(std::llround(fraction * static_cast<double>(iterations)));
+            };
+            if (!given("stop_refine"))
+                stop_refine = share(0.90);
+            if (!given("grow_until_iter"))
+                grow_until_iter = std::min(share(0.86), stop_refine);
+            if (!given("refine_every"))
+                refine_every = fast_schedule_refine_every(iterations);
+            if (!given("morton_reorder_interval"))
+                morton_reorder_interval = std::clamp<size_t>(share(1.0 / 6.0), 2'500, 10'000);
+            if (!given("eval_steps")) // The first one just before the middle of the run, on a multiple of 500
+                eval_steps = {share(0.45 / 500.0) * 500, iterations};
+            if (!given("save_steps"))
+                save_steps = {iterations};
+            if (!given("exposure_correction_grid_start_iter"))
+                exposure_correction_grid_start_iter = static_cast<int>(std::clamp<size_t>(share(0.033), 300, 1'000));
+            if (!given("ppisp_warmup_steps"))
+                ppisp_warmup_steps = static_cast<int>(std::clamp<size_t>(share(0.030), 200, 500));
+        }
+
+        void OptimizationParameters::apply_classic_mrnf_schedule_defaults(const float image_scaler) {
+            fast_schedule = false;
+            if (!is_mrnf_strategy(strategy))
+                return;
+            const auto defaults = mrnf_defaults();
+            for (const auto& field : step_counts)
+                this->*field.member = defaults.*field.member;
+            for (const auto& field : step_lists)
+                this->*field.member = defaults.*field.member;
+            exposure_correction_grid_start_iter = defaults.exposure_correction_grid_start_iter;
+            ppisp_warmup_steps = defaults.ppisp_warmup_steps;
+            image_count_scaler = steps_scaler = image_scaler;
+            if (image_scaler != 1.0f)
+                scale_steps(image_scaler);
+        }
+
+        void OptimizationParameters::apply_training_schedule(const std::string_view schedule) {
+            const auto canonical = canonical_training_schedule_name(schedule);
+            if (canonical.empty())
+                return;
+            training_schedule = std::string(canonical);
+            if (canonical == kTrainingScheduleLinear) {
+                if (fast_schedule)
+                    apply_classic_mrnf_schedule_defaults(image_count_scaler);
+            } else if (supports_automatic_schedule()) {
+                apply_automatic_schedule(views_for_image_count_scaler(image_count_scaler));
+            }
+        }
+
+        void OptimizationParameters::freeze_all_but_colors() {
+            fast_schedule = false; // Its short warm-ups would replace the ones set below
+            enable_sparsity = false;
+            means_lr = means_lr_end = 0.0f;
+            scaling_lr = scaling_lr_end = 0.0f;
+            rotation_lr = 0.0f;
+            opacity_lr = 0.0f;
+            start_refine = stop_refine = grow_until_iter = 0;
+            reset_every = iterations + 1;
+            opacity_decay = scale_decay = 0.0f;
+            opacity_reg = scale_reg = 0.0f;
+            max_flatness_ratio = 0.0f;
+            max_elongation_ratio = 0.0f;
+            const auto share = [this](const double fraction) {
+                return static_cast<int>(std::lround(static_cast<double>(iterations) * fraction));
+            };
+            ppisp_warmup_steps = share(1.0 / 3.0);
+            exposure_correction_grid_start_iter = share(2.0 / 3.0);
         }
 
         void OptimizationParameters::remove_step_scaling() {
@@ -713,15 +973,6 @@ namespace lfs::core {
                 grow_fraction = mrnf_grow_fraction_for_capacity(max_cap);
             if (shs_lr < 0.0f)
                 shs_lr = mrnf_shs_lr_for_capacity(max_cap);
-        }
-
-        int OptimizationParameters::resolved_ppisp_controller_activation_step(const int total_iterations) const {
-            if (ppisp_controller_activation_step >= 0)
-                return ppisp_controller_activation_step;
-
-            const float clamped_scaler = std::max(steps_scaler, 1.0f);
-            const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
-            return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
         }
 
         bool is_eval_mask_box(const std::string_view spec) {
@@ -913,9 +1164,18 @@ namespace lfs::core {
             const auto canonical_strategy = canonical_strategy_name(strategy);
             opt_json["strategy"] = canonical_strategy.empty() ? strategy : std::string(canonical_strategy);
 
+            // Older builds validate depth_loss_mode against {"ssi", "ssi-disparity", "ssi-depth"};
+            // store a compatible fallback in depth_loss_mode and preserve "metric" in depth_loss_mode_v2.
+            if (depth_loss_mode == "metric") {
+                opt_json["depth_loss_mode"] = "ssi-depth";
+                opt_json["depth_loss_mode_v2"] = "metric";
+            }
+
             // Residue not represented by scalar registry properties.
             opt_json["image_count_scaler"] = image_count_scaler;
             opt_json["image_count_scaler_total"] = steps_scaler;
+            if (fast_schedule)
+                opt_json["fast_schedule"] = true;
             opt_json["eval_steps"] = eval_steps;
             opt_json["save_steps"] = save_steps;
             opt_json["enable_save_eval_images"] = enable_save_eval_images;
@@ -1149,8 +1409,13 @@ namespace lfs::core {
                 std::pair{"erank_reg", erank_reg},
                 std::pair{"dc_reg", dc_reg},
                 std::pair{"sh_rest_reg", sh_rest_reg},
+                std::pair{"vis_opacity_entropy_reg", vis_opacity_entropy_reg},
+                std::pair{"sky_nullspace_reg", sky_nullspace_reg},
+                std::pair{"depth_coherence_reg", depth_coherence_reg},
+                std::pair{"lidar_solid_opacity", lidar_solid_opacity},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
+                std::pair{"lidar_depth_weight", lidar_depth_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
                 std::pair{"tv_loss_weight", tv_loss_weight},
                 std::pair{"ppisp_lr", ppisp_lr},
@@ -1181,6 +1446,7 @@ namespace lfs::core {
                 std::pair{"bounds_percentile", bounds_percentile},
                 std::pair{"normal_start_fraction", normal_start_fraction},
                 std::pair{"normal_end_fraction", normal_end_fraction},
+                std::pair{"lidar_depth_late_floor", lidar_depth_late_floor},
             };
             for (const auto& [name, value] : probability_fields) {
                 const bool automatic_mrnf_value = is_mrnf_strategy(strategy) && value == -1.0f &&
@@ -1202,13 +1468,10 @@ namespace lfs::core {
                                    static_cast<uint64_t>(bilateral_grid_W))
                 return std::format("bilateral grid dimensions are too large ({}x{}x{})",
                                    bilateral_grid_X, bilateral_grid_Y, bilateral_grid_W);
-            const auto conflict = backend_conflict();
-            if (conflict != TrainingBackendConflict::None) {
-                return backend_conflict_message();
-            }
+            if (auto error = backend_conflict_message(); !error.empty())
+                return error;
             if (gut && pose_opt)
-                return "pose_opt needs the standard rasterizer and cannot be combined with GUT "
-                       "(train distorted cameras with --undistort instead)";
+                return "pose_opt requires FastGS and cannot be combined with GUT";
             if (use_exposure_correction &&
                 (use_bilateral_grid || use_ppisp || ppisp_use_controller || ppisp_freeze_from_sidecar)) {
                 return "use_exposure_correction cannot be combined with use_bilateral_grid, "
@@ -1217,8 +1480,21 @@ namespace lfs::core {
             }
             if (ppisp_freeze_from_sidecar && !use_ppisp)
                 return "PPISP sidecar freeze requires PPISP enabled";
-            if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" && depth_loss_mode != "ssi-depth")
-                return "depth_loss_mode must be 'ssi', 'ssi-disparity', or 'ssi-depth'";
+            if (depth_loss_mode != "ssi" && depth_loss_mode != "ssi-disparity" &&
+                depth_loss_mode != "ssi-depth" && depth_loss_mode != "metric")
+                return "depth_loss_mode must be 'ssi', 'ssi-disparity', 'ssi-depth', or 'metric'";
+            if (!is_valid_training_profile_name(training_profile))
+                return std::format("training_profile must be 'sfm' or 'lidar' (got '{}')", training_profile);
+            if (!is_valid_training_schedule_name(training_schedule))
+                return std::format("training_schedule must be 'fast' or 'linear' (got '{}')", training_schedule);
+            if (!std::isfinite(flat_init_ratio) || flat_init_ratio <= 0.0f || flat_init_ratio > 1.0f)
+                return std::format("flat_init_ratio must be in (0, 1] (got {})", flat_init_ratio);
+            if (!std::isfinite(flat_init_tangent_scale) || flat_init_tangent_scale <= 0.0f)
+                return std::format("flat_init_tangent_scale must be positive (got {})", flat_init_tangent_scale);
+            if (!std::isfinite(max_flatness_ratio) || max_flatness_ratio < 0.0f || max_flatness_ratio >= 1.0f)
+                return std::format("max_flatness_ratio must be in [0, 1) (got {})", max_flatness_ratio);
+            if (!std::isfinite(max_elongation_ratio) || max_elongation_ratio < 0.0f || max_elongation_ratio > 100.0f)
+                return std::format("max_elongation_ratio must be in [0, 100] (<= 1 disables, got {})", max_elongation_ratio);
             if (normal_loss_space != NormalLossSpace::Auto &&
                 normal_loss_space != NormalLossSpace::CameraOpenCV &&
                 normal_loss_space != NormalLossSpace::CameraOpenGL &&
@@ -1233,6 +1509,63 @@ namespace lfs::core {
                 return std::format(
                     "normal_start_fraction must not exceed normal_end_fraction ({} > {})",
                     normal_start_fraction, normal_end_fraction);
+            if (!std::isfinite(normal_prior_depth_weight) ||
+                (normal_prior_depth_weight < 0.0f && normal_prior_depth_weight != -1.0f))
+                return std::format(
+                    "normal_prior_depth_weight must be -1 (profile auto) or nonnegative (got {})",
+                    normal_prior_depth_weight);
+            return {};
+        }
+
+        std::optional<std::string> TrainingParameters::mrnf_iteration_warning() const {
+            const auto& opt = optimization;
+            if (!cli_iterations_set || !is_mrnf_strategy(opt.strategy) ||
+                opt.iterations >= opt.stop_refine || opt.start_refine >= opt.stop_refine)
+                return std::nullopt;
+            return std::format("--iter {} ends before MRNF's refinement cutoff. The configured growth cutoff is {} "
+                               "and refinement cutoff is {}. Use --steps-scaler to scale the whole schedule.",
+                               opt.iterations, opt.grow_until_iter, opt.stop_refine);
+        }
+
+        std::span<const TemporalCalibrationProperty> temporal_calibration_properties() {
+            static constexpr std::array fields{
+                TemporalCalibrationProperty{"calibration_correction", &OptimizationParameters::calibration_correction},
+                TemporalCalibrationProperty{"use_exposure_correction", &OptimizationParameters::use_exposure_correction}};
+            return fields;
+        }
+
+        void TrainingParameters::apply_temporal_defaults() {
+            // Clips train on the classic schedule.
+            if (optimization.fast_schedule)
+                optimization.apply_classic_mrnf_schedule_defaults();
+            for (const auto& [id, field] : temporal_calibration_properties()) {
+                if (!overrides.has_optimization_key(id))
+                    optimization.*field = false;
+            }
+        }
+
+        std::string TrainingParameters::validate_temporal_options() const {
+            const auto strategy = canonical_strategy_name(optimization.strategy);
+            if (strategy != kStrategyMRNF && strategy != kStrategyMCMC && strategy != kStrategyIGSPlus)
+                return "Temporal training requires MRNF, MCMC or IGS+";
+            if (auto error = optimization.backend_conflict_message(); !error.empty())
+                return error;
+            if (dataset_project || init_path || cropbox || optimization.random || !add_splat_paths.empty())
+                return "Temporal training requires observed seed points from the capture manifest without custom initialization or cropbox";
+            if (optimization.enable_eval || optimization.enable_sparsity ||
+                !dataset.timelapse_images.empty())
+                return "Temporal training requires evaluation, sparsity, PPISP controller and timelapse to be disabled";
+            if (optimization.bg_mode == BackgroundMode::Skysphere)
+                return "Temporal training does not support a learned skysphere background";
+            if (optimization.use_depth_loss)
+                return "Temporal training does not support depth supervision";
+            if (optimization.session_colors || optimization.colors_only || dataset.capture_day)
+                return "Temporal training requires all capture times and joint geometry and appearance optimization";
+            if (optimization.calibration_correction || optimization.pose_opt || optimization.undistort ||
+                optimization.bilateral_grid_active() || optimization.ppisp_active())
+                return "Temporal training requires fixed calibration and appearance settings";
+            if (std::ranges::any_of(export_formats, [](const auto format) { return format != OutputFormat::PLY; }))
+                return "Temporal training supports PLY as its optional splat export format";
             return {};
         }
 
@@ -1242,6 +1575,10 @@ namespace lfs::core {
             }
             if (auto error = dataset.validate(); !error.empty()) {
                 return error;
+            }
+            if (temporal_training) {
+                if (auto error = validate_temporal_options(); !error.empty())
+                    return error;
             }
             const auto valid_port = [](const int port) { return port == -1 || (port > 0 && port <= 65535); };
             if (!valid_port(server.tcp_server_connection_port))
@@ -1365,6 +1702,34 @@ namespace lfs::core {
             return {};
         }
 
+        std::optional<CameraMaskSpec> parse_camera_mask_spec(const std::string_view text) {
+            if (text.empty())
+                return std::nullopt;
+            const auto colon = text.find(':');
+            const bool windows_drive =
+                colon == 1 && std::isalpha(static_cast<unsigned char>(text[0])) && text.size() >= 3 &&
+                (text[2] == '\\' || text[2] == '/');
+            if (colon == std::string_view::npos || windows_drive)
+                return CameraMaskSpec{.camera = {}, .file = utf8_to_path(std::string(text))};
+            const auto camera = text.substr(0, colon);
+            const auto file = text.substr(colon + 1);
+            if (camera.empty() || file.empty() || camera == "." || camera == ".." ||
+                camera.find('/') != std::string_view::npos || camera.find('\\') != std::string_view::npos)
+                return std::nullopt;
+            return CameraMaskSpec{.camera = std::string(camera), .file = utf8_to_path(std::string(file))};
+        }
+
+        std::string resolve_camera_mask_mode(TrainingParameters& params, const bool mask_mode_explicitly_set) {
+            if (params.dataset.camera_masks.empty())
+                return {};
+            if (params.optimization.mask_mode == MaskMode::None) {
+                if (mask_mode_explicitly_set)
+                    return "--camera-mask cannot be combined with --mask-mode none";
+                params.optimization.mask_mode = MaskMode::Ignore;
+            }
+            return {};
+        }
+
         std::string DatasetConfig::validate() const {
             // Exports go to output_path / output_name, so the name must stay inside it.
             if (const auto name = lfs::core::utf8_to_path(output_name);
@@ -1382,6 +1747,8 @@ namespace lfs::core {
                 return std::format("max_width must be nonnegative (got {})", max_width);
             if (min_track_length < 0)
                 return std::format("min_track_length must be nonnegative (got {})", min_track_length);
+            if (dataloader_seed < 0)
+                return std::format("dataloader_seed must be nonnegative (got {})", dataloader_seed);
             if (!std::isfinite(mask_threshold) || mask_threshold < 0.0f || mask_threshold > 1.0f)
                 return std::format("dataset mask_threshold must be finite and within [0, 1] (got {})", mask_threshold);
             if (!std::isfinite(loading_params.min_cpu_free_memory_ratio) ||
@@ -1432,12 +1799,14 @@ namespace lfs::core {
         OptimizationParameters OptimizationParameters::mcmc_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMCMC);
+            p.training_schedule = std::string(kTrainingScheduleLinear);
             return p;
         }
 
         OptimizationParameters OptimizationParameters::mrnf_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = std::string(kStrategyMRNF);
+            p.training_schedule = std::string(kTrainingScheduleFast);
             p.use_exposure_correction = true;
             p.refine_every = 200;
             p.start_refine = 0;
@@ -1454,7 +1823,7 @@ namespace lfs::core {
             p.means_lr_end = 2e-7f;
             p.opacity_lr = 0.025f;
             p.scaling_lr_end = 5e-3f;
-            p.late_lr_anneal = 0.3f;
+            p.late_lr_anneal = 0.05f;
             p.lambda_dssim = 0.22f;
             p.max_screen_share = 0.586511f;
             p.screen_share_penalty = 0.847085f;
@@ -1466,8 +1835,12 @@ namespace lfs::core {
             p.scale_reg = 0.01f;
             p.scale_reg_decay_power = 0.4f;
             p.erank_reg = 0.001f;
+            p.max_elongation_ratio = 25.0f;
             p.dc_reg = 0.001f;
             p.sh_rest_reg = 0.375f;
+            p.vis_opacity_entropy_reg = 0.9f;
+            p.sky_nullspace_reg = 0.025f;
+            p.depth_coherence_reg = 0.05f;
             p.use_error_map = true;
             p.use_edge_map = true;
             p.sh_degree_interval = 1; // every SH degree from the first steps
@@ -1477,6 +1850,7 @@ namespace lfs::core {
         OptimizationParameters OptimizationParameters::igs_plus_defaults() {
             auto p = OptimizationParameters{};
             p.strategy = "igs+";
+            p.training_schedule = std::string(kTrainingScheduleLinear);
             p.means_lr = 0.000016f;
             p.shs_lr = 0.005f;
             p.scaling_lr = 0.02f;
@@ -1501,7 +1875,133 @@ namespace lfs::core {
             return mrnf_defaults();
         }
 
+        OptimizationParameters OptimizationParameters::lidar_defaults(const std::string_view strategy) {
+            auto p = defaults_for_strategy(strategy);
+            p.apply_training_profile(kTrainingProfileLidar);
+            return p;
+        }
+
+        void OptimizationParameters::apply_training_profile(const std::string_view profile) {
+            const auto canonical = canonical_training_profile_name(profile);
+            const auto base = defaults_for_strategy(strategy);
+            const bool is_mrnf = canonical_strategy_name(strategy) == kStrategyMRNF;
+            const float active_scale =
+                (std::isfinite(steps_scaler) && steps_scaler > 0.0f) ? steps_scaler : 1.0f;
+            const auto scale_step = [active_scale](const size_t value, const size_t minimum) -> size_t {
+                if (active_scale == 1.0f)
+                    return std::max(value, minimum);
+                const float product = static_cast<float>(value) * active_scale;
+                if (!std::isfinite(product) || product <= 0.0f)
+                    return minimum;
+                if (product >= 0x1p63f)
+                    return std::numeric_limits<size_t>::max();
+                return std::max(static_cast<size_t>(std::llround(product)), minimum);
+            };
+            if (canonical == kTrainingProfileLidar) {
+                training_profile = std::string(kTrainingProfileLidar);
+                gut = false;
+                undistort = false;
+                bg_mode = BackgroundMode::Skysphere;
+                bg_modulation = false;
+                flat_init = true;
+                flat_init_ratio = 0.06f;
+                flat_init_tangent_scale = 1.0f;
+                max_flatness_ratio = 0.08f;
+                max_elongation_ratio = is_mrnf ? 5.0f : base.max_elongation_ratio;
+                init_opacity = base.init_opacity;
+                opacity_decay = base.opacity_decay;
+                scale_decay = base.scale_decay;
+                scale_reg = base.scale_reg;
+                means_noise_weight = is_mrnf ? 6.0f : 0.0f;
+                means_lr = base.means_lr;
+                means_lr_end = base.means_lr_end;
+                rotation_lr = base.rotation_lr;
+                sh_degree = base.sh_degree;
+                sh_rest_reg = base.sh_rest_reg;
+                vis_opacity_entropy_reg = 0.95f;
+                sky_nullspace_reg = 0.03f;
+                depth_coherence_reg = 0.06f;
+                lidar_solid_field = true;
+                lidar_solid_opacity = 0.35f;
+                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
+                grow_fraction = is_mrnf ? -1.0f : base.grow_fraction;
+                thin_structure_weight = base.thin_structure_weight;
+                start_refine = scale_step(0, 0);
+                use_lidar_priors = true;
+                use_depth_loss = true;
+                depth_loss_mode = "metric";
+                depth_loss_weight = 0.08f;
+                depth_auto_generate = false;
+                surface_consistent_depth = true;
+                lidar_depth_weight = 4.0e-4f;
+                lidar_depth_late_floor = 0.15f;
+                use_normal_loss = true;
+                normal_auto_generate = false;
+                normal_loss_weight = 0.012f;
+                normal_prior_depth_weight = -1.0f;
+                normal_consistency_weight = 0.002f;
+                normal_flatten_weight = 0.0f;
+                normal_start_fraction = 0.05f;
+                normal_end_fraction = 0.45f;
+                normal_loss_space = NormalLossSpace::CameraOpenCV;
+                use_exposure_correction = true;
+            } else {
+                training_profile = std::string(kTrainingProfileSfm);
+                gut = base.gut;
+                undistort = base.undistort;
+                bg_mode = base.bg_mode;
+                bg_modulation = (bg_mode == BackgroundMode::Modulation);
+                flat_init = base.flat_init;
+                flat_init_ratio = base.flat_init_ratio;
+                flat_init_tangent_scale = base.flat_init_tangent_scale;
+                max_flatness_ratio = base.max_flatness_ratio;
+                max_elongation_ratio = base.max_elongation_ratio;
+                init_opacity = base.init_opacity;
+                opacity_decay = base.opacity_decay;
+                scale_decay = base.scale_decay;
+                scale_reg = base.scale_reg;
+                means_noise_weight = base.means_noise_weight;
+                means_lr = base.means_lr;
+                means_lr_end = base.means_lr_end;
+                rotation_lr = base.rotation_lr;
+                sh_degree = base.sh_degree;
+                sh_rest_reg = base.sh_rest_reg;
+                vis_opacity_entropy_reg = base.vis_opacity_entropy_reg;
+                sky_nullspace_reg = base.sky_nullspace_reg;
+                depth_coherence_reg = base.depth_coherence_reg;
+                lidar_solid_field = base.lidar_solid_field;
+                lidar_solid_opacity = base.lidar_solid_opacity;
+                sh_degree_interval = scale_step(base.sh_degree_interval, 1);
+                grow_fraction = base.grow_fraction;
+                thin_structure_weight = base.thin_structure_weight;
+                start_refine = scale_step(base.start_refine, 0);
+                use_lidar_priors = base.use_lidar_priors;
+                use_depth_loss = base.use_depth_loss;
+                depth_loss_mode = base.depth_loss_mode;
+                depth_loss_weight = base.depth_loss_weight;
+                depth_auto_generate = base.depth_auto_generate;
+                surface_consistent_depth = base.surface_consistent_depth;
+                lidar_depth_weight = base.lidar_depth_weight;
+                lidar_depth_late_floor = base.lidar_depth_late_floor;
+                use_normal_loss = base.use_normal_loss;
+                normal_auto_generate = base.normal_auto_generate;
+                normal_loss_weight = base.normal_loss_weight;
+                normal_prior_depth_weight = base.normal_prior_depth_weight;
+                normal_consistency_weight = base.normal_consistency_weight;
+                normal_flatten_weight = base.normal_flatten_weight;
+                normal_start_fraction = base.normal_start_fraction;
+                normal_end_fraction = base.normal_end_fraction;
+                normal_loss_space = base.normal_loss_space;
+                use_exposure_correction = base.use_exposure_correction;
+            }
+        }
+
         namespace {
+            // The schedule behind stored steps that name none.
+            std::string_view stored_steps_schedule(const OptimizationParameters& params) {
+                return params.fast_schedule ? kTrainingScheduleFast : kTrainingScheduleLinear;
+            }
+
             // The strategy's defaults with every stored value applied.
             OptimizationParameters optimization_from_json(const nlohmann::json& json) {
                 OptimizationParameters params;
@@ -1513,7 +2013,18 @@ namespace lfs::core {
                         LOG_WARN("Invalid strategy '{}' in JSON, using default", strategy);
                     }
                 }
+                if (json.contains("training_profile") && json.at("training_profile").is_string()) {
+                    const auto profile = json.at("training_profile").get<std::string>();
+                    if (const auto canonical = canonical_training_profile_name(profile); !canonical.empty()) {
+                        params.apply_training_profile(canonical);
+                    } else {
+                        LOG_WARN("Invalid training_profile '{}' in JSON, using default", profile);
+                    }
+                }
                 apply_optimization_json_overlay(params, json, false);
+                // Versions up to 0.5.5 store no choice; their steps are linear and stay so.
+                if (!json.contains("training_schedule"))
+                    params.training_schedule = std::string(stored_steps_schedule(params));
                 params.eval_mask = normalize_eval_mask(params.eval_mask);
                 // Legacy GUI saves recorded the image factor in steps_scaler.
                 if (!stored_image_count_scaler(json, params.steps_scaler))
@@ -1528,6 +2039,13 @@ namespace lfs::core {
             // they belong to trained without it and keeps it off when resumed.
             if (!json.contains("calibration_correction"))
                 params.calibration_correction = false;
+            // Parameters stored without this key were saved before elongation capping existed; keep it off on
+            // resume and evaluation so older MRNF projects are not silently mutated.
+            if (!json.contains("max_elongation_ratio"))
+                params.max_elongation_ratio = 0.0f;
+            // An unknown name must not keep a saved run from opening. Parameter files are rejected by validate().
+            if (!is_valid_training_schedule_name(params.training_schedule))
+                params.training_schedule = std::string(stored_steps_schedule(params));
             return params;
         }
 
@@ -1619,9 +2137,9 @@ namespace lfs::core {
         std::expected<TrainingParameters, lfs::Error> read_training_parameters_from_json(
             const std::filesystem::path& path,
             const TrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& json = *json_result;
@@ -1648,6 +2166,12 @@ namespace lfs::core {
                     }
                 }
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
+                // Records the keys the file sets, so callers can tell them from defaults.
+                params.overrides.optimization_json = opt_json.dump();
+                if (!opt_json.contains("training_schedule") && sets_step_values(opt_json))
+                    params.optimization.training_schedule = std::string(stored_steps_schedule(params.optimization));
+                if (params.temporal_training)
+                    params.apply_temporal_defaults();
 
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object()) {
@@ -1748,6 +2272,22 @@ namespace lfs::core {
             }
         }
 
+        namespace {
+            InputLutCheck& input_lut_check() {
+                static InputLutCheck check;
+                return check;
+            }
+        } // namespace
+
+        void set_input_lut_check(InputLutCheck check) {
+            input_lut_check() = std::move(check);
+        }
+
+        std::optional<std::string> check_input_lut(const std::string& spec) {
+            const auto& check = input_lut_check();
+            return check && !spec.empty() ? check(spec) : std::nullopt;
+        }
+
         LoadingParams LoadingParams::from_json(const nlohmann::json& j) {
 
             LoadingParams params;
@@ -1784,6 +2324,8 @@ namespace lfs::core {
                 params.sharpen.radius = j["sharpen_radius"].get<float>();
             if (j.contains("sharpen_threshold"))
                 params.sharpen.threshold = j["sharpen_threshold"].get<float>();
+            if (j.contains("input_lut"))
+                params.input_lut = j["input_lut"].get<std::string>();
 
             return params;
         }
@@ -1800,6 +2342,7 @@ namespace lfs::core {
             loading_json["sharpen_amount"] = sharpen.amount;
             loading_json["sharpen_radius"] = sharpen.radius;
             loading_json["sharpen_threshold"] = sharpen.threshold;
+            loading_json["input_lut"] = input_lut;
 
             return loading_json;
         }
@@ -1841,12 +2384,25 @@ namespace lfs::core {
             json["timelapse_every"] = timelapse_every;
             json["max_width"] = max_width;
             json["min_track_length"] = min_track_length;
+            json["dataloader_seed"] = dataloader_seed;
+            if (colmap_from_scene)
+                json["colmap_from_scene"] = true;
             json["loading_params"] = loading_params.to_json();
             json["invert_masks"] = invert_masks;
             json["mask_threshold"] = mask_threshold;
             json["centralize_dataset"] = centralize_dataset;
             if (!output_name.empty())
                 json["output_name"] = output_name;
+            if (!camera_masks.empty()) {
+                auto arr = nlohmann::json::array();
+                for (const auto& cm : camera_masks) {
+                    arr.push_back(nlohmann::json{
+                        {"camera", cm.camera},
+                        {"file", path_to_utf8(cm.file)},
+                    });
+                }
+                json["camera_masks"] = std::move(arr);
+            }
 
             return json;
         }
@@ -1862,6 +2418,10 @@ namespace lfs::core {
             if (j.contains("min_track_length")) {
                 dataset.min_track_length = j["min_track_length"].get<int>();
             }
+            if (j.contains("dataloader_seed")) {
+                dataset.dataloader_seed = j["dataloader_seed"].get<int>();
+            }
+            dataset.colmap_from_scene = j.value("colmap_from_scene", false);
             dataset.test_every = j.at("test_every").get<int>();
             if (j.contains("timelapse_images")) {
                 dataset.timelapse_images =
@@ -1889,6 +2449,20 @@ namespace lfs::core {
             if (j.contains("centralize_dataset")) {
                 dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
             }
+            if (j.contains("camera_masks") && j["camera_masks"].is_array()) {
+                dataset.camera_masks.clear();
+                for (const auto& entry : j["camera_masks"]) {
+                    if (entry.is_object() && entry.contains("file") && entry["file"].is_string()) {
+                        dataset.camera_masks.push_back(CameraMaskSpec{
+                            .camera = entry.value("camera", std::string{}),
+                            .file = utf8_to_path(entry["file"].get<std::string>()),
+                        });
+                    } else if (entry.is_string()) {
+                        if (auto parsed = parse_camera_mask_spec(entry.get<std::string>()))
+                            dataset.camera_masks.push_back(std::move(*parsed));
+                    }
+                }
+            }
 
             return dataset;
         }
@@ -1896,9 +2470,9 @@ namespace lfs::core {
         std::expected<BatchTrainingParameters, lfs::Error> read_batch_training_parameters_from_json(
             const std::filesystem::path& path,
             const BatchTrainingParameters& defaults) {
-            auto json_result = read_json_file(path);
+            auto json_result = read_config_json(path);
             if (!json_result) {
-                return std::unexpected(config_import_error(std::move(json_result.error()), path));
+                return std::unexpected(std::move(json_result.error()));
             }
 
             const auto& j = *json_result;

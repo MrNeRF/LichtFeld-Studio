@@ -74,8 +74,11 @@ namespace lfs::vis::gui {
         const bool owned = capture == VideoExportCapture::Owned;
 
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
+        if (scene_manager.hasVisibleTemporalSplats())
+            return std::unexpected(std::string(LOC("scene.temporal_operation_unavailable")));
         const auto render_state = scene_manager.buildRenderState({.current_geometry = true});
         const auto& scene = scene_manager.getScene();
+        snapshot.skybox_world_to_data = render_state.skybox_world_to_data;
 
         if (const auto* const model = scene_manager.getModelForRendering();
             model && model->size() > 0) {
@@ -104,6 +107,11 @@ namespace lfs::vis::gui {
             else
                 snapshot.borrowed_point_cloud = render_state.point_cloud;
             snapshot.point_cloud_transform = render_state.point_cloud_transform;
+            snapshot.point_cloud_model_transforms = render_state.point_cloud_model_transforms;
+            snapshot.point_cloud_transform_indices =
+                owned ? cloneOptionalTensor(render_state.point_cloud_transform_indices)
+                      : render_state.point_cloud_transform_indices;
+            snapshot.point_cloud_visibility_mask = render_state.point_cloud_visibility_mask;
         }
 
         snapshot.meshes.reserve(render_state.meshes.size());

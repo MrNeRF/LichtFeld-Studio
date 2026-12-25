@@ -1,0 +1,170 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#ifndef LFS_FAST_STEP_SLANGH
+#define LFS_FAST_STEP_SLANGH
+// What the shaders share that spend a row's gradients in its Adam step: fast_fused.slang and fast_rows.slang.
+#include "fast_backward_common.slangh"
+#include "fast_projection_backward.slangh"
+#include "adam_group.slangh"
+#include "lazy_sh.slangh"
+#include "mrnf_noise.slangh"
+#include "ray_depth_row.slangh"
+#include "shape_limits.slangh"
+struct FusedPush {
+    BackPush back;
+    AdamGroup groups[6]; // means, scaling, rotation, opacity, sh0, shN
+    float beta1, beta2, eps, meanMedian;
+    uint64_t meanFar;
+    uint meanFarCount, shStage; // shStage: whether the SH stage ran before the geometry
+    uint64_t channels;          // [N] bytes the SH stage leaves: the regularized colour channels of a row
+    // The depth step along the viewing ray, off at a null state.
+    uint64_t rayState;
+    float rayLr, rayMeanLr, rayFar;
+    // The MRNF window this view is folded into, off at null pointers.
+    float peakScale;
+    uint64_t refineWeight, info, coverageViews, foldFrozen, stepPeak, peak, renders;
+    // MRNF noise on the means, off at a null visibility.
+    uint64_t visibility, noiseFrozen, seed;
+    uint foldFrozenCount, noiseFrozenCount;
+    float noiseWeight, medianScale, maxLogit;
+    // Limits of the longest and the shortest axis against the middle one as log ratios, off at 0.
+    float logElongation, logThickness;
+    uint deletedCount, skipCount, flatSkipCount;
+    uint64_t deleted, skip, flatSkip;
+    uint64_t opacityLoss; // optional scalar
+    // Tags of the lazy rows, with the step this backward takes. lazySlots is the mask of the 16-bit groups that share
+    // rowTags: rotation, sh0 and held means.
+    uint64_t rowTags, shTags;
+    uint rowTagCount, rowStep, shTagCount, shStep;
+    uint lazySlots, stepSeed;
+    uint stepSlots, padding; // mask of the enabled groups of the geometry
+};
+typedef ConstantBuffer<FusedPush, Std430DataLayout> Fused;
+[[vk::binding(0, 0)]] Fused parameters;
+AdamGroup adamGroup(uint slot) { return parameters.groups[slot]; }
+
+AdamHyper hyperOf(Fused f) {
+    const AdamHyper hyper = {f.beta1, f.beta2, f.eps, f.stepSeed};
+    return hyper;
+}
+// Factor on the mean step of a splat far from the scene, by its size.
+float farFactor(Fused f, BackPush b, uint row) {
+    if (f.meanMedian > 0 && flagAt(f.meanFar, f.meanFarCount, row)) {
+        float3 s = load3(b.forward.scales, row);
+        return qMin(qMax(exp((s.x + s.y + s.z) * (1.0f / 3.0f)) / f.meanMedian, 1.0f), 300.0f);
+    }
+    return 1;
+}
+uint2 loadCodes(AdamGroup g, uint64_t cell) {
+    if (g.bits == 16) {
+        uint word = elementAt<uint>(g.packed, cell)[0];
+        return uint2(word & 0xffff, word >> 16);
+    }
+    Ptr<uint8_t, Access.ReadWrite> bytes = rowAt<uint8_t>(g.packed, cell, 2);
+    return uint2(bytes[0], bytes[1]);
+}
+void storeCodes(AdamGroup g, uint64_t cell, uint2 codes) {
+    if (g.bits == 16) {
+        elementAt<uint>(g.packed, cell)[0] = codes.x | (codes.y << 16);
+        return;
+    }
+    Ptr<uint8_t, Access.ReadWrite> bytes = rowAt<uint8_t>(g.packed, cell, 2);
+    bytes[0] = uint8_t(codes.x);
+    bytes[1] = uint8_t(codes.y);
+}
+float2 decodeCodes(uint2 codes, float4 mm, uint bits) {
+    return float2(qDecode(codes.x, mm.x, mm.y, bits), qDecode(codes.y, mm.z, mm.w, bits));
+}
+uint2 encodeCodes(float2 us, float4 mm, uint bits) {
+    return uint2(qCode(us.x, mm.x, mm.y, bits), qCode(us.y, mm.z, mm.w, bits));
+}
+
+// Limits the longest and the shortest axis against the middle one, and stops the momentum that would push a limited
+// axis back out.
+void clampShape(Fused f, AdamGroup g, uint row, float4 mm) {
+    if (flagAt(g.frozen, g.frozenCount, row) || flagAt(f.deleted, f.deletedCount, row) || flagAt(f.skip, f.skipCount, row))
+        return;
+    Ptr<float, Access.ReadWrite> scale = rowAt<float>(g.parameter, row, 3);
+    const float3 s = float3(scale[0], scale[1], scale[2]);
+    if (!finiteValue(s[0]) || !finiteValue(s[1]) || !finiteValue(s[2]))
+        return;
+    const ShapeLimits limits = shapeLimits(s, f.logElongation, f.logThickness, flagAt(f.flatSkip, f.flatSkipCount, row));
+    [unroll] for (uint a = 0; a < 3; ++a) {
+        const uint bit = 1u << a;
+        if (((limits.upper | limits.lower) & bit) == 0)
+            continue;
+        scale[a] = (limits.lower & bit) != 0 ? limits.floor : limits.cap;
+        if (g.bits != 16 || g.packed == 0 || !(mm.y - mm.x >= 1e-15f && mm.x <= 0 && mm.y >= 0))
+            continue;
+        const uint64_t cell = uint64_t(row) * 3 + a;
+        uint2 codes = loadCodes(g, cell);
+        const float2 us = decodeCodes(codes, mm, 16);
+        const bool upper = (limits.upper & bit) != 0;
+        if (decodeMV(us).y > 0 && (upper ? us.x < 0 : us.x > 0)) {
+            codes.x = stoppedCode(mm.xy, upper);
+            storeCodes(g, cell, codes);
+        }
+    }
+}
+// Folds the view's coverage, error and blend peak into the MRNF window and clears them (fold_step_stats).
+void foldStatistics(Fused f, uint rows, uint row) {
+    const bool frozen = flagAt(f.foldFrozen, f.foldFrozenCount, row);
+    if (f.info != 0 && f.refineWeight != 0) {
+        const uint64_t n = rows;
+        Ptr<float, Access.ReadWrite> coverageAt = elementAt<float>(f.info, row), errorAt = elementAt<float>(f.info, n + row);
+        Ptr<float, Access.ReadWrite> sumAt = elementAt<float>(f.info, 2 * n + row), viewsAt = elementAt<float>(f.info, 3 * n + row);
+        Ptr<float, Access.ReadWrite> weightAt = elementAt<float>(f.refineWeight, row);
+        const float coverage = coverageAt[0], error = errorAt[0];
+        if (f.coverageViews != 0 && coverage > 0)
+            elementAt<float>(f.coverageViews, row)[0] += 1.0f;
+        if (error > 0) {
+            const float compressed = pow(error, 0.2f);
+            if (!frozen)
+                weightAt[0] += compressed;
+            if (compressed > 0)
+                viewsAt[0] += 1.0f;
+        }
+        if (frozen) {
+            if (weightAt[0] != 0)
+                weightAt[0] = 0;
+            if (sumAt[0] != 0)
+                sumAt[0] = 0;
+        } else if (coverage != 0)
+            sumAt[0] += coverage;
+        if (coverage != 0)
+            coverageAt[0] = 0;
+        if (error != 0)
+            errorAt[0] = 0;
+    }
+    if (f.stepPeak != 0) {
+        Ptr<float, Access.ReadWrite> stepAt = elementAt<float>(f.stepPeak, row);
+        const float step = stepAt[0];
+        if (step > 0) {
+            elementAt<float>(f.renders, row)[0] += 1.0f;
+            Ptr<float, Access.ReadWrite> peakAt = elementAt<float>(f.peak, row);
+            if (step * f.peakScale > peakAt[0])
+                peakAt[0] = step * f.peakScale;
+        }
+        if (step != 0)
+            stepAt[0] = 0;
+    }
+}
+// Shakes the means of nearly transparent splats that views have seen.
+void addNoise(Fused f, BackPush b, uint row) {
+    if (f.visibility == 0)
+        return;
+    const float raw = loadFloat(b.forward.opacities, row);
+    if (raw > f.maxLogit || flagAt(f.noiseFrozen, f.noiseFrozenCount, row) || !(loadFloat(f.visibility, row) > 0))
+        return;
+    const float weight = pow(max(1.0f / (1.0f + exp(raw)), 0.0f), 150.0f) * f.noiseWeight;
+    if (!(weight >= 1e-12f))
+        return;
+    const float3 random = normalCurand(mrnfBlock(f.seed, row)).xyz;
+    Ptr<float, Access.ReadWrite> mean = rowAt<float>(b.forward.means, row, 3);
+    [unroll] for (uint a = 0; a < 3; ++a) {
+        const float before = mean[a], after = before + clamp(random[a] * weight, -f.medianScale, f.medianScale);
+        if (asuint(after) != asuint(before))
+            mean[a] = after;
+    }
+}
+#endif

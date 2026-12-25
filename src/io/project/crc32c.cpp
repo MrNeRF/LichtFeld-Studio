@@ -12,6 +12,9 @@
 #include <intrin.h>
 #endif
 #include <nmmintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h> // __cpuid
+#endif
 #endif
 
 namespace lfs::io::project {

@@ -212,6 +212,10 @@ nanobind_add_module(
     lfs/py_nodes.cpp
     lfs/py_splat_data.cpp
     lfs/py_scene.cpp
+    lfs/py_slam.cpp
+    lfs/py_slam_playback.cpp
+    lfs/py_slam_scene.cpp
+    lfs/py_capture.cpp
     lfs/py_scripts.cpp
     lfs/py_cameras.cpp
     lfs/py_diagnostics.cpp
@@ -275,6 +279,12 @@ target_compile_definitions(lfs_py PRIVATE
 )
 
 
+# Keep static FFmpeg symbols local to lfs_py when the native tracker links them.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(lfs_py PRIVATE
+        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
+endif()
+
 set(LFS_PY_INTERNAL_LINK_LIBS
     lfs_core
     lfs_diagnostics
@@ -293,6 +303,12 @@ set(LFS_PY_INTERNAL_LINK_LIBS
 if(LFS_BUILD_TRAINER)
     list(APPEND LFS_PY_INTERNAL_LINK_LIBS lfs_training)
 endif()
+# Video tracking has CUDA implementations only. The core also serves LiDAR captures without them.
+list(APPEND LFS_PY_INTERNAL_LINK_LIBS lfs_slam_core)
+if(LFS_HAS_CUDA)
+    list(APPEND LFS_PY_INTERNAL_LINK_LIBS lfs_slam_gpu)
+endif()
+
 if(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED)
     list(JOIN LFS_PY_INTERNAL_LINK_LIBS "," _lfs_py_link_group)
     set(LFS_PY_INTERNAL_LINK_LIBS "$<LINK_GROUP:RESCAN,${_lfs_py_link_group}>")

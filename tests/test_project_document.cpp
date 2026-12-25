@@ -69,6 +69,46 @@
 #endif
 
 namespace {
+    TEST(ProjectDocumentFormat, SequencerAllowsMultipleNumberedClipsWithOnePrimary) {
+        using lfs::io::project::SequencerSessionChapter;
+        const auto make_chapter = [](nlohmann::json clips) {
+            return SequencerSessionChapter::parse(nlohmann::json{
+                {"version", 1},
+                {"timeline", nlohmann::json::object()},
+                {"ply_sequences", std::move(clips)},
+                {"playhead", 0.0},
+                {"loop_mode", "once"},
+                {"playback_speed", 1.0},
+                {"preferences", nlohmann::json::object()}}
+                                                      .dump());
+        };
+        const nlohmann::json clips = {{{"fps", 18.0}, {"primary", true}},
+                                      {{"fps", 24.0}, {"primary", false}}};
+        const auto chapter = make_chapter(clips);
+        ASSERT_TRUE(chapter);
+        const auto restored = SequencerSessionChapter::from_bytes(chapter->to_bytes());
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->dom().get_json("ply_sequences")->dump(), clips.dump());
+
+        auto duplicate = clips;
+        duplicate[1]["primary"] = true;
+        EXPECT_FALSE(make_chapter(duplicate));
+        duplicate[0].erase("primary");
+        EXPECT_FALSE(make_chapter(duplicate));
+        EXPECT_TRUE(make_chapter(nlohmann::json::array({{{"fps", 18.0}}})));
+
+        auto frame_clips = clips;
+        frame_clips[0]["frames"] = {{{"locator", "frame:01.ply"}, {"node_name", "frame 1"}, {"node_uuid", "00000000-0000-4000-8000-000000000001"}}};
+        ASSERT_TRUE(make_chapter(frame_clips)); // Legacy embedded frames need not have portable names.
+        frame_clips[0]["frames"][0]["locator"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips[0]["frames"][0] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+        frame_clips = clips;
+        frame_clips[0]["directory_hint"] = 5;
+        EXPECT_FALSE(make_chapter(frame_clips));
+    }
+
     TEST(ProjectDocumentTime, FileClockConversionPreservesUnixEpochAndSubseconds) {
         for (const auto seconds : {-1LL, 0LL, 1'700'000'000LL}) {
             const auto expected = std::chrono::sys_seconds{std::chrono::seconds{seconds}} +
@@ -833,17 +873,14 @@ namespace {
             << lfs::format_for_developer(saved.error());
     }
 
-    void write_one_splat_document(
-        const fs::path& path, const lfs::core::SplatData& model,
-        const Uuid& project_uuid, const Uuid& splat_uuid,
-        const std::uint64_t save_tag) {
-        auto document = make_empty_document(project_uuid, 100);
-        require_status(document->edit_scene_graph().upsert_node(
+    void add_fixture_splat(ProjectDocument& document, const lfs::core::SplatData& model,
+                           const Uuid& splat_uuid, const TemporalSplatPlayback* playback, uint32_t order) {
+        require_status(document.edit_scene_graph().upsert_node(
             SceneNodeRecord{
                 .uuid = splat_uuid,
                 .type = "splat",
                 .name = "Splat",
-                .child_order = 0,
+                .child_order = order,
                 .payload =
                     PayloadBinding{
                         .fourcc = "SPLT",
@@ -851,10 +888,9 @@ namespace {
                         .source_kind = "ply",
                     },
             }));
-        auto splat = require_result(SplatChapterPayload::capture(
-            model, SplatSourceKind::ImportedPly, false));
-        require_status(document->set_splat(splat_uuid, std::move(splat)));
-        require_status(document->edit_project().upsert_embed_decision(
+        auto splat = require_result(playback ? SplatChapterPayload::capture_temporal(model, *playback) : SplatChapterPayload::capture(model, SplatSourceKind::ImportedPly, false));
+        require_status(document.set_splat(splat_uuid, std::move(splat)));
+        require_status(document.edit_project().upsert_embed_decision(
             EmbedDecision{
                 .uuid = splat_uuid,
                 .node_uuid = splat_uuid,
@@ -862,8 +898,16 @@ namespace {
                 .decision = "embedded",
                 .reason = "stream-hydrate fixture",
             }));
-        require_status(document->edit_project().upsert_embedded_payload_provenance(
+        require_status(document.edit_project().upsert_embedded_payload_provenance(
             provenance(splat_uuid, "SPLT", "assets/SPLT.bin", 41)));
+    }
+
+    void write_one_splat_document(
+        const fs::path& path, const lfs::core::SplatData& model,
+        const Uuid& project_uuid, const Uuid& splat_uuid,
+        const std::uint64_t save_tag, const TemporalSplatPlayback* playback = nullptr) {
+        auto document = make_empty_document(project_uuid, 100);
+        add_fixture_splat(*document, model, splat_uuid, playback, 0);
         (void)require_result(document->save(path, save_options(save_tag, 200)));
     }
 
@@ -961,6 +1005,180 @@ namespace {
             detail::set_max_payload_materialized_bytes_for_testing(std::nullopt);
         }
     };
+
+    TEST(SplatChapterTest, TemporalProjectRestoresMotionAndRequiresReaderAndWriterSupport) {
+        TemporaryDirectory temporary;
+        const auto path = temporary.path / "motion.licht";
+        const auto node = fixed_uuid(12991);
+        auto model = make_splat(3);
+        TemporalSplatPlayback playback{.first_seconds = .25, .last_seconds = 1.75};
+        playback.rows.resize(model->size());
+        for (size_t i = 0; i < playback.rows.size(); ++i)
+            playback.rows[i][10] = .3 + i;
+        write_one_splat_document(path, *model, fixed_uuid(12990), node, 12992, &playback);
+
+        const auto reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.commit().required_reader_capabilities.contains(TEMPORAL_SPLATS_V1));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(TEMPORAL_SPLATS_V1));
+        ReaderOptions old;
+        old.reader_capabilities.set(TEMPORAL_SPLATS_V1, false);
+        EXPECT_FALSE(ProjectReader::open(path, old));
+
+        auto reopened = require_result_ptr(ProjectDocument::open(path));
+        const auto* saved = reopened->find_splat(node);
+        ASSERT_NE(saved, nullptr);
+        EXPECT_FALSE(saved->hydrate());
+        for (const bool remove_reader : {false, true}) {
+            auto missing = reader.commit();
+            (remove_reader ? missing.required_reader_capabilities : missing.required_writer_capabilities).set(TEMPORAL_SPLATS_V1, false);
+            auto bytes = saved->bytes();
+            EXPECT_FALSE(SplatChapterPayload::from_lfsp(std::vector<std::byte>(bytes.begin(), bytes.end()), &missing));
+        }
+        auto animated = require_result(saved->hydrate({}, true));
+        ASSERT_TRUE(animated->has_temporal_motion());
+        EXPECT_EQ(*animated->temporal_rows, playback.rows);
+        animated->soft_delete(Tensor::from_vector(std::vector<bool>{false, true, false}, {3}, animated->means_raw().device()));
+        const auto masked = require_result(SplatChapterPayload::capture(*animated, SplatSourceKind::Generated, false));
+        auto editable = require_result(masked.hydrate({}, true));
+        EXPECT_EQ(editable->visible_count(), 2u);
+        EXPECT_EQ(*editable->temporal_rows, playback.rows);
+        ASSERT_EQ(editable->apply_deleted(), 1);
+        ASSERT_TRUE(editable->has_temporal_motion());
+        EXPECT_EQ(*editable->temporal_rows, (std::vector{playback.rows.front(), playback.rows.back()}));
+        const auto snapshot = require_result(SplatChapterPayload::capture(*animated, SplatSourceKind::Generated, false));
+        EXPECT_TRUE(snapshot.is_temporal());
+        auto restored = require_result(saved->hydrate_temporal());
+        EXPECT_EQ(restored.playback.rows, playback.rows);
+        EXPECT_EQ(restored.playback.first_seconds, playback.first_seconds);
+        EXPECT_EQ(restored.playback.last_seconds, playback.last_seconds);
+        EXPECT_EQ(restored.canonical->size(), model->size());
+    }
+
+    TEST(SplatChapterTest, ClipPlaybackRoundTripsWithItsOwnCapability) {
+        TemporaryDirectory temp;
+        const auto path = temp.path / "clips.licht";
+        const auto node = fixed_uuid(12981);
+        auto model = make_splat(3);
+        auto timeline = std::make_shared<lfs::core::TemporalPlaybackTimeline>();
+        timeline->fps = 2;
+        timeline->frames = 4;
+        timeline->opacity_cutoff = .05;
+        timeline->clips = {{1, 4, 2, 4, 1, 1, 0}};
+        timeline->groups = {{1, -1}, {model->size() - 1, 0}};
+        TemporalSplatPlayback playback{.first_seconds = 0, .last_seconds = 1.5};
+        playback.timeline = timeline;
+        playback.rows.resize(model->size());
+        playback.rows.front()[2] = 1;
+        write_one_splat_document(path, *model, fixed_uuid(12980), node, 12982, &playback);
+        const auto reader = require_result(ProjectReader::open(path));
+        EXPECT_TRUE(reader.commit().required_writer_capabilities.contains(TEMPORAL_PLAYBACK_TIMELINE_V1));
+        ReaderOptions old;
+        old.reader_capabilities.set(TEMPORAL_PLAYBACK_TIMELINE_V1, false);
+        EXPECT_FALSE(ProjectReader::open(path, old));
+        auto document = require_result_ptr(ProjectDocument::open(path));
+        const auto* payload = document->find_splat(node);
+        ASSERT_NE(payload, nullptr);
+        const auto hydrated = require_result(payload->hydrate({}, true));
+        const auto& restored = hydrated->playback_timeline;
+        ASSERT_TRUE(restored);
+        EXPECT_EQ(restored->fps, 2);
+        EXPECT_EQ(restored->frames, 4);
+        EXPECT_DOUBLE_EQ(restored->opacity_cutoff, .05);
+        ASSERT_EQ(restored->groups.size(), 2u);
+        EXPECT_EQ(restored->groups.front().clip, -1);
+        ASSERT_EQ(restored->clips.size(), 1u);
+        EXPECT_DOUBLE_EQ(restored->clips.front().opacity(1.5), .5);
+    }
+
+    TEST(SplatChapterTest, TemporalPlyProjectRoundTripPreservesMotionAndInterval) {
+        TemporaryDirectory temp;
+        const auto source = temp.path / "original.licht";
+        const auto ply = temp.path / "motion.ply";
+        const auto dest = temp.path / "restored.licht";
+        auto model = make_splat(3);
+        TemporalSplatPlayback playback{.first_seconds = .25, .last_seconds = 1.75};
+        playback.rows.resize(model->size());
+        for (size_t i = 0; i < playback.rows.size(); ++i)
+            playback.rows[i][10] = .25 + i;
+        write_one_splat_document(source, *model, fixed_uuid(12970), fixed_uuid(12971), 12972, &playback);
+        (void)require_result(export_project_as(source, ProjectExportFormat::Ply, ply));
+        require_status(create_splat_project(ply, dest, false, true));
+        auto scene = require_result(load_project_splats(dest, false, {}, ProjectSplatMotion::Preserve));
+        ASSERT_TRUE(scene.splats->has_temporal_motion());
+        EXPECT_EQ(scene.splats->size(), model->size());
+        EXPECT_EQ(scene.splats->temporal_time_range->first_seconds, playback.first_seconds);
+        EXPECT_EQ(scene.splats->temporal_time_range->last_seconds, playback.last_seconds);
+        EXPECT_EQ(*scene.splats->temporal_rows, playback.rows);
+    }
+
+    TEST(SplatChapterTest, TemporalExportAppliesTranslationAndRejectsUnsupportedOperationsBeforeWriting) {
+        TemporaryDirectory temp;
+        const auto input = temp.path / "source.licht";
+        const auto output = temp.path / "export.ply";
+        const auto protected_file = temp.path / "existing.licht";
+        write_file_bytes(protected_file, lfs::test::licht::byte_vector("keep"));
+        const auto no_provenance = create_splat_project(temp.path / "private.ply", protected_file, true, false);
+        ASSERT_FALSE(no_provenance);
+        EXPECT_NE(no_provenance.error().user_message().find("--no-provenance"), std::string::npos);
+        EXPECT_EQ(read_file_bytes(protected_file), lfs::test::licht::byte_vector("keep"));
+        const auto id = fixed_uuid(12981);
+        auto model = make_splat(3);
+        TemporalSplatPlayback motion{.first_seconds = 0, .last_seconds = 1};
+        motion.rows.resize(model->size());
+        write_one_splat_document(input, *model, fixed_uuid(12980), id, 12982, &motion);
+
+        const auto rejected = [&](auto edit) {
+            auto document = require_result_ptr(ProjectDocument::open(input));
+            edit(*document);
+            const auto copy = temp.path / (lfs::core::generate_uuid_v4().to_string() + ".licht");
+            (void)require_result(document->save_as(copy, save_options(12983, 300)));
+            auto result = export_project_as(copy, ProjectExportFormat::Ply, output);
+            ASSERT_FALSE(result);
+            EXPECT_EQ(result.error().code(), lfs::ErrorCode::Unsupported);
+            EXPECT_FALSE(fs::exists(output));
+        };
+        {
+            auto document = require_result_ptr(ProjectDocument::open(input));
+            auto node = require_result(document->scene_graph().nodes()).front();
+            node.local_transform[12] = 2;
+            require_status(document->edit_scene_graph().upsert_node(node));
+            const auto translated = temp.path / "translated.licht";
+            (void)require_result(document->save_as(translated, save_options(12983, 300)));
+            const auto ply = temp.path / "translated.ply";
+            (void)require_result(export_project_as(translated, ProjectExportFormat::Ply, ply));
+            const auto roundtrip = temp.path / "roundtrip.licht";
+            require_status(create_splat_project(ply, roundtrip, false, true));
+            auto loaded = require_result(load_project_splats(roundtrip, false, {}, ProjectSplatMotion::Preserve));
+            ASSERT_TRUE(loaded.splats->has_temporal_motion());
+            ASSERT_EQ(loaded.splats->temporal_rows->size(), motion.rows.size());
+            EXPECT_EQ(loaded.splats->temporal_time_range->first_seconds, motion.first_seconds);
+            EXPECT_EQ(loaded.splats->temporal_time_range->last_seconds, motion.last_seconds);
+            for (const auto& row : *loaded.splats->temporal_rows)
+                EXPECT_DOUBLE_EQ(row[3], 2.0);
+            const auto before = model->means_raw().to_vector();
+            const auto after = loaded.splats->means_raw().to_vector();
+            ASSERT_EQ(before.size(), after.size());
+            for (size_t i = 0; i < before.size(); ++i)
+                EXPECT_NEAR(after[i], before[i] + (i % 3 == 0 ? 2.0f : 0.0f), 1e-5f);
+        }
+        rejected([&](ProjectDocument& document) {
+            auto node = require_result(document.scene_graph().nodes()).front();
+            node.local_transform[0] = 2;
+            require_status(document.edit_scene_graph().upsert_node(node));
+        });
+        rejected([&](ProjectDocument& document) {
+            require_status(document.edit_scene_graph().upsert_node({.uuid = fixed_uuid(12984), .type = "cropbox", .name = "Crop", .parent_uuid = id, .cropbox = CropBoxRecord{.enabled = true}}));
+        });
+        rejected([&](ProjectDocument& document) {
+            add_fixture_splat(document, *model, fixed_uuid(12985), nullptr, 1);
+        });
+        auto deferred = require_result_ptr(ProjectDocument::open(input, {.defer_geometry_payloads = true}));
+        const auto copy = temp.path / "deferred.licht";
+        (void)require_result(deferred->save_as(copy, save_options(12986, 400)));
+        auto saved = require_result_ptr(ProjectDocument::open(copy));
+        ASSERT_NE(saved->find_splat(id), nullptr);
+        EXPECT_EQ(require_result(saved->find_splat(id)->hydrate_temporal()).playback.rows, motion.rows);
+    }
 
     TEST(SplatChapterTest,
          ImportedBytesRoundTripAndTrainingOrLiveRadEmbeddingIsRefused) {
@@ -3550,6 +3768,95 @@ namespace {
             std::filesystem::is_regular_file(
                 source));
     }
+
+    struct CurrentPathGuard {
+        explicit CurrentPathGuard(const fs::path& path) : previous(fs::current_path()) {
+            fs::current_path(path);
+        }
+        CurrentPathGuard(const CurrentPathGuard&) = delete;
+        CurrentPathGuard& operator=(const CurrentPathGuard&) = delete;
+        ~CurrentPathGuard() {
+            std::error_code ignored;
+            fs::current_path(previous, ignored);
+        }
+
+        fs::path previous;
+    };
+
+    TEST(ProjectDocumentTest, RetainedSourceOpenedByRelativePathSavesRepeatedly) {
+        TemporaryDirectory temporary;
+        const fs::path relative_path = "relative.licht";
+        const auto absolute_path = fs::canonical(temporary.path) / relative_path;
+        ASSERT_TRUE(make_empty_document(fixed_uuid(19520), 100)->save(absolute_path, save_options(19521, 200)));
+
+        // Declared after the directory, so the working directory is restored before the directory is removed.
+        const CurrentPathGuard working_directory(temporary.path);
+        const auto reader = require_result(ProjectReader::open(relative_path));
+        ASSERT_TRUE(reader.path().is_relative());
+        ASSERT_EQ(reader.commit().generation, 1u);
+        auto document = require_result_ptr(ProjectDocument::open(
+            relative_path, {.defer_geometry_payloads = true, .retained_source = &reader}));
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), absolute_path);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "First save"}));
+        const auto first = document->save(relative_path, save_options(19524, 300));
+        ASSERT_TRUE(first) << lfs::format_for_developer(first.error());
+        EXPECT_EQ(first->generation, 2u);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "Second save"}));
+        const auto second = document->save(relative_path, save_options(19527, 400));
+        ASSERT_TRUE(second) << lfs::format_for_developer(second.error());
+        EXPECT_EQ(second->generation, 3u);
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), absolute_path);
+        EXPECT_FALSE(document->dirty());
+
+        const auto saved_reader = require_result(ProjectReader::open(absolute_path));
+        EXPECT_EQ(saved_reader.commit().generation, 3u);
+        EXPECT_EQ(saved_reader.commit().commit_uuid, second->commit_uuid);
+        require_status(saved_reader.verify_all());
+        const auto reopened = require_result_ptr(ProjectDocument::open(absolute_path));
+        EXPECT_EQ(reopened->project_uuid(), fixed_uuid(19520));
+        EXPECT_EQ(require_result(reopened->project().license()),
+                  (std::optional{ProjectLicense{"CC BY", "Second save"}}));
+    }
+
+#ifndef _WIN32
+    TEST(ProjectDocumentTest, RetainedSourceOpenedThroughSymlinkedDirectorySaves) {
+        TemporaryDirectory temporary;
+        const auto directory = temporary.path / "projects";
+        const auto link = temporary.path / "projects-link";
+        fs::create_directory(directory);
+        fs::create_directory_symlink(directory, link);
+        const auto real_path = fs::canonical(directory) / "linked.licht";
+        const auto symlink_path = link / "linked.licht";
+        ASSERT_TRUE(make_empty_document(fixed_uuid(19530), 100)->save(real_path, save_options(19531, 200)));
+
+        const auto reader = require_result(ProjectReader::open(symlink_path));
+        ASSERT_EQ(reader.path(), symlink_path);
+        ASSERT_EQ(reader.commit().generation, 1u);
+        auto document = require_result_ptr(ProjectDocument::open(
+            symlink_path, {.defer_geometry_payloads = true, .retained_source = &reader}));
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), real_path);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "Saved through a link"}));
+        const auto saved = document->save(symlink_path, save_options(19534, 300));
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_EQ(saved->generation, 2u);
+        EXPECT_FALSE(document->dirty());
+        EXPECT_TRUE(fs::is_symlink(link));
+
+        const auto saved_reader = require_result(ProjectReader::open(real_path));
+        EXPECT_EQ(saved_reader.commit().commit_uuid, saved->commit_uuid);
+        require_status(saved_reader.verify_all());
+        const auto reopened = require_result_ptr(ProjectDocument::open(symlink_path));
+        EXPECT_EQ(reopened->project_uuid(), fixed_uuid(19530));
+        EXPECT_EQ(require_result(reopened->project().license()),
+                  (std::optional{ProjectLicense{"CC BY", "Saved through a link"}}));
+    }
+#endif
 
     TEST(ProjectDocumentTest,
          SaveAsCanAssignNewProjectIdentityAndRekeySingletons) {

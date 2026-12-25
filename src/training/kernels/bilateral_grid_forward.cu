@@ -1,10 +1,9 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "bilateral_grid_sampling.cuh"
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
-#include "ppisp_math.cuh"
-#include "training/kernels/bilateral_grid.cuh"
-#include "training/kernels/memory_ops.cuh"
 #include <cassert>
 #include <cuda_runtime.h>
 
@@ -12,352 +11,114 @@
 
 namespace lfs::training::kernels {
 
-    using namespace lfs::core;
-
     constexpr int BLOCK_SIZE = 256;
 
-    // HWC layout forward kernel
-    __device__ __forceinline__ float load_grid_offset(const float* __restrict__ shared_offset, int ci) {
-        return shared_offset ? shared_offset[ci] : 0.0f;
+    __device__ __forceinline__ float finalize_bilateral_channel(const float v, const bool clamp_01) {
+        const float safe = isfinite(v) ? v : 0.5f;
+        return clamp_01 ? fminf(1.0f, fmaxf(0.0f, safe)) : safe;
     }
 
-    __global__ void bilateral_grid_slice_forward_kernel(
+    template <bool kCHW, bool ExposureChroma, bool Mapped, typename Source>
+    __device__ __forceinline__ void slice_forward_pixel(
         const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
+        const FloatImageView& rgb,
+        const MutableFloatImageView& output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset) {
-
+        const float* __restrict__ shared_offset,
+        const GridCoordinates& coords, const bool clamp_01, const Source& source) {
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= h * w)
             return;
-
         const int hi = idx / w;
-        const int wi = idx % w;
-        const int rgb_idx = idx * 3;
+        const int wi = idx - hi * w;
 
-        const RGB color = load_rgb_cs(&rgb[rgb_idx]);
-        const float sr = isfinite(color.r) ? color.r : 0.5f;
-        const float sg = isfinite(color.g) ? color.g : 0.5f;
-        const float sb = isfinite(color.b) ? color.b : 0.5f;
-        float dr = 0.0f, dg = 0.0f, db = 0.0f;
+        const float3 color = finite_or(source(load_rgb<kCHW>(rgb, idx, h * w), wi, hi, w, h), 0.5f);
+        const GridCell cell = locate_grid_cell<Mapped>(coords, color, wi, hi, w, h, L, H, W);
+        const float3 out = apply_grid<ExposureChroma>(GridSampler(grid, shared_offset, cell, L, H, W), color);
 
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
-        const float z = guidance * (L - 1);
+        // Recomputed instead of kept alive across the slice: saves registers.
+        const size_t p = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t n = static_cast<size_t>(h) * static_cast<size_t>(w);
+        output.store(rgb_index<kCHW>(p, n, 0), finalize_bilateral_channel(out.x, clamp_01));
+        output.store(rgb_index<kCHW>(p, n, 1), finalize_bilateral_channel(out.y, clamp_01));
+        output.store(rgb_index<kCHW>(p, n, 2), finalize_bilateral_channel(out.z, clamp_01));
+    }
 
-        const int x0 = floorf(x), y0 = floorf(y);
-        int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
-        const int y1 = min(y0 + 1, H - 1);
-        int z1 = z0 + 1;
-        z0 = min(max(z0, 0), L - 1);
-        z1 = min(max(z1, 0), L - 1);
+    template <bool kCHW, bool ExposureChroma, bool Mapped>
+    __global__ __launch_bounds__(BLOCK_SIZE, 4) void bilateral_grid_slice_forward_kernel(
+        const float* __restrict__ grid,
+        FloatImageView rgb,
+        MutableFloatImageView output,
+        const int L, const int H, const int W,
+        const int h, const int w,
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
+        slice_forward_pixel<kCHW, ExposureChroma, Mapped>(
+            grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01, PlainPixel{});
+    }
 
-        const float fx = x - x0, fy = y - y0, fz = z - z0;
+    // Fused PPISP -> BilateralGrid CHW forward kernel: eliminates intermediate FP16 image
+    // roundtrip between PPISP and BilateralGrid while keeping <=64 regs (4 blocks/SM on SM89).
+    template <bool ExposureChroma, bool Mapped>
+    __global__ __launch_bounds__(BLOCK_SIZE, 4) void ppisp_bilateral_slice_forward_chw_kernel(
+        const PPISPParamsView ppisp,
+        const float* __restrict__ grid,
+        FloatImageView raw_rgb,
+        MutableFloatImageView output,
+        const int L, const int H, const int W,
+        const int h, const int w,
+        const float* __restrict__ shared_offset,
+        GridCoordinates coords,
+        const bool clamp_01) {
+        __shared__ PPISPBlockConstants s_c;
+        if (threadIdx.x == 0)
+            load_ppisp_block_constants(ppisp, s_c);
+        __syncthreads();
+        slice_forward_pixel<true, ExposureChroma, Mapped>(
+            grid, raw_rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01,
+            PPISPPixel{s_c, ppisp.camera_idx, ppisp.frame_idx});
+    }
 
-#pragma unroll
-        for (int ci = 0; ci < 12; ++ci) {
-            const int base = ci * L * H * W;
-            const float v000 = load_ro(&grid[base + (z0 * H + y0) * W + x0]);
-            const float v001 = load_ro(&grid[base + (z0 * H + y0) * W + x1]);
-            const float v010 = load_ro(&grid[base + (z0 * H + y1) * W + x0]);
-            const float v011 = load_ro(&grid[base + (z0 * H + y1) * W + x1]);
-            const float v100 = load_ro(&grid[base + (z1 * H + y0) * W + x0]);
-            const float v101 = load_ro(&grid[base + (z1 * H + y0) * W + x1]);
-            const float v110 = load_ro(&grid[base + (z1 * H + y1) * W + x0]);
-            const float v111 = load_ro(&grid[base + (z1 * H + y1) * W + x1]);
-
-            const float c00 = v000 * (1 - fx) + v001 * fx;
-            const float c01 = v010 * (1 - fx) + v011 * fx;
-            const float c10 = v100 * (1 - fx) + v101 * fx;
-            const float c11 = v110 * (1 - fx) + v111 * fx;
-            const float c0 = c00 * (1 - fy) + c01 * fy;
-            const float c1 = c10 * (1 - fy) + c11 * fy;
-            const float val = c0 * (1 - fz) + c1 * fz + load_grid_offset(shared_offset, ci);
-
-            const int si = ci % 4, di = ci / 4;
-            (di == 0 ? dr : di == 1 ? dg
-                                    : db) += val *
-                                             (si == 0 ? sr : si == 1 ? sg
-                                                         : si == 2   ? sb
-                                                                     : 1.0f);
-        }
-
-        output[rgb_idx + 0] = isfinite(dr) ? dr : 0.5f;
-        output[rgb_idx + 1] = isfinite(dg) ? dg : 0.5f;
-        output[rgb_idx + 2] = isfinite(db) ? db : 0.5f;
+    static void check_slice_forward(const FloatImageView& rgb, const MutableFloatImageView& output,
+                                    const int L, const int H, const int W, const int h, const int w) {
+        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(static_cast<bool>(rgb) && static_cast<bool>(output),
+                       "BilateralGrid forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb.data == output.data && rgb.fp16 != output.fp16),
+                       "BilateralGrid forward does not support mixed-width in-place aliasing");
     }
 
     void launch_bilateral_grid_slice_forward(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        const float* shared_offset, BilateralSliceMode mode,
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
+        check_slice_forward(rgb, output, L, H, W, h, w);
         stream = resolve_stream(stream);
-
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_forward_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward");
+        const auto launch = [&]<bool kCHW, bool ExposureChroma, bool Mapped>() {
+            bilateral_grid_slice_forward_kernel<kCHW, ExposureChroma, Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward");
+        };
+        dispatch_flags(launch, mode.chw, mode.exposure_chroma, coords.uv != nullptr);
     }
 
-    // CHW layout forward kernel
-    __global__ void bilateral_grid_slice_forward_chw_kernel(
-        const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
-        const int L, const int H, const int W,
-        const int h, const int w,
-        const float* __restrict__ shared_offset) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        const int hw = h * w;
-        if (idx >= hw)
-            return;
-
-        const int hi = idx / w;
-        const int wi = idx % w;
-
-        const float sr = isfinite(rgb[0 * hw + idx]) ? rgb[0 * hw + idx] : 0.5f;
-        const float sg = isfinite(rgb[1 * hw + idx]) ? rgb[1 * hw + idx] : 0.5f;
-        const float sb = isfinite(rgb[2 * hw + idx]) ? rgb[2 * hw + idx] : 0.5f;
-        float dr = 0.0f, dg = 0.0f, db = 0.0f;
-
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
-        const float z = guidance * (L - 1);
-
-        const int x0 = floorf(x), y0 = floorf(y);
-        int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
-        const int y1 = min(y0 + 1, H - 1);
-        int z1 = z0 + 1;
-        z0 = min(max(z0, 0), L - 1);
-        z1 = min(max(z1, 0), L - 1);
-
-        const float fx = x - x0, fy = y - y0, fz = z - z0;
-
-#pragma unroll
-        for (int ci = 0; ci < 12; ++ci) {
-            const int base = ci * L * H * W;
-            const float v000 = load_ro(&grid[base + (z0 * H + y0) * W + x0]);
-            const float v001 = load_ro(&grid[base + (z0 * H + y0) * W + x1]);
-            const float v010 = load_ro(&grid[base + (z0 * H + y1) * W + x0]);
-            const float v011 = load_ro(&grid[base + (z0 * H + y1) * W + x1]);
-            const float v100 = load_ro(&grid[base + (z1 * H + y0) * W + x0]);
-            const float v101 = load_ro(&grid[base + (z1 * H + y0) * W + x1]);
-            const float v110 = load_ro(&grid[base + (z1 * H + y1) * W + x0]);
-            const float v111 = load_ro(&grid[base + (z1 * H + y1) * W + x1]);
-
-            const float c00 = v000 * (1 - fx) + v001 * fx;
-            const float c01 = v010 * (1 - fx) + v011 * fx;
-            const float c10 = v100 * (1 - fx) + v101 * fx;
-            const float c11 = v110 * (1 - fx) + v111 * fx;
-            const float c0 = c00 * (1 - fy) + c01 * fy;
-            const float c1 = c10 * (1 - fy) + c11 * fy;
-            const float val = c0 * (1 - fz) + c1 * fz + load_grid_offset(shared_offset, ci);
-
-            const int si = ci % 4, di = ci / 4;
-            (di == 0 ? dr : di == 1 ? dg
-                                    : db) += val *
-                                             (si == 0 ? sr : si == 1 ? sg
-                                                         : si == 2   ? sb
-                                                                     : 1.0f);
-        }
-
-        output[0 * hw + idx] = isfinite(dr) ? dr : 0.5f;
-        output[1 * hw + idx] = isfinite(dg) ? dg : 0.5f;
-        output[2 * hw + idx] = isfinite(db) ? db : 0.5f;
-    }
-
-    void launch_bilateral_grid_slice_forward_chw(
-        const float* grid, const float* rgb, float* output,
+    void launch_ppisp_bilateral_slice_forward_chw(
+        PPISPParamsView ppisp,
+        const float* grid, FloatImageView raw_rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        const float* shared_offset, bool exposure_chroma,
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
+        check_slice_forward(raw_rgb, output, L, H, W, h, w);
         stream = resolve_stream(stream);
-
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_forward_chw_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_chw");
-    }
-
-    __device__ __forceinline__ void sample_exposure_chroma_grid(
-        const float* __restrict__ grid,
-        const int L, const int H, const int W,
-        const int x0, const int y0, const int z0,
-        const int x1, const int y1, const int z1,
-        const float fx, const float fy, const float fz,
-        const float* __restrict__ shared_offset,
-        float* __restrict__ sampled) {
-#pragma unroll
-        for (int ci = 0; ci < 9; ++ci) {
-            const int base = ci * L * H * W;
-            const float v000 = load_ro(&grid[base + (z0 * H + y0) * W + x0]);
-            const float v001 = load_ro(&grid[base + (z0 * H + y0) * W + x1]);
-            const float v010 = load_ro(&grid[base + (z0 * H + y1) * W + x0]);
-            const float v011 = load_ro(&grid[base + (z0 * H + y1) * W + x1]);
-            const float v100 = load_ro(&grid[base + (z1 * H + y0) * W + x0]);
-            const float v101 = load_ro(&grid[base + (z1 * H + y0) * W + x1]);
-            const float v110 = load_ro(&grid[base + (z1 * H + y1) * W + x0]);
-            const float v111 = load_ro(&grid[base + (z1 * H + y1) * W + x1]);
-
-            const float c00 = v000 * (1 - fx) + v001 * fx;
-            const float c01 = v010 * (1 - fx) + v011 * fx;
-            const float c10 = v100 * (1 - fx) + v101 * fx;
-            const float c11 = v110 * (1 - fx) + v111 * fx;
-            const float c0 = c00 * (1 - fy) + c01 * fy;
-            const float c1 = c10 * (1 - fy) + c11 * fy;
-            sampled[ci] = c0 * (1 - fz) + c1 * fz + load_grid_offset(shared_offset, ci);
-        }
-    }
-
-    __device__ __forceinline__ void apply_sampled_exposure_chroma(
-        const float sr, const float sg, const float sb,
-        const float* __restrict__ sampled,
-        float& dr, float& dg, float& db) {
-        ColorPPISPParams params;
-        params.b = make_float2(sampled[1], sampled[2]);
-        params.r = make_float2(sampled[3], sampled[4]);
-        params.g = make_float2(sampled[5], sampled[6]);
-        params.n = make_float2(sampled[7], sampled[8]);
-
-        const float3 rgb_in = make_float3(sr, sg, sb);
-        float3 rgb_exp;
-        float3 rgb_out;
-        ppisp_apply_exposure(rgb_in, sampled[0], rgb_exp);
-        ppisp_apply_color_correction(rgb_exp, &params, rgb_out);
-        dr = rgb_out.x;
-        dg = rgb_out.y;
-        db = rgb_out.z;
-    }
-
-    __global__ void bilateral_grid_slice_forward_exposure_chroma_kernel(
-        const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
-        const int L, const int H, const int W,
-        const int h, const int w,
-        const float* __restrict__ shared_offset) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= h * w)
-            return;
-
-        const int hi = idx / w;
-        const int wi = idx % w;
-        const int rgb_idx = idx * 3;
-
-        const RGB color = load_rgb_cs(&rgb[rgb_idx]);
-        const float sr = isfinite(color.r) ? color.r : 0.5f;
-        const float sg = isfinite(color.g) ? color.g : 0.5f;
-        const float sb = isfinite(color.b) ? color.b : 0.5f;
-
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
-        const float z = guidance * (L - 1);
-
-        const int x0 = floorf(x), y0 = floorf(y);
-        int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
-        const int y1 = min(y0 + 1, H - 1);
-        int z1 = z0 + 1;
-        z0 = min(max(z0, 0), L - 1);
-        z1 = min(max(z1, 0), L - 1);
-
-        const float fx = x - x0, fy = y - y0, fz = z - z0;
-
-        float sampled[9];
-        sample_exposure_chroma_grid(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
-
-        float dr, dg, db;
-        apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
-
-        output[rgb_idx + 0] = isfinite(dr) ? dr : 0.5f;
-        output[rgb_idx + 1] = isfinite(dg) ? dg : 0.5f;
-        output[rgb_idx + 2] = isfinite(db) ? db : 0.5f;
-    }
-
-    void launch_bilateral_grid_slice_forward_exposure_chroma(
-        const float* grid, const float* rgb, float* output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-
-        const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_forward_exposure_chroma_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma");
-    }
-
-    __global__ void bilateral_grid_slice_forward_exposure_chroma_chw_kernel(
-        const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
-        const int L, const int H, const int W,
-        const int h, const int w,
-        const float* __restrict__ shared_offset) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        const int hw = h * w;
-        if (idx >= hw)
-            return;
-
-        const int hi = idx / w;
-        const int wi = idx % w;
-
-        const float sr = isfinite(rgb[0 * hw + idx]) ? rgb[0 * hw + idx] : 0.5f;
-        const float sg = isfinite(rgb[1 * hw + idx]) ? rgb[1 * hw + idx] : 0.5f;
-        const float sb = isfinite(rgb[2 * hw + idx]) ? rgb[2 * hw + idx] : 0.5f;
-
-        const float x = w > 1 ? static_cast<float>(wi) / (w - 1) * (W - 1) : 0.0f;
-        const float y = h > 1 ? static_cast<float>(hi) / (h - 1) * (H - 1) : 0.0f;
-        const float guidance = fminf(1.0f, fmaxf(0.0f, kC2G_r * sr + kC2G_g * sg + kC2G_b * sb));
-        const float z = guidance * (L - 1);
-
-        const int x0 = floorf(x), y0 = floorf(y);
-        int z0 = floorf(z);
-        const int x1 = min(x0 + 1, W - 1);
-        const int y1 = min(y0 + 1, H - 1);
-        int z1 = z0 + 1;
-        z0 = min(max(z0, 0), L - 1);
-        z1 = min(max(z1, 0), L - 1);
-
-        const float fx = x - x0, fy = y - y0, fz = z - z0;
-
-        float sampled[9];
-        sample_exposure_chroma_grid(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
-
-        float dr, dg, db;
-        apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
-
-        output[0 * hw + idx] = isfinite(dr) ? dr : 0.5f;
-        output[1 * hw + idx] = isfinite(dg) ? dg : 0.5f;
-        output[2 * hw + idx] = isfinite(db) ? db : 0.5f;
-    }
-
-    void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-        const float* grid, const float* rgb, float* output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream) {
-        assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
-        stream = resolve_stream(stream);
-
-        const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_slice_forward_exposure_chroma_chw_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grid, rgb, output, L, H, W, h, w, shared_offset);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
+        const auto launch = [&]<bool ExposureChroma, bool Mapped>() {
+            ppisp_bilateral_slice_forward_chw_kernel<ExposureChroma, Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
+                ppisp, grid, raw_rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.ppisp_slice_forward_chw");
+        };
+        dispatch_flags(launch, exposure_chroma, coords.uv != nullptr);
     }
 
 } // namespace lfs::training::kernels

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <vector>
 
 struct SDL_Window;
 
@@ -33,6 +34,13 @@ namespace lfs::gui {
         [[nodiscard]] virtual bool isVideoPlaying() const = 0;
         [[nodiscard]] virtual bool openVideoPath(const std::filesystem::path& path) {
             (void)path;
+            return false;
+        }
+        [[nodiscard]] virtual bool openVideoPaths(const std::vector<std::filesystem::path>& paths) {
+            if (paths.empty())
+                return false;
+            if (paths.size() == 1)
+                return openVideoPath(paths.front());
             return false;
         }
         virtual void shutdown() = 0;

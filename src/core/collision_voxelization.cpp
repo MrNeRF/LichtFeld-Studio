@@ -1,14 +1,17 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "colored_voxels_pass.hpp"
 #include "core/checked_arithmetic.hpp"
 #include "core/collision.hpp"
 #include "core/cuda/morton.cuh"
 #include "core/cuda_allocation.hpp"
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/splat_data.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
 #include "cuda/collision_voxelization_kernels.hpp"
+#include "cuda/voxel_surface.cuh"
 #include <bit>
 #include <climits>
 #include <format>
@@ -316,5 +319,63 @@ namespace lfs::core {
         v.validate();
         reportProgress(stop, progress, 1, collisionStage("status.ready", "Collision ready"));
         return v;
+    }
+
+    ColoredVoxels voxel::voxelizeColorsCuda(const SplatData& data, const CollisionSettings& settings, const glm::mat4& world, std::stop_token stop, const ProgressCallback& progress, const SurfaceOptions& options) {
+        using namespace cuda;
+        const GpuBackendScope backend_scope(GpuBackend::CUDA);
+        const size_t n = data.size();
+        auto preflight = [](size_t bytes) {
+            if (!MemoryPressureCoordinator::instance().preflight({.operation = "Voxel Schematic", .temporary_device_bytes = bytes}).ok)
+                throw collisionError("collision.memory", "Insufficient GPU memory for schematic. Crop the scene or increase the voxel size.", ErrorCode::ResourceExhausted);
+        };
+        preflight(checked_product(n, sizeof(voxel::Surface) + 10 * sizeof(float), "Schematic surface buffers"));
+        const auto stream = getCurrentCUDAStream();
+        auto bounds = Tensor::empty({6, n}, Device::GPU);
+        auto log_area = Tensor::empty({n}, Device::GPU);
+        Buffer<voxel::Surface> surfaces(n);
+        const auto blocks = [](size_t len) { return unsigned((len + 255) / 256); };
+        {
+            auto source = captureCollisionSource(data, world);
+            auto input = [&](const Tensor& value, size_t channels) {
+                if (value.numel() != n * channels)
+                    throw collisionError("collision.geometry_invalid", "Invalid surface tensor", ErrorCode::InvalidArgument);
+                auto t = value.to(Device::GPU, stream).contiguous();
+                prepare_inputs_for_stream({&t}, stream);
+                return t;
+            };
+            auto means = input(source.means, 3), scales = input(source.scales, 3), rotations = input(source.rotations, 4), opacity = input(source.opacity, 1);
+            auto dc = input(data.sh0_raw().to(DataType::Float32), 3);
+            auto deleted = source.deleted.is_valid() ? input(source.deleted, 1) : Tensor{};
+            launch("voxel.prepare", voxel::prepareSurfaces, blocks(n), 256, stream, means.ptr<float>(), scales.ptr<float>(), rotations.ptr<float>(), opacity.ptr<float>(),
+                   deleted.is_valid() ? deleted.ptr<bool>() : nullptr, dc.ptr<float>(), world, settings.max_gaussian_area > 0 ? settings.max_gaussian_area : INFINITY, n, surfaces.data(), bounds.ptr<float>(), log_area.ptr<float>());
+        }
+        if (settings.cleanup && settings.max_gaussian_area == 0) {
+            if (const auto limit = surfaceAreaLimit(log_area))
+                launch("voxel.filter", voxel::filterSurfaces, blocks(n), 256, stream, surfaces.data(), log_area.ptr<float>(), bounds.ptr<float>(), n, *limit);
+        }
+        log_area = {};
+        if (settings.cleanup && !hasCrop(options)) {
+            if (const auto far = surfaceRadiusFilter(bounds))
+                launch("voxel.filter_radius", voxel::filterSurfaces, blocks(n), 256, stream, surfaces.data(), far->values.ptr<float>(), bounds.ptr<float>(), n, far->limit);
+        }
+        const auto grid = surfaceGridOf(bounds, settings, options);
+        reportProgress(stop, progress, .35f, "Voxelizing surfaces");
+        bounds = {};
+        const auto bytes = grid.count() * sizeof(glm::vec4);
+        const auto height_bytes = grid.count() * sizeof(float);
+        preflight(bytes + height_bytes);
+        Buffer<float> heights(grid.count());
+        LFS_CUDA_CHECK(cudaMemsetAsync(heights.data(), 0, height_bytes, stream));
+        Buffer<glm::vec4> cells(grid.count());
+        LFS_CUDA_CHECK(cudaMemsetAsync(cells.data(), 0, bytes, stream));
+        launch("voxel.rasterize", voxel::rasterize, blocks(n), 256, stream, surfaces.data(), n, grid, cells.data(), heights.data());
+        launch("voxel.normalize", voxel::normalizeCells, blocks(grid.count()), 256, stream, cells.data(), heights.data(), grid.count());
+        ColoredVoxels out{grid, std::vector<glm::vec4>(grid.count()), std::vector<float>(grid.count())};
+        LFS_CUDA_CHECK(cudaMemcpyAsync(out.heights.data(), heights.data(), height_bytes, cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaMemcpyAsync(out.cells.data(), cells.data(), bytes, cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        reportProgress(stop, progress, 1, "Surface colors ready");
+        return out;
     }
 } // namespace lfs::core

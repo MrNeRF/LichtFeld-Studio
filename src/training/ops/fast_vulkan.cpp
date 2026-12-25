@@ -7,6 +7,8 @@
 #include <bit>
 #include <climits>
 #include <cmath>
+#include <format>
+#include <utility>
 
 namespace lfs::training::vulkan {
     using namespace gpu_ops;
@@ -17,32 +19,34 @@ namespace lfs::training::vulkan {
         for (const auto& t : s.inputs)
             if (t.is_valid() && t.numel())
                 result.push_back(ref(t));
-        for (const auto* t : {&s.projected, &s.visibility, &s.offsets, &s.original_to_work, &s.work_to_original,
+        for (const auto* t : {&s.projected, &s.control, &s.offsets, &s.visible_words, &s.work_to_original,
                               &s.counts, &s.keys_a, &s.keys_b, &s.values_a, &s.values_b, &s.ranges, &s.transmittance, &s.last,
                               &s.depth_keys_a, &s.depth_keys_b, &s.depth_values_a, &s.depth_values_b, &s.ordered_counts, &s.contributors,
-                              &s.image, &s.alpha, &s.depth, &s.normal})
+                              &s.tile_order, &s.image, &s.alpha, &s.depth, &s.normal})
             if (t->is_valid() && t->numel())
                 result.push_back(ref(*t));
         return result;
     }
     namespace {
-        Tensor inclusive_counts(FastState& s, In input, size_t level = 0) {
-            auto output = s.temporary(12 + level * 2, input.numel(), DataType::Int64);
+        // Scratch slots of the two scans; each level of a scan takes two.
+        constexpr size_t kInstanceScan = 12, kVisibleScan = 34;
+        Tensor inclusive_counts(FastState& s, In input, size_t slot) {
+            auto output = s.temporary(slot, input.numel(), DataType::Int64);
             const size_t blocks = (input.numel() + 255) / 256;
-            auto totals = s.temporary(13 + level * 2, blocks, DataType::Int64);
+            auto totals = s.temporary(slot + 1, blocks, DataType::Int64);
             FastPush p{};
             p.count = input.numel();
             p.stage = 6;
             p.counts = address(input);
             p.offsets = address(output);
-            p.visibility = address(totals);
+            p.control = address(totals);
             const std::array reads{ref(input)};
             const std::array writes{ref(output), ref(totals)};
             dispatch("fast_forward", p, reads, writes, groups(input.numel()), p.stage);
             if (blocks > 1) {
-                auto prefix = inclusive_counts(s, totals, level + 1);
+                auto prefix = inclusive_counts(s, totals, slot + 2);
                 p.stage = 7;
-                p.visibility = address(prefix);
+                p.control = address(prefix);
                 const std::array offset_reads{ref(output), ref(prefix)};
                 const std::array offset_writes{ref(output)};
                 dispatch("fast_forward", p, offset_reads, offset_writes, groups(input.numel()), p.stage);
@@ -63,45 +67,96 @@ namespace lfs::training::vulkan {
                     if (tensor->is_valid() && tensor->numel())
                         refs.push_back(ref(*tensor));
             };
-            if (stage == 2) {
+            if (stage == 0) {
+                for (const size_t i : {0, 1, 2, 3, 7})
+                    append(reads, {&s.inputs[i]});
+                append(writes, {&s.visible_words, &s.counts});
+            } else if (stage == 1) {
+                append(reads, {&s.offsets, &s.visible_words});
+                append(writes, {&s.visible_words, &s.work_to_original, &s.control});
+            } else if (stage == 2) {
                 for (size_t i = 0; i < 9; ++i)
                     append(reads, {&s.inputs[i]});
-                append(reads, {&s.inputs[11]});
-                append(writes, {&s.projected, &s.counts, &s.original_to_work,
-                                &s.work_to_original, &s.inputs[11], &s.ordered_counts});
+                append(reads, {&s.inputs[11], &s.work_to_original, &s.control});
+                append(writes, {&s.projected, &s.counts, &s.inputs[11], &s.depth_keys_a, &s.depth_values_a});
             } else if (stage == 3) {
-                append(reads, {&s.projected, &s.offsets, &s.depth_values_a, &s.depth_values_b});
+                append(reads, {&s.projected, &s.offsets, &s.depth_values_a, &s.depth_values_b, &s.work_to_original,
+                               &s.inputs[0], &s.inputs[8]});
                 append(writes, {&s.keys_a, &s.values_a, &s.counts});
-            } else if (stage == 9) {
-                append(reads, {&s.projected, &s.counts, &s.offsets});
-                append(writes, {&s.depth_keys_a, &s.depth_values_a, &s.visibility});
             } else if (stage == 10) {
-                append(reads, {&s.counts, &s.depth_values_a, &s.depth_values_b, &s.visibility});
+                append(reads, {&s.counts, &s.depth_values_a, &s.depth_values_b, &s.control});
                 append(writes, {&s.ordered_counts});
             } else if (stage == 4) {
                 append(reads, {&s.keys_a, &s.keys_b, &s.values_a, &s.values_b});
                 append(writes, {&s.ranges});
+            } else if (stage == 9) {
+                append(reads, {&s.ranges});
+                append(writes, {&s.tile_order});
             } else {
                 LFS_ASSERT_MSG(stage == 5, "Unexpected forward raster stage");
-                append(reads, {&s.projected, &s.values_a, &s.values_b, &s.ranges,
+                append(reads, {&s.projected, &s.values_a, &s.values_b, &s.ranges, &s.tile_order,
                                &s.inputs[9], &s.inputs[10]});
-                // The quadrant blend compacts tile lists in place, stores
-                // contributor records separately and marks
-                // contributing splats in the spent tile counts.
+                // fast_blend.slang flags the blended splats in the spent tile counts.
                 append(writes, {&s.image, &s.alpha, &s.depth, &s.normal, &s.transmittance, &s.last,
-                                &s.contributors, &s.values_a, &s.values_b, &s.ranges, &s.counts});
+                                &s.contributors, &s.counts});
             }
-            if (s.push.padding != 0 && stage >= 3 && stage <= 5) {
-                const size_t word = stage == 3 ? 4 : stage == 4 ? 12
-                                                                : 20;
-                dispatch("fast_forward", s.push, reads, writes, 0, s.variant(stage), ref(s.visibility), word * 4);
+            const auto variant_of = [&](const uint32_t other) {
+                return (s.variant(other) & (other == 2 ? ~0u : ~fast_colour_bits)) | (s.radial ? fast_radial_sort : 0u);
+            };
+            const uint32_t variant = variant_of(stage);
+            if (stage == 0)
+                for (const uint32_t later : {1u, 2u, 3u, 4u, 5u})
+                    prepare("fast_forward", variant_of(later));
+            if (s.push.max_groups != 0 && stage >= 3 && stage <= 5) {
+                const size_t word = stage == 3 ? fast_control::emit : stage == 4 ? fast_control::ranges
+                                                                                 : fast_control::raster;
+                dispatch("fast_forward", s.push, reads, writes, 0, variant, ref(s.control), word * 4);
             } else
-                dispatch("fast_forward", s.push, reads, writes, groups(work), s.variant(stage));
+                dispatch("fast_forward", s.push, reads, writes, groups(work), variant);
         }
         RasterResult failure(FastState& s, RasterResult::Code code, std::string message) {
             s.message = std::move(message);
             s.live = false;
             return {code, false, s.message};
+        }
+        // Small models keep room for every row; above, a quarter is more than most views show.
+        constexpr size_t kAlwaysVisible = 131072;
+        size_t visible_capacity(const FastState& s, size_t count) {
+            if (count < kAlwaysVisible)
+                return count;
+            return std::min(count, s.visible_capacity ? s.visible_capacity : std::max(kAlwaysVisible, count / 4));
+        }
+        size_t instance_capacity(FastState& s, size_t count, bool retry) {
+            if (s.forced_instances && !retry)
+                return s.forced_instances;
+            const size_t held = s.scratch[10].is_valid() ? s.scratch[10].numel() : std::min(size_t{1} << 20, count * 8);
+            return std::max({size_t{256}, held, std::exchange(s.grown_instances, 0)});
+        }
+        // Everything the host learns about a frame, in one copy: the control words from the status on.
+        using Status = std::array<uint32_t, fast_control::required>;
+        uint32_t word(const Status& status, size_t index) { return status[index - fast_control::status]; }
+        uint64_t required_instances(const Status& status) {
+            return word(status, fast_control::instances) | (uint64_t(word(status, fast_control::instances + 1)) << 32);
+        }
+        void read_status(FastState& s) {
+            s.scalar_readback.enqueue_range(s.control, fast_control::status * 4, sizeof(Status));
+        }
+        // Makes room for what the frame needed. False: no room would do.
+        bool grow(FastState& s, const Status& status) {
+            const uint32_t flags = word(status, fast_control::status);
+            if (flags & fast_control::instances_out_of_range)
+                return false;
+            if (flags & fast_control::too_many_visible) {
+                const size_t required = word(status, fast_control::required);
+                s.visible_capacity = std::min(size_t(s.push.count), (required + required / 8 + 255) & ~size_t{255});
+            }
+            if (flags & fast_control::too_many_instances) {
+                // Limit speculative slack to 4 MiB per pair buffer.
+                const uint64_t required = required_instances(status);
+                const uint64_t capacity = required + std::min((required + 3) / 4, uint64_t{1} << 20);
+                s.grown_instances = std::min(uint64_t(INT_MAX), (capacity + 255) & ~uint64_t{255});
+            }
+            return true;
         }
     } // namespace
     RasterResult fast_forward(FastSaved& saved, const SplatInputs& inputs,
@@ -109,8 +164,12 @@ namespace lfs::training::vulkan {
                               const RenderOutputs& outputs, Out screen_share) {
         LFS_ASSERT_MSG(saved.backend != nullptr, "Fast forward requires a created state");
         auto& s = static_cast<FastState&>(*saved.backend);
+        // A step that ended early may have left its count behind.
+        if (s.count_pending)
+            (void)fast_resolve_count(saved, true);
         s.live = false;
         s.message.clear();
+        LFS_ASSERT_MSG(!params.lens && !params.surface_depth, "The Vulkan FastGS renderer has no native lens and no surface depth");
         const int width = params.tile_w > 0 ? params.tile_w : params.full_image.w;
         const int height = params.tile_h > 0 ? params.tile_h : params.full_image.h;
         LFS_ASSERT_MSG(width > 0 && height > 0 && uint64_t(width) * height <= INT_MAX, "Fast image exceeds signed indexing");
@@ -138,11 +197,11 @@ namespace lfs::training::vulkan {
                     inputs.sh_value_bounds, view, camera, background, background_image, screen_share};
         // Drop the previous step's workspace handles so a stage this step skips
         // does not leave them in fast_storage(). The status buffer persists.
-        for (auto* tensor : {&s.projected, &s.visibility, &s.offsets, &s.original_to_work,
+        for (auto* tensor : {&s.projected, &s.control, &s.offsets, &s.visible_words,
                              &s.work_to_original, &s.counts, &s.keys_a, &s.keys_b,
                              &s.values_a, &s.values_b, &s.ranges, &s.transmittance,
                              &s.last, &s.depth_keys_a, &s.depth_keys_b,
-                             &s.depth_values_a, &s.depth_values_b, &s.ordered_counts, &s.contributors})
+                             &s.depth_values_a, &s.depth_values_b, &s.ordered_counts, &s.contributors, &s.tile_order})
             *tensor = Tensor{};
         auto& p = s.push;
         p = {};
@@ -152,13 +211,20 @@ namespace lfs::training::vulkan {
         p.grid_width = (width + 15) / 16;
         p.grid_height = (height + 15) / 16;
         const uint64_t tiles = uint64_t(p.grid_width) * p.grid_height;
-        LFS_ASSERT_MSG(p.grid_width <= 65535 && p.grid_height <= 65535 && tiles <= INT_MAX / 256, "Fast tile grid exceeds indexing capacity");
+        // The projection stores its boxes in regions of 8x4 pixels, 16 bits a side.
+        LFS_ASSERT_MSG(p.grid_width <= 32767 && p.grid_height <= 16383 && tiles <= INT_MAX / 256, "Fast tile grid exceeds indexing capacity");
         const uint32_t tile_bits = std::bit_width(static_cast<uint32_t>(tiles - 1));
-        // Small frames do not amortize visibility compaction and the extra scan.
-        const bool depth_ordered = count >= 131072;
+        // Small frames do not amortize a sort of the splats ahead of the one of their tiles.
+        const bool depth_ordered = count >= kAlwaysVisible;
+        const auto key_width = !depth_ordered ? PairSortKeys::Bits64 : tiles <= 65536 ? PairSortKeys::Bits16
+                                                                                      : PairSortKeys::Bits32;
         const auto key_type = depth_ordered ? DataType::UInt32 : DataType::Int64;
-        p.depth_bits = depth_ordered ? 0 : 32;
-        const uint32_t sort_bits = tile_bits + p.depth_bits;
+        const auto key_elements = [key_width](const size_t keys) { return key_width == PairSortKeys::Bits16 ? (keys + 1) / 2 : keys; };
+        const uint32_t sort_bits = tile_bits + (depth_ordered ? 0 : 32);
+        s.radial = params.radial_sort;
+        const bool deferred = std::exchange(s.defer_count, false) && s.indirect;
+        p.deferred = deferred;
+        s.sh = params.sh;
         p.active_bases = params.sh.active_bases;
         p.rest = params.sh.layout_bases - 1;
         // Keep the push block within its existing size: low bit is mip, remaining bits encode dilation.
@@ -218,156 +284,202 @@ namespace lfs::training::vulkan {
             // Tile validation uses the deferred device-fault channel, which is
             // checked by the next queue/readback synchronization.
             p.status = core::internal::acquire_vulkan_context()->fault_address();
-            // Dense work ids retain original splat order for stable depth ties.
-            p.visible = count;
-            s.original_to_work = s.temporary(4, count, DataType::Int32);
-            s.work_to_original = s.temporary(5, count, DataType::Int32);
-            p.original_to_work = address(s.original_to_work);
-            p.work_to_original = address(s.work_to_original);
-            s.projected = s.temporary(6, count * sizeof(Projected) / 4, DataType::Float32);
-            p.projected = address(s.projected);
-            s.counts = s.temporary(7, count, DataType::Int64);
+            const auto publish = [&](bool has_work) -> RasterResult {
+                outputs.image = Tensor(s.image);
+                outputs.alpha = Tensor(s.alpha);
+                outputs.depth = Tensor(s.depth);
+                outputs.normal = Tensor(s.normal);
+                s.live = true;
+                s.has_work = has_work;
+                s.count_code = RasterResult::Code::Success;
+                return {RasterResult::Code::Success, has_work, {}};
+            };
+            const size_t blocks = (count + 255) / 256;
+            s.visible_words = s.temporary(4, (count + 31) / 32 * 2, DataType::UInt32);
+            p.visible_words = address(s.visible_words);
+            s.control = s.temporary(3, fast_control::words, DataType::UInt32);
+            const auto block_counts = s.temporary(33, blocks, DataType::Int64);
+            s.counts = block_counts;
             p.counts = address(s.counts);
-            if (depth_ordered) {
-                s.ordered_counts = s.temporary(27, count, DataType::Int64);
-                p.ordered_counts = address(s.ordered_counts);
-            }
-            launch(s, 2, count);
-            s.mark(1);
-            s.mark(2);
-            if (p.visible) {
-                s.mark(3);
-                s.mark(4);
+            launch(s, 0, count);
+            const auto block_offsets = inclusive_counts(s, block_counts, kVisibleScan);
+            const auto drop_rows = [&] {
+                for (auto* tensor : {&s.work_to_original, &s.projected, &s.counts, &s.depth_keys_a, &s.depth_keys_b,
+                                     &s.depth_values_a, &s.depth_values_b, &s.ordered_counts, &s.contributors,
+                                     &s.keys_a, &s.keys_b, &s.values_a, &s.values_b})
+                    *tensor = Tensor{};
+            };
+            // Worth its two passes over the tiles only when many of them share the GPU.
+            const auto order_tiles = [&] {
+                if (!s.quadrants || tiles <= 256)
+                    return;
+                s.tile_order = s.temporary(44, tiles, DataType::UInt32);
+                p.tile_order = address(s.tile_order);
+                launch(s, 9, 1);
+            };
+            for (bool retry = false;; retry = true) {
+                // Rows of the buffers below: the visible splats in their original order, which keeps ties in depth
+                // stable. One that does not fit empties the frame, and the count below reports it.
+                const size_t visible = visible_capacity(s, count);
+                drop_rows();
+                p.visible = visible;
+                p.control = address(s.control);
+                s.offsets = block_offsets;
+                p.offsets = address(s.offsets);
+                s.work_to_original = s.temporary(5, visible, DataType::UInt32, false, true);
+                p.work_to_original = address(s.work_to_original);
+                launch(s, 1, count);
+                s.projected = s.temporary(6, visible * (sizeof(Projected) / 4 + (params.render_normal ? 4 : 0)), DataType::Float32, false, true);
+                p.projected = address(s.projected);
+                s.counts = s.temporary(7, visible, DataType::Int64, false, true);
+                p.counts = address(s.counts);
+                p.depth_order = 0;
                 if (depth_ordered) {
-                    // Compact only the sort inputs; projection and backward keep
-                    // their original work ids. Reuse the indirect control buffer
-                    // for visible depth keys before it describes tile instances.
-                    s.depth_keys_a = s.temporary(28, count, DataType::UInt32);
-                    s.depth_keys_b = s.temporary(29, count, DataType::UInt32);
-                    s.depth_values_a = s.temporary(30, count, DataType::UInt32);
-                    s.depth_values_b = s.temporary(31, count, DataType::UInt32);
-                    s.visibility = s.temporary(3, 32, DataType::UInt32);
-                    p.visibility = address(s.visibility);
-                    s.offsets = inclusive_counts(s, s.ordered_counts);
-                    p.offsets = address(s.offsets);
+                    s.depth_keys_a = s.temporary(28, visible, DataType::UInt32, false, true);
+                    s.depth_keys_b = s.temporary(29, visible, DataType::UInt32, false, true);
+                    s.depth_values_a = s.temporary(30, visible, DataType::UInt32, false, true);
+                    s.depth_values_b = s.temporary(31, visible, DataType::UInt32, false, true);
                     p.keys = address(s.depth_keys_a);
                     p.values = address(s.depth_values_a);
-                    launch(s, 9, count);
-                    const bool in_a = vulkan_pair_sort({&s.depth_keys_a, &s.depth_keys_b, &s.depth_values_a, &s.depth_values_b},
-                                                       count, 0, 32, false, nullptr, &s.visibility);
-                    p.depth_order = address(in_a ? s.depth_values_a : s.depth_values_b);
-                    launch(s, 10, count);
+                    p.depth_order = p.values;
                 }
-                // Zero counts after the visible prefix keep the total at count-1,
-                // preserving the existing status readback and capacity retry.
-                s.offsets = inclusive_counts(s, depth_ordered ? s.ordered_counts : s.counts);
+                launch(s, 2, visible);
+                for (size_t event = 1; event <= 4; ++event)
+                    s.mark(event);
+                if (depth_ordered) {
+                    const bool in_a = vulkan_pair_sort({&s.depth_keys_a, &s.depth_keys_b, &s.depth_values_a, &s.depth_values_b},
+                                                       visible, 0, 32, false, nullptr, &s.control);
+                    p.depth_order = address(in_a ? s.depth_values_a : s.depth_values_b);
+                    s.ordered_counts = s.temporary(27, visible, DataType::Int64, false, true);
+                    p.ordered_counts = address(s.ordered_counts);
+                    launch(s, 10, visible);
+                }
+                // The rows after the visible ones count nothing, so the last offset is the total.
+                s.offsets = inclusive_counts(s, depth_ordered ? s.ordered_counts : s.counts, kInstanceScan);
                 p.offsets = address(s.offsets);
                 s.mark(5);
-                if (s.indirect) {
-                    s.visibility = s.temporary(3, 32, DataType::UInt32);
-                    p.visibility = address(s.visibility);
-                    p.padding = core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0];
-                    size_t capacity = s.scratch[8].is_valid() ? s.scratch[8].numel() : std::min(size_t{1} << 20, count * 8);
-                    capacity = std::max(size_t{256}, capacity);
-                    for (;;) {
-                        // Retained buffers already include bounded growth headroom.
-                        for (size_t slot = 8; slot < 12; ++slot) {
-                            const auto dtype = slot < 10 ? key_type : DataType::UInt32;
-                            if (!s.scratch[slot].is_valid() || s.scratch[slot].dtype() != dtype || s.scratch[slot].numel() < capacity)
-                                s.scratch[slot] = Tensor::empty({capacity}, Device::GPU, dtype);
-                        }
-                        s.keys_a = Tensor(s.scratch[8]);
-                        s.keys_b = Tensor(s.scratch[9]);
-                        s.values_a = Tensor(s.scratch[10]);
-                        s.values_b = Tensor(s.scratch[11]);
-                        p.instances = capacity;
-                        // Depth-ordered tile keys are 32-bit; contributor records need two words.
-                        s.contributors = s.temporary(32, capacity, DataType::Int64);
-                        p.contributors = address(s.contributors);
-                        p.keys = address(s.keys_a);
-                        p.values = address(s.values_a);
-                        p.stage = 8;
-                        const std::array count_reads{ref(s.offsets)};
-                        const std::array count_writes{ref(s.visibility)};
-                        dispatch("fast_forward", p, count_reads, count_writes, 1, specialization(p, 8));
-                        s.scalar_readback.enqueue_range(s.visibility, 4, 8);
-                        s.mark(6);
-                        launch(s, 3, p.visible);
-                        const bool in_a = sort_bits == 0 || vulkan_pair_sort({&s.keys_a, &s.keys_b, &s.values_a, &s.values_b}, p.instances, 0, sort_bits, !depth_ordered, nullptr, &s.visibility);
-                        p.keys = address(in_a ? s.keys_a : s.keys_b);
-                        p.values = address(in_a ? s.values_a : s.values_b);
-                        launch(s, 4, p.instances);
-                        s.mark(7);
-                        s.mark(8);
-                        launch(s, 5, tiles * 256);
-                        s.mark(9);
-                        // Keep the already-recorded indirect forward work running
-                        // while the host validates the earlier status copy.
-                        if (s.submit_before_status)
-                            core::internal::acquire_vulkan_context()->recorders().flush_current();
-                        std::array<uint32_t, 2> status{};
-                        // Validate before exposing output or scheduling any optimizer writes.
-                        const bool ready = s.scalar_readback.poll(std::as_writable_bytes(std::span(status)));
-                        if (!ready)
-                            s.scalar_readback.wait(std::as_writable_bytes(std::span(status)));
-                        if (status[0] == 0) {
-                            outputs.image = Tensor(s.image);
-                            outputs.alpha = Tensor(s.alpha);
-                            outputs.depth = Tensor(s.depth);
-                            outputs.normal = Tensor(s.normal);
-                            s.live = true;
-                            return {RasterResult::Code::Success, status[1] != 0, {}};
-                        }
-                        if (status[0] == 2)
-                            return failure(s, RasterResult::Code::InstanceOverflow, "Fast instance count exceeds signed indexing");
-                        uint64_t required = 0;
-                        s.scalar_readback.enqueue_range(s.visibility, 24 * 4, sizeof(required));
-                        s.scalar_readback.wait(std::as_writable_bytes(std::span(&required, 1)));
-                        // Limit speculative slack to 4 MiB per pair buffer.
-                        capacity = std::min(uint64_t(INT_MAX), required + std::min((required + 3) / 4, uint64_t{1} << 20));
-                        capacity = std::min(size_t(INT_MAX), (capacity + 255) & ~size_t{255});
+                if (!s.indirect) {
+                    Status status{};
+                    read_status(s);
+                    s.scalar_readback.wait(std::as_writable_bytes(std::span(status)));
+                    if (word(status, fast_control::status) != 0) {
+                        (void)grow(s, status);
+                        continue;
                     }
-                } else {
                     int64_t instances = 0;
                     s.scalar_readback.enqueue_range(s.offsets, (p.visible - 1) * sizeof(instances), sizeof(instances));
                     s.scalar_readback.wait(std::as_writable_bytes(std::span(&instances, 1)));
                     if (instances < 0 || instances > INT_MAX)
                         return failure(s, RasterResult::Code::InstanceOverflow, "Fast instance count exceeds signed indexing");
                     p.instances = static_cast<uint32_t>(instances);
+                    s.visible_rows = word(status, fast_control::visible);
                     s.mark(6);
-                    s.contributors = s.temporary(32, p.instances, DataType::Int64);
+                    s.contributors = s.temporary(32, p.instances, DataType::UInt8, true);
                     p.contributors = address(s.contributors);
-                    s.keys_a = s.temporary(8, p.instances, key_type);
-                    s.keys_b = s.temporary(9, p.instances, key_type);
+                    s.keys_a = s.temporary(8, key_elements(p.instances), key_type);
+                    s.keys_b = s.temporary(9, key_elements(p.instances), key_type);
                     s.values_a = s.temporary(10, p.instances, DataType::UInt32);
                     s.values_b = s.temporary(11, p.instances, DataType::UInt32);
                     p.keys = address(s.keys_a);
                     p.values = address(s.values_a);
                     launch(s, 3, p.visible);
-                    const bool in_a = sort_bits == 0 || vulkan_pair_sort({&s.keys_a, &s.keys_b, &s.values_a, &s.values_b}, p.instances, 0, sort_bits, !depth_ordered);
+                    const bool in_a = sort_bits == 0 || vulkan_pair_sort({&s.keys_a, &s.keys_b, &s.values_a, &s.values_b}, p.instances, 0, sort_bits, key_width);
                     p.keys = address(in_a ? s.keys_a : s.keys_b);
                     p.values = address(in_a ? s.values_a : s.values_b);
                     launch(s, 4, p.instances);
+                    order_tiles();
+                    s.mark(7);
+                    s.mark(8);
+                    launch(s, 5, tiles * 256);
+                    s.mark(9);
+                    return publish(p.instances != 0);
                 }
+                p.max_groups = core::internal::acquire_vulkan_context()->caps().max_workgroup_count[0];
+                const size_t capacity = instance_capacity(s, count, retry);
+                // Retained buffers already include bounded growth headroom.
+                for (size_t slot = 8; slot < 12; ++slot) {
+                    const auto dtype = slot < 10 ? key_type : DataType::UInt32;
+                    const size_t elements = slot < 10 ? key_elements(capacity) : capacity;
+                    if (!s.scratch[slot].is_valid() || s.scratch[slot].dtype() != dtype || s.scratch[slot].numel() < elements) {
+                        s.scratch[slot] = Tensor{};
+                        s.scratch[slot] = Tensor::empty({elements}, Device::GPU, dtype);
+                    }
+                }
+                s.keys_a = Tensor(s.scratch[8]);
+                s.keys_b = Tensor(s.scratch[9]);
+                s.values_a = Tensor(s.scratch[10]);
+                s.values_b = Tensor(s.scratch[11]);
+                p.instances = capacity;
+                s.contributors = s.temporary(32, capacity, DataType::UInt8, true, true);
+                p.contributors = address(s.contributors);
+                p.keys = address(s.keys_a);
+                p.values = address(s.values_a);
+                p.stage = 8;
+                const std::array count_reads{ref(s.offsets), ref(s.control)};
+                const std::array count_writes{ref(s.control)};
+                dispatch("fast_forward", p, count_reads, count_writes, 1, specialization(p, 8));
+                read_status(s);
+                s.mark(6);
+                launch(s, 3, p.visible);
+                const bool in_a = sort_bits == 0 || vulkan_pair_sort({&s.keys_a, &s.keys_b, &s.values_a, &s.values_b}, p.instances, 0, sort_bits, key_width, nullptr, &s.control);
+                p.keys = address(in_a ? s.keys_a : s.keys_b);
+                p.values = address(in_a ? s.values_a : s.values_b);
+                launch(s, 4, p.instances);
+                order_tiles();
                 s.mark(7);
+                s.mark(8);
+                launch(s, 5, tiles * 256);
+                s.mark(9);
+                // Keep the already-recorded indirect forward work running
+                // while the host validates the earlier status copy.
+                if (s.submit_before_status)
+                    core::internal::acquire_vulkan_context()->recorders().flush_current();
+                if (deferred) {
+                    s.count_pending = true;
+                    return publish(true);
+                }
+                Status status{};
+                // Validate before exposing output or scheduling any optimizer writes.
+                if (!s.scalar_readback.poll(std::as_writable_bytes(std::span(status))))
+                    s.scalar_readback.wait(std::as_writable_bytes(std::span(status)));
+                s.visible_rows = word(status, fast_control::visible);
+                if (word(status, fast_control::status) == 0)
+                    return publish(word(status, fast_control::work) != 0);
+                if (!grow(s, status))
+                    return failure(s, RasterResult::Code::InstanceOverflow, "Fast instance count exceeds signed indexing");
             }
-            if (!p.visible) {
-                for (size_t event = 3; event <= 7; ++event)
-                    s.mark(event);
-            }
-            s.mark(8);
-            launch(s, 5, tiles * 256);
-            s.mark(9);
-            outputs.image = Tensor(s.image);
-            outputs.alpha = Tensor(s.alpha);
-            outputs.depth = Tensor(s.depth);
-            outputs.normal = Tensor(s.normal);
-            s.live = true;
-            return {RasterResult::Code::Success, p.instances != 0, {}};
         } catch (const core::MemoryAllocationError& error) {
             return failure(s, RasterResult::Code::ResourceExhausted, error.what());
         } catch (const std::bad_alloc& error) {
             return failure(s, RasterResult::Code::ResourceExhausted, error.what());
         }
+    }
+    RasterResult fast_resolve_count(FastSaved& saved, const bool wait) {
+        LFS_ASSERT_MSG(saved.backend != nullptr, "Fast count requires a created state");
+        auto& s = static_cast<FastState&>(*saved.backend);
+        if (!s.count_pending)
+            return {s.count_code, s.has_work && s.count_code == RasterResult::Code::Success, s.message};
+        Status status{};
+        const auto bytes = std::as_writable_bytes(std::span(status));
+        if (!s.scalar_readback.poll(bytes)) {
+            if (!wait)
+                return {RasterResult::Code::Pending, false, {}};
+            // The work recorded since the forward keeps the GPU busy during the wait.
+            core::internal::acquire_vulkan_context()->recorders().flush_current();
+            s.scalar_readback.wait(bytes);
+        }
+        s.count_pending = false;
+        s.has_work = word(status, fast_control::work) != 0;
+        s.visible_rows = word(status, fast_control::visible);
+        if (word(status, fast_control::status) == 0)
+            return {RasterResult::Code::Success, s.has_work, {}};
+        const size_t rows = s.push.visible, instances = s.push.instances;
+        const bool fits = grow(s, status);
+        s.count_code = fits ? RasterResult::Code::CapacityOverflow : RasterResult::Code::InstanceOverflow;
+        if (!fits)
+            return failure(s, s.count_code, "Fast instance count exceeds signed indexing");
+        return failure(s, s.count_code,
+                       std::format("The frame needs {} splats and {} tile instances, the buffers hold {} and {}",
+                                   word(status, fast_control::required), required_instances(status), rows, instances));
     }
 } // namespace lfs::training::vulkan

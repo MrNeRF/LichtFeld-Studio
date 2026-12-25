@@ -143,6 +143,7 @@ protected:
         if (stream_) {
             EXPECT_EQ(cudaStreamSynchronize(stream_), cudaSuccess);
             guard_.reset();
+            lfs::core::release_cuda_stream(stream_);
             EXPECT_EQ(cudaStreamDestroy(stream_), cudaSuccess);
         }
     }

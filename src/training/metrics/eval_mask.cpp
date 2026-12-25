@@ -11,6 +11,7 @@
 #include "io/cache_image_loader.hpp"
 #include "lfs/training/ops/masks.hpp"
 #include "lfs/training/ops/registry.hpp"
+#include "training/mask_policy.hpp"
 
 #include <cassert>
 #include <stdexcept>
@@ -18,11 +19,6 @@
 
 namespace lfs::training {
     namespace {
-
-        [[nodiscard]] bool is_segment_and_ignore(const lfs::core::param::MaskMode mode) {
-            return mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-        }
-
         [[nodiscard]] lfs::core::Tensor finalize_binary_metrics_mask(
             lfs::core::Tensor mask, const float threshold = 0.5f) {
             lfs::training::training_ops(lfs::core::default_gpu_backend())
@@ -34,11 +30,15 @@ namespace lfs::training {
             const lfs::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
             try {
-                const bool undistort = camera.is_undistort_prepared() && config.apply_undistortion;
+                const auto source = camera.source_state();
+                const bool undistort = source.undistort_prepared && config.apply_undistortion;
+                const auto sampling = mask_sampling_for(config.mask_mode);
+                const bool three_class = sampling == lfs::core::MaskSampling::ThreeClass;
                 const auto rgba = lfs::io::load_rgba_image_cpu_decoded(
-                    camera.image_path(),
+                    source.image_path,
                     undistort ? 1 : config.resize_factor,
-                    undistort ? 0 : config.max_width, nullptr, false, true);
+                    undistort ? 0 : config.max_width, nullptr, false, true, nullptr, sampling,
+                    three_class && config.invert_masks);
                 const auto H = rgba.shape()[1];
                 const auto W = rgba.shape()[2];
                 const auto rgb_float = rgba.slice(0, 0, 3).contiguous();
@@ -48,19 +48,18 @@ namespace lfs::training {
                     lfs::core::Device::GPU, lfs::core::DataType::UInt8);
                 lfs::core::shared_image_ops(lfs::core::default_gpu_backend())->convert(rgb_float, rgb, lfs::gpu_ops::ImageConversion::F32CHWToU8CHW, H, W, 3, {});
 
-                const bool sai = is_segment_and_ignore(config.mask_mode);
-                if (config.invert_masks) {
+                if (config.invert_masks && !three_class) {
                     lfs::training::training_ops(lfs::core::default_gpu_backend()).shared_image->mask(mask, lfs::gpu_ops::MaskTransform::Invert, 0.f);
                 }
                 // SegmentAndIgnore must keep authored bands through undistort.
                 // Binary modes threshold the final area values after the warp.
-                if (!sai && !undistort && config.mask_threshold > 0.0f) {
+                if (!three_class && !undistort && config.mask_threshold > 0.0f) {
                     lfs::training::training_ops(lfs::core::default_gpu_backend()).shared_image->mask(mask, lfs::gpu_ops::MaskTransform::Threshold, config.mask_threshold);
                 }
 
                 if (undistort) {
                     const auto scaled = lfs::core::prepare_undistort_params(
-                        camera.undistort_params(),
+                        source.undistort_params,
                         static_cast<int>(W), static_cast<int>(H),
                         config.resize_factor,
                         config.max_width);
@@ -71,10 +70,10 @@ namespace lfs::training {
                         rgb_float.shape(), lfs::core::Device::GPU, lfs::core::DataType::UInt8);
                     lfs::training::training_ops(lfs::core::default_gpu_backend()).shared_image->convert(rgb_float, rgb_uint8, lfs::gpu_ops::ImageConversion::F32CHWToU8CHW, rgb_float.shape()[1], rgb_float.shape()[2], rgb_float.shape()[0], {});
                     rgb = std::move(rgb_uint8);
-                    mask = lfs::core::undistort_mask_area(mask, scaled, nullptr);
+                    mask = lfs::core::undistort_mask_area(mask, scaled, nullptr, sampling);
                 }
 
-                if (sai) {
+                if (three_class) {
                     mask = classify_keep_mask_for_metrics(mask);
                 } else {
                     const float threshold = undistort && config.mask_threshold > 0.0f
@@ -91,18 +90,24 @@ namespace lfs::training {
         [[nodiscard]] lfs::core::Tensor load_sidecar_keep_mask(
             lfs::core::Camera& camera,
             const MetricsMaskLoadConfig& config) {
-            const bool sai = is_segment_and_ignore(config.mask_mode);
+            const auto sampling = mask_sampling_for(config.mask_mode);
+            const bool three_class = sampling == lfs::core::MaskSampling::ThreeClass;
+            const bool cached_before = camera.has_cached_mask();
             auto mask = camera.load_and_get_mask(
                 config.resize_factor,
                 config.max_width,
                 config.invert_masks,
                 config.mask_threshold,
-                !sai,
-                config.apply_undistortion);
+                !three_class,
+                config.apply_undistortion,
+                sampling);
+            // The caller holds its own reference, so a mask cached only for this load does not stay on the camera.
+            if (!cached_before)
+                camera.release_cached_mask();
             if (!mask.is_valid()) {
                 return {};
             }
-            if (sai) {
+            if (three_class) {
                 return classify_keep_mask_for_metrics(mask);
             }
             return mask;

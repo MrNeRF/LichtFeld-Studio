@@ -194,7 +194,7 @@ TEST_F(RenderedStructureNative, NativeRasterizedSupportAccumulatesWithoutImageGr
     AdamOptimizer optimizer(model, config);
     optimizer.allocate_gradients();
     FastGSFusedExtraGradients extra;
-    extra.rendered_count = counts.ptr<float>();
+    extra.rendered_count = counts;
     std::vector<float> expected(model.size(), 0);
     for (int step = 1; step <= 2; ++step) {
         optimizer.zero_grad(step);

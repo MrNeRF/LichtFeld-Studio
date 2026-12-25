@@ -9,9 +9,11 @@ namespace lfs::training {
             struct Parameters {
                 uint64_t start, rotations, offsets, m, v, steps, poses, centre, grad_pose, grad_centre;
                 gpu_ops::PoseStep step;
+                int centres;
             };
             const Parameters parameters{address(t.start), address(t.rotations), address(t.offsets), address(t.moment1),
-                                        address(t.moment2), address(t.steps), address(t.poses), address(t.centre), address(g), address(c), step};
+                                        address(t.moment2), address(t.steps), address(t.poses), address(t.centre), address(g), address(c), step,
+                                        int(t.centre.numel() / 3)};
             const std::array reads{ref(t.start), ref(t.rotations), ref(t.offsets), ref(t.moment1), ref(t.moment2), ref(t.steps), ref(g), ref(c)};
             const std::array writes{ref(t.offsets), ref(t.moment1), ref(t.moment2), ref(t.steps), ref(t.poses), ref(t.centre)};
             vulkan::dispatch("pose", parameters, reads, writes, 1, 0);

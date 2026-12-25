@@ -13,6 +13,8 @@
 #include "core/tensor.hpp"
 #include "core/tensor_backend.hpp"
 #include "core/tensor_cuda_interop.hpp"
+#include "core/tensor_execution.hpp"
+#include "dense_map_math.hpp"
 #include "nn_kernels.hpp"
 #include "nn_sampling_program.hpp"
 #include "portable_ops.hpp"
@@ -64,7 +66,11 @@ namespace lfs::core::nn::models {
 #include <array>
 #include <cmath>
 #include <format>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <vector>
 
 namespace lfs::core::nn {
@@ -99,6 +105,14 @@ namespace lfs::core::nn {
 
         bool runs_portable(const Tensor& tensor) {
             return gpu_backend_of(tensor) != GpuBackend::CUDA;
+        }
+
+        template <typename Row>
+        void for_each_row(const int rows, Row&& row) {
+            tbb::parallel_for(tbb::blocked_range<int>(0, rows), [&](const auto& range) {
+                for (int y = range.begin(); y < range.end(); ++y)
+                    row(y);
+            });
         }
 
         // Linear layers, attention, norms and convolutions run on the
@@ -208,14 +222,16 @@ namespace lfs::core::nn {
                            std::isfinite(eps) && eps > 0,
                        "Invalid GroupNorm affine parameters or epsilon");
         const auto channels = input.size(1);
-        const auto grouped = input.to(DataType::Float32).contiguous().reshape(TensorShape(std::vector<size_t>{input.size(0), size_t(groups), input.numel() / input.size(0) / size_t(groups)}));
+        const Tensor input_f32 = input.dtype() == DataType::Float32 ? input.contiguous() : input.to(DataType::Float32).contiguous();
+        const auto grouped = input_f32.reshape(TensorShape(std::vector<size_t>{input.size(0), size_t(groups), input.numel() / input.size(0) / size_t(groups)}));
         const Tensor centered = grouped - grouped.mean(-1, true);
         const Tensor variance = (centered * centered).mean(-1, true);
         const Tensor normalized = centered / (variance + eps).sqrt();
-        const Tensor output = normalized.reshape(input.shape()) *
-                                  weight.to(DataType::Float32).reshape({1, int(channels), 1, 1}) +
-                              bias.to(DataType::Float32).reshape({1, int(channels), 1, 1});
-        return output.to(input.dtype());
+        const Tensor weight_f32 = weight.dtype() == DataType::Float32 ? weight : weight.to(DataType::Float32);
+        const Tensor bias_f32 = bias.dtype() == DataType::Float32 ? bias : bias.to(DataType::Float32);
+        const Tensor output = normalized.reshape(input.shape()) * weight_f32.reshape({1, int(channels), 1, 1}) +
+                              bias_f32.reshape({1, int(channels), 1, 1});
+        return input.dtype() == DataType::Float32 ? output : output.to(input.dtype());
     }
 
     Tensor deformable_attention(const Tensor& value, const Tensor& locations, const Tensor& weights,
@@ -515,7 +531,7 @@ namespace lfs::core::nn {
     }
 
     Tensor attention(const Tensor& query, const Tensor& key, const Tensor& value,
-                     const Tensor* mask, float scale) {
+                     const Tensor* mask, float scale, bool autocast_schedule) {
         require_nn_tensor(query, "attention", "query");
         require_nn_tensor(key, "attention", "key");
         require_nn_tensor(value, "attention", "value");
@@ -540,7 +556,9 @@ namespace lfs::core::nn {
         const float used_scale = scale > 0.0f ? scale : 1.0f / std::sqrt(static_cast<float>(d));
 
 #if LFS_HAS_CUDA
-        if (d > 128 && !runs_portable(query)) {
+        const bool flash_d256 =
+            d == 256 && query.dtype() == DataType::Float16 && !(mask && mask->is_valid());
+        if (d > 128 && !flash_d256 && !runs_portable(query)) {
             // Wide memory attention uses bounded query tiles: the full video score matrix is several hundred MiB, while
             // tiles of a few query rows leave a GEMM with a handful of blocks reducing over every key.
             constexpr size_t kScoreTileBytes = size_t(256) << 20;
@@ -566,7 +584,10 @@ namespace lfs::core::nn {
             for (int first = 0; first < n_q; first += tile_rows) {
                 const int count = std::min(tile_rows, n_q - first);
                 const auto queries = query.slice(2, first, first + count).contiguous().reshape(TensorShape{std::vector<size_t>{size_t(b * h), size_t(count), size_t(d)}});
-                const auto scaled_queries = queries.to(DataType::Float32).mul(used_scale).to(query.dtype());
+                const auto scaled_queries =
+                    queries.dtype() == DataType::Float32
+                        ? queries.mul(used_scale)
+                        : queries.to(DataType::Float32).mul(used_scale).to(query.dtype());
                 const auto scores = bmm(scaled_queries, keys, false, true);
                 Tensor score_mask;
                 if (mask && mask->is_valid()) {
@@ -627,7 +648,7 @@ namespace lfs::core::nn {
         out.set_stream(stream);
         kernels::attention(raw(q_c), raw(k_c), raw(v_c), m_c ? raw(*m_c) : nullptr, raw_mut(out), b,
                            h, n_q, n_k, d, used_scale, sb, sh, sq, sk, m_c != nullptr, q_c.dtype(),
-                           stream);
+                           stream, autocast_schedule);
         return out;
     }
 
@@ -775,7 +796,7 @@ namespace lfs::core::nn {
 
     std::size_t conv2d_workspace_bytes(const TensorShape& input_shape, const TensorShape& weight_shape,
                                        const Conv2dParams& params, DataType dtype) {
-        if (default_gpu_backend() != GpuBackend::CUDA)
+        if (TensorExecutionTarget::current().backend() != GpuBackend::CUDA)
             return 0;
         LFS_ASSERT_MSG(input_shape.rank() == 4 && weight_shape.rank() == 4,
                        "conv2d workspace expects 4D input and weight");
@@ -789,6 +810,11 @@ namespace lfs::core::nn {
                                   params.dilation_w == 1 && params.pad_h == 1 && params.pad_w == 1 &&
                                   (dtype == DataType::Float16 || dtype == DataType::Float32);
         if (pointwise) {
+            return 0;
+        }
+        if (params.groups == static_cast<int>(input_shape[1]) &&
+            static_cast<int>(weight_shape[0]) == static_cast<int>(input_shape[1]) &&
+            params.activation == Activation::None) {
             return 0;
         }
         if (implicit_3x3) {
@@ -807,7 +833,7 @@ namespace lfs::core::nn {
     std::size_t conv_transpose2d_workspace_bytes(const TensorShape& input_shape,
                                                  const TensorShape& weight_shape,
                                                  const Conv2dParams& params, DataType dtype) {
-        if (default_gpu_backend() != GpuBackend::CUDA)
+        if (TensorExecutionTarget::current().backend() != GpuBackend::CUDA)
             return 0;
         LFS_ASSERT_MSG(input_shape.rank() == 4 && weight_shape.rank() == 4,
                        "conv_transpose2d workspace expects 4D input and weight");
@@ -940,7 +966,7 @@ namespace lfs::core::nn {
         }
         LFS_ASSERT_MSG(params.activation == Activation::None,
                        "conv2d fused activation is only supported on the pointwise and 3x3 paths");
-        if (params.groups == cin && cout == cin && in_c.dtype() == DataType::Float32) {
+        if (params.groups == cin && cout == cin) {
             auto nchw = empty_like_shape(
                 in_c, TensorShape{std::vector<std::size_t>{static_cast<std::size_t>(n),
                                                            static_cast<std::size_t>(cout),
@@ -950,10 +976,10 @@ namespace lfs::core::nn {
             if (b_c)
                 b_c->sync_to_stream(stream);
             nchw.set_stream(stream);
-            kernels::depthwise_conv2d(in_c.ptr<float>(), w_c.ptr<float>(), b_c ? b_c->ptr<float>() : nullptr,
-                                      nchw.ptr<float>(), n, cin, h, w, kh, kw, out_h, out_w, params.stride_h,
+            kernels::depthwise_conv2d(raw(in_c), raw(w_c), b_c ? raw(*b_c) : nullptr,
+                                      raw_mut(nchw), n, cin, h, w, kh, kw, out_h, out_w, params.stride_h,
                                       params.stride_w, params.pad_h, params.pad_w, params.dilation_h,
-                                      params.dilation_w, static_cast<int>(params.pad_mode), stream);
+                                      params.dilation_w, static_cast<int>(params.pad_mode), in_c.dtype(), stream);
             return nchw;
         }
         const std::size_t bytes = conv2d_workspace_bytes(in_c.shape(), w_c.shape(), params, in_c.dtype());
@@ -1107,18 +1133,22 @@ namespace lfs::core::nn {
         const int m = n * hin * win;
         const int kcol = cout_g * kh * kw;
         for (int g = 0; g < params.groups; ++g) {
-            auto in_g = in_c.slice(1, static_cast<std::size_t>(g * cin_g),
-                                   static_cast<std::size_t>((g + 1) * cin_g))
-                            .contiguous()
-                            .permute({0, 2, 3, 1})
+            auto in_slice = params.groups == 1
+                                ? in_c
+                                : in_c.slice(1, static_cast<std::size_t>(g * cin_g),
+                                             static_cast<std::size_t>((g + 1) * cin_g))
+                                      .contiguous();
+            auto in_g = in_slice.permute({0, 2, 3, 1})
                             .contiguous()
                             .reshape(TensorShape{std::vector<std::size_t>{
                                 static_cast<std::size_t>(m), static_cast<std::size_t>(cin_g)}});
-            auto w_g = w_c.slice(0, static_cast<std::size_t>(g * cin_g),
-                                 static_cast<std::size_t>((g + 1) * cin_g))
-                           .contiguous()
-                           .reshape(TensorShape{std::vector<std::size_t>{
-                               static_cast<std::size_t>(cin_g), static_cast<std::size_t>(kcol)}});
+            auto w_slice = params.groups == 1
+                               ? w_c
+                               : w_c.slice(0, static_cast<std::size_t>(g * cin_g),
+                                           static_cast<std::size_t>((g + 1) * cin_g))
+                                     .contiguous();
+            auto w_g = w_slice.reshape(TensorShape{std::vector<std::size_t>{
+                static_cast<std::size_t>(cin_g), static_cast<std::size_t>(kcol)}});
             kernels::gemm(raw(in_g), raw(w_g), raw_mut(scratch), m, kcol, cin_g,
                           static_cast<long long>(m) * cin_g, static_cast<long long>(cin_g) * kcol,
                           static_cast<long long>(m) * kcol, 1, false, false, nullptr, 0,
@@ -1171,6 +1201,79 @@ namespace lfs::core::nn {
         return out;
     }
 
+    namespace {
+        // Integer filter of one axis, as Pillow computes it: [first, count] per output pixel and `taps` coefficients.
+        struct PilAxisTable {
+            int in_size = 0;
+            int out_size = 0;
+            ResizeMode mode = ResizeMode::Cubic;
+            int taps = 0;
+            std::vector<int> bounds;
+            std::vector<int> coefficients;
+        };
+
+        PilAxisTable compute_pil_axis_table(int in_size, int out_size, ResizeMode mode) {
+            PilAxisTable table{.in_size = in_size, .out_size = out_size, .mode = mode};
+            const double scale = double(in_size) / out_size;
+            const double filter_scale = std::max(1.0, scale);
+            const double support = (mode == ResizeMode::Cubic ? 2 : 1) * filter_scale;
+            table.taps = 2 * int(std::ceil(support)) + 1;
+            table.bounds.assign(size_t(out_size) * 2, 0);
+            table.coefficients.assign(size_t(out_size) * table.taps, 0);
+            const auto filter = [mode](double x) {
+                x = std::abs(x);
+                if (mode == ResizeMode::Bilinear)
+                    return std::max(0.0, 1.0 - x);
+                if (x < 1)
+                    return ((1.5 * x - 2.5) * x) * x + 1;
+                if (x < 2)
+                    return (((x - 5) * x + 8) * x - 4) * -0.5;
+                return 0.0;
+            };
+            std::vector<double> weights;
+            weights.reserve(size_t(table.taps));
+            for (int pixel = 0; pixel < out_size; ++pixel) {
+                const double center = (pixel + 0.5) * scale;
+                const int first = std::max(0, int(center - support + 0.5));
+                const int end = std::min(in_size, int(center + support + 0.5));
+                const int count = end - first;
+                table.bounds[2 * pixel] = first;
+                table.bounds[2 * pixel + 1] = count;
+                weights.resize(size_t(count));
+                double total = 0;
+                for (int i = first; i < end; ++i) {
+                    weights[size_t(i - first)] = filter((i - center + 0.5) / filter_scale);
+                    total += weights[size_t(i - first)];
+                }
+                for (int i = first; i < end; ++i) {
+                    const double weight = weights[size_t(i - first)] / total;
+                    table.coefficients[size_t(pixel) * table.taps + i - first] =
+                        int(weight * double(1 << 22) + (weight < 0 ? -0.5 : 0.5));
+                }
+            }
+            return table;
+        }
+
+        // Video and image batches resize every frame by the same factors, so the most recent filters are kept.
+        std::shared_ptr<const PilAxisTable> pil_axis_table(int in_size, int out_size, ResizeMode mode) {
+            constexpr std::size_t kCapacity = 16;
+            static std::mutex mutex;
+            static std::vector<std::shared_ptr<const PilAxisTable>> cache;
+            const std::lock_guard lock(mutex);
+            const auto found = std::ranges::find_if(cache, [&](const auto& entry) {
+                return entry->in_size == in_size && entry->out_size == out_size && entry->mode == mode;
+            });
+            if (found != cache.end()) {
+                std::rotate(cache.begin(), found, found + 1);
+                return cache.front();
+            }
+            if (cache.size() == kCapacity)
+                cache.pop_back();
+            cache.insert(cache.begin(), std::make_shared<const PilAxisTable>(compute_pil_axis_table(in_size, out_size, mode)));
+            return cache.front();
+        }
+    } // namespace
+
     Tensor resize2d_pil(const Tensor& input, int out_h, int out_w, ResizeMode mode) {
         require_nn_tensor(input, "resize2d_pil", "input");
         LFS_ASSERT_MSG(mode == ResizeMode::Bilinear || mode == ResizeMode::Cubic, "PIL resampling requires bilinear or cubic filtering");
@@ -1185,46 +1288,14 @@ namespace lfs::core::nn {
             const int out_size = horizontal ? out_w : out_h;
             if (in_size == out_size)
                 continue;
-            const double scale = double(in_size) / out_size;
-            const double filter_scale = std::max(1.0, scale);
-            const double support = (mode == ResizeMode::Cubic ? 2 : 1) * filter_scale;
-            const int taps = 2 * int(std::ceil(support)) + 1;
-            std::vector<int> bounds(size_t(out_size) * 2), coefficients(size_t(out_size) * taps);
-            const auto filter = [mode](double x) {
-                x = std::abs(x);
-                if (mode == ResizeMode::Bilinear)
-                    return std::max(0.0, 1.0 - x);
-                if (x < 1)
-                    return ((1.5 * x - 2.5) * x) * x + 1;
-                if (x < 2)
-                    return (((x - 5) * x + 8) * x - 4) * -0.5;
-                return 0.0;
-            };
-            for (int pixel = 0; pixel < out_size; ++pixel) {
-                const double center = (pixel + 0.5) * scale;
-                const int first = std::max(0, int(center - support + 0.5));
-                const int end = std::min(in_size, int(center + support + 0.5));
-                bounds[2 * pixel] = first;
-                bounds[2 * pixel + 1] = end - first;
-                std::vector<double> weights(size_t(end - first));
-                double total = 0;
-                for (int i = first; i < end; ++i) {
-                    weights[size_t(i - first)] = filter((i - center + 0.5) / filter_scale);
-                    total += weights[size_t(i - first)];
-                }
-                for (int i = first; i < end; ++i) {
-                    const double weight = weights[size_t(i - first)] / total;
-                    coefficients[size_t(pixel) * taps + i - first] =
-                        int(weight * double(1 << 22) + (weight < 0 ? -0.5 : 0.5));
-                }
-            }
-            const auto b = Tensor::from_vector(bounds, {size_t(out_size), 2}, Device::CPU)
-                               .to(input.device(), current.stream());
-            const auto c = Tensor::from_vector(coefficients, {size_t(out_size), size_t(taps)}, Device::CPU)
-                               .to(input.device(), current.stream());
             const int height = horizontal ? in_h : out_h, width = horizontal ? out_w : in_w;
             auto output = empty_like_shape(current, {current.size(0), current.size(1), size_t(height), size_t(width)});
-            sample_image("resampleAxis", output, {.taps = uint32_t(taps), .in_h = uint32_t(in_h), .in_w = uint32_t(in_w), .out_h = uint32_t(height), .out_w = uint32_t(width), .horizontal = uint32_t(horizontal)}, current, b, nullptr, nullptr, &c);
+            const auto table = pil_axis_table(in_size, out_size, mode);
+            const auto bounds = Tensor::from_vector(table->bounds, {size_t(out_size), 2}, Device::CPU)
+                                    .to(input.device(), current.stream());
+            const auto coefficients = Tensor::from_vector(table->coefficients, {size_t(out_size), size_t(table->taps)}, Device::CPU)
+                                          .to(input.device(), current.stream());
+            sample_image("resampleAxis", output, {.taps = uint32_t(table->taps), .in_h = uint32_t(in_h), .in_w = uint32_t(in_w), .out_h = uint32_t(height), .out_w = uint32_t(width), .horizontal = uint32_t(horizontal)}, current, bounds, nullptr, nullptr, &coefficients);
             current = std::move(output);
         }
         return current;
@@ -1244,6 +1315,40 @@ namespace lfs::core::nn {
                                     int(input.size(0) * input.size(1)), int(input.size(2)), int(input.size(3)), radius,
                                     output.stream());
         return output;
+    }
+
+    Tensor offset_binary_disk(const Tensor& input, const int offset) {
+        require_nn_tensor(input, "offset_binary_disk", "input");
+        LFS_ASSERT_MSG(input.ndim() == 4 && input.dtype() == DataType::Float32,
+                       "Disk offset expects Float32 NCHW");
+        // The disk kernel squares its radius using int arithmetic.
+        constexpr int max_radius = 46'340;
+        LFS_ASSERT_MSG(offset >= -max_radius && offset <= max_radius, "Disk offset is out of range");
+        if (offset >= 0)
+            return offset == 0 ? input : dilate_binary_disk(input, offset);
+        return dilate_binary_disk((!input.gt(0)).to(DataType::Float32), -offset).eq(0).to(DataType::Float32);
+    }
+
+    Tensor bool_mask_to_u8(const Tensor& object, const Tensor& circle, const bool keep_subject) {
+        LFS_ASSERT_MSG(object.is_valid() && circle.is_valid(), "bool_mask_to_u8 requires valid tensors");
+        LFS_ASSERT_MSG(object.device() == Device::GPU && circle.device() == Device::GPU,
+                       "bool_mask_to_u8 requires GPU tensors");
+        LFS_ASSERT_MSG(object.dtype() == DataType::Bool && circle.dtype() == DataType::Bool,
+                       "bool_mask_to_u8 requires Bool tensors");
+        LFS_ASSERT_MSG(object.shape() == circle.shape(), "bool_mask_to_u8 shape mismatch");
+        const Tensor obj_c = object.contiguous();
+        const Tensor cir_c = circle.contiguous();
+        if (runs_portable(obj_c)) {
+            const Tensor object_kept = keep_subject ? obj_c : obj_c.logical_not();
+            return object_kept.logical_and(cir_c).to(DataType::Float32).mul(255.0f).to(DataType::UInt8);
+        }
+        auto out = Tensor::empty(obj_c.shape(), Device::GPU, DataType::UInt8);
+        pin_operands({&obj_c, &cir_c});
+        const cudaStream_t stream = prepare_inputs_for_stream({&obj_c, &cir_c}, out.stream());
+        out.set_stream(stream);
+        kernels::bool_mask_to_u8(obj_c.ptr<bool>(), cir_c.ptr<bool>(), out.ptr<std::uint8_t>(),
+                                 obj_c.numel(), keep_subject, stream);
+        return out;
     }
 
     namespace {
@@ -1447,10 +1552,31 @@ namespace lfs::core::nn {
 
     Tensor layer_norm_2d(const Tensor& input, const Tensor& weight, const Tensor& bias, float eps) {
         require_nn_tensor(input, "layer_norm_2d", "input");
+        require_nn_tensor(weight, "layer_norm_2d", "weight");
+        require_nn_tensor(bias, "layer_norm_2d", "bias");
+        require_same_dtype_device(input, weight, "layer_norm_2d", "input", "weight");
+        require_same_dtype_device(input, bias, "layer_norm_2d", "input", "bias");
         LFS_ASSERT_MSG(input.ndim() == 4, "layer_norm_2d expects NCHW");
-        auto nhwc = input.permute({0, 2, 3, 1}).contiguous();
-        auto y = layer_norm(nhwc, weight, bias, eps);
-        return y.permute({0, 3, 1, 2}).contiguous();
+        const int n = static_cast<int>(input.shape()[0]);
+        const int c = static_cast<int>(input.shape()[1]);
+        const int h = static_cast<int>(input.shape()[2]);
+        const int w = static_cast<int>(input.shape()[3]);
+        LFS_ASSERT_MSG(weight.numel() == static_cast<std::size_t>(c) &&
+                           bias.numel() == static_cast<std::size_t>(c),
+                       "layer_norm_2d affine tensors must match C");
+        const Tensor in_c = input.contiguous();
+        const Tensor w_c = weight.contiguous();
+        const Tensor b_c = bias.contiguous();
+        if (runs_portable(in_c)) {
+            return layer_norm(in_c.permute({0, 2, 3, 1}).contiguous(), w_c, b_c, eps).permute({0, 3, 1, 2}).contiguous();
+        }
+        auto out = empty_like_shape(in_c, in_c.shape());
+        pin_operands({&in_c, &w_c, &b_c});
+        const cudaStream_t stream = prepare_inputs_for_stream({&in_c, &w_c, &b_c}, out.stream());
+        out.set_stream(stream);
+        kernels::layer_norm_2d(raw(in_c), raw(w_c), raw(b_c), raw_mut(out), n, c, h, w, eps,
+                               in_c.dtype(), stream);
+        return out;
     }
 
     Tensor fourier_pe(const Tensor& coords, const Tensor& gaussian) {
@@ -1777,6 +1903,148 @@ namespace lfs::core::nn {
         return out;
     }
 
+    Tensor depth_to_normal(const Tensor& depth, const Tensor* mask, float fx, float fy, float cx,
+                           float cy, float edge_rel_thresh) {
+        LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::GPU &&
+                           depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
+                           depth.shape()[0] == 1,
+                       "depth_to_normal expects [1, H, W] float32 GPU depth");
+        LFS_ASSERT_MSG(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f &&
+                           std::isfinite(cx) && std::isfinite(cy),
+                       "depth_to_normal requires finite positive intrinsics");
+        const Tensor d_c = depth.contiguous();
+        const int h = static_cast<int>(d_c.shape()[1]);
+        const int w = static_cast<int>(d_c.shape()[2]);
+        Tensor m_s;
+        const Tensor* m_c = nullptr;
+        if (mask != nullptr && mask->is_valid()) {
+            LFS_ASSERT_MSG(mask->device() == Device::GPU && mask->dtype() == DataType::Float32 &&
+                               mask->ndim() == 3 && mask->shape()[0] == 1 &&
+                               mask->shape()[1] == static_cast<std::size_t>(h) &&
+                               mask->shape()[2] == static_cast<std::size_t>(w),
+                           "depth_to_normal mask must match [1, H, W] float32 GPU depth");
+            m_s = mask->contiguous();
+            m_c = &m_s;
+        }
+        auto out = empty_like_shape(
+            d_c, TensorShape{std::vector<std::size_t>{1, static_cast<std::size_t>(h),
+                                                      static_cast<std::size_t>(w), 3}});
+        if (runs_portable(d_c)) {
+            const Tensor depth_host = d_c.cpu();
+            const Tensor mask_host = m_c ? m_c->cpu() : Tensor();
+            const dense_map::DepthView view{.depth = depth_host.ptr<float>(), .mask = m_c ? mask_host.ptr<float>() : nullptr, .height = h, .width = w, .inv_fx = 1.0f / fx, .inv_fy = 1.0f / fy, .cx = cx, .cy = cy};
+            Tensor normals = Tensor::empty(out.shape(), Device::CPU, DataType::Float32);
+            float* const target = normals.ptr<float>();
+            for_each_row(h, [&](const int y) {
+                for (int x = 0; x < w; ++x) {
+                    const auto n = dense_map::normal_at(view, x, y, edge_rel_thresh);
+                    float* const pixel = target + (static_cast<std::size_t>(y) * w + x) * 3;
+                    pixel[0] = n.x;
+                    pixel[1] = n.y;
+                    pixel[2] = n.z;
+                }
+            });
+            return out.copy_from(normals);
+        }
+        pin_operands({&d_c, m_c});
+        const cudaStream_t stream =
+            m_c ? prepare_inputs_for_stream({&d_c, m_c}, out.stream())
+                : prepare_inputs_for_stream({&d_c}, out.stream());
+        out.set_stream(stream);
+        kernels::depth_to_normal(d_c.ptr<float>(), m_c ? m_c->ptr<float>() : nullptr,
+                                 out.ptr<float>(), h, w, fx, fy, cx, cy, edge_rel_thresh, stream);
+        return out;
+    }
+
+    Tensor suppress_depth_edges(const Tensor& depth, const Tensor& mask, float rel_lo,
+                                float rel_hi) {
+        LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::GPU &&
+                           depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
+                           depth.shape()[0] == 1,
+                       "suppress_depth_edges expects [1, H, W] float32 GPU depth");
+        LFS_ASSERT_MSG(mask.is_valid() && mask.device() == Device::GPU &&
+                           mask.dtype() == DataType::Float32 && mask.shape() == depth.shape(),
+                       "suppress_depth_edges mask must match [1, H, W] float32 GPU depth");
+        const Tensor d_c = depth.contiguous();
+        const Tensor m_c = mask.contiguous();
+        const int h = static_cast<int>(d_c.shape()[1]);
+        const int w = static_cast<int>(d_c.shape()[2]);
+        auto out = empty_like_shape(d_c, d_c.shape());
+        if (runs_portable(d_c)) {
+            const Tensor depth_host = d_c.cpu(), mask_host = m_c.cpu();
+            const float* const depths = depth_host.ptr<float>();
+            const float* const masks = mask_host.ptr<float>();
+            Tensor suppressed = Tensor::empty(out.shape(), Device::CPU, DataType::Float32);
+            float* const target = suppressed.ptr<float>();
+            for_each_row(h, [&](const int y) {
+                for (int x = 0; x < w; ++x)
+                    target[static_cast<std::size_t>(y) * w + x] =
+                        dense_map::suppressed_mask_at(depths, masks, h, w, x, y, rel_lo, rel_hi);
+            });
+            return out.copy_from(suppressed);
+        }
+        pin_operands({&d_c, &m_c});
+        const cudaStream_t stream = prepare_inputs_for_stream({&d_c, &m_c}, out.stream());
+        out.set_stream(stream);
+        kernels::suppress_depth_edges(d_c.ptr<float>(), m_c.ptr<float>(), out.ptr<float>(), h, w,
+                                      rel_lo, rel_hi, stream);
+        return out;
+    }
+
+    std::pair<Tensor, Tensor> convex_upsample_expmap(const Tensor& tangent_low,
+                                                     const Tensor& weight_logits, int up_factor) {
+        LFS_ASSERT_MSG(tangent_low.is_valid() && tangent_low.device() == Device::GPU &&
+                           tangent_low.dtype() == DataType::Float32 && tangent_low.ndim() == 4 &&
+                           tangent_low.shape()[0] == 1 && tangent_low.shape()[1] == 2,
+                       "convex_upsample_expmap expects [1, 2, lh, lw] float32 GPU tangent");
+        LFS_ASSERT_MSG(up_factor > 0, "convex_upsample_expmap up_factor must be positive");
+        const int lh = static_cast<int>(tangent_low.shape()[2]);
+        const int lw = static_cast<int>(tangent_low.shape()[3]);
+        const std::size_t expected_ch = static_cast<std::size_t>(9 * up_factor * up_factor);
+        LFS_ASSERT_MSG(weight_logits.is_valid() && weight_logits.device() == Device::GPU &&
+                           weight_logits.dtype() == DataType::Float32 &&
+                           weight_logits.ndim() == 4 && weight_logits.shape()[0] == 1 &&
+                           weight_logits.shape()[1] == expected_ch &&
+                           weight_logits.shape()[2] == static_cast<std::size_t>(lh) &&
+                           weight_logits.shape()[3] == static_cast<std::size_t>(lw),
+                       "convex_upsample_expmap weight_logits shape mismatch");
+        const Tensor t_c = tangent_low.contiguous();
+        const Tensor w_c = weight_logits.contiguous();
+        const std::size_t oh = static_cast<std::size_t>(lh * up_factor);
+        const std::size_t ow = static_cast<std::size_t>(lw * up_factor);
+        auto rays = empty_like_shape(t_c, TensorShape{std::vector<std::size_t>{1, oh, ow, 3}});
+        auto tangent = empty_like_shape(t_c, TensorShape{std::vector<std::size_t>{1, oh, ow, 2}});
+        if (runs_portable(t_c)) {
+            const Tensor tangent_host = t_c.cpu(), logits_host = w_c.cpu();
+            const float* const low = tangent_host.ptr<float>();
+            const float* const logits = logits_host.ptr<float>();
+            Tensor ray_host = Tensor::empty(rays.shape(), Device::CPU, DataType::Float32);
+            Tensor upsampled_host = Tensor::empty(tangent.shape(), Device::CPU, DataType::Float32);
+            float* const ray_target = ray_host.ptr<float>();
+            float* const tangent_target = upsampled_host.ptr<float>();
+            for_each_row(static_cast<int>(oh), [&](const int y) {
+                for (std::size_t x = 0; x < ow; ++x) {
+                    const auto pixel = dense_map::convex_upsample_at(low, logits, lh, lw, up_factor, static_cast<int>(x), y);
+                    const std::size_t index = static_cast<std::size_t>(y) * ow + x;
+                    std::ranges::copy(pixel.tangent, tangent_target + index * 2);
+                    ray_target[index * 3 + 0] = pixel.ray.x;
+                    ray_target[index * 3 + 1] = pixel.ray.y;
+                    ray_target[index * 3 + 2] = pixel.ray.z;
+                }
+            });
+            rays.copy_from(ray_host);
+            tangent.copy_from(upsampled_host);
+            return {std::move(rays), std::move(tangent)};
+        }
+        pin_operands({&t_c, &w_c});
+        const cudaStream_t stream = prepare_inputs_for_stream({&t_c, &w_c}, rays.stream());
+        rays.set_stream(stream);
+        tangent.set_stream(stream);
+        kernels::convex_upsample_expmap(t_c.ptr<float>(), w_c.ptr<float>(), rays.ptr<float>(),
+                                        tangent.ptr<float>(), lh, lw, up_factor, stream);
+        return {std::move(rays), std::move(tangent)};
+    }
+
 } // namespace lfs::core::nn
 
 #if !LFS_HAS_CUDA
@@ -1807,7 +2075,7 @@ namespace lfs::core::nn::kernels {
                             long long, bool, DataType, cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(attention, const void*, const void*, const void*, const void*, void*,
                             int, int, int, int, int, float, long long, long long, long long,
-                            long long, bool, DataType, cudaStream_t)
+                            long long, bool, DataType, cudaStream_t, bool)
     void im2col(const void*, void*, int, int, int, int, int, int, int, int,
                 int, int, int, int, int, int, int, int, int, DataType, cudaStream_t) {
         unavailable();
@@ -1850,8 +2118,16 @@ namespace lfs::core::nn::kernels {
                             cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(uv_grid, void*, int, int, float, float, float, float, DataType,
                             cudaStream_t)
-    LFS_CUDA_NN_UNAVAILABLE(resample_pil_axis, const float*, float*, const int*, const int*, int, int, int,
-                            int, int, int, bool, cudaStream_t)
+    LFS_CUDA_NN_UNAVAILABLE(layer_norm_2d, const void*, const void*, const void*, void*, int, int, int, int,
+                            float, DataType, cudaStream_t)
+    LFS_CUDA_NN_UNAVAILABLE(bool_mask_to_u8, const bool*, const bool*, std::uint8_t*, std::size_t, bool,
+                            cudaStream_t)
+    LFS_CUDA_NN_UNAVAILABLE(depth_to_normal, const float*, const float*, float*, int, int, float, float, float,
+                            float, float, cudaStream_t)
+    LFS_CUDA_NN_UNAVAILABLE(suppress_depth_edges, const float*, const float*, float*, int, int, float, float,
+                            cudaStream_t)
+    LFS_CUDA_NN_UNAVAILABLE(convex_upsample_expmap, const float*, const float*, float*, float*, int, int, int,
+                            cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(round_bfloat16, const float*, float*, size_t, cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(dilate_binary_disk, const float*, float*, float*, int, int, int, int,
                             cudaStream_t)
@@ -1861,9 +2137,10 @@ namespace lfs::core::nn::kernels {
                             cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(rotary_embedding_2d, const void*, void*, int, int, int, int, int, int,
                             DataType, cudaStream_t)
-    LFS_CUDA_NN_UNAVAILABLE(depthwise_conv2d, const float*, const float*, const float*, float*, int,
-                            int, int, int, int, int, int, int, int, int, int, int, int, int, int,
-                            cudaStream_t)
+    void depthwise_conv2d(const void*, const void*, const void*, void*, int, int, int, int, int, int, int, int,
+                          int, int, int, int, int, int, int, DataType, cudaStream_t) {
+        unavailable();
+    }
     LFS_CUDA_NN_UNAVAILABLE(resize_bilinear_antialiased_axis, const void*, void*, int, int, int, int,
                             int, bool, DataType, cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(residual_scale, const void*, const void*, const void*, void*, int, int,

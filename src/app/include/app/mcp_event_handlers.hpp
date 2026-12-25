@@ -8,6 +8,7 @@
 #include "core/events.hpp"
 #include "core/nodes/events.hpp"
 #include "core/path_utils.hpp"
+#include "core/training_progress_json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -130,6 +131,12 @@ namespace lfs::app {
             return "rad";
         case core::ExportFormat::COLMAP:
             return "colmap";
+        case core::ExportFormat::TRIGSBIN:
+            return "trigsbin";
+        case core::ExportFormat::SCHEMATIC:
+            return "schematic";
+        case core::ExportFormat::ASOG:
+            return "asog";
         case core::ExportFormat::GALLERY_SCENE:
         case core::ExportFormat::GALLERY_SOG:
         case core::ExportFormat::GALLERY_SSOG:
@@ -217,12 +224,7 @@ namespace lfs::app {
             return nlohmann::json{{"total_iterations", event.total_iterations}};
         });
         register_handler.template operator()<core::events::state::TrainingProgress>("training.progress", [](const auto& event) {
-            return nlohmann::json{
-                {"iteration", event.iteration},
-                {"loss", event.loss},
-                {"num_gaussians", static_cast<int64_t>(event.num_gaussians)},
-                {"is_refining", event.is_refining},
-            };
+            return nlohmann::json(event);
         });
         register_handler.template operator()<core::events::state::TrainingPaused>("training.paused", [](const auto& event) {
             return nlohmann::json{{"iteration", event.iteration}};

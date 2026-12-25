@@ -18,6 +18,26 @@ namespace lfs::vis {
     inline RenderSettingsProxy to_proxy(const RenderSettings& s) {
         RenderSettingsProxy p;
         p.focal_length_mm = s.focal_length_mm;
+        p.haze_enabled = s.haze_enabled;
+        p.haze_mode = s.haze_mode;
+        p.haze_strength = s.haze_strength;
+        p.haze_visibility = s.haze_visibility;
+        p.haze_start = s.haze_start;
+        p.haze_variation = s.haze_variation;
+        p.haze_scale = s.haze_scale;
+        p.haze_turbulence = s.haze_turbulence;
+        p.haze_direction = s.haze_direction;
+        p.haze_speed = s.haze_speed;
+        p.haze_color = detail::to_array(s.haze_color);
+        p.chromatic_aberration_enabled = s.chromatic_aberration_enabled;
+        p.chromatic_shift = s.chromatic_shift;
+        p.chromatic_edge_bias = s.chromatic_edge_bias;
+        p.chromatic_reverse = s.chromatic_reverse;
+        p.depth_of_field = s.depth_of_field;
+        p.focus_distance = s.focus_distance;
+        p.aperture_fstop = s.aperture_fstop;
+        p.lens_scene_units_per_meter = s.lens_scene_units_per_meter;
+        p.show_focus_point = s.show_focus_point;
         p.scaling_modifier = s.scaling_modifier;
         p.antialiasing = s.antialiasing;
         p.mip_filter = s.mip_filter;
@@ -37,6 +57,7 @@ namespace lfs::vis {
         p.selection_outline_threshold = s.selection_outline_threshold;
         p.selection_outline_holes = s.selection_outline_holes;
         p.selection_outline_color = detail::to_array(s.selection_outline_color);
+        p.isolate_selected_gaussians = s.isolate_selected_gaussians;
         p.desaturate_unselected = s.desaturate_unselected;
         p.desaturate_cropping = s.desaturate_cropping;
         p.crop_filter_for_selection = s.crop_filter_for_selection;
@@ -126,6 +147,26 @@ namespace lfs::vis {
 
     inline void apply_proxy(RenderSettings& s, const RenderSettingsProxy& p) {
         s.focal_length_mm = p.focal_length_mm;
+        s.haze_enabled = p.haze_enabled;
+        s.haze_mode = p.haze_mode;
+        s.haze_strength = p.haze_strength;
+        s.haze_visibility = p.haze_visibility;
+        s.haze_start = p.haze_start;
+        s.haze_variation = p.haze_variation;
+        s.haze_scale = p.haze_scale;
+        s.haze_turbulence = p.haze_turbulence;
+        s.haze_direction = p.haze_direction;
+        s.haze_speed = p.haze_speed;
+        s.haze_color = detail::to_vec3(p.haze_color);
+        s.chromatic_aberration_enabled = p.chromatic_aberration_enabled;
+        s.chromatic_shift = p.chromatic_shift;
+        s.chromatic_edge_bias = p.chromatic_edge_bias;
+        s.chromatic_reverse = p.chromatic_reverse;
+        s.depth_of_field = p.depth_of_field;
+        s.focus_distance = p.focus_distance;
+        s.aperture_fstop = p.aperture_fstop;
+        s.lens_scene_units_per_meter = p.lens_scene_units_per_meter;
+        s.show_focus_point = p.show_focus_point;
         s.scaling_modifier = p.scaling_modifier;
         s.antialiasing = p.antialiasing;
         s.mip_filter = p.mip_filter;
@@ -145,6 +186,7 @@ namespace lfs::vis {
         s.selection_outline_threshold = p.selection_outline_threshold;
         s.selection_outline_holes = p.selection_outline_holes;
         s.selection_outline_color = detail::to_vec3(p.selection_outline_color);
+        s.isolate_selected_gaussians = p.isolate_selected_gaussians;
         s.desaturate_unselected = p.desaturate_unselected;
         s.desaturate_cropping = p.desaturate_cropping;
         s.crop_filter_for_selection = p.crop_filter_for_selection;

@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 
 namespace lfs::core {
     class Tensor;
@@ -79,7 +80,33 @@ namespace lfs::vis {
     LFS_VIS_API void apply_set_ortho_scale(std::optional<float> scale);
 
     struct RenderSettingsProxy {
+        static constexpr char ISOLATION_PROPERTY[] = "isolate_selected_gaussians";
+
+        [[nodiscard]] static constexpr bool isViewportOnly(std::string_view property) {
+            return property == ISOLATION_PROPERTY;
+        }
+
         float focal_length_mm = 35.0f;
+        bool haze_enabled = false;
+        int haze_mode = 0;
+        float haze_strength = 100.0f;
+        float haze_visibility = 20.0f;
+        float haze_start = 0.0f;
+        float haze_variation = 30.0f;
+        float haze_scale = 100.0f;
+        float haze_turbulence = 45.0f;
+        float haze_direction = 0.0f;
+        float haze_speed = 0.0f;
+        std::array<float, 3> haze_color{default_haze_color.r, default_haze_color.g, default_haze_color.b};
+        bool chromatic_aberration_enabled = false;
+        float chromatic_shift = default_chromatic_shift;
+        float chromatic_edge_bias = default_chromatic_edge_bias;
+        bool chromatic_reverse = false;
+        bool depth_of_field = false;
+        float focus_distance = 5.0f;
+        float aperture_fstop = 4.0f;
+        float lens_scene_units_per_meter = 1.0f;
+        bool show_focus_point = true;
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;
@@ -99,6 +126,7 @@ namespace lfs::vis {
         float selection_outline_threshold = 0.5f;
         bool selection_outline_holes = true;
         std::array<float, 3> selection_outline_color{0.0f, 0.604f, 0.733f};
+        bool isolate_selected_gaussians = false; // Viewport preview only.
         bool desaturate_unselected = false;
         bool desaturate_cropping = false;
         bool crop_filter_for_selection = false;
@@ -168,6 +196,7 @@ namespace lfs::vis {
         int mesh_shadow_resolution = 2048;
 
         bool depth_filter_enabled = false;
+        // Same defaults as RenderSettings: this exact box means that no depth range was ever set.
         std::array<float, 3> depth_filter_min{-50.0f, -10000.0f, 0.0f};
         std::array<float, 3> depth_filter_max{50.0f, 10000.0f, 100.0f};
         std::array<float, 4> depth_filter_rotation{1.0f, 0.0f, 0.0f, 0.0f};

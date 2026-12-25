@@ -74,6 +74,15 @@ class SplatData:
         """Scene scale factor"""
 
     @property
+    def antialiased(self) -> bool:
+        """
+        Whether the splats were trained for mip-filtered anti-aliased rendering
+        """
+
+    @antialiased.setter
+    def antialiased(self, arg: bool, /) -> None: ...
+
+    @property
     def num_points(self) -> int:
         """Number of Gaussians"""
 
@@ -117,6 +126,14 @@ class SplatData:
         """
         Copy selected SH-rest rows and bands to owned canonical Float32 CPU storage. Rows must be a rank-1 CPU Int32 or Int64 tensor; call at a model read boundary.
         """
+
+    @property
+    def has_temporal_frame_rate(self) -> bool:
+        """Whether the temporal asset already defines a frame rate"""
+
+    @property
+    def is_temporal(self) -> bool:
+        """Whether this splat uses per-Gaussian temporal motion"""
 
 class ExternalPreviewUpdate:
     @property
@@ -261,6 +278,10 @@ class SelectionGroup:
 
 class CropBox:
     @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
+    @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
 
@@ -281,6 +302,10 @@ class CropBox:
         """List available attributes"""
 
 class Ellipsoid:
+    @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
     @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
@@ -317,6 +342,10 @@ class PointCloudUpdateTicket:
         """
 
 class CropPolygon:
+    @property
+    def role(self) -> str:
+        """Stable crop role: primary or secondary"""
+
     @property
     def __property_group__(self) -> str:
         """Property group name for introspection"""
@@ -440,6 +469,10 @@ class SceneNode:
     @property
     def parent_id(self) -> int:
         """Parent node identifier (-1 for root)"""
+
+    @property
+    def crop_role(self) -> str | None:
+        """Point-cloud crop role: roi or crop, or None"""
 
     @property
     def children(self) -> list[int]:
@@ -625,6 +658,14 @@ class Scene:
     def render_generation(self) -> int:
         """Scene content revision, excluding Gaussian selection changes"""
 
+    @property
+    def camera_list_generation(self) -> int:
+        """Camera node list revision"""
+
+    @property
+    def camera_training_generation(self) -> int:
+        """Camera training selection revision"""
+
     def add_group(self, name: str, parent: int = -1) -> int:
         """Add an empty group node, returns node ID"""
 
@@ -806,6 +847,10 @@ class Scene:
     def selection_mask(self) -> lichtfeld.Tensor | None:
         """Current selection mask tensor [N] uint8 (None if no selection)"""
 
+    @property
+    def visible_selection_mask(self) -> lichtfeld.Tensor | None:
+        """Selection mask in combined_model() row order (None if unavailable)"""
+
     def set_selection(self, indices: Sequence[int]) -> None:
         """Set selection from index tensor"""
 
@@ -867,21 +912,37 @@ class Scene:
     def set_camera_training_enabled(self, name: str, enabled: bool) -> None:
         """Enable or disable a camera for training by name"""
 
+    def set_camera_training_flags(self, flags: Sequence[tuple[str, bool]]) -> None:
+        """Enable or disable multiple cameras for training in a single batch"""
+
     @property
     def active_camera_count(self) -> int:
         """Number of cameras enabled for training"""
+
+    def active_training_view_count(self, undistort: bool = False) -> int:
+        """
+        Effective number of training views after optional undistort pinhole expansion
+        """
 
     def get_active_cameras(self) -> list[SceneNode]:
         """Get camera nodes enabled for training"""
 
     def has_active_distorted_cameras(self) -> bool:
         """
-        Check if any active camera enabled for training has distortion or non-pinhole model
+        Check if any active camera enabled for training needs Undistort or GUT because FastGS cannot render its lens as it is
         """
 
     def can_undistort_active_cameras(self) -> bool:
         """
-        Check if all active cameras needing distortion handling can be undistorted
+        Check if all active cameras needing Undistort or GUT can be undistorted
+        """
+
+    def can_use_gut_active_cameras(self) -> bool:
+        """Check whether GUT supports every active camera and its calibration"""
+
+    def has_active_native_non_pinhole_cameras(self) -> bool:
+        """
+        Check if FastGS renders any active camera through its fisheye or distorted pinhole lens
         """
 
     def has_training_data(self) -> bool:
@@ -913,6 +974,9 @@ class Scene:
 
     def apply_deleted(self) -> int:
         """Permanently remove soft-deleted Gaussians from all nodes"""
+
+    def refresh_sidecars(self) -> int:
+        """Rescan dataset mask folders and return the number bound"""
 
     def invalidate_cache(self) -> None:
         """Invalidate the combined model cache"""

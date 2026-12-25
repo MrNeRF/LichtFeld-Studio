@@ -51,12 +51,39 @@ namespace lfs::io::project {
 
     namespace {
 
-        void set_camera_mask_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
-            if (auto nodes = scene.nodes(); nodes && std::ranges::any_of(*nodes, [](const auto& node) {
-                                                return node.camera && node.camera->mask_asset_uuid;
-                                            })) {
-                commit.extra_reader_capabilities.set(CAMERA_MASK_ASSETS_V1);
-                commit.extra_writer_capabilities.set(CAMERA_MASK_ASSETS_V1);
+        template <typename Splats>
+        void set_temporal_splat_capability(const Splats& splats, CommitOptions& commit) {
+            const auto require = [&](CapabilityBit bit) {
+                commit.extra_reader_capabilities.set(bit);
+                commit.extra_writer_capabilities.set(bit);
+            };
+            for (const auto& entry : splats) {
+                if (const auto header = entry.second.temporal_header()) {
+                    require(TEMPORAL_SPLATS_V1);
+                    if (header->timeline_bytes)
+                        require(TEMPORAL_PLAYBACK_TIMELINE_V1);
+                    if (header->axial_quartic)
+                        require(TEMPORAL_AXIAL_QUARTIC_V1);
+                    if (header->fractional_boundaries)
+                        require(TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1);
+                }
+            }
+        }
+
+        void set_camera_capabilities(const SceneGraphChapter& scene, CommitOptions& commit) {
+            if (auto nodes = scene.nodes()) {
+                for (const auto& node : *nodes) {
+                    if (!node.camera)
+                        continue;
+                    if (node.camera->mask_asset_uuid) {
+                        commit.extra_reader_capabilities.set(CAMERA_MASK_ASSETS_V1);
+                        commit.extra_writer_capabilities.set(CAMERA_MASK_ASSETS_V1);
+                    }
+                    if (node.camera->capture_seconds) {
+                        commit.extra_reader_capabilities.set(TEMPORAL_CAPTURE_V1);
+                        commit.extra_writer_capabilities.set(TEMPORAL_CAPTURE_V1);
+                    }
+                }
             }
         }
 
@@ -443,6 +470,45 @@ namespace lfs::io::project {
             std::vector<std::byte> bytes;
             ChunkWriteOptions options;
         };
+
+        struct NormalizedPersistedView {
+            ChunkKey key;
+            std::vector<std::byte> bytes;
+            ChunkWriteOptions options;
+            ViewSessionChapter chapter;
+        };
+
+        lfs::Result<std::optional<NormalizedPersistedView>>
+        prepare_persisted_legacy_view_normalization(const ProjectReader& source_reader,
+                                                    const lfs::core::Uuid& project_uuid) {
+            const ChunkKey view_key{FOURCC_VIEW, project_uuid};
+            const ChunkInfo* view_row = source_reader.find(FOURCC_VIEW, project_uuid);
+            if (!view_row || !view_row->is_live() || view_row->chunk_version != 1) {
+                return std::optional<NormalizedPersistedView>{};
+            }
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                source_reader, *view_row, source_reader.path(), "project.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (!*normalized) {
+                return std::optional<NormalizedPersistedView>{};
+            }
+            auto chapter = ViewSessionChapter::from_bytes(**normalized);
+            if (!chapter) {
+                return std::move(chapter).error();
+            }
+            return std::optional<NormalizedPersistedView>(NormalizedPersistedView{
+                .key = view_key,
+                .bytes = std::move(**normalized),
+                .options = ChunkWriteOptions{
+                    .chunk_version = view_row->chunk_version,
+                    .compression = view_row->compression,
+                    .block_crcs = view_row->block_crc_table.has_value(),
+                },
+                .chapter = std::move(*chapter),
+            });
+        }
 
         lfs::Result<std::uint64_t>
         preflight_bytes(const std::map<ChunkKey, EncodedChunk, ChunkKeyLess>& chunks) {
@@ -1450,6 +1516,7 @@ namespace lfs::io::project {
             }
 
             bool missing_ply_owner = false;
+            std::unordered_map<lfs::core::Uuid, lfs::core::Uuid> sequence_frame_owners;
             if (const auto clips =
                     sequencer.dom().get_json("ply_sequences");
                 clips && clips->is_array()) {
@@ -1469,6 +1536,23 @@ namespace lfs::io::project {
                     }
                     if (!nodes_by_uuid.contains(*uuid)) {
                         missing_ply_owner = true;
+                        continue;
+                    }
+                    if (const auto frames = clip.find("frames"); frames != clip.end() && frames->is_array()) {
+                        for (const auto& frame : *frames) {
+                            if (!frame.is_object())
+                                continue;
+                            const auto id = frame.find("node_uuid");
+                            if (id == frame.end() || !id->is_string())
+                                continue;
+                            const auto frame_uuid = lfs::core::Uuid::from_string(id->get<std::string>());
+                            const auto locator = frame.value("locator", std::string{});
+                            if (!frame_uuid || frame_uuid->is_nil() || !isPortablePlySequenceLocator(locator))
+                                continue;
+                            if (!sequence_frame_owners.emplace(*frame_uuid, *uuid).second)
+                                return fail<void>(lfs::ErrorCode::DataLoss, "A PLY frame belongs to more than one sequence entry.",
+                                                  frame_uuid->to_string(), "SEQR.ply_sequences.frames");
+                        }
                     }
                 }
             }
@@ -1654,6 +1738,16 @@ namespace lfs::io::project {
                     continue;
                 }
 
+                if (binding.fourcc == "SEQR") {
+                    const auto frame = sequence_frame_owners.find(node.uuid);
+                    if (node.type != "splat" || node.payload_diverged || binding.source_kind != "ply_sequence_frame" ||
+                        binding.reference_uuid || frame == sequence_frame_owners.end() ||
+                        node.parent_uuid != frame->second || binding.instance_uuid != frame->second) {
+                        return fail<void>(lfs::ErrorCode::DataLoss, "A streamed PLY frame has no matching sequence.",
+                                          node.uuid.to_string(), "SCNG.nodes.payload");
+                    }
+                    continue;
+                }
                 if (node.type == "splat" && binding.fourcc == "DSRC" &&
                     (binding.source_kind == "ply" || binding.source_kind == "sog" ||
                      binding.source_kind == "ssog" || binding.source_kind == "spz") &&
@@ -2277,7 +2371,8 @@ namespace lfs::io::project {
                           const ProjectDocumentOpenOptions& options) {
         const auto open_started =
             std::chrono::steady_clock::now();
-        auto normalized = options.retained_source ? lfs::Result<std::filesystem::path>(options.retained_source->path()) : normalized_absolute_path(path);
+        auto normalized = normalized_absolute_path(
+            options.retained_source ? options.retained_source->path() : path);
         if (!normalized) {
             return std::move(normalized).error();
         }
@@ -2484,6 +2579,15 @@ namespace lfs::io::project {
                     return std::move(chapter).error();
                 }
                 impl->scene_graph = std::move(*chapter);
+                if (auto nodes = impl->scene_graph.nodes(); nodes &&
+                                                            std::ranges::any_of(*nodes, [](const auto& node) {
+                                                                return node.camera && node.camera->capture_seconds.has_value();
+                                                            }) &&
+                                                            (!shared_reader->commit().required_reader_capabilities.contains(TEMPORAL_CAPTURE_V1) || !shared_reader->commit().required_writer_capabilities.contains(TEMPORAL_CAPTURE_V1))) {
+                    return fail<ProjectDocument>(
+                        lfs::ErrorCode::DataLoss, "A temporal capture capability is missing.",
+                        "SCNG camera capture_seconds requires TEMPORAL_CAPTURE_V1", "SCNG");
+                }
                 if (has_unknown_json_root(
                         FOURCC_SCNG, impl->scene_graph.dom()) &&
                     !shared_reader->commit()
@@ -2664,7 +2768,7 @@ namespace lfs::io::project {
                 have_metrics = true;
             } else if (row.key.fourcc == FOURCC_SPLT) {
                 const auto content_hash = xxh3_128(*bytes);
-                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes));
+                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes), &shared_reader->commit());
                 if (!payload) {
                     return std::move(payload).error();
                 }
@@ -2776,6 +2880,22 @@ namespace lfs::io::project {
     const std::optional<std::filesystem::path>&
     ProjectDocument::source_path() const noexcept {
         return impl_->source_path;
+    }
+
+    bool ProjectDocument::supports_dataset_embedding(const ProjectReader& reader) noexcept {
+        return !reader.commit().required_reader_capabilities.contains(TEMPORAL_CAPTURE_V1);
+    }
+
+    bool ProjectDocument::supports_dataset_embedding(const bool live_temporal_capture) const noexcept {
+        return !live_temporal_capture &&
+               (!impl_->source_reader || supports_dataset_embedding(*impl_->source_reader));
+    }
+
+    lfs::Status ProjectDocument::validate_dataset_embedding(const bool live_temporal_capture) const {
+        if (!supports_dataset_embedding(live_temporal_capture))
+            return fail<void>(lfs::ErrorCode::Unsupported, "Temporal capture datasets must remain external.",
+                              "Embedding this capture manifest and its per-frame sources is unsupported.", "project.dataset_embed", "project.temporal_capture_external");
+        return {};
     }
 
     const ProjectReader* ProjectDocument::source_reader() const noexcept {
@@ -2947,6 +3067,26 @@ namespace lfs::io::project {
 
     const SceneGraphChapter& ProjectDocument::scene_graph() const noexcept {
         return impl_->scene_graph;
+    }
+
+    lfs::Result<lfs::core::TemporalSplatTimeRange> ProjectDocument::checkpoint_capture_range(
+        const std::optional<lfs::core::TemporalSplatTimeRange> recorded) const {
+        if (recorded)
+            return *recorded;
+        auto nodes = scene_graph().nodes();
+        if (!nodes)
+            return std::move(nodes).error();
+        lfs::core::TemporalSplatTimeRange range{std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::infinity()};
+        for (const auto& node : *nodes) {
+            if (node.camera && node.camera->capture_seconds) {
+                range.first_seconds = std::min(range.first_seconds, *node.camera->capture_seconds);
+                range.last_seconds = std::max(range.last_seconds, *node.camera->capture_seconds);
+            }
+        }
+        if (!range.valid())
+            return fail<lfs::core::TemporalSplatTimeRange>(lfs::ErrorCode::DataLoss, "Missing temporal capture range.",
+                                                           "Expected two distinct camera times", "CKPT.LFKP.model");
+        return range;
     }
 
     SceneGraphChapter& ProjectDocument::edit_scene_graph() noexcept {
@@ -3259,6 +3399,8 @@ namespace lfs::io::project {
         const ProjectDocumentSaveOptions& options,
         std::function<void(float, const std::string&)> progress,
         std::function<bool()> cancel) {
+        if (auto supported = validate_dataset_embedding(); !supported)
+            return std::move(supported).error();
         if (!impl_->source_path || !impl_->source_reader) {
             return fail<ProjectDocumentSaveReport>(
                 lfs::ErrorCode::FailedPrecondition,
@@ -3365,7 +3507,8 @@ namespace lfs::io::project {
         }
         auto writer = std::move(*writer_result);
         CommitOptions commit = options.commit;
-        set_camera_mask_capabilities(impl_->scene_graph, commit);
+        set_temporal_splat_capability(impl_->splats, commit);
+        set_camera_capabilities(impl_->scene_graph, commit);
         if (auto scene_nodes = impl_->scene_graph.nodes(); scene_nodes && std::ranges::any_of(*scene_nodes, [](const auto& node) {
                                                                return node.payload && node.payload->fourcc == "DSRC";
                                                            })) {
@@ -3389,6 +3532,26 @@ namespace lfs::io::project {
         commit.extra_writer_capabilities |=
             impl_->source_reader->commit().required_writer_capabilities;
         commit.extra_writer_capabilities.set(OPAQUE_CHUNK_PRESERVATION);
+        auto normalized_view_result =
+            prepare_persisted_legacy_view_normalization(*impl_->source_reader, impl_->project_uuid);
+        if (!normalized_view_result) {
+            return std::move(normalized_view_result).error();
+        }
+        auto normalized_view = std::move(*normalized_view_result);
+        std::optional<PreparedChunk> prepared_view;
+        if (normalized_view) {
+            auto prepared = ProjectWriter::prepare_chunk(
+                normalized_view->bytes, normalized_view->options);
+            if (!prepared) {
+                return std::move(prepared).error();
+            }
+            auto total = checked_add(planned_bytes, prepared->stored_bytes(), "project.dataset_embed");
+            if (!total) {
+                return std::move(total).error();
+            }
+            planned_bytes = *total;
+            prepared_view = std::move(*prepared);
+        }
         if (auto planned = writer.plan_commit(commit); !planned) {
             return std::move(planned).error();
         }
@@ -3411,6 +3574,12 @@ namespace lfs::io::project {
         }
         for (const auto& row : impl_->source_reader->chunks()) {
             if (!row.is_live() || row.key == parameters_key) {
+                continue;
+            }
+            if (prepared_view && normalized_view && row.key == normalized_view->key) {
+                if (auto written = writer.write_prepared_chunk(row.key, *prepared_view); !written) {
+                    return std::move(written).error();
+                }
                 continue;
             }
             if (row.key.fourcc == FOURCC_DSRC &&
@@ -3625,6 +3794,13 @@ namespace lfs::io::project {
             return std::move(committed).error();
         }
         impl_->parameters = std::move(*staged_parameters);
+        if (normalized_view) {
+            impl_->content_hashes.insert_or_assign(
+                normalized_view->key, xxh3_128(normalized_view->bytes));
+            if (!impl_->dirty.contains(normalized_view->key)) {
+                impl_->view = std::move(normalized_view->chapter);
+            }
+        }
         if (auto refreshed = impl_->refresh_source_rows(
                 *impl_->source_path, impl_->source_reader->reader_options());
             !refreshed) {
@@ -3634,7 +3810,7 @@ namespace lfs::io::project {
         report.generation = impl_->generation;
         report.commit_uuid = impl_->source_reader->commit().commit_uuid;
         report.snapshot_uuid = impl_->source_reader->commit().snapshot_uuid;
-        report.rewritten_chunks = sources.size() + 1;
+        report.rewritten_chunks = sources.size() + 1 + (prepared_view ? 1 : 0);
         return report;
     }
 
@@ -4123,10 +4299,32 @@ namespace lfs::io::project {
             impl_->source_reader->commit().required_reader_capabilities;
         commit.extra_writer_capabilities =
             impl_->source_reader->commit().required_writer_capabilities;
+        auto normalized_view_result =
+            prepare_persisted_legacy_view_normalization(*impl_->source_reader, impl_->project_uuid);
+        if (!normalized_view_result) {
+            return std::move(normalized_view_result).error();
+        }
+        auto normalized_view = std::move(*normalized_view_result);
+        std::optional<PreparedChunk> prepared_view;
+        std::uint64_t preview_preflight_bytes = png_bytes.size();
+        if (normalized_view) {
+            auto prepared = ProjectWriter::prepare_chunk(
+                normalized_view->bytes, normalized_view->options);
+            if (!prepared) {
+                return std::move(prepared).error();
+            }
+            auto total = checked_add(preview_preflight_bytes, prepared->stored_bytes(),
+                                     "save_preview.preflight_bytes");
+            if (!total) {
+                return std::move(total).error();
+            }
+            preview_preflight_bytes = *total;
+            prepared_view = std::move(*prepared);
+        }
         if (auto planned = writer->plan_commit(commit); !planned) {
             return std::move(planned).error();
         }
-        if (auto preflight = writer->preflight(png_bytes.size());
+        if (auto preflight = writer->preflight(preview_preflight_bytes);
             !preflight) {
             return std::move(preflight).error();
         }
@@ -4157,6 +4355,14 @@ namespace lfs::io::project {
             if (rewritten_preview_key == row.key) {
                 continue;
             }
+            if (prepared_view && normalized_view && row.key == normalized_view->key) {
+                if (auto written = writer->write_prepared_chunk(row.key, *prepared_view);
+                    !written) {
+                    return std::move(written).error();
+                }
+                ++report.rewritten_chunks;
+                continue;
+            }
             auto proof = impl_->source_reader->make_clean_proof(
                 row, DOCUMENT_CLEAN_BASELINE);
             if (!proof) {
@@ -4173,6 +4379,13 @@ namespace lfs::io::project {
             return std::move(committed).error();
         }
         writer.reset();
+        if (normalized_view) {
+            impl_->content_hashes.insert_or_assign(
+                normalized_view->key, xxh3_128(normalized_view->bytes));
+            if (!impl_->dirty.contains(normalized_view->key)) {
+                impl_->view = std::move(normalized_view->chapter);
+            }
+        }
         if (auto refreshed =
                 impl_->refresh_clean_proofs_preserving_dirty(*normalized);
             !refreshed) {
@@ -4462,8 +4675,9 @@ namespace lfs::io::project {
         }
 
         CommitOptions commit = options.commit;
+        set_temporal_splat_capability(impl_->splats, commit);
         const bool has_shaders = !impl_->shaders.dom().get_json("assets")->empty() || !impl_->shaders.dom().get_json("bindings")->empty();
-        set_camera_mask_capabilities(impl_->scene_graph, commit);
+        set_camera_capabilities(impl_->scene_graph, commit);
         const bool custom_reveal = impl_->sequencer.dom().get<int>("timeline.reveal_clip.effect") == 12;
         commit.recompute_shader_capabilities = true;
         commit.extra_reader_capabilities.set(USER_SHADERS_V1, custom_reveal);
@@ -4626,8 +4840,21 @@ namespace lfs::io::project {
             add_encoded(gui_layout_key, impl_->gui_layout.to_bytes(),
                         json_options());
         }
-        if (impl_->dirty_or_new(view_key)) {
-            add_encoded(view_key, impl_->view.to_bytes(),
+        std::optional<ViewSessionChapter> normalized_view;
+        if (const auto view_version = impl_->view.dom().get<int>("version");
+            view_version && *view_version == 1) {
+            if (const auto env_mode = impl_->view.dom().get<int>("render_settings.environment_mode");
+                env_mode && *env_mode == 2) {
+                normalized_view = impl_->view;
+                if (auto s = normalized_view->dom().set("render_settings.environment_mode", 0); !s)
+                    return std::move(s).error();
+                if (auto s = normalized_view->dom().set("render_settings.environment_mode_skysphere", true); !s)
+                    return std::move(s).error();
+            }
+        }
+        if (normalized_view || impl_->dirty_or_new(view_key)) {
+            const auto& view = normalized_view ? *normalized_view : impl_->view;
+            add_encoded(view_key, view.to_bytes(),
                         json_options());
         }
         if (has_shaders && impl_->dirty_or_new(shader_key))
@@ -5527,6 +5754,8 @@ namespace lfs::io::project {
         impl_->project = std::move(*staged_project);
         if (staged_references)
             impl_->references = std::move(*staged_references);
+        if (normalized_view)
+            impl_->view = std::move(*normalized_view);
         impl_->content_hashes = std::move(hashes);
         if (auto refreshed = impl_->refresh_source_rows(*normalized);
             !refreshed) {
@@ -5659,6 +5888,7 @@ namespace lfs::io::project {
         const auto original_dirty = impl_->dirty;
         const auto original_normalized_source_keys =
             impl_->normalized_source_keys;
+        auto original_view = impl_->view;
         const auto temporary = detail::save_as_staging_path(
             *normalized,
             lfs::core::generate_uuid_v4().to_string());
@@ -5855,10 +6085,21 @@ namespace lfs::io::project {
             std::unordered_map<lfs::core::Uuid, LazyChunkValue>
                 dirty_ppisp;
             std::unordered_map<lfs::core::Uuid, LazyChunkValue>
+                dirty_dataset_sources;
+            std::unordered_map<lfs::core::Uuid, LazyChunkValue>
                 dirty_sfm_observations;
+            std::unordered_set<lfs::core::Uuid>
+                removed_dataset_sources;
+            for (const auto& key : preserved_dirty) {
+                if (key.fourcc == FOURCC_DSRC &&
+                    !impl_->dataset_sources.contains(key.instance_uuid)) {
+                    removed_dataset_sources.insert(key.instance_uuid);
+                }
+            }
             const auto extract_dirty =
                 [&preserved_dirty](auto& from, auto& to,
-                                   const Fourcc fourcc) {
+                                   const Fourcc fourcc,
+                                   const bool extract_unclean_file_backed = false) {
                     for (auto iterator = from.begin();
                          iterator != from.end();) {
                         const ChunkKey key{
@@ -5875,10 +6116,12 @@ namespace lfs::io::project {
                         // clean refs whose reader still owns that temp.
                         // Extracting them pins the replacement file through
                         // atomic_replace (ReplaceFileW error 32). Owned
-                        // in-memory payloads have no reader and must still
-                        // be extracted so refresh_source_rows cannot drop
-                        // them.
-                        if (iterator->second.impl_->reader) {
+                        // in-memory payloads (and retained non-clean DSRC
+                        // payloads from an older head) must still be extracted
+                        // so refresh_source_rows cannot drop them.
+                        if (iterator->second.impl_->reader &&
+                            (!extract_unclean_file_backed ||
+                             iterator->second.is_clean_reference())) {
                             ++iterator;
                             continue;
                         }
@@ -5893,6 +6136,9 @@ namespace lfs::io::project {
                 impl_->ppisp_payloads, dirty_ppisp,
                 FOURCC_PPIS);
             extract_dirty(
+                impl_->dataset_sources, dirty_dataset_sources,
+                FOURCC_DSRC, true);
+            extract_dirty(
                 impl_->sfm_observations, dirty_sfm_observations,
                 FOURCC_SFMO);
             auto refreshed = impl_->refresh_source_rows(
@@ -5904,6 +6150,10 @@ namespace lfs::io::project {
                 }
                 for (auto& [uuid, payload] : dirty_ppisp) {
                     impl_->ppisp_payloads.insert_or_assign(
+                        uuid, std::move(payload));
+                }
+                for (auto& [uuid, payload] : dirty_dataset_sources) {
+                    impl_->dataset_sources.insert_or_assign(
                         uuid, std::move(payload));
                 }
                 for (auto& [uuid, payload] : dirty_sfm_observations) {
@@ -5921,6 +6171,10 @@ namespace lfs::io::project {
             }
             for (auto& [uuid, payload] : dirty_ppisp) {
                 impl_->ppisp_payloads.insert_or_assign(
+                    uuid, std::move(payload));
+            }
+            for (auto& [uuid, payload] : dirty_dataset_sources) {
+                impl_->dataset_sources.insert_or_assign(
                     uuid, std::move(payload));
             }
             for (auto& [uuid, payload] : dirty_sfm_observations) {
@@ -5945,6 +6199,9 @@ namespace lfs::io::project {
             erase_recorded_removals(
                 impl_->ppisp_payloads, dirty_ppisp,
                 FOURCC_PPIS);
+            for (const auto& uuid : removed_dataset_sources) {
+                impl_->dataset_sources.erase(uuid);
+            }
             erase_recorded_removals(
                 impl_->sfm_observations, dirty_sfm_observations,
                 FOURCC_SFMO);
@@ -5957,12 +6214,14 @@ namespace lfs::io::project {
         };
         const auto restore_original_document =
             [&]() -> lfs::Result<void> {
-            return rebind_preserving_dirty_lazy(
+            auto restored = rebind_preserving_dirty_lazy(
                 original_path,
                 original_project_uuid,
                 original_dirty,
                 original_normalized_source_keys,
                 retained_source);
+            impl_->view = std::move(original_view);
+            return restored;
         };
 
         if (auto rebound =
@@ -6027,6 +6286,7 @@ namespace lfs::io::project {
 
         auto post_save_dirty = impl_->dirty;
         auto post_save_keys = impl_->normalized_source_keys;
+        auto post_save_view = impl_->view;
         if (auto rebound =
                 restore_original_document();
             !rebound) {
@@ -6086,6 +6346,7 @@ namespace lfs::io::project {
             }
             return cause;
         }
+        impl_->view = std::move(post_save_view);
         if (auto finished =
                 detail::finish_atomic_replace(
                     *replacement, *normalized);
@@ -6173,10 +6434,11 @@ namespace lfs::io::project {
         lfs::core::Scene& destination,
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
-        std::function<void(std::size_t, std::size_t)> payload_progress) const {
+        std::function<void(std::size_t, std::size_t)> payload_progress,
+        const lfs::core::CheckpointModelUse use) const {
         return stage_hydration_filtered(
             destination, external_payloads, std::move(splat_allocator),
-            std::move(payload_progress), std::nullopt);
+            std::move(payload_progress), std::nullopt, use);
     }
 
     lfs::Result<ProjectHydrationPlan>
@@ -6196,7 +6458,8 @@ namespace lfs::io::project {
         const ScenePayloadResolver& external_payloads,
         lfs::core::SplatTensorAllocator splat_allocator,
         std::function<void(std::size_t, std::size_t)> payload_progress,
-        std::optional<std::span<const lfs::core::Uuid>> node_uuids) const {
+        std::optional<std::span<const lfs::core::Uuid>> node_uuids,
+        const lfs::core::CheckpointModelUse use) const {
         const auto hydration_started =
             std::chrono::steady_clock::now();
         double splat_read_ms = 0.0;
@@ -6295,7 +6558,7 @@ namespace lfs::io::project {
                 const auto materialize_started =
                     std::chrono::steady_clock::now();
                 auto materialized =
-                    payload.hydrate(splat_allocator);
+                    payload.hydrate(splat_allocator, true);
                 splat_materialize_ms += milliseconds(
                     materialize_started,
                     std::chrono::steady_clock::now());
@@ -6342,7 +6605,7 @@ namespace lfs::io::project {
                     std::chrono::steady_clock::now();
                 auto hydrated = SplatChapterPayload::hydrate_lfsp_stream(
                     bounded->stream(), bounded->size(), splat_allocator,
-                    payload_progress);
+                    payload_progress, true);
                 splat_materialize_ms += milliseconds(
                     materialize_started,
                     std::chrono::steady_clock::now());
@@ -6447,10 +6710,11 @@ namespace lfs::io::project {
                         }
                         const auto deserialize_started =
                             std::chrono::steady_clock::now();
+                        std::optional<lfs::core::TemporalSplatTimeRange> recorded_range;
+                        const bool temporal = lfs::core::has_flag(header->flags, lfs::core::CheckpointFlags::HAS_TEMPORAL_MOTION);
                         auto model =
                             lfs::core::load_checkpoint_splat_data(
-                                stream, bytes,
-                                splat_allocator);
+                                stream, bytes, splat_allocator, use, nullptr, temporal ? &recorded_range : nullptr);
                         ckpt_deserialize_ms = milliseconds(
                             deserialize_started,
                             std::chrono::steady_clock::now());
@@ -6460,6 +6724,12 @@ namespace lfs::io::project {
                                 "The checkpoint display model is invalid.",
                                 model.error(),
                                 "CKPT.LFKP.model");
+                        }
+                        if (temporal) {
+                            auto range = checkpoint_capture_range(recorded_range);
+                            if (!range)
+                                return lfs::Result<void>::failure(std::move(range).error());
+                            model->temporal_time_range = *range;
                         }
                         materialized.emplace(
                             std::move(*model));
@@ -6901,10 +7171,10 @@ namespace lfs::io::project {
     ProjectDocument::hydrate(
         lfs::core::Scene& scene,
         const ScenePayloadResolver& external_payloads,
-        lfs::core::SplatTensorAllocator splat_allocator) const {
-        auto staged = stage_hydration(
-            scene, external_payloads,
-            std::move(splat_allocator));
+        lfs::core::SplatTensorAllocator splat_allocator,
+        const lfs::core::CheckpointModelUse use) const {
+        auto staged = stage_hydration_filtered(
+            scene, external_payloads, std::move(splat_allocator), {}, std::nullopt, use);
         if (!staged) {
             return std::move(staged).error();
         }

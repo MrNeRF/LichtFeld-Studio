@@ -10,6 +10,26 @@ It replaces the old scattered files (`checkpoint.resume`, `.ppisp` sidecars, `la
 runtime-only state) and is the **only** project format the app writes. Exports like `.ply`,
 `.rad`, `.spz`, `.sog`, `.usdz`, and `.html` are separate one-way bakes, never project state.
 
+## Temporal training checkpoints
+
+Temporal cameras store `capture_seconds` in the scene graph. These projects require
+`TEMPORAL_CAPTURE_V1` (bit 15) for reading and writing. A temporal checkpoint uses
+version 6 and sets `HAS_TEMPORAL_MOTION`. After the Gaussian and strategy state it stores
+three arrays in order: motion, first Adam moment and second Adam moment. Each has one
+row per Gaussian with 30 little-endian IEEE 754 doubles in temporal PLY property order,
+including the static flag (0 or 1). The reader also accepts the version 5 tensor layout
+used by earlier temporal builds. The trainer restores per-splat motion and
+optimizer state together with the canonical Gaussian parameters. To resume training,
+keep the project checkpoint and its source captures.
+
+For a temporal dataset, the pending training parameters chapter (`PRMS`) can also
+contain `temporal_auto`, keyed by strategy (`mrnf`, `mcmc`, or `igs+`).
+A `manual` value of `true` preserves an explicit iteration budget when the project
+reopens. The optional `sources` object records the step counts, save and evaluation
+steps, and scale factors from before Auto first resized that schedule. This allows
+Auto to recalculate without accumulating rounding errors. Projects saved before
+this metadata was introduced open without it.
+
 ## The shape of the file
 
 ```
@@ -45,6 +65,48 @@ four reserved bytes, and `manifest_bytes u64`. It is followed by 64-byte descrip
 and reserved bytes), then a frozen-range count and `{start u64,count u64}` entries,
 then contiguous tensor bytes. The manifest must cover the data exactly. CKPT/LFKP
 payloads retain their separate format.
+
+A temporal SPLT uses the little-endian envelope `LFSTMP` followed by `version u16`
+(1), `canonical_bytes u64`, `splat_count u64`, `first_seconds f64`, and
+`last_seconds f64`. The canonical payload is an embedded `LFSPLT2` payload.
+One motion row follows per canonical row in the same order. Playback applies
+the canonical deletion mask to these rows. Each row has 30 finite `f64` values: center time, log duration in seconds,
+a static flag (0 or 1), the anchor XYZ, and angular/linear XYZ pairs for the
+base twist and three residual twists. The anchor and twists are in the local
+coordinate system of the canonical splat model. The capture range may be
+shorter than the support of individual splats.
+
+Temporal SPLT requires the `TEMPORAL_SPLATS_V1` reader and writer capabilities.
+An imported model with a clip schedule uses envelope version 2 and also requires
+`TEMPORAL_PLAYBACK_TIMELINE_V1` (bit 16). After the motion rows it stores the
+frame rate, frame count, opacity cutoff, clip count and row-group count as
+five little-endian 64-bit values. The rate and cutoff are IEEE 754 doubles.
+Each clip stores eight 64-bit values for its active start and exclusive end,
+core start and exclusive end, local frame origin, fade-in and fade-out lengths,
+and smoothstep flag. Each consecutive row group stores its row count and signed
+clip index. Index −1 identifies the global static background. The groups cover
+the canonical rows exactly once. Models without a clip schedule use version 1.
+Envelope version 3 adds a little-endian u64 feature mask after the fixed
+40-byte header. The remainder follows version 2 with these extensions:
+
+- Mask 1 requires `TEMPORAL_AXIAL_QUARTIC_V1` (capability bit 17). Motion-row
+  tag 2 stores three angular control points in the angular residual slots
+  and five axial coefficients at row offsets 9, 10, 11, 15 and 16.
+- Mask 2 requires `TEMPORAL_SUBFRAME_CLIP_BOUNDARIES_V1` (capability bit 18).
+  The first four clip fields are IEEE 754 doubles in frame units to retain
+  fractional boundaries and clips that extend beyond the capture interval.
+
+Each enabled capability is required for readers and writers. Unknown or
+empty v3 feature masks are rejected. Versions 1 and 2 retain their layouts.
+The project loader hydrates the canonical model and motion together for playback.
+Readers that only accept static splats reject this payload.
+The project contains the model for playback and has no resumable checkpoint.
+Removing the bound temporal checkpoint preserves its model in this envelope.
+New temporal training checkpoints store the training observation interval and motion offset in
+their parameter JSON. Projects containing older checkpoints recover the interval from camera timestamps.
+The converter also uses it when importing a temporal PLY as a project.
+For projects created from PLY, embedded payload provenance identifies the source PLY. For training projects, dataset provenance fingerprints the capture manifest at startup.
+The individual frame datasets are outside that fingerprint.
 
 Moving a camera and pressing save writes a few kilobytes: a clean 9 GB checkpoint is
 not copied again, because generation 2's table of contents just points back at
@@ -266,6 +328,15 @@ differs. This keeps old EDTR parsers valid without duplicating associated source
 These additive fields require retained-JSON writer bit 6. A draft without an
 asset does not require bit 12. Python entries retain their existing representation.
 SEQR remains version 1; switching a Custom clip to a built-in removes `shader_id`.
+
+Numbered PLY sources are listed in `SEQR.ply_sequences`. A clip's optional
+`primary` flag assigns its playback to the main sequencer. An older entry
+without the flag is primary only when it is the first entry. Unedited streamed
+frames can bind from `SCNG` to `SEQR` with source kind `ply_sequence_frame`.
+The binding's instance UUID is the parent sequence UUID, and the frame node UUID
+must be listed in that clip. The project keeps the source directory reference
+and frame locator. Frame geometry is decoded on demand, while edited geometry
+retains its embedded payload.
 
 Normal saves, autosaves/recovery, Save As and training snapshots carry SHDR.
 Portable and gallery publication omit SHDR, Shader drafts and Custom clips,

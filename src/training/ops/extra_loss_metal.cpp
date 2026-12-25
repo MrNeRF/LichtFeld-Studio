@@ -43,9 +43,9 @@ namespace lfs::training {
             struct {
                 uint64_t partials, result, mask_sum;
                 uint32_t count, masked;
-                float channels, scale, divisor, offset;
+                float channels, scale, divisor, offset, denominator;
             } const reduce{mk::address(reduction_temp), mk::address(loss), 0, groups, 0, 0.f, weight,
-                           static_cast<float>(n), 0.f};
+                           static_cast<float>(n), 0.f, 0.f};
             mk::launch("loss_reduce_final", reduce, {&reduction_temp, &loss}, 1, kMaxGroups);
         }
 

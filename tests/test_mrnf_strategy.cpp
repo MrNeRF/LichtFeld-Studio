@@ -33,6 +33,10 @@ class MRNFRecipeTest_RefineErrorIsTheCompressedViewMean_Test;
 class MRNFRecipeTest_GrowthExchangeRanksByContributionPerView_Test;
 class MRNFRecipeTest_SplitAtTheCapConservesTheOpacity_Test;
 class MRNFRecipeTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSplats_Test;
+class MRNFStrategyTest_SparseEdgeScoreAccumulationMatchesDense_Test;
+class MRNFStrategyTest_SparseStepStatsFoldMatchesDenseAcrossSteps_Test;
+class MRNFStrategyTest_CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid_Test;
+class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 
 #include "core/camera.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -57,10 +61,14 @@ class MRNFRecipeTest_RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSpla
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/checkpoint.hpp"
+#include "training/components/background_sh.hpp"
+
+#include "training/components/temporal_motion_state.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/densification_kernels.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/optimizer/render_output.hpp"
+#include "training/rasterization/fast_rasterizer.hpp"
 #include "training/strategies/improved_gs_plus.hpp"
 #include "training/strategies/mrnf.hpp"
 #include "training/strategies/strategy_utils.hpp"
@@ -166,11 +174,11 @@ TEST_F(MRNFStrategyTest, ReplaceParentWeightsMatchesTensorProducts) {
 }
 
 // The growth exchange ranks rows by their position in the importance order. The
-// radix ranking must give up exactly the rows the comparator sort (Tensor::sort)
-// did, with ties, NaN, -0 and +inf present.
+// radix selection must give up exactly the rows the comparator sort (Tensor::sort)
+// did, in its order, with ties, NaN, -0 and +inf present: a single row, a share,
+// every eligible row, and more rows than are eligible (ineligible ones by row).
 TEST_F(MRNFStrategyTest, ExchangeRanksMatchComparatorSorts) {
     constexpr size_t n = 300007;
-    constexpr size_t count = n / 7;
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
     const std::vector<float> palette{0.0f, -0.0f, 0.25f, 0.5f, 1.0f, 3.0f, inf, nan, 1e-30f};
@@ -200,11 +208,16 @@ TEST_F(MRNFStrategyTest, ExchangeRanksMatchComparatorSorts) {
         const int64_t rank_b = eligible[b] > 0.5f ? ranks[b] : INT_MAX;
         return rank_a < rank_b;
     });
-    expected.resize(count);
 
-    auto rows = Tensor::empty({count}, Device::GPU, DataType::Int64);
-    training_ops(default_gpu_backend()).mrnf->growth->lowest_rows(primary_d, eligible_d, rows);
-    EXPECT_EQ(rows.to_vector_int64(), expected);
+    const auto n_eligible = static_cast<size_t>(std::count(eligible.begin(), eligible.end(), 1.0f));
+    ASSERT_GT(n_eligible, n / 2);
+    ASSERT_LT(n_eligible + 1000, n);
+    for (const size_t count : {size_t{1}, n / 7, n_eligible, n_eligible + 1000}) {
+        auto rows = Tensor::empty({count}, Device::GPU, DataType::Int64);
+        training_ops(default_gpu_backend()).mrnf->growth->lowest_rows(primary_d, eligible_d, rows);
+        const std::vector<int64_t> want(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(count));
+        EXPECT_EQ(rows.to_vector_int64(), want) << "count " << count;
+    }
 }
 
 namespace {
@@ -521,6 +534,34 @@ namespace {
         }
     }
 
+    Tensor row_list(const std::vector<uint32_t>& rows) {
+        auto list = Tensor::empty({rows.size()}, Device::CPU, DataType::UInt32);
+        std::copy(rows.begin(), rows.end(), list.ptr<uint32_t>());
+        return list.gpu();
+    }
+
+    // The envelope as the raw retirement kernels take it. It points into the envelope's own grid.
+    lfs::training::mrnf_strategy::SupportEnvelopeParams kernel_params(const SupportEnvelope& envelope) {
+        const auto view = envelope.view();
+        return {.grid = view.heights.is_valid() ? view.heights.ptr<float>() : nullptr,
+                .nx = envelope.nx(),
+                .ny = envelope.ny(),
+                .n_x = view.normal[0],
+                .n_y = view.normal[1],
+                .n_z = view.normal[2],
+                .e1_x = view.e1[0],
+                .e1_y = view.e1[1],
+                .e1_z = view.e1[2],
+                .e2_x = view.e2[0],
+                .e2_y = view.e2[1],
+                .e2_z = view.e2[2],
+                .u0 = view.u0,
+                .v0 = view.v0,
+                .inv_cell = view.inverse_cell,
+                .floor_h = view.floor_height,
+                .floor_margin = view.floor_margin};
+    }
+
 } // namespace
 
 TEST_F(MRNFStrategyTest, EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores) {
@@ -543,7 +584,9 @@ TEST_F(MRNFStrategyTest, EdgeGuidanceFactorPrefersHigherPrecomputedEdgeScores) {
         Tensor::from_vector(edge_scores_data, TensorShape({10}), Device::GPU);
     strategy._edge_precompute_valid = true;
 
-    const auto guidance = strategy.edge_guidance_factor().cpu();
+    auto factor = Tensor::ones({10}, Device::GPU);
+    training_ops(default_gpu_backend()).mrnf->apply_edge_guidance(factor, strategy.edge_guidance());
+    const auto guidance = factor.cpu();
     const float* guidance_ptr = guidance.ptr<float>();
 
     EXPECT_NEAR(guidance_ptr[2], 1.0f, 1e-5f);
@@ -1469,6 +1512,15 @@ TEST_F(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     opt_params.grow_fraction = 1.0f;
     opt_params.grow_until_iter = 10'000;
     strategy.initialize(opt_params);
+    std::vector<TemporalMotion> initial(splat_data.size());
+    initial[0].center_seconds = 0.75;
+    strategy.initialize_temporal_motion(initial);
+    auto& motion = *strategy.temporal_motion();
+    const auto* parameters = motion.sample(0).motion.ptr<std::int32_t>();
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            rows.slice(0, 0, 1).fill_(7);
+    });
 
     const auto free_indices = Tensor::from_vector(std::vector<int>{8, 9}, TensorShape({2}), Device::GPU).to(DataType::Int64);
     strategy.mark_as_free(free_indices);
@@ -1489,11 +1541,97 @@ TEST_F(MRNFStrategyTest, GrowAndSplitReusesFreeSlotsBeforeAppending) {
     EXPECT_EQ(splat_data.size(), initial_size);
     EXPECT_EQ(strategy.active_count(), initial_size - 1);
     EXPECT_EQ(strategy.free_count(), 1u);
+    const auto host_motion = motion.sample(0).motion.cpu();
+    TemporalMotion parent;
+    std::memcpy(&parent, host_motion.ptr<std::int32_t>(), sizeof(parent));
+    EXPECT_EQ(parent.center_seconds, initial[0].center_seconds);
+    motion.for_each_row_tensor([&](Tensor& rows) {
+        if (rows.ptr<std::int32_t>() != parameters)
+            EXPECT_EQ(rows.slice(0, 0, 1).count_nonzero(), 0u);
+    });
+}
+
+TEST_F(MRNFStrategyTest, TemporalMotionFollowsReusedAppendedAndCompactedRows) {
+    auto splats = create_mrnf_test_splat_data();
+    MRNF strategy(splats);
+    auto params = vanilla_mrnf_params();
+    params.max_cap = 32;
+    strategy.initialize(params);
+
+    const auto initial_size = static_cast<size_t>(splats.size());
+    ASSERT_GE(initial_size, 3u);
+    std::vector<lfs::training::TemporalMotion> initial(initial_size);
+    for (size_t row = 0; row < initial.size(); ++row)
+        initial[row].center_seconds = static_cast<double>(row + 1);
+    strategy.initialize_temporal_motion(initial);
+
+    const auto rows = [](std::vector<int> indices) {
+        const auto count = indices.size();
+        return Tensor::from_vector(indices, TensorShape({count}), Device::GPU).to(DataType::Int64);
+    };
+    auto* motion_state = strategy.temporal_motion();
+    strategy.soft_delete_rows(rows({2}));
+    const auto motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+    motion_state->for_each_row_tensor([&](Tensor& buffer) {
+        if (buffer.ptr<std::int32_t>() != motion_data) {
+            for (size_t row = 0; row < initial_size; ++row)
+                buffer.slice(0, row, row + 1).fill_(static_cast<float>(row + 1));
+        }
+    });
+
+    const auto [reused, appended] = strategy.split_parents_into_children(rows({0, 1}), 2, false);
+    ASSERT_EQ(reused, 1u);
+    ASSERT_EQ(appended, 1u);
+
+    const auto verify_motion = [&](const std::vector<double>& expected) {
+        const auto motion = strategy.temporal_motion()->sample(0).motion.cpu();
+        ASSERT_EQ(motion.size(0), expected.size());
+        ASSERT_EQ(motion.size(0), static_cast<size_t>(splats.size()));
+        const auto* values = motion.ptr<std::int32_t>();
+        for (size_t row = 0; row < expected.size(); ++row) {
+            lfs::training::TemporalMotion value;
+            std::memcpy(&value, values + row * motion.size(1), sizeof(value));
+            EXPECT_EQ(value.center_seconds, expected[row]) << row;
+        }
+    };
+
+    std::vector<double> expected;
+    for (const auto& row : initial)
+        expected.push_back(row.center_seconds);
+    expected[2] = expected[0];
+    expected.push_back(expected[1]);
+    verify_motion(expected);
+
+    const auto verify_optimizer_rows = [&](const std::vector<int>& expected_rows) {
+        const auto* motion_data = motion_state->sample(0).motion.ptr<std::int32_t>();
+        motion_state->for_each_row_tensor([&](Tensor& buffer) {
+            if (buffer.ptr<std::int32_t>() == motion_data)
+                return;
+            const auto host = buffer.cpu();
+            ASSERT_EQ(host.size(0), expected_rows.size());
+            for (size_t row = 0; row < expected_rows.size(); ++row)
+                EXPECT_EQ(host.ptr<std::int32_t>()[row * host.size(1)], expected_rows[row]) << row;
+        });
+    };
+    std::vector<int> optimizer_rows;
+    for (size_t row = 0; row < initial_size; ++row)
+        optimizer_rows.push_back(static_cast<int>(row + 1));
+    optimizer_rows[2] = 0;
+    optimizer_rows.push_back(0);
+    verify_optimizer_rows(optimizer_rows);
+
+    auto prune = Tensor::zeros_bool({initial_size + 1}, Device::GPU);
+    prune.index_put_(rows({0}), Tensor::ones_bool({1}, Device::GPU));
+    strategy.remove_gaussians(prune);
+    expected.erase(expected.begin());
+    verify_motion(expected);
+    optimizer_rows.erase(optimizer_rows.begin());
+    verify_optimizer_rows(optimizer_rows);
 }
 
 TEST_F(MRNFStrategyTest, FreeSlotCountIsExactPastFloat32Precision) {
     constexpr size_t b = size_t{1} << 24;
-    const auto all_free = Tensor::ones_bool({b + 3}, Device::CUDA);
+    const auto all_free = Tensor::ones_bool({b + 3}, Device::GPU);
     auto splats = create_mrnf_test_splat_data(1);
     const auto one_mean = splats.means();
     MRNF mrnf(splats);
@@ -1528,6 +1666,8 @@ TEST_F(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         EXPECT_TRUE(!splat.has_deleted_mask() || splat.deleted_mask_matches_size());
         // The free mask spans the reserved capacity, not just the live rows.
         EXPECT_GE(strategy._free_mask.numel(), n);
+        if (auto* motion = strategy.temporal_motion())
+            motion->for_each_row_tensor([&](Tensor& rows) { EXPECT_EQ(rows.size(0), n); });
         for (const auto type : {ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation,
                                 ParamType::Opacity}) {
             const auto* state = strategy.get_optimizer().get_state(type);
@@ -1536,59 +1676,66 @@ TEST_F(MRNFStrategyTest, RefineOutOfVramIsUndoneToTheRowsItStartedFrom) {
         }
     };
 
-    bool completed = false;
-    int undone = 0;
-    for (int allowed = 0; !completed && allowed < 256; ++allowed) {
-        SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
-        auto splat = create_mrnf_test_splat_data(300);
-        MRNF strategy(splat);
-        auto params = vanilla_mrnf_params();
-        params.iterations = 10'000;
-        params.sh_degree_interval = 10'000;
-        params.max_cap = 1000;
-        params.grow_fraction = 1.0f;
-        params.grow_until_iter = 10'000;
-        strategy.initialize(params);
-        prepare(strategy, splat);
-        const size_t before = splat.size();
-        const auto shN_before = splat.shN().numel();
-        const RefineRowSnapshot rows_before(
-            splat, strategy.get_optimizer(),
-            [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
+    for (const bool temporal : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "temporal: " << temporal);
+        bool completed = false;
+        int undone = 0;
+        for (int allowed = 0; !completed && allowed < 256; ++allowed) {
+            SCOPED_TRACE(::testing::Message() << "allocations allowed: " << allowed);
+            auto splat = create_mrnf_test_splat_data(300);
+            MRNF strategy(splat);
+            auto params = vanilla_mrnf_params();
+            params.iterations = 10'000;
+            params.sh_degree_interval = 10'000;
+            params.max_cap = 1000;
+            params.grow_fraction = 1.0f;
+            params.grow_until_iter = 10'000;
+            strategy.initialize(params);
+            if (temporal) {
+                const std::vector<lfs::training::TemporalMotion> initial_motion(splat.size());
+                strategy.initialize_temporal_motion(initial_motion);
+            }
+            prepare(strategy, splat);
+            const size_t before = splat.size();
+            const auto shN_before = splat.shN().numel();
+            const RefineRowSnapshot rows_before(
+                splat, strategy.get_optimizer(),
+                [&](const std::function<void(Tensor&)>& visit) { strategy.for_each_gaussian_row(visit); });
 
-        int calls = 0;
-        pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
-            return domain == lfs::core::device_memory_domain(default_gpu_backend()) && ++calls > allowed;
-        });
-        bool failed = false;
-        try {
-            strategy.grow_and_split(1, 0);
-        } catch (const lfs::core::MemoryAllocationError&) {
-            failed = true;
+            int calls = 0;
+            pressure.set_allocation_probe([&](const lfs::core::MemoryDomain domain, size_t) {
+                return domain == lfs::core::device_memory_domain(default_gpu_backend()) && ++calls > allowed;
+            });
+            bool failed = false;
+            try {
+                strategy.grow_and_split(1, 0);
+            } catch (const lfs::core::MemoryAllocationError&) {
+                failed = true;
+            }
+            pressure.set_allocation_probe(nullptr);
+            ASSERT_NO_THROW(gpu_device_barrier(default_gpu_backend()));
+
+            if (failed) {
+                ++undone;
+                ASSERT_TRUE(rows_before.restore());
+                EXPECT_EQ(splat.size(), before);
+                EXPECT_EQ(splat.shN().numel(), shN_before);
+            } else {
+                completed = true;
+                EXPECT_GT(splat.size(), before);
+            }
+            expect_whole(strategy, splat);
+
+            const size_t grown_from = splat.size();
+            prepare(strategy, splat);
+            ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
+            ASSERT_NO_THROW(gpu_device_barrier(default_gpu_backend()));
+            EXPECT_GT(splat.size(), grown_from);
+            expect_whole(strategy, splat);
         }
-        pressure.set_allocation_probe(nullptr);
-        ASSERT_NO_THROW(gpu_device_barrier(default_gpu_backend()));
-
-        if (failed) {
-            ++undone;
-            ASSERT_TRUE(rows_before.restore());
-            EXPECT_EQ(splat.size(), before);
-            EXPECT_EQ(splat.shN().numel(), shN_before);
-        } else {
-            completed = true;
-            EXPECT_GT(splat.size(), before);
-        }
-        expect_whole(strategy, splat);
-
-        const size_t grown_from = splat.size();
-        prepare(strategy, splat);
-        ASSERT_NO_THROW(strategy.grow_and_split(2, 0));
-        ASSERT_NO_THROW(gpu_device_barrier(default_gpu_backend()));
-        EXPECT_GT(splat.size(), grown_from);
-        expect_whole(strategy, splat);
+        EXPECT_TRUE(completed);
+        EXPECT_GT(undone, 0);
     }
-    EXPECT_TRUE(completed);
-    EXPECT_GT(undone, 0);
 }
 
 TEST_F(MRNFStrategyTest, SerializeRoundTripPreservesFreeMask) {
@@ -1829,26 +1976,35 @@ TEST_F(MRNFStrategyTest, LateLrAnnealDecaysOpacityAndColorAfterGrowth) {
     strategy.initialize(opt_params);
 
     auto& optimizer = *strategy._optimizer;
+    const double scaling = optimizer.get_param_lr(ParamType::Scaling);
+    const double rotation = optimizer.get_param_lr(ParamType::Rotation);
     const double opacity = optimizer.get_param_lr(ParamType::Opacity);
     const double sh0 = optimizer.get_param_lr(ParamType::Sh0);
     const double shn = optimizer.get_param_lr(ParamType::ShN);
-    const double rotation = optimizer.get_param_lr(ParamType::Rotation);
 
     strategy.apply_late_lr_anneal(99);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Scaling), scaling);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Opacity), opacity);
 
+    // Cosine midpoint: 0.25 + (1 - 0.25) * 0.5 * (1 + cos(pi * 0.5)) = 0.625.
     strategy.apply_late_lr_anneal(150);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.5, opacity * 1e-12);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Sh0), sh0 * 0.5, sh0 * 1e-12);
-    EXPECT_NEAR(optimizer.get_param_lr(ParamType::ShN), shn * 0.5, shn * 1e-12);
-    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Scaling), scaling * 0.625, scaling * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Rotation), rotation * 0.625, rotation * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.625, opacity * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Sh0), sh0 * 0.625, sh0 * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::ShN), shn * 0.625, shn * 1e-12);
 
     strategy.apply_late_lr_anneal(200);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Scaling), scaling * 0.25, scaling * 1e-12);
+    EXPECT_NEAR(optimizer.get_param_lr(ParamType::Rotation), rotation * 0.25, rotation * 1e-12);
     EXPECT_NEAR(optimizer.get_param_lr(ParamType::Opacity), opacity * 0.25, opacity * 1e-12);
 
     opt_params.late_lr_anneal = 1.0f;
     strategy.set_optimization_params(opt_params);
     strategy.apply_late_lr_anneal(150);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Scaling), scaling);
+    EXPECT_EQ(optimizer.get_param_lr(ParamType::Rotation), rotation);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Opacity), opacity);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::Sh0), sh0);
     EXPECT_EQ(optimizer.get_param_lr(ParamType::ShN), shn);
@@ -2204,7 +2360,7 @@ TEST_F(MRNFStrategyTest, RayDepthStateFollowsItsSplats) {
         std::vector<float> reversed(3 * n, 0.0f);
         for (int i = 0; i < n; ++i)
             reversed[3 * i] = static_cast<float>(n - 1 - i);
-        splat.means().copy_from(Tensor::from_vector(reversed, TensorShape({size_t{n}, size_t{3}}), Device::CUDA));
+        splat.means().copy_from(Tensor::from_vector(reversed, TensorShape({size_t{n}, size_t{3}}), Device::GPU));
     }
     auto params = vanilla_mrnf_params();
     params.iterations = 10'000;
@@ -2233,7 +2389,7 @@ TEST_F(MRNFStrategyTest, RayDepthStateFollowsItsSplats) {
             for (int k = 0; k < stride; ++k)
                 rows[r * stride + k] = tag(means[3 * r], k);
         strategy._ray_depth_state.copy_from(
-            Tensor::from_vector(rows, TensorShape({size_t{n}, size_t{stride}}), Device::CUDA));
+            Tensor::from_vector(rows, TensorShape({size_t{n}, size_t{stride}}), Device::GPU));
     }
     const auto expect_tags = [&](const char* stage) {
         SCOPED_TRACE(stage);
@@ -2252,7 +2408,7 @@ TEST_F(MRNFStrategyTest, RayDepthStateFollowsItsSplats) {
     expect_tags("reorder");
 
     const auto keep = Tensor::from_vector(std::vector<int>{1, 1, 0, 1, 1, 0, 1, 1, 1, 1}, TensorShape({size_t{n}}),
-                                          Device::CUDA)
+                                          Device::GPU)
                           .to(DataType::Bool);
     strategy.compact_splats(keep);
     ASSERT_EQ(splat.size(), n - 2);
@@ -2260,15 +2416,15 @@ TEST_F(MRNFStrategyTest, RayDepthStateFollowsItsSplats) {
 
     // Split rows 0 and 1: one child takes the freed row 7, the other is appended.
     const auto rows_before = strategy._ray_depth_state.cpu().to_vector();
-    const auto freed = Tensor::from_vector(std::vector<int>{7}, TensorShape({1}), Device::CUDA).to(DataType::Int64);
+    const auto freed = Tensor::from_vector(std::vector<int>{7}, TensorShape({1}), Device::GPU).to(DataType::Int64);
     strategy.mark_as_free(freed);
-    splat.deleted().index_put_(freed, Tensor::ones_bool({1}, Device::CUDA));
-    strategy._refine_weight_max = Tensor::zeros({static_cast<size_t>(splat.size())}, Device::CUDA);
+    splat.deleted().index_put_(freed, Tensor::ones_bool({1}, Device::GPU));
+    strategy._refine_weight_max = Tensor::zeros({static_cast<size_t>(splat.size())}, Device::GPU);
     auto visibility = strategy.visibility_accumulator();
     visibility.zero_();
-    const auto parents = Tensor::from_vector(std::vector<int>{0, 1}, TensorShape({2}), Device::CUDA).to(DataType::Int64);
-    strategy._refine_weight_max.index_put_(parents, Tensor::full({2}, 1.0f, Device::CUDA));
-    visibility.index_put_(parents, Tensor::full({2}, 1.0f, Device::CUDA));
+    const auto parents = Tensor::from_vector(std::vector<int>{0, 1}, TensorShape({2}), Device::GPU).to(DataType::Int64);
+    strategy._refine_weight_max.index_put_(parents, Tensor::full({2}, 1.0f, Device::GPU));
+    visibility.index_put_(parents, Tensor::full({2}, 1.0f, Device::GPU));
     const size_t size_before = splat.size();
     strategy.grow_and_split(1, 0);
     ASSERT_EQ(splat.size(), size_before + 1);
@@ -2310,10 +2466,10 @@ TEST_F(MRNFStrategyTest, RayDepthStateFollowsItsSplats) {
 // so ray_depth_inherit wrote an existing splat's state and read child rows past the end of the list.
 TEST_F(MRNFStrategyTest, SplitChildRowsAreExactPastFloat32Precision) {
     constexpr int64_t b = int64_t{1} << 24;
-    const auto reused = Tensor::from_vector(std::vector<int>{7}, TensorShape({1}), Device::CUDA).to(DataType::Int64);
+    const auto reused = Tensor::from_vector(std::vector<int>{7}, TensorShape({1}), Device::GPU).to(DataType::Int64);
     const auto expect_rows = [](const Tensor& rows, const std::vector<int64_t>& expected) {
         ASSERT_EQ(rows.dtype(), DataType::Int64);
-        ASSERT_EQ(rows.device(), Device::CUDA);
+        ASSERT_EQ(rows.device(), Device::GPU);
         ASSERT_EQ(rows.shape(), TensorShape({expected.size()}));
         EXPECT_EQ(rows.cpu().to_vector_int64(), expected);
     };
@@ -2966,6 +3122,84 @@ TEST_F(MRNFRecipeTest, RefineErrorIsTheCompressedViewMean) {
     EXPECT_EQ(got[2], 0.0f);
 }
 
+TEST_F(MRNFStrategyTest, OpportunityGrowthLifecycle) {
+    auto data = create_mrnf_test_splat_data();
+    MRNF strategy(data);
+    auto params = recipe_test_params(1010);
+    strategy.initialize(params);
+    strategy.set_training_dataset(make_hull_dataset());
+    EXPECT_EQ(strategy.growth_capacity(100), 1010);
+    EXPECT_FALSE(strategy.persistent_growth());
+    strategy.ensure_peak_rows();
+    FastGSFusedMrnfHooks hooks;
+    ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, hooks));
+    EXPECT_FALSE(hooks.fold.hold_invisible_means);
+
+    std::vector<std::shared_ptr<Camera>> views(1000, make_hull_camera(0, 0, 0, 0));
+    strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(views), DatasetConfig{}));
+    ASSERT_TRUE(strategy.persistent_growth());
+    // Scaling refine_every via --steps-scaler raises the persistent_growth threshold proportionally.
+    {
+        auto scaled_params = param::OptimizationParameters::mrnf_defaults();
+        scaled_params.scale_steps(2.0f); // refine_every=400 -> threshold max(800, 5*400)=2000
+        strategy.set_optimization_params(scaled_params);
+        EXPECT_FALSE(strategy.persistent_growth());
+        std::vector<std::shared_ptr<Camera>> many_views(2100, make_hull_camera(0, 0, 0, 0));
+        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(many_views), DatasetConfig{}));
+        EXPECT_TRUE(strategy.persistent_growth());
+        // Restore original 1000-view dataset and recipe params for the rest of the lifecycle checks.
+        strategy.set_optimization_params(params);
+        std::vector<std::shared_ptr<Camera>> restored_views(1000, make_hull_camera(0, 0, 0, 0));
+        strategy.set_training_dataset(std::make_shared<CameraDataset>(std::move(restored_views), DatasetConfig{}));
+    }
+    ASSERT_TRUE(strategy.prepare_fastgs_fused_mrnf_hooks(1, false, hooks));
+    EXPECT_TRUE(hooks.fold.hold_invisible_means);
+    EXPECT_EQ(strategy.growth_capacity(100), 109);
+    EXPECT_EQ(strategy.growth_capacity(1100), 1010);
+    EXPECT_DOUBLE_EQ(strategy.peak_half_life_steps(), 1000.0);
+    EXPECT_EQ(strategy.exchange_warmup_windows(), 2);
+
+    const size_t n = data.size();
+    const auto observe = [&](float error, float mass, float count) {
+        strategy._refine_weight_max.fill_(error);
+        strategy.visibility_accumulator().fill_(mass);
+        strategy._exchange_window_views = Tensor::full({n}, count, Device::GPU);
+        strategy.update_exchange_importance();
+    };
+    observe(6, 8, 2);
+    observe(0, 0, 0);
+    EXPECT_FLOAT_EQ(strategy._refine_weight_max.cpu().to_vector()[0], 3);
+    EXPECT_EQ(strategy.compute_refine_candidates().count_nonzero(), n);
+    observe(0, 8, 2);
+    EXPECT_FLOAT_EQ(strategy._refine_weight_max.cpu().to_vector()[0], 1.5f);
+    EXPECT_FALSE(strategy.select_exchange_victims(1).is_valid());
+    observe(0, 8, 8);
+    EXPECT_EQ(strategy.select_exchange_victims(1).numel(), 1u);
+    strategy._blend_peak.fill_(0.5f);
+    EXPECT_FALSE(strategy.select_exchange_victims(1).is_valid());
+
+    strategy._exchange_free_before_growth = Tensor::zeros_bool({n}, Device::GPU);
+    strategy.record_exchange_births(row_range(1, 2));
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[1], 0);
+    EXPECT_FLOAT_EQ(strategy._exchange_view_count.cpu().to_vector()[1], 0);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 6);
+
+    std::stringstream state(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(state);
+    strategy.reset_exchange_state();
+    strategy._initial_active = 0;
+    strategy.deserialize_trailing_state(state);
+    EXPECT_EQ(strategy.growth_capacity(100), 109);
+    EXPECT_EQ(strategy._exchange_windows, 4);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 6);
+    EXPECT_FLOAT_EQ(strategy._exchange_view_count.cpu().to_vector()[1], 0);
+    auto keep = Tensor::ones_bool({n}, Device::GPU);
+    keep.index_put_(row_range(0, 1), Tensor::zeros_bool({1}, Device::GPU));
+    strategy.compact_splats(keep);
+    ASSERT_EQ(strategy._opportunity_error.numel(), n - 1);
+    EXPECT_FLOAT_EQ(strategy._opportunity_error.cpu().to_vector()[0], 0);
+}
+
 // Exchange victims rank by contribution per covering view, floored at 5 % of the training views: 10 over 40
 // views (0.25) outranks 20 over 200 (0.1), and 1 seen once ranks as 1 / 5.
 TEST_F(MRNFRecipeTest, GrowthExchangeRanksByContributionPerView) {
@@ -2987,6 +3221,16 @@ TEST_F(MRNFRecipeTest, GrowthExchangeRanksByContributionPerView) {
     strategy._exchange_windows = strategy.exchange_warmup_windows() + 1;
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(1)), (std::vector<int64_t>{1}));
     EXPECT_EQ(selected_rows(strategy.select_exchange_victims(2)), (std::vector<int64_t>{1, 2}));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 5.0f);
+
+    // Multi-thousand-view linear walks must cap the view floor at 12 so once-visited walls aren't penalized.
+    std::vector<std::shared_ptr<Camera>> walk_cams;
+    walk_cams.reserve(600);
+    for (int i = 0; i < 600; ++i)
+        walk_cams.push_back(make_hull_camera(0.0f, 0.0f, 0.2f * static_cast<float>(i), i));
+    strategy.set_training_dataset(
+        std::make_shared<CameraDataset>(std::move(walk_cams), cfg, CameraDataset::Split::ALL));
+    EXPECT_FLOAT_EQ(strategy.exchange_view_floor(), 12.0f);
 }
 
 // Keep covered scales both decays by the row's reach: reach 1 gives the plain decay bit for bit, reach 0
@@ -3020,19 +3264,20 @@ TEST_F(MRNFRecipeTest, DecayScalesByReach) {
     EXPECT_GT(reach_o[2], plain_o[2]);
 }
 
-// At the cap both children shrink the longest and the smallest axis by 0.7, keep the middle one, and take
-// 1 - sqrt(1 - o), so that the two composite back to the parent's opacity; below the cap the split is the
-// ordinary one (long axis halved, 0.85 width, 0.6x opacity).
+// At the cap both children shrink the longest and the smallest axis by 0.60, keep the middle one, and
+// take opacity 1 - sqrt(1 - o) so the two composite back to o; below the cap the split is the ordinary
+// one (0.5 long, 0.85 width, 0.6x opacity).
 TEST_F(MRNFRecipeTest, SplitAtTheCapConservesTheOpacity) {
     constexpr size_t n = 200;
     const auto raw_of = [](const float alpha) { return std::log(alpha / (1.0f - alpha)); };
+    const float expected_cap_opacity = 1.0f - std::sqrt(0.5f);
     struct Case {
         int cap;
         std::array<float, 3> axes; // the unit parents' log scales after the split (longest first, ties by index)
         float opacity;
     };
     for (const auto& [cap, axes, opacity] :
-         {Case{200, {std::log(0.7f), std::log(0.7f), 0.0f}, 1.0f - std::sqrt(0.5f)},
+         {Case{200, {std::log(0.60f), std::log(0.60f), 0.0f}, expected_cap_opacity},
           Case{1000, {std::log(0.5f), std::log(0.85f), std::log(0.85f)}, 0.3f}}) {
         SCOPED_TRACE(cap);
         auto data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
@@ -3117,12 +3362,14 @@ TEST_F(MRNFRecipeTest, ConservingSplitCompositesToTheParentOpacity) {
     }
 }
 
-// The retire key ranks dead rows (peak < 0.01) first, by peak, then every other row by its reach
-// clamp(peak / opacity, 0, 1).
+// The retire key ranks dead rows (peak < 0.01) first, by peak, then every other row by
+// clamp(peak / max(opacity, 0.35), 0, 1): rows with opacity >= 0.35 rank by pure reach while
+// fainter front-floating haze cannot outrank an occluded opaque surface behind it.
 TEST_F(MRNFRecipeTest, RetireKeyRanksDeadRowsFirstThenByReach) {
     const auto raw_of = [](const float alpha) { return std::log(alpha / (1.0f - alpha)); };
-    const std::vector<float> peak{0.0f, 0.009f, 0.01f, 0.05f, 0.03f, 0.6f};
-    const std::vector<float> raw{raw_of(0.9f), raw_of(0.01f), raw_of(0.04f), raw_of(0.9f), raw_of(0.03f), raw_of(0.5f)};
+    const std::vector<float> peak{0.0f, 0.009f, 0.01f, 0.05f, 0.10f, 0.40f, 0.6f};
+    const std::vector<float> raw{raw_of(0.9f), raw_of(0.01f), raw_of(0.04f), raw_of(0.9f),
+                                 raw_of(0.10f), raw_of(0.40f), raw_of(0.5f)};
     const size_t n = peak.size();
     const auto peak_rows = Tensor::from_vector(peak, TensorShape({n}), Device::GPU);
     const auto raw_rows = Tensor::from_vector(raw, TensorShape({n}), Device::GPU);
@@ -3131,10 +3378,11 @@ TEST_F(MRNFRecipeTest, RetireKeyRanksDeadRowsFirstThenByReach) {
     const auto got = key.cpu().to_vector();
     EXPECT_EQ(got[0], -1.0f);
     EXPECT_NEAR(got[1], 0.009f - 1.0f, 1e-7f); // dead although its peak nearly matches its opacity
-    EXPECT_NEAR(got[2], 0.25f, 1e-5f);
-    EXPECT_NEAR(got[3], 0.05f / 0.9f, 1e-5f);
-    EXPECT_NEAR(got[4], 1.0f, 1e-5f); // faint and fully visible
-    EXPECT_EQ(got[5], 1.0f);
+    EXPECT_NEAR(got[2], 0.01f / 0.35f, 1e-5f); // faint (<0.35) floored at 0.35
+    EXPECT_NEAR(got[3], 0.05f / 0.9f, 1e-5f);  // opaque occluded surface ranks by reach
+    EXPECT_NEAR(got[4], 0.10f / 0.35f, 1e-5f); // faint unoccluded haze (<0.35) stays below solid wall
+    EXPECT_EQ(got[5], 1.0f);                   // semi-opaque (>=0.35) and fully visible keeps reach 1
+    EXPECT_EQ(got[6], 1.0f);
 }
 
 // From the first refine at the cap, 1.5 % of the live splats retire, tapering to 0 at grow_until_iter:
@@ -3193,14 +3441,19 @@ TEST_F(MRNFRecipeTest, RetireQuotaTakesDeadThenLowestReachAndKeepsLargeCoveredSp
     EXPECT_EQ(retire_rows(rising, {}, {55}, grace, &factor), (std::vector<int64_t>{56, 57, 58}));
     EXPECT_LT(factor[55], 0.5f);
     EXPECT_EQ(factor[56], 1.0f);
-    // Past the dead row 10, the lowest reach goes (12: 0.05 of 0.9, 11: 0.02 of 0.04); the faint row 13 shows all of
-    // its opacity and stays, although its peak is below both.
-    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.015f}}, {{11, 0.04f}, {12, 0.9f}, {13, 0.015f}},
+    // Past the dead row 10, the lowest key goes (12: 0.05/0.9=0.0556, 11: 0.02/0.35=0.0571);
+    // a visible row at or above the 0.35 floor (13: 0.35 of 0.35 -> key 1.0) stays.
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.35f}}, {{11, 0.04f}, {12, 0.9f}, {13, 0.35f}},
                           {}, {}, &factor),
               (std::vector<int64_t>{10, 11, 12}));
-    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.015f}, {14, 0.04f}},
-                          {{11, 0.04f}, {12, 0.9f}, {13, 0.015f}, {14, 0.9f}}, {}, {}, &factor),
-              (std::vector<int64_t>{10, 12, 14}));
+    // Faint front haze (13: peak=0.10, op=0.10 -> key 0.286) retires ahead of a partially occluded
+    // opaque surface behind it (14: peak=0.72, op=0.90 -> reach 0.80).
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {11, 0.02f}, {12, 0.05f}, {13, 0.10f}, {14, 0.72f}},
+                          {{11, 0.04f}, {12, 0.9f}, {13, 0.10f}, {14, 0.9f}}, {}, {}, &factor),
+              (std::vector<int64_t>{10, 11, 12}));
+    EXPECT_EQ(retire_rows({{10, 0.005f}, {12, 0.05f}, {13, 0.10f}, {14, 0.72f}},
+                          {{12, 0.9f}, {13, 0.10f}, {14, 0.9f}}, {}, {}, &factor),
+              (std::vector<int64_t>{10, 12, 13}));
 }
 
 // MRNF asks for rendered-only shape regularizers.
@@ -3209,4 +3462,1621 @@ TEST_F(MRNFRecipeTest, AsksForRenderedOnlyRegularizers) {
     MRNF strategy(data);
     strategy.initialize(recipe_test_params(32));
     EXPECT_TRUE(strategy.regularize_rendered_only());
+}
+
+TEST_F(MRNFStrategyTest, SparseEdgeScoreAccumulationMatchesDense) {
+    if (default_gpu_backend() != GpuBackend::CUDA)
+        GTEST_SKIP() << "Passes raw CUDA pointers.";
+    constexpr size_t n = 4099;
+    auto dense_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    auto sparse_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    dense_data.set_frozen_ranges({{100, 140}});
+    sparse_data.set_frozen_ranges({{100, 140}});
+
+    auto params = recipe_test_params(static_cast<int>(n));
+    params.use_edge_map = true;
+    params.start_refine = 10;
+    params.stop_refine = 1000;
+
+    MRNF dense_strat(dense_data);
+    MRNF sparse_strat(sparse_data);
+    dense_strat.initialize(params);
+    sparse_strat.initialize(params);
+
+    for (int step = 0; step < 3; ++step) {
+        const int iter = 20 + step;
+        auto dense_scratch = dense_strat.edge_score_scratch(iter);
+        auto sparse_scratch = sparse_strat.edge_score_scratch(iter);
+        ASSERT_TRUE(dense_scratch.is_valid());
+        ASSERT_TRUE(sparse_scratch.is_valid());
+
+        std::vector<float> host_scores(n, 0.0f);
+        std::vector<uint32_t> visible;
+        for (size_t i = 0; i < n; ++i) {
+            if ((i + static_cast<size_t>(step) * 7) % 5 == 0) {
+                visible.push_back(static_cast<uint32_t>(i));
+                if (i % 15 == 0) {
+                    host_scores[i] = 0.0f;
+                } else if (i % 25 == 0) {
+                    host_scores[i] = -0.25f;
+                } else if (i == 50) {
+                    host_scores[i] = std::numeric_limits<float>::quiet_NaN();
+                } else {
+                    host_scores[i] = 0.05f + 0.01f * static_cast<float>((i * 13 + step * 3) % 97);
+                }
+            }
+        }
+        // Step 2: test all-zero visible scores (median == 0 branch)
+        if (step == 2) {
+            std::fill(host_scores.begin(), host_scores.end(), 0.0f);
+        }
+
+        const auto scores_gpu = Tensor::from_vector(host_scores, TensorShape({n}), Device::GPU);
+        dense_scratch.copy_(scores_gpu);
+        sparse_scratch.copy_(scores_gpu);
+
+        dense_strat.on_edge_score_accumulated(iter);
+        sparse_strat.on_edge_score_accumulated_sparse(iter, row_list(visible));
+
+        // Verify sparse path leaves scratch zeroed and marked clean.
+        EXPECT_TRUE(sparse_strat._edge_view_scores_clean);
+        const auto sparse_scratch_after = sparse_strat._edge_view_scores.cpu().to_vector();
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_EQ(sparse_scratch_after[i], 0.0f) << "step=" << step << " row=" << i;
+        }
+
+        const auto dense_sum = dense_strat._edge_score_sum.cpu().to_vector();
+        const auto sparse_sum = sparse_strat._edge_score_sum.cpu().to_vector();
+        ASSERT_EQ(dense_sum.size(), sparse_sum.size());
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_NEAR(sparse_sum[i], dense_sum[i], 1e-6f) << "step=" << step << " row=" << i;
+        }
+    }
+}
+
+TEST_F(MRNFStrategyTest, SparseStepStatsFoldMatchesDenseAcrossSteps) {
+    if (default_gpu_backend() != GpuBackend::CUDA)
+        GTEST_SKIP() << "Passes raw CUDA pointers.";
+    constexpr size_t n = 1029;
+    auto dense_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    auto sparse_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    dense_data.set_frozen_ranges({{20, 45}});
+    sparse_data.set_frozen_ranges({{20, 45}});
+
+    auto params = recipe_test_params(static_cast<int>(n));
+    params.start_refine = 10;
+    params.stop_refine = 500;
+    params.grow_until_iter = 500;
+
+    MRNF dense_strat(dense_data);
+    MRNF sparse_strat(sparse_data);
+    dense_strat.initialize(params);
+    sparse_strat.initialize(params);
+    dense_strat.ensure_peak_rows();
+    sparse_strat.ensure_peak_rows();
+    dense_strat.ensure_densification_info_shape();
+    sparse_strat.ensure_densification_info_shape();
+
+    for (int step = 0; step < 12; ++step) {
+        const int backward_iter = 20 + step;
+        const int fold_iter = backward_iter + 1;
+
+        std::vector<float> row0(n, 0.0f), row1(n, 0.0f), step_peak(n, 0.0f);
+        std::vector<uint32_t> visible;
+        if (step != 5) { // step 5 exercises zero-visible decay
+            for (size_t i = 0; i < n; ++i) {
+                if ((i + static_cast<size_t>(step) * 11) % 4 == 0) {
+                    visible.push_back(static_cast<uint32_t>(i));
+                    row0[i] = (i % 8 == 0) ? 0.0f : (0.1f + 0.02f * static_cast<float>((i + step) % 19));
+                    row1[i] = (i % 12 == 0) ? 0.0f : (0.05f + 0.03f * static_cast<float>((i * 3 + step) % 23));
+                    step_peak[i] = (i % 16 == 0) ? 0.0f : (0.01f * static_cast<float>((i * 5 + step * 7) % 91));
+                }
+            }
+        }
+
+        const auto row0_gpu = Tensor::from_vector(row0, TensorShape({1, n}), Device::GPU);
+        const auto row1_gpu = Tensor::from_vector(row1, TensorShape({1, n}), Device::GPU);
+        const auto peak_gpu = Tensor::from_vector(step_peak, TensorShape({n}), Device::GPU);
+
+        dense_data._densification_info.slice(0, 0, 1).copy_(row0_gpu);
+        dense_data._densification_info.slice(0, 1, 2).copy_(row1_gpu);
+        dense_strat._step_blend_peak.copy_(peak_gpu);
+
+        sparse_data._densification_info.slice(0, 0, 1).copy_(row0_gpu);
+        sparse_data._densification_info.slice(0, 1, 2).copy_(row1_gpu);
+        sparse_strat._step_blend_peak.copy_(peak_gpu);
+
+        // Dense sequence (as executed in post_backward(fold_iter))
+        dense_strat.fold_step_stats_dense(fold_iter);
+
+        // Sparse sequence
+        ASSERT_TRUE(sparse_strat.fold_step_stats_sparse(backward_iter, row_list(visible)));
+    }
+
+    // Flush via for_each_gaussian_row (same contract as Morton reorder / refine)
+    dense_strat.for_each_gaussian_row([](Tensor&) {});
+    EXPECT_DOUBLE_EQ(dense_strat._blend_peak_scale, 1.0);
+    sparse_strat.for_each_gaussian_row([](Tensor&) {});
+    EXPECT_DOUBLE_EQ(sparse_strat._blend_peak_scale, 1.0);
+
+    const auto dense_err = dense_strat._refine_weight_max.cpu().to_vector();
+    const auto sparse_err = sparse_strat._refine_weight_max.cpu().to_vector();
+    const auto dense_info = dense_data._densification_info.cpu().to_vector();
+    const auto sparse_info = sparse_data._densification_info.cpu().to_vector();
+    const auto dense_peak = dense_strat._blend_peak.cpu().to_vector();
+    const auto sparse_peak = sparse_strat._blend_peak.cpu().to_vector();
+    const auto dense_step_peak = dense_strat._step_blend_peak.cpu().to_vector();
+    const auto sparse_step_peak = sparse_strat._step_blend_peak.cpu().to_vector();
+    const auto dense_renders = dense_strat._renders.cpu().to_vector();
+    const auto sparse_renders = sparse_strat._renders.cpu().to_vector();
+
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_NEAR(sparse_err[i], dense_err[i], 1e-6f) << "err row=" << i;
+        EXPECT_NEAR(sparse_peak[i], dense_peak[i], 1e-5f) << "peak row=" << i;
+        EXPECT_EQ(sparse_step_peak[i], 0.0f) << "step_peak row=" << i;
+        EXPECT_EQ(dense_step_peak[i], 0.0f);
+        EXPECT_EQ(sparse_renders[i], dense_renders[i]) << "renders row=" << i;
+    }
+    ASSERT_EQ(dense_info.size(), sparse_info.size());
+    for (size_t i = 0; i < dense_info.size(); ++i) {
+        EXPECT_NEAR(sparse_info[i], dense_info[i], 1e-6f) << "info idx=" << i;
+    }
+    if (dense_strat._exchange_window_views.is_valid()) {
+        ASSERT_TRUE(sparse_strat._exchange_window_views.is_valid());
+        const auto d_ex = dense_strat._exchange_window_views.cpu().to_vector();
+        const auto s_ex = sparse_strat._exchange_window_views.cpu().to_vector();
+        ASSERT_EQ(d_ex.size(), s_ex.size());
+        for (size_t i = 0; i < d_ex.size(); ++i) {
+            EXPECT_EQ(s_ex[i], d_ex[i]) << "exchange_window_views row=" << i;
+        }
+    }
+}
+
+TEST_F(MRNFStrategyTest, NoiseInjectionEarlyExitMatchesThreshold) {
+    constexpr size_t n = 256;
+    const float lr_mean = 1.6e-4f;
+    const float noise_weight = 5e5f;
+    const float median_scale = 0.25f;
+    const float scale = lr_mean * noise_weight;
+    const float min_factor = 1e-12f / scale;
+    const float max_p = 1.0f - std::pow(min_factor, 1.0f / 150.0f);
+    const float max_logit = std::log(max_p / (1.0f - max_p));
+
+    std::vector<float> raw_opac(n);
+    std::vector<float> vis(n, 1.0f);
+    for (size_t i = 0; i < n; ++i) {
+        if (i < 64) {
+            raw_opac[i] = -6.0f + 0.1f * static_cast<float>(i);
+        } else if (i < 128) {
+            // Sweep tightly across the max_logit boundary
+            raw_opac[i] = max_logit + (static_cast<float>(i) - 96.0f) * 1e-3f;
+        } else if (i < 192) {
+            // Well above max_logit (fast early exit)
+            raw_opac[i] = max_logit + 0.5f + 0.1f * static_cast<float>(i - 128);
+        } else {
+            raw_opac[i] = -2.0f;
+            vis[i] = 0.0f; // invisible
+        }
+    }
+    raw_opac[0] = std::numeric_limits<float>::quiet_NaN();
+    raw_opac[1] = std::numeric_limits<float>::infinity();
+    raw_opac[2] = -std::numeric_limits<float>::infinity();
+
+    auto means = Tensor::zeros({n, 3}, Device::GPU);
+    const auto opac_gpu = Tensor::from_vector(raw_opac, TensorShape({n}), Device::GPU);
+    const auto vis_gpu = Tensor::from_vector(vis, TensorShape({n}), Device::GPU);
+
+    const auto* ops = training_ops(default_gpu_backend()).mrnf;
+    ops->noise(means, opac_gpu, vis_gpu, {},
+               {.seed = 12345ULL, .lr_mean = lr_mean, .noise_weight = noise_weight, .median_scale = median_scale});
+
+    const auto out = means.cpu().to_vector();
+    // Low-opacity visible rows must receive non-zero noise; high-opacity / invisible / NaN / +inf rows must stay 0.
+    int nonzero_low = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float mag = std::abs(out[3 * i]) + std::abs(out[3 * i + 1]) + std::abs(out[3 * i + 2]);
+        if (i == 0 || i == 1 || i >= 192 || (i >= 128 && i < 192)) {
+            EXPECT_EQ(mag, 0.0f) << "row=" << i << " raw_opac=" << raw_opac[i];
+        } else if (raw_opac[i] < max_logit - 0.05f && vis[i] > 0.0f) {
+            if (mag > 0.0f) {
+                ++nonzero_low;
+            }
+        }
+    }
+    EXPECT_GT(nonzero_low, 30);
+
+    // Zero scale early return must leave means untouched.
+    auto means_zero = Tensor::ones({n, 3}, Device::GPU);
+    ops->noise(means_zero, opac_gpu, vis_gpu, {},
+               {.seed = 12345ULL, .lr_mean = 0.0f, .noise_weight = noise_weight, .median_scale = median_scale});
+    const auto out_zero = means_zero.cpu().to_vector();
+    for (float v : out_zero) {
+        EXPECT_EQ(v, 1.0f);
+    }
+}
+
+TEST_F(MRNFStrategyTest, KeepCoveredRequiresOpaqueBackingFloor) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    // Row 0: large translucent (op=0.20 < 0.35) -> NOT protected (1.0).
+    // Row 1: large opaque covered backing (op=0.60 >= 0.35, reach < 0.5) -> protected (0.01/0.60).
+    // Row 2: large opaque high reach -> 1.0.  Row 3: small opaque covered -> 1.0.
+    const auto peak = Tensor::from_vector(std::vector<float>{0.01f, 0.01f, 0.50f, 0.01f}, {4}, Device::GPU);
+    const auto renders = Tensor::full({4}, 100.0f, Device::GPU);
+    const auto raw_op = Tensor::from_vector(
+        std::vector<float>{raw_of(0.20f), raw_of(0.60f), raw_of(0.60f), raw_of(0.60f)}, {4}, Device::GPU);
+    const auto scales = Tensor::from_vector(
+        std::vector<float>{std::log(7.0f), 0, 0, std::log(7.0f), 0, 0, std::log(7.0f), 0, 0, std::log(2.0f), 0, 0},
+        {4, 3}, Device::GPU);
+    auto factor = Tensor::empty({4}, Device::GPU);
+    training_ops(default_gpu_backend()).mrnf->growth->covered_factor(peak, renders, raw_op, scales, 30.0f, 0.5f, std::log(6.0f), factor);
+    const auto f = factor.cpu().to_vector();
+    EXPECT_FLOAT_EQ(f[0], 1.0f);
+    EXPECT_NEAR(f[1], 0.01f / 0.60f, 1e-5f);
+    EXPECT_FLOAT_EQ(f[2], 1.0f);
+    EXPECT_FLOAT_EQ(f[3], 1.0f);
+}
+
+TEST_F(MRNFStrategyTest, StopRefineAndFinalIterationPruneSweeps) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(8, 0);
+    std::vector<float> o_host(8, raw_of(0.50f));
+    o_host[0] = raw_of(0.002f); // < 1/255: pruned at stop_refine
+    o_host[1] = raw_of(0.03f);  // in [1/255, 0.04): kept at stop_refine (renders=0) AND preserved at final polish
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {8, 1}, Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = 32;
+    strategy.initialize(opt);
+    splat_data._densification_info.zero_();
+
+    RenderOutput unused;
+    strategy.post_backward(3500, unused);
+    auto del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_TRUE(del[0]);
+    for (size_t i = 1; i < 8; ++i)
+        EXPECT_FALSE(del[i]);
+
+    // A row that decays below hard sub-raster opacity (< 1/255) during polish is still pruned at final step,
+    // while valid low-opacity backing splats [1/255, 0.04) are preserved because refill is no longer available.
+    o_host[2] = raw_of(0.001f);
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {8, 1}, Device::GPU));
+
+    EXPECT_TRUE(strategy.is_refining(4000));
+    strategy.post_backward(4000, unused);
+    del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_TRUE(del[0]);
+    EXPECT_FALSE(del[1]);
+    EXPECT_TRUE(del[2]);
+    for (size_t i = 3; i < 8; ++i)
+        EXPECT_FALSE(del[i]);
+}
+
+TEST_F(MRNFStrategyTest, CheckpointRoundTripPreservesPeakEvidenceAndSkyboxAfterSolid) {
+    if (!lfs::training::training_ops(lfs::core::default_gpu_backend()).background)
+        GTEST_SKIP() << "No sky background on this device";
+    constexpr int n = 8;
+    auto splat = create_mrnf_test_splat_data(n, 0);
+    param::TrainingParameters params;
+    params.optimization = vanilla_mrnf_params();
+    params.optimization.iterations = 3000;
+    params.optimization.max_cap = 32;
+    params.optimization.bg_mode = param::BackgroundMode::SolidColor;
+
+    MRNF strategy(splat);
+    strategy.initialize(params.optimization);
+    strategy.ensure_peak_rows();
+    const std::vector<float> raw_peaks = {0.10f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f};
+    const std::vector<float> renders = {1.0f, 5.0f, 12.0f, 35.0f, 40.0f, 60.0f, 0.0f, 100.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {size_t{n}}, Device::GPU));
+    strategy._renders.copy_(Tensor::from_vector(renders, {size_t{n}}, Device::GPU));
+    strategy._blend_peak_scale = 0.5;
+    strategy._retire_first_iter = 1200;
+
+    BackgroundSH skybox(3);
+    std::vector<float> coeffs(48, 0.0f);
+    coeffs[0] = 0.42f;
+    coeffs[1] = -0.17f;
+    coeffs[2] = 0.31f;
+    skybox.set_coefficient_values(coeffs);
+    skybox.step();
+    skybox.step();
+    const auto saved_sky_values = skybox.values().to_vector();
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    const auto saved = serialize_checkpoint(
+        stream, 1500, strategy, params, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &skybox);
+    ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+    // Appearance fast-skip cursor and fast skybox peek read the checkpoint even under SolidColor.
+    stream.clear();
+    stream.seekg(0);
+    ASSERT_TRUE(load_checkpoint_appearance(stream, saved->bytes));
+    stream.clear();
+    stream.seekg(0);
+    const auto header = load_checkpoint_header(stream, saved->bytes);
+    ASSERT_TRUE(header);
+    const auto sky_snap = load_checkpoint_skybox(stream, saved->bytes, *header);
+    ASSERT_TRUE(sky_snap.has_value());
+    EXPECT_FLOAT_EQ(sky_snap->coeffs[0], saved_sky_values[0]);
+
+    // Full load restores flushed _blend_peak, _renders, _retire_first_iter, and skybox.
+    auto restored_splat = create_mrnf_test_splat_data(n, 0);
+    MRNF restored(restored_splat);
+    restored.initialize(params.optimization);
+    param::TrainingParameters restored_params = params;
+    BackgroundSH restored_sky(0);
+    stream.clear();
+    stream.seekg(0);
+    const auto loaded_iter = load_checkpoint(stream, saved->bytes, restored, restored_params, nullptr, nullptr, nullptr,
+                                             {}, "mem_ckpt", nullptr, nullptr, nullptr, nullptr, &restored_sky);
+    ASSERT_TRUE(loaded_iter);
+    EXPECT_EQ(*loaded_iter, 1500);
+    EXPECT_EQ(restored._retire_first_iter, 1200);
+    EXPECT_DOUBLE_EQ(restored._blend_peak_scale, 1.0);
+    const auto r_peaks = restored._blend_peak.cpu().to_vector();
+    const auto r_renders = restored._renders.cpu().to_vector();
+    for (size_t i = 0; i < size_t{n}; ++i) {
+        EXPECT_NEAR(r_peaks[i], raw_peaks[i] * 0.5f, 1e-6f);
+        EXPECT_FLOAT_EQ(r_renders[i], renders[i]);
+    }
+    EXPECT_EQ(restored_sky.step_count(), 2);
+    EXPECT_EQ(restored_sky.values().to_vector(), saved_sky_values);
+
+    // Oversized (>4096 B) trailing skybox block length is rejected safely.
+    const uint64_t trail = header->params_json_offset + header->params_json_size;
+    std::string oversized = stream.str();
+    const uint64_t bogus_len = 8192;
+    oversized.resize(trail + sizeof(uint32_t) + sizeof(uint64_t) + bogus_len, '\0');
+    std::memcpy(oversized.data() + trail + sizeof(uint32_t), &bogus_len, sizeof(bogus_len));
+    std::istringstream bad_stream(oversized, std::ios::binary);
+    EXPECT_FALSE(load_checkpoint_skybox(bad_stream, oversized.size(), *header).has_value());
+}
+
+// Builds that predate the peak rows read MRNF sections up to version 3, and their appearance reader walks the
+// section to reach the grid. The peak rows go in the trailing strategy block; version 4 sections still load.
+TEST_F(MRNFStrategyTest, CheckpointSectionStaysReadableByOlderBuilds) {
+    constexpr int n = 8;
+    auto splat = create_mrnf_test_splat_data(n, 0);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 3000;
+    opt.max_cap = 32;
+
+    MRNF strategy(splat);
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+    const std::vector<float> peaks = {0.10f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f, 0.70f, 0.80f};
+    const std::vector<float> renders = {1.0f, 5.0f, 12.0f, 35.0f, 40.0f, 60.0f, 0.0f, 100.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(peaks, {size_t{n}}, Device::GPU));
+    strategy._renders.copy_(Tensor::from_vector(renders, {size_t{n}}, Device::GPU));
+    strategy._retire_first_iter = 1200;
+
+    std::stringstream section(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize(section);
+    std::string bytes = section.str();
+    uint32_t version = 0;
+    std::memcpy(&version, bytes.data() + sizeof(uint32_t), sizeof(version));
+    EXPECT_EQ(version, 3u);
+
+    // A version 4 section ends with the trailing state's fields (without its version).
+    std::stringstream trailing(std::ios::in | std::ios::out | std::ios::binary);
+    strategy.serialize_trailing_state(trailing);
+    bytes += trailing.str().substr(sizeof(uint32_t));
+    const uint32_t legacy_version = 4;
+    std::memcpy(bytes.data() + sizeof(uint32_t), &legacy_version, sizeof(legacy_version));
+
+    auto restored_splat = create_mrnf_test_splat_data(n, 0);
+    MRNF restored(restored_splat);
+    restored.initialize(opt);
+    std::istringstream legacy(bytes, std::ios::binary);
+    restored.deserialize(legacy);
+    EXPECT_EQ(legacy.peek(), std::char_traits<char>::eof());
+    EXPECT_EQ(restored._retire_first_iter, 1200);
+    EXPECT_EQ(restored._blend_peak.cpu().to_vector(), peaks);
+    EXPECT_EQ(restored._renders.cpu().to_vector(), renders);
+}
+
+TEST_F(MRNFStrategyTest, DeadGhostRecyclingPrunesLowPeakGhostsAndSparesTwigsNewbornsAndWalls) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    // 0,1: dead ghosts (op<0.04, eff_peak<0.04, renders>=30); 2,3: newborn/unrendered;
+    // 4: faint AA twig (eff_peak=0.05>=0.04); 5,6: >=0.04 backing/wall; 7: <1/255 always pruned.
+    splat_data.opacity_raw().copy_(Tensor::from_vector(
+        std::vector<float>{raw_of(0.025f), raw_of(0.03f), raw_of(0.02f), raw_of(0.02f),
+                           raw_of(0.03f), raw_of(0.05f), raw_of(0.80f), raw_of(0.002f)},
+        {n, 1}, Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = 32;
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+
+    const std::vector<float> raw_peaks{0.02f, 0.06f, 0.01f, 0.0f, 0.10f, 0.002f, 0.80f, 0.0f};
+    const std::vector<float> renders{35.0f, 30.0f, 29.0f, 0.0f, 80.0f, 80.0f, 80.0f, 0.0f};
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {n}, Device::GPU));
+    strategy._renders.copy_(Tensor::from_vector(renders, {n}, Device::GPU));
+    strategy._blend_peak_scale = 0.5;
+
+    EXPECT_EQ(strategy.build_prune_mask(2999).cpu().to_vector_bool(),
+              (std::vector<bool>{false, false, false, false, false, false, false, true}));
+    EXPECT_EQ(strategy.build_prune_mask(3000).cpu().to_vector_bool(),
+              (std::vector<bool>{true, true, false, false, false, false, false, true}));
+    EXPECT_DOUBLE_EQ(strategy._blend_peak_scale, 1.0);
+
+    strategy._blend_peak.copy_(Tensor::from_vector(raw_peaks, {n}, Device::GPU));
+    strategy._blend_peak_scale = 0.5;
+    RenderOutput dummy_out;
+    strategy.post_backward(static_cast<int>(opt.stop_refine), dummy_out);
+    EXPECT_EQ(splat_data.deleted().cpu().to_vector_bool(),
+              (std::vector<bool>{true, true, false, false, false, false, false, true}));
+}
+
+TEST_F(MRNFStrategyTest, CellCoverageGuardProtectsOccupiedCellsAndAllowsFloaters) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    // 8 splats across 2 cells (one at origin, one 500m away to verify 21-bit packed cell keys):
+    // Cell A (0,0,0):
+    //   0, 1: opaque raw-support surfels (at floor K=2 -> NEITHER may be evicted)
+    //   2:    off-surface floater (!raw_support) in Cell A -> MUST be accepted
+    //   3:    transparent raw-support splat (op=0.05 < 0.15) in Cell A -> MUST be accepted
+    // Cell B (500, 0, 0):
+    //   4, 5, 6, 7: 4 opaque raw-support surfels (s_tan=0.05m -> area ~0.00785 m^2 each)
+    //               With min_cell_count=2 and min_cell_area_m2=0.00736 (1.15 * 0.08^2),
+    //               at most 2 of 4 may be accepted so >= 2 survive!
+    constexpr size_t n = 8;
+    const float ls_tan = std::log(0.05f);
+    const float ls_nrm = std::log(0.004f);
+    const std::vector<float> means_h = {
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        0.02f,
+        0.03f,
+        0.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.02f,
+        0.02f,
+        500.03f,
+        0.02f,
+        0.02f,
+        500.02f,
+        0.03f,
+        0.02f,
+        500.03f,
+        0.03f,
+        0.02f,
+    };
+    std::vector<float> scales_h;
+    scales_h.reserve(n * 3);
+    for (size_t i = 0; i < n; ++i) {
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_tan);
+        scales_h.push_back(ls_nrm);
+    }
+    const std::vector<float> op_h = {
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.05f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+        raw_of(0.95f),
+    };
+    const std::vector<bool> raw_sup_h = {true, true, false, true, true, true, true, true};
+    const std::vector<bool> free_h(n, false);
+    const std::vector<bool> pruned_h(n, false);
+
+    const Tensor means = Tensor::from_vector(means_h, {n, 3}, Device::GPU);
+    const Tensor log_scales = Tensor::from_vector(scales_h, {n, 3}, Device::GPU);
+    const Tensor raw_op = Tensor::from_vector(op_h, {n}, Device::GPU);
+    const Tensor raw_sup = Tensor::from_vector(raw_sup_h, {n}, Device::GPU);
+    const Tensor free_mask = Tensor::from_vector(free_h, {n}, Device::GPU);
+    const Tensor pruned = Tensor::from_vector(pruned_h, {n}, Device::GPU);
+
+    // Candidate victims: all 8 rows in order.
+    Tensor cands_cpu = Tensor::empty({n}, Device::CPU, DataType::Int64);
+    for (size_t i = 0; i < n; ++i)
+        cands_cpu.ptr<int64_t>()[i] = static_cast<int64_t>(i);
+    const Tensor cands = cands_cpu.to(Device::GPU);
+    Tensor accepted = Tensor::zeros({n}, Device::GPU, DataType::Bool);
+
+    const auto* growth = training_ops(default_gpu_backend()).mrnf->growth;
+    if (!growth->filter_victims_by_cell_coverage)
+        GTEST_SKIP() << "This backend has no cell coverage guard.";
+    growth->filter_victims_by_cell_coverage(
+        means, log_scales, raw_op, raw_sup, free_mask, pruned, cands,
+        {.cell_size = 0.08f, .min_count = 2, .min_area = 1.15f * 0.08f * 0.08f}, accepted);
+    gpu_device_barrier(default_gpu_backend());
+
+    const auto acc_h = accepted.cpu().to_vector_bool();
+    // Cell A: rows 0 & 1 MUST be protected (at K=2 floor); rows 2 (floater) & 3 (transparent) accepted.
+    EXPECT_FALSE(acc_h[0]);
+    EXPECT_FALSE(acc_h[1]);
+    EXPECT_TRUE(acc_h[2]);
+    EXPECT_TRUE(acc_h[3]);
+
+    // Cell B (500m away): at most 2 of 4 accepted so >= 2 opaque surfels always survive!
+    int cell_b_accepted = 0;
+    for (size_t i = 4; i < 8; ++i)
+        cell_b_accepted += acc_h[i] ? 1 : 0;
+    EXPECT_EQ(cell_b_accepted, 2);
+}
+
+TEST_F(MRNFStrategyTest, ReplaceLowestOpacityWithSeedsResetsPerRowStrategyState) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    std::vector<float> o_host(n, raw_of(0.85f));
+    o_host[2] = raw_of(0.01f); // low-opacity victim
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+    strategy.ensure_peak_rows();
+    strategy._blend_peak.copy_(Tensor::full({n}, 0.005f, Device::GPU));
+    strategy._renders.copy_(Tensor::full({n}, 50.0f, Device::GPU));
+    strategy._exchange_windows = 7;
+    strategy._exchange_birth = Tensor::zeros({n}, Device::GPU);
+    strategy._exchange_importance_sum = Tensor::full({n}, 12.0f, Device::GPU);
+    strategy._exchange_view_count = Tensor::full({n}, 9.0f, Device::GPU);
+    strategy.set_raw_support_mask(Tensor::ones({n}, Device::GPU, DataType::Bool));
+    strategy.set_flat_class_mask(Tensor::ones({n}, Device::GPU, DataType::Bool));
+    // Also mark row 5 as a freed slot in _free_mask so BOTH the free-slot reuse path AND the
+    // low-opacity recycle path are exercised and verified for full per-row state reset.
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::GPU);
+    }
+
+    const std::vector<float> means = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    const std::vector<float> colors = {0.4f, 0.5f, 0.6f, 0.2f, 0.3f, 0.4f};
+    const std::vector<float> log_scales = {-3.0f, -2.5f};
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(means, colors, log_scales, /*opacity=*/0.25f);
+    ASSERT_EQ(inserted, 2u);
+
+    const auto peaks = strategy._blend_peak.cpu().to_vector();
+    const auto renders = strategy._renders.cpu().to_vector();
+    const auto births = strategy._exchange_birth.cpu().to_vector();
+    const auto imp = strategy._exchange_importance_sum.cpu().to_vector();
+    const auto views = strategy._exchange_view_count.cpu().to_vector();
+    const auto raw_sup = strategy._raw_support_mask.cpu().to_vector_bool();
+    const auto flat_cls = strategy._flat_class_mask.cpu().to_vector_bool();
+    for (const size_t row : {size_t{2}, size_t{5}}) {
+        EXPECT_FLOAT_EQ(peaks[row], 1.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(renders[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(births[row], 7.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(imp[row], 0.0f) << "row=" << row;
+        EXPECT_FLOAT_EQ(views[row], 0.0f) << "row=" << row;
+        EXPECT_FALSE(raw_sup[row]) << "row=" << row;
+        EXPECT_FALSE(flat_cls[row]) << "row=" << row;
+    }
+    EXPECT_TRUE(raw_sup[0]);
+    EXPECT_TRUE(flat_cls[0]);
+}
+
+TEST_F(MRNFStrategyTest, PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize) {
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    const auto sigmoid = [](const float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    constexpr size_t n = 8;
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    // Distinct coordinates so Morton reorder produces a non-trivial permutation we can verify via x-coord.
+    std::vector<float> means_h = {
+        7.0f, 0.0f, 0.0f, // row 0: planar
+        1.0f, 0.0f, 0.0f, // row 1: non-planar
+        5.0f, 0.0f, 0.0f, // row 2: low-opacity victim -> overwritten by seed
+        2.0f, 0.0f, 0.0f, // row 3: planar
+        6.0f, 0.0f, 0.0f, // row 4: removed via remove_gaussians
+        3.0f, 0.0f, 0.0f, // row 5: free slot -> overwritten by seed
+        0.0f, 0.0f, 0.0f, // row 6: non-planar
+        4.0f, 0.0f, 0.0f, // row 7: planar
+    };
+    splat_data.means().copy_(Tensor::from_vector(means_h, {n, 3}, Device::GPU));
+    std::vector<float> o_host(n, raw_of(0.999f));
+    o_host[2] = raw_of(0.01f);
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+    splat_data.scaling_raw().copy_(Tensor::full({n, 3}, std::log(0.10f), Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.max_cap = static_cast<int>(n);
+    opt.flat_init = true;
+    opt.max_flatness_ratio = 0.08f;
+    opt.use_lidar_priors = true;
+    opt.opacity_decay = 0.04f;
+    opt.scale_decay = 0.10f;
+    opt.opacity_decay_rendered_only = false;
+    strategy.initialize(opt);
+
+    std::vector<bool> planar_init = {true, false, true, true, true, true, false, true};
+    strategy.set_planar_surfel_mask(Tensor::from_vector(planar_init, {n}, Device::GPU));
+    {
+        std::vector<bool> free_h(n, false);
+        free_h[5] = true;
+        strategy._free_mask = Tensor::from_vector(free_h, {n}, Device::GPU);
+    }
+
+    // 1. Seed replacement clears planar bit on both the recycled low-op row (2) and free slot (5).
+    const size_t inserted = strategy.replace_lowest_opacity_with_seeds(
+        {5.5f, 0.0f, 0.0f, 3.5f, 0.0f, 0.0f},
+        {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f},
+        {-2.3f, -2.3f},
+        /*opacity=*/0.999f);
+    ASSERT_EQ(inserted, 2u);
+    {
+        const auto pm = strategy._planar_surfel_mask.cpu().to_vector_bool();
+        ASSERT_EQ(pm.size(), n);
+        EXPECT_TRUE(pm[0]);
+        EXPECT_FALSE(pm[1]);
+        EXPECT_FALSE(pm[2]); // overwritten victim cleared
+        EXPECT_TRUE(pm[3]);
+        EXPECT_TRUE(pm[4]);
+        EXPECT_FALSE(pm[5]); // overwritten free slot cleared
+        EXPECT_FALSE(pm[6]);
+        EXPECT_TRUE(pm[7]);
+    }
+
+    // 2. remove_gaussians (which calls compact_splats) preserves planar alignment on surviving rows.
+    std::vector<bool> rem_h(n, false);
+    rem_h[4] = true;
+    strategy.remove_gaussians(Tensor::from_vector(rem_h, {n}, Device::GPU));
+    ASSERT_EQ(static_cast<size_t>(splat_data.size()), n - 1);
+    ASSERT_EQ(strategy._planar_surfel_mask.numel(), n - 1);
+
+    // 3. Morton reorder keeps _planar_surfel_mask aligned with each splat's x-coordinate.
+    const auto morton_res = morton::apply_morton_reorder(
+        splat_data, &strategy.get_optimizer(), TensorExecutionTarget::default_queue(default_gpu_backend()),
+        [&](const morton::RowVisitor& visit) { strategy.for_each_gaussian_row(visit); });
+    ASSERT_TRUE(morton_res.applied);
+    const auto means_reordered = splat_data.means().cpu().to_vector();
+    const auto pm_reordered = strategy._planar_surfel_mask.cpu().to_vector_bool();
+    ASSERT_EQ(pm_reordered.size(), n - 1);
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float x = means_reordered[i * 3 + 0];
+        const bool expected_planar = (std::fabs(x - 7.0f) < 1e-3f) ||
+                                     (std::fabs(x - 2.0f) < 1e-3f) ||
+                                     (std::fabs(x - 4.0f) < 1e-3f);
+        EXPECT_EQ(pm_reordered[i], expected_planar) << "row=" << i << " x=" << x;
+    }
+
+    // 4. apply_decay grants opaque-preserving relief ONLY on planar rows after Morton reorder.
+    splat_data.opacity_raw().copy_(Tensor::full({n - 1, 1}, raw_of(0.999f), Device::GPU));
+    strategy.apply_decay(/*iter=*/100);
+    gpu_device_barrier(default_gpu_backend());
+    const auto op_after = splat_data.opacity_raw().cpu().to_vector();
+    for (size_t i = 0; i < n - 1; ++i) {
+        const float op = sigmoid(op_after[i]);
+        if (pm_reordered[i]) {
+            EXPECT_NEAR(op, 0.999f, 1e-4f) << "planar row=" << i;
+        } else {
+            EXPECT_LT(op, 0.97f) << "non-planar row=" << i;
+        }
+    }
+
+    // 5. deserialize() clears any stale _planar_surfel_mask.
+    std::stringstream ss;
+    strategy.serialize(ss);
+    ASSERT_TRUE(strategy._planar_surfel_mask.is_valid());
+    strategy.deserialize(ss);
+    EXPECT_FALSE(strategy._planar_surfel_mask.is_valid());
+}
+
+TEST_F(MRNFStrategyTest, PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe) {
+    constexpr size_t n = 32;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), /*sh_degree=*/3);
+    std::vector<float> o_host(n, raw_of(0.60f));
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.grow_until_iter = 3200;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+
+    auto& optimizer = strategy.get_optimizer();
+    const ParamType contiguous_types[] = {
+        ParamType::Means, ParamType::Sh0, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity};
+    for (const auto type : contiguous_types) {
+        optimizer.get_grad(type).fill_(5.0f);
+    }
+    auto* shN_state = optimizer.get_state_mutable(ParamType::ShN);
+    ASSERT_NE(shN_state, nullptr);
+    const auto layout_rest = static_cast<uint32_t>(splat_data.max_sh_coeffs_rest());
+    ASSERT_GT(layout_rest, 0u);
+    optimizer.step(1);
+    seed_shN_joint_nonzero(*shN_state, layout_rest);
+    ASSERT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 1) Preexisting free holes are carried as persistent refill debt even when pruned_count == 0
+    //    and iter >= grow_until_iter (replacement-only window).
+    strategy.soft_delete_rows(row_range(0, 4));
+    ASSERT_EQ(strategy.active_count(), n - 4);
+    strategy._refine_weight_max = Tensor::zeros({n}, Device::GPU);
+    strategy.visibility_accumulator().zero_();
+    // Only rows [20, 32) are eligible split parents so rows [4, 20) stay untouched in the same 256-row block.
+    const auto parent_range = row_range(20, 32);
+    strategy._refine_weight_max.index_put_(parent_range, Tensor::ones({12}, Device::GPU));
+    strategy.visibility_accumulator().index_put_(parent_range, Tensor::ones({12}, Device::GPU));
+    const auto mid_res = strategy.grow_and_split(3300, /*pruned_count=*/0, strategy.compute_refine_candidates(), 0);
+    EXPECT_EQ(mid_res.replacement_count, 4);
+    EXPECT_EQ(mid_res.growth_count, 0);
+    EXPECT_EQ(strategy.active_count(), n);
+    EXPECT_EQ(strategy.free_count(), 0u);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    for (size_t slot = 0; slot < 4; ++slot) {
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Means), slot, "Means");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Sh0), slot, "Sh0");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Scaling), slot, "Scaling");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Rotation), slot, "Rotation");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Opacity), slot, "Opacity");
+        expect_shN_joint_row_zero(*optimizer.get_state(ParamType::ShN), slot, layout_rest, "ShN");
+    }
+    // Untouched neighbor row in the same 256-row codec block retains its non-zero moments.
+    EXPECT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 2) At stop_refine, dead rows (< 1/255) are pruned AND immediately refilled back to max_cap
+    //    before evidence is discarded, with zeroed joint Adam state on all 6 recycled groups.
+    for (const auto type : contiguous_types) {
+        optimizer.get_grad(type).fill_(3.0f);
+    }
+    optimizer.step(2);
+    seed_shN_joint_nonzero(*shN_state, layout_rest);
+
+    o_host.assign(n, raw_of(0.60f));
+    o_host[0] = raw_of(0.001f);
+    o_host[1] = raw_of(0.001f);
+    o_host[2] = raw_of(0.03f); // valid low-opacity backing splat (renders == 0)
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+    strategy._refine_weight_max = Tensor::zeros({n}, Device::GPU);
+    strategy.visibility_accumulator().zero_();
+    strategy._refine_weight_max.index_put_(parent_range, Tensor::ones({12}, Device::GPU));
+    strategy.visibility_accumulator().index_put_(parent_range, Tensor::ones({12}, Device::GPU));
+    strategy._splat_data->_densification_info.slice(0, 3, 4).zero_();
+    strategy._splat_data->_densification_info.slice(0, 3, 4).squeeze(0).index_put_(
+        parent_range, Tensor::ones({12}, Device::GPU));
+
+    RenderOutput unused;
+    strategy.post_backward(3500, unused);
+    EXPECT_EQ(strategy.active_count(), n);
+    EXPECT_EQ(strategy.free_count(), 0u);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    for (size_t slot : {0u, 1u}) {
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Means), slot, "Means");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Sh0), slot, "Sh0");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Scaling), slot, "Scaling");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Rotation), slot, "Rotation");
+        expect_contiguous_joint_row_zero(*optimizer.get_state(ParamType::Opacity), slot, "Opacity");
+        expect_shN_joint_row_zero(*optimizer.get_state(ParamType::ShN), slot, layout_rest, "ShN");
+    }
+    EXPECT_TRUE(contiguous_joint_row_has_nonzero(*optimizer.get_state(ParamType::Means), 10));
+
+    // 3) At final polish iteration, valid low-opacity backing splats [1/255, 0.04) stay live,
+    //    while every hard-invalid class (non-finite opacity/means/scales/quats) is pruned.
+    o_host = splat_data.opacity_raw().cpu().to_vector();
+    o_host[2] = raw_of(0.03f);
+    o_host[3] = std::numeric_limits<float>::infinity();
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+
+    auto means_h = splat_data.means().cpu().to_vector();
+    means_h[4 * 3] = std::numeric_limits<float>::quiet_NaN();
+    splat_data.means().copy_(Tensor::from_vector(means_h, {n, 3}, Device::GPU));
+
+    auto scales_h = splat_data.scaling_raw().cpu().to_vector();
+    scales_h[5 * 3] = std::numeric_limits<float>::infinity();
+    splat_data.scaling_raw().copy_(Tensor::from_vector(scales_h, {n, 3}, Device::GPU));
+
+    auto rot_h = splat_data.rotation_raw().cpu().to_vector();
+    rot_h[6 * 4] = std::numeric_limits<float>::quiet_NaN();
+    splat_data.rotation_raw().copy_(Tensor::from_vector(rot_h, {n, 4}, Device::GPU));
+
+    strategy.post_backward(4000, unused);
+    const auto del = splat_data.deleted().cpu().to_vector_bool();
+    EXPECT_FALSE(del[2]); // valid low-opacity backing splat preserved
+    EXPECT_TRUE(del[3]);  // +Inf opacity pruned
+    EXPECT_TRUE(del[4]);  // NaN mean pruned
+    EXPECT_TRUE(del[5]);  // +Inf scale pruned
+    EXPECT_TRUE(del[6]);  // NaN quaternion pruned
+    EXPECT_EQ(strategy.active_count(), n - 4);
+}
+
+TEST_F(MRNFStrategyTest, ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots) {
+    constexpr size_t n = 16;
+    const auto raw_of = [](const float a) { return std::log(a / (1.0f - a)); };
+    auto splat_data = create_mrnf_test_splat_data(static_cast<int>(n), 0);
+    std::vector<float> o_host(n, raw_of(0.60f));
+    splat_data.opacity_raw().copy_(Tensor::from_vector(o_host, {n, 1}, Device::GPU));
+
+    MRNF strategy(splat_data);
+    auto opt = vanilla_mrnf_params();
+    opt.iterations = 4000;
+    opt.start_refine = 100;
+    opt.grow_until_iter = 3200;
+    opt.stop_refine = 3500;
+    opt.refine_every = 100;
+    opt.max_cap = static_cast<int>(n);
+    strategy.initialize(opt);
+
+    // Free rows [0, 4), then freeze [0, 2) so only [2, 4) are trainable free slots.
+    strategy.soft_delete_rows(row_range(0, 4));
+    splat_data.set_frozen_ranges({{0, 2}});
+    ASSERT_EQ(strategy.free_count(), 4u);
+    ASSERT_EQ(strategy.trainable_free_count(), 2u);
+
+    strategy._refine_weight_max = Tensor::ones({n}, Device::GPU);
+    strategy.visibility_accumulator().fill_(1.0f);
+    const auto res = strategy.grow_and_split(
+        3500, /*pruned_count=*/6, strategy.compute_refine_candidates(), /*exchange_quota=*/0, /*replace_only=*/true);
+    // Strictly fills the 2 trainable free slots without appending past n or triggering compaction.
+    EXPECT_EQ(res.replacement_count, 2);
+    EXPECT_EQ(res.growth_count, 0);
+    EXPECT_EQ(static_cast<size_t>(splat_data.size()), n);
+    EXPECT_EQ(strategy.trainable_free_count(), 0u);
+    EXPECT_EQ(strategy.free_count(), 2u);
+}
+
+TEST_F(MRNFStrategyTest, PeakSalienceProtectsHighPeakSmallSplats) {
+    // Row 0: large faint blob (cov=4.0, peak=0.05) -> 4^0.75 * 0.05^0.75 = 0.299
+    // Row 1: tiny crisp wire/detail splat (cov=0.5, peak=0.90) -> 0.5^0.75 * 0.9^0.75 = 0.549
+    auto ranked = Tensor::from_vector(std::vector<float>{4.0f, 0.5f}, {2}, Device::GPU);
+    const auto peak = Tensor::from_vector(std::vector<float>{0.05f, 0.90f}, {2}, Device::GPU);
+    const auto* growth = training_ops(default_gpu_backend()).mrnf->growth;
+    if (!growth->peak_salience_rank)
+        GTEST_SKIP() << "This backend has no peak salience ranking.";
+    growth->peak_salience_rank(ranked, peak, 0.75f, 0.75f);
+    const auto scores = ranked.cpu().to_vector();
+    EXPECT_NEAR(scores[0], std::pow(4.0f, 0.75f) * std::pow(0.05f, 0.75f), 1e-5f);
+    EXPECT_NEAR(scores[1], std::pow(0.5f, 0.75f) * std::pow(0.90f, 0.75f), 1e-5f);
+    EXPECT_GT(scores[1], scores[0]);
+}
+
+namespace {
+    // Helper: constructs a pinhole camera at `eye` looking at `target` with world-up `world_up`.
+    std::shared_ptr<Camera> make_oriented_camera(
+        const std::array<float, 3>& eye,
+        const std::array<float, 3>& target,
+        const std::array<float, 3>& world_up,
+        const int uid) {
+        auto normalize = [](std::array<float, 3> v) {
+            const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return std::array<float, 3>{v[0] / len, v[1] / len, v[2] / len};
+        };
+        auto cross = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+            return std::array<float, 3>{
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            };
+        };
+        const auto fwd = normalize({target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]});
+        // Camera convention: +Z forward, +X right, +Y down (-row1 = camera up).
+        const auto right = normalize(cross(fwd, world_up));
+        const auto down = normalize(cross(fwd, right));
+        std::vector<float> R_data = {
+            right[0],
+            right[1],
+            right[2],
+            down[0],
+            down[1],
+            down[2],
+            fwd[0],
+            fwd[1],
+            fwd[2],
+        };
+        std::vector<float> T_data = {
+            -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2]),
+            -(down[0] * eye[0] + down[1] * eye[1] + down[2] * eye[2]),
+            -(fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2]),
+        };
+        auto R = Tensor::from_vector(R_data, TensorShape({3, 3}), Device::CPU).to(Device::GPU);
+        auto T = Tensor::from_vector(T_data, TensorShape({3}), Device::CPU).to(Device::GPU);
+        return std::make_shared<Camera>(
+            R, T, 100.f, 100.f, 4.f, 4.f, Tensor(), Tensor(),
+            CameraModelType::PINHOLE, "cam_" + std::to_string(uid), "", std::filesystem::path{}, 8, 8, uid);
+    }
+
+    // Builds a dense planar ground patch across [-2.3, 2.3]^2 (with optional overhead canopy points
+    // and optional 3D rotation to test non-axis-aligned gravity frames) plus corner anchors at (+/-8, 0, +/-8).
+    SplatData make_dense_ground_cloud(
+        const int pts_per_cell = 5,
+        const bool add_roof_over_center = false,
+        const std::vector<std::array<float, 3>>& extra_points = {},
+        const float tilt_z_rad = 0.0f) {
+        constexpr int kGrid = 46;
+        constexpr float kCell = 0.10f;
+        constexpr float kHalf = 0.5f * static_cast<float>(kGrid) * kCell;
+        constexpr int kCornerAnchors = 45;
+        const int n = kGrid * kGrid * pts_per_cell + 4 * kCornerAnchors + static_cast<int>(extra_points.size());
+        auto sd = create_mrnf_test_splat_data(n, 0);
+        std::vector<float> means(static_cast<size_t>(n) * 3u, 0.0f);
+        std::vector<float> scales(static_cast<size_t>(n) * 3u, std::log(0.15f));
+        const float ct = std::cos(tilt_z_rad);
+        const float st = std::sin(tilt_z_rad);
+        auto rot = [&](const float x, const float y, const float z) -> std::array<float, 3> {
+            return {ct * x - st * y, st * x + ct * y, z};
+        };
+        int idx = 0;
+        for (int ix = 0; ix < kGrid; ++ix) {
+            for (int iz = 0; iz < kGrid; ++iz) {
+                const float bx = -kHalf + (static_cast<float>(ix) + 0.5f) * kCell;
+                const float bz = -kHalf + (static_cast<float>(iz) + 0.5f) * kCell;
+                const bool under_roof = add_roof_over_center && (std::abs(bx) <= 1.5f && std::abs(bz) <= 1.5f);
+                for (int k = 0; k < pts_per_cell; ++k) {
+                    const float jitter = 0.005f * static_cast<float>((k % 3) - 1);
+                    const float y =
+                        (under_roof && k >= pts_per_cell - 2) ? 12.0f : (0.005f * static_cast<float>(k));
+                    const auto p = rot(bx + jitter, y, bz - jitter);
+                    means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+                    means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+                    means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+                    ++idx;
+                }
+            }
+        }
+        const float corners[4][2] = {{-8.0f, -8.0f}, {-8.0f, 8.0f}, {8.0f, -8.0f}, {8.0f, 8.0f}};
+        for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < kCornerAnchors; ++k) {
+                const auto p = rot(corners[c][0], 0.0f, corners[c][1]);
+                means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+                means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+                means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+                ++idx;
+            }
+        }
+        for (const auto& ep : extra_points) {
+            const auto p = rot(ep[0], ep[1], ep[2]);
+            means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+            means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+            means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+            ++idx;
+        }
+        sd.means().copy_(Tensor::from_vector(means, {static_cast<size_t>(n), 3}, Device::GPU));
+        sd.scaling_raw().copy_(Tensor::from_vector(scales, {static_cast<size_t>(n), 3}, Device::GPU));
+        return sd;
+    }
+
+    std::shared_ptr<CameraDataset> make_orbit_above_ground_dataset(
+        const int count,
+        const float radius = 2.0f,
+        const float height = 1.0f,
+        const bool bilateral = false,
+        const bool flipped_up = false,
+        const float tilt_z_rad = 0.0f) {
+        const float ct = std::cos(tilt_z_rad);
+        const float st = std::sin(tilt_z_rad);
+        auto rot = [&](const std::array<float, 3>& v) -> std::array<float, 3> {
+            return {ct * v[0] - st * v[1], st * v[0] + ct * v[1], v[2]};
+        };
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const float ang = 2.0f * 3.14159265f * static_cast<float>(i) / static_cast<float>(count);
+            const float sign_h = (bilateral && (i % 2 == 1)) ? -1.0f : 1.0f;
+            const auto eye = rot({radius * std::cos(ang), sign_h * height, radius * std::sin(ang)});
+            const auto up = rot((flipped_up && (i % 2 == 1)) ? std::array<float, 3>{0.0f, -1.0f, 0.0f}
+                                                             : std::array<float, 3>{0.0f, 1.0f, 0.0f});
+            cams.push_back(make_oriented_camera(eye, {0.0f, 0.0f, 0.0f}, up, i));
+        }
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        return std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL);
+    }
+} // namespace
+
+TEST_F(MRNFStrategyTest, SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries) {
+    // 1) Level orbit with ~27 deg downward pitch builds an active envelope recovering +Y gravity.
+    {
+        auto sd = make_dense_ground_cloud(/*pts_per_cell=*/5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        params.max_cap = static_cast<int>(sd.size());
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        EXPECT_TRUE(mrnf.subsurface_guard_active());
+        const auto kp = kernel_params(mrnf._support_envelope);
+        EXPECT_NEAR(kp.n_y, 1.0f, 0.02f);
+        EXPECT_GT(kp.nx, 0);
+        EXPECT_GT(kp.ny, 0);
+    }
+
+    // 2) Arbitrary tilted world gravity (35 deg around Z) is recovered accurately via lod_merge_math Jacobi.
+    {
+        constexpr float kTilt = 0.610865f; // 35 deg
+        auto sd = make_dense_ground_cloud(/*pts_per_cell=*/5, false, {}, kTilt);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, false, false, kTilt));
+        mrnf.initialize(params);
+        EXPECT_TRUE(mrnf.subsurface_guard_active());
+        const auto kp = kernel_params(mrnf._support_envelope);
+        EXPECT_NEAR(kp.n_x, -std::sin(kTilt), 0.02f);
+        EXPECT_NEAR(kp.n_y, std::cos(kTilt), 0.02f);
+        EXPECT_NEAR(kp.n_z, 0.0f, 0.02f);
+    }
+
+    // 3) Suppressed outlier seeds (opacity_raw <= -5.0f) are excluded so they cannot drag floor_h down.
+    {
+        std::vector<std::array<float, 3>> deep_outliers;
+        for (int i = 0; i < 600; ++i) {
+            const float x = -1.5f + 3.0f * static_cast<float>(i % 30) / 29.0f;
+            const float z = -1.5f + 3.0f * static_cast<float>(i / 30) / 19.0f;
+            deep_outliers.push_back({x, -12.0f, z});
+        }
+        auto sd = make_dense_ground_cloud(5, false, deep_outliers);
+        const size_t n = static_cast<size_t>(sd.size());
+        auto op_cpu = sd.opacity_raw().cpu().to_vector();
+        for (size_t i = n - deep_outliers.size(); i < n; ++i) {
+            op_cpu[i] = -10.0f;
+        }
+        sd.opacity_raw().copy_(Tensor::from_vector(op_cpu, {n, 1}, Device::GPU));
+
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        ASSERT_TRUE(mrnf.subsurface_guard_active());
+        EXPECT_GT(kernel_params(mrnf._support_envelope).floor_h, -1.0f);
+    }
+
+    // 4) Spread rejection marks ambiguous multi-layer cells as NaN and NEVER re-imputes them from neighbors.
+    {
+        auto sd = make_dense_ground_cloud(5, /*add_roof_over_center=*/true);
+        auto ds = make_orbit_above_ground_dataset(16, 2.0f, 1.0f);
+        std::vector<SupportEnvelopeCameraSample> cams;
+        for (const auto& cam : ds->get_cameras()) {
+            const auto pos = cam->cam_position().cpu().contiguous();
+            const float* p = pos.ptr<float>();
+            cams.push_back({{p[0], p[1], p[2]}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true});
+        }
+        SupportEnvelope env;
+        ASSERT_TRUE(env.build(cams, sd.means(), sd.opacity_raw(), /*max_spread_mult=*/2.0));
+        const auto kp = kernel_params(env);
+        const auto grid = env.grid().cpu().to_vector();
+        // Verify interior roof-over-ground cell at (0, 0) stays strictly NaN (not re-imputed),
+        // while an unambiguous single-layer outer ground cell around (2.0, 0.0) stays finite.
+        auto cell_at = [&](const float x, const float z) -> float {
+            const float u = x * kp.e1_x + z * kp.e1_z;
+            const float v = x * kp.e2_x + z * kp.e2_z;
+            const int iu = static_cast<int>(std::floor((u - kp.u0) * kp.inv_cell));
+            const int iv = static_cast<int>(std::floor((v - kp.v0) * kp.inv_cell));
+            EXPECT_GE(iu, 0);
+            EXPECT_LT(iu, kp.nx);
+            EXPECT_GE(iv, 0);
+            EXPECT_LT(iv, kp.ny);
+            return grid[static_cast<size_t>(iu) * static_cast<size_t>(kp.ny) + static_cast<size_t>(iv)];
+        };
+        EXPECT_TRUE(std::isnan(cell_at(0.0f, 0.0f)));
+        EXPECT_TRUE(std::isnan(cell_at(1.0f, 1.0f)));
+        EXPECT_TRUE(std::isfinite(cell_at(2.0f, 0.0f)));
+    }
+
+    // 5) Fail-open cases: bilateral cameras, incoherent camera-up, pitched straight-line pass,
+    //    and disabled modes (LiDAR, flat_init, random, GUT, stop_refine == 0).
+    {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, /*bilateral=*/true));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, false, /*flipped_up=*/true));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    {
+        // Straight-line pitched pass (degenerate right-axis fan with up_coherence < 0.90) must fail open.
+        auto sd = make_dense_ground_cloud(5);
+        std::vector<std::shared_ptr<Camera>> cams;
+        for (int i = 0; i < 12; ++i) {
+            const float x = -1.5f + 0.25f * static_cast<float>(i);
+            cams.push_back(make_oriented_camera({x, 1.5f, 1.5f}, {x, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, i));
+        }
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    for (int mode = 0; mode < 5; ++mode) {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        if (mode == 0)
+            params.use_lidar_priors = true;
+        else if (mode == 1)
+            params.flat_init = true;
+        else if (mode == 2)
+            params.random = true;
+        else if (mode == 3)
+            params.gut = true;
+        else
+            params.stop_refine = 0;
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active()) << "mode=" << mode;
+    }
+}
+
+TEST_F(MRNFStrategyTest, ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain) {
+    if (default_gpu_backend() != GpuBackend::CUDA)
+        GTEST_SKIP() << "Passes raw CUDA pointers.";
+    // Ground patch spans [-2.3, 2.3]^2 with h_cut ~ -0.30, min_depth = 0.5 * floor_margin.
+    // All 6 rows are keep-covered oversized quiet dead rows; only geometry & observer validity differ:
+    //  0: True descending DDA crossing: anchor (0,+1,0) -> outer deep (6,-4,0), crosses h_cut inside grid -> RETIRE (cat=2)
+    //  1: Ray above terrain: anchor (0,+10,0) -> outer deep (6,-10,0), stays h>=+2.3 over grid -> PROTECTED
+    //  2: Grazing horizon ray: anchor (0,+2,0) -> distant (100,+0.5,0), stays above h_cut -> PROTECTED
+    //  3: Ascending ray (observer below ground): anchor (0,-2,0) -> (6,-1,0) -> PROTECTED
+    //  4: Missing/unobserved anchor (v=-1): outer deep (6,-4,0) -> PROTECTED (rej_no_anchor++)
+    //  5: True local burial inside grid: anchor (0,+1,0) -> local buried (0,-2,0) -> RETIRE (cat=1)
+    auto sd = make_dense_ground_cloud(5);
+    MRNF mrnf(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf.initialize(params);
+    ASSERT_TRUE(mrnf.subsurface_guard_active());
+
+    constexpr size_t N = 6;
+    const auto means = Tensor::from_vector(
+        std::vector<float>{
+            6.0f,
+            -4.0f,
+            0.0f,
+            6.0f,
+            -10.0f,
+            0.0f,
+            100.0f,
+            +0.5f,
+            0.0f,
+            6.0f,
+            -1.0f,
+            0.0f,
+            6.0f,
+            -4.0f,
+            0.0f,
+            0.0f,
+            -2.0f,
+            0.0f,
+        },
+        {N, 3}, Device::GPU);
+    const auto ray_state = Tensor::from_vector(
+        std::vector<float>{
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +10.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +2.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            -2.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            -1.0f,
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+        },
+        {N, 6}, Device::GPU);
+    const auto log_scales = Tensor::full({N, 3}, std::log(2.0f), Device::GPU);
+    const auto peak = Tensor::zeros({N}, Device::GPU);
+    const auto renders = Tensor::full({N}, 40.0f, Device::GPU);
+    const auto raw_op = Tensor::full({N}, 3.0f, Device::GPU);
+    const auto covered = Tensor::zeros({N}, Device::GPU);
+    const auto proj = Tensor::full({N}, 20.0f, Device::GPU);
+    const auto win_err = Tensor::zeros({N}, Device::GPU);
+    auto diag_dev = Tensor::zeros({5}, Device::GPU, DataType::Int32);
+    auto cat_dev = Tensor::zeros({N}, Device::GPU, DataType::UInt8);
+
+    lfs::training::mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+    subsurf.env = kernel_params(mrnf._support_envelope);
+    subsurf.means = means.ptr<float>();
+    subsurf.log_scales = log_scales.ptr<float>();
+    subsurf.ray_depth_state = ray_state.ptr<float>();
+    subsurf.rendered_count = proj.ptr<float>();
+    subsurf.window_error = win_err.ptr<float>();
+    subsurf.min_proj = 10.0f;
+    subsurf.max_reach = 0.03f;
+    subsurf.giant_log_size_floor = std::log(1.0f);
+    subsurf.min_depth = 0.5f * subsurf.env.floor_margin;
+    subsurf.enable_local = true;
+    subsurf.enable_ray_crossing = true;
+    subsurf.diag_counts = reinterpret_cast<uint32_t*>(diag_dev.ptr<int32_t>());
+    subsurf.category_out = cat_dev.ptr<uint8_t>();
+
+    auto eligible = Tensor::empty({N}, Device::GPU, DataType::Bool);
+    auto key = Tensor::empty({N}, Device::GPU, DataType::Float32);
+    lfs::training::mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+        peak.ptr<float>(), renders.ptr<float>(), raw_op.ptr<float>(),
+        nullptr, nullptr, nullptr, 0, covered.ptr<float>(),
+        30.0f, 0.5f, 0.01f, N, eligible.ptr<bool>(), key.ptr<float>(), nullptr, &subsurf);
+
+    const auto elig_v = eligible.cpu().to_vector_bool();
+    const auto key_v = key.cpu().to_vector();
+    const auto cat_v = cat_dev.cpu().contiguous();
+    const uint8_t* cats = cat_v.ptr<uint8_t>();
+    const auto diag_v = diag_dev.cpu().contiguous();
+    const int32_t* dc = diag_v.ptr<int32_t>();
+
+    EXPECT_TRUE(elig_v[0]); // true descending DDA crossing
+    EXPECT_EQ(cats[0], 2u);
+    EXPECT_NEAR(key_v[0], -1.0f, 1e-5f);
+    EXPECT_FALSE(elig_v[1]); // stays above terrain over entire supported grid
+    EXPECT_FALSE(elig_v[2]); // horizon ray above terrain
+    EXPECT_FALSE(elig_v[3]); // ascending ray
+    EXPECT_FALSE(elig_v[4]); // missing observer anchor
+    EXPECT_TRUE(elig_v[5]);  // local burial
+    EXPECT_EQ(cats[5], 1u);
+    EXPECT_NEAR(key_v[5], -1.0f, 1e-5f);
+    EXPECT_EQ(dc[0], 1); // cand_local
+    EXPECT_EQ(dc[1], 1); // cand_ray
+    EXPECT_EQ(dc[2], 1); // rej_no_anchor
+    EXPECT_EQ(dc[3], 0); // rej_high_reach
+    EXPECT_EQ(dc[4], 0); // rej_win_err
+}
+
+TEST_F(MRNFStrategyTest, ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes) {
+    if (default_gpu_backend() != GpuBackend::CUDA)
+        GTEST_SKIP() << "Passes raw CUDA pointers.";
+    // Part A: Direct kernel verification of every conservative veto and preserved dead/live key order:
+    //  0: buried giant, peak=0.0, reach=0.0, quiet -> ELIGIBLE (key=-1.000, cat=1)
+    //  1: buried giant, peak=0.005, reach~0.005, quiet -> ELIGIBLE (key=-0.995, cat=1)
+    //  2: buried giant, peak=0.02 >= dead_peak -> PROTECTED (rej_high_reach++)
+    //  3: buried giant, peak=0.008, op=0.20 => reach=0.04 >= 0.03 -> PROTECTED (rej_high_reach++)
+    //  4: buried giant, window_error=0.01 > 0 -> PROTECTED (rej_win_err++)
+    //  5: buried giant, opp_error=10 > view_count=5 -> PROTECTED
+    //  6: buried giant, proj=3 < min_proj=10 -> PROTECTED
+    //  7: buried giant, renders=10 < grace=30 -> PROTECTED (no grace bypass)
+    //  8: buried non-giant (log_scale < floor) -> PROTECTED
+    //  9: ordinary above-ground dead row (peak=0.002, covered_factor=1.0) -> ELIGIBLE (key=-0.998, cat=0)
+    auto sd_k = make_dense_ground_cloud(5);
+    MRNF mrnf_k(sd_k);
+    auto params_k = param::OptimizationParameters::mrnf_defaults();
+    mrnf_k.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf_k.initialize(params_k);
+    ASSERT_TRUE(mrnf_k.subsurface_guard_active());
+
+    constexpr size_t K = 10;
+    std::vector<float> means_k(K * 3u, 0.0f);
+    std::vector<float> ray_k(K * 6u, 0.0f);
+    std::vector<float> scales_k(K * 3u, std::log(2.0f));
+    for (size_t i = 0; i < K; ++i) {
+        means_k[i * 3u + 1u] = (i == 9) ? +0.2f : -1.5f;
+        ray_k[i * 6u + 1u] = +1.0f;
+        ray_k[i * 6u + 5u] = 1.0f;
+    }
+    scales_k[8 * 3u + 0u] = std::log(0.2f);
+    scales_k[8 * 3u + 1u] = std::log(0.2f);
+    scales_k[8 * 3u + 2u] = std::log(0.2f);
+
+    const auto means_t = Tensor::from_vector(means_k, {K, 3}, Device::GPU);
+    const auto ray_t = Tensor::from_vector(ray_k, {K, 6}, Device::GPU);
+    const auto scales_t = Tensor::from_vector(scales_k, {K, 3}, Device::GPU);
+    const auto peak_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.005f, 0.02f, 0.008f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.002f},
+        {K}, Device::GPU);
+    const auto renders_t = Tensor::from_vector(
+        std::vector<float>{40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 10.0f, 40.0f, 40.0f},
+        {K}, Device::GPU);
+    // Row 3 has logit(-1.386294) => sigmoid=0.20, so peak 0.008 => reach 0.04 >= 0.03.
+    const auto raw_op_t = Tensor::from_vector(
+        std::vector<float>{4.0f, 4.0f, 4.0f, -1.386294f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f},
+        {K}, Device::GPU);
+    const auto covered_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+        {K}, Device::GPU);
+    const auto proj_t = Tensor::from_vector(
+        std::vector<float>{20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 3.0f, 20.0f, 20.0f, 20.0f},
+        {K}, Device::GPU);
+    const auto win_err_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.01f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {K}, Device::GPU);
+    const auto opp_err_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {K}, Device::GPU);
+    const auto view_cnt_t = Tensor::full({K}, 5.0f, Device::GPU);
+    auto diag_t = Tensor::zeros({5}, Device::GPU, DataType::Int32);
+    auto cat_t = Tensor::zeros({K}, Device::GPU, DataType::UInt8);
+
+    lfs::training::mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+    subsurf.env = kernel_params(mrnf_k._support_envelope);
+    subsurf.means = means_t.ptr<float>();
+    subsurf.log_scales = scales_t.ptr<float>();
+    subsurf.ray_depth_state = ray_t.ptr<float>();
+    subsurf.rendered_count = proj_t.ptr<float>();
+    subsurf.window_error = win_err_t.ptr<float>();
+    subsurf.opp_error = opp_err_t.ptr<float>();
+    subsurf.view_count = view_cnt_t.ptr<float>();
+    subsurf.min_proj = 10.0f;
+    subsurf.max_reach = 0.03f;
+    subsurf.giant_log_size_floor = std::log(1.0f);
+    subsurf.min_depth = 0.5f * subsurf.env.floor_margin;
+    subsurf.enable_local = true;
+    subsurf.enable_ray_crossing = true;
+    subsurf.diag_counts = reinterpret_cast<uint32_t*>(diag_t.ptr<int32_t>());
+    subsurf.category_out = cat_t.ptr<uint8_t>();
+
+    auto elig_t = Tensor::empty({K}, Device::GPU, DataType::Bool);
+    auto key_t = Tensor::empty({K}, Device::GPU, DataType::Float32);
+    lfs::training::mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+        peak_t.ptr<float>(), renders_t.ptr<float>(), raw_op_t.ptr<float>(),
+        nullptr, nullptr, nullptr, 0, covered_t.ptr<float>(),
+        30.0f, 0.5f, 0.01f, K, elig_t.ptr<bool>(), key_t.ptr<float>(), nullptr, &subsurf);
+
+    const auto ev = elig_t.cpu().to_vector_bool();
+    const auto kv = key_t.cpu().to_vector();
+    const auto dv = diag_t.cpu().contiguous();
+    const int32_t* dc = dv.ptr<int32_t>();
+    EXPECT_TRUE(ev[0]);
+    EXPECT_TRUE(ev[1]);
+    EXPECT_FALSE(ev[2]);
+    EXPECT_FALSE(ev[3]);
+    EXPECT_FALSE(ev[4]);
+    EXPECT_FALSE(ev[5]);
+    EXPECT_FALSE(ev[6]);
+    EXPECT_FALSE(ev[7]);
+    EXPECT_FALSE(ev[8]);
+    EXPECT_TRUE(ev[9]);
+    // Exact original dead key ordering: row 0 (-1.0) < row 9 (-0.998) < row 1 (-0.995).
+    EXPECT_LT(kv[0], kv[9]);
+    EXPECT_LT(kv[9], kv[1]);
+    EXPECT_NEAR(kv[0], -1.0f, 1e-5f);
+    EXPECT_NEAR(kv[9], -0.998f, 1e-5f);
+    EXPECT_NEAR(kv[1], -0.995f, 1e-5f);
+    EXPECT_EQ(dc[0], 2); // cand_local
+    EXPECT_EQ(dc[1], 0); // cand_ray
+    EXPECT_EQ(dc[2], 0); // rej_no_anchor
+    EXPECT_EQ(dc[3], 2); // rej_high_reach (rows 2 and 3)
+    EXPECT_EQ(dc[4], 1); // rej_win_err (row 4)
+
+    // Part B: End-to-end MRNF::covered_factor() and MRNF::retire_lowest_reach() verification:
+    //  - Normal covered_factor() decay shelter stays intact (< 0.05) for buried and above-ground rows.
+    //  - Only retirement overrides keep_covered for row A, honoring frozen/free/pruned exclusions and budget.
+    std::vector<std::array<float, 3>> extra(5, {0.0f, 0.0f, 0.0f});
+    auto sd = make_dense_ground_cloud(5, false, extra);
+    const size_t n = static_cast<size_t>(sd.size());
+    const size_t row_a = n - 5;
+    const size_t row_b = n - 4;
+    const size_t row_c = n - 3;
+    const size_t row_d = n - 2;
+    const size_t row_e = n - 1;
+
+    MRNF mrnf(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    params.max_cap = static_cast<int>(n);
+    params.start_refine = 100;
+    params.refine_every = 50;
+    params.grow_until_iter = 2000;
+    params.stop_refine = 2500;
+    params.iterations = 3000;
+    mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf.initialize(params);
+    ASSERT_TRUE(mrnf.subsurface_guard_active());
+
+    // Move rows A, C, D, E below the built support envelope (simulating post-init subsurface drift)
+    // while placing row B above the ground.
+    auto means_cpu = sd.means().cpu().to_vector();
+    means_cpu[row_a * 3u + 1u] = -1.5f;
+    means_cpu[row_b * 3u + 1u] = +0.2f;
+    means_cpu[row_c * 3u + 1u] = -1.5f;
+    means_cpu[row_d * 3u + 1u] = -1.5f;
+    means_cpu[row_e * 3u + 1u] = -1.5f;
+    sd.means().copy_(Tensor::from_vector(means_cpu, {n, 3}, Device::GPU));
+
+    auto scales_cpu = sd.scaling_raw().cpu().to_vector();
+    auto op_cpu = sd.opacity_raw().cpu().to_vector();
+    for (size_t r : {row_a, row_b, row_c, row_d, row_e}) {
+        scales_cpu[r * 3 + 0] = std::log(2.0f);
+        scales_cpu[r * 3 + 1] = std::log(2.0f);
+        scales_cpu[r * 3 + 2] = std::log(2.0f);
+        op_cpu[r] = 3.0f;
+    }
+    sd.scaling_raw().copy_(Tensor::from_vector(scales_cpu, {n, 3}, Device::GPU));
+    sd.opacity_raw().copy_(Tensor::from_vector(op_cpu, {n, 1}, Device::GPU));
+    sd.set_frozen_ranges({{row_c, 1u}});
+
+    mrnf.ensure_peak_rows();
+    std::vector<float> peak_h(n, 0.9f);
+    std::vector<float> renders_h(n, 40.0f);
+    std::vector<float> proj_h(n, 20.0f);
+    std::vector<float> win_err_h(n, 0.0f);
+    std::vector<float> ray_h(n * 6u, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        ray_h[i * 6u + 1u] = +1.0f;
+        ray_h[i * 6u + 5u] = 1.0f;
+    }
+    for (size_t r : {row_a, row_b, row_c, row_d, row_e}) {
+        peak_h[r] = 0.005f;
+    }
+    mrnf._blend_peak.copy_(Tensor::from_vector(peak_h, {n}, Device::GPU));
+    mrnf._renders.copy_(Tensor::from_vector(renders_h, {n}, Device::GPU));
+    mrnf._rendered_count.copy_(Tensor::from_vector(proj_h, {n}, Device::GPU));
+    mrnf._refine_weight_max = Tensor::from_vector(win_err_h, {n}, Device::GPU);
+    mrnf._ray_depth_state = Tensor::from_vector(ray_h, {n, 6}, Device::GPU);
+
+    mrnf._free_mask.index_put_(
+        Tensor::from_vector(std::vector<int>{static_cast<int>(row_d)}, {1}, Device::GPU).to(DataType::Int64),
+        Tensor::ones_bool({1}, Device::GPU));
+    auto prune_mask = Tensor::zeros_bool({n}, Device::GPU);
+    prune_mask.index_put_(
+        Tensor::from_vector(std::vector<int>{static_cast<int>(row_e)}, {1}, Device::GPU).to(DataType::Int64),
+        Tensor::ones_bool({1}, Device::GPU));
+
+    // Normal covered_factor() remains completely unchanged (both row_a and row_b keep < 0.05 decay factor).
+    mrnf.update_covered_size_floor(prune_mask);
+    const auto cf = mrnf.covered_factor().cpu().to_vector();
+    EXPECT_LT(cf[row_a], 0.05f);
+    EXPECT_LT(cf[row_b], 0.05f);
+
+    mrnf.retire_lowest_reach(300, prune_mask);
+    const auto pm = prune_mask.cpu().to_vector_bool();
+    EXPECT_TRUE(pm[row_a]);  // buried quiet dead giant retired
+    EXPECT_FALSE(pm[row_b]); // above-ground covered giant protected
+    EXPECT_FALSE(pm[row_c]); // frozen excluded
+    EXPECT_FALSE(pm[row_d]); // free excluded
+    EXPECT_TRUE(pm[row_e]);  // remains already-pruned
+
+    const size_t active = mrnf.active_count();
+    const size_t expected_budget = MRNF::retire_count(300, 300, static_cast<int>(params.grow_until_iter), active - 1);
+    EXPECT_LE(mrnf._last_retired, expected_budget);
+}
+
+TEST_F(MRNFStrategyTest, SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat) {
+    auto sd = make_dense_ground_cloud(5);
+    MRNF src(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    src.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    src.initialize(params);
+    ASSERT_TRUE(src.subsurface_guard_active());
+
+    const auto src_kp = kernel_params(src._support_envelope);
+    const auto src_grid = src._support_envelope.grid().cpu().to_vector();
+
+    // 1) Round-trip without _opportunity_error: trailing version stays 1 (append-only for older builds!).
+    std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+    src.serialize(ss);
+    src.serialize_trailing_state(ss);
+
+    {
+        std::stringstream ss_hdr(ss.str(), std::ios::in | std::ios::binary);
+        auto sd_chk = make_dense_ground_cloud(5);
+        MRNF chk(sd_chk);
+        chk.initialize(params);
+        chk.deserialize(ss_hdr);
+        uint32_t trailing_ver = 0;
+        ss_hdr.read(reinterpret_cast<char*>(&trailing_ver), sizeof(trailing_ver));
+        EXPECT_EQ(trailing_ver, 1u);
+        // Legacy v1 reader parses peak state and lands directly on the "SENV" trailer tag.
+        chk.read_peak_state(ss_hdr);
+        uint32_t tag = 0;
+        ss_hdr.read(reinterpret_cast<char*>(&tag), sizeof(tag));
+        EXPECT_EQ(tag, 0x53454E56u);
+    }
+
+    auto sd_dst = make_dense_ground_cloud(5);
+    MRNF dst(sd_dst);
+    dst.initialize(params); // no dataset -> no envelope before load
+    EXPECT_FALSE(dst.subsurface_guard_active());
+    ss.seekg(0);
+    dst.deserialize(ss);
+    EXPECT_FALSE(dst._support_envelope.valid());
+    EXPECT_TRUE(dst._support_envelope_attempted);
+    dst.deserialize_trailing_state(ss);
+    ASSERT_TRUE(dst.subsurface_guard_active());
+
+    const auto dst_kp = kernel_params(dst._support_envelope);
+    const auto dst_grid = dst._support_envelope.grid().cpu().to_vector();
+    EXPECT_EQ(dst_kp.nx, src_kp.nx);
+    EXPECT_EQ(dst_kp.ny, src_kp.ny);
+    EXPECT_FLOAT_EQ(dst_kp.n_y, src_kp.n_y);
+    EXPECT_FLOAT_EQ(dst_kp.floor_h, src_kp.floor_h);
+    EXPECT_FLOAT_EQ(dst_kp.floor_margin, src_kp.floor_margin);
+    ASSERT_EQ(dst_grid.size(), src_grid.size());
+    for (size_t i = 0; i < src_grid.size(); ++i) {
+        if (std::isnan(src_grid[i])) {
+            EXPECT_TRUE(std::isnan(dst_grid[i]));
+        } else {
+            EXPECT_FLOAT_EQ(dst_grid[i], src_grid[i]);
+        }
+    }
+
+    // 2) Round-trip WITH _opportunity_error: trailing version stays 2 (append-only after opp payload).
+    const size_t n = static_cast<size_t>(sd.size());
+    src._opportunity_error = Tensor::zeros({n}, Device::GPU);
+    src._exchange_importance_sum = Tensor::zeros({n}, Device::GPU);
+    src._exchange_view_count = Tensor::ones({n}, Device::GPU);
+    src._exchange_birth = Tensor::zeros({n}, Device::GPU);
+    src._exchange_windows = 3;
+    src._initial_active = n;
+
+    std::stringstream ss_v2(std::ios::in | std::ios::out | std::ios::binary);
+    src.serialize_trailing_state(ss_v2);
+    {
+        uint32_t ver2 = 0;
+        ss_v2.seekg(0);
+        ss_v2.read(reinterpret_cast<char*>(&ver2), sizeof(ver2));
+        EXPECT_EQ(ver2, 2u);
+    }
+    ss_v2.seekg(0);
+    dst.deserialize_trailing_state(ss_v2);
+    EXPECT_TRUE(dst.subsurface_guard_active());
+    EXPECT_EQ(dst._exchange_windows, 3);
+
+    // 3) adopt_checkpoint_state transfers the loaded envelope cleanly.
+    auto sd_live = make_dense_ground_cloud(5);
+    MRNF live(sd_live);
+    live.initialize(params);
+    EXPECT_FALSE(live.subsurface_guard_active());
+    ASSERT_TRUE(live.can_adopt_checkpoint_state(dst));
+    live.adopt_checkpoint_state(dst);
+    EXPECT_TRUE(live.subsurface_guard_active());
+
+    // 4) Legacy v1 trailing state without SENV trailer loads cleanly without rebuilding from trained means.
+    std::stringstream ss_v1(std::ios::in | std::ios::out | std::ios::binary);
+    const uint32_t v1 = 1u;
+    ss_v1.write(reinterpret_cast<const char*>(&v1), sizeof(v1));
+    src.write_peak_state(ss_v1);
+    ss_v1.seekg(0);
+    live.deserialize_trailing_state(ss_v1);
+    EXPECT_FALSE(live._support_envelope.valid());
+    EXPECT_TRUE(live._support_envelope_attempted);
+
+    // 5) Corrupt envelope format version throws cleanly.
+    std::stringstream bad(std::ios::in | std::ios::out | std::ios::binary);
+    const uint32_t bad_fmt = 999u;
+    bad.write(reinterpret_cast<const char*>(&bad_fmt), sizeof(bad_fmt));
+    std::vector<char> pad(128, 0);
+    bad.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+    bad.seekg(0);
+    SupportEnvelope bad_env;
+    EXPECT_THROW(bad_env.read(bad), std::runtime_error);
 }

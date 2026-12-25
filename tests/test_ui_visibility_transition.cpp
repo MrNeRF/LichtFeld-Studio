@@ -2,12 +2,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/event_bridge/event_bridge.hpp"
+#include "gui/gui_focus_state.hpp"
 #include "gui/gui_manager.hpp"
+#include "gui/panel_registry.hpp"
 #include "licht_test_support.hpp"
+#include "operator/ops/model_alignment_ops.hpp"
 #include "p5_session_test_access.hpp"
 #include "project/session_state.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "scene/scene_manager.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include <algorithm>
 #include <chrono>
@@ -19,6 +23,14 @@
 #include <utility>
 
 namespace lfs::vis {
+    namespace {
+        struct TabPanel final : gui::IPanel {
+            void draw(const gui::PanelDrawContext&) override {}
+            // Only panels that draw themselves may float.
+            gui::PanelRenderCapabilities renderCapabilities() const override { return {.direct = true}; }
+        };
+    } // namespace
+
     class UiVisibilityTransitionTest : public ::testing::Test {
     protected:
         float previous_dpi_ = 1.0f;
@@ -95,6 +107,33 @@ namespace lfs::vis {
         EXPECT_FALSE(gui->ui_visibility_target_ready_);
         EXPECT_TRUE(gui->ui_visibility_layout_committed_);
 
+        // With the chrome hidden, only active point picking should request a
+        // new frame for passive mouse motion over this part of the viewport.
+        auto& scene = viewer.getSceneManager()->getScene();
+        scene.addSplat("Fixed", lfs::test::licht::make_splat(3));
+        scene.addSplat("Moving", lfs::test::licht::make_splat(3));
+        const glm::vec2 point(240.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        op::ModelAlignmentOperator alignment;
+        ASSERT_TRUE(alignment.begin(viewer.getViewport(), scene, *scene.getNode("Fixed"), *scene.getNode("Moving")));
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        // The last frame may still report that a dock panel owns the pointer.
+        auto& focus = gui::guiFocusState();
+        const bool previous_capture = focus.want_capture_mouse;
+        focus.want_capture_mouse = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        focus.want_capture_mouse = previous_capture;
+        constexpr glm::vec2 outside(1200.0f, 260.0f);
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = true;
+        EXPECT_TRUE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        gui->drawn_pointer_in_viewport_ = false;
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(outside.x, outside.y));
+        alignment.setPreview(glm::mat4(1.0f));
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+        alignment.end();
+        EXPECT_FALSE(gui->passiveMouseMoveNeedsRender(point.x, point.y));
+
         gui->ui_visibility_resize_active_ = true;
         gui->ui_visibility_layout_committed_ = false;
         gui->ui_visibility_target_ready_ = true;
@@ -149,6 +188,37 @@ namespace lfs::vis {
         // phase before the full viewport refresh is considered complete.
         EXPECT_TRUE(rendering->isViewportResizeDeferring());
         EXPECT_TRUE(rendering->hasPendingViewportResizeSettle());
+    }
+
+    TEST_F(UiVisibilityTransitionTest, RevealingATabOpensItsDockAndIgnoresFloatingPanels) {
+        VisualizerImpl viewer(projectOptions());
+        auto* const manager = viewer.getGuiManager();
+        ASSERT_NE(manager, nullptr);
+        auto& registry = gui::PanelRegistry::instance();
+        const std::string id = "test.reveal_tab";
+        gui::PanelInfo info;
+        info.panel = std::make_shared<TabPanel>();
+        info.id = id;
+        info.label = "Reveal Tab";
+        info.space = gui::PanelSpace::MainPanelTab;
+        ASSERT_TRUE(registry.register_panel(std::move(info)));
+
+        const auto collapsed = [&] { return viewer.screens().screen().dockCollapsed(true); };
+        const auto collapse = [&] {
+            viewer.screens().edit([](screen::Screen& screen) { screen.setDockCollapsed(true, true); });
+        };
+        collapse();
+        ASSERT_TRUE(collapsed());
+        manager->focusMainPanelTab("missing.panel");
+        EXPECT_TRUE(collapsed());
+        manager->focusMainPanelTab(id);
+        EXPECT_FALSE(collapsed());
+
+        collapse();
+        ASSERT_TRUE(registry.set_panel_space(id, gui::PanelSpace::Floating));
+        manager->focusMainPanelTab(id);
+        EXPECT_TRUE(collapsed());
+        registry.unregister_panel(id);
     }
 
     TEST_F(UiVisibilityTransitionTest, SideDockCollapseRoundTripsWithoutReplacingPreferredWidths) {

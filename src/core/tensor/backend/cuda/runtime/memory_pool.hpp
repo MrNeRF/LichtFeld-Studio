@@ -41,6 +41,7 @@ namespace lfs::core {
 
     enum class AllocMethod : uint8_t { Slab,
                                        Bucketed,
+                                       ExactCached,
                                        Async,
                                        Direct };
 
@@ -171,7 +172,12 @@ namespace lfs::core {
 
             void* ptr = nullptr;
 
-            if (bytes <= SLAB_ALLOC_THRESHOLD && slab_enabled_) {
+            // Route allocations >2 KiB past the slab allocator so infrequent
+            // 8-256 KiB buffers (e.g. appearance grids, small aux arrays) do
+            // not pin up to six 8 MiB slabs (~48 MiB) in VRAM during viewing
+            // or training.
+            constexpr size_t slab_threshold = 2048;
+            if (bytes <= slab_threshold && slab_enabled_) {
                 ptr = GPUSlabAllocator::instance().allocate(bytes, stream);
                 if (ptr) {
                     stats_.slab_allocs.fetch_add(1, std::memory_order_relaxed);
@@ -219,18 +225,42 @@ namespace lfs::core {
                                     ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
+                if (err != cudaErrorMemoryAllocation) {
+                    if (failure_status)
+                        *failure_status = err;
+                    return nullptr;
+                }
 #endif
             }
 
 #if CUDART_VERSION >= 12080
+            const bool exact_cacheable = SizeBucketedPool::instance().may_exact_cache(bytes);
+            if (exact_cacheable) {
+                ptr = SizeBucketedPool::instance().try_allocate_exact_cached(bytes, stream);
+                if (ptr) {
+                    stats_.bucket_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                    stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                    track_allocation(ptr, bytes, AllocMethod::ExactCached, stream);
+                    if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
+                        AllocationProfiler::instance().record_allocation(bytes, 3);
+                    }
+                    return ptr;
+                }
+            }
+
             {
                 const auto pre_call_state = sample_cuda_pre_call_state(stream);
                 cudaError_t err = cudaMallocAsync(&ptr, bytes, stream);
+                if (err == cudaErrorMemoryAllocation && exact_cacheable) {
+                    SizeBucketedPool::instance().trim_cache();
+                    err = cudaMallocAsync(&ptr, bytes, stream);
+                }
                 if (err == cudaSuccess) {
                     alloc_counter::record_site(alloc_counter::Site::PoolAsync);
                     stats_.async_allocs.fetch_add(1, std::memory_order_relaxed);
                     stats_.async_bytes.fetch_add(bytes, std::memory_order_relaxed);
-                    track_allocation(ptr, bytes, AllocMethod::Async, stream);
+                    track_allocation(
+                        ptr, bytes, exact_cacheable ? AllocMethod::ExactCached : AllocMethod::Async, stream);
                     if constexpr (LFS_ALLOCATION_PROFILING_ENABLED) {
                         AllocationProfiler::instance().record_allocation(bytes, 3);
                     }
@@ -240,6 +270,11 @@ namespace lfs::core {
                                     ::lfs::core::detail::format_cuda_safe("requested_bytes={}", bytes),
                                     LFS_SOURCE_SITE_CURRENT(),
                                     CudaFailureDisposition::LogOnly);
+                if (err != cudaErrorMemoryAllocation) {
+                    if (failure_status)
+                        *failure_status = err;
+                    return nullptr;
+                }
             }
 #endif
 
@@ -352,12 +387,37 @@ namespace lfs::core {
             // respect to stream retirement; otherwise a late free can repopulate
             // a cache with the stream after the cache has already been retagged.
             std::unique_lock stream_routing_lock(stream_routing_mutex_);
+            const auto status = cudaStreamSynchronize(stream);
             ensure_cuda_success(
-                cudaStreamSynchronize(stream), "cudaStreamSynchronize(stream)",
+                status, "cudaStreamSynchronize(stream)",
                 ::lfs::core::detail::format_cuda_safe("releasing CUDA memory-pool stream={}",
                                                       static_cast<void*>(stream)),
                 LFS_SOURCE_SITE_CURRENT(),
                 CudaFailureDisposition::LogOnly);
+            if (status != cudaSuccess) {
+                // The caller is about to destroy `stream`; sever every handle reference
+                // while quarantining affected allocations so unsynchronized work is
+                // neither reused nor freed against a dead stream handle.
+                {
+                    std::lock_guard<std::mutex> lock(map_mutex_);
+                    for (auto& entry : allocation_map_) {
+                        auto& info = entry.second;
+                        const bool had_extra = std::erase(info.extra_streams, stream) > 0;
+                        if (info.home_stream == stream) {
+                            info.home_stream = nullptr;
+                            info.quarantined = true;
+                        } else if (had_extra) {
+                            info.quarantined = true;
+                        }
+                    }
+                }
+                GPUSlabAllocator::instance().quarantine_stream(stream);
+                SizeBucketedPool::instance().quarantine_stream(stream);
+                PinnedMemoryAllocator::instance().release_stream(stream);
+                (void)cudaGetLastError();
+                retire_stream(stream);
+                return;
+            }
             {
                 std::lock_guard<std::mutex> lock(map_mutex_);
                 for (auto& entry : allocation_map_) {
@@ -516,10 +576,6 @@ namespace lfs::core {
                 return;
             }
 
-            // 64 MiB headroom: keep typical reuse fast (per-iter scratch buffers stay
-            // pool-resident) while letting the driver reclaim memory beyond peak
-            // densification spikes. UINT64_MAX hoards indefinitely and inflates
-            // cuda.pool.overhead at higher gaussian counts.
             uint64_t threshold = kReleaseThreshold;
             const cudaError_t attribute_status =
                 cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
@@ -592,6 +648,8 @@ namespace lfs::core {
         }
 
         void trim() {
+            if (cuda_device_lost())
+                return;
             SizeBucketedPool::instance().trim_cache();
 #if CUDART_VERSION >= 12080
             trim_default_pool("memory-pool trim");
@@ -599,6 +657,8 @@ namespace lfs::core {
         }
 
         void trim_cached_memory() {
+            if (cuda_device_lost())
+                return;
             if (suspend_deallocations_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -633,6 +693,8 @@ namespace lfs::core {
         // the CUDA pool has meaningful reclaimable slack, but avoid a device
         // sync for small transient fluctuations.
         void trim_cached_memory_if_reserved_unused_exceeds(const size_t threshold_bytes) {
+            if (cuda_device_lost())
+                return;
 #if CUDART_VERSION >= 12080
             int device = -1;
             cudaMemPool_t pool = nullptr;
@@ -677,6 +739,7 @@ namespace lfs::core {
             AllocMethod method = AllocMethod::Direct;
             cudaStream_t home_stream = nullptr;
             std::vector<cudaStream_t> extra_streams;
+            bool quarantined = false;
         };
 
         CudaMemoryPool() {
@@ -757,6 +820,9 @@ namespace lfs::core {
         // stream-ordered on home. The block is reusable the moment the GPU passes
         // the edges — no host sync, no deferred retention.
         void free_routed(void* ptr, const AllocationInfo& info) {
+            if (info.quarantined) {
+                return;
+            }
             for (cudaStream_t extra : info.extra_streams) {
                 // The legacy stream is bridged too: a non-blocking home stream has
                 // no implicit ordering against it. Bridging a destroyed capture
@@ -764,7 +830,8 @@ namespace lfs::core {
                 // first, but free must stay best-effort.
                 if (extra == info.home_stream || is_stream_retired(extra))
                     continue;
-                bridgeStreams(extra, info.home_stream);
+                if (!bridgeStreams(extra, info.home_stream))
+                    return; // Quarantine storage with an undrained reader.
             }
 
             switch (info.method) {
@@ -773,6 +840,9 @@ namespace lfs::core {
                 return;
             case AllocMethod::Bucketed:
                 SizeBucketedPool::instance().deallocate(ptr, info.size, info.home_stream);
+                return;
+            case AllocMethod::ExactCached:
+                SizeBucketedPool::instance().deallocate_exact(ptr, info.size, info.home_stream);
                 return;
             case AllocMethod::Direct:
                 if (const cudaError_t status = cudaFree(ptr); status != cudaSuccess) {
@@ -805,6 +875,7 @@ namespace lfs::core {
             switch (method) {
             case AllocMethod::Slab: return lfs::diagnostics::VramAllocationMethod::Slab;
             case AllocMethod::Bucketed: return lfs::diagnostics::VramAllocationMethod::Bucketed;
+            case AllocMethod::ExactCached: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Async: return lfs::diagnostics::VramAllocationMethod::Async;
             case AllocMethod::Direct: return lfs::diagnostics::VramAllocationMethod::Direct;
             }
@@ -906,8 +977,9 @@ namespace lfs::core {
         mutable std::mutex map_mutex_;
         std::shared_mutex stream_routing_mutex_;
         std::atomic<size_t> direct_alloc_count_{0};
-        // 64 MiB headroom; see configure().
-        static constexpr uint64_t kReleaseThreshold = std::uint64_t(64) << 20;
+        // 8 MiB headroom: exact training cache absorbs per-step image reuse
+        // while keeping the driver pool eager to release idle OS chunks.
+        static constexpr uint64_t kReleaseThreshold = std::uint64_t(8) << 20;
         std::mutex hold_mutex_;
         size_t freed_memory_holds_ = 0;
         bool slab_enabled_{false};

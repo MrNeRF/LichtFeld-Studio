@@ -588,7 +588,7 @@ def contents_rows(entry: Any, details: Any, plan: Any = None, *,
             label += ", " + tr("projects.contents.reachable" if reachable else "projects.contents.missing")
             r = row("dataset:external", "external", label, action="embed", action_label="projects.contents.embed",
                     secondary="locate", secondary_label="projects.contents.locate")
-            r["action_disabled"] = not reachable
+            r["action_disabled"] = not reachable or not value(params, "dataset_embedding_supported", True)
     has_thumbnail = bool(value(value(details, "card", None), "has_preview", False))
     row("thumbnail", "thumbnail", tr("projects.contents.thumbnail" if has_thumbnail else "projects.contents.add_thumbnail"),
         size_of("THMB") if has_thumbnail else 0, "thumbnail", "projects.contents.update" if has_thumbnail else "projects.contents.add", has_thumbnail)

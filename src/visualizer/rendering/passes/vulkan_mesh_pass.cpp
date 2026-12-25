@@ -100,7 +100,7 @@ namespace lfs::vis {
             float params[4];         // x = intensity, y = ambient, z = shadow_enabled
             float selection[4];      // x = emphasized, y = dim others, zw = reserved
             float light_vp[16];      // light view-projection (column-major) for shadow sampling
-            float camera_forward[4]; // xyz = world-space view direction
+            float camera_forward[4]; // xyz = world-space view direction, w = orthographic (1.0)
             float depth_view[4];     // x = enabled, y = near, z = far, w = grayscale
             float view[16];
             float projection[16];
@@ -425,14 +425,27 @@ namespace lfs::vis {
 
             color_format_cached = color_format;
             depth_format_cached = depth_format;
-            shadow_format = depth_format; // re-use the swapchain's depth format
+            // Shadow maps only sample depth; prefer depth-only D32_SFLOAT (4 B/px,
+            // no unused stencil plane) when supported by the device.
+            shadow_format = depth_format;
+            if (context->physicalDevice() != VK_NULL_HANDLE) {
+                VkFormatProperties props{};
+                vkGetPhysicalDeviceFormatProperties(
+                    context->physicalDevice(), VK_FORMAT_D32_SFLOAT, &props);
+                constexpr VkFormatFeatureFlags kShadowFeatures =
+                    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                if ((props.optimalTilingFeatures & kShadowFeatures) == kShadowFeatures) {
+                    shadow_format = VK_FORMAT_D32_SFLOAT;
+                }
+            }
 
             return createShadowSampler() &&
                    createLightDescriptorLayout() &&
                    createFrameLightResources() &&
                    createDummyShadow() &&
                    createMainPipelines(color_format, depth_format) &&
-                   createShadowPipeline(depth_format) &&
+                   createShadowPipeline(shadow_format) &&
                    createOverlayPipeline(color_format, depth_format);
         }
 
@@ -1708,6 +1721,8 @@ namespace lfs::vis {
             ubo.camera_forward[0] = -params.camera_backward.x;
             ubo.camera_forward[1] = -params.camera_backward.y;
             ubo.camera_forward[2] = -params.camera_backward.z;
+            // mesh.frag shades with a constant view vector when the rays are parallel.
+            ubo.camera_forward[3] = params.orthographic ? 1.0f : 0.0f;
             ubo.depth_view[0] = params.depth_view ? 1.0f : 0.0f;
             ubo.depth_view[1] = params.depth_view_min;
             ubo.depth_view[2] = params.depth_view_max;
@@ -2137,17 +2152,33 @@ namespace lfs::vis {
             }
 
             VkCommandBuffer shadow_cb = VK_NULL_HANDLE;
+            bool drained_for_shadow_release = false;
+            const auto drain_for_shadow_release = [&]() {
+                if (!drained_for_shadow_release) {
+                    drained_for_shadow_release = true;
+                    if (context) {
+                        (void)context->waitForSubmittedFrames();
+                    }
+                }
+            };
             for (const auto& item : params.items) {
-                if (!item.mesh || !item.shadow_enabled || item.shadow_map_resolution <= 0)
+                if (!item.mesh)
                     continue;
                 const auto* asset = assets->findMesh(item.mesh->id());
                 if (!asset)
                     continue;
                 const auto& mesh = *asset;
                 auto& gpu = mesh_shadows[item.mesh->id()];
-                if (gpu.groups.size() < params.draw_group_count)
-                    gpu.groups.resize(params.draw_group_count);
-                for (std::size_t group_index = 0; group_index < params.draw_group_count; ++group_index) {
+                // A shadow map nobody samples anymore gives its memory back.
+                const std::size_t groups =
+                    item.shadow_enabled && item.shadow_map_resolution > 0 ? params.draw_group_count : 0;
+                if (gpu.groups.size() > groups) {
+                    drain_for_shadow_release();
+                    for (std::size_t i = groups; i < gpu.groups.size(); ++i)
+                        destroyShadow(gpu.groups[i].shadow);
+                }
+                gpu.groups.resize(groups);
+                for (std::size_t group_index = 0; group_index < groups; ++group_index) {
                     auto& group = gpu.groups[group_index];
                     if (!ensureShadowTarget(group, item.shadow_map_resolution))
                         continue;

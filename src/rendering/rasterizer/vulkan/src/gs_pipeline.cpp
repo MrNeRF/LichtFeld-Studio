@@ -33,6 +33,8 @@
 #endif
 
 static constexpr size_t MAX_UNIFORM_SIZE = sizeof(VulkanGSRendererUniforms);
+static_assert(MAX_UNIFORM_SIZE == sizeof(VulkanGSRendererUniforms));
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) <= MAX_UNIFORM_SIZE);
 
 // The pre-wave renderer fits in the legacy 96-query budget. Each armed depth
 // wave adds one independently accumulated cumsum interval (begin + end), and
@@ -219,6 +221,22 @@ lfs::Error vksplatProgramError(const lfs::ErrorCode code, std::string detail, co
         .detail = std::move(detail),
         .detection = site,
     });
+}
+
+lfs::Status validateVksplatPushConstantLimit(const std::uint32_t required_bytes,
+                                             const std::uint32_t device_limit_bytes,
+                                             const std::string_view device_name) {
+    if (required_bytes <= device_limit_bytes) {
+        return {};
+    }
+    return lfs::Status::failure(vksplatProgramError(
+        lfs::ErrorCode::Unsupported,
+        std::format(
+            "VkSplat requires {} push-constant bytes, but device '{}' exposes only {} bytes",
+            required_bytes,
+            device_name.empty() ? "unknown" : device_name,
+            device_limit_bytes),
+        LFS_SOURCE_SITE_CURRENT()));
 }
 
 [[noreturn]] static void throwRendererContractViolation(std::string detail,
@@ -451,6 +469,15 @@ void VulkanGSPipeline::initializeExternal(VkInstance external_instance,
     }
     debug_name_writer_.initialize(device);
 
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(physical_device, &properties);
+    if (auto supported = validateVksplatPushConstantLimit(
+            static_cast<std::uint32_t>(MAX_UNIFORM_SIZE),
+            properties.limits.maxPushConstantsSize,
+            properties.deviceName);
+        !supported) {
+        throw lfs::Exception(std::move(supported).error());
+    }
     populateDeviceInfo(physical_device);
     createCommandPool();
     createFence();
@@ -771,10 +798,13 @@ void VulkanGSPipeline::cleanup() {
     command_queue = VK_NULL_HANDLE;
     queue_family_index = UINT32_MAX;
     pending_timeline_waits_.clear();
+    last_timeline_wait_values_.clear();
     last_timeline_signal_values_.clear();
+    next_submit_serial_ = 0;
     for (CommandBatchSlot& slot : command_batch_slots_) {
         slot.pending_signal = VK_NULL_HANDLE;
         slot.pending_signal_value = 0;
+        slot.pending_submit_serial = 0;
         slot.pending_timestamp_count = 0;
         slot.pending_timestamp_marks.clear();
     }
@@ -1196,8 +1226,23 @@ void VulkanGSPipeline::cancelCommandBatch() noexcept {
 }
 
 void VulkanGSPipeline::waitForPendingBatch() {
-    for (CommandBatchSlot& slot : command_batch_slots_) {
-        waitForPendingBatchSlot(slot);
+    std::vector<std::uint32_t> pending_slots;
+    pending_slots.reserve(command_batch_slots_.size());
+    for (std::uint32_t slot_idx = 0; slot_idx < command_batch_slots_.size(); ++slot_idx) {
+        const auto& slot = command_batch_slots_[slot_idx];
+        if (slot.pending_signal != VK_NULL_HANDLE && slot.pending_signal_value != 0) {
+            pending_slots.push_back(slot_idx);
+        }
+    }
+    // Wait and harvest in global submission order across ring wraparound and
+    // multiple timelines (render + buffer-retire growth splits).
+    std::sort(pending_slots.begin(), pending_slots.end(),
+              [this](const std::uint32_t a, const std::uint32_t b) {
+                  return command_batch_slots_[a].pending_submit_serial <
+                         command_batch_slots_[b].pending_submit_serial;
+              });
+    for (const std::uint32_t slot_idx : pending_slots) {
+        waitForPendingBatchSlot(command_batch_slots_[slot_idx]);
     }
 }
 
@@ -1239,6 +1284,24 @@ bool VulkanGSPipeline::wasTimelineSignalSubmitted(const VkSemaphore semaphore,
     }
     const auto it = last_timeline_signal_values_.find(semaphore);
     return it != last_timeline_signal_values_.end() && it->second >= value;
+}
+
+std::uint64_t VulkanGSPipeline::lastSubmittedTimelineSignalValue(
+    const VkSemaphore semaphore) const noexcept {
+    if (semaphore == VK_NULL_HANDLE) {
+        return 0;
+    }
+    const auto it = last_timeline_signal_values_.find(semaphore);
+    return it != last_timeline_signal_values_.end() ? it->second : 0;
+}
+
+std::uint64_t VulkanGSPipeline::lastSubmittedTimelineWaitValue(
+    const VkSemaphore semaphore) const noexcept {
+    if (semaphore == VK_NULL_HANDLE) {
+        return 0;
+    }
+    const auto it = last_timeline_wait_values_.find(semaphore);
+    return it != last_timeline_wait_values_.end() ? it->second : 0;
 }
 
 void VulkanGSPipeline::waitForPendingBatchSlot(CommandBatchSlot& slot) {
@@ -1287,8 +1350,44 @@ void VulkanGSPipeline::waitForPendingBatchSlot(CommandBatchSlot& slot) {
     collectTimestampResults(slot, slot.pending_timestamp_count);
     slot.pending_signal = VK_NULL_HANDLE;
     slot.pending_signal_value = 0;
+    slot.pending_submit_serial = 0;
     slot.pending_timestamp_count = 0;
     slot.pending_timestamp_marks.clear();
+}
+
+void VulkanGSPipeline::harvestCompletedTimestamps() {
+    std::vector<std::uint32_t> pending_slots;
+    pending_slots.reserve(command_batch_slots_.size());
+    for (std::uint32_t slot_idx = 0; slot_idx < command_batch_slots_.size(); ++slot_idx) {
+        if (commandBatchInProgress && slot_idx == active_command_batch_slot_) {
+            continue;
+        }
+        const auto& slot = command_batch_slots_[slot_idx];
+        if (slot.pending_signal == VK_NULL_HANDLE || slot.pending_signal_value == 0) {
+            continue;
+        }
+        pending_slots.push_back(slot_idx);
+    }
+    // Sort all pending slots by global submission order BEFORE polling readiness,
+    // then harvest only the contiguous completed prefix so a newer submission
+    // can never be harvested ahead of an older one that completed between polls.
+    std::sort(pending_slots.begin(), pending_slots.end(),
+              [this](const std::uint32_t a, const std::uint32_t b) {
+                  return command_batch_slots_[a].pending_submit_serial <
+                         command_batch_slots_[b].pending_submit_serial;
+              });
+    for (const std::uint32_t slot_idx : pending_slots) {
+        auto& slot = command_batch_slots_[slot_idx];
+        if (!timelineValueComplete(slot.pending_signal, slot.pending_signal_value)) {
+            break;
+        }
+        collectTimestampResults(slot, slot.pending_timestamp_count);
+        slot.pending_signal = VK_NULL_HANDLE;
+        slot.pending_signal_value = 0;
+        slot.pending_submit_serial = 0;
+        slot.pending_timestamp_count = 0;
+        slot.pending_timestamp_marks.clear();
+    }
 }
 
 void VulkanGSPipeline::collectTimestampResults(CommandBatchSlot& slot,
@@ -1328,6 +1427,20 @@ void VulkanGSPipeline::collectTimestampResults(CommandBatchSlot& slot,
     for (uint32_t i = 0; i < timestamp_count; i++)
         times[i] = 1e-9 * double(timestamps[i] - timestamps[0]) * timestampPeriod;
     auto time_updates = PerfTimer::update(times, slot.pending_timestamp_marks);
+    const VkSemaphore prev_signal = active_timer_callback_signal_;
+    const std::uint64_t prev_value = active_timer_callback_value_;
+    active_timer_callback_signal_ = slot.pending_signal;
+    active_timer_callback_value_ = slot.pending_signal_value;
+    struct SignalScopeReset {
+        VkSemaphore& signal;
+        std::uint64_t& value;
+        VkSemaphore prev_signal;
+        std::uint64_t prev_value;
+        ~SignalScopeReset() {
+            signal = prev_signal;
+            value = prev_value;
+        }
+    } signal_scope_reset{active_timer_callback_signal_, active_timer_callback_value_, prev_signal, prev_value};
     for (auto& callback : timerCallbacks)
         callback(time_updates);
 }
@@ -1612,6 +1725,11 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence,
     if (signal_semaphore != VK_NULL_HANDLE) {
         last_timeline_signal_values_[signal_semaphore] = signal_value;
     }
+    for (const PendingTimelineWait& wait : pending_timeline_waits_) {
+        auto& submitted = last_timeline_wait_values_[wait.semaphore];
+        submitted = std::max(submitted, wait.value);
+    }
+    pending_timeline_waits_.clear();
     if (signal_semaphore != VK_NULL_HANDLE && signal_value != 0) {
         using lfs::rendering::SubmissionFencePolicy;
         using lfs::rendering::SubmissionTransition;
@@ -1631,7 +1749,6 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence,
                 LFS_SOURCE_SITE_CURRENT());
         }
     }
-    pending_timeline_waits_.clear();
 
     commandBatchInProgress = false;
 
@@ -1724,6 +1841,7 @@ void VulkanGSPipeline::endCommandBatch(bool use_fence,
     if (!use_fence && signal_semaphore != VK_NULL_HANDLE && signal_value != 0) {
         slot.pending_signal = signal_semaphore;
         slot.pending_signal_value = signal_value;
+        slot.pending_submit_serial = ++next_submit_serial_;
         slot.pending_timestamp_count = timestampNumWritten;
         slot.pending_timestamp_marks = PerfTimer::takeMarkers();
         timestampNumWritten = 0;

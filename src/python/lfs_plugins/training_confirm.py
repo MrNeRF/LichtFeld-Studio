@@ -59,6 +59,33 @@ def _project_has_path() -> bool:
         return False
 
 
+def slam_project_blocked(*, capture_preview_nodes=(), publisher_root=None) -> bool:
+    if _training_is_active() or _project_has_path():
+        return True
+    if not lf.has_scene():
+        return False
+    if not capture_preview_nodes and publisher_root is None:
+        return True
+    scene = lf.get_scene()
+    if scene is None:
+        return True
+    if publisher_root is not None:
+        name, uuid = publisher_root
+        root = scene.get_node(name)
+        if root is None or root.uuid != uuid or root.parent_id != -1:
+            return True
+        nodes = {node.id: node for node in scene.get_nodes()}
+        owned = {root.id}
+        pending = list(root.children)
+        while pending:
+            child = pending.pop()
+            if child not in owned and child in nodes:
+                owned.add(child)
+                pending.extend(nodes[child].children)
+        return owned != nodes.keys()
+    return scene.has_training_data() or any(node.name not in capture_preview_nodes for node in scene.get_nodes())
+
+
 def _save_titled_project() -> bool:
     save = getattr(lf, "project_save", None)
     if not callable(save):

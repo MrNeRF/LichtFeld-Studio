@@ -25,6 +25,18 @@ class BorderPaletteTest(unittest.TestCase):
         self.assertRegex(document, r'id="rotation-value" class="text-body"')
         self.assertRegex(document, r'id="time-label" class="text-body"')
 
+    def test_training_preparation_status_uses_theme_colors(self):
+        source = (RESOURCES / "training.rcss").read_text()
+        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+        self.assertNotRegex(source, r"#[0-9a-fA-F]{3,8}\b|\brgba?\(")
+        theme = (RESOURCES / "training.theme.rcss").read_text()
+        overrides = theme[theme.index("/* Training panel theme overrides. */"):]
+        self.assertIn("background-color: @{success}",
+                      rule_body(overrides, ".training-preparation-indicator"))
+        self.assertRegex(
+            overrides,
+            r"\.training-status-badge\.is-active,\s*\.training-status-badge\.is-complete \{\s*color: @\{success\}")
+
     def test_rml_markup_does_not_embed_visual_style_rules(self):
         class StyleAudit(HTMLParser):
             def handle_starttag(self, tag, attrs):
@@ -151,7 +163,7 @@ class BorderPaletteTest(unittest.TestCase):
                 ".sam-box-handle": "@{white}",
             },
             "sequencer.theme.rcss": {
-                "#ply-sequence-clip.selected": "rgba(240, 245, 255, 255)",
+                "#ply-sequence-clip.selected": "@{text}",
                 ".keyframe.selected": "@{text}",
                 ".easing-indicator.secondary.ease-in": "@{secondary}",
                 ".easing-indicator.secondary.ease-out": "@{secondary}",

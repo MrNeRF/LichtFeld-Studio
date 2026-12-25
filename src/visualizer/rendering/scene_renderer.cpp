@@ -155,7 +155,7 @@ namespace lfs::vis {
                 expected_ = on && expected;
             }
             auto readOutputImageIntoCpuHwc(RenderTargetId t, core::Tensor& dst, int x, int y) const -> std::expected<void, std::string> override { return legacyMetalResult(native().readColor(t, dst, x, y)); }
-            auto sampleDepthAtPixel(const DepthSampleRequest& r) const -> std::expected<float, std::string> override { return legacyMetalResult(native().readDepth(r)); }
+            auto sampleDepth(const DepthSampleRequest& r) const -> std::expected<rendering::DepthSample, std::string> override { return legacyMetalResult(native().readDepth(r)); }
             auto submitReadbackTicket(const ReadbackRequest& request) const -> std::expected<uint64_t, std::string> override {
                 // As on Vulkan, a depth readback always copies the whole image.
                 const bool depth = request.kind == ReadbackRequest::Kind::Depth;
@@ -225,6 +225,7 @@ namespace lfs::vis {
             struct PointUpload {
                 core::Tensor source_positions, source_colors, positions, colors;
                 uint64_t positions_revision = 0, colors_revision = 0;
+                bool orthographic = false;
             };
             std::unordered_map<RenderTargetId, PointUpload, RenderTargetIdHash> uploads_;
             struct DepthReadback {
@@ -271,6 +272,7 @@ namespace lfs::vis {
                         }
                     };
                     auto& upload = uploads_[t];
+                    upload.orthographic = r.orthographic;
                     const auto cache = [](const core::Tensor*& input, core::Tensor& source, core::Tensor& resident,
                                           uint64_t revision, uint64_t& cached_revision, bool colors) {
                         if (!input || !input->is_valid() ||
@@ -310,7 +312,7 @@ namespace lfs::vis {
                     return result;
                 } catch (const std::exception& e) { return std::unexpected(e.what()); }
             }
-            lfs::Result<float> sampleDepthAtPixel(const DepthSampleRequest& request) override {
+            lfs::Result<rendering::DepthSample> sampleDepthAtPixel(const DepthSampleRequest& request) override {
                 if (!native_ || !hasRenderTarget(request.target))
                     return outputError("Metal point depth output is unavailable");
                 if (!request.nonblocking) {
@@ -319,7 +321,7 @@ namespace lfs::vis {
                 }
                 const auto extent = native_->size(request.target);
                 if (extent.x <= 0 || extent.y <= 0)
-                    return -1.0f;
+                    return rendering::DepthSample::unavailable();
                 auto pixel = request.pixel;
                 if (request.source_size.x > 0 && request.source_size.y > 0)
                     pixel = glm::clamp(glm::ivec2(glm::round((glm::vec2(pixel) + 0.5f) * glm::vec2(extent) /
@@ -327,7 +329,7 @@ namespace lfs::vis {
                                                              0.5f)),
                                        glm::ivec2(0), extent - 1);
                 if (pixel.x < 0 || pixel.y < 0 || pixel.x >= extent.x || pixel.y >= extent.y)
-                    return -1.0f;
+                    return rendering::DepthSample::unavailable();
                 auto it = depth_readbacks_.find(request.target);
                 if (it != depth_readbacks_.end() &&
                     (it->second.pixel != request.pixel || it->second.source_size != request.source_size ||
@@ -351,7 +353,7 @@ namespace lfs::vis {
                 if (*ready == SceneRenderer::ReadbackTicketStatus::NotReady) {
                     retry_->store(true, std::memory_order_release);
                     lfs::python::request_redraw_after(1.0 / 60.0);
-                    return kDepthSamplePending;
+                    return rendering::DepthSample::pendingSample();
                 }
                 if (*ready != SceneRenderer::ReadbackTicketStatus::Ready) {
                     abandonDepthReadback(request.target);
@@ -359,7 +361,7 @@ namespace lfs::vis {
                 }
                 const float depth = it->second.depth.ptr<float>()[size_t(pixel.y) * extent.x + pixel.x];
                 depth_readbacks_.erase(it);
-                return depth > 0.0f && depth < 1.0e9f ? depth : -1.0f;
+                return rendering::DepthSample::fromViewDepth(depth, uploads_[request.target].orthographic);
             }
             bool takeRefinementRequest() override { return retry_->exchange(false, std::memory_order_acq_rel); }
             auto readOutputImage(RenderTargetId t, bool rgba8) -> std::expected<std::shared_ptr<core::Tensor>, std::string> override {

@@ -40,7 +40,7 @@ namespace {
         bool tonemapToSdr(const lfs::media::DecodedVideoFrame*, lfs::io::HdrFormat, int, int,
                           std::vector<unsigned char>&, std::string& error, lfs::io::HdrTonemapTiming*) override { return isAvailable(error); }
         bool tonemapToSdrRgba(const lfs::media::DecodedVideoFrame*, lfs::io::HdrFormat, int, int, int,
-                              std::vector<unsigned char>&, std::string& error) override { return isAvailable(error); }
+                              std::vector<unsigned char>&, std::string& error, lfs::io::HdrPreviewMode) override { return isAvailable(error); }
         void reset() override {}
     };
 } // namespace

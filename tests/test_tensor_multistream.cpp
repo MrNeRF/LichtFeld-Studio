@@ -31,7 +31,7 @@ using namespace lfs::core;
 
 namespace {
 
-    constexpr size_t SLAB_BYTES = 64 * 1024;
+    constexpr size_t SLAB_BYTES = 2048; // the largest allocation the pool takes from slabs
     constexpr size_t BUCKET_BYTES = 4 * 1024 * 1024;
 
     void seedPinnedCache(const size_t bytes) {
@@ -147,6 +147,33 @@ TEST_F(TensorMultiStreamTest, DeviceCopyStaysOrderedWithItsNonBlockingStream) {
     const auto values = copied.to(Device::CPU).to_vector_uint8();
     for (const auto value : values)
         ASSERT_EQ(value, 0x55);
+}
+
+TEST_F(TensorMultiStreamTest, MaskedFillWaitsForMaskOnNonBlockingStream) {
+    GateStream producer;
+    auto destination = Tensor::zeros({1024}, Device::CUDA);
+    Tensor mask;
+    {
+        CUDAStreamGuard guard(producer.get());
+        mask = Tensor::zeros({1024}, Device::CUDA, DataType::Bool);
+    }
+    // The first fill loads the kernel, which waits for all streams and would never return behind the closed gate.
+    destination.masked_fill_(mask, 1.0f);
+    ASSERT_EQ(cudaStreamSynchronize(producer.get()), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+
+    producer.close();
+    ASSERT_EQ(cudaMemsetAsync(mask.data_ptr(), 1, mask.bytes(), producer.get()), cudaSuccess);
+    destination.masked_fill_(mask, 2.0f);
+    mask = {};
+    for (int i = 0; i < 100 && cudaStreamQuery(destination.stream()) == cudaErrorNotReady; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(cudaStreamQuery(destination.stream()), cudaErrorNotReady);
+
+    producer.release();
+    ASSERT_EQ(cudaStreamSynchronize(destination.stream()), cudaSuccess);
+    for (const float value : destination.cpu().to_vector())
+        ASSERT_EQ(value, 2.0f);
 }
 
 TEST_F(TensorMultiStreamTest, VectorUploadWaitsForRecycledDestinationStorage) {
@@ -317,7 +344,7 @@ TEST_F(TensorMultiStreamTest, SlabCrossStreamStealIsOrdered) {
 
         std::vector<unsigned char> host(SLAB_BYTES);
         ASSERT_EQ(cudaMemcpy(host.data(), stolen, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
-        for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+        for (size_t i = 0; i < SLAB_BYTES; i += 64) {
             ASSERT_EQ(host[i], 0xBB) << "producer write ordered after steal at offset " << i;
         }
     } else {
@@ -400,7 +427,7 @@ TEST_F(TensorMultiStreamTest, RecordStreamBridgesReaderIntoFree) {
     ASSERT_EQ(cudaStreamSynchronize(owner), cudaSuccess);
 
     ASSERT_EQ(cudaMemcpy(readback.data(), staging, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
-    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+    for (size_t i = 0; i < SLAB_BYTES; i += 64) {
         ASSERT_EQ(readback[i], 0xCC) << "reader saw overwrite from recycled block at offset " << i;
     }
 
@@ -449,7 +476,7 @@ TEST_F(TensorMultiStreamTest, RecordStreamBridgesLegacyStreamReaderIntoFree) {
 
     std::vector<unsigned char> readback(SLAB_BYTES, 0);
     ASSERT_EQ(cudaMemcpy(readback.data(), staging, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
-    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+    for (size_t i = 0; i < SLAB_BYTES; i += 64) {
         ASSERT_EQ(readback[i], 0xCC) << "legacy-stream reader saw overwrite from recycled block at offset " << i;
     }
 
@@ -487,7 +514,7 @@ TEST_F(TensorMultiStreamTest, WaitForCUDAStreamOrdersLegacyStreamProducer) {
 
     std::vector<unsigned char> readback(SLAB_BYTES, 0);
     ASSERT_EQ(cudaMemcpy(readback.data(), staging, SLAB_BYTES, cudaMemcpyDeviceToHost), cudaSuccess);
-    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+    for (size_t i = 0; i < SLAB_BYTES; i += 64) {
         ASSERT_EQ(readback[i], 0xAB) << "consumer read stale data at offset " << i;
     }
 
@@ -1030,13 +1057,13 @@ TEST_F(TensorMultiStreamTest, DLPackExportBridgesHomeStreamOntoConsumer) {
     producer.close();
     ASSERT_EQ(cudaMemsetAsync(buffer, 0xCD, SLAB_BYTES, producer.get()), cudaSuccess);
 
-    bridgeStreams(producer.get(), consumer);
+    EXPECT_TRUE(bridgeStreams(producer.get(), consumer));
     ASSERT_EQ(cudaMemcpyAsync(host, buffer, SLAB_BYTES, cudaMemcpyDeviceToHost, consumer), cudaSuccess);
 
     producer.release();
     ASSERT_EQ(cudaStreamSynchronize(consumer), cudaSuccess);
 
-    for (size_t i = 0; i < SLAB_BYTES; i += 4096) {
+    for (size_t i = 0; i < SLAB_BYTES; i += 64) {
         ASSERT_EQ(host[i], 0xCD) << "consumer readback raced the producer write at offset " << i;
     }
 

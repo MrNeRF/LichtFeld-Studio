@@ -19,6 +19,12 @@ namespace lfs::gpu_ops {
         MaskedDecoupled
     };
 
+    // Which per-pixel maps of PhotoSaved the caller reads after evaluate.
+    enum class PhotoMaps { None,
+                           Ssim,
+                           ContrastStructure,
+                           Both };
+
     struct PhotoParams {
         PhotoPath path = PhotoPath::Fused;
         float ssim_weight = 0.f;
@@ -26,6 +32,20 @@ namespace lfs::gpu_ops {
         float denominator = 0.f;
         float blur_sigma = 0.f;
         bool calibration_fit = false;
+
+        // Float32 [H, W] densification error, max(0, 1 - map), written by the same pass that computes the loss.
+        // The map is the SSIM or, with error_map_contrast, its contrast-structure part.
+        // Needs PhotometricOps::fused_error_map.
+        Tensor error_map;
+        bool error_map_contrast = false;
+        bool error_map_square = false;
+        // Float32 [1] on the GPU in place of `denominator`. Needs PhotometricOps::gpu_denominator.
+        Tensor gpu_denominator;
+        // Pixels the blurred windows may read, apart from the mask that weights them.
+        // Needs PhotometricOps::window_validity.
+        Tensor window_validity;
+        // Hint: a backend may skip maps the caller does not read.
+        PhotoMaps maps = PhotoMaps::Both;
     };
 
     struct PhotoSaved {
@@ -73,6 +93,15 @@ namespace lfs::gpu_ops {
         // an empty grad_image only releases it.
         void (*add_raw_gradient)(PhotoSaved&, Out grad_image) = nullptr;
         void (*bind_step_scratch)(PhotoSaved&, const StepScratchAllocator&) = nullptr;
+
+        // What evaluate implements. Callers must not set the PhotoParams field of a false flag.
+        bool fused_error_map = false;
+        bool gpu_denominator = false;
+        bool window_validity = false;
+
+        // The loss evaluate returns for the masked paths, without gradients and without touching the state of the
+        // last evaluate, for reporting it over part of an image. An invalid `raw` is the plain masked loss.
+        void (*masked_value)(PhotoSaved&, In corrected, In raw, In target, In mask, const PhotoParams&, Out loss) = nullptr;
     };
 
 } // namespace lfs::gpu_ops

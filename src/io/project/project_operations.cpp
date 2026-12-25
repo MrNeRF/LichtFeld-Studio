@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "io/project_operations.hpp"
+#include "core/file_extensions.hpp"
 #include "core/native_fs.hpp"
 
 #include "core/image_io.hpp"
@@ -13,6 +14,7 @@
 #include "crc32c.hpp"
 #ifndef LFS_FORMAT_TEST_TARGET
 #include "geometry/bounding_box.hpp"
+#include "io/formats/ply.hpp"
 #endif
 #include "io/atomic_output.hpp"
 #include "io/embedded_dataset.hpp"
@@ -404,16 +406,24 @@ namespace lfs::io::project {
             if (!*record || (*record)->kind != "dataset") {
                 return status;
             }
-            const auto root = resolve_path_reference(
+            auto root = resolve_path_reference(
                 document.references(),
                 document.source_path() ? document.source_path()->parent_path()
                                        : std::filesystem::path{},
                 **dataset_uuid);
-            if (!root || !lfs::core::native_fs::is_directory(*root)) {
+            if (!root) {
                 return status;
             }
+            const bool is_dataset_file =
+                lfs::core::native_fs::is_regular_file(*root) && lfs::io::Loader::isDatasetPath(*root);
             auto directory_check = check_fingerprint(*root, (*record)->fingerprint);
             if (!directory_check || !directory_check->matches()) {
+                return status;
+            }
+            if (is_dataset_file) {
+                root = lfs::io::resolve_dataset_root(*root);
+            }
+            if (!lfs::core::native_fs::is_directory(*root)) {
                 return status;
             }
             for (const auto& entry : manifest.entries) {
@@ -575,10 +585,22 @@ namespace lfs::io::project {
         std::vector<std::pair<std::filesystem::path, std::string>>
         discover_dataset_files(const std::filesystem::path& root,
                                const std::string& configured_images,
-                               std::string& images_folder) {
+                               std::string& images_folder,
+                               const std::filesystem::path& explicit_dataset_path = {}) {
             auto info = lfs::io::detect_dataset_info(root);
-            const bool transforms_dataset =
-                lfs::io::Loader::getDatasetType(root) == DatasetType::Transforms;
+            std::filesystem::path explicit_opf_manifest;
+            if (!explicit_dataset_path.empty() &&
+                lfs::io::detail::has_opf_extension(explicit_dataset_path)) {
+                if (const auto anchored = root / explicit_dataset_path.filename();
+                    lfs::core::native_fs::is_regular_file(anchored)) {
+                    explicit_opf_manifest = anchored;
+                }
+            }
+            const auto dataset_type = !explicit_opf_manifest.empty()
+                                          ? DatasetType::OPF
+                                          : lfs::io::Loader::getDatasetType(root);
+            const bool transforms_dataset = dataset_type == DatasetType::Transforms;
+            const bool opf_dataset = dataset_type == DatasetType::OPF;
             if (!configured_images.empty() && configured_images != ".") {
                 const auto configured = root / lfs::core::utf8_to_path(configured_images);
                 if (lfs::core::native_fs::is_directory(configured)) {
@@ -603,7 +625,7 @@ namespace lfs::io::project {
             };
             append(info.images_path, "image");
             if (info.has_masks) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : MASK_SEARCH_FOLDERS)
                         append(root / folder, "mask");
                 } else {
@@ -611,7 +633,7 @@ namespace lfs::io::project {
                 }
             }
             if (info.has_depths) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : DEPTH_SEARCH_FOLDERS)
                         append(root / folder, "depth");
                 } else {
@@ -619,17 +641,22 @@ namespace lfs::io::project {
                 }
             }
             if (info.has_normals) {
-                if (transforms_dataset) {
+                if (transforms_dataset || opf_dataset) {
                     for (const auto* folder : NORMAL_SEARCH_FOLDERS)
                         append(root / folder, "normal");
                 } else {
                     append(info.normals_path, "normal");
                 }
             }
-            append(info.sparse_path, "sparse");
+            if (!opf_dataset) {
+                append(info.sparse_path, "sparse");
+            }
             for (const auto name : {"project.ini", "transforms.json",
                                     "transforms_train.json", "transforms_test.json",
                                     "transforms_val.json"}) {
+                if (opf_dataset && std::string_view(name) != "project.ini") {
+                    continue;
+                }
                 const auto file = root / name;
                 if (lfs::core::native_fs::is_regular_file(file)) {
                     result.emplace_back(file, "meta");
@@ -675,6 +702,14 @@ namespace lfs::io::project {
                 if (lfs::core::native_fs::is_regular_file(fallback_point_cloud))
                     result.emplace_back(fallback_point_cloud, "sparse");
             }
+            if (opf_dataset) {
+                auto opf_files = lfs::io::collect_opf_embeddable_files(
+                    !explicit_opf_manifest.empty() ? explicit_opf_manifest : root,
+                    configured_images);
+                for (auto& entry : opf_files) {
+                    result.push_back(std::move(entry));
+                }
+            }
             std::set<std::string> seen;
             std::erase_if(result, [&](const auto& item) {
                 return !seen.insert(lfs::core::path_to_generic_utf8(
@@ -696,7 +731,8 @@ namespace lfs::io::project {
 
         lfs::Result<std::shared_ptr<lfs::core::SplatData>> load_export_payload(
             const ProjectDocument& document, const SceneNodeRecord& node,
-            const PayloadBinding& binding, const ProjectOperationCancel& cancel) {
+            const PayloadBinding& binding, const ProjectOperationCancel& cancel,
+            TemporalSplatPlayback* playback = nullptr) {
             if (cancel && cancel()) {
                 return fail<std::shared_ptr<lfs::core::SplatData>>(
                     lfs::ErrorCode::Cancelled, {}, "Project export was canceled.",
@@ -714,9 +750,16 @@ namespace lfs::io::project {
                 if (!bytes) {
                     return std::move(bytes).error();
                 }
-                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes));
+                auto payload = SplatChapterPayload::from_lfsp(std::move(*bytes), &document.source_reader()->commit());
                 if (!payload) {
                     return std::move(payload).error();
+                }
+                if (playback && payload->is_temporal()) {
+                    auto hydrated = payload->hydrate_temporal();
+                    if (!hydrated)
+                        return std::move(hydrated).error();
+                    *playback = std::move(hydrated->playback);
+                    return std::shared_ptr<lfs::core::SplatData>(std::move(hydrated->canonical));
                 }
                 auto data = payload->hydrate();
                 if (!data) {
@@ -732,9 +775,11 @@ namespace lfs::io::project {
                         binding.instance_uuid.to_string(), "export.payload");
                 }
                 std::shared_ptr<lfs::core::SplatData> result;
+                std::optional<core::TemporalSplatTimeRange> capture_range;
                 auto loaded = payload->visit_materialized(
                     [&](std::istream& stream, const std::uint64_t bytes) -> lfs::Result<void> {
-                        auto data = lfs::core::load_checkpoint_splat_data(stream, bytes);
+                        auto data = lfs::core::load_checkpoint_splat_data(stream, bytes, {}, core::CheckpointModelUse::StaticAsset,
+                                                                          playback ? &playback->rows : nullptr, &capture_range);
                         if (!data) {
                             return fail<void>(
                                 lfs::ErrorCode::DataLoss, {},
@@ -746,6 +791,13 @@ namespace lfs::io::project {
                     });
                 if (!loaded) {
                     return std::move(loaded).error();
+                }
+                if (playback && (capture_range || !playback->rows.empty())) {
+                    auto range = document.checkpoint_capture_range(capture_range);
+                    if (!range)
+                        return std::move(range).error();
+                    playback->first_seconds = range->first_seconds;
+                    playback->last_seconds = range->last_seconds;
                 }
                 return result;
             }
@@ -804,7 +856,7 @@ namespace lfs::io::project {
         }
 
         lfs::Result<ExportSceneData> load_export_scene(
-            const std::filesystem::path& path, const ProjectOperationCancel& cancel) {
+            const std::filesystem::path& path, const ProjectOperationCancel& cancel, TemporalSplatPlayback* playback) {
             auto document = ProjectDocument::open(path, {.defer_geometry_payloads = true});
             if (!document) {
                 return std::move(document).error();
@@ -848,8 +900,8 @@ namespace lfs::io::project {
                 if (!visible) {
                     continue;
                 }
-                auto data = load_export_payload(
-                    *document, record, *record.payload, cancel);
+                TemporalSplatPlayback motion;
+                auto data = load_export_payload(*document, record, *record.payload, cancel, playback ? &motion : nullptr);
                 if (!data) {
                     return std::move(data).error();
                 }
@@ -878,6 +930,11 @@ namespace lfs::io::project {
                 }
                 // Same per-source contract as the GUI export: the merged model
                 // can no longer identify each source's leading infill rows.
+                if (playback && (!playback->rows.empty() ||
+                                 (!motion.rows.empty() && (!result.splats.empty() ||
+                                                           core::noise_infill_rows(**data) || (*data)->lod_tree))))
+                    return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export requires one splat model without LOD or noise infill.",
+                                                 record.name, "export.scene_graph");
                 if (auto kept = lfs::core::without_noise_infill(**data)) {
                     if (kept->size() == 0) {
                         continue;
@@ -892,6 +949,9 @@ namespace lfs::io::project {
                                                             : volume.crop_polygon->enabled;
                     if (!enabled)
                         continue;
+                    if (!motion.rows.empty())
+                        return fail<ExportSceneData>(lfs::ErrorCode::Unsupported, path, "Temporal export does not support active crops.",
+                                                     record.name, "export.scene_graph");
                     // Direct-child volumes are expressed in the owner's local
                     // space. Payload geometry was validated by the chapter reader.
                     const auto to_crop = glm::inverse(glm::make_mat4(volume.local_transform.data()));
@@ -921,6 +981,8 @@ namespace lfs::io::project {
                 }
                 if ((*data)->visible_count() == 0)
                     continue;
+                if (!motion.rows.empty())
+                    *playback = std::move(motion);
                 result.owners.push_back(*data);
                 result.splats.emplace_back(result.owners.back().get(), world);
             }
@@ -1505,6 +1567,31 @@ namespace lfs::io::project {
         if (!project) {
             return std::move(project).error();
         }
+        const ChunkKey view_key{FOURCC_VIEW, old_project_uuid};
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<PreparedChunk> prepared_view_override;
+        if (const auto view_row = selected_rows.find(view_key);
+            view_row != selected_rows.end() && view_row->second.chunk_version == 1) {
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                *selected_reader, view_row->second, path, "restore.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (*normalized) {
+                normalized_view_bytes = std::move(**normalized);
+                auto prepared = ProjectWriter::prepare_chunk(
+                    normalized_view_bytes,
+                    ChunkWriteOptions{
+                        .chunk_version = view_row->second.chunk_version,
+                        .compression = view_row->second.compression,
+                        .block_crcs = (view_row->second.flags & HAS_BLOCK_CRCS) != 0,
+                    });
+                if (!prepared) {
+                    return std::move(prepared).error();
+                }
+                prepared_view_override = std::move(*prepared);
+            }
+        }
         if (replace_source) {
             // Restore in place appends the selected state. The catalog identity
             // and other saves stay available until the user removes/compacts them.
@@ -1529,10 +1616,14 @@ namespace lfs::io::project {
             std::uint64_t bytes = restored_project.size();
             for (const auto& [key, row] : selected_rows) {
                 if (key != project_row->first) {
-                    if (row.stored_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
+                    const auto row_bytes =
+                        prepared_view_override && key == view_key
+                            ? prepared_view_override->stored_bytes()
+                            : row.stored_bytes;
+                    if (row_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
                         return fail<ProjectInspectorCard>(lfs::ErrorCode::ResourceExhausted, path,
                                                           "The restored project is too large.", "restore payload byte total overflowed", "restore.preflight");
-                    bytes += row.stored_bytes;
+                    bytes += row_bytes;
                 }
             }
             auto recovery = backup_locked_project_file(path);
@@ -1563,6 +1654,9 @@ namespace lfs::io::project {
             for (const auto& [key, row] : selected_rows) {
                 if (key == project_row->first) {
                     if (auto written = writer.write_chunk(key, restored_project); !written)
+                        return std::move(written).error();
+                } else if (prepared_view_override && key == view_key) {
+                    if (auto written = writer.write_prepared_chunk(key, *prepared_view_override); !written)
                         return std::move(written).error();
                 } else if (is_selected_preview(row)) {
                     if (auto copied = writer.copy_chunk_verbatim(*selected_reader, row); !copied)
@@ -1597,9 +1691,10 @@ namespace lfs::io::project {
         const auto rewritten_project = project->to_bytes();
         std::uint64_t planned_bytes = 0;
         for (const auto& [key, row] : selected_rows) {
-            (void)key;
             const auto bytes = row.key == project_row->first
                                    ? rewritten_project.size()
+                               : prepared_view_override && key == view_key
+                                   ? prepared_view_override->stored_bytes()
                                    : row.stored_bytes;
             if (bytes > std::numeric_limits<std::uint64_t>::max() - planned_bytes) {
                 return fail<ProjectInspectorCard>(
@@ -1670,6 +1765,10 @@ namespace lfs::io::project {
                             .expected_stream_bytes = row.uncompressed_bytes,
                         });
                     !written) {
+                    return std::move(written).error();
+                }
+            } else if (prepared_view_override && old_key == view_key) {
+                if (auto written = writer.write_prepared_chunk(new_key, *prepared_view_override); !written) {
                     return std::move(written).error();
                 }
             } else if (is_selected_preview(row)) {
@@ -2097,10 +2196,12 @@ namespace lfs::io::project {
                 auto node = document->scene_graph().find(**training);
                 if (!node)
                     return std::move(node).error();
-                auto model = load_export_payload(*document, **node, *(*node)->payload, cancel);
+                TemporalSplatPlayback playback;
+                auto model = load_export_payload(*document, **node, *(*node)->payload, cancel, &playback);
                 if (!model)
                     return std::move(model).error();
-                auto splat = SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false);
+                auto splat = playback.rows.empty() ? SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false)
+                                                   : SplatChapterPayload::capture_temporal(**model, playback);
                 if (!splat)
                     return std::move(splat).error();
                 auto fingerprint = fingerprint_path(path);
@@ -2331,7 +2432,8 @@ namespace lfs::io::project {
     lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress,
-                       ProjectOperationCancel) {
+                       ProjectOperationCancel,
+                       const std::filesystem::path&) {
         return fail<DatasetEmbedResult>(
             lfs::ErrorCode::Unsupported, path,
             "Dataset embedding is unavailable in the CPU format-test composition.",
@@ -2360,8 +2462,11 @@ namespace lfs::io::project {
                              const std::filesystem::path& path,
                              const WriterLockLease& lease,
                              const std::string& images,
+                             const std::filesystem::path& explicit_dataset_path,
                              ProjectOperationProgress progress,
                              ProjectOperationCancel cancel) {
+        if (auto supported = document.validate_dataset_embedding(); !supported)
+            return std::move(supported).error();
         auto dataset_uuid = document.project().dataset_reference();
         if (!dataset_uuid) {
             return std::move(dataset_uuid).error();
@@ -2374,6 +2479,14 @@ namespace lfs::io::project {
         }
         auto root = resolve_path_reference(
             document.references(), path.parent_path(), **dataset_uuid);
+        std::filesystem::path explicit_manifest = explicit_dataset_path;
+        if (root && lfs::core::native_fs::is_regular_file(*root) &&
+            lfs::io::Loader::isDatasetPath(*root)) {
+            if (explicit_manifest.empty()) {
+                explicit_manifest = *root;
+            }
+            root = lfs::io::resolve_dataset_root(*root);
+        }
         if (!root || !lfs::core::native_fs::is_directory(*root)) {
             return fail<DatasetEmbedResult>(
                 lfs::ErrorCode::NotFound, path,
@@ -2382,7 +2495,7 @@ namespace lfs::io::project {
         }
         std::string images_folder;
         auto files = discover_dataset_files(
-            *root, images, images_folder);
+            *root, images, images_folder, explicit_manifest);
         if (progress) {
             progress(0.02F, "Scanning dataset");
         }
@@ -2487,7 +2600,8 @@ namespace lfs::io::project {
     lfs::Result<DatasetEmbedResult>
     embed_dataset_file(const std::filesystem::path& path,
                        ProjectOperationProgress progress,
-                       ProjectOperationCancel cancel) {
+                       ProjectOperationCancel cancel,
+                       const std::filesystem::path& explicit_dataset_path) {
         auto lease = acquire_operation_lock(path);
         if (!lease) {
             return std::move(lease).error();
@@ -2500,7 +2614,10 @@ namespace lfs::io::project {
         if (!snapshot) {
             return std::move(snapshot).error();
         }
+        const auto& effective_explicit_path =
+            !explicit_dataset_path.empty() ? explicit_dataset_path : snapshot->dataset.data_path;
         return embed_referenced_dataset(*document, path, *lease, snapshot->dataset.images,
+                                        effective_explicit_path,
                                         std::move(progress), std::move(cancel));
     }
 
@@ -2520,8 +2637,18 @@ namespace lfs::io::project {
                 lfs::ErrorCode::InvalidArgument, requested_destination,
                 "The destination path is invalid.", destination_error.message(), "training_project.destination");
         }
+        std::filesystem::path effective_dataset_root = dataset_root;
+        std::filesystem::path explicit_dataset_path = parameters.dataset.data_path;
+        if (lfs::core::native_fs::is_regular_file(dataset_root) &&
+            lfs::io::Loader::isDatasetPath(dataset_root)) {
+            if (lfs::io::detail::has_opf_extension(dataset_root) || explicit_dataset_path.empty()) {
+                explicit_dataset_path = dataset_root;
+            }
+            effective_dataset_root = lfs::io::resolve_dataset_root(dataset_root);
+        }
         std::error_code dataset_error;
-        if (dataset_root.empty() || !lfs::core::native_fs::is_directory(dataset_root, dataset_error)) {
+        if (effective_dataset_root.empty() ||
+            !lfs::core::native_fs::is_directory(effective_dataset_root, dataset_error)) {
             return fail<DatasetEmbedResult>(
                 lfs::ErrorCode::NotFound, dataset_root,
                 "The dataset folder could not be found.",
@@ -2572,7 +2699,7 @@ namespace lfs::io::project {
                     return std::move(set).error();
             }
             auto reference = upsert_path_reference(
-                document->edit_references(), project_root, dataset_root, "dataset", "dataset");
+                document->edit_references(), project_root, effective_dataset_root, "dataset", "dataset");
             if (!reference)
                 return std::move(reference).error();
             if (auto set = document->edit_project().set_dataset_reference(*reference); !set)
@@ -2586,6 +2713,7 @@ namespace lfs::io::project {
             // The saved document is bound to the new file; embed into it
             // without opening the file again.
             embedded.emplace(embed_referenced_dataset(*document, destination, *lease, parameters.dataset.images,
+                                                      explicit_dataset_path,
                                                       std::move(progress), std::move(cancel)));
         }
         // The document is closed here, so the file can be removed.
@@ -2605,11 +2733,14 @@ namespace lfs::io::project {
 
     lfs::Result<DatasetReferenceResult>
     set_dataset_reference(const std::filesystem::path& path,
-                          const std::filesystem::path& dataset_dir,
+                          const std::filesystem::path& requested_dataset_dir,
                           const bool accept_content_change) {
+        const auto dataset_dir = lfs::io::is_dataset_manifest_file(requested_dataset_dir)
+                                     ? lfs::io::resolve_dataset_root(requested_dataset_dir)
+                                     : requested_dataset_dir;
         if (dataset_dir.empty() || !lfs::core::native_fs::is_directory(dataset_dir)) {
             return fail<DatasetReferenceResult>(
-                lfs::ErrorCode::NotFound, dataset_dir,
+                lfs::ErrorCode::NotFound, requested_dataset_dir,
                 "The dataset folder could not be found.",
                 "set_dataset_reference requires an existing directory", "dataset.path");
         }
@@ -2635,11 +2766,20 @@ namespace lfs::io::project {
             if (*existing) {
                 const auto resolved = resolve_path_reference(
                     document->references(), path.parent_path(), **current);
-                if (resolved && same_path(*resolved, dataset_dir)) {
-                    auto check = check_fingerprint(dataset_dir, (*existing)->fingerprint);
+                const auto resolved_dir =
+                    resolved && lfs::io::is_dataset_manifest_file(*resolved)
+                        ? std::optional<std::filesystem::path>{lfs::io::resolve_dataset_root(*resolved)}
+                        : resolved;
+                bool allow_manifest_upgrade = false;
+                if (resolved_dir && same_path(*resolved_dir, dataset_dir)) {
+                    const bool upgrading_manifest_ref =
+                        resolved && !same_path(*resolved, dataset_dir);
+                    const auto check_target = upgrading_manifest_ref ? *resolved : dataset_dir;
+                    auto check = check_fingerprint(check_target, (*existing)->fingerprint);
                     if (check && check->matches()) {
                         content_replaced = false;
-                        unchanged_reference = true;
+                        unchanged_reference = !upgrading_manifest_ref;
+                        allow_manifest_upgrade = upgrading_manifest_ref;
                     }
                 } else {
                     content_replaced = true;
@@ -2658,7 +2798,8 @@ namespace lfs::io::project {
                 };
                 if (!unchanged_reference) {
                     auto relinked = document->edit_references().relink(
-                        **current, locator, dataset_dir, accept_content_change);
+                        **current, locator, dataset_dir,
+                        accept_content_change || allow_manifest_upgrade);
                     if (!relinked) {
                         return std::move(relinked).error();
                     }
@@ -2724,7 +2865,7 @@ namespace lfs::io::project {
 
 #ifdef LFS_FORMAT_TEST_TARGET
     lfs::Result<ProjectSplatScene>
-    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel) {
+    load_project_splats(const std::filesystem::path& path, bool, ProjectOperationCancel, ProjectSplatMotion) {
         return fail<ProjectSplatScene>(
             lfs::ErrorCode::Unsupported, path,
             "Project export is unavailable in the CPU format-test composition.",
@@ -2745,13 +2886,82 @@ namespace lfs::io::project {
             "export.composition");
     }
 #else
+    lfs::Result<void> create_splat_project(const std::filesystem::path& source,
+                                           const std::filesystem::path& destination, bool replace_existing, bool include_provenance) {
+        if (!include_provenance)
+            return fail<void>(lfs::ErrorCode::InvalidArgument, destination,
+                              "Project creation requires source provenance; --no-provenance cannot be used with .licht output.",
+                              "SPLT provenance includes the original locator and fingerprint", "SPLT");
+        std::error_code ec;
+        const auto absolute = core::native_fs::canonical(source, ec);
+        if (ec)
+            return fail<void>(lfs::ErrorCode::InvalidArgument, source, "Cannot resolve PLY source.", ec.message(), "SPLT");
+        auto fingerprint = fingerprint_path(absolute);
+        if (!fingerprint)
+            return lfs::Status::failure(std::move(fingerprint).error());
+        const bool asog = core::has_extension(source, ".asog");
+        const bool interchange = asog || core::has_extension(source, ".trigsbin");
+        auto payload = [&]() -> lfs::Result<SplatChapterPayload> {
+            if (interchange) {
+                auto loaded = Loader::create()->load(absolute, {.full_detail = true});
+                if (!loaded)
+                    return to_lfs_error(loaded.error(), LFS_SOURCE_SITE_CURRENT());
+                const auto* model = std::get_if<std::shared_ptr<core::SplatData>>(&loaded->data);
+                if (!model || !*model)
+                    return fail<SplatChapterPayload>(lfs::ErrorCode::DataLoss, source, "Expected an animated splat.", "SPLT", "SPLT");
+                return SplatChapterPayload::capture(**model, SplatSourceKind::Generated, false);
+            }
+            TemporalSplatPlayback playback;
+            auto loaded = io::load_ply(absolute, {}, &playback);
+            if (!loaded)
+                return std::move(loaded).error();
+            return playback.rows.empty()
+                       ? SplatChapterPayload::capture(loaded->value, SplatSourceKind::Generated, false)
+                       : SplatChapterPayload::capture_temporal(loaded->value, playback);
+        }();
+        if (!payload)
+            return lfs::Status::failure(std::move(payload).error());
+        auto document = ProjectDocument::create(core::generate_uuid_v4());
+        if (!document)
+            return lfs::Status::failure(std::move(document).error());
+        const auto id = core::generate_uuid_v4();
+        if (auto added = document->edit_scene_graph().upsert_node({.uuid = id, .type = "splat", .name = core::path_to_utf8(source.stem()), .training_enabled = false, .payload = PayloadBinding{"SPLT", id, std::nullopt, "generated"}}); !added)
+            return lfs::Status::failure(std::move(added).error());
+        if (auto embedded = document->edit_project().upsert_embed_decision({.uuid = core::generate_uuid_v4(), .node_uuid = id, .payload_fourcc = "SPLT", .decision = "embedded", .reason = asog ? "Imported Animated SOG" : interchange ? "Imported TRiGS"
+                                                                                                                                                                                                                                        : "Imported PLY"});
+            !embedded)
+            return lfs::Status::failure(std::move(embedded).error());
+        if (auto provenance = document->edit_project().upsert_embedded_payload_provenance({.uuid = core::generate_uuid_v4(), .node_uuid = id, .fourcc = "SPLT", .import_locator = {.preferred = core::path_to_utf8(absolute), .base = LocatorBase::Absolute}, .import_fingerprint = *fingerprint, .content_xxh3_128 = xxh3_128(payload->bytes())}); !provenance)
+            return lfs::Status::failure(std::move(provenance).error());
+        if (auto set = document->set_splat(id, std::move(*payload)); !set)
+            return lfs::Status::failure(std::move(set).error());
+        if (auto saved = document->save(destination, {.allow_existing_destination_replacement = replace_existing}); !saved)
+            return lfs::Status::failure(std::move(saved).error());
+        return {};
+    }
+
     lfs::Result<ProjectSplatScene>
     load_project_splats(const std::filesystem::path& path,
                         const bool keep_lod_tree,
-                        ProjectOperationCancel cancel) {
-        auto scene = load_export_scene(path, cancel);
-        if (!scene) {
+                        ProjectOperationCancel cancel, const ProjectSplatMotion policy) {
+        TemporalSplatPlayback motion;
+        auto scene = load_export_scene(path, cancel, policy == ProjectSplatMotion::Preserve ? &motion : nullptr);
+        if (!scene)
             return std::move(scene).error();
+        if (!motion.rows.empty()) {
+            auto& model = *scene->owners.front();
+            model.playback_timeline = std::move(motion.timeline);
+            model.temporal_time_range = core::TemporalSplatTimeRange{motion.first_seconds, motion.last_seconds};
+            model.temporal_rows = std::make_shared<const std::vector<TemporalSplatRow>>(std::move(motion.rows));
+            const auto& world = scene->splats.front().second;
+            if (world != glm::mat4{1.0f}) {
+                try {
+                    core::transform(model, world);
+                } catch (const std::invalid_argument& error) {
+                    return fail<ProjectSplatScene>(lfs::ErrorCode::Unsupported, path, error.what(), "temporal transform", "export.scene_graph");
+                }
+            }
+            return ProjectSplatScene{.splats = std::move(scene->owners.front()), .node_count = 1};
         }
         // The loaded sources are private to this call, so a lone untransformed
         // source can be borrowed instead of copied. Other LOD sources must be
@@ -2814,7 +3024,7 @@ namespace lfs::io::project {
         if (progress) {
             progress(0.05F, "Loading visible splats");
         }
-        auto scene = load_project_splats(path, false, cancel);
+        auto scene = load_project_splats(path, false, cancel, format == ProjectExportFormat::Ply ? ProjectSplatMotion::Preserve : ProjectSplatMotion::Reject);
         if (!scene) {
             return std::move(scene).error();
         }
@@ -2975,10 +3185,45 @@ namespace lfs::io::project {
                     "repair.preview");
             }
         }
+        const ChunkKey view_key{FOURCC_VIEW, reader->superblock().project_uuid};
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<PreparedChunk> prepared_view_override;
+        if (const ChunkInfo* view_row = reader->find(FOURCC_VIEW, reader->superblock().project_uuid);
+            view_row != nullptr && view_row->is_live() && view_row->chunk_version == 1) {
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                *reader, *view_row, path, "repair.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (*normalized) {
+                normalized_view_bytes = std::move(**normalized);
+                auto prepared = ProjectWriter::prepare_chunk(
+                    normalized_view_bytes,
+                    ChunkWriteOptions{
+                        .chunk_version = view_row->chunk_version,
+                        .compression = view_row->compression,
+                        .block_crcs = (view_row->flags & HAS_BLOCK_CRCS) != 0,
+                    });
+                if (!prepared) {
+                    return std::move(prepared).error();
+                }
+                prepared_view_override = std::move(*prepared);
+            }
+        }
         std::uint64_t planned_bytes = 0;
         for (const auto& row : reader->chunks()) {
             if (row.is_live()) {
-                planned_bytes += row.stored_bytes;
+                const auto row_bytes =
+                    prepared_view_override && row.key == view_key
+                        ? prepared_view_override->stored_bytes()
+                        : row.stored_bytes;
+                auto next = detail::checked_add(
+                    planned_bytes, row_bytes, path, row.payload_offset,
+                    "repair.preflight");
+                if (!next) {
+                    return std::move(next).error();
+                }
+                planned_bytes = *next;
             }
         }
         if (auto checked = source_identity->validate(); !checked)
@@ -3016,6 +3261,13 @@ namespace lfs::io::project {
         }
         for (const auto& row : reader->chunks()) {
             if (!row.is_live()) {
+                continue;
+            }
+            if (prepared_view_override && row.key == view_key) {
+                if (auto written = writer->write_prepared_chunk(row.key, *prepared_view_override);
+                    !written) {
+                    return std::move(written).error();
+                }
                 continue;
             }
             if (auto copied = writer->copy_chunk_verbatim(*reader, row); !copied) {

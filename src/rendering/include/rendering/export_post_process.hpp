@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor.hpp"
 #include <expected>
 #include <filesystem>
@@ -55,8 +56,12 @@ namespace lfs::rendering {
         float center_x = 0.0f;
         float center_y = 0.0f;
         bool equirectangular_view = false;
+        bool orthographic = false;
         float exposure = 0.0f; // EV; exp2 applied internally
         float rotation_degrees = 0.0f;
+        glm::mat3 skybox_world_to_data{1.0f, 0.0f, 0.0f,
+                                       0.0f, -1.0f, 0.0f,
+                                       0.0f, 0.0f, -1.0f};
     };
 
     // out = mix(shaded_environment, rgb, alpha) with straight alpha, written as
@@ -66,5 +71,22 @@ namespace lfs::rendering {
                                                 const lfs::core::Tensor& rgb_chw,
                                                 const lfs::core::Tensor& alpha,
                                                 lfs::core::Tensor& band_u8_hwc_out);
+
+    // out = mix(max(sh_skybox * exp2(exposure), 0), rgb, alpha) with straight alpha, written as
+    // u8 HWC RGB [bh, W, 3]. Matches viewport and CPU composite without HDRI tonemapping.
+    ExportResult<void> compositeSkyboxBand(const lfs::core::SkyboxSHSnapshot& skybox,
+                                           const EnvironmentCompositeBandParams& params,
+                                           const lfs::core::Tensor& rgb_chw,
+                                           const lfs::core::Tensor& alpha,
+                                           lfs::core::Tensor& band_u8_hwc_out);
+
+    // Composites learned SH skysphere behind a float32 RGBA image ([H, W, 4] or [4, H, W],
+    // straight alpha) into a contiguous GPU float32 RGB tensor of the same layout. A CPU image
+    // composites on the default GPU backend. flip_y: the image's rows run bottom-up.
+    ExportResult<lfs::core::Tensor> compositeSkyboxOverRgbaFloat(
+        const lfs::core::SkyboxSHSnapshot& skybox,
+        const EnvironmentCompositeBandParams& params,
+        const lfs::core::Tensor& rgba_float,
+        bool flip_y = false);
 
 } // namespace lfs::rendering

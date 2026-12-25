@@ -10,4 +10,16 @@ namespace lfs::core::internal {
         const auto data = [](StorageRef s) { return reinterpret_cast<float*>(static_cast<char*>(s.data) + s.byte_offset); };
         cuda::transform_splat_geometry(linear, data(scales), data(rotations), data(out_scales), data(out_rotations), n, context.cuda_stream, matrices ? data(*matrices) : nullptr);
     }
+
+    bool CudaBackendOps::contract_splats(StorageRef means, StorageRef scales, StorageRef rotations, std::optional<StorageRef> deleted,
+                                         StorageRef moved, const splat_transform::SkyboxContraction& contraction,
+                                         size_t count, ExecContext context) {
+        const auto data = [](StorageRef s) { return static_cast<char*>(s.data) + s.byte_offset; };
+        cuda::contract_splats_into_skybox(
+            contraction, reinterpret_cast<float*>(data(means)), reinterpret_cast<float*>(data(scales)),
+            reinterpret_cast<float*>(data(rotations)),
+            deleted ? reinterpret_cast<const unsigned char*>(data(*deleted)) : nullptr,
+            reinterpret_cast<unsigned char*>(data(moved)), count, context.cuda_stream);
+        return true;
+    }
 } // namespace lfs::core::internal

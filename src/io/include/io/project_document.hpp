@@ -290,6 +290,9 @@ namespace lfs::io::project {
         [[nodiscard]] const std::optional<std::filesystem::path>&
         source_path() const noexcept;
         [[nodiscard]] const ProjectReader* source_reader() const noexcept;
+        [[nodiscard]] static bool supports_dataset_embedding(const ProjectReader& reader) noexcept;
+        [[nodiscard]] bool supports_dataset_embedding(bool live_temporal_capture = false) const noexcept;
+        [[nodiscard]] lfs::Status validate_dataset_embedding(bool live_temporal_capture = false) const;
         [[nodiscard]] std::optional<lfs::core::Uuid>
         source_commit_uuid() const noexcept;
         [[nodiscard]] std::span<const ProjectDocumentDegradedState>
@@ -311,6 +314,9 @@ namespace lfs::io::project {
         [[nodiscard]] const ReferencesChapter& references() const noexcept;
         [[nodiscard]] ReferencesChapter& edit_references() noexcept;
         [[nodiscard]] const SceneGraphChapter& scene_graph() const noexcept;
+        // Older temporal checkpoints store their capture times only on the project cameras.
+        [[nodiscard]] lfs::Result<lfs::core::TemporalSplatTimeRange> checkpoint_capture_range(
+            std::optional<lfs::core::TemporalSplatTimeRange> recorded) const;
         [[nodiscard]] SceneGraphChapter& edit_scene_graph() noexcept;
         [[nodiscard]] const SelectionChapter& selection() const noexcept;
         [[nodiscard]] SelectionChapter& edit_selection() noexcept;
@@ -458,7 +464,8 @@ namespace lfs::io::project {
             lfs::core::Scene& destination,
             const ScenePayloadResolver& external_payloads = {},
             lfs::core::SplatTensorAllocator splat_allocator = {},
-            std::function<void(std::size_t, std::size_t)> payload_progress = {}) const;
+            std::function<void(std::size_t, std::size_t)> payload_progress = {},
+            lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
 
         // Stage only these saved nodes for a partial payload commit after Undo.
         [[nodiscard]] lfs::Result<ProjectHydrationPlan>
@@ -487,7 +494,8 @@ namespace lfs::io::project {
         [[nodiscard]] lfs::Result<ProjectDocumentHydrationReport>
         hydrate(lfs::core::Scene& scene,
                 const ScenePayloadResolver& external_payloads = {},
-                lfs::core::SplatTensorAllocator splat_allocator = {}) const;
+                lfs::core::SplatTensorAllocator splat_allocator = {},
+                lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
 
         [[nodiscard]] lfs::Result<ReverseReferenceIndex>
         reverse_reference_index(
@@ -500,7 +508,8 @@ namespace lfs::io::project {
             const ScenePayloadResolver& external_payloads,
             lfs::core::SplatTensorAllocator splat_allocator,
             std::function<void(std::size_t, std::size_t)> payload_progress,
-            std::optional<std::span<const lfs::core::Uuid>> node_uuids) const;
+            std::optional<std::span<const lfs::core::Uuid>> node_uuids,
+            lfs::core::CheckpointModelUse use = lfs::core::CheckpointModelUse::StaticAsset) const;
         [[nodiscard]] lfs::Result<ProjectDocumentSaveReport>
         save_impl(
             const std::filesystem::path& path,

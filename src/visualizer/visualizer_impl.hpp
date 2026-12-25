@@ -20,6 +20,7 @@
 #include "internal/viewport.hpp"
 #include "project/project_lifecycle.hpp"
 #include "project/session_state.hpp"
+#include "rendering/camera_optics.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/point_cloud_updates.hpp"
@@ -40,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -67,6 +69,16 @@ namespace lfs::vis {
 
 namespace lfs::vis {
     class DataLoadingService;
+    class OffscreenViewportRenderer;
+
+    // Borrowed only for the synchronous replacement. The document and trainer
+    // become current together, before any Ready or scene load notification.
+    struct PreparedTrainingReset {
+        project::ProjectLifecycle& lifecycle;
+        project::ProjectLifecycle::PreparedTrainingSnapshot snapshot;
+        bool preserve_schedule;
+        std::function<lfs::Status(core::Scene&)> prepare_scene;
+    };
 
     namespace shaders {
         class ShaderService;
@@ -78,8 +90,23 @@ namespace lfs::vis {
         class SelectionTool;
     } // namespace tools
 
+    // A still export averaged over one or more aperture samples. It copies the view
+    // and settings and holds no graphics resources, so any thread may destroy it.
+    struct ApertureExport {
+        RenderSettings settings;
+        Viewport viewport; // Unshifted, in render pixels.
+        CameraOptics lens{};
+        std::vector<ApertureSample> samples{{.weight = 1.0f}}; // One sample at the center is the whole pupil.
+        glm::ivec2 size{0};
+        int reference_height = 0;
+        RenderingManager::OffscreenRevision revision{};
+        std::vector<glm::vec3> light{}; // Linear sum at the output size.
+        core::Tensor image{};           // The capture itself, when nothing is averaged.
+    };
+
     class LFS_VIS_API VisualizerImpl : public Visualizer, public ViewTargets {
         friend class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
+        friend class SequencerFrameDemandTest_AppendedNumberedSourcesPlayIndependentlyAndRestore_Test;
         friend class gui::GuiManager;
         friend class gui::AsyncTaskManager;
         friend class gui::CollisionJobsTest;
@@ -89,6 +116,7 @@ namespace lfs::vis {
         ~VisualizerImpl() override;
 
         void run() override;
+        [[nodiscard]] std::string lastStartupError() const override { return startup_error_; }
         void setParameters(const lfs::core::param::TrainingParameters& params) override;
         std::expected<void, std::string> loadPLY(const std::filesystem::path& path) override;
         std::expected<void, std::string> addSplatFile(const std::filesystem::path& path) override;
@@ -121,6 +149,9 @@ namespace lfs::vis {
         void set_evaluation_weights_preparer(
             std::function<std::optional<core::nn::WeightFile>(bool allow_download)> preparer) override;
         std::expected<void, std::string> startTraining() override;
+        [[nodiscard]] bool isPreparingStartupGpu() const;
+        [[nodiscard]] bool startupBlocksInput() const;
+        [[nodiscard]] bool isPreparingTrainingPreview() const;
         [[nodiscard]] bool isTrainingStartPending() const {
             return project_lifecycle_ && project_lifecycle_->isTrainingStartPending();
         }
@@ -163,7 +194,7 @@ namespace lfs::vis {
         [[nodiscard]] bool loadFileWouldReplaceScene(
             bool is_dataset,
             bool replace) const;
-        bool resetUntitledSessionForReplaceLoad();
+        bool resetUntitledSessionForReplaceLoad(bool cancel_pending_import = true);
         lfs::Result<ProjectOpenOutcome>
         projectOpen(
             const std::filesystem::path& path,
@@ -244,6 +275,16 @@ namespace lfs::vis {
         [[nodiscard]] const JobRegistry& jobs() const noexcept {
             return job_registry_;
         }
+        [[nodiscard]] std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest& export_request, int supersampling) override;
+        // The steps of that capture, on the viewer thread. Sampling the aperture takes one render
+        // per sample, which the caller posts one by one so that the viewer stays responsive.
+        // Null when the composited path is ineligible.
+        [[nodiscard]] std::unique_ptr<ApertureExport> beginApertureExport(const ExportImageRequest& export_request,
+                                                                          int supersampling, bool sample_aperture);
+        // False when the composited path cannot draw the scene. The caller releases the export, also after an error.
+        [[nodiscard]] bool renderApertureSample(ApertureExport& aperture, std::size_t index);
+        [[nodiscard]] core::Tensor encodeApertureExport(ApertureExport& aperture) const;
+        void releaseApertureExport();
         // The active 3D view's camera.
         const Viewport& getViewport() const { return screen_service_.activeView3D().camera; }
         Viewport& getViewport() { return screen_service_.activeView3D().camera; }
@@ -352,12 +393,21 @@ namespace lfs::vis {
         friend class DepthWindowPanelsInteractionTest;
         friend class DepthWindowGtHookTest;
         friend class P5SessionCaptureTestAccess;
+        friend class TrainerManager;
+        friend struct SaveRecoveryTestAccess;
         friend class CollisionProjectOpenTest;
+        friend class StoredSessionResetTest;
+        friend void installSessionTestInputController(VisualizerImpl& viewer);
+        friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
+        friend class VisualizerImplResetTest_StartupReadinessDefersSceneAndServices_Test;
+        friend class VisualizerImplResetTest_ClosingStartupCancelsPreparationBeforeServices_Test;
+        friend class VisualizerImplResetTest_FileAssociationPromptDefersUntilStartupAndSplashFinish_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadRejectsActiveTrainingWithoutConsent_Test;
         friend class VisualizerImplResetTest_DirectSplatLoadWithoutActiveTrainingStillReplacesScene_Test;
         friend class VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
         friend class VisualizerImplResetTest_ProjectSaveLeavesTransientNodesOut_Test;
+        friend class VisualizerImplResetTest_EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining_Test;
         friend class VisualizerImplResetTest_AsyncTrainingBindReturnsBeforeSlowWriteAndCoalescesStarts_Test;
         friend class VisualizerImplResetTest_AsyncTrainingBindFailureDoesNotStart_Test;
         friend class VisualizerImplResetTest_AsyncTrainingBindCloseDoesNotStart_Test;
@@ -395,8 +445,8 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
         friend class VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
         friend class VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
-        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
-        friend class VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullModalNamesFolder_Test;
+        friend class VisualizerImplResetTest_AutosaveDiskFullModalShowsOncePerFailureStreak_Test;
         friend class VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
         friend class VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
         friend class VisualizerImplResetTest_ProjectCreateStopTrainingDefersWithoutBinding_Test;
@@ -506,6 +556,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_HydratedDatasetReopenAllImagesMissingDoesNotCrash_Test;
         friend class VisualizerImplResetTest_MissingDatasetProjectArmsRelocationInsteadOfImport_Test;
         friend class VisualizerImplResetTest_RelocateProjectDatasetRestoresTrainerFromNewRoot_Test;
+        friend class VisualizerImplResetTest_RelocateTemporalDatasetPreservesManifestNameAndStaticPreferences_Test;
         friend class VisualizerImplResetTest_RelocateRejectsFolderWithoutDatasetElements_Test;
         friend class VisualizerImplResetTest_OpeningAnotherProjectClearsPendingRelocation_Test;
         friend class VisualizerImplResetTest_MissingCheckpointDatasetProjectArmsRelocationInsteadOfInstall_Test;
@@ -550,6 +601,7 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_RecoverLegacyScratchThenSaveAsRemovesLegacyFile_Test;
         friend class VisualizerImplResetTest_StartTrainingWaitsOutInFlightScratchAutosave_Test;
         friend class VisualizerImplResetTest_SaveAsAfterUntitledTrainingRoutesThroughFinishedTrainer_Test;
+        friend class VisualizerImplResetTest_StandaloneCheckpointFirstBindingRetriesAfterWriterLockFailure_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersDatasetLoad_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersSplatLoadUntilTrainerStops_Test;
         friend class VisualizerImplResetTest_LoadFileStopTrainingDefersWholeBatchInOrder_Test;
@@ -598,6 +650,14 @@ namespace lfs::vis {
         // Main loop callbacks
         bool initialize();
         void update();
+        [[nodiscard]] bool trainingPreviewDeferred() const;
+        [[nodiscard]] bool startupLoadPending() const;
+        void startStartupGpuPreparation();
+        void syncStartupGpuProgress();
+        void advanceStartupLoad();
+        void finishStartupLoad();
+        void openStartupProjectIfNeeded();
+        void clearPendingStartupScenePaths();
         void render();
         void shutdown();
         bool allowclose();
@@ -665,6 +725,8 @@ namespace lfs::vis {
         void performPendingTrainingAction();
         void requestApplicationClose();
         void performReset();
+        // A new scene starts without a depth filter in every 3D view.
+        void resetDepthFilters();
         void resetProjectState(bool reset_panel_registry = true);
         void tryApplyProjectSessionRestore();
 
@@ -749,7 +811,18 @@ namespace lfs::vis {
         };
 
         // Options
+        enum class StartupPhase { WaitingForFirstPresent,
+                                  PreparingGpu,
+                                  LoadingScene,
+                                  RestoringCheckpoint,
+                                  Ready,
+                                  Failed,
+                                  Cancelled };
         ViewerOptions options_;
+        StartupPhase startup_phase_;
+        std::optional<std::filesystem::path> pending_startup_camera_import_;
+        std::optional<std::filesystem::path> pending_startup_checkpoint_;
+        std::chrono::steady_clock::time_point startup_first_present_deadline_{};
 
         // Core components
         screen::ScreenService screen_service_;
@@ -762,8 +835,12 @@ namespace lfs::vis {
         std::optional<RenderSettings> vr_saved_settings_;
         std::unique_ptr<InputController> input_controller_;
         std::unique_ptr<RenderingManager> rendering_manager_;
+        std::unique_ptr<OffscreenViewportRenderer> offscreen_renderer_;
+        void requireUnchangedView(const ApertureExport& aperture) const;
         DemandToken gui_animation_demand_;
         DemandToken python_animation_demand_;
+        DemandToken atmosphere_animation_demand_;
+        std::optional<FrameClock::time_point> last_atmosphere_present_;
         std::unique_ptr<SceneManager> scene_manager_;
         // Reads the scene; declared after it so it is destroyed first.
         std::unique_ptr<shaders::ShaderService> shader_service_;
@@ -775,6 +852,7 @@ namespace lfs::vis {
         // Frame exception boundary state (viewer thread only).
         friend class VisualizerImplResetTest_RendererDeadCancelsGpuWorkWithoutDrawing_Test;
         FrameStateMachine frame_state_;
+        bool renderer_dead_dialog_shown_ = false;
         uint64_t suppressed_frame_errors_ = 0;
         std::chrono::steady_clock::time_point last_frame_error_log_{};
 
@@ -844,6 +922,7 @@ namespace lfs::vis {
         int pending_training_completion_refresh_frames_ = 0;
         bool gui_frame_rendered_ = false;
         bool motion_only_wake_skipped_ = false;
+        bool training_preview_deferred_ = false;
         std::string last_wake_reason_ = "startup";
         std::string last_wake_timeout_source_ = "none";
         FrameDemand last_frame_demand_{};
@@ -865,6 +944,8 @@ namespace lfs::vis {
             force_exit_completion_timeout_{30000};
         bool gui_panels_ready_emitted_ = false;
         std::uint64_t startup_plugin_load_status_revision_ = 0;
+        std::optional<GpuProgress> startup_gpu_progress_;
+        std::string startup_error_;
         bool plugin_preload_timing_active_ = false;
         std::chrono::nanoseconds plugin_preload_max_update_stall_{};
         std::chrono::high_resolution_clock::time_point last_frame_time_ = std::chrono::high_resolution_clock::now();
@@ -873,6 +954,10 @@ namespace lfs::vis {
         std::unique_ptr<python::SequencerUIStateData> sequencer_ui_last_handed_out_;
         std::vector<std::filesystem::path> pending_view_paths_;
         std::filesystem::path pending_dataset_path_;
+        std::filesystem::path pending_slam_capture_path_;
+        std::filesystem::path pending_slam_calibration_path_;
+        std::filesystem::path pending_slam_output_path_;
+        bool pending_slam_auto_start_ = false;
         project::GuiSessionRestoreCoordinator
             gui_session_restore_;
         std::optional<project::PreparedGuiSessionRestore>

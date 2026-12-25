@@ -38,6 +38,7 @@
 #include <ranges>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -61,6 +62,16 @@ namespace lfs::core::internal {
             std::once_flag once;
             std::shared_ptr<VulkanContext> context;
             std::exception_ptr failure;
+            bool validated = false;
+
+            // Only a process that exits without shutting the backend down still has a context here. The
+            // validation layer is gone by then and crashes when called, so its context stays undestroyed.
+            ~ContextSlot() {
+                if (context && validated) {
+                    [[maybe_unused]] static auto* const kept =
+                        new std::shared_ptr<VulkanContext>(std::move(context));
+                }
+            }
         };
 
         std::mutex g_context_mutex;
@@ -711,6 +722,11 @@ namespace lfs::core::internal {
         auto& features12 = required_features.features12;
         auto& features13 = required_features.features13;
         features.features.shaderFloat64 = caps_.shader_float64;
+        // Slang declares the wider capability for every 16-bit buffer pointer, tensor descriptors in the push
+        // constants of programs hold bytes, and vertex programs read the vertex index of their draw.
+        features11.uniformAndStorageBuffer16BitAccess = query11.uniformAndStorageBuffer16BitAccess;
+        features11.shaderDrawParameters = query11.shaderDrawParameters;
+        features12.storagePushConstant8 = query12.storagePushConstant8;
         features12.shaderFloat16 = caps_.shader_float16;
         features12.vulkanMemoryModel = caps_.vulkan_memory_model ? VK_TRUE : VK_FALSE;
         features12.vulkanMemoryModelDeviceScope =
@@ -1098,17 +1114,22 @@ namespace lfs::core::internal {
         if (dead()) {
             vk_check(this, VK_ERROR_DEVICE_LOST, "vkWaitSemaphores");
         }
-        // Most waits follow a batch that finishes within a few microseconds; a
-        // blocking wait entered before the signal costs one or two milliseconds
-        // of wake-up latency on the NVIDIA driver, so the counter is polled for
-        // a short budget first.
-        constexpr auto kPollBudget = std::chrono::microseconds(300);
+        // A wait blocked in vkWaitSemaphores wakes up to four milliseconds after the signal on the NVIDIA driver, long
+        // enough for the queue to run dry. Read the counter instead: without pause for as long as most batches take,
+        // then between short sleeps, and block only for work that runs far longer than a training step.
+        constexpr auto kSpinBudget = std::chrono::microseconds(500);
+        constexpr auto kPollBudget = std::chrono::seconds(1);
+        constexpr auto kPollInterval = std::chrono::microseconds(20);
         const auto poll_start = std::chrono::steady_clock::now();
-        do {
-            if (completed_timeline() >= value) {
+        for (;;) {
+            if (completed_timeline() >= value)
                 return;
-            }
-        } while (std::chrono::steady_clock::now() - poll_start < kPollBudget);
+            const auto waited = std::chrono::steady_clock::now() - poll_start;
+            if (waited >= kPollBudget || dead())
+                break;
+            if (waited >= kSpinBudget)
+                std::this_thread::sleep_for(kPollInterval);
+        }
         VkSemaphoreWaitInfo wait_info{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
         wait_info.semaphoreCount = 1;
         wait_info.pSemaphores = &timeline_;
@@ -1380,6 +1401,7 @@ namespace lfs::core::internal {
         std::call_once(slot->once, [slot] {
             try {
                 slot->context = std::make_shared<VulkanContext>();
+                slot->validated = tensor_backend_options().vulkan_validation != 0;
             } catch (...) {
                 // LFS-CENSUS-OK(empty-catch): stored and rethrown to every caller
                 // of acquire_vulkan_context.

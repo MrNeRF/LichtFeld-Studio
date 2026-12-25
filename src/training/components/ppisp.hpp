@@ -4,6 +4,8 @@
 #pragma once
 #include "core/tensor.hpp"
 #include "core/tensor_ppisp.hpp"
+#include "lfs/training/ops/appearance.hpp"
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <expected>
@@ -13,6 +15,10 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace lfs::core {
+    class Camera;
+} // namespace lfs::core
 
 namespace lfs::training {
 
@@ -56,13 +62,16 @@ namespace lfs::training {
         double final_lr_factor = 0.01;
 
         // Regularization weights (matching Python PPISP)
-        float exposure_mean = 1.0f; // Encourage exposure mean ~ 0 (resolve SH ambiguity)
-        float vig_center = 0.02f;   // Encourage vignetting optical center near image center
-        float vig_channel = 0.1f;   // Encourage similar vignetting across RGB channels
-        float vig_non_pos = 0.01f;  // Penalize positive vignetting alpha coefficients
-        float color_mean = 1.0f;    // Encourage color correction mean ~ 0
-        float crf_channel = 0.1f;   // Encourage similar CRF across RGB channels
-        bool train_crf = true;      // When false, CRF stays at identity and is not stepped
+        float exposure_mean = 1.0f;     // Encourage exposure mean ~ 0 (resolve SH ambiguity)
+        float vig_center = 0.02f;       // Encourage vignetting optical center near image center
+        float vig_channel = 0.1f;       // Encourage similar vignetting across RGB channels
+        float vig_non_pos = 0.01f;      // Penalize positive vignetting alpha coefficients
+        float color_mean = 1.0f;        // Encourage color correction mean ~ 0
+        float crf_channel = 0.1f;       // Encourage similar CRF across RGB channels
+        bool train_crf = true;          // When false, CRF stays at identity and is not stepped
+        bool sparse_frame_adam = false; // Only step active per-frame params with per-param step bias correction
+        double exposure_lr_scale = 1.0; // Multiplier on current_lr_ for per-frame exposure
+        double color_lr_scale = 1.0;    // Multiplier on current_lr_ for per-frame color
     };
 
     /// Crop of a larger image: vignetting is evaluated in full-image coordinates
@@ -90,10 +99,62 @@ namespace lfs::training {
         [[nodiscard]] std::optional<float> exif_exposure_mean() const { return exif_exposure_mean_; }
         void set_train_crf(bool train) { config_.train_crf = train; }
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
+        void set_train_vignetting(bool train) { train_vignetting_ = train; }
+        [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
+        void set_vignetting_bounds(float bound_r2, float min_falloff, bool radius_weighted_reg = false,
+                                   bool include_center_offset = false) {
+            vig_bound_r2_ = std::clamp(bound_r2, 1e-4f, 2.0f);
+            vig_min_falloff_ = std::clamp(min_falloff, 0.05f, 1.0f);
+            vig_radius_weighted_reg_ = radius_weighted_reg;
+            vig_include_center_offset_ = include_center_offset;
+        }
+        [[nodiscard]] float vignetting_bound_r2() const { return vig_bound_r2_; }
+        [[nodiscard]] float vignetting_min_falloff() const { return vig_min_falloff_; }
+
+        /// L2 pull of the vignetting alphas toward identity, as a multiple of vig_non_pos: a mild real
+        /// falloff stays cheap, a runaway radial darkening does not.
+        static constexpr float kVignettingMagnitudeRatio = 5.0f;
+        /// After each step the alphas satisfy alpha <= 0 and falloff >= kVignettingMinFalloff at
+        /// r^2 = kVignettingBoundR2, the corner of a 3:2 frame.
+        static constexpr float kVignettingBoundR2 = 0.35f;
+        static constexpr float kVignettingMinFalloff = 0.80f;
+        static constexpr int64_t kMaxOptimizerSteps = 1'000'000'000LL;
+        /// Vignetting holds its value until this step, so it cannot explain the photometric error of
+        /// a scene whose geometry has not formed yet. Exposure and colour train from step 0.
+        [[nodiscard]] int64_t vignetting_start_step() const {
+            return std::min<int64_t>(2000, total_iterations_ / 10);
+        }
+        void set_sparse_frame_adam(bool enabled) { config_.sparse_frame_adam = enabled; }
+        [[nodiscard]] bool sparse_frame_adam() const { return config_.sparse_frame_adam; }
+        void set_exposure_lr_scale(double scale) { config_.exposure_lr_scale = scale; }
+        [[nodiscard]] double exposure_lr_scale() const { return config_.exposure_lr_scale; }
+        void set_color_lr_scale(double scale) { config_.color_lr_scale = scale; }
+        [[nodiscard]] double color_lr_scale() const { return config_.color_lr_scale; }
+        [[nodiscard]] const lfs::core::Tensor& exposure_steps() const { return exposure_steps_; }
+        [[nodiscard]] const lfs::core::Tensor& color_steps() const { return color_steps_; }
+
+        /// One-shot analytical GPU warm-start of exposure_params_ from unclipped opaque pixels on early draws.
+        /// No-op if the frame was seeded from EXIF, resumed from checkpoint/sidecar, or already initialized.
+        void warm_start_exposure_from_render(int uid, const lfs::core::Tensor& raw_rgb, const lfs::core::Tensor& gt_rgb,
+                                             const lfs::core::Tensor& alpha = {}, const lfs::core::Tensor& mask = {},
+                                             const lfs::core::Tensor& roi_weight = {}, bool segment_and_ignore = false,
+                                             const gpu_ops::AppearanceGate& gate = {}, float damping = 0.80f,
+                                             float max_abs_ev = 3.5f);
 
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }
         [[nodiscard]] const lfs::core::Tensor& exposure_params() const { return exposure_params_; }
+        /// One frame's exposure EV [1], sharing storage with exposure_params() (invalid if unknown/unallocated).
+        [[nodiscard]] lfs::core::Tensor frame_exposure_ev(const int uid) const {
+            const auto it = uid_to_frame_idx_.find(uid);
+            if (it == uid_to_frame_idx_.end() || !exposure_params_.is_valid() ||
+                it->second < 0 || static_cast<size_t>(it->second) >= exposure_params_.numel()) {
+                return {};
+            }
+            return exposure_params_.slice(0, it->second, it->second + 1);
+        }
+        /// The parameters of one frame, for a pass that applies them together with another model.
+        [[nodiscard]] gpu_ops::AppearanceFrame frame_parameters(int camera_id, int uid) const;
         [[nodiscard]] lfs::core::Tensor& color_params() { return color_params_; }
         [[nodiscard]] const lfs::core::Tensor& color_params() const { return color_params_; }
         [[nodiscard]] const lfs::core::Tensor& vignetting_params() const { return vignetting_params_; }
@@ -120,14 +181,28 @@ namespace lfs::training {
         /// Get contiguous camera index (for controller pool integration)
         int camera_index(int camera_id) const;
 
+        /// Get contiguous frame index (for fused appearance kernels)
+        int frame_index(int uid) const { return translate_frame(uid); }
+
         /// Forward pass: apply ISP pipeline (exposure, vignetting, color correction, CRF)
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
+        /// Without AppearanceOps a Float16 output_dtype gives Float32.
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int camera_id, int uid,
-                                const PPISPRegion& region = {});
+                                const PPISPRegion& region = {},
+                                lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
+                                bool clamp_01 = false);
+
+        /// In-place forward pass on contiguous CHW Float32 or Float16 tensor.
+        void apply_in_place(lfs::core::Tensor& rgb, int camera_id, int uid,
+                            const PPISPRegion& region = {}, bool clamp_01 = false);
 
         lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction);
+
+        lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
+                                                    int left_uid, int right_uid, float fraction, float exposure_delta);
+        [[nodiscard]] std::vector<std::pair<int, float>> frame_exposures_by_uid() const;
 
         /// Same as apply(), but exposure comes from the argument instead of
         /// exposure_params_[frame]. Camera-level vignetting/CRF come from camera_id;
@@ -145,10 +220,12 @@ namespace lfs::training {
         /// @param rgb input image [C,H,W]
         /// @param controller_params [1,9] = [exposure, color_params[0:8]]
         /// @param camera_idx camera index for vignetting/CRF (use 0 or averaged if unknown)
-        lfs::core::Tensor apply_with_controller_params(const lfs::core::Tensor& rgb,
-                                                       const lfs::core::Tensor& controller_params,
-                                                       int camera_idx = 0,
-                                                       const PPISPRegion& region = {});
+        lfs::core::Tensor apply_with_controller_params(
+            const lfs::core::Tensor& rgb,
+            const lfs::core::Tensor& controller_params,
+            int camera_idx = 0,
+            const PPISPRegion& region = {},
+            lfs::core::DataType output_dtype = lfs::core::DataType::Float32);
 
         /// Apply ISP with controller-predicted params + user overrides (for novel view with adjustments)
         lfs::core::Tensor apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
@@ -171,7 +248,10 @@ namespace lfs::training {
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
                                    int uid);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid);
+        /// When add_grad is valid, fuses grad_out += add_grad into the writeback epilogue (zero extra pass).
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                               const gpu_ops::AppearanceGate& gate = {},
+                               const lfs::core::Tensor& add_grad = {});
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
@@ -185,14 +265,13 @@ namespace lfs::training {
                                                           const lfs::core::Tensor& controller_params,
                                                           int camera_idx);
 
-        /// Compute regularization loss (returns GPU tensor for async accumulation)
-        lfs::core::Tensor reg_loss_gpu();
+        /// Accumulates the regularization gradients. With need_loss, also returns the loss as a shared GPU
+        /// scalar (no host sync) that the next call overwrites; otherwise the returned tensor is invalid.
+        lfs::core::Tensor reg_forward_and_backward(bool need_loss = true);
 
-        /// Accumulate regularization gradients
-        void reg_backward();
-
-        /// Apply Adam with all accumulated gradients
-        void optimizer_step();
+        /// Apply Adam with all accumulated gradients.
+        /// When zero_grad_after is true, clears stepped parameter gradients in-register (skipping separate memsets).
+        void optimizer_step(bool zero_grad_after = false);
 
         /// Clear gradients for next iteration
         void zero_grad();
@@ -245,6 +324,13 @@ namespace lfs::training {
         // Serialization (full state for checkpoints)
         void serialize(std::ostream& os) const;
         void deserialize(std::istream& is);
+        [[nodiscard]] bool has_sparse_step_state() const noexcept;
+        void serialize_sparse_steps(std::ostream& os) const;
+        void deserialize_sparse_steps(std::istream& is);
+        [[nodiscard]] int64_t vignetting_update_count() const noexcept { return vignetting_update_count_; }
+        [[nodiscard]] bool has_vignetting_step_state() const noexcept;
+        void serialize_vignetting_steps(std::ostream& os) const;
+        void deserialize_vignetting_steps(std::istream& is);
         void adopt_checkpoint_state(PPISP& loaded) noexcept;
 
         // Inference-only serialization (weights only, no Adam state)
@@ -259,15 +345,46 @@ namespace lfs::training {
             bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
         }
 
+        [[nodiscard]] bool vignetting_steps() const {
+            return train_vignetting_ && step_ >= vignetting_start_step();
+        }
+
         int translate_camera(int camera_id) const;
         int translate_frame(int uid) const;
 
-        lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
-                                        const lfs::core::Tensor& exposure, const lfs::core::Tensor& color, int num_frames,
-                                        const PPISPRegion& region);
+        struct ForwardParams {
+            const lfs::core::Tensor& exposure;
+            const lfs::core::Tensor& vignetting;
+            const lfs::core::Tensor& color;
+            const lfs::core::Tensor& crf;
+            int camera_idx; // Into vignetting and crf
+            int frame_idx;  // Into exposure and color
+        };
+        // rgb must be contiguous; output may be rgb itself.
+        void forward_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, const ForwardParams& params,
+                          const PPISPRegion& region, bool clamp_01) const;
+        [[nodiscard]] lfs::core::Tensor forward(const lfs::core::Tensor& rgb, const ForwardParams& params,
+                                                const PPISPRegion& region = {},
+                                                lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
+                                                bool clamp_01 = false) const;
+        // The user's adjustments on top of an exposure (its offset already added) and a frame's eight color values.
+        [[nodiscard]] lfs::core::Tensor apply_overridden(const lfs::core::Tensor& rgb, int camera_idx,
+                                                         float exposure_ev, const lfs::core::Tensor& frame_color,
+                                                         const PPISPRenderOverrides& overrides,
+                                                         const PPISPRegion& region);
+        void set_override_exposure(float exposure_ev);
+        void validate_controller_params(const lfs::core::Tensor& controller_params, int camera_idx) const;
+        // rgb and both gradients must be contiguous; grad_rgb may be grad_output where the device allows it.
+        void backward_into(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output,
+                           lfs::core::Tensor& grad_rgb, int camera_id, int uid, const gpu_ops::AppearanceGate& gate,
+                           const lfs::core::Tensor& add_grad);
+        // The bounds AppearanceOps::vignetting_step applies, for devices without it.
+        void constrain_vignetting();
+        [[nodiscard]] const gpu_ops::PPISPOps& family_ops() const;
+        [[nodiscard]] const gpu_ops::AppearanceOps* appearance_ops() const;
 
         void allocate_tensors();
-        void init_color_pinv_block_diag();
+        void init_runtime_tensors();
 
         // Parameter tensors (all on GPU)
         // Exposure: [num_frames] - per-frame exposure in log-space
@@ -297,25 +414,29 @@ namespace lfs::training {
         lfs::core::Tensor crf_exp_avg_sq_;
         lfs::core::Tensor crf_grad_;
 
-        // Scratch for apply_with_exposure: 1-element exposure + identity colour.
         lfs::core::Tensor override_exposure_;
-        lfs::core::Tensor override_color_;
+        lfs::core::Tensor identity_color_;
 
         // Scratch buffers for backward_with_controller_params (preallocated)
         lfs::core::Tensor ctrl_bwd_exposure_;
         lfs::core::Tensor ctrl_bwd_color_;
-        lfs::core::Tensor ctrl_bwd_vignetting_;
-        lfs::core::Tensor ctrl_bwd_crf_;
-        lfs::core::Tensor ctrl_bwd_rgb_;
         lfs::core::Tensor ctrl_bwd_output_;
-        size_t ctrl_bwd_rgb_h_ = 0;
-        size_t ctrl_bwd_rgb_w_ = 0;
 
-        // Persistent GPU scalar for the fused vignetting regulariser (EC path).
+        // Persistent GPU scalar accumulating every active regulariser.
         lfs::core::Tensor vig_reg_loss_;
+
+        // Per-block partials of the exposure warm-start reduction.
+        lfs::core::Tensor warm_start_partials_;
+
+        // Per-parameter step counts for sparse per-frame Adam + one-shot warm-start tracking (runtime only).
+        lfs::core::Tensor exposure_steps_;
+        lfs::core::Tensor color_steps_;
+        lfs::core::Tensor exposure_warm_started_;
+        std::vector<uint8_t> warm_start_attempts_;
 
         Config config_;
         int64_t step_ = 0;
+        int64_t vignetting_update_count_ = 0;
         double current_lr_;
         double initial_lr_;
         int total_iterations_;
@@ -327,10 +448,45 @@ namespace lfs::training {
         std::unordered_map<int, int> uid_to_frame_idx_;
         std::unordered_map<int, int> uid_to_camera_id_;
         bool finalized_ = false;
+        bool train_vignetting_ = true;
+        float vig_bound_r2_ = kVignettingBoundR2;
+        float vig_min_falloff_ = kVignettingMinFalloff;
+        bool vig_radius_weighted_reg_ = false;
+        bool vig_include_center_offset_ = false;
         std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]
         lfs::core::Tensor color_pinv_block_diag_;
     };
+
+    struct FisheyeMaskAperturePolicy;
+
+    struct ResolvedFisheyeDimensions {
+        int width = 0;
+        int height = 0;
+        bool certain = false;
+    };
+
+    // Resolves the effective training (width, height) that a camera will use after deferred
+    // load_image_size(resize_factor, max_width). Sets certain=false whenever source or resize
+    // dimensions cannot be determined reliably so callers fall back to conservative rectangular bounds.
+    [[nodiscard]] ResolvedFisheyeDimensions resolve_fisheye_training_dimensions(
+        const lfs::core::Camera& cam, int resize_factor, int max_width);
+
+    // Measures the conservative maximum normalized r^2 (in max(cam_w, cam_h) units around image
+    // center) covered by active pixels of a binary/grayscale mask. Falls back to the full
+    // rectangular corner r^2 = 0.25 * (1 + (min/max)^2) if the mask is invalid or empty.
+    [[nodiscard]] float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
+                                                       int cam_w, int cam_h,
+                                                       bool invert_mask = false,
+                                                       float active_threshold = 0.0f,
+                                                       bool assume_resized = false);
+
+    // Computes the conservative vignetting r^2 bound across native fisheye cameras using resolved
+    // training dimensions and active mask aperture policy.
+    [[nodiscard]] float compute_fisheye_aperture_bound_r2(
+        const std::vector<const lfs::core::Camera*>& cams,
+        const FisheyeMaskAperturePolicy& mask_policy,
+        int resize_factor, int max_width);
 
 } // namespace lfs::training

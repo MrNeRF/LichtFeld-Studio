@@ -758,3 +758,69 @@ TEST_F(MeshLoaderTest, SkinnedMeshRefusesFilesWithoutASkeleton) {
     ASSERT_FALSE(refused.has_value());
     EXPECT_TRUE(refused.error().is(lfs::io::ErrorCode::CORRUPTED_DATA));
 }
+
+TEST_F(MeshLoaderTest, LoadsBinaryLittleEndianPlyWithColorsAndRespectsCancellation) {
+    const auto path = temp_dir_ / "colored_quad.ply";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "ply\n"
+               "format binary_little_endian 1.0\n"
+               "element vertex 4\n"
+               "property float x\n"
+               "property float y\n"
+               "property float z\n"
+               "property uchar red\n"
+               "property uchar green\n"
+               "property uchar blue\n"
+               "element face 1\n"
+               "property list uchar int vertex_indices\n"
+               "end_header\n";
+        struct Vertex {
+            float x, y, z;
+            uint8_t r, g, b;
+        };
+        static_assert(sizeof(Vertex) == 16 || sizeof(Vertex) == 15);
+        const float coords[4][3] = {
+            {0.0f, 0.0f, 0.0f},
+            {1.0f, 0.0f, 0.0f},
+            {1.0f, 1.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+        };
+        const uint8_t rgb[3] = {255, 128, 0};
+        for (const auto& c : coords) {
+            out.write(reinterpret_cast<const char*>(c), sizeof(c));
+            out.write(reinterpret_cast<const char*>(rgb), sizeof(rgb));
+        }
+        const uint8_t count = 4;
+        const int32_t quad[4] = {0, 1, 2, 3};
+        out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        out.write(reinterpret_cast<const char*>(quad), sizeof(quad));
+    }
+
+    const auto loaded = loader_.load(path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+    const auto mesh = std::get<std::shared_ptr<MeshData>>(loaded->data);
+    ASSERT_NE(mesh, nullptr);
+    EXPECT_EQ(mesh->vertex_count(), 4);
+    EXPECT_EQ(mesh->face_count(), 2);
+    ASSERT_TRUE(mesh->has_normals());
+    ASSERT_TRUE(mesh->has_colors());
+    auto normals = mesh->normals.accessor<float, 2>();
+    auto colors = mesh->colors.accessor<float, 2>();
+    const float expected_mid_green = std::pow(128.0f / 255.0f, 2.2f);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_NEAR(normals(i, 0), 0.0f, 1e-5f);
+        EXPECT_NEAR(normals(i, 1), 0.0f, 1e-5f);
+        EXPECT_NEAR(normals(i, 2), 1.0f, 1e-5f);
+        EXPECT_NEAR(colors(i, 0), 1.0f, 1e-4f);
+        EXPECT_NEAR(colors(i, 1), expected_mid_green, 1e-4f);
+        EXPECT_NEAR(colors(i, 2), 0.0f, 1e-4f);
+        EXPECT_NEAR(colors(i, 3), 1.0f, 1e-4f);
+    }
+
+    lfs::io::LoadOptions cancelled_opts;
+    cancelled_opts.cancel_requested = []() { return true; };
+    const auto cancelled = loader_.load(path, cancelled_opts);
+    ASSERT_FALSE(cancelled.has_value());
+    EXPECT_TRUE(cancelled.error().is(lfs::io::ErrorCode::CANCELLED));
+}

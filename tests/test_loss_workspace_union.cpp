@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -35,8 +36,7 @@ namespace {
     }
 
     size_t fused_bytes(const FusedL1SSIMWorkspace& w) {
-        return tensor_bytes(w.ssim_map) + tensor_bytes(w.dm_dmu1) + tensor_bytes(w.dm_dsigma1_sq) +
-               tensor_bytes(w.dm_dsigma12) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
+        return tensor_bytes(w.ssim_map) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
                tensor_bytes(w.reduction_result);
     }
 
@@ -632,10 +632,14 @@ namespace {
             const bool decoupled = path == PhotoPath::Decoupled || path == PhotoPath::MaskedDecoupled;
             Tensor loss, gradient, raw;
             ops.evaluate(saved, images.render, decoupled ? images.render : Tensor{}, images.target, masked ? images.mask : Tensor{},
-                         {.path = path, .ssim_weight = path == PhotoPath::SSIM ? 1.f : .2f, .valid_padding = padding, .calibration_fit = true},
+                         {.path = path, .ssim_weight = path == PhotoPath::SSIM ? 1.f : .2f, .valid_padding = padding, .maps = lfs::gpu_ops::PhotoMaps::Ssim}, // The contrast map has memory of its own.
                          loss, gradient, raw);
+            // A backend that can add the raw gradient at the end keeps no memory for it.
+            gradient = gradient.clone();
             if (raw.is_valid())
-                gradient = gradient + raw;
+                gradient.add_(raw);
+            else if (ops.add_raw_gradient)
+                ops.add_raw_gradient(saved, gradient);
             return {loss.item<float>(), gradient.cpu().contiguous()};
         }
         auto bytes() const { return ops.workspace_bytes(saved); }
@@ -710,4 +714,105 @@ TEST_F(LossWorkspaceUnionTest, Fp16PartialsWorkspaceBytesAndGradEquiv) {
         EXPECT_NEAR(a.loss, b.loss, 1e-4f);
         EXPECT_LT((a.gradient - b.gradient).abs().max().item<float>(), 2e-3f);
     }
+}
+
+TEST_F(LossWorkspaceUnionTest, OrdinaryCsMapToggleReleasesAndPreservesBitwiseParity) {
+    const lfs::core::GpuBackendScope cuda(lfs::core::GpuBackend::CUDA); // Calls the CUDA kernels themselves.
+    constexpr int H = 48, W = 64;
+    auto img1 = Tensor::randn({1, 3, H, W}, Device::CUDA);
+    auto raw = Tensor::randn({1, 3, H, W}, Device::CUDA);
+    auto gt = Tensor::randn({1, 3, H, W}, Device::CUDA);
+    auto mask = Tensor::ones({H, W}, Device::CUDA);
+
+    auto expect_same = [](const Tensor& a, const Tensor& b) {
+        auto ca = a.cpu().contiguous();
+        auto cb = b.cpu().contiguous();
+        ASSERT_EQ(ca.numel(), cb.numel());
+        EXPECT_EQ(std::memcmp(ca.data_ptr(), cb.data_ptr(), ca.numel() * sizeof(float)), 0);
+    };
+
+    // Exercise false -> true -> false across all five ordinary SSIM workspaces.
+    LossWorkspaceArena ref, arena;
+    for (int variant = 0; variant < 5; ++variant) {
+        SCOPED_TRACE(variant);
+        auto run = [&](LossWorkspaceArena& a) -> std::pair<float, Tensor> {
+            switch (variant) {
+            case 0: {
+                auto [l, c] = fused_l1_ssim_forward(img1, gt, 0.2f, a.fused(), true);
+                return {l.item<float>(), fused_l1_ssim_backward(c, a.fused()).clone()};
+            }
+            case 1: {
+                auto& ws = a.ensure_pure_ssim(img1.shape().dims());
+                auto [l, c] = ssim_forward(img1, gt, ws, true);
+                return {l.item<float>(), ssim_backward(c, ws, -1.0f).clone()};
+            }
+            case 2: {
+                auto [l, c] = decoupled_fused_l1_ssim_forward(img1, raw, gt, 0.2f, a.decoupled(), true);
+                auto g = decoupled_fused_l1_ssim_backward(c, a.decoupled());
+                return {l.item<float>(), combined_gradient(g, c)};
+            }
+            case 3: {
+                auto [l, c] = masked_fused_l1_ssim_forward(img1, gt, mask, 0.2f, a.masked_fused());
+                return {l.item<float>(), masked_fused_l1_ssim_backward(c, a.masked_fused()).clone()};
+            }
+            default: {
+                auto [l, c] = masked_decoupled_fused_l1_ssim_forward(img1, raw, gt, mask, 0.2f,
+                                                                     a.masked_decoupled());
+                auto g = masked_decoupled_fused_l1_ssim_backward(c, a.masked_decoupled());
+                return {l.item<float>(), combined_gradient(g, c)};
+            }
+            }
+        };
+
+        const auto [ref_loss, ref_grad] = run(ref);
+        EXPECT_GT(ref.independent_cs_bytes(), 0u);
+
+        arena.set_want_cs_map(false);
+        const auto [l0, g0] = run(arena);
+        EXPECT_EQ(arena.independent_cs_bytes(), 0u);
+        EXPECT_FALSE(arena.active_densify_map(true).is_valid());
+        EXPECT_TRUE(arena.active_densify_map(false).is_valid());
+        EXPECT_EQ(ref_loss, l0);
+        expect_same(ref_grad, g0);
+
+        arena.set_want_cs_map(true);
+        const auto [l1, g1] = run(arena);
+        EXPECT_GT(arena.independent_cs_bytes(), 0u);
+        EXPECT_TRUE(arena.active_densify_map(true).is_valid());
+        EXPECT_EQ(ref_loss, l1);
+        expect_same(ref_grad, g1);
+
+        arena.set_want_cs_map(false);
+        EXPECT_EQ(arena.independent_cs_bytes(), 0u);
+        const auto [l2, g2] = run(arena);
+        EXPECT_EQ(arena.independent_cs_bytes(), 0u);
+        EXPECT_FALSE(arena.active_densify_map(true).is_valid());
+        EXPECT_EQ(ref_loss, l2);
+        expect_same(ref_grad, g2);
+    }
+
+    // Blur owns its CS map inside storage_ and clears previous independent CS allocations.
+    arena.set_want_cs_map(true);
+    (void)masked_decoupled_fused_l1_ssim_forward(img1, raw, gt, mask, 0.2f, arena.masked_decoupled());
+    EXPECT_GT(arena.independent_cs_bytes(), 0u);
+    (void)blur_tolerant_loss(img1, raw, gt, mask, 0.2f, 1.0f, arena, 0.f, {}, 4, DensifyMap::ContrastStructure);
+    EXPECT_EQ(arena.independent_cs_bytes(), 0u);
+    EXPECT_TRUE(arena.active_densify_map(true).is_valid());
+    EXPECT_FALSE(arena.active_densify_map(false).is_valid());
+
+    // Move assignment and shrink_to_required preserve policy and active outputs,
+    // and switching back from blur to ordinary SSIM rebinds cleanly.
+    LossWorkspaceArena moved(std::move(arena));
+    moved.shrink_to_required();
+    EXPECT_EQ(moved.independent_cs_bytes(), 0u);
+    EXPECT_TRUE(moved.active_densify_map(true).is_valid());
+    EXPECT_FALSE(moved.active_densify_map(false).is_valid());
+
+    moved.set_want_cs_map(false);
+    auto [back_l, back_c] = fused_l1_ssim_forward(img1, gt, 0.2f, moved.fused(), true);
+    auto back_g = fused_l1_ssim_backward(back_c, moved.fused());
+    EXPECT_EQ(moved.independent_cs_bytes(), 0u);
+    EXPECT_TRUE(moved.active_densify_map(false).is_valid());
+    EXPECT_FALSE(moved.active_densify_map(true).is_valid());
+    EXPECT_TRUE(std::isfinite(back_l.item<float>()) && back_g.is_valid());
 }

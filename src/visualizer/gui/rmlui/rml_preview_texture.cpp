@@ -3,6 +3,7 @@
 
 #include "gui/rmlui/rml_preview_texture.hpp"
 
+#include "core/distortion_model.hpp"
 #include "core/error.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -72,6 +73,32 @@ namespace lfs::vis::gui {
                 }
             }
         }
+
+        // Where a pixel of the undistorted view comes from in the source image.
+        std::pair<double, double> undistortedSourcePixel(const lfs::core::UndistortParams& p, const int x, const int y) {
+            const float nx = (static_cast<float>(x) + 0.5f - p.dst_cx) / p.dst_fx;
+            const float ny = (static_cast<float>(y) + 0.5f - p.dst_cy) / p.dst_fy;
+            float dnx = 0.0f;
+            float dny = 0.0f;
+            if (lfs::core::is_view(p)) {
+                const auto* r = p.view_rotation;
+                const float rx = r[0] * nx + r[1] * ny + r[2];
+                const float ry = r[3] * nx + r[4] * ny + r[5];
+                const float rz = r[6] * nx + r[7] * ny + r[8];
+                if (p.model_type == lfs::core::CameraModelType::EQUIRECTANGULAR) {
+                    dnx = std::atan2(rx, rz);
+                    dny = std::atan2(ry, std::hypot(rx, rz));
+                } else {
+                    lfs::core::detail::project_fisheye_ray(
+                        rx, ry, rz, p.model_type, p.distortion, p.num_distortion, dnx, dny);
+                }
+            } else {
+                lfs::core::detail::apply_distortion(
+                    nx, ny, p.model_type, p.distortion, p.num_distortion, dnx, dny);
+            }
+            return {static_cast<double>(dnx * p.src_fx + p.src_cx - 0.5f),
+                    static_cast<double>(dny * p.src_fy + p.src_cy - 0.5f)};
+        }
     } // namespace
 
     bool isPreviewTextureSource(std::string_view source) {
@@ -98,6 +125,12 @@ namespace lfs::vis::gui {
                     request.path = lfs::core::utf8_to_path(percentDecode(value));
                 } else if (key == "memory") {
                     request.memory_key = percentDecode(value);
+                } else if (key == "cam") {
+                    request.camera_uid = parseIntParam(value);
+                } else if (key == "face") {
+                    request.view_index = parseIntParam(value);
+                } else if (key == "ud") {
+                    request.undistort = parseIntParam(value) != 0;
                 } else if (key == "kind") {
                     request.embedded_project_preview = value == "licht";
                 } else if (key == "mode") {
@@ -134,7 +167,8 @@ namespace lfs::vis::gui {
         const int max_size,
         const bool embedded_project_preview,
         const bool mask_overlay,
-        std::shared_ptr<const std::vector<std::byte>> encoded) {
+        std::shared_ptr<const std::vector<std::byte>> encoded,
+        const std::optional<lfs::core::UndistortParams> undistort_params) {
         PreviewTexturePixels result;
         // Memory-preview URLs have no file path. A revoked weak payload must not
         // fall through to a file decode or become a persistent decode error.
@@ -186,14 +220,24 @@ namespace lfs::vis::gui {
                     premultiplied_alpha = true;
                 }
             } else {
+                // A split face shows a part of the image, so it needs more source pixels.
+                const int decode_max = undistort_params && lfs::core::is_view(*undistort_params) && max_size > 0
+                                           ? std::min(max_size * 2, 2048)
+                                           : max_size;
                 std::tie(pixels, width, height, channels) =
-                    lfs::core::load_image_thumbnail(path, max_size);
+                    lfs::core::load_image_thumbnail(path, decode_max);
             }
             data = pixels;
             if (pixels && width > 0 && height > 0 && channels > 0) {
-                int output_width = width;
-                int output_height = height;
-                if ((embedded_project_preview || mask_overlay) && max_size > 0 &&
+                std::optional<lfs::core::UndistortParams> scaled_undistort;
+                if (undistort_params && undistort_params->src_width > 0 && undistort_params->src_height > 0 &&
+                    undistort_params->dst_width > 0 && undistort_params->dst_height > 0) {
+                    scaled_undistort = lfs::core::prepare_undistort_params(
+                        *undistort_params, width, height, 1, max_size);
+                }
+                int output_width = scaled_undistort ? scaled_undistort->dst_width : width;
+                int output_height = scaled_undistort ? scaled_undistort->dst_height : height;
+                if (!scaled_undistort && (embedded_project_preview || mask_overlay) && max_size > 0 &&
                     std::max(width, height) > max_size) {
                     const double scale = static_cast<double>(max_size) /
                                          static_cast<double>(std::max(width, height));
@@ -221,19 +265,33 @@ namespace lfs::vis::gui {
                 };
                 for (int y = 0; y < output_height; ++y) {
                     for (int x = 0; x < output_width; ++x) {
-                        const double source_x = (x + 0.5) * width / output_width - 0.5;
-                        const double source_y = (y + 0.5) * height / output_height - 0.5;
+                        double source_x = (x + 0.5) * width / output_width - 0.5;
+                        double source_y = (y + 0.5) * height / output_height - 0.5;
+                        bool in_bounds = true;
+                        if (scaled_undistort) {
+                            std::tie(source_x, source_y) = undistortedSourcePixel(*scaled_undistort, x, y);
+                            in_bounds = std::isfinite(source_x) && std::isfinite(source_y) &&
+                                        source_x >= 0.0 && source_x <= static_cast<double>(width - 1) &&
+                                        source_y >= 0.0 && source_y <= static_cast<double>(height - 1);
+                        }
+                        Rml::byte* dst = result.pixels.data() +
+                                         (static_cast<std::size_t>(y) *
+                                              static_cast<std::size_t>(output_width) +
+                                          static_cast<std::size_t>(x)) *
+                                             4u;
+                        if (!in_bounds) {
+                            dst[0] = 0;
+                            dst[1] = 0;
+                            dst[2] = 0;
+                            dst[3] = static_cast<Rml::byte>(mask_overlay ? 0 : 255);
+                            continue;
+                        }
                         const unsigned char r = static_cast<unsigned char>(std::lround(sample(source_x, source_y, 0)));
                         const unsigned char g = static_cast<unsigned char>(std::lround(sample(source_x, source_y, channels > 1 ? 1 : 0)));
                         const unsigned char b = static_cast<unsigned char>(std::lround(sample(source_x, source_y, channels > 2 ? 2 : 0)));
                         const unsigned char a = encoded && mask_overlay ? r
                                                 : channels > 3          ? static_cast<unsigned char>(std::lround(sample(source_x, source_y, 3)))
                                                                         : 255;
-                        Rml::byte* dst = result.pixels.data() +
-                                         (static_cast<std::size_t>(y) *
-                                              static_cast<std::size_t>(output_width) +
-                                          static_cast<std::size_t>(x)) *
-                                             4u;
                         dst[0] = static_cast<Rml::byte>(
                             premultiplied_alpha ? r : (static_cast<unsigned int>(r) * a + 127u) / 255u);
                         dst[1] = static_cast<Rml::byte>(
@@ -256,6 +314,13 @@ namespace lfs::vis::gui {
 
     PreviewTextureLoader::~PreviewTextureLoader() { stop(); }
 
+    void PreviewTextureLoader::resolveCameraView(PreviewTextureRequest& request) const {
+        if (!camera_undistort_resolver_ || request.embedded_project_preview || !request.memory_key.empty() ||
+            request.camera_uid < 0 || (!request.undistort && request.view_index < 0))
+            return;
+        request.undistort_params = camera_undistort_resolver_(request.camera_uid, request.view_index, request.undistort);
+    }
+
     void PreviewTextureLoader::load(Rml::TextureHandle texture, const Rml::String& source,
                                     const PreviewTextureRequest& request) {
         auto state = std::make_shared<State>();
@@ -271,7 +336,7 @@ namespace lfs::vis::gui {
             ensureWorkers();
             enqueue(Work{
                 state, request.path, request.max_size, request.embedded_project_preview, request.mask_overlay,
-                encoded});
+                encoded, request.undistort_params});
         } catch (const std::exception& e) {
             LOG_WARN("Failed to queue async preview texture worker for '{}': {}",
                      lfs::core::path_to_utf8(request.path), e.what());
@@ -314,7 +379,8 @@ namespace lfs::vis::gui {
                         continue;
                     const auto encoded = work.encoded.lock();
                     auto result = decodePreviewTexture(
-                        std::move(work.path), work.max_size, work.embedded_project_preview, work.mask_overlay, encoded);
+                        std::move(work.path), work.max_size, work.embedded_project_preview, work.mask_overlay, encoded,
+                        work.undistort_params);
                     if (work.state->cancelled.load(std::memory_order_acquire))
                         continue;
                     {

@@ -11,6 +11,9 @@
 #include <gtest/gtest.h>
 #include <optional>
 #include <random>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace {
     using namespace lfs::core;
@@ -151,6 +154,44 @@ namespace {
                 sh_codec(source, ref, copy, nullptr, format == ShFormat::Q16 ? &bounds : nullptr);
                 sh_codec(gpu, out, copy, nullptr, format == ShFormat::Q16 ? &gb : nullptr);
                 equal(out, ref);
+            }
+        }
+    }
+    // Coefficients the source does not have are zero in every row the codec writes, whatever was in the memory.
+    TEST_P(ShCodecOps, WiderDestinationsGetZeroCoefficients) {
+        constexpr size_t n = 513, m = 257, offset = 130;
+        std::vector<int> rows(m);
+        for (size_t i = 0; i < m; ++i)
+            rows[i] = int((i * 127) % n);
+        const auto ids = Tensor::from_vector(rows, {m}, Device::CPU);
+        for (const auto [source_rest, rest] : {std::pair{3u, 8u}, std::pair{3u, 15u}, std::pair{8u, 15u}}) {
+            const auto host = canonical(n, source_rest);
+            for (auto format : {ShFormat::Float32, ShFormat::Float16, ShFormat::Q16}) {
+                auto source = storage(n, source_rest, format, Device::CPU), bounds = Tensor::zeros({6}, Device::CPU);
+                sh_codec(host, source, {.source_format = ShFormat::Canonical, .destination_format = format, .source_rows = n, .destination_rows = n, .count = n, .source_rest = source_rest, .destination_rest = source_rest},
+                         nullptr, nullptr, format == ShFormat::Q16 ? &bounds : nullptr);
+                const auto input = upload(source), input_bounds = upload(bounds);
+                for (auto output : {ShFormat::Canonical, ShFormat::Float32})
+                    for (const auto indices : {DataType::Float32, DataType::Int32, DataType::Int64})
+                        for (const size_t first : {size_t{0}, offset}) {
+                            const bool gather = indices != DataType::Float32;
+                            if (gather && first)
+                                continue;
+                            SCOPED_TRACE(testing::Message() << source_rest << " to " << rest << " format " << int(format) << " output "
+                                                            << int(output) << " indices " << int(indices) << " offset " << first);
+                            auto expected = Tensor::empty(output == ShFormat::Canonical ? TensorShape({m, size_t(rest), 3})
+                                                                                        : TensorShape({sh_swizzled_float_count(m, rest)}),
+                                                          Device::CPU);
+                            expected.fill_(7.f);
+                            auto actual = upload(expected.clone());
+                            const auto host_ids = gather ? ids.to(indices) : Tensor{};
+                            const auto device_ids = gather ? upload(host_ids) : Tensor{};
+                            const ShCodec p{.source_format = format, .destination_format = output, .source_rows = n, .destination_rows = m, .count = m, .source_rest = source_rest, .destination_rest = rest, .source_offset = first};
+                            const bool coded = format == ShFormat::Q16;
+                            sh_codec(source, expected, p, gather ? &host_ids : nullptr, coded ? &bounds : nullptr);
+                            sh_codec(input, actual, p, gather ? &device_ids : nullptr, coded ? &input_bounds : nullptr);
+                            equal(actual, expected);
+                        }
             }
         }
     }

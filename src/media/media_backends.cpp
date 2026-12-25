@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "media_backends.hpp"
 #include <atomic>
+#include <stdexcept>
 namespace lfs::media::detail {
     namespace {
         std::atomic<bool> cuda_video_decode{false};
@@ -20,6 +21,10 @@ namespace lfs::media::detail {
     bool hasCudaVideoDecodeBackend() noexcept { return cuda_video_decode.load(std::memory_order_acquire); }
     bool hasGpuJpegBackend() noexcept { return jpeg_factory.load(std::memory_order_acquire) != nullptr; }
     bool hasHdrBackend() noexcept { return hdr_factory.load(std::memory_order_acquire) != nullptr; }
+    void GpuJpegEncoder::convertHardwareWithLut(const CudaDecodeContext&, const io::video::YuvSurface&,
+                                                const io::video::CubeLut&) {
+        throw std::runtime_error("This GPU JPEG encoder cannot apply a 3D LUT");
+    }
     std::unique_ptr<GpuJpegEncoder> createGpuJpegEncoder(const JpegSettings& settings) {
         const auto factory = jpeg_factory.load(std::memory_order_acquire);
         return factory ? factory(settings) : nullptr;

@@ -645,8 +645,9 @@ namespace lfs::vis::gui {
 
     bool RmlPythonPanelAdapter::drawDirectCached(float x, float y, float w, float h,
                                                  const PanelDrawContext& ctx) {
-        (void)ctx;
         if (!host_)
+            return false;
+        if (ctx.scene && ctx.scene_generation != last_scene_gen_)
             return false;
         if (needsAnimationFrame())
             return false;
@@ -771,8 +772,11 @@ namespace lfs::vis::gui {
 
     void RmlPythonPanelAdapter::on_visibility_changed(const bool visible) {
         enabled_visible_ = visible;
-        if (visible)
+        if (visible) {
             content_dirty_ = true;
+        } else {
+            suspendInput();
+        }
         if (!isMounted() || !lfs::python::can_acquire_gil())
             return;
         const lfs::python::GilAcquire gil;

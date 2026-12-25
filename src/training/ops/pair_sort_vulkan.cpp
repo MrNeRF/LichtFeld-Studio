@@ -33,7 +33,6 @@ namespace lfs::training {
         constexpr uint32_t kPartitionScanStage = 1;
         constexpr uint32_t kDigitBaseScanStage = 2;
         constexpr uint32_t kScatterStage = 3;
-        constexpr uint32_t kStageSpecializationId = 0;
 
         struct PairSortPush {
             uint64_t source_keys;
@@ -45,7 +44,7 @@ namespace lfs::training {
             uint32_t element_count;
             uint32_t partition_count;
             uint32_t bit_offset;
-            uint32_t key_width;
+            uint32_t reserved;
             uint32_t significant_bits;
             uint32_t pass_count;
             uint32_t pass_index;
@@ -73,6 +72,8 @@ namespace lfs::training {
             std::shared_ptr<VulkanContext> context;
             VkPipelineLayout layout = VK_NULL_HANDLE;
             std::array<VkPipeline, 4> stages{};
+            // The subgroup variants sum the digit totals in their scatter and need no stage for it.
+            bool scatter_sums_digits = false;
 
             ~Pipelines() {
                 if (!context || context->device() == VK_NULL_HANDLE)
@@ -107,7 +108,7 @@ namespace lfs::training {
         bool supports_ballot_match(VulkanContext& context) {
             const auto& caps = context.caps();
             if (!caps.subgroup_size_control || caps.min_subgroup_size > 32 || caps.max_subgroup_size < 32 ||
-                caps.max_workgroup_invocations < 128 || caps.shared_memory_size < 16 * 1024)
+                caps.max_workgroup_invocations < 128 || caps.shared_memory_size < 32 * 1024)
                 return false;
             static std::mutex mutex;
             static std::map<uint64_t, bool> cached;
@@ -132,10 +133,11 @@ namespace lfs::training {
         }
 
         std::shared_ptr<Pipelines> pipelines_for(const std::shared_ptr<VulkanContext>& context,
-                                                 const bool subgroup_match, const bool ballot_match = false) {
+                                                 const uint32_t key_bits, const bool subgroup_match,
+                                                 const bool ballot_match) {
             static std::mutex mutex;
-            static std::map<std::tuple<uint64_t, bool, bool>, std::shared_ptr<Pipelines>> cached;
-            const auto key = std::tuple{context->context_id(), subgroup_match, ballot_match};
+            static std::map<std::tuple<uint64_t, uint32_t, bool, bool>, std::shared_ptr<Pipelines>> cached;
+            const auto key = std::tuple{context->context_id(), key_bits, subgroup_match, ballot_match};
             std::unique_lock lock(mutex);
             if (const auto found = cached.find(key); found != cached.end())
                 return found->second;
@@ -147,6 +149,7 @@ namespace lfs::training {
 
             auto pipelines = std::make_shared<Pipelines>();
             pipelines->context = context;
+            pipelines->scatter_sums_digits = subgroup_match || ballot_match;
             VkShaderModuleCreateInfo shader_info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
             shader_info.codeSize = module->words.size_bytes();
             shader_info.pCode = module->words.data();
@@ -155,7 +158,7 @@ namespace lfs::training {
                 pipelines.reset();
                 LOG_WARN("Vulkan pair sort: ballot wave32 pipeline unavailable (VkResult {}); falling back to generic stable sort", static_cast<int>(reason));
                 lock.unlock();
-                auto generic = pipelines_for(context, false, false);
+                auto generic = pipelines_for(context, key_bits, false, false);
                 lock.lock();
                 return cached.emplace(key, generic).first->second;
             };
@@ -182,14 +185,16 @@ namespace lfs::training {
             }
             vk_check(context.get(), layout_created, "vkCreatePipelineLayout(training.pair_sort)");
 
-            const VkSpecializationMapEntry stage_entry{
-                kStageSpecializationId, 0, sizeof(uint32_t)};
+            const std::array<VkSpecializationMapEntry, 2> entries{{{0, 0, sizeof(uint32_t)}, {1, sizeof(uint32_t), sizeof(uint32_t)}}};
             for (uint32_t stage = 0; stage < pipelines->stages.size(); ++stage) {
+                if (stage == kDigitBaseScanStage && pipelines->scatter_sums_digits)
+                    continue;
+                const std::array<uint32_t, 2> constants{stage, key_bits};
                 VkSpecializationInfo specialization{};
-                specialization.mapEntryCount = 1;
-                specialization.pMapEntries = &stage_entry;
-                specialization.dataSize = sizeof(stage);
-                specialization.pData = &stage;
+                specialization.mapEntryCount = static_cast<uint32_t>(entries.size());
+                specialization.pMapEntries = entries.data();
+                specialization.dataSize = sizeof(constants);
+                specialization.pData = constants.data();
                 VkPipelineShaderStageCreateInfo shader_stage{
                     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
                 shader_stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -242,7 +247,7 @@ namespace lfs::training {
 
     bool vulkan_pair_sort(const PairSortBuffers buffers, const uint32_t element_count,
                           const uint32_t begin_bit, const uint32_t end_bit,
-                          const bool wide_keys,
+                          const PairSortKeys key_width,
                           std::vector<PairSortPassTimings>* pass_timings, const core::Tensor* indirect) {
         LFS_ASSERT_MSG(buffers.keys_a && buffers.keys_b && buffers.values_a && buffers.values_b,
                        "Vulkan pair sort needs four ping-pong buffers");
@@ -259,10 +264,11 @@ namespace lfs::training {
         const StorageRef keys_b = storage(buffers.keys_b);
         const StorageRef values_a = storage(buffers.values_a);
         const StorageRef values_b = storage(buffers.values_b);
-        const core::DataType key_type = wide_keys ? core::DataType::Int64
-                                                  : core::DataType::UInt32;
+        const auto key_bits = static_cast<uint32_t>(key_width);
         for (const core::Tensor* keys : {buffers.keys_a, buffers.keys_b}) {
-            LFS_ASSERT_MSG(keys->dtype() == key_type && keys->numel() >= element_count,
+            const bool type_fits = key_width == PairSortKeys::Bits16 ||
+                                   keys->dtype() == (key_width == PairSortKeys::Bits64 ? core::DataType::Int64 : core::DataType::UInt32);
+            LFS_ASSERT_MSG(type_fits && keys->is_contiguous() && keys->bytes() >= size_t(element_count) * (key_bits / 8),
                            "Vulkan pair sort key buffer has the wrong type or capacity");
         }
         for (const core::Tensor* values : {buffers.values_a, buffers.values_b}) {
@@ -270,7 +276,7 @@ namespace lfs::training {
                                values->numel() >= element_count,
                            "Vulkan pair sort payload buffer has the wrong type or capacity");
         }
-        LFS_ASSERT_MSG(begin_bit < end_bit && end_bit <= (wide_keys ? 64u : 32u),
+        LFS_ASSERT_MSG(begin_bit < end_bit && end_bit <= key_bits,
                        "Vulkan pair sort bit range is invalid");
         const bool subgroup_match = supports_subgroup_match(*context);
         const uint32_t partition_keys = subgroup_match ? kPartitionKeys : kFallbackPartitionKeys;
@@ -294,7 +300,7 @@ namespace lfs::training {
         } release{*context, counts, offsets};
 
         const bool ballot_match = !subgroup_match && supports_ballot_match(*context);
-        const auto pipelines = pipelines_for(context, subgroup_match, ballot_match);
+        const auto pipelines = pipelines_for(context, key_bits, subgroup_match, ballot_match);
         if (indirect)
             LFS_ASSERT_MSG(indirect->is_contiguous() && indirect->dtype() == core::DataType::UInt32 && indirect->numel() >= 32,
                            "Vulkan pair sort indirect control has the wrong type or size");
@@ -347,7 +353,6 @@ namespace lfs::training {
                 .element_count = element_count,
                 .partition_count = partitions,
                 .bit_offset = begin_bit + pass * kDigitWidth,
-                .key_width = wide_keys ? 64u : 32u,
                 .significant_bits = end_bit,
                 .pass_count = pass_count,
                 .pass_index = pass,
@@ -366,10 +371,12 @@ namespace lfs::training {
             const std::array partition_scan_writes{counts, offsets};
             timed_dispatch(kPartitionScanStage, 256, push, partition_scan_reads, partition_scan_writes,
                            pass_timings == nullptr ? nullptr : &(*pass_timings)[pass].partition_scan_ms);
-            const std::array base_scan_reads{offsets, source_values};
-            const std::array base_scan_writes{offsets};
-            timed_dispatch(kDigitBaseScanStage, 1, push, base_scan_reads, base_scan_writes,
-                           pass_timings == nullptr ? nullptr : &(*pass_timings)[pass].digit_base_scan_ms);
+            if (!pipelines->scatter_sums_digits) {
+                const std::array base_scan_reads{offsets, source_values};
+                const std::array base_scan_writes{offsets};
+                timed_dispatch(kDigitBaseScanStage, 1, push, base_scan_reads, base_scan_writes,
+                               pass_timings == nullptr ? nullptr : &(*pass_timings)[pass].digit_base_scan_ms);
+            }
             const std::array scatter_reads{source_keys, source_values, counts, offsets};
             const std::array scatter_writes{destination_keys, destination_values};
             timed_dispatch(kScatterStage, partitions, push, scatter_reads, scatter_writes,

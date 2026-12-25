@@ -28,8 +28,8 @@ namespace lfs::io {
     bool HdrStudioRenderer::tonemapToSdrRgba(const media::DecodedVideoFrame* frame,
                                              HdrFormat format, int width, int height,
                                              int rotation, std::vector<unsigned char>& output,
-                                             std::string& error) {
-        return impl_->renderer.tonemapToSdrRgba(frame, format, width, height, rotation, output, error);
+                                             std::string& error, const HdrPreviewMode mode) {
+        return impl_->renderer.tonemapToSdrRgba(frame, format, width, height, rotation, output, error, mode);
     }
 
     void HdrStudioRenderer::reset() { impl_->renderer.reset(); }

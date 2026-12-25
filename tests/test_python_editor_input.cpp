@@ -745,6 +745,8 @@ namespace {
     TEST(PythonConsoleInputTest, ClearOnlyEmptiesTheVisibleTerminalIncludingScrollback) {
         auto& state = lfs::vis::gui::panels::PythonConsoleState::getInstance();
         state.setEditorText("print(1)");
+        // The console is shared by the whole program and may hold text of earlier tests.
+        state.getOutputTerminal()->clear();
         state.getOutputTerminal()->write("output");
         auto* terminal = state.getTerminal();
         terminal->resize(20, 2);

@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/bhatt_lod.hpp"
+#include "core/octree_lod.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_simplify.hpp"
 #include "core/splat_simplify_history.hpp"
@@ -1137,6 +1139,73 @@ TEST(SplatSimplify, RealPlySimplifyDoesNotUndershootRequestedTarget) {
     EXPECT_EQ((*result)->size(), target_count);
 }
 
+TEST(SplatSimplify, TemporalReductionKeepsTrajectoryAndClipIdentity) {
+    auto source = make_test_splat({.means = {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0},
+                                   .scaling_raw = std::vector<double>(15, 0.0),
+                                   .rotation_raw = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0},
+                                   .opacity_raw = {9, 1, 0, 3, 2}},
+                                  0);
+    using namespace lfs::core;
+    auto rows = std::make_shared<std::vector<TemporalSplatRow>>(5);
+    for (size_t i = 0; i < rows->size(); ++i)
+        (*rows)[i][temporal_row::base_twist + temporal_row::linear_offset] = static_cast<double>(i);
+    source->temporal_rows = rows;
+    source->temporal_time_range = TemporalSplatTimeRange{0.0, 1.0};
+    auto timeline = std::make_shared<TemporalPlaybackTimeline>();
+    timeline->fps = 2.0;
+    timeline->frames = 3;
+    timeline->clips = {
+        {.active_start = 0, .active_end = 2, .core_start = 0, .core_end = 2},
+        {.active_start = 1, .active_end = 3, .core_start = 1, .core_end = 3}};
+    timeline->groups = {{.rows = 3, .clip = 0}, {.rows = 2, .clip = 1}};
+    source->playback_timeline = timeline;
+    source->soft_delete(Tensor::from_vector(
+        std::vector<bool>{true, false, false, false, false}, {5}, Device::CUDA));
+
+    const auto result = simplify_splats(*source, {.ratio = 0.5});
+    ASSERT_TRUE(result) << result.error();
+    const auto& output = **result;
+    ASSERT_TRUE(output.has_temporal_motion());
+    EXPECT_EQ(output.means_raw().cpu().to_vector(), (std::vector<float>{1, 0, 0, 3, 0, 0}));
+    EXPECT_EQ((*output.temporal_rows)[0], (*rows)[1]);
+    EXPECT_EQ((*output.temporal_rows)[1], (*rows)[3]);
+    ASSERT_TRUE(output.playback_timeline);
+    EXPECT_TRUE(output.playback_timeline->valid(2, 0.0, 1.0));
+    EXPECT_EQ(output.playback_timeline->groups[0].clip, 0);
+    EXPECT_EQ(output.playback_timeline->groups[1].clip, 1);
+    EXPECT_EQ(source->size(), 5);
+    EXPECT_EQ(source->temporal_rows, rows);
+
+    const auto apportioned = simplify_splats(*source, {.ratio = 0.75});
+    ASSERT_TRUE(apportioned) << apportioned.error();
+    ASSERT_TRUE((*apportioned)->playback_timeline);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[0].rows, 2);
+    EXPECT_EQ((*apportioned)->playback_timeline->groups[1].rows, 1);
+
+    const auto pruned = simplify_splats(*source, {.ratio = 1.0, .opacity_prune_threshold = 0.99f});
+    ASSERT_TRUE(pruned) << pruned.error();
+    EXPECT_EQ((*pruned)->means_raw().cpu().to_vector(), output.means_raw().cpu().to_vector());
+
+    EXPECT_FALSE(simplify_splats(*source, {.ratio = 0.25}));
+    const auto history = simplify_splats_with_history(*source, {.ratio = 0.25});
+    ASSERT_TRUE(history) << history.error();
+    EXPECT_EQ(history->merge_tree.leaf_count(), 4);
+    EXPECT_EQ(history->merge_tree.target_count, 2);
+    EXPECT_EQ(history->merge_tree.merge_count(), 0);
+    EXPECT_EQ(history->merge_tree.final_roots, (std::vector<int32_t>{0, 2}));
+    EXPECT_EQ(history->merge_tree.pruned_leaf_ids, (std::vector<int32_t>{1, 3}));
+    ASSERT_TRUE(history->splat->has_temporal_motion());
+    EXPECT_EQ(*history->splat->temporal_rows, *output.temporal_rows);
+    const auto coarsest = simplify_splats_with_history(*history->splat, {.ratio = 0.25});
+    ASSERT_TRUE(coarsest) << coarsest.error();
+    EXPECT_EQ(coarsest->merge_tree.final_roots, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(*coarsest->splat->temporal_rows, *output.temporal_rows);
+    const auto cancelled = simplify_splats(*source, {.ratio = 0.5},
+                                           [](float progress, const std::string&) { return progress < 0.8f; });
+    ASSERT_FALSE(cancelled);
+    EXPECT_EQ(cancelled.error(), "Cancelled");
+}
+
 TEST(SplatSimplify, Q16DeletedMaskPreservesCanonicalSH) {
     using lfs::training::sh_value::apply_shN_value_quant;
 
@@ -1319,4 +1388,52 @@ TEST(SplatSimplify, DevicePassesStopWhenCancelled) {
     const auto result = lfs::core::simplify_splats(*gpu, options, [&](float, const std::string&) { return ++calls < 3; });
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error(), "Cancelled");
+}
+
+TEST(SplatSimplify, PreservesAntialiasedAcrossSimplifyAndLod) {
+    constexpr size_t kN = 32;
+    auto means = Tensor::zeros({kN, size_t{3}}, Device::GPU, DataType::Float32);
+    auto means_cpu = means.cpu();
+    auto* m = means_cpu.ptr<float>();
+    for (size_t i = 0; i < kN; ++i) {
+        m[i * 3 + 0] = static_cast<float>(i % 4) * 0.5f;
+        m[i * 3 + 1] = static_cast<float>((i / 4) % 4) * 0.5f;
+        m[i * 3 + 2] = static_cast<float>(i / 16) * 0.5f;
+    }
+    means = means_cpu.to(Device::GPU);
+    auto sh0 = Tensor::full({kN, size_t{1}, size_t{3}}, 0.25f, Device::GPU);
+    auto scaling = Tensor::full({kN, size_t{3}}, std::log(0.1f), Device::GPU);
+    auto rotation = Tensor::zeros({kN, size_t{4}}, Device::GPU, DataType::Float32);
+    auto rot_cpu = rotation.cpu();
+    for (size_t i = 0; i < kN; ++i) {
+        rot_cpu.ptr<float>()[i * 4] = 1.0f;
+    }
+    rotation = rot_cpu.to(Device::GPU);
+    auto opacity = Tensor::full({kN, size_t{1}}, 2.0f, Device::GPU);
+
+    for (const bool mip : {true, false}) {
+        SplatData source(0, means.clone(), sh0.clone(), Tensor{}, scaling.clone(), rotation.clone(), opacity.clone(), 1.0f);
+        source.set_antialiased(mip);
+
+        SplatSimplifyOptions opts;
+        opts.ratio = 0.5;
+        opts.opacity_prune_threshold = 0.0f;
+
+        auto simplified = lfs::core::simplify_splats(source, opts, {});
+        ASSERT_TRUE(simplified.has_value()) << simplified.error();
+        EXPECT_EQ((*simplified)->is_antialiased(), mip);
+
+        auto with_history = lfs::core::simplify_splats_with_history(source, opts, {});
+        ASSERT_TRUE(with_history.has_value()) << with_history.error();
+        ASSERT_NE(with_history->splat, nullptr);
+        EXPECT_EQ(with_history->splat->is_antialiased(), mip);
+
+        auto bhatt = lfs::core::build_bhatt_lod(source, 0.5f);
+        ASSERT_TRUE(bhatt.has_value()) << bhatt.error();
+        EXPECT_EQ((*bhatt)->is_antialiased(), mip);
+
+        auto octree = lfs::core::build_octree_lod(source);
+        ASSERT_TRUE(octree.has_value()) << octree.error();
+        EXPECT_EQ((*octree)->is_antialiased(), mip);
+    }
 }

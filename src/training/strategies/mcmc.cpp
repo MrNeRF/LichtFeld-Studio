@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "mcmc.hpp"
+#include "components/temporal_motion_state.hpp"
 #include "core/gpu_device_runtime.hpp"
 #include "core/logger.hpp"
 #include "core/sh_layout.hpp"
@@ -48,15 +49,6 @@ namespace lfs::training {
             counts.index_add_(0, sampled_idxs,
                               Tensor::ones({sampled_idxs.numel()}, sampled_idxs.device(), DataType::Int32));
             return counts.index_select(0, sampled_idxs);
-        }
-
-        [[nodiscard]] inline bool has_zero_dimension(const lfs::core::TensorShape& shape) {
-            for (size_t i = 0; i < shape.rank(); ++i) {
-                if (shape[i] == 0) {
-                    return true;
-                }
-            }
-            return false;
         }
 
         [[nodiscard]] size_t deleted_mask_capacity(const lfs::core::SplatData& splat_data) {
@@ -115,44 +107,13 @@ namespace lfs::training {
             }
             splat_data.reconcile_deleted_mask();
         }
-
-        void zero_optimizer_state(
-            lfs::training::AdamOptimizer& optimizer,
-            const ParamType param_type,
-            const lfs::core::Tensor& indices) {
-            if (indices.numel() == 0) {
-                return;
-            }
-
-            auto* state = optimizer.get_state_mutable(param_type);
-            if (!state) {
-                return;
-            }
-
-            if (state->is_joint()) {
-                // Joint codec: encode true zeros under current bounds via optimizer API.
-                optimizer.reset_state_at_indices(param_type, indices);
-            }
-
-            // grad is transient (re-zeroed each step); only the contiguous case is handled here.
-            if (param_type != ParamType::ShN && state->grad.is_valid() && state->grad.numel() > 0) {
-                const auto& shape = state->grad.shape();
-                if (has_zero_dimension(shape)) {
-                    return;
-                }
-                std::vector<size_t> dims = {static_cast<size_t>(indices.numel())};
-                for (size_t i = 1; i < shape.rank(); ++i) {
-                    dims.push_back(shape[i]);
-                }
-                auto zeros = lfs::core::Tensor::zeros(lfs::core::TensorShape(dims), state->grad.device());
-                state->grad.index_put_(indices, zeros);
-            }
-        }
     } // anonymous namespace
 
     MCMC::MCMC(lfs::core::SplatData& splat_data) : _splat_data(&splat_data) {
         mcmc_ops_ = training_ops(lfs::core::default_gpu_backend()).mcmc;
     }
+
+    MCMC::~MCMC() = default;
 
     const lfs::gpu_ops::McmcOps& MCMC::mcmc_ops() const {
         if (mcmc_ops_ == nullptr) [[unlikely]] {
@@ -163,15 +124,14 @@ namespace lfs::training {
         return *mcmc_ops_;
     }
 
-    void MCMC::update_optimizer_for_relocate(
-        const lfs::core::Tensor& sampled_indices,
-        const lfs::core::Tensor& dead_indices,
-        ParamType param_type) {
+    void MCMC::restore_temporal_motion(std::unique_ptr<TemporalMotionState> motion) {
+        _temporal_motion = std::move(motion);
+    }
 
-        // Reset optimizer moment state for rows whose params changed.
-        // Source rows get adjusted opacity/scaling; destination rows receive fresh params.
-        _optimizer->relocate_params_at_indices_gpu(param_type, sampled_indices);
-        _optimizer->relocate_params_at_indices_gpu(param_type, dead_indices);
+    void MCMC::initialize_temporal_motion(const std::span<const TemporalMotion> motion) {
+        if (motion.empty() || motion.size() != _splat_data->size())
+            throw std::invalid_argument("Temporal motion must have one row per Gaussian");
+        _temporal_motion = std::make_unique<TemporalMotionState>(motion);
     }
 
     void MCMC::ensure_densification_info_shape() {
@@ -180,7 +140,7 @@ namespace lfs::training {
         const size_t reserve =
             (_params && _params->max_cap > 0) ? static_cast<size_t>(_params->max_cap) : 0;
         ensure_densification_info_shape_inplace(
-            _splat_data->_densification_info, n, _splat_data->means().device());
+            _splat_data->_densification_info, n, _splat_data->means().device(), error_densification_rows());
         if (_params) {
             ensure_max_screen_share_shape(*_splat_data, n, reserve);
             publish_screen_share_cap(_optimizer.get(), *_splat_data, *_params);
@@ -224,6 +184,9 @@ namespace lfs::training {
     int MCMC::relocate_gs() {
         LOG_TIMER("MCMC::relocate_gs");
         LFS_TRACE("kernel.mcmc.relocate");
+        if (_optimizer) {
+            _optimizer->flush_lazy_adam();
+        }
         const bool shN_expanded =
             !_splat_data->shN_value_quantized() &&
             lfs::training::sh_value::ensure_shN_fp32_for_mutation(*_splat_data);
@@ -290,6 +253,12 @@ namespace lfs::training {
             ratios = ratios.clamp(1, n_max);
         }
 
+        Tensor inherited_motion, reset_motion;
+        if (_temporal_motion) {
+            inherited_motion = _temporal_motion->gather_motion(sampled_idxs);
+            reset_motion = _temporal_motion->zero_rows(n_dead);
+        }
+
         // Update parameters
         {
             LOG_TIMER("relocate_update_params");
@@ -329,16 +298,14 @@ namespace lfs::training {
             }
         }
 
-        // Update optimizer states for all parameters
+        // Update optimizer states across all six parameter groups in two batched passes.
         {
             LOG_TIMER("relocate_update_optimizer");
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Means);
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Sh0);
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::ShN);
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Scaling);
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Rotation);
-            update_optimizer_for_relocate(sampled_idxs, dead_indices, ParamType::Opacity);
+            _optimizer->relocate_rows_all_groups_gpu(sampled_idxs);
+            _optimizer->relocate_rows_all_groups_gpu(dead_indices);
         }
+        if (_temporal_motion)
+            _temporal_motion->relocate(sampled_idxs, dead_indices, inherited_motion, reset_motion);
 
         if (_splat_data->has_deleted_mask()) {
             set_deleted_mask_rows(*_splat_data, dead_indices, false);
@@ -350,6 +317,11 @@ namespace lfs::training {
     void MCMC::append_relocated_copies(const lfs::core::Tensor& sampled_idxs, const lfs::core::Tensor& ratios) {
         LOG_TIMER("add_new_append_gather");
         const auto first_copy = static_cast<int64_t>(_splat_data->size());
+        lfs::core::Tensor inherited_motion;
+        if (_temporal_motion) {
+            _temporal_motion->reserve_for_append(sampled_idxs.numel());
+            inherited_motion = _temporal_motion->gather_motion(sampled_idxs);
+        }
         _optimizer->add_new_params_gather(ParamType::Means, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::Sh0, sampled_idxs);
         _optimizer->add_new_params_gather(ParamType::ShN, sampled_idxs);
@@ -359,6 +331,8 @@ namespace lfs::training {
         // Split each source's opacity and scale over it and its new copies.
         mcmc_ops().relocate_copies(sampled_idxs, {}, first_copy, ratios, _params->min_opacity,
                                    _splat_data->scaling_raw(), _splat_data->opacity_raw());
+        if (_temporal_motion)
+            _temporal_motion->append_copies(inherited_motion);
     }
 
     int MCMC::add_new_gs() {
@@ -375,11 +349,13 @@ namespace lfs::training {
             LOG_ERROR("MCMC::add_new_gs: optimizer not initialized");
             return 0;
         }
+        _optimizer->flush_lazy_adam();
 
         const int current_n = _splat_data->size();
         const int n_target = std::min(_params->max_cap, static_cast<int>(1.05f * current_n));
         const size_t n_new = clamp_growth_to_vram(
-            static_cast<size_t>(std::max(0, n_target - current_n)), *_splat_data, _optimizer.get());
+            static_cast<size_t>(std::max(0, n_target - current_n)), *_splat_data, _optimizer.get(), _temporal_motion ? sizeof(TemporalMotion) : 0,
+            _temporal_motion ? TemporalMotionState::bytes_per_gaussian : 0);
 
         if (n_new == 0)
             return 0;
@@ -499,8 +475,32 @@ namespace lfs::training {
                          _splat_data->rotation_raw(), frozen_mask, _splat_data->means(), seed, current_lr);
     }
 
+    bool MCMC::fold_step_stats_sparse(const int backward_iter, const lfs::core::Tensor& visible_rows) {
+        const auto fold = mcmc_ops().max_error_and_zero_densification_sparse;
+        const int fold_iter = backward_iter + 1;
+        if (!fold || !_params || !_splat_data || !visible_rows.is_valid() ||
+            fold_iter >= static_cast<int>(_params->stop_refine)) {
+            return false;
+        }
+        const size_t n = static_cast<size_t>(_splat_data->size());
+        if (n == 0 || !_error_score_max.is_valid() || _error_score_max.numel() != n) {
+            return false;
+        }
+        auto& info = _splat_data->_densification_info;
+        if (!has_densification_error(info, n)) {
+            return false;
+        }
+        if (visible_rows.numel() > 0) {
+            continue_on_current_queue(_error_score_max, info);
+            fold(visible_rows, _error_score_max, info, {});
+        }
+        _step_stats_folded_sparse = true;
+        return true;
+    }
+
     void MCMC::post_backward(int iter, RenderOutput& render_output) {
         LOG_TIMER("MCMC::post_backward");
+        const bool already_folded_sparse = std::exchange(_step_stats_folded_sparse, false);
         _current_iteration = iter;
 
         // Increment SH degree every sh_degree_interval iterations
@@ -523,24 +523,24 @@ namespace lfs::training {
 
             // One training iteration corresponds to one camera view, so the error row is E_k^pi.
             // Keep the max over views as the densification priority.
-            const auto& info = _splat_data->_densification_info;
-            if (info.is_valid() &&
-                info.ndim() == 2 &&
-                info.shape()[0] >= 2 &&
-                info.shape()[1] == _error_score_max.numel()) {
-                mcmc_ops().fold_error(_error_score_max, _splat_data->_densification_info);
-            } else if (info.is_valid() && info.numel() > 0) {
-                _splat_data->_densification_info.zero_();
+            if (!already_folded_sparse) {
+                if (has_densification_error(_splat_data->_densification_info, _error_score_max.numel())) {
+                    mcmc_ops().fold_error(_error_score_max, _splat_data->_densification_info);
+                } else if (const auto& info = _splat_data->_densification_info; info.is_valid() && info.numel() > 0) {
+                    _splat_data->_densification_info.zero_();
+                }
             }
         }
 
         // Refine Gaussians
         if (is_refining(iter)) {
-            const RefineVramWindow vram_window(*_splat_data);
+            const RefineVramWindow vram_window(*_splat_data, _optimizer.get());
+            if (_optimizer) {
+                _optimizer->flush_lazy_adam();
+            }
             if (_splat_data->_max_screen_share.is_valid() &&
                 _splat_data->_max_screen_share.numel() > 0) {
-                core::gpu_device_barrier(core::gpu_backend_of(_splat_data->_max_screen_share)
-                                             .value_or(core::default_gpu_backend()));
+                order_after_step(_splat_data->_max_screen_share, _optimizer.get());
             }
             const size_t n_clip = static_cast<size_t>(_splat_data->size());
             if (_params && screen_share_cap_active(_params->max_screen_share) &&
@@ -564,8 +564,8 @@ namespace lfs::training {
                           n_added, iter, _splat_data->size());
                 LFS_COUNTER_ADD("strategy.mcmc.added", n_added);
             }
-            // Release cached pool memory to avoid bloat (important after add_new_gs)
-            lfs::core::Tensor::trim_memory_pool();
+            // Release idle pool memory to avoid bloat (important after add_new_gs)
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());
 
             const size_t n = static_cast<size_t>(_splat_data->size());
             LFS_GAUGE("model.gaussians.live", n);
@@ -586,7 +586,7 @@ namespace lfs::training {
             }
 
             ensure_densification_info_shape_inplace(
-                _splat_data->_densification_info, n, _splat_data->means().device());
+                _splat_data->_densification_info, n, _splat_data->means().device(), error_densification_rows());
             _splat_data->_densification_info.zero_();
             if (_params) {
                 const size_t cap = _params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0;
@@ -602,10 +602,15 @@ namespace lfs::training {
 
     void MCMC::step(int iter) {
         LOG_TIMER("MCMC::step");
-        if (iter < _params->iterations) {
+        if (iter < _params->iterations || (_temporal_motion && iter == _params->iterations)) {
             {
                 LOG_TIMER("step_optimizer_step");
                 _optimizer->step(iter);
+                if (_temporal_motion) {
+                    _temporal_motion->step(
+                        {.step = static_cast<std::uint64_t>(iter),
+                         .scene_extent = _splat_data->get_scene_scale()});
+                }
             }
             {
                 LOG_TIMER("step_zero_grad");
@@ -636,6 +641,9 @@ namespace lfs::training {
             LOG_DEBUG("MCMC: No Gaussians to remove");
             return;
         }
+        if (_optimizer) {
+            _optimizer->flush_lazy_adam();
+        }
 
         LOG_DEBUG("MCMC: Removing {} Gaussians", n_remove);
         LFS_COUNTER_ADD("strategy.mcmc.pruned", n_remove);
@@ -649,12 +657,11 @@ namespace lfs::training {
             _splat_data->rotation_raw().device());
         _splat_data->rotation_raw().index_put_(prune_indices, zero_rotation);
 
-        zero_optimizer_state(*_optimizer, ParamType::Means, prune_indices);
-        zero_optimizer_state(*_optimizer, ParamType::Sh0, prune_indices);
-        zero_optimizer_state(*_optimizer, ParamType::ShN, prune_indices);
-        zero_optimizer_state(*_optimizer, ParamType::Scaling, prune_indices);
-        zero_optimizer_state(*_optimizer, ParamType::Rotation, prune_indices);
-        zero_optimizer_state(*_optimizer, ParamType::Opacity, prune_indices);
+        _optimizer->reset_rows_all_groups(prune_indices);
+        zero_adam_grads_at_indices(*_optimizer, prune_indices,
+                                   static_cast<uint32_t>(_splat_data->max_sh_coeffs_rest()));
+        if (_temporal_motion)
+            _temporal_motion->reset_rows(prune_indices);
 
         if (_error_score_max.is_valid() &&
             _error_score_max.ndim() == 1 &&
@@ -765,10 +772,13 @@ namespace lfs::training {
             ensure_deleted_mask_size(*_splat_data);
         }
         _error_score_windows = 0;
+        _step_stats_folded_sparse = false;
     }
 
     void MCMC::for_each_gaussian_row(const std::function<void(lfs::core::Tensor&)>& visit) {
         visit(_error_score_max);
+        if (_temporal_motion)
+            _temporal_motion->for_each_row_tensor(visit);
     }
 
     bool MCMC::is_refining(int iter) const {
@@ -843,6 +853,7 @@ namespace lfs::training {
             _scheduler->deserialize(is);
         }
 
+        _step_stats_folded_sparse = false;
         LOG_DEBUG("Deserialized MCMC strategy");
     }
 
@@ -854,6 +865,7 @@ namespace lfs::training {
 
     void MCMC::adopt_checkpoint_state(IStrategy& loaded) noexcept {
         auto& source = checked_checkpoint_source<MCMC>(loaded);
+        _temporal_motion.swap(source._temporal_motion);
         if (_optimizer)
             _optimizer->adopt_checkpoint_state(*source._optimizer);
         if (_scheduler)
@@ -863,6 +875,7 @@ namespace lfs::training {
 
         std::swap(_error_score_max, source._error_score_max);
         std::swap(_error_score_windows, source._error_score_windows);
+        _step_stats_folded_sparse = false;
     }
 
     void MCMC::reserve_optimizer_capacity(size_t capacity) {

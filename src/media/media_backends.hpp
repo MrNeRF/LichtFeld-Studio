@@ -11,6 +11,11 @@
 #include <memory>
 #include <vector>
 
+namespace lfs::io::video {
+    class CubeLut;
+    struct YuvSurface;
+} // namespace lfs::io::video
+
 namespace lfs::media::detail {
     // Studio registers the backends it builds before starting media work.
     // The leaf library never imports tensor, CUDA or Vulkan runtime symbols.
@@ -18,6 +23,7 @@ namespace lfs::media::detail {
         int source_width, source_height, output_width, output_height;
         int estimated_frames, rotation;
         bool hardware_decode, needs_scale, hdr_to_sdr;
+        bool color_lut = false; // convertHardwareWithLut() resizes to the output size
     };
     class LFS_MEDIA_API GpuJpegEncoder {
     public:
@@ -25,6 +31,10 @@ namespace lfs::media::detail {
         virtual std::size_t capacity() const noexcept = 0;
         virtual bool canConvertHardware() const noexcept = 0;
         virtual void convertHardware(const CudaVideoFrame&) = 0;
+        // Converts, resizes and applies the LUT in one pass. `surface` holds the decoder's planes.
+        virtual void convertHardwareWithLut(const CudaDecodeContext& decoder,
+                                            const io::video::YuvSurface& surface,
+                                            const io::video::CubeLut& lut);
         virtual std::optional<double> scoreHardware(io::SharpnessAlgorithm) = 0;
         virtual void readHardware(std::uint8_t*) = 0;
         virtual void finishHardware() = 0;

@@ -103,22 +103,34 @@ namespace lfs::core::crop_polygon {
                                                    const glm::vec3& camera_forward,
                                                    const glm::vec3& pivot);
 
+    // True when the orbit pivot can carry the drawing plane. A perspective camera needs it
+    // in front of the eye. Orthographic rays are parallel lines that also show geometry
+    // behind the logical eye, so any finite pivot works there.
+    [[nodiscard]] LFS_CORE_API bool pivotPlaneIsUsable(const glm::vec3& camera_position,
+                                                       const glm::vec3& camera_forward,
+                                                       const glm::vec3& pivot,
+                                                       bool orthographic);
+
     // Drawing plane fixed at the first click. Outlines usually start at an
     // object's silhouette, where the click hits the background, so the plane
-    // goes through the orbit pivot when it is in front of the camera and only
-    // falls back to the world point under the first click.
+    // goes through the orbit pivot when it is usable (see pivotPlaneIsUsable) and
+    // only falls back to the world point under the first click.
     [[nodiscard]] LFS_CORE_API std::optional<Plane> makeDrawingPlane(const glm::vec3& camera_position,
                                                                      const glm::vec3& camera_forward,
                                                                      const glm::vec3& pivot,
-                                                                     const std::optional<glm::vec3>& first_click_point);
+                                                                     const std::optional<glm::vec3>& first_click_point,
+                                                                     bool orthographic = false);
 
     // Ray from two unprojections of the same pixel at different depths. This is
     // exact for perspective and orthographic cameras alike.
     [[nodiscard]] LFS_CORE_API std::optional<Ray> rayThroughPoints(const glm::vec3& near_point,
                                                                    const glm::vec3& far_point);
 
-    // Forward hits only; rays parallel to the plane have no intersection.
-    [[nodiscard]] LFS_CORE_API std::optional<glm::vec3> intersect(const Ray& ray, const Plane& plane);
+    // Rays parallel to the plane have no intersection. forward_only rejects hits behind the
+    // ray origin, as a perspective eye requires. An orthographic pixel is a whole line whose
+    // origin is an arbitrary point on it, so pass false there to accept either side.
+    [[nodiscard]] LFS_CORE_API std::optional<glm::vec3> intersect(const Ray& ray, const Plane& plane,
+                                                                  bool forward_only = true);
 
     // Node frame for a closed outline drawn on `plane`. The origin is the centre
     // of the outline's in-plane AABB, on the plane. The default half depth is the

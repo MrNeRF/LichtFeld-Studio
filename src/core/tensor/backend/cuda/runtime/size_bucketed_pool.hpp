@@ -33,9 +33,18 @@ namespace lfs::core {
         static constexpr size_t MIN_BUCKET_SIZE = 256 * 1024;
         static constexpr size_t MAX_TRACKED_SIZE = 16ULL * 1024 * 1024 * 1024;
         static constexpr size_t CACHE_SIZE_PER_BUCKET = 4;
-        static constexpr size_t MIN_CACHE_BUDGET = 64ULL * 1024 * 1024;
-        static constexpr size_t MAX_CACHE_BUDGET = 256ULL * 1024 * 1024;
-        static constexpr size_t TRAINING_CACHE_BUDGET = 48ULL * 1024 * 1024;
+        static constexpr size_t MIN_CACHE_BUDGET = 16ULL * 1024 * 1024;
+        static constexpr size_t MAX_CACHE_BUDGET = 32ULL * 1024 * 1024;
+        static constexpr size_t TRAINING_CACHE_BUDGET = 4ULL * 1024 * 1024;
+        static constexpr size_t TRAINING_EXACT_CACHE_BUDGET = 26ULL * 1024 * 1024;
+        static constexpr size_t TRAINING_EXACT_MAX_ENTRIES = 8;
+        static constexpr size_t TRAINING_EXACT_MAX_PER_SIZE = 2;
+        // Buckets above 16 MiB step by 16-64 MiB and round live tensors up by
+        // tens of MiB; cudaMallocAsync already pools them at 2 MiB VMM granularity.
+        // During training, bypass >2 MiB from rounded buckets so buffers allocate
+        // exact bytes, while caching exact sizes (2-16 MiB) for zero-waste reuse.
+        static constexpr size_t MAX_CACHED_BLOCK_SIZE = 16ULL * 1024 * 1024;
+        static constexpr size_t TRAINING_MAX_CACHED_BLOCK_SIZE = 2ULL * 1024 * 1024;
         static constexpr size_t NUM_BUCKETS = 128;
 
         struct Stats {
@@ -112,13 +121,163 @@ namespace lfs::core {
         static size_t cache_budget_for_total_memory(size_t total_bytes) {
             if (total_bytes == 0)
                 return MAX_CACHE_BUDGET;
-            return std::clamp(total_bytes / 96, MIN_CACHE_BUDGET, MAX_CACHE_BUDGET);
+            return std::clamp(total_bytes / 384, MIN_CACHE_BUDGET, MAX_CACHE_BUDGET);
         }
 
-        // A bucket larger than the cache budget is freed on release, so its
-        // rounding would only waste memory while it lives.
+        // A bucket larger than the cache budget or block cap suffers rounding
+        // waste; let cudaMallocAsync handle it at native 2 MiB VMM granularity.
         [[nodiscard]] bool may_cache(const size_t bytes) {
-            return get_bucket_size(bytes) <= current_cache_budget();
+            const size_t bucket_size = get_bucket_size(bytes);
+            const size_t block_cap = training_active_.load(std::memory_order_acquire)
+                                         ? TRAINING_MAX_CACHED_BLOCK_SIZE
+                                         : MAX_CACHED_BLOCK_SIZE;
+            return bucket_size <= std::min(current_cache_budget(), block_cap);
+        }
+
+        // During training, mid-sized per-step buffers (2-16 MiB, e.g. rendered
+        // images and staging frames) are cached by exact byte size so they
+        // reuse without cudaMallocAsync churn or bucket rounding waste.
+        [[nodiscard]] bool may_exact_cache(const size_t bytes) const noexcept {
+            return training_active_.load(std::memory_order_acquire) &&
+                   bytes > TRAINING_MAX_CACHED_BLOCK_SIZE &&
+                   bytes <= MAX_CACHED_BLOCK_SIZE;
+        }
+
+        void* try_allocate_exact_cached(const size_t bytes, cudaStream_t stream = nullptr) {
+            LFS_CUDA_BREADCRUMB_STREAM("tensor.exact_cache.allocate", stream);
+            ExactCachedBlock block{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                size_t pick = exact_cache_.size();
+                for (size_t i = exact_cache_.size(); i-- > 0;) {
+                    if (exact_cache_[i].bytes != bytes) {
+                        continue;
+                    }
+                    if (exact_cache_[i].stream == stream) {
+                        pick = i;
+                        break;
+                    }
+                    if (pick == exact_cache_.size()) {
+                        pick = i;
+                    }
+                }
+                if (pick < exact_cache_.size()) {
+                    block = exact_cache_[pick];
+                    exact_cache_.erase(exact_cache_.begin() + pick);
+                    exact_bytes_cached_ -= block.bytes;
+                    stats_.bytes_cached.fetch_sub(block.bytes, std::memory_order_relaxed);
+                    found = true;
+                }
+            }
+            if (!found) {
+                stats_.cache_misses.fetch_add(1, std::memory_order_relaxed);
+                return nullptr;
+            }
+            if (block.stream != stream) {
+                if (!bridgeStreams(block.stream, stream)) {
+                    publish_cache_bytes();
+                    return nullptr; // Undrained block is no longer reusable.
+                }
+                stats_.cross_stream_reuse.fetch_add(1, std::memory_order_relaxed);
+            }
+            stats_.cache_hits.fetch_add(1, std::memory_order_relaxed);
+            publish_cache_bytes();
+            return block.ptr;
+        }
+
+        void deallocate_exact(void* ptr, const size_t bytes, cudaStream_t stream = nullptr) {
+            LFS_CUDA_BREADCRUMB_STREAM("tensor.exact_cache.free", stream);
+            if (!ptr) {
+                return;
+            }
+            if (!may_exact_cache(bytes) || shutdown_.load(std::memory_order_acquire)) {
+                free_exact_async(ptr, bytes, stream, "cudaFreeAsync(exact training uncached block)");
+                return;
+            }
+            static_assert(MAX_CACHED_BLOCK_SIZE <= TRAINING_EXACT_CACHE_BUDGET);
+
+            std::vector<ExactCachedBlock> evicted;
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                size_t same_size_count = 0;
+                for (const auto& entry : exact_cache_) {
+                    if (entry.bytes == bytes) {
+                        ++same_size_count;
+                    }
+                }
+                while (same_size_count >= TRAINING_EXACT_MAX_PER_SIZE) {
+                    size_t victim = exact_cache_.size();
+                    for (size_t i = 0; i < exact_cache_.size(); ++i) {
+                        if (exact_cache_[i].bytes == bytes &&
+                            (victim == exact_cache_.size() ||
+                             exact_cache_[i].last_use_epoch < exact_cache_[victim].last_use_epoch)) {
+                            victim = i;
+                        }
+                    }
+                    if (victim == exact_cache_.size()) {
+                        break;
+                    }
+                    evicted.push_back(exact_cache_[victim]);
+                    exact_bytes_cached_ -= exact_cache_[victim].bytes;
+                    stats_.bytes_cached.fetch_sub(exact_cache_[victim].bytes, std::memory_order_relaxed);
+                    exact_cache_.erase(exact_cache_.begin() + victim);
+                    --same_size_count;
+                }
+                while (!exact_cache_.empty() &&
+                       (exact_cache_.size() >= TRAINING_EXACT_MAX_ENTRIES ||
+                        exact_bytes_cached_ + bytes > TRAINING_EXACT_CACHE_BUDGET)) {
+                    size_t victim = 0;
+                    for (size_t i = 1; i < exact_cache_.size(); ++i) {
+                        if (exact_cache_[i].last_use_epoch < exact_cache_[victim].last_use_epoch) {
+                            victim = i;
+                        }
+                    }
+                    evicted.push_back(exact_cache_[victim]);
+                    exact_bytes_cached_ -= exact_cache_[victim].bytes;
+                    stats_.bytes_cached.fetch_sub(exact_cache_[victim].bytes, std::memory_order_relaxed);
+                    exact_cache_.erase(exact_cache_.begin() + victim);
+                }
+                const uint64_t epoch = reuse_epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
+                exact_cache_.push_back({ptr, bytes, stream, epoch});
+                exact_bytes_cached_ += bytes;
+                stats_.free_count.fetch_add(1, std::memory_order_relaxed);
+                stats_.bytes_cached.fetch_add(bytes, std::memory_order_relaxed);
+            }
+
+            for (const auto& old : evicted) {
+                LFS_CUDA_BREADCRUMB_STREAM_ARGS(
+                    "tensor.exact_cache.evict", old.stream,
+                    reinterpret_cast<uintptr_t>(old.ptr), old.bytes,
+                    reinterpret_cast<uintptr_t>(old.stream));
+                free_exact_async(old.ptr, old.bytes, old.stream, "cudaFreeAsync(exact training cache eviction)");
+            }
+            publish_cache_bytes();
+        }
+
+        // Stream-ordered release of exact-cached training blocks without a host sync.
+        void trim_exact_cache() {
+            if (cuda_device_lost())
+                return;
+            std::vector<ExactCachedBlock> dropped;
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                dropped.swap(exact_cache_);
+                if (exact_bytes_cached_ > 0) {
+                    stats_.bytes_cached.fetch_sub(exact_bytes_cached_, std::memory_order_relaxed);
+                    exact_bytes_cached_ = 0;
+                }
+            }
+            for (const auto& block : dropped) {
+                LFS_CUDA_BREADCRUMB_STREAM_ARGS(
+                    "tensor.exact_cache.trim", block.stream,
+                    reinterpret_cast<uintptr_t>(block.ptr), block.bytes,
+                    reinterpret_cast<uintptr_t>(block.stream));
+                free_exact_async(block.ptr, block.bytes, block.stream, "cudaFreeAsync(exact training cache trim)");
+            }
+            if (!dropped.empty()) {
+                publish_cache_bytes();
+            }
         }
 
         void* try_allocate_cached(size_t bytes, cudaStream_t stream = nullptr) {
@@ -142,15 +301,19 @@ namespace lfs::core {
                     }
                     const CachedBlock block = bucket.cache[pick];
                     bucket.cache.erase(bucket.cache.begin() + pick);
+                    bucket.cached_bytes -= bucket_size;
+                    bucket_bytes_cached_.fetch_sub(bucket_size, std::memory_order_relaxed);
+                    stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     if (block.stream != stream) {
-                        bridgeStreams(block.stream, stream);
+                        if (!bridgeStreams(block.stream, stream)) {
+                            publish_cache_bytes();
+                            return nullptr;
+                        }
                         stats_.cross_stream_reuse.fetch_add(1, std::memory_order_relaxed);
                     }
-                    bucket.cached_bytes -= bucket_size;
                     bucket.hits++;
                     bucket.last_hit_epoch = reuse_epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
                     stats_.cache_hits.fetch_add(1, std::memory_order_relaxed);
-                    stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     stats_.bytes_wasted.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
                     account_live_allocation(bytes);
                     publish_cache_bytes();
@@ -198,6 +361,7 @@ namespace lfs::core {
                     const CachedBlock old = bucket.cache.front();
                     bucket.cache.erase(bucket.cache.begin());
                     bucket.cached_bytes -= bucket_size;
+                    bucket_bytes_cached_.fetch_sub(bucket_size, std::memory_order_relaxed);
                     stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     LFS_CUDA_BREADCRUMB_STREAM_ARGS(
                         "tensor.bucket.evict", old.stream,
@@ -216,6 +380,7 @@ namespace lfs::core {
                 bucket.cache.push_back({ptr, stream});
                 bucket.cached_bytes += bucket_size;
                 stats_.free_count.fetch_add(1, std::memory_order_relaxed);
+                bucket_bytes_cached_.fetch_add(bucket_size, std::memory_order_relaxed);
                 stats_.bytes_cached.fetch_add(bucket_size, std::memory_order_relaxed);
             }
 
@@ -224,24 +389,28 @@ namespace lfs::core {
             return true;
         }
 
-        void* allocate(size_t bytes, cudaStream_t stream = nullptr) {
+        void* allocate(size_t bytes, cudaStream_t stream = nullptr, cudaError_t* failure_status = nullptr) {
+            if (failure_status)
+                *failure_status = cudaSuccess;
             void* ptr = try_allocate_cached(bytes, stream);
             if (ptr)
                 return ptr;
 
             const size_t bucket_size = get_bucket_size(bytes);
             cudaError_t err = cudaMallocAsync(&ptr, bucket_size, stream);
-            if (err != cudaSuccess) {
+            if (err == cudaErrorMemoryAllocation) {
                 trim_cache();
                 err = cudaMallocAsync(&ptr, bucket_size, stream);
-                if (err != cudaSuccess) {
-                    ensure_cuda_success(err, "cudaMallocAsync(size bucket retry)",
-                                        ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
-                                        LFS_SOURCE_SITE_CURRENT(),
-                                        CudaFailureDisposition::LogOnly);
-                    cudaGetLastError(); // Clear sticky error state for clean recovery
-                    return nullptr;
-                }
+            }
+            if (err != cudaSuccess) {
+                if (failure_status)
+                    *failure_status = err;
+                ensure_cuda_success(err, "cudaMallocAsync(size bucket)",
+                                    ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
+                                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
+                if (err == cudaErrorMemoryAllocation)
+                    (void)cudaGetLastError();
+                return nullptr;
             }
             alloc_counter::record_site(alloc_counter::Site::PoolBucket);
             stats_.alloc_count.fetch_add(1, std::memory_order_relaxed);
@@ -278,6 +447,50 @@ namespace lfs::core {
                     }
                 }
             }
+            std::lock_guard<std::mutex> lock(exact_mutex_);
+            for (ExactCachedBlock& block : exact_cache_) {
+                if (block.stream == from) {
+                    block.stream = to;
+                }
+            }
+        }
+
+        // Severs cached entries belonging to an unsynchronized retiring stream
+        // without freeing or reusing them (caller is about to destroy `from`).
+        void quarantine_stream(cudaStream_t from) {
+            bool changed = false;
+            for (size_t i = 0; i < NUM_BUCKETS; ++i) {
+                std::lock_guard<std::mutex> lock(buckets_[i].mutex);
+                Bucket& bucket = buckets_[i];
+                const size_t before = bucket.cache.size();
+                std::erase_if(bucket.cache, [from](const CachedBlock& b) { return b.stream == from; });
+                const size_t removed = before - bucket.cache.size();
+                if (removed > 0) {
+                    const size_t bytes = removed * bucket.bucket_size;
+                    bucket.cached_bytes -= bytes;
+                    bucket_bytes_cached_.fetch_sub(bytes, std::memory_order_relaxed);
+                    stats_.bytes_cached.fetch_sub(bytes, std::memory_order_relaxed);
+                    changed = true;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                size_t removed_bytes = 0;
+                std::erase_if(exact_cache_, [from, &removed_bytes](const ExactCachedBlock& b) {
+                    if (b.stream != from)
+                        return false;
+                    removed_bytes += b.bytes;
+                    return true;
+                });
+                if (removed_bytes > 0) {
+                    exact_bytes_cached_ -= removed_bytes;
+                    stats_.bytes_cached.fetch_sub(removed_bytes, std::memory_order_relaxed);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                publish_cache_bytes();
+            }
         }
 
         // Caller must have synchronized the device first; after that cached
@@ -289,9 +502,15 @@ namespace lfs::core {
                     block.stream = to;
                 }
             }
+            std::lock_guard<std::mutex> lock(exact_mutex_);
+            for (ExactCachedBlock& block : exact_cache_) {
+                block.stream = to;
+            }
         }
 
         void trim_cache() {
+            if (cuda_device_lost())
+                return;
             for (size_t i = 0; i < NUM_BUCKETS; ++i) {
                 std::lock_guard<std::mutex> lock(buckets_[i].mutex);
                 for (const CachedBlock& block : buckets_[i].cache) {
@@ -312,10 +531,14 @@ namespace lfs::core {
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
                     }
                 }
+                if (buckets_[i].cached_bytes > 0) {
+                    bucket_bytes_cached_.fetch_sub(buckets_[i].cached_bytes, std::memory_order_relaxed);
+                    stats_.bytes_cached.fetch_sub(buckets_[i].cached_bytes, std::memory_order_relaxed);
+                }
                 buckets_[i].cache.clear();
                 buckets_[i].cached_bytes = 0;
             }
-            stats_.bytes_cached.store(0, std::memory_order_relaxed);
+            trim_exact_cache();
             publish_cache_bytes();
         }
 
@@ -333,9 +556,21 @@ namespace lfs::core {
                 for (const CachedBlock& block : buckets_[i].cache) {
                     taken.push_back({block.ptr, block.stream});
                 }
+                bucket_bytes_cached_.fetch_sub(buckets_[i].cached_bytes, std::memory_order_relaxed);
                 stats_.bytes_cached.fetch_sub(buckets_[i].cached_bytes, std::memory_order_relaxed);
                 buckets_[i].cache.clear();
                 buckets_[i].cached_bytes = 0;
+            }
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                for (const ExactCachedBlock& block : exact_cache_) {
+                    taken.push_back({block.ptr, block.stream});
+                }
+                if (exact_bytes_cached_ > 0) {
+                    stats_.bytes_cached.fetch_sub(exact_bytes_cached_, std::memory_order_relaxed);
+                    exact_bytes_cached_ = 0;
+                }
+                exact_cache_.clear();
             }
             publish_cache_bytes();
             return taken;
@@ -388,6 +623,8 @@ namespace lfs::core {
             if (active && !was_active) {
                 enforce_cache_budget();
                 publish_cache_bytes();
+            } else if (!active && was_active) {
+                trim_exact_cache();
             }
         }
 
@@ -480,7 +717,7 @@ namespace lfs::core {
 
         void enforce_cache_budget() {
             const size_t budget = current_cache_budget();
-            while (stats_.bytes_cached.load(std::memory_order_relaxed) > budget) {
+            while (bucket_bytes_cached_.load(std::memory_order_relaxed) > budget) {
                 const size_t victim_idx = choose_eviction_bucket();
                 if (victim_idx >= NUM_BUCKETS)
                     break;
@@ -496,6 +733,7 @@ namespace lfs::core {
                     bucket.cache.erase(bucket.cache.begin());
                     victim_size = bucket.bucket_size;
                     bucket.cached_bytes -= victim_size;
+                    bucket_bytes_cached_.fetch_sub(victim_size, std::memory_order_relaxed);
                     stats_.bytes_cached.fetch_sub(victim_size, std::memory_order_relaxed);
                 }
 
@@ -519,6 +757,24 @@ namespace lfs::core {
             cudaStream_t stream = nullptr;
         };
 
+        static void free_exact_async(void* ptr, const size_t bytes, cudaStream_t stream, const char* context) {
+            const cudaError_t free_status = cudaFreeAsync(ptr, stream);
+            if (free_status != cudaSuccess) {
+                ensure_cuda_success(
+                    free_status, context,
+                    ::lfs::core::detail::format_cuda_safe("ptr={}, bytes={}, stream={}", ptr, bytes,
+                                                          static_cast<void*>(stream)),
+                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnlyNoLatch);
+            }
+        }
+
+        struct ExactCachedBlock {
+            void* ptr = nullptr;
+            size_t bytes = 0;
+            cudaStream_t stream = nullptr;
+            uint64_t last_use_epoch = 0;
+        };
+
         struct Bucket {
             std::vector<CachedBlock> cache;
             std::mutex mutex;
@@ -533,13 +789,19 @@ namespace lfs::core {
             }
         };
 
-        SizeBucketedPool() = default;
+        SizeBucketedPool() {
+            exact_cache_.reserve(TRAINING_EXACT_MAX_ENTRIES);
+        }
 
         ~SizeBucketedPool() {
             shutdown();
         }
 
         std::array<Bucket, NUM_BUCKETS> buckets_;
+        std::atomic<size_t> bucket_bytes_cached_{0};
+        std::vector<ExactCachedBlock> exact_cache_;
+        std::mutex exact_mutex_;
+        size_t exact_bytes_cached_{0};
         std::atomic<bool> shutdown_{false};
         std::atomic<bool> training_active_{false};
         std::atomic<size_t> cache_budget_bytes_{0};

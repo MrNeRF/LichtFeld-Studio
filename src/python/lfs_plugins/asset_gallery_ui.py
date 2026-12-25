@@ -13,6 +13,7 @@ import lichtfeld as lf
 from .gallery_messages import tr, localize_message
 
 from .gallery_controller import asset_sync_state, get_gallery_controller
+from .gallery_transfer_ui import processing_detail, transfer_bytes_label
 from .gallery_sync_facts import needs_attention
 from .gallery_actions import gallery_actions, gallery_quota
 from .asset_index import display_name, last_known_gallery_label, previous_scene_for, resolve_default_asset_directory
@@ -306,8 +307,13 @@ class GalleryAssetMixin:
         indeterminate = facts["active"] and (facts["activity"] in ("preparing", "processing", "applying")
                                             or (facts["activity"] in ("uploading", "downloading") and not job.get("total")))
         detail = job.get("transferDetail", "")
-        byte_label = tr("bytes", prefix="gallery.transfer.", done=self._format_size(job.get("completed", 0)),
-                        total=self._format_size(job["total"])) if facts["active"] and job.get("total") else ""
+        if not detail and facts["activity"] == "processing" and job and not job.get("needsAttention"):
+            detail = processing_detail(job)
+        byte_label = (
+            transfer_bytes_label(job, facts["activity"], max(0, job.get("completed", 0)), max(0, job.get("total", 0)))
+            if facts["active"] and job.get("total")
+            else ""
+        )
         gallery_action = primary.get("id", "")
         action_label = primary.get("label", "")
         change_reason = facts["reason"] or facts.get("change_detail") or facts.get("change_summary") or ""

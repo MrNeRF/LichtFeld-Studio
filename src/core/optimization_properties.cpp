@@ -360,12 +360,14 @@ namespace lfs::core::param {
                        "Attention mask behavior during training")
             .locale("training_params.mask_mode")
             .tooltip("training.tooltip.mask_mode")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .bool_prop(&OptimizationParameters::invert_masks,
                        "invert_masks", "Invert Masks", d.invert_masks,
                        "Swap object and background in masks")
             .locale("training_params.invert_masks")
             .tooltip("training.tooltip.invert_masks")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .float_prop(&OptimizationParameters::mask_threshold,
                         "mask_threshold", "Mask Threshold", d.mask_threshold, 0.0f, 1.0f,
@@ -374,6 +376,7 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.mask_threshold")
             .precision(3)
             .ui_step(0.05)
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .float_prop(&OptimizationParameters::mask_opacity_penalty_weight,
                         "mask_opacity_penalty_weight", "Penalty Weight", d.mask_opacity_penalty_weight, 0.0f, 10.0f,
@@ -396,6 +399,7 @@ namespace lfs::core::param {
                        "Use alpha channel from RGBA images as mask source")
             .locale("training_params.use_alpha_as_mask")
             .tooltip("training.tooltip.use_alpha_as_mask")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .bool_prop(&OptimizationParameters::use_depth_loss,
                        "use_depth_loss", "Use Depth Loss", d.use_depth_loss,
@@ -413,13 +417,32 @@ namespace lfs::core::param {
             .all_strategies()
             .string_prop(&OptimizationParameters::depth_loss_mode,
                          "depth_loss_mode", "Depth Loss Mode", d.depth_loss_mode,
-                         "Depth prior convention: ssi (auto-detect), ssi-disparity, or ssi-depth")
+                         "Depth prior convention: ssi (auto-detect), ssi-disparity, ssi-depth, or metric")
             .all_strategies()
             .bool_prop(&OptimizationParameters::depth_auto_generate,
                        "depth_auto_generate", "Auto-generate Depth", d.depth_auto_generate,
-                       "Generate missing or size-mismatched depth maps with MoGe-2 from the full-resolution images/ folder")
+                       "Generate missing or size-mismatched depth maps with DA3 from the full-resolution images/ folder")
             .locale("training_params.depth_auto_generate")
             .tooltip("training.tooltip.depth_auto_generate")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::surface_consistent_depth,
+                       "surface_consistent_depth", "Surface-Consistent Depth", d.surface_consistent_depth,
+                       "Evaluate per-fragment surface depth instead of Gaussian center depth (exact ray density in GUT, first-order conjugate plane in FastGS)")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_depth_weight,
+                        "lidar_depth_weight", "LiDAR Metric Depth Weight", d.lidar_depth_weight, 0.0f, 1.0f,
+                        "Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)")
+            .precision(5)
+            .ui_step(0.0001)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_depth_late_floor,
+                        "lidar_depth_late_floor", "LiDAR Depth Late Floor", d.lidar_depth_late_floor, 0.0f, 1.0f,
+                        "Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)")
+            .precision(3)
+            .ui_step(0.05)
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .bool_prop(&OptimizationParameters::use_normal_loss,
                        "use_normal_loss", "Use Normal Loss", d.use_normal_loss,
@@ -429,7 +452,7 @@ namespace lfs::core::param {
             .all_strategies()
             .bool_prop(&OptimizationParameters::normal_auto_generate,
                        "normal_auto_generate", "Auto-generate Normals", d.normal_auto_generate,
-                       "Generate missing or size-mismatched maps with MoGe-2 from the full-resolution images/ folder so they work at every training resolution")
+                       "Generate missing or size-mismatched maps with DA3 from the full-resolution images/ folder so they work at every training resolution")
             .locale("training_params.normal_auto_generate")
             .tooltip("training.tooltip.normal_auto_generate")
             .all_strategies()
@@ -440,6 +463,13 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.normal_loss_weight")
             .precision(3)
             .ui_step(0.01)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::normal_prior_depth_weight,
+                        "normal_prior_depth_weight", "Normal Prior Depth Weight", d.normal_prior_depth_weight, -1.0f, 100.0f,
+                        "Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)")
+            .precision(4)
+            .ui_step(0.005)
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .float_prop(&OptimizationParameters::normal_consistency_weight,
                         "normal_consistency_weight", "Normal Consistency Weight", d.normal_consistency_weight, 0.0f, 100.0f,
@@ -485,6 +515,83 @@ namespace lfs::core::param {
             .locale("training.advanced.normal_loss_space")
             .tooltip("training.tooltip.normal_loss_space")
             .flags(PROP_ADVANCED)
+            .all_strategies()
+            .string_prop(&OptimizationParameters::training_profile,
+                         "training_profile", "Training Profile", d.training_profile,
+                         "Training preset profile: sfm or lidar (aliases: default, standard, lidar-flat, tersus)")
+            .locale("training_params.training_profile")
+            .tooltip("training.tooltip.training_profile")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .string_prop(&OptimizationParameters::training_schedule,
+                         "training_schedule", "Training Schedule", d.training_schedule,
+                         "Training schedule preset: fast (16k + sublinear scaling) or linear (classic 30k, 10k per 100 images)")
+            .locale("training_params.training_schedule")
+            .tooltip("training.tooltip.training_schedule")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::flat_init,
+                       "flat_init", "Flat Surfel Init", d.flat_init,
+                       "Initialize Gaussians as flat surfels aligned to point-cloud surface normals")
+            .locale("training_params.flat_init")
+            .tooltip("training.tooltip.flat_init")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::flat_init_ratio,
+                        "flat_init_ratio", "Flat Init Ratio", d.flat_init_ratio, 0.001f, 1.0f,
+                        "Initial normal-to-tangent scale ratio (s_min / s_tan) when flat initialization is enabled")
+            .locale("training_params.flat_init_ratio")
+            .tooltip("training.tooltip.flat_init_ratio")
+            .precision(3)
+            .ui_step(0.01)
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::flat_init_tangent_scale,
+                        "flat_init_tangent_scale", "Flat Init Tangent Scale", d.flat_init_tangent_scale, 0.1f, 4.0f,
+                        "Multiplier on local kNN tangent scale during flat surfel initialization")
+            .locale("training_params.flat_init_tangent_scale")
+            .tooltip("training.tooltip.flat_init_tangent_scale")
+            .precision(2)
+            .ui_step(0.05)
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::max_flatness_ratio,
+                        "max_flatness_ratio", "Max Flatness Ratio", d.max_flatness_ratio, 0.0f, 0.99f,
+                        "Upper bound on s_min / s_mid enforced during training to keep Gaussians flat (0 disables)")
+            .locale("training_params.max_flatness_ratio")
+            .tooltip("training.tooltip.max_flatness_ratio")
+            .precision(3)
+            .ui_step(0.01)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::max_elongation_ratio,
+                        "max_elongation_ratio", "Max Elongation Ratio", d.max_elongation_ratio, 0.0f, 100.0f,
+                        "Upper bound on s_max / s_mid enforced during training (<= 1 disables; MRNF also softly pulls s_max above 1 + 0.5*(R-1))")
+            .locale("training_params.max_elongation_ratio")
+            .tooltip("training.tooltip.max_elongation_ratio")
+            .precision(2)
+            .ui_step(0.5)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::use_lidar_priors,
+                       "use_lidar_priors", "Use LiDAR Depth/Normal Priors", d.use_lidar_priors,
+                       "Project the seed LiDAR surfel cloud on GPU into each camera for metric depth and normal supervision")
+            .locale("training_params.use_lidar_priors")
+            .tooltip("training.tooltip.use_lidar_priors")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::lidar_solid_field,
+                       "lidar_solid_field", "LiDAR Solid Field", d.lidar_solid_field,
+                       "Enable LiDAR Solid Field (analytic TSDF, 4-class foreground/sky labels, planar gap bridging)")
+            .locale("training_params.lidar_solid_field")
+            .tooltip("training.tooltip.lidar_solid_field")
+            .flags(PROP_NEEDS_RESTART)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_solid_opacity,
+                        "lidar_solid_opacity", "LiDAR Solid Opacity", d.lidar_solid_opacity, 0.0f, 10.0f,
+                        "Band-restricted opacity completeness weight on verified LiDAR solid surfaces (0 disables)")
+            .locale("training_params.lidar_solid_opacity")
+            .tooltip("training.tooltip.lidar_solid_opacity")
+            .precision(3)
+            .ui_step(0.05)
             .all_strategies()
 
             // Bilateral grid
@@ -756,7 +863,7 @@ namespace lfs::core::param {
                        "ppisp_holdout_appearance", "Held-Out Photo Appearance", d.ppisp_holdout_appearance,
                        {{"Mean", PPISPHoldoutAppearance::Mean, "training.options.ppisp_holdout_appearance.mean", "mean"},
                         {"Nearest", PPISPHoldoutAppearance::Nearest, "training.options.ppisp_holdout_appearance.nearest", "nearest"}},
-                       "Exposure and white balance used to evaluate held-out photos: nearest blends the training photos shot just before and after, mean uses one average setting")
+                       "Nearest uses bracketing training photos from the same camera and capture day, or photo folder for undated photos. Complete EXIF exposure tags can refine its exposure")
             .locale("training_params.ppisp_holdout_appearance")
             .tooltip("training.tooltip.ppisp_holdout_appearance")
             .flags(PROP_ADVANCED)
@@ -812,6 +919,12 @@ namespace lfs::core::param {
                        "Keep every training checkpoint in the .licht project. By default, each new checkpoint replaces the one it supersedes; existing history is preserved.")
             .locale("training.save.keep_all_checkpoints")
             .tooltip("training.tooltip.keep_all_checkpoints")
+            .all_strategies()
+            .bool_prop(&OptimizationParameters::session_colors,
+                       "session_colors", "Per-day colors", d.session_colors,
+                       "When the photos span two or more capture days, train each day's colors again after the run on that day's photos with the geometry fixed, and write sessions/<day>.ply beside the export where the day beats the main model on its held-out photos at 97.5 % confidence.")
+            .locale("training.save.session_colors")
+            .tooltip("training.tooltip.session_colors")
             .all_strategies()
             .bool_prop(&OptimizationParameters::eval_all,
                        "eval_all", "Eval All", d.eval_all,
@@ -1118,12 +1231,19 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.undistort")
             .flags(PROP_NEEDS_RESTART)
             .all_strategies()
+            .bool_prop(&OptimizationParameters::export_sky_shell,
+                       "export_sky_shell", "Export sky shell", d.export_sky_shell,
+                       "Export the learned skysphere as a separate Gaussian shell")
+            .locale("training_params.export_sky_shell")
+            .tooltip("training.tooltip.export_sky_shell")
+            .all_strategies()
             .enum_prop(&OptimizationParameters::bg_mode,
                        "bg_mode", "Background Mode", d.bg_mode,
                        {{"SolidColor", BackgroundMode::SolidColor, "training.options.bg.color", "solid_color"},
                         {"Modulation", BackgroundMode::Modulation, "training.options.bg.modulation", "modulation"},
                         {"Image", BackgroundMode::Image, "training.options.bg.image", "image"},
-                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"}},
+                        {"Random", BackgroundMode::Random, "training.options.bg.random", "random"},
+                        {"Skysphere", BackgroundMode::Skysphere, "training.options.bg.skybox", "skysphere"}},
                        "Background mode")
             .locale("training_params.bg_mode")
             .tooltip("training.tooltip.bg_modulation")

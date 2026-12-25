@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "io/video/video_color.hpp"
 #include "media/hdr_tonemap.hpp"
 #include "media/video_frame_extractor.hpp"
 
@@ -11,7 +12,10 @@ extern "C" {
 #include <gtest/gtest.h>
 
 #include <array>
+#include <filesystem>
 #include <limits>
+#include <map>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -192,4 +196,169 @@ TEST(VideoTrimRange, EndAtThePlayerDurationExtractsToTheEnd) {
     const float end = static_cast<float>(player_duration);
     EXPECT_DOUBLE_EQ(lfs::io::extractionEndTime(end, player_duration, false), static_cast<double>(end));
     EXPECT_DOUBLE_EQ(lfs::io::extractionEndTime(1.5f, player_duration, false), 1.5);
+}
+
+TEST(VideoColorResolution, SdrStreamsShareIdenticalIdentityFingerprintAcrossModes) {
+    using namespace lfs::io::video;
+
+    const auto orig = resolveVideoColor(VideoColorOptions::original(), HdrFormat::SDR);
+    const auto auto_opt = resolveVideoColor(VideoColorOptions::autoMode(), HdrFormat::SDR);
+    const auto hdr_opt = resolveVideoColor(VideoColorOptions::hdrToSdr(), HdrFormat::SDR);
+
+    EXPECT_EQ(orig.operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_EQ(auto_opt.operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_EQ(hdr_opt.operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_NE(orig.fingerprint, 0u);
+    EXPECT_EQ(orig.fingerprint, auto_opt.fingerprint);
+    EXPECT_EQ(orig.fingerprint, hdr_opt.fingerprint);
+
+    const auto unknown_hdr = resolveVideoColor(VideoColorOptions::hdrToSdr(), HdrFormat::UNKNOWN);
+    EXPECT_EQ(unknown_hdr.operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_EQ(unknown_hdr.fingerprint, orig.fingerprint);
+}
+
+TEST(VideoColorResolution, SupportedHdrResolvesDistinctFromIdentityAndMatchesAuto) {
+    using namespace lfs::io::video;
+
+    const auto identity = resolveVideoColor(VideoColorOptions::original(), HdrFormat::HDR10);
+    const auto hdr10_auto = resolveVideoColor(VideoColorOptions::autoMode(), HdrFormat::HDR10);
+    const auto hdr10_explicit = resolveVideoColor(VideoColorOptions::hdrToSdr(), HdrFormat::HDR10);
+    const auto hlg = resolveVideoColor(VideoColorOptions::hdrToSdr(), HdrFormat::HLG);
+
+    EXPECT_EQ(identity.operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_EQ(identity.hdr_format, HdrFormat::HDR10);
+    EXPECT_EQ(hdr10_auto, hdr10_explicit);
+    EXPECT_EQ(hdr10_explicit.operation, ResolvedVideoColor::Operation::HdrToSdr);
+    EXPECT_NE(hdr10_explicit.fingerprint, identity.fingerprint);
+    EXPECT_NE(hdr10_explicit.fingerprint, hlg.fingerprint);
+}
+
+TEST(VideoColorResolution, ParsesModesAndRejectsUnusableLuts) {
+    using namespace lfs::io::video;
+
+    EXPECT_EQ(parseVideoColorOptions(""), VideoColorOptions::original());
+    EXPECT_EQ(parseVideoColorOptions("original"), VideoColorOptions::original());
+    EXPECT_EQ(parseVideoColorOptions("AUTO"), VideoColorOptions::autoMode());
+    EXPECT_EQ(parseVideoColorOptions("hdr-to-sdr"), VideoColorOptions::hdrToSdr());
+    EXPECT_EQ(parseVideoColorOptions("hdr_to_sdr"), VideoColorOptions::hdrToSdr());
+
+    EXPECT_EQ(parseVideoColorOptions("builtin:GoPro-GPLog2"), VideoColorOptions::builtin("gopro-gplog2"));
+    EXPECT_THROW((void)parseVideoColorOptions("builtin:unknown"), std::invalid_argument);
+    EXPECT_THROW((void)parseVideoColorOptions("/nonexistent/look.cube"), std::runtime_error);
+    EXPECT_THROW((void)parseVideoColorOptions("unknown_mode"), std::invalid_argument);
+    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Builtin, "unknown", {}, {}}, HdrFormat::SDR),
+                 std::invalid_argument);
+    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Cube, {}, "/tmp/look.cube", {}}, HdrFormat::SDR),
+                 std::invalid_argument);
+}
+
+TEST(VideoColorResolution, StreamTableCreatesFileFallbackOnlyWhenAllStreamsMatch) {
+    using namespace lfs::io::video;
+
+    VideoStreamSourceColors formats;
+    formats[VideoColorStreamKey::make("/tmp/uniform.mp4", 0)] = HdrFormat::SDR;
+    formats[VideoColorStreamKey::make("/tmp/uniform.mp4", 1)] = HdrFormat::SDR;
+    formats[VideoColorStreamKey::make("/tmp/mixed.mp4", 0)] = HdrFormat::SDR;
+    formats[VideoColorStreamKey::make("/tmp/mixed.mp4", 1)] = HdrFormat::HDR10;
+
+    const auto table = buildVideoStreamColorTable(formats, VideoColorOptions::original());
+
+    const auto uniform_fallback = table.find("/tmp/./sub/../uniform.mp4", -1);
+    ASSERT_TRUE(uniform_fallback.has_value());
+    EXPECT_EQ(uniform_fallback->hdr_format, HdrFormat::SDR);
+    EXPECT_EQ(uniform_fallback->operation, ResolvedVideoColor::Operation::Identity);
+
+    EXPECT_FALSE(table.find("/tmp/mixed.mp4", -1).has_value());
+    const auto mixed_s0 = table.find("/tmp/mixed.mp4", 0);
+    const auto mixed_s1 = table.find("/tmp/mixed.mp4", 1);
+    ASSERT_TRUE(mixed_s0.has_value());
+    ASSERT_TRUE(mixed_s1.has_value());
+    EXPECT_EQ(mixed_s0->hdr_format, HdrFormat::SDR);
+    EXPECT_EQ(mixed_s1->hdr_format, HdrFormat::HDR10);
+    // Explicit stream lookup must never fall back to a file-level uniform entry for an unlisted stream.
+    EXPECT_FALSE(table.find("/tmp/uniform.mp4", 2).has_value());
+}
+
+TEST(VideoColorResolution, MixedHdrAndUntaggedContainerNeverLeaksHdrToUntaggedStream) {
+    using namespace lfs::io::video;
+
+    // Container with stream 0 = HDR10 and stream 1 = UNKNOWN (untagged).
+    VideoStreamSourceColors mixed_unknown;
+    mixed_unknown[VideoColorStreamKey::make("/tmp/mixed_untagged.mp4", 0)] = HdrFormat::HDR10;
+    mixed_unknown[VideoColorStreamKey::make("/tmp/mixed_untagged.mp4", 1)] = HdrFormat::UNKNOWN;
+
+    const auto table = buildVideoStreamColorTable(mixed_unknown, VideoColorOptions::hdrToSdr());
+    EXPECT_FALSE(table.find("/tmp/mixed_untagged.mp4", -1).has_value());
+    const auto s0 = table.find("/tmp/mixed_untagged.mp4", 0);
+    const auto s1 = table.find("/tmp/mixed_untagged.mp4", 1);
+    ASSERT_TRUE(s0.has_value());
+    ASSERT_TRUE(s1.has_value());
+    EXPECT_EQ(s0->operation, ResolvedVideoColor::Operation::HdrToSdr);
+    EXPECT_EQ(s0->hdr_format, HdrFormat::HDR10);
+    EXPECT_EQ(s1->operation, ResolvedVideoColor::Operation::Identity);
+    EXPECT_EQ(s1->hdr_format, HdrFormat::UNKNOWN);
+
+    // Even if only stream 0 is recorded, explicit lookup for stream 1 must return nullopt (no HDR leak).
+    VideoStreamSourceColors partial;
+    partial[VideoColorStreamKey::make("/tmp/partial.mp4", 0)] = HdrFormat::HDR10;
+    const auto partial_table = buildVideoStreamColorTable(partial, VideoColorOptions::hdrToSdr());
+    ASSERT_TRUE(partial_table.find("/tmp/partial.mp4", 0).has_value());
+    EXPECT_FALSE(partial_table.find("/tmp/partial.mp4", 1).has_value());
+    ASSERT_TRUE(partial_table.find("/tmp/partial.mp4", -1).has_value());
+
+    // Single UNKNOWN stream must not produce a file-level fallback entry.
+    VideoStreamSourceColors only_unknown;
+    only_unknown[VideoColorStreamKey::make("/tmp/unknown_only.mp4", 0)] = HdrFormat::UNKNOWN;
+    const auto unknown_table = buildVideoStreamColorTable(only_unknown, VideoColorOptions::hdrToSdr());
+    EXPECT_FALSE(unknown_table.find("/tmp/unknown_only.mp4", -1).has_value());
+}
+
+TEST(VideoColorResolution, StreamTableNormalizesRelativeAndAbsoluteAliases) {
+    using namespace lfs::io::video;
+
+    const auto cwd = std::filesystem::current_path();
+    const std::filesystem::path abs_path = cwd / "capture_alias_test.mp4";
+    const std::filesystem::path rel_path = std::filesystem::path(".") / "capture_alias_test.mp4";
+
+    std::map<VideoColorStreamKey, ResolvedVideoColor> resolved;
+    resolved[VideoColorStreamKey::make(rel_path, 0)] =
+        resolveVideoColor(VideoColorOptions::hdrToSdr(), HdrFormat::HDR10);
+    const auto table = VideoStreamColorTable::fromResolved(resolved);
+
+    const auto by_abs = table.find(abs_path, 0);
+    const auto by_rel = table.find(rel_path, 0);
+    const auto by_fallback = table.find(abs_path, -1);
+    ASSERT_TRUE(by_abs.has_value());
+    ASSERT_TRUE(by_rel.has_value());
+    ASSERT_TRUE(by_fallback.has_value());
+    EXPECT_EQ(*by_abs, *by_rel);
+    EXPECT_EQ(*by_abs, *by_fallback);
+    EXPECT_EQ(by_abs->operation, ResolvedVideoColor::Operation::HdrToSdr);
+    EXPECT_EQ(by_abs->hdr_format, HdrFormat::HDR10);
+}
+
+TEST(VideoColorResolution, RuntimeAvailabilityPreflightGatesHdrWithoutProbingSdr) {
+    using namespace lfs::io::video;
+
+    int probe_calls = 0;
+    const HdrTonemapAvailabilityProbe unavailable_probe = [&](std::string& err) {
+        ++probe_calls;
+        err = "Vulkan unavailable";
+        return false;
+    };
+    const HdrTonemapAvailabilityProbe available_probe = [&](std::string&) {
+        ++probe_calls;
+        return true;
+    };
+
+    EXPECT_FALSE(isHdrToSdrAvailable(HdrFormat::SDR, nullptr, unavailable_probe));
+    EXPECT_EQ(probe_calls, 0);
+
+    std::string err;
+    EXPECT_FALSE(isHdrToSdrAvailable(HdrFormat::HDR10, &err, unavailable_probe));
+    EXPECT_EQ(probe_calls, 1);
+    EXPECT_EQ(err, "Vulkan unavailable");
+
+    EXPECT_TRUE(isHdrToSdrAvailable(HdrFormat::HLG, nullptr, available_probe));
+    EXPECT_EQ(probe_calls, 2);
 }
