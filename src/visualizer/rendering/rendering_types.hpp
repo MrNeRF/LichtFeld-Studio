@@ -65,7 +65,7 @@ namespace lfs::vis {
     struct RayPickScope {
         bool restrict_nodes = false;
         std::vector<int32_t> allowed_nodes;
-        std::vector<std::pair<int32_t, glm::mat4>> transform_overrides;
+        std::vector<std::pair<int32_t, glm::mat4>> transform_overrides{};
 
         [[nodiscard]] static RayPickScope onlyNode(const int32_t node_id) {
             return RayPickScope{.restrict_nodes = true, .allowed_nodes = {node_id}};

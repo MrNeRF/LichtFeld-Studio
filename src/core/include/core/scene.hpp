@@ -354,14 +354,14 @@ namespace lfs::core {
                 PayloadHydrationState::NotApplicable;
             std::optional<GeoreferencePose> georef_pose;
 
-            std::unique_ptr<lfs::core::SplatData> model;
-            std::shared_ptr<lfs::core::PointCloud> point_cloud;
-            std::shared_ptr<lfs::core::MeshData> mesh;
-            std::unique_ptr<CropBoxData> cropbox;
-            std::unique_ptr<EllipsoidData> ellipsoid;
-            std::shared_ptr<lfs::core::Camera> camera;
-            std::unique_ptr<KeyframeData> keyframe;
-            std::unique_ptr<CropPolygonData> crop_polygon;
+            std::unique_ptr<lfs::core::SplatData> model{};
+            std::shared_ptr<lfs::core::PointCloud> point_cloud{};
+            std::shared_ptr<lfs::core::MeshData> mesh{};
+            std::unique_ptr<CropBoxData> cropbox{};
+            std::unique_ptr<EllipsoidData> ellipsoid{};
+            std::shared_ptr<lfs::core::Camera> camera{};
+            std::unique_ptr<KeyframeData> keyframe{};
+            std::unique_ptr<CropPolygonData> crop_polygon{};
             std::shared_ptr<const CollisionVolume> collision{};
         };
 

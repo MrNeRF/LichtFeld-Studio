@@ -142,8 +142,9 @@ namespace lfs::core::prop {
                 return std::any_cast<std::string>(a) == std::any_cast<std::string>(b);
             case PropType::SizeT:
                 return std::any_cast<size_t>(a) == std::any_cast<size_t>(b);
+            default:
+                return false;
             }
-            return false;
         }
     };
 

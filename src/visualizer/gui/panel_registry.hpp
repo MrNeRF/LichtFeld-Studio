@@ -163,7 +163,7 @@ namespace lfs::vis::gui {
     struct PanelDirectRenderResult {
         bool handled = false;
         float height = 0.0f;
-        std::optional<PanelDrawBounds> title_controls_bounds;
+        std::optional<PanelDrawBounds> title_controls_bounds{};
     };
 
     struct PanelRenderCapabilities {

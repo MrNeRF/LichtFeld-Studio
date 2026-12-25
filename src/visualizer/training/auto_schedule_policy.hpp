@@ -40,7 +40,7 @@ namespace lfs::vis {
             bool resume_manual = false;
             bool force = false;
             bool mask_will_change = false;
-            std::span<const core::Scene::CameraTrainingFlag> mask_overrides;
+            std::span<const core::Scene::CameraTrainingFlag> mask_overrides{};
         };
 
         class Prepared {

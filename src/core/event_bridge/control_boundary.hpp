@@ -71,7 +71,7 @@ namespace lfs::training {
         Trainer* trainer = nullptr;
         TrainingOutcome terminal_outcome = TrainingOutcome::Unspecified;
         // SaveStart and SaveEnd only: the save, whose iteration is `iteration`.
-        std::shared_ptr<const SaveRecord> save;
+        std::shared_ptr<const SaveRecord> save{};
     };
 
     class LFS_BRIDGE_API ControlBoundary {
