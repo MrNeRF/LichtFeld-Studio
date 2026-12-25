@@ -56,12 +56,12 @@ def export_schematic(input: str | os.PathLike, output: str | os.PathLike, settin
 
 def generate_voxels(path: str | os.PathLike, settings: VoxelSettings = ..., progress: object | None = None) -> VoxelVolume:
     """
-    Generate owned full-detail occupancy within voxel-pair export limits; callback False cancels.
+    Generate owned full-detail occupancy; save_voxels checks the voxel pair's own limits. Callback False cancels.
     """
 
 def save_voxels(volume: VoxelVolume, path: str | os.PathLike, overwrite: bool = False, transform: Sequence[float] = [], progress: object | None = None) -> None:
     """
-    Save a SuperSplat v1.1 voxel pair, baking a captured data-world transform.
+    Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform.
     """
 
 def native_path(path: str | os.PathLike, force_extended: bool = False) -> str:

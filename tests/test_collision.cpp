@@ -18,6 +18,8 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 #include <random>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <tuple>
 
@@ -496,6 +498,10 @@ namespace {
         EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.voxel.json", "--voxel-size", "nan"}));
         EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.voxel.json", "--auto", "--voxel-size", ".01"}));
         EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.bin"}));
+        const auto mesh = parse({"lfs", "voxelize", source, "out.OBJ"});
+        ASSERT_TRUE(mesh) << mesh.error();
+        EXPECT_FLOAT_EQ(std::get<lfs::core::args::VoxelizeMode>(*mesh).settings.voxel_size, .05f);
+        EXPECT_FALSE(parse({"lfs", "voxelize", source, "out.obj", "--reject-white"}));
     }
     namespace fs = lfs::core::native_fs;
     using namespace lfs::test::licht;
@@ -659,6 +665,199 @@ namespace {
                 preserved();
             }
         }
+    }
+    struct ObjMesh {
+        std::vector<glm::dvec3> vertices, normals;
+        std::vector<std::array<size_t, 4>> quads;
+        std::vector<size_t> quad_normals;
+        explicit ObjMesh(const std::string& text) {
+            std::istringstream input(text);
+            for (std::string line; std::getline(input, line);) {
+                std::istringstream fields(line);
+                std::string kind;
+                fields >> kind;
+                if (kind == "v" || kind == "vn") {
+                    auto& p = (kind == "v" ? vertices : normals).emplace_back();
+                    fields >> p.x >> p.y >> p.z;
+                } else if (kind == "f") {
+                    quad_normals.push_back(0);
+                    for (auto& index : quads.emplace_back()) {
+                        char slash = 0, second_slash = 0;
+                        size_t normal = 0;
+                        fields >> index >> slash >> second_slash >> normal;
+                        if (slash != '/' || second_slash != '/')
+                            throw std::runtime_error("Malformed OBJ line: " + line);
+                        if (!index || index > vertices.size() || !normal || normal > normals.size())
+                            throw std::runtime_error("OBJ index out of range");
+                        if (quad_normals.back() && quad_normals.back() != normal)
+                            throw std::runtime_error("OBJ face is not flat: " + line);
+                        quad_normals.back() = normal;
+                        --index;
+                    }
+                    --quad_normals.back();
+                } else {
+                    continue;
+                }
+                if (!fields)
+                    throw std::runtime_error("Malformed OBJ line: " + line);
+            }
+        }
+        // Enclosed volume by the divergence theorem; negative if the faces point inward.
+        double volume() const {
+            double sum = 0;
+            const auto o = vertices.at(0);
+            for (const auto& q : quads)
+                for (int k = 1; k < 3; ++k)
+                    sum += glm::dot(vertices[q[0]] - o, glm::cross(vertices[q[k]] - o, vertices[q[k + 1]] - o)) / 6;
+            return sum;
+        }
+    };
+    // A sparse octree built from a dense predicate, with solid nodes that may overhang the grid.
+    CollisionVolume octree(glm::ivec3 dims, const std::function<bool(glm::ivec3)>& filled) {
+        CollisionVolume v{.settings = {.voxel_size = .25f}, .origin = {2, 4, 6}, .dimensions = dims, .edge = 4, .words = {0}};
+        while (v.edge < std::max({dims.x, dims.y, dims.z}))
+            v.edge *= 2;
+        auto build = [&](auto&& self, uint32_t index, glm::ivec3 lo, int size) -> void {
+            bool any = false, all = true;
+            for (const auto p : collision_test::cells(glm::ivec3(size)))
+                if (glm::all(glm::lessThan(lo + p, dims)))
+                    (filled(lo + p) ? any : all) = filled(lo + p);
+            if (!any || all) {
+                v.words[index] = any;
+                return;
+            }
+            const auto base = uint32_t(v.words.size());
+            if (size == 4) {
+                uint64_t mask = 0;
+                for (int b = 0; b < 64; ++b) {
+                    const auto p = lo + glm::ivec3(b & 3, (b >> 2) & 3, b >> 4);
+                    if (glm::all(glm::lessThan(p, dims)) && filled(p))
+                        mask |= uint64_t(1) << b;
+                }
+                v.words[index] = CollisionVolume::brick_tag | base;
+                v.words.insert(v.words.end(), {uint32_t(mask), uint32_t(mask >> 32)});
+                return;
+            }
+            v.words[index] = base + 2;
+            v.words.resize(base + 8);
+            for (int c = 0; c < 8; ++c)
+                self(self, base + c, lo + glm::ivec3(c & 1, (c >> 1) & 1, c >> 2) * (size / 2), size / 2);
+        };
+        build(build, 0, {}, v.edge);
+        for (const auto p : collision_test::cells(dims))
+            v.occupied_count += filled(p);
+        v.validate();
+        return v;
+    }
+    TEST_F(CollisionExportTest, ObjCoversEveryExposedFaceOnceForAnyAffineTransform) {
+        std::mt19937 random(7);
+        std::vector<bool> noise(21 * 13 * 9);
+        for (size_t i = 0; i < noise.size(); ++i)
+            noise[i] = random() % 2;
+        const std::vector<CollisionVolume> volumes{
+            volume(),
+            volume({21, 13, 9}),
+            octree({21, 13, 9}, [&](glm::ivec3 p) { return bool(noise[p.x + 21 * (p.y + 13 * p.z)]); }),
+            // A thick hollow shell keeps large solid nodes next to a cavity.
+            octree({37, 32, 33}, [](glm::ivec3 p) { return glm::any(glm::lessThan(p, glm::ivec3(8))) || glm::any(glm::greaterThan(p, glm::ivec3(20))); }),
+        };
+        glm::mat4 mirrored = glm::translate(glm::mat4(1), {-3, 2, 1});
+        mirrored = glm::scale(mirrored, {-2, 1, 1});
+        auto sheared = glm::rotate(glm::translate(glm::mat4(1), {3, 4, 5}), .7f, glm::normalize(glm::vec3(1, 2, 3)));
+        sheared = glm::scale(sheared, {1, 2, .5f});
+        sheared[1] += .3f * sheared[0];
+        const auto distant = glm::translate(glm::mat4(1), {500000, 0, -4500000});
+        path = directory / "scene.obj";
+        for (const auto& v : volumes)
+            for (const auto& world : {glm::mat4(1), mirrored, sheared, distant}) {
+                SCOPED_TRACE(::testing::Message() << v.dimensions.x << " " << v.occupied_count << " " << world[3].x);
+                lfs::io::exportCollision(v, path, world);
+                const ObjMesh mesh(read(path));
+                const auto inverse = glm::inverse(glm::dmat4(world));
+                std::set<std::array<int, 5>> covered; // Axis, side and the empty cell's position.
+                size_t repeated = 0;
+                EXPECT_EQ(mesh.normals.size(), 6);
+                for (size_t i = 0; i < mesh.quads.size(); ++i) {
+                    const auto& quad = mesh.quads[i];
+                    const auto& origin = mesh.vertices[quad[0]];
+                    const auto facing = glm::normalize(glm::cross(mesh.vertices[quad[1]] - origin, mesh.vertices[quad[3]] - origin));
+                    ASSERT_LT(glm::length(mesh.normals[mesh.quad_normals[i]] - facing), .02);
+                    std::array<glm::ivec3, 4> corner;
+                    for (int k = 0; k < 4; ++k) {
+                        const auto local = (glm::dvec3(inverse * glm::dvec4(mesh.vertices[quad[k]], 1)) - glm::dvec3(v.origin)) / double(v.settings.voxel_size);
+                        corner[k] = glm::ivec3(glm::round(local));
+                        ASSERT_LT(glm::length(local - glm::dvec3(corner[k])), .02);
+                    }
+                    const auto a = corner[1] - corner[0], b = corner[3] - corner[0];
+                    ASSERT_EQ(corner[2], corner[0] + a + b);
+                    auto normal = glm::cross(glm::dvec3(a), glm::dvec3(b));
+                    if (glm::determinant(glm::dmat3(world)) < 0)
+                        normal = -normal; // Mirroring reverses the winding seen from the grid.
+                    int axis = 0;
+                    while (axis < 2 && normal[axis] == 0)
+                        ++axis;
+                    ASSERT_NE(normal[axis], 0);
+                    const int side = normal[axis] > 0 ? 1 : -1;
+                    auto lo = glm::min(corner[0], corner[2]), hi = glm::max(corner[0], corner[2]);
+                    hi[axis] = lo[axis] + 1;
+                    for (const auto p : cells(hi - lo)) {
+                        auto outside = lo + p;
+                        outside[axis] -= side < 0;
+                        auto inside = outside;
+                        inside[axis] -= side;
+                        ASSERT_TRUE(v.occupied(inside) && !v.occupied(outside));
+                        repeated += !covered.insert({axis, side, outside.x, outside.y, outside.z}).second;
+                    }
+                }
+                size_t exposed = 0;
+                for (const auto p : cells(v.dimensions))
+                    for (int side = 0; side < 6; ++side) {
+                        auto next = p;
+                        next[side / 2] += side % 2 ? 1 : -1;
+                        exposed += v.occupied(p) && !v.occupied(next);
+                    }
+                EXPECT_EQ(covered.size(), exposed);
+                EXPECT_EQ(repeated, 0);
+                const double expected = double(v.occupied_count) * std::pow(double(v.settings.voxel_size), 3) * std::abs(glm::determinant(glm::dmat3(world)));
+                EXPECT_NEAR(mesh.volume(), expected, expected * 1e-3);
+            }
+        lfs::io::exportCollision(volume(), path);
+        const ObjMesh box(read(path));
+        EXPECT_EQ(box.quads.size(), 6);
+        EXPECT_EQ(box.vertices.size(), 8);
+        EXPECT_EQ(box.vertices.front(), glm::dvec3(2, 4, 6));
+        EXPECT_EQ(box.normals.front(), glm::dvec3(-1, 0, 0));
+    }
+    TEST_F(CollisionExportTest, ObjFailuresPreserveTheDestinationAndNeighbors) {
+        path = directory / "scene.OBJ";
+        binary = directory / "scene.bin";
+        write(path, "old-obj");
+        write(binary, "unrelated");
+        auto preserved = [&] {
+            EXPECT_EQ(read(path), "old-obj");
+            EXPECT_EQ(read(binary), "unrelated");
+            EXPECT_EQ(std::distance(fs::directory_iterator(directory), std::filesystem::directory_iterator{}), 2);
+        };
+        EXPECT_EQ(lfs::io::collisionOutputFiles(path), std::vector{path});
+        EXPECT_EQ(lfs::io::collisionOutputFiles(directory / "a.voxel.json").size(), 2);
+        for (const auto [column, row, value] : {std::tuple{0, 0, 0.f}, {0, 3, .1f}, {3, 0, INFINITY}}) {
+            glm::mat4 transform(1);
+            transform[column][row] = value;
+            collision_test::expectError([&] { lfs::io::exportCollision(volume(), path, transform); }, "collision.source_transform_invalid");
+            preserved();
+        }
+        auto empty = volume();
+        empty.words = {0};
+        empty.occupied_count = 0;
+        collision_test::expectError([&] { lfs::io::exportCollision(empty, path); }, "collision.empty");
+        preserved();
+        for (const float limit : {.3f, .7f, .9f}) {
+            EXPECT_THROW(lfs::io::exportCollision(volume(), path, glm::mat4(1), {}, [&](float p, const std::string&) { return p < limit; }), OperationCancelled);
+            preserved();
+        }
+        lfs::io::exportCollision(volume(), path);
+        EXPECT_EQ(ObjMesh(read(path)).quads.size(), 6);
+        EXPECT_EQ(read(binary), "unrelated");
     }
     TEST_F(CollisionExportTest, DatasetSourceCarriesLocaleKey) {
         const auto dataset = directory / "transforms.json";

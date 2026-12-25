@@ -404,7 +404,7 @@ def test_collision_popup_is_dirty_driven_and_reopens_current_model(rendering_pan
     controls = panel._load()
     bindings, events = model.func_bindings, model.events
     assert PANEL_SPECS["collision"].update_policy == "dirty"
-    assert set(model.bindings) == {"collision_automatic", "collision_cleanup"}
+    assert set(model.bindings) == {"collision_automatic", "collision_cleanup", "collision_export_format"}
     assert not bindings["collision_source"]() and bindings["collision_target"]() == "Floor"
     state.update(target_uuid="second", target_name="Wall")
     for stage in ("Preparing", "Processing", "Exporting", "Ready"):
@@ -938,6 +938,51 @@ def test_export_picker_and_pair_confirmation_latch_target(controls, tmp_path, ap
     assert [call.args for call in module.lf.export_collision.call_args_list] == expected
     assert controls.values["error"] == ("selection.operation_failed_generic" if error else "")
     assert path.with_suffix(".bin").read_bytes() == b"old" and not path.exists()
+
+
+@pytest.mark.parametrize("exists,confirmed,choice,exported", [
+    (False, False, None, True), (True, True, None, True),
+    (True, False, "common.cancel", False), (True, False, "export.overwrite", True)])
+def test_obj_export_uses_its_picker_and_ignores_a_neighboring_bin(controls, tmp_path, exists, confirmed, choice, exported):
+    from lfs_plugins import collision_panel as module
+    controls.set_export_format("obj")
+    assert controls.path == "collision.obj"
+    path = tmp_path / "collision.obj"
+    path.with_suffix(".bin").write_bytes(b"unrelated")
+    if exists:
+        path.write_text("old")
+    controls.export_target = ("first", "Floor")
+    module.lf.ui.save_obj_file_dialog_with_confirmation.side_effect = lambda default: (str(path), confirmed)
+    controls.run(controls.export)
+    module.lf.ui.save_json_file_dialog_with_confirmation.assert_not_called()
+    if choice:
+        prompt = module.lf.ui.confirm_dialog.call_args.args
+        assert prompt[1] == str(path)
+        prompt[-1](choice)
+    else:
+        module.lf.ui.confirm_dialog.assert_not_called()
+    assert [call.args for call in module.lf.export_collision.call_args_list] == ([("first", str(path))] if exported else [])
+    controls.set_export_format("voxel")
+    assert controls.path == str(tmp_path / "collision.voxel.json")
+    controls.set_export_format("unknown")
+    assert controls.export_format == "voxel"
+
+
+def test_obj_export_latches_format_and_target_while_the_picker_is_open(controls, tmp_path):
+    from lfs_plugins import collision_panel as module
+    path = tmp_path / "floor.obj"
+    path.with_suffix(".bin").write_bytes(b"unrelated")
+    controls.export_target = ("first", "Floor")
+    controls.set_export_format("obj")
+    def pick(default):
+        controls.set_export_format("voxel")
+        controls.export_target = ("second", "Wall")
+        return str(path), False
+    module.lf.ui.save_obj_file_dialog_with_confirmation.side_effect = pick
+    controls.run(controls.export)
+    module.lf.ui.confirm_dialog.assert_not_called()
+    module.lf.export_collision.assert_called_once_with("first", str(path))
+    assert controls.path == "collision.voxel.json"
 
 
 @pytest.mark.parametrize("locale", ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"])

@@ -3679,6 +3679,17 @@ namespace lfs::python {
             "Return (JSON path, overwrite_confirmed); empty path on cancellation.");
 
         m.def(
+            "save_obj_file_dialog_with_confirmation",
+            [run_native_dialog](const std::string& default_name) -> std::tuple<std::string, bool> {
+                const auto [path, confirmed] = run_native_dialog([&] {
+                    return lfs::vis::gui::SaveObjFileDialogWithConfirmation(default_name);
+                });
+                return {lfs::core::path_to_utf8(path), confirmed};
+            },
+            nb::arg("default_name") = "collision.obj",
+            "Return (OBJ path, overwrite_confirmed); empty path on cancellation.");
+
+        m.def(
             "save_png_file_dialog",
             [run_native_dialog](const std::string& default_name) -> std::string {
                 auto result = run_native_dialog([&] { return lfs::vis::gui::SavePngFileDialog(default_name); });

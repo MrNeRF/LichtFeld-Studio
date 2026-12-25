@@ -56,4 +56,5 @@ namespace lfs::core {
         const auto details = collisionErrorField(typed->error(), "message_details");
         return std::string(LOC(key)) + (details.empty() ? "" : "\n" + std::string(details));
     }
+    LFS_CORE_API glm::mat4 collisionInverse(const glm::mat4& transform);
 } // namespace lfs::core
