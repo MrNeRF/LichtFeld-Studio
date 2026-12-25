@@ -132,6 +132,9 @@ namespace lfs::vis {
         [[nodiscard]] bool lidarColor() const;
         void setLidarColor(bool enabled);
 
+        [[nodiscard]] bool transient() const;
+        void setTransient(bool enabled);
+
         [[nodiscard]] SlamColorMode colorMode() const;
         void setColorMode(SlamColorMode mode);
 

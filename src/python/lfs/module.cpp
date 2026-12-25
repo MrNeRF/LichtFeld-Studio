@@ -1843,6 +1843,24 @@ NB_MODULE(lichtfeld, m) {
         },
         "Return whether the active project has a bound .licht path");
     m.def(
+        "project_is_blank", []() {
+            auto* const viewer =
+                lfs::python::get_visualizer();
+            if (!viewer) {
+                return false;
+            }
+            auto blank = viewer->projectIsBlank();
+            if (!blank) {
+                throw std::runtime_error(
+                    std::format(
+                        "project_is_blank failed: {}",
+                        lfs::format_for_developer(
+                            blank.error())));
+            }
+            return *blank;
+        },
+        "Return whether the active project is a clean, empty bound .licht project");
+    m.def(
         "project_path", []() -> std::optional<std::string> {
             auto* const viewer =
                 lfs::python::get_visualizer();

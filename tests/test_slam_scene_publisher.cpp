@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/camera.hpp"
+#include "core/events.hpp"
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
@@ -1400,4 +1401,148 @@ TEST(SlamScenePublisherTest, WarpEpochRescaleHidesStalePreWarpDepthAndRestoresPo
     s5->depth_surface_stale = true;
     ASSERT_NO_THROW(publisher.publishSnapshot(s5, scene, true));
     EXPECT_FALSE(scene.getNode("Camera Tracking Depth")->visible);
+}
+
+namespace {
+    struct SceneChangedSubscriptionGuard {
+        lfs::event::HandlerId id = 0;
+
+        SceneChangedSubscriptionGuard() = default;
+        explicit SceneChangedSubscriptionGuard(lfs::event::HandlerId handler_id) : id(handler_id) {}
+        SceneChangedSubscriptionGuard(const SceneChangedSubscriptionGuard&) = delete;
+        SceneChangedSubscriptionGuard& operator=(const SceneChangedSubscriptionGuard&) = delete;
+        ~SceneChangedSubscriptionGuard() {
+            if (id != 0) {
+                lfs::event::EventBridge::instance().unsubscribe(
+                    typeid(lfs::core::events::state::SceneChanged), id);
+            }
+        }
+    };
+} // namespace
+
+TEST(SlamScenePublisherTest, TransientModeMarksSubtreeAndEmitsNoDocumentChange) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setTransient(true);
+    EXPECT_TRUE(publisher.transient());
+
+    int document_changes = 0;
+    const SceneChangedSubscriptionGuard sub(lfs::core::events::state::SceneChanged::when(
+        [&](const lfs::core::events::state::SceneChanged& event) {
+            if (event.document_changed) {
+                ++document_changes;
+            }
+        }));
+
+    const auto dense_pts = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+    auto snap = makeSnapshot(1, 1, dense_pts, 4);
+    lfs::slam::CameraSample live_cam{};
+    live_cam.id = UINT32_MAX;
+    live_cam.lens_index = 0;
+    live_cam.rotation = glm::dmat3(1.0);
+    live_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    live_cam.image_width = 640;
+    live_cam.image_height = 480;
+    live_cam.fx = 500.0;
+    live_cam.fy = 500.0;
+    live_cam.cx = 319.5;
+    live_cam.cy = 239.5;
+    lfs::slam::CameraSample kf_cam = live_cam;
+    kf_cam.id = 1;
+    kf_cam.center = glm::dvec3(1.0, 0.0, 0.0);
+    snap->cameras = {live_cam, kf_cam};
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(snap, scene, true));
+    EXPECT_GT(publisher.syncProposedCameras(snap, scene), 0u);
+
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    EXPECT_TRUE(root->transient);
+    for (const auto* node : scene.getNodes()) {
+        ASSERT_NE(node, nullptr);
+        EXPECT_TRUE(node->transient) << "Node '" << node->name << "' must be transient";
+    }
+
+    // Mutating transform/visibility or removing the transient subtree must not dirty the document.
+    scene.setNodeTransform(root->id, glm::mat4(1.0f));
+    scene.setNodeVisibility(root->id, false);
+    scene.removeNode("Camera Tracking");
+    EXPECT_EQ(scene.getNodeCount(), 0u);
+    EXPECT_EQ(document_changes, 0);
+}
+
+TEST(SlamScenePublisherTest, TransientModePreservesPersistentNodesWithSameName) {
+    lfs::core::Scene scene;
+    const auto persistent_id = scene.addGroup("Camera Tracking");
+    ASSERT_NE(persistent_id, lfs::core::NULL_NODE);
+    const auto persistent_uuid = scene.getNodeById(persistent_id)->uuid;
+
+    int document_changes = 0;
+    const SceneChangedSubscriptionGuard sub(lfs::core::events::state::SceneChanged::when(
+        [&](const lfs::core::events::state::SceneChanged& event) {
+            if (event.document_changed) {
+                ++document_changes;
+            }
+        }));
+
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setTransient(true);
+    const auto dense_pts = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+    auto snap = makeSnapshot(1, 1, dense_pts, 4);
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(snap, scene, true));
+    EXPECT_EQ(document_changes, 0);
+
+    // The pre-existing persistent node must remain intact.
+    const auto* existing = scene.getNodeByUuid(persistent_uuid);
+    ASSERT_NE(existing, nullptr);
+    EXPECT_FALSE(existing->transient);
+    EXPECT_EQ(existing->name, "Camera Tracking");
+
+    // Transient preview published under a non-colliding transient name.
+    EXPECT_NE(publisher.name(), "Camera Tracking");
+    const auto* preview_root = scene.getNode(publisher.name());
+    ASSERT_NE(preview_root, nullptr);
+    EXPECT_TRUE(preview_root->transient);
+}
+
+TEST(SlamScenePublisherTest, SetTransientToggleAfterPublishNotifiesDocumentChange) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setTransient(true);
+
+    int document_changes = 0;
+    const SceneChangedSubscriptionGuard sub(lfs::core::events::state::SceneChanged::when(
+        [&](const lfs::core::events::state::SceneChanged& event) {
+            if (event.document_changed) {
+                ++document_changes;
+            }
+        }));
+
+    const auto dense_pts = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+    auto snap = makeSnapshot(1, 1, dense_pts, 4);
+    ASSERT_NO_THROW(publisher.publishSnapshot(snap, scene, true));
+    EXPECT_EQ(document_changes, 0);
+
+    // Idempotent call emits no document change.
+    publisher.setTransient(true);
+    EXPECT_EQ(document_changes, 0);
+
+    // Promoting transient nodes to persistent dirties the document.
+    publisher.setTransient(false);
+    EXPECT_EQ(document_changes, 1);
+    const auto* root = scene.getNode(publisher.name());
+    ASSERT_NE(root, nullptr);
+    EXPECT_FALSE(root->transient);
+
+    // Demoting persistent nodes back to transient also dirties the document.
+    publisher.setTransient(true);
+    EXPECT_EQ(document_changes, 2);
+    EXPECT_TRUE(root->transient);
 }

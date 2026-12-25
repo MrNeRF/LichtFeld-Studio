@@ -651,7 +651,7 @@ class Scene:
             Node ID of created splat
         """
 
-    def add_point_cloud(self, name: str, points: lichtfeld.Tensor, colors: lichtfeld.Tensor, parent: int = -1) -> int:
+    def add_point_cloud(self, name: str, points: lichtfeld.Tensor, colors: lichtfeld.Tensor, parent: int = -1, transient: bool = False) -> int:
         """
         Add a point cloud node from [N,3] positions and uint8 or float32 colors; other color dtypes raise ValueError
         """

@@ -59,8 +59,18 @@ def _project_has_path() -> bool:
         return False
 
 
+def _project_is_blank() -> bool:
+    probe = getattr(lf, "project_is_blank", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:
+        return False
+
+
 def slam_project_blocked(*, capture_preview_nodes=(), publisher_root=None) -> bool:
-    if _training_is_active() or _project_has_path():
+    if _training_is_active() or (_project_has_path() and not _project_is_blank()):
         return True
     if not lf.has_scene():
         return False

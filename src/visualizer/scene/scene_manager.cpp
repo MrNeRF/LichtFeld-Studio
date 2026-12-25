@@ -2248,7 +2248,9 @@ namespace lfs::vis {
         const bool removes_training_model = training_removal_impact == TrainingRemovalImpact::TrainingModel;
 
         bool trainer_cleared = false;
-        const bool record_history = history_mode != HistoryMode::Skip && !isTransientSubtree(scene_, id);
+        const bool removing_only_transient =
+            keep_children ? node_to_remove->transient : isTransientSubtree(scene_, id);
+        const bool record_history = history_mode != HistoryMode::Skip && !removing_only_transient;
         const bool removes_sequence_crop = node_to_remove->cropRole() &&
                                            isSequenceFrame(scene_, node_to_remove->parent_id);
         const bool capture_full_scene = history_mode != HistoryMode::Record && !removes_sequence_crop;
@@ -2370,7 +2372,13 @@ namespace lfs::vis {
         if (history_before) {
             attachDetachedSplatModels(*history_before, detached_models);
         }
-        scene_.removeNodeById(id, keep_children);
+        {
+            std::optional<core::Scene::Transaction> transient_tx;
+            if (removing_only_transient) {
+                transient_tx.emplace(scene_, true);
+            }
+            scene_.removeNodeById(id, keep_children);
+        }
         scheduleConsolidatedCompaction();
         {
             std::lock_guard lock(state_mutex_);
@@ -2429,6 +2437,10 @@ namespace lfs::vis {
                 }
                 ~ScopedUndoableClear() { flag = previous; }
             } undoable_clear_guard(undoable_scene_clear_in_progress_, history_before.has_value());
+            std::optional<core::Scene::Transaction> transient_tx;
+            if (removing_only_transient) {
+                transient_tx.emplace(scene_, true);
+            }
             if (!replaceScene(trainer_cleared, internal_import)) {
                 return std::unexpected("Cannot finish scene reset while the training worker is still stopping");
             }

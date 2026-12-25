@@ -225,6 +225,10 @@ class SlamHandoffMixin:
         self.session = session
         self.publisher = lf.slam.ScenePublisher()
         try:
+            self.publisher.set_transient(True)
+        except Exception:
+            pass
+        try:
             self.publisher.set_color_mode(self.color_mode)
             self.publisher.set_cutaway_mode(self.cutaway_mode)
             self.publisher.set_visual_options(dict(self.visual_opts))

@@ -237,12 +237,12 @@ namespace lfs::core {
                 local_transform.setQuiet(external_transform_);
             if (scene_) {
                 scene_->markTransformDirty(id);
-                scene_->notifyMutation(Scene::MutationType::TRANSFORM_CHANGED, external_preview_);
+                scene_->notifyMutation(Scene::MutationType::TRANSFORM_CHANGED, transient || external_preview_);
             }
         });
         visible.setCallback([this] {
             if (scene_) {
-                scene_->notifyMutation(Scene::MutationType::VISIBILITY_CHANGED, external_preview_);
+                scene_->notifyMutation(Scene::MutationType::VISIBILITY_CHANGED, transient || external_preview_);
             }
         });
         // Locking is scene-graph state; MODEL_CHANGED would mark the splat payload dirty.
@@ -250,7 +250,7 @@ namespace lfs::core {
             if (external_preview_)
                 locked.setQuiet(true);
             if (scene_) {
-                scene_->notifyMutation(Scene::MutationType::TRANSFORM_CHANGED, external_preview_);
+                scene_->notifyMutation(Scene::MutationType::TRANSFORM_CHANGED, transient || external_preview_);
             }
         });
     }
@@ -507,6 +507,7 @@ namespace lfs::core {
 
         bool removes_splat_range = false;
         bool removes_point_cloud_range = false;
+        bool all_removed_transient = true;
         std::vector<NodeId> pending{id};
         while (!pending.empty()) {
             const NodeId current_id = pending.back();
@@ -514,6 +515,9 @@ namespace lfs::core {
             const auto* current = getNodeById(current_id);
             if (!current) {
                 continue;
+            }
+            if (!current->transient) {
+                all_removed_transient = false;
             }
             if (current->type == NodeType::SPLAT &&
                 current->gaussian_count.load(std::memory_order_acquire) > 0) {
@@ -527,6 +531,11 @@ namespace lfs::core {
             if (!keep_children) {
                 pending.insert(pending.end(), current->children.begin(), current->children.end());
             }
+        }
+
+        std::optional<Transaction> transient_tx;
+        if (all_removed_transient) {
+            transient_tx.emplace(*this, true);
         }
 
         std::optional<PerNodeSelectionSlices> splat_selection_slices;
@@ -654,6 +663,7 @@ namespace lfs::core {
 
         const std::string name_copy = node->name;
         const Uuid uuid_copy = node->uuid;
+        const bool removed_transient = node->transient;
         const bool removed_training_model = (training_model_uuid_ == uuid_copy);
 
         removeConsolidatedNodeData(id);
@@ -703,7 +713,7 @@ namespace lfs::core {
             initial_point_cloud_.reset();
         }
 
-        notifyMutation(MutationType::NODE_REMOVED);
+        notifyMutation(MutationType::NODE_REMOVED, removed_transient);
         if (!name_copy.empty()) {
             LOG_DEBUG("Removed node '{}'{}", name_copy, keep_children ? " (children kept)" : "");
         }

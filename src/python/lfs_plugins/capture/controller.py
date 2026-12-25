@@ -1674,7 +1674,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         for name in (PREVIEW_NODE, PATH_NODE):
             if scene.get_node(name) is not None:
                 scene.remove_node(name)
-        scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t)
+        try:
+            scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t, transient=True)
+        except TypeError:
+            scene.add_point_cloud(PREVIEW_NODE, pos_t, col_t)
         self.preview_point_count = int(pos_t.shape[0])
         if self.odometry is not None and len(self.odometry["positions_dataset"]) >= 2:
             pts = self.odometry["positions_dataset"]
@@ -1682,7 +1685,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             ribbon = lf.capture.build_path_ribbon(pts, rgb, 40000)
             if ribbon is not None:
                 p_t, c_t = ribbon
-                scene.add_point_cloud(PATH_NODE, p_t, c_t)
+                try:
+                    scene.add_point_cloud(PATH_NODE, p_t, c_t, transient=True)
+                except TypeError:
+                    scene.add_point_cloud(PATH_NODE, p_t, c_t)
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
             zs = [p[2] for p in pts]

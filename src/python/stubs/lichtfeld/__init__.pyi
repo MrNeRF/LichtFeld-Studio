@@ -374,6 +374,9 @@ def project_is_dirty() -> bool:
 def project_has_path() -> bool:
     """Return whether the active project has a bound .licht path"""
 
+def project_is_blank() -> bool:
+    """Return whether the active project is a clean, empty bound .licht project"""
+
 def project_path() -> str | None:
     """Return the active project's bound .licht path, or None"""
 

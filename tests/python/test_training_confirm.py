@@ -55,6 +55,7 @@ def _load_training_confirm(monkeypatch):
     )
     lf_stub.project_is_dirty = lambda: state.dirty
     lf_stub.project_has_path = lambda: state.has_path
+    lf_stub.project_is_blank = lambda: getattr(state, "is_blank", False)
     lf_stub.is_training_active = lambda: state.training_active
     lf_stub.project_save = project_save
     lf_stub.project_save_as = project_save_as
@@ -219,3 +220,48 @@ def test_ask_stop_training_false_skips_stop_confirm(monkeypatch):
 
     assert len(state.confirm_dialogs) == 1
     assert state.proceed_calls == [False]
+
+
+def test_slam_project_blocked_allows_blank_bound_project_and_blocks_occupied(monkeypatch):
+    module, state = _load_training_confirm(monkeypatch)
+    module.lf.has_scene = lambda: False
+
+    # Bound occupied project is blocked.
+    state.has_path = True
+    state.is_blank = False
+    assert module.slam_project_blocked() is True
+
+    # Bound clean blank project (e.g. freshly created via File -> New Project) is allowed.
+    state.is_blank = True
+    assert module.slam_project_blocked() is False
+
+    # Active training always blocks, even on a blank project.
+    state.training_active = True
+    assert module.slam_project_blocked() is True
+    state.training_active = False
+
+    # Non-owned persistent scene nodes still block even if the probe says blank.
+    other = SimpleNamespace(id=9, name="Imported Splat", uuid="other", parent_id=-1, children=[])
+    scene = SimpleNamespace(
+        get_node=lambda name: other if name == other.name else None,
+        get_nodes=lambda: [other],
+        has_training_data=lambda: False,
+    )
+    module.lf.has_scene = lambda: True
+    module.lf.get_scene = lambda: scene
+    assert module.slam_project_blocked(capture_preview_nodes=("Capture preview",)) is True
+
+    # Capture preview nodes or owned SLAM publisher subtree are allowed in a blank bound project.
+    preview = SimpleNamespace(id=1, name="Capture preview", uuid="prev", parent_id=-1, children=[])
+    scene_preview = SimpleNamespace(
+        get_node=lambda name: preview if name == preview.name else None,
+        get_nodes=lambda: [preview],
+        has_training_data=lambda: False,
+    )
+    module.lf.get_scene = lambda: scene_preview
+    assert module.slam_project_blocked(capture_preview_nodes=("Capture preview",)) is False
+
+    # Missing project_is_blank probe falls back conservatively to blocking bound projects.
+    delattr(module.lf, "project_is_blank")
+    module.lf.has_scene = lambda: False
+    assert module.slam_project_blocked() is True

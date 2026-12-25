@@ -804,6 +804,7 @@ namespace lfs::vis {
         SlamColorMode color_mode_ = SlamColorMode::LiveRgb;
         SlamCutawayMode cutaway_mode_ = SlamCutawayMode::Auto;
         SlamVisualOptions visual_options_{};
+        bool transient_ = false;
         bool display_visuals_applied_ = false;
         bool lidar_bounds_valid_ = false;
         bool sparse_auto_hidden_ = false;
@@ -1598,6 +1599,8 @@ namespace lfs::vis {
                 path = scene->getNodeById(id);
                 if (!path)
                     return;
+                if (transient_)
+                    path->transient = true;
                 trajectory_ = path->uuid;
                 // Continuous anti-aliased cyan-to-amber trajectory ribbon renders cleanly in the Vulkan overlay.
                 scene->setNodeVisibility(path->name, false);
@@ -1655,32 +1658,93 @@ namespace lfs::vis {
             if (!latest->points.is_valid() || latest->map_points == 0)
                 return false;
 
+            std::optional<core::Scene::Transaction> transient_tx;
+            if (transient_)
+                transient_tx.emplace(*scene, true);
+
             bool created = false;
             if (!started_) {
                 scene_ = scene;
-                name_ = "Camera Tracking";
-                for (const auto& stale_name : {name_, name_ + " Depth", name_ + " Points",
-                                               name_ + " Trajectory", name_ + " Cameras"}) {
-                    if (scene->getNode(stale_name) != nullptr)
-                        scene->removeNode(stale_name);
+                const auto is_transient_subtree = [&](const core::NodeId root_id) {
+                    std::vector<core::NodeId> stack{root_id};
+                    while (!stack.empty()) {
+                        const core::NodeId current_id = stack.back();
+                        stack.pop_back();
+                        const auto* current = scene->getNodeById(current_id);
+                        if (!current)
+                            continue;
+                        if (!current->transient || current->isExternalPreview())
+                            return false;
+                        stack.insert(stack.end(), current->children.begin(), current->children.end());
+                    }
+                    return true;
+                };
+                const auto companion_specs = [](const std::string& base) {
+                    return std::array<std::pair<std::string, core::NodeType>, 5>{{
+                        {base, core::NodeType::GROUP},
+                        {base + " Depth", core::NodeType::POINTCLOUD},
+                        {base + " Points", core::NodeType::POINTCLOUD},
+                        {base + " Trajectory", core::NodeType::POINTCLOUD},
+                        {base + " Cameras", core::NodeType::CAMERA_GROUP},
+                    }};
+                };
+                if (transient_) {
+                    // Never delete persistent or unrelated nodes during transient publication.
+                    // Clean up only verified transient publisher-owned nodes; if a persistent
+                    // node occupies a companion name, pick a non-colliding transient name.
+                    auto can_use_base = [&](const std::string& candidate) {
+                        for (const auto& [node_name, expected_type] : companion_specs(candidate)) {
+                            const auto* existing = scene->getNode(node_name);
+                            if (!existing)
+                                continue;
+                            if (existing->type != expected_type || !is_transient_subtree(existing->id))
+                                return false;
+                        }
+                        return true;
+                    };
+                    std::string chosen = "Camera Tracking";
+                    if (!can_use_base(chosen)) {
+                        chosen = "Camera Tracking (Preview)";
+                        for (size_t suffix = 2; !can_use_base(chosen); ++suffix)
+                            chosen = std::format("Camera Tracking (Preview {})", suffix);
+                    }
+                    name_ = std::move(chosen);
+                    for (const auto& [stale_name, expected_type] : companion_specs(name_)) {
+                        const auto* existing = scene->getNode(stale_name);
+                        if (existing && existing->type == expected_type && is_transient_subtree(existing->id))
+                            scene->removeNodeById(existing->id);
+                    }
+                } else {
+                    name_ = "Camera Tracking";
+                    for (const auto& [stale_name, expected_type] : companion_specs(name_)) {
+                        (void)expected_type;
+                        if (scene->getNode(stale_name) != nullptr)
+                            scene->removeNode(stale_name);
+                    }
                 }
                 const auto root_id = scene->addGroup(name_);
-                const auto* root_node = scene->getNodeById(root_id);
+                auto* root_node = scene->getNodeById(root_id);
                 if (!root_node)
                     return false;
+                if (transient_)
+                    root_node->transient = true;
                 root_ = root_node->uuid;
                 auto cloud = std::make_shared<core::PointCloud>(
                     s->points.to(core::Device::CUDA), s->colors.to(core::Device::CUDA));
                 cloud->render_cache_revision = 1;
                 const auto point_id = scene->addPointCloud(name_ + " Points", std::move(cloud), root_id);
-                const auto* point_node = scene->getNodeById(point_id);
+                auto* point_node = scene->getNodeById(point_id);
                 if (!point_node)
                     return false;
+                if (transient_)
+                    point_node->transient = true;
                 points_ = point_node->uuid;
                 const auto camera_id = scene->addCameraGroup(name_ + " Cameras", root_id, 0);
-                const auto* camera_group = scene->getNodeById(camera_id);
+                auto* camera_group = scene->getNodeById(camera_id);
                 if (!camera_group)
                     return false;
+                if (transient_)
+                    camera_group->transient = true;
                 cameras_ = camera_group->uuid;
                 if (manager && manager->getContentType() == SceneManager::ContentType::Empty)
                     manager->changeContentType(SceneManager::ContentType::SplatFiles);
@@ -2240,6 +2304,8 @@ namespace lfs::vis {
                         depth_node = scene->getNodeById(id);
                     }
                     if (depth_node) {
+                        if (transient_)
+                            depth_node->transient = true;
                         depth_ = depth_node->uuid;
                         geometry_changed = true;
                     }
@@ -2336,6 +2402,8 @@ namespace lfs::vis {
                     camera_node = scene->getNodeById(id);
                     if (!camera_node)
                         continue;
+                    if (transient_)
+                        camera_node->transient = true;
                     camera_nodes_[pose.id] = camera_node->uuid;
                     const auto color = pose.lens_index == 0 ? glm::vec4(1.0f, 0.78f, 0.22f, 1.0f)
                                                             : glm::vec4(0.14f, 0.90f, 1.0f, 1.0f);
@@ -2483,6 +2551,10 @@ namespace lfs::vis {
             if (!group)
                 return 0;
 
+            std::optional<core::Scene::Transaction> transient_tx;
+            if (transient_)
+                transient_tx.emplace(*scene, true);
+
             const auto is_live = [&](const uint32_t id) {
                 return id == UINT32_MAX || (latest->lens_count == 2 && id == UINT32_MAX - 1);
             };
@@ -2584,6 +2656,8 @@ namespace lfs::vis {
                         cam_node = scene->getNodeById(id);
                         if (!cam_node)
                             continue;
+                        if (transient_)
+                            cam_node->transient = true;
                         proposed_camera_nodes_[pose.id] = cam_node->uuid;
                         geometry_changed = true;
                     } else if (cam_node->camera && cam_node->camera->image_path() != img_path) {
@@ -2686,6 +2760,44 @@ namespace lfs::vis {
         setColorMode(enabled ? SlamColorMode::LidarHeight : SlamColorMode::LiveRgb);
     }
 
+    bool SlamScenePublisher::transient() const { return impl_->transient_; }
+
+    void SlamScenePublisher::setTransient(bool enabled) {
+        impl_->transient_ = enabled;
+        if (!impl_->started_ || !impl_->scene_)
+            return;
+        bool changed = false;
+        auto mark = [&](const core::Uuid& uuid) {
+            if (!uuid.is_nil()) {
+                if (auto* node = impl_->scene_->getNodeByUuid(uuid)) {
+                    if (node->transient != enabled) {
+                        node->transient = enabled;
+                        changed = true;
+                    }
+                }
+            }
+        };
+        mark(impl_->root_);
+        mark(impl_->points_);
+        mark(impl_->cameras_);
+        mark(impl_->depth_);
+        mark(impl_->trajectory_);
+        for (const auto& [id, uuid] : impl_->camera_nodes_) {
+            (void)id;
+            mark(uuid);
+        }
+        for (const auto& [id, uuid] : impl_->proposed_camera_nodes_) {
+            (void)id;
+            mark(uuid);
+        }
+        if (changed) {
+            impl_->scene_->notifyMutation(
+                enabled ? core::Scene::MutationType::NODE_REMOVED
+                        : core::Scene::MutationType::NODE_ADDED,
+                /*transient=*/false);
+        }
+    }
+
     SlamColorMode SlamScenePublisher::colorMode() const { return impl_->color_mode_; }
 
     void SlamScenePublisher::setColorMode(SlamColorMode mode) {
@@ -2731,6 +2843,9 @@ namespace lfs::vis {
                 impl_->publishSnapshot(impl_->displayed_bulk_, scene, false);
             } else if (!options.sparse_gap_fill && !impl_->dense_cells_.empty()) {
                 if (auto* sparse_node = scene->getNodeByUuid(impl_->points_); sparse_node && sparse_node->visible) {
+                    std::optional<core::Scene::Transaction> transient_tx;
+                    if (impl_->transient_)
+                        transient_tx.emplace(*scene, true);
                     scene->setNodeVisibility(sparse_node->name, false);
                     impl_->sparse_auto_hidden_ = true;
                     scene->notifyMutation(core::Scene::MutationType::VISIBILITY_CHANGED, true);

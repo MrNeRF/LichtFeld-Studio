@@ -765,9 +765,10 @@ namespace lfs::python {
     int32_t PyScene::add_point_cloud(const std::string& name,
                                      const PyTensor& points,
                                      const PyTensor& colors,
-                                     const int32_t parent) {
+                                     const int32_t parent,
+                                     const bool transient) {
         std::optional<vis::op::SceneGraphStateSnapshot> history_before;
-        if (auto* const scene_manager = get_scene_manager()) {
+        if (auto* const scene_manager = get_scene_manager(); scene_manager && !transient) {
             history_before = vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {name});
         }
 
@@ -781,20 +782,33 @@ namespace lfs::python {
 
         auto pc = std::make_shared<core::PointCloud>(pts.to(core::Device::CUDA), cols.to(core::Device::CUDA));
         pc->render_cache_revision = 1;
-        const int32_t node_id = scene_->addPointCloud(name, std::move(pc), parent);
-        if (node_id == core::NULL_NODE) {
-            return core::NULL_NODE;
+        int32_t node_id = core::NULL_NODE;
+        std::string added_name = name;
+        {
+            std::optional<core::Scene::Transaction> transient_tx;
+            if (transient) {
+                transient_tx.emplace(*scene_, true);
+            }
+            node_id = scene_->addPointCloud(name, std::move(pc), parent);
+            if (node_id == core::NULL_NODE) {
+                return core::NULL_NODE;
+            }
+            auto* const added = scene_->getNodeById(node_id);
+            if (added) {
+                added->transient = transient;
+                added_name = added->name;
+            }
         }
-        const auto* const added = scene_->getNodeById(node_id);
-        const std::string added_name = added ? added->name : name;
 
         if (auto* const scene_manager = get_scene_manager()) {
             ensure_scene_manager_content_type(*scene_manager, vis::SceneManager::ContentType::SplatFiles);
-            vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
-                *scene_manager,
-                "Add Point Cloud",
-                std::move(*history_before),
-                vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            if (history_before) {
+                vis::op::undoHistory().push(std::make_unique<vis::op::SceneGraphPatchEntry>(
+                    *scene_manager,
+                    "Add Point Cloud",
+                    std::move(*history_before),
+                    vis::op::SceneGraphPatchEntry::captureState(*scene_manager, {added_name})));
+            }
         }
 
         return node_id;
@@ -2200,6 +2214,7 @@ Returns:
                  nb::arg("points"),
                  nb::arg("colors"),
                  nb::arg("parent") = core::NULL_NODE,
+                 nb::arg("transient") = false,
                  "Add a point cloud node from [N,3] positions and uint8 or float32 colors; other color dtypes raise ValueError")
             .def("add_mesh", &PyScene::add_mesh,
                  nb::arg("name"),

@@ -549,7 +549,8 @@ namespace lfs::python {
         int32_t add_point_cloud(const std::string& name,
                                 const PyTensor& points,
                                 const PyTensor& colors,
-                                int32_t parent = core::NULL_NODE);
+                                int32_t parent = core::NULL_NODE,
+                                bool transient = false);
         int32_t add_mesh(const std::string& name,
                          const PyTensor& vertices,
                          const PyTensor& indices,

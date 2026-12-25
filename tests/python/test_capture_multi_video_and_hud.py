@@ -5430,3 +5430,129 @@ def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch)
     ctrl.set_auto_operator_mask(False)
     assert ctrl.auto_operator_mask is False
 
+
+def test_capture_allows_blank_bound_project_and_marks_preview_and_publisher_transient(
+    capture_modules, monkeypatch,
+):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.capture_path = "clip.mp4"
+    ctrl.video_paths = ["clip.mp4"]
+    ctrl.metadata = {}
+    ctrl.calibration_info = {}
+    ctrl.auto_operator_mask = False
+    ctrl.stage = 3
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+
+    added_clouds = []
+    removed_nodes = []
+    nodes = {}
+
+    class _FakeScene:
+        def get_node(self, name):
+            return nodes.get(name)
+
+        def get_nodes(self):
+            return list(nodes.values())
+
+        def has_training_data(self):
+            return False
+
+        def add_point_cloud(self, name, pts, cols, parent=-1, transient=False):
+            added_clouds.append((name, transient))
+            nodes[name] = SimpleNamespace(id=len(nodes) + 1, name=name, uuid=f"u-{name}", parent_id=parent, children=[])
+            return nodes[name].id
+
+        def remove_node(self, name):
+            removed_nodes.append(name)
+            nodes.pop(name, None)
+
+    fake_scene = _FakeScene()
+    monkeypatch.setattr(lf, "has_scene", lambda: bool(nodes))
+    monkeypatch.setattr(lf, "get_scene", lambda: fake_scene, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "get_camera", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
+    monkeypatch.setattr(lf, "project_is_blank", lambda: True, raising=False)
+    monkeypatch.setattr(lf.ui, "theme", lambda: SimpleNamespace(palette=SimpleNamespace(
+        primary=(1, 1, 1, 1), primary_dim=(1, 1, 1, 1), success=(1, 1, 1, 1), warning=(1, 1, 1, 1),
+        error=(1, 1, 1, 1), info=(1, 1, 1, 1), text=(1, 1, 1, 1), text_dim=(1, 1, 1, 1),
+        border=(1, 1, 1, 1), surface=(1, 1, 1, 1), surface_bright=(1, 1, 1, 1), background=(1, 1, 1, 1),
+    )), raising=False)
+
+    # Blank bound project allows Stage 1 device preview cloud and marks it transient.
+    ctrl._show_device_preview(SimpleNamespace(shape=(4, 3)), SimpleNamespace(shape=(4, 3)), ((0, 0, 0), (1, 1, 1)))
+    assert added_clouds == [(capture_modules.controller.PREVIEW_NODE, True)]
+    assert ctrl.preview_cloud is True
+    assert ctrl._project_blocks_capture() is False
+
+    # Stage 4 Start SLAM succeeds on a blank bound project and marks ScenePublisher transient.
+    sessions = []
+    publishers = []
+
+    class _FakeSession:
+        def __init__(self):
+            self.start = Mock()
+            self.stop = Mock()
+            sessions.append(self)
+
+    class _FakePublisher:
+        def __init__(self):
+            self.set_transient = Mock()
+            self.set_color_mode = Mock()
+            self.set_cutaway_mode = Mock()
+            self.set_visual_options = Mock()
+            publishers.append(self)
+
+    monkeypatch.setattr(lf.slam, "Session", _FakeSession, raising=False)
+    monkeypatch.setattr(lf.slam, "ScenePublisher", _FakePublisher, raising=False)
+    ctrl.build_mask_spec = Mock(return_value={})
+    ctrl._sync_timeline_dock = Mock()
+    ctrl.set_timeline_mode = Mock()
+    ctrl.sam = SimpleNamespace(close=Mock())
+
+    ctrl.start_slam()
+    assert len(sessions) == 1
+    sessions[0].start.assert_called_once()
+    assert len(publishers) == 1
+    publishers[0].set_transient.assert_called_once_with(True)
+    assert capture_modules.controller.PREVIEW_NODE in removed_nodes
+
+    # Non-blank bound project still blocks Start SLAM.
+    monkeypatch.setattr(lf, "project_is_blank", lambda: False, raising=False)
+    assert ctrl._project_blocks_capture() is True
+
+
+def test_legacy_tracking_allows_blank_bound_project_and_marks_publisher_transient(
+    capture_modules, legacy_tracking, monkeypatch,
+):
+    panel, session = legacy_tracking
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "has_scene", lambda: False)
+    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
+    monkeypatch.setattr(lf, "project_is_blank", lambda: False, raising=False)
+    assert panel._project_blocks_tracking() is True
+
+    monkeypatch.setattr(lf, "project_is_blank", lambda: True, raising=False)
+    assert panel._project_blocks_tracking() is False
+
+    created_publishers = []
+
+    class _FakePublisher:
+        def __init__(self):
+            self.name = ""
+            self.set_transient = Mock()
+            self.set_color_mode = Mock()
+            self.set_cutaway_mode = Mock()
+            self.set_visual_options = Mock()
+            self.set_lidar_color = Mock()
+            created_publishers.append(self)
+
+    monkeypatch.setattr(lf.slam, "ScenePublisher", _FakePublisher, raising=False)
+    capture_modules.legacy.start_tracking()
+    session.start.assert_called_once()
+    assert len(created_publishers) == 1
+    created_publishers[0].set_transient.assert_called_once_with(True)
+
