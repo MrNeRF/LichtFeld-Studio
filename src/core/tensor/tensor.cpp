@@ -973,11 +973,19 @@ namespace lfs::core {
     }
 
     void Tensor::trim_memory_pool_if_reserved_unused_exceeds(const size_t threshold_bytes) {
-        CudaMemoryPool::instance().trim_cached_memory_if_reserved_unused_exceeds(threshold_bytes);
+        if (cuda_device_lost())
+            return;
+        if (CudaMemoryPool* pool = try_live_cuda_memory_pool()) {
+            pool->trim_cached_memory_if_reserved_unused_exceeds(threshold_bytes);
+        }
     }
 
     void Tensor::trim_device_memory_pool() {
-        CudaMemoryPool::instance().trim_cached_memory();
+        if (cuda_device_lost())
+            return;
+        if (CudaMemoryPool* pool = try_live_cuda_memory_pool()) {
+            pool->trim_cached_memory();
+        }
     }
 
     void Tensor::shutdown_memory_pool() {

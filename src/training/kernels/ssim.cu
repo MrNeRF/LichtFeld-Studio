@@ -60,7 +60,7 @@ namespace {
     using lfs::training::kernels::FloatImageView;
 
     template <typename T>
-    __device__ __forceinline__ float pixel_value(const T* data, const int index) {
+    __device__ __forceinline__ float pixel_value(const T* data, const size_t index) {
         if constexpr (std::is_same_v<std::remove_cv_t<T>, uint8_t>) {
             return static_cast<float>(data[index]) * UINT8_TO_FLOAT;
         } else {
@@ -69,7 +69,7 @@ namespace {
     }
 
     template <typename T>
-    __device__ __forceinline__ float mask_value(const T* data, const int index) {
+    __device__ __forceinline__ float mask_value(const T* data, const size_t index) {
         if constexpr (std::is_same_v<std::remove_cv_t<T>, uint8_t>) {
             return data[index] != 0 ? 1.0f : 0.0f;
         } else {

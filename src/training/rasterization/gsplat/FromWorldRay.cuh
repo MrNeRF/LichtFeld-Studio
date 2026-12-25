@@ -5,7 +5,9 @@
 #include "GeometryFeatures.h"
 #include "Rasterization.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -704,7 +706,7 @@ namespace gsplat_lfs {
         auto* const ray_d = static_cast<float4*>(ensure_gsplat_ray_workspace(plan.bytes, stream));
         float4* const ray_o = per_pixel_origin ? ray_d + plan.pixels : nullptr;
         for (uint32_t y_begin = 0; y_begin < v.image_height; y_begin += plan.rows) {
-            const uint32_t y_end = min(y_begin + plan.rows, v.image_height);
+            const uint32_t y_end = std::min(y_begin + plan.rows, v.image_height);
             if (!tile_range_touches_rows(v.tiles, grid.tile_width, v.tile_size, y_begin, y_end))
                 continue;
             launch_precompute_world_rays_band(

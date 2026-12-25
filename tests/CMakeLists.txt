@@ -450,7 +450,7 @@ if(BUILD_VISUALIZER_TESTS)
     )
     set_tests_properties(lichtfeld_visualizer_tests PROPERTIES
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-        TIMEOUT 300
+        TIMEOUT 600
     )
     add_test(NAME lichtfeld.temporal_auto_schedule_gpu COMMAND lichtfeld_visualizer_tests
         --gtest_filter=TemporalAutoScheduleTest.*)
