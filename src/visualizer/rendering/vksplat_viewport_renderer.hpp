@@ -239,6 +239,14 @@ namespace lfs::vis {
         // whether the arena can be claimed immediately.
         [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
                                                        bool trainer_actively_running = true);
+        // True when free VRAM headroom comfortably allows keeping private
+        // viewer scratch buffers during live training so orbiting never stalls
+        // behind the shared training rasterizer arena.
+        [[nodiscard]] LFS_VIS_API bool preferPrivateScratchDuringTraining(
+            std::size_t required_bytes = 0) const noexcept;
+        void setForceSharedScratchForTesting(bool force) noexcept {
+            force_shared_scratch_for_testing_ = force;
+        }
         // Smoothed time a passive training preview waits for the arena, during
         // which training starts no new step.
         [[nodiscard]] double passiveHandoffWaitMs() const noexcept { return passive_handoff_wait_ms_; }
@@ -557,7 +565,7 @@ namespace lfs::vis {
         [[nodiscard]] std::size_t acquireRingSlot();
         [[nodiscard]] std::size_t acquireTrainingRingSlot() noexcept {
             const std::size_t slot = training_ring_slot_;
-            training_ring_slot_ = (training_ring_slot_ + 1u) % 2u;
+            training_ring_slot_ = (training_ring_slot_ + 1u) % OutputSlotRing::kFrameRingSize;
             return slot;
         }
         [[nodiscard]] std::size_t latestOutputRingSlot(OutputSlot output_slot) const;
@@ -1013,6 +1021,13 @@ namespace lfs::vis {
         void resetPassiveHandoffWait() noexcept;
         void recordPassiveHandoffPoll(bool ready, std::chrono::steady_clock::time_point now) noexcept;
         bool camera_navigating_ = false;
+        std::atomic<bool> camera_navigating_atomic_{false};
+        bool last_render_used_shared_scratch_ = false;
+        bool force_shared_scratch_for_testing_ = false;
+        std::size_t last_viewer_scratch_bytes_ = 0;
+        mutable std::chrono::steady_clock::time_point last_private_scratch_vram_check_{};
+        mutable std::size_t last_private_scratch_free_bytes_ = 0;
+        mutable bool last_private_scratch_vram_valid_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;
 

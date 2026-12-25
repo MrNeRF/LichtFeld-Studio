@@ -2584,8 +2584,28 @@ namespace lfs::vis {
             return cached_frame_result();
         }
         camera_settle_pending_ = false;
+        const bool prefer_private_training_scratch =
+            is_training && !context.offscreen_capture &&
+            vksplat_viewport_renderer_ &&
+            vksplat_viewport_renderer_->preferPrivateScratchDuringTraining();
+        if (prefer_private_training_scratch &&
+            scene_manager && scene_manager->getTrainerManager() &&
+            scene_manager->getTrainerManager()->isRunning() &&
+            (vulkan_external_viewport_image_ != VK_NULL_HANDLE || vulkan_viewport_image_)) {
+            const DirtyMask current_dirty = dirty_mask_.load(std::memory_order_relaxed);
+            constexpr DirtyMask kNavOnlyMask = DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::OVERLAY;
+            if ((current_dirty & DirtyFlag::CAMERA) != 0 &&
+                (current_dirty & ~kNavOnlyMask) == 0 &&
+                last_private_nav_render_time_ != std::chrono::steady_clock::time_point{} &&
+                now - last_private_nav_render_time_ < std::chrono::milliseconds(15)) {
+                return cached_frame_result();
+            }
+        }
         if (arena) {
-            if (is_training && (dirty_mask_.load(std::memory_order_relaxed) & DirtyFlag::CAMERA) != 0)
+            const DirtyMask effective_dirty =
+                dirty_mask_.load(std::memory_order_relaxed) | parked_arena_retry_;
+            if (is_training && !prefer_private_training_scratch &&
+                (effective_dirty & DirtyFlag::CAMERA) != 0)
                 arena->prepare_viewer_frame();
             else
                 arena->cancel_viewer_prediction();
@@ -2797,7 +2817,7 @@ namespace lfs::vis {
         if (vksplat_viewport_renderer_ && !context.offscreen_capture) {
             vksplat_viewport_renderer_->invalidateStochasticHistory(frame_dirty);
             vksplat_viewport_renderer_->setCameraNavigating(
-                is_training && (frame_dirty & DirtyFlag::CAMERA) != 0);
+                is_training && ((frame_dirty | parked_arena_retry_) & DirtyFlag::CAMERA) != 0);
         }
         if (lod_controller_ && lod_controller_->hasReadyResults()) {
             frame_dirty |= DirtyFlag::CAMERA;
@@ -2824,7 +2844,11 @@ namespace lfs::vis {
         // next cadence tick retries after the exclusive lock drops.
         if (render_lock_contended) {
             if (frame_dirty != 0) {
-                dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                if (is_training && !prefer_private_training_scratch && vksplat_viewport_renderer_) {
+                    queueSharedScratchRetry(vksplatSharedScratchRetryDirty(frame_dirty));
+                } else {
+                    dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                }
             }
             LOG_PERF("renderVulkanFrame: {} lock contended (deferring preview)",
                      training_initializing ? "training initialization" : "step-boundary");
@@ -2959,7 +2983,8 @@ namespace lfs::vis {
             const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
             last_trainer_actively_running_ = trainer_actively_running;
             if (!context.offscreen_capture && !frame_settings.point_cloud_mode &&
-                has_visible_gaussian_model) {
+                has_visible_gaussian_model &&
+                !vksplat_viewport_renderer_->preferPrivateScratchDuringTraining()) {
                 const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
                 if (!vksplat_viewport_renderer_->pollOrReserveArenaForRender(
                         is_explicit_edit, trainer_actively_running)) {
@@ -2999,7 +3024,11 @@ namespace lfs::vis {
                 live_trainer->getModelAccessMutex(), std::try_to_lock);
             if (!candidate.owns_lock()) {
                 if (frame_dirty != 0) {
-                    dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                    if (is_training && !prefer_private_training_scratch && vksplat_viewport_renderer_) {
+                        queueSharedScratchRetry(vksplatSharedScratchRetryDirty(frame_dirty));
+                    } else {
+                        dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                    }
                 }
                 LOG_PERF("renderVulkanFrame: model-access lock contended (non-blocking defer, has_cache={})",
                          has_cached_viewport_output);
@@ -3007,6 +3036,9 @@ namespace lfs::vis {
                 return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
             }
             model_read_lock.emplace(std::move(candidate));
+            if (prefer_private_training_scratch && (frame_dirty & DirtyFlag::CAMERA) != 0) {
+                last_private_nav_render_time_ = now;
+            }
         }
         std::optional<std::uint64_t> live_revision;
         if (live_trainer) {

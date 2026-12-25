@@ -828,9 +828,12 @@ namespace lfs::core {
                     const double period_ms = std::chrono::duration<double, std::milli>(
                                                  std::chrono::steady_clock::now() - last_training_begin_)
                                                  .count();
-                    training_step_ms_ = training_step_ms_ == 0.0
-                                            ? period_ms
-                                            : 0.9 * training_step_ms_ + 0.1 * period_ms;
+                    training_step_ms_ =
+                        training_step_ms_ == 0.0
+                            ? period_ms
+                            : (period_ms > training_step_ms_
+                                   ? 0.5 * training_step_ms_ + 0.5 * period_ms
+                                   : 0.9 * training_step_ms_ + 0.1 * period_ms);
                 }
                 last_tenant_was_training_ = false;
             };

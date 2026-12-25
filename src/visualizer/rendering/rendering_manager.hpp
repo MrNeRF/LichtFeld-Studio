@@ -1310,6 +1310,7 @@ namespace lfs::vis {
         glm::vec3 last_navigation_translation_{0.0f};
         bool navigation_pose_valid_ = false;
         std::chrono::steady_clock::time_point camera_settle_deadline_{};
+        std::chrono::steady_clock::time_point last_private_nav_render_time_{};
         [[nodiscard]] float trainingRefreshIntervalSec() const;
         std::uint64_t viewport_projection_generation_ = 1;
         std::unique_ptr<VksplatViewportRenderer> vksplat_viewport_renderer_;

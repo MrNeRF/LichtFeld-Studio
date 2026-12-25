@@ -14,6 +14,7 @@
 #include "core/executable_path.hpp"
 #include "core/exportable_storage.hpp"
 #include "core/logger.hpp"
+#include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_data_transform.hpp"
@@ -2307,6 +2308,48 @@ namespace lfs::vis {
             cancelArenaHandoff();
         }
         camera_navigating_ = navigating;
+        camera_navigating_atomic_.store(navigating, std::memory_order_release);
+    }
+
+    bool VksplatViewportRenderer::preferPrivateScratchDuringTraining(
+        const std::size_t required_bytes) const noexcept {
+        if (force_shared_scratch_for_testing_) {
+            return false;
+        }
+        if (shared_scratch_group_ && shared_scratch_group_->depth > 0 &&
+            shared_scratch_group_->guard.has_value()) {
+            return false;
+        }
+        if (lfs::core::MemoryPressureCoordinator::instance().pressure_active()) {
+            return false;
+        }
+        if (const auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
+            arena != nullptr && arena->is_under_memory_pressure()) {
+            return false;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        constexpr auto kVramProbeInterval = std::chrono::milliseconds(100);
+        if (!last_private_scratch_vram_valid_ ||
+            now - last_private_scratch_vram_check_ >= kVramProbeInterval) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                last_private_scratch_vram_valid_ = false;
+                return false;
+            }
+            last_private_scratch_free_bytes_ = free_bytes;
+            last_private_scratch_vram_check_ = now;
+            last_private_scratch_vram_valid_ = true;
+        }
+
+        constexpr std::size_t kMinScratchEstimateBytes = std::size_t{256} << 20;
+        constexpr std::size_t kHeadroomMarginBytes = std::size_t{2} << 30;
+        const std::size_t need = std::max({required_bytes, last_viewer_scratch_bytes_, kMinScratchEstimateBytes});
+        if (need > (std::numeric_limits<std::size_t>::max() - kHeadroomMarginBytes) / 2u) {
+            return false;
+        }
+        return last_private_scratch_free_bytes_ >= need * 2u + kHeadroomMarginBytes;
     }
 
     void VksplatViewportRenderer::harvestCompletedGpuTimings() {
@@ -2623,6 +2666,11 @@ namespace lfs::vis {
         cancelArenaHandoff();
         resetPassiveHandoffWait();
         clearPendingSharedScratchTimings();
+        last_render_used_shared_scratch_ = false;
+        last_viewer_scratch_bytes_ = 0;
+        last_private_scratch_vram_valid_ = false;
+        camera_navigating_ = false;
+        camera_navigating_atomic_.store(false, std::memory_order_release);
         pending_group_scratch_bytes_ = 0;
         pending_lod_engine_wait_value_ = 0;
         submitted_lod_engine_wait_value_ = 0;
@@ -4867,6 +4915,12 @@ namespace lfs::vis {
         if (shared_scratch_.bound.load(std::memory_order_acquire)) {
             return false;
         }
+        // Defer boundary shrink while the user is actively orbiting so the next
+        // navigation frame never stalls on synchronous VkDeviceMemory re-import
+        // and vkQueueBindSparse.
+        if (camera_navigating_atomic_.load(std::memory_order_acquire)) {
+            return false;
+        }
 
         // The arena has already waited on the external release semaphore. Keep
         // this independent timeline check as a fail-closed guard for callers
@@ -5848,7 +5902,7 @@ namespace lfs::vis {
             if (required_retired != 0 &&
                 submitted_gfx >= required_retired &&
                 context_->retiredFrameSubmitSerial() < required_retired) {
-                if (!context_->waitForSubmittedFrames()) {
+                if (!context_->waitForRetiredFrameSubmitSerial(required_retired)) {
                     return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                         .code = lfs::ErrorCode::DeadlineExceeded,
                         .domain = lfs::ErrorDomain::Rendering,
@@ -9269,7 +9323,7 @@ namespace lfs::vis {
         // hold the arena frame across the submit so a training iteration cannot
         // reset the offset and overwrite them mid-batch.
         std::optional<RasterizerArenaRenderGuard> overlay_arena_guard;
-        if (synchronize_input_read && shared_scratch_.block) {
+        if (synchronize_input_read && last_render_used_shared_scratch_ && shared_scratch_.block) {
             try {
                 renewArenaHandoff();
                 overlay_arena_guard.emplace(&arena_handoff_token_, camera_navigating_);
@@ -10153,13 +10207,23 @@ namespace lfs::vis {
             synchronize_input_upload && shared_scratch_group_ && shared_scratch_group_->depth > 0;
         auto& active_shared_guard =
             use_group_guard ? shared_scratch_group_->guard : shared_arena_guard;
+        const std::size_t required_shared_scratch =
+            synchronize_input_upload
+                ? estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
+                                             wave_capacity, image_width, image_height)
+                : 0u;
         if (synchronize_input_upload) {
+            last_viewer_scratch_bytes_ = required_shared_scratch;
+        }
+        const bool group_holds_shared_guard =
+            use_group_guard && shared_scratch_group_->guard.has_value();
+        const bool use_shared_scratch =
+            synchronize_input_upload &&
+            (group_holds_shared_guard || !preferPrivateScratchDuringTraining(required_shared_scratch));
+        if (use_shared_scratch) {
             // A busy training arena makes this frame fall back to the cached viewport.
             // Do not resize output images until this render is guaranteed to proceed.
             releasePrivateScratchBuffers();
-            const std::size_t required_shared_scratch =
-                estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
-                                           wave_capacity, image_width, image_height);
             if (!use_group_guard) {
                 pending_group_scratch_bytes_ = 0;
             }
@@ -10819,6 +10883,7 @@ namespace lfs::vis {
         // teardown lets training reuse the scratch this batch still reads.
         last_submitted_render_value_.store(completion_value, std::memory_order_release);
         last_render_used_macro_chain_ = higs_active;
+        last_render_used_shared_scratch_ = shared_scratch_bound;
         resident_depth_wave_armed_ = armed_depth_waves;
         resident_depth_wave_capacity_ = wave_capacity;
         resident_sort_bits_ = depth_wave_sort_bits;
