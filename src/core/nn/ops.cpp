@@ -2133,9 +2133,9 @@ namespace lfs::core::nn::kernels {
     LFS_CUDA_NN_UNAVAILABLE(bool_mask_to_u8, const bool*, const bool*, std::uint8_t*, std::size_t, bool,
                             cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(depth_to_normal, const float*, const float*, float*, int, int, float, float, float,
-                            float, float, cudaStream_t)
+                            float, float, cudaStream_t, int)
     LFS_CUDA_NN_UNAVAILABLE(suppress_depth_edges, const float*, const float*, float*, int, int, float, float,
-                            cudaStream_t)
+                            cudaStream_t, int)
     LFS_CUDA_NN_UNAVAILABLE(convex_upsample_expmap, const float*, const float*, float*, float*, int, int, int,
                             cudaStream_t)
     LFS_CUDA_NN_UNAVAILABLE(round_bfloat16, const float*, float*, size_t, cudaStream_t)
