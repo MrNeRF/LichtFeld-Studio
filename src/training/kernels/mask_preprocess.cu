@@ -206,6 +206,94 @@ namespace lfs::training::kernels {
         }
 
         template <typename MaskT>
+        __device__ __forceinline__ bool is_user_mask_ignored(const MaskT value, const MaskPhotoMode mode) {
+            if (mode == MaskPhotoMode::SegmentAndIgnore) {
+                if constexpr (std::is_same_v<MaskT, uint8_t>)
+                    return value < 128u;
+                else
+                    return !isfinite(value) || value < kMaskSegmentMin;
+            }
+            if constexpr (std::is_same_v<MaskT, uint8_t>)
+                return value == 0u;
+            else
+                return !isfinite(value) || value < 0.5f;
+        }
+
+        template <typename MaskT>
+        __global__ void erode_ignore_halo_h_kernel(
+            const MaskT* __restrict__ mask,
+            float* __restrict__ temp,
+            const int H,
+            const int W,
+            const int radius,
+            const MaskPhotoMode mode) {
+            const int x = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) + static_cast<int>(threadIdx.y);
+            if (x >= W || y >= H)
+                return;
+            const int row = y * W;
+            const int x0 = max(0, x - radius);
+            const int x1 = min(W - 1, x + radius);
+            float keep = 1.0f;
+            for (int sx = x0; sx <= x1; ++sx) {
+                if (is_user_mask_ignored(mask[row + sx], mode)) {
+                    keep = 0.0f;
+                    break;
+                }
+            }
+            temp[row + x] = keep;
+        }
+
+        __global__ void erode_ignore_halo_v_mul_kernel(
+            const float* __restrict__ temp,
+            const float* __restrict__ base_weight,
+            float* __restrict__ out,
+            const int H,
+            const int W,
+            const int radius) {
+            const int x = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+            const int y = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) + static_cast<int>(threadIdx.y);
+            if (x >= W || y >= H)
+                return;
+            const int y0 = max(0, y - radius);
+            const int y1 = min(H - 1, y + radius);
+            float keep = 1.0f;
+            for (int sy = y0; sy <= y1; ++sy) {
+                if (temp[sy * W + x] <= 0.0f) {
+                    keep = 0.0f;
+                    break;
+                }
+            }
+            const int idx = y * W + x;
+            out[idx] = keep > 0.0f ? base_weight[idx] : 0.0f;
+        }
+
+        template <typename MaskT>
+        void launch_erode_ignore_halo(
+            const MaskT* mask,
+            const float* base_weight,
+            float* temp,
+            float* out,
+            const int H,
+            const int W,
+            const int radius,
+            const MaskPhotoMode mode,
+            cudaStream_t stream) {
+            stream = resolve_stream(stream);
+            if (H <= 0 || W <= 0 || radius <= 0)
+                return;
+            const dim3 block(16, 16);
+            const dim3 grid(static_cast<unsigned int>((W + 15) / 16),
+                            static_cast<unsigned int>((H + 15) / 16));
+            erode_ignore_halo_h_kernel<MaskT><<<grid, block, 0, stream>>>(
+                mask, temp, H, W, radius, mode);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.erode_normal_halo_h");
+            erode_ignore_halo_v_mul_kernel<<<grid, block, 0, stream>>>(
+                temp, base_weight, out, H, W, radius);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.erode_normal_halo_v");
+        }
+
+        template <typename MaskT>
         void launch_photo(
             const MaskT* mask,
             const float* roi,
@@ -555,6 +643,32 @@ namespace lfs::training::kernels {
         const MaskPhotoMode mode,
         cudaStream_t stream) {
         launch_photo(mask, roi_weight, out, H, W, mode, stream);
+    }
+
+    void launch_erode_normal_ignore_halo_u8(
+        const uint8_t* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        const int H,
+        const int W,
+        const int radius,
+        const MaskPhotoMode mode,
+        cudaStream_t stream) {
+        launch_erode_ignore_halo(mask, base_weight, temp, out, H, W, radius, mode, stream);
+    }
+
+    void launch_erode_normal_ignore_halo_f32(
+        const float* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        const int H,
+        const int W,
+        const int radius,
+        const MaskPhotoMode mode,
+        cudaStream_t stream) {
+        launch_erode_ignore_halo(mask, base_weight, temp, out, H, W, radius, mode, stream);
     }
 
     void launch_fuse_mask_opacity_penalty_u8(

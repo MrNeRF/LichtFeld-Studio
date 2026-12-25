@@ -3226,7 +3226,7 @@ namespace lfs::training {
             user_masks_photometric ? mask_2d : Tensor{},
             roi_weight,
             mode == param::MaskMode::SegmentAndIgnore,
-            user_masks_photometric && (split || normal_terms_on));
+            split || (user_masks_photometric && normal_terms_on));
 
         const Tensor photo_measure = split && user_masks_photometric && face.retained_scale != 1.f ? face.measure * face.retained_scale : face.measure;
         const bool use_censored_clipping = opt_params.use_exposure_correction;
@@ -3409,8 +3409,35 @@ namespace lfs::training {
                                   opt_params, iteration, loss, grad_corrected, raw_residual, photo_measure);
 
         Tensor normal_weight;
-        if (normal_terms_on && (split || user_masks_photometric))
-            normal_weight = split ? base_photometric_weight * photo_measure : base_photometric_weight;
+        if (normal_terms_on) {
+            if (has_user_mask && mode == param::MaskMode::AlphaConsistent) {
+                const Tensor roi_f32 =
+                    has_roi_weight && roi_weight.dtype() != DataType::Float32
+                        ? roi_weight.to(DataType::Float32)
+                        : roi_weight;
+                const Tensor alpha_mask_weight = losses::fuse_photometric_mask_weight(
+                    mask_preprocess_workspace_, mask_2d, roi_f32, /*segment_and_ignore=*/false,
+                    /*require_float=*/true);
+                normal_weight = split ? alpha_mask_weight * photo_measure : alpha_mask_weight;
+            } else if (split || user_masks_photometric) {
+                normal_weight = split ? base_photometric_weight * photo_measure : base_photometric_weight;
+            } else if (has_roi_weight) {
+                normal_weight = roi_weight.dtype() == DataType::Float32
+                                    ? roi_weight
+                                    : roi_weight.to(DataType::Float32);
+            }
+            if (normal_weight.is_valid() && has_user_mask &&
+                (mode == param::MaskMode::Ignore || mode == param::MaskMode::SegmentAndIgnore)) {
+                const int short_side = static_cast<int>(
+                    std::min(normal_weight.shape()[0], normal_weight.shape()[1]));
+                if (short_side >= 128) {
+                    const int halo_radius = std::clamp(short_side / 100, 4, 10);
+                    normal_weight = losses::erode_normal_ignore_halo(
+                        mask_preprocess_workspace_, normal_weight, mask_2d,
+                        mode == param::MaskMode::SegmentAndIgnore, halo_radius);
+                }
+            }
+        }
 
         return MaskLossResult{
             .loss = loss,
@@ -11301,8 +11328,24 @@ namespace lfs::training {
                             if (roi_camera_rays_.stream() != render_stream)
                                 roi_camera_rays_.set_stream(render_stream);
                             const auto& lens = fast_ctx->forward_ctx.lens;
+                            auto lens_params = native_lens_params(*cam, lens);
+                            if (fast_ctx->full_width > 0 && fast_ctx->full_height > 0 &&
+                                cam->image_width() > 0 && cam->image_height() > 0 &&
+                                (fast_ctx->full_width != cam->image_width() ||
+                                 fast_ctx->full_height != cam->image_height())) {
+                                const float sx = static_cast<float>(fast_ctx->full_width) /
+                                                 static_cast<float>(cam->image_width());
+                                const float sy = static_cast<float>(fast_ctx->full_height) /
+                                                 static_cast<float>(cam->image_height());
+                                lens_params.src_fx *= sx;
+                                lens_params.src_fy *= sy;
+                                lens_params.src_cx *= sx;
+                                lens_params.src_cy *= sy;
+                                lens_params.src_width = fast_ctx->full_width;
+                                lens_params.src_height = fast_ctx->full_height;
+                            }
                             lfs::training::launch_lens_rays(roi_camera_rays_.ptr<float>(), nullptr,
-                                                            native_lens_params(*cam, lens), lens.domain_limit,
+                                                            lens_params, lens.domain_limit,
                                                             fast_ctx->tile_x_offset, fast_ctx->tile_y_offset,
                                                             fast_ctx->width, fast_ctx->height, render_stream);
                             fastgs_lens_rays_ready = true;
@@ -12052,9 +12095,21 @@ namespace lfs::training {
                                 const auto alpha_cpu = output.alpha.cpu().contiguous();
                                 lfs::core::Tensor mask_cpu;
                                 const float* mask_f32 = nullptr;
+                                const bool mask_is_byte =
+                                    mask_tile.is_valid() &&
+                                    (mask_tile.dtype() == lfs::core::DataType::UInt8 ||
+                                     mask_tile.dtype() == lfs::core::DataType::Bool);
+                                const bool mask_is_seg_ignore =
+                                    step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
                                 if (use_mask && mask_tile.is_valid() && mask_tile.numel() == static_cast<size_t>(vw * vh)) {
                                     mask_cpu = mask_tile.to(lfs::core::DataType::Float32).cpu().contiguous();
                                     mask_f32 = mask_cpu.ptr<float>();
+                                }
+                                lfs::core::Tensor roi_cpu;
+                                const float* roi_f32 = nullptr;
+                                if (roi_weight.is_valid() && roi_weight.numel() == static_cast<size_t>(vw * vh)) {
+                                    roi_cpu = roi_weight.to(lfs::core::DataType::Float32).cpu().contiguous();
+                                    roi_f32 = roi_cpu.ptr<float>();
                                 }
                                 const uint8_t* sp = seal_cpu.ptr<uint8_t>();
                                 const float* ap = alpha_cpu.ptr<float>();
@@ -12066,8 +12121,17 @@ namespace lfs::training {
                                         const size_t idx = static_cast<size_t>(y) * vw + x;
                                         if (sp[idx] != 255u || ap[idx] >= 0.25f)
                                             continue;
-                                        if (mask_f32 && mask_f32[idx] < 0.5f)
+                                        if (roi_f32 && roi_f32[idx] <= 0.0f)
                                             continue;
+                                        if (mask_f32) {
+                                            const float mv = mask_f32[idx];
+                                            const bool kept =
+                                                mask_is_seg_ignore
+                                                    ? (mv > (mask_is_byte ? 250.0f : lfs::training::kernels::kMaskKeepMin))
+                                                    : (mask_is_byte ? (mv > 0.0f) : (mv >= 0.5f));
+                                            if (!kept)
+                                                continue;
+                                        }
                                         // Require strictly interior sealed cell (all 4 +/-kPitch neighbors sealed).
                                         if (sp[idx - kPitch] != 255u || sp[idx + kPitch] != 255u ||
                                             sp[idx - static_cast<size_t>(kPitch) * vw] != 255u ||

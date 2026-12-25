@@ -1129,4 +1129,60 @@ TEST(MrnfAutomaticScheduleTest, CoarseCurriculumStageAndDownsampleExactness) {
             EXPECT_NEAR(ptr[2 * 4 + i], 0.0f, 1e-5f);
         }
     }
+
+    // Mask downsampling must be conservative (min-pool): any masked-out pixel in a
+    // coarse footprint excludes that coarse pixel, and SegmentAndIgnore boundaries
+    // between ignore (0) and keep (255) must stay ignore (0) instead of averaging to 128.
+    {
+        // 4x4 -> 2x2 exact 2x UInt8 binary {0,1}:
+        // TL has 1 zero + 3 ones -> 0; TR all ones -> 1; BL all zeros -> 0; BR 1 zero -> 0.
+        std::vector<uint8_t> bin_u8 = {
+            0, 1, 1, 1,
+            1, 1, 1, 1,
+            0, 0, 1, 1,
+            0, 0, 1, 0};
+        const auto in_bin =
+            Tensor::from_blob(bin_u8.data(), TensorShape({4, 4}), Device::CPU, DataType::UInt8).cuda();
+        const auto out_bin = kernels::coarse_downsample_mask(in_bin, 2, 2).cpu();
+        const uint8_t* p = out_bin.ptr<uint8_t>();
+        EXPECT_EQ(p[0], 0u);
+        EXPECT_EQ(p[1], 1u);
+        EXPECT_EQ(p[2], 0u);
+        EXPECT_EQ(p[3], 0u);
+
+        // SegmentAndIgnore UInt8 {0, 128, 255}:
+        // TL mixes 0 & 255 -> 0 (NOT 128!); TR mixes 128 & 255 -> 128; BL all 255 -> 255; BR mixes 0 & 128 -> 0.
+        std::vector<uint8_t> seg_u8 = {
+            0, 255, 128, 255,
+            255, 255, 255, 255,
+            255, 255, 0, 128,
+            255, 255, 128, 128};
+        const auto in_seg =
+            Tensor::from_blob(seg_u8.data(), TensorShape({4, 4}), Device::CPU, DataType::UInt8).cuda();
+        const auto out_seg = kernels::coarse_downsample_mask(in_seg, 2, 2).cpu();
+        const uint8_t* sp = out_seg.ptr<uint8_t>();
+        EXPECT_EQ(sp[0], 0u);
+        EXPECT_EQ(sp[1], 128u);
+        EXPECT_EQ(sp[2], 255u);
+        EXPECT_EQ(sp[3], 0u);
+
+        // 4x4 -> 1x1 exact 4x Float32 with a single 0.0f among 15 ones -> 0.0f.
+        std::vector<float> f32(16, 1.0f);
+        f32[7] = 0.0f;
+        const auto in_f32 = Tensor::from_vector(f32, TensorShape({4, 4}), Device::CUDA);
+        const auto out_f32 = kernels::coarse_downsample_mask(in_f32, 1, 1).cpu();
+        EXPECT_FLOAT_EQ(out_f32.ptr<float>()[0], 0.0f);
+
+        // Non-integer area ratio (5x5 -> 2x2) Bool mask: a single false pixel excludes its overlapping cells.
+        std::vector<bool> b5(25, true);
+        b5[0] = false;
+        const auto in_b = Tensor::from_vector(b5, TensorShape({5, 5}), Device::CUDA);
+        const auto out_b = kernels::coarse_downsample_mask(in_b, 2, 2).cpu();
+        ASSERT_EQ(out_b.dtype(), DataType::Bool);
+        const uint8_t* bp = out_b.ptr<uint8_t>();
+        EXPECT_EQ(bp[0], 0u);
+        EXPECT_EQ(bp[1], 1u);
+        EXPECT_EQ(bp[2], 1u);
+        EXPECT_EQ(bp[3], 1u);
+    }
 }

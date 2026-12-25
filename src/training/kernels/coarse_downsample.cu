@@ -44,14 +44,167 @@ namespace lfs::training::kernels {
             static __device__ __forceinline__ float store(const float mean) { return mean; }
         };
 
-        struct BoolPixels {
+        template <typename T>
+        struct MaskMinPixels {
+            using Type = T;
+            static constexpr auto DTYPE =
+                std::is_same_v<T, float> ? lfs::core::DataType::Float32 : lfs::core::DataType::UInt8;
+
+            static __device__ __forceinline__ T identity() {
+                if constexpr (std::is_same_v<T, float>)
+                    return 1.0f;
+                else
+                    return 255u;
+            }
+            static __device__ __forceinline__ T sanitize(const T v) {
+                if constexpr (std::is_same_v<T, float>)
+                    return isfinite(v) && v > 0.0f ? v : 0.0f;
+                else
+                    return v;
+            }
+            static __device__ __forceinline__ T combine(const T a, const T b) {
+                if constexpr (std::is_same_v<T, float>)
+                    return fminf(a, b);
+                else
+                    return a < b ? a : b;
+            }
+        };
+
+        struct BoolMinPixels {
             using Type = uint8_t;
             static constexpr auto DTYPE = lfs::core::DataType::Bool;
-            static constexpr bool ALL_COUNT = true;
 
-            static __device__ __forceinline__ float value(const uint8_t set) { return set != 0 ? 1.0f : 0.0f; }
-            static __device__ __forceinline__ uint8_t store(const float mean) { return mean >= 0.5f ? 1 : 0; }
+            static __device__ __forceinline__ uint8_t identity() { return 1u; }
+            static __device__ __forceinline__ uint8_t sanitize(const uint8_t v) { return v != 0 ? 1u : 0u; }
+            static __device__ __forceinline__ uint8_t combine(const uint8_t a, const uint8_t b) { return a & b; }
         };
+
+        template <typename Pixels, int FACTOR>
+        __global__ __launch_bounds__(256, 4) void coarse_downsample_mask_exact_min_kernel(
+            const typename Pixels::Type* __restrict__ src,
+            typename Pixels::Type* __restrict__ dst,
+            const int src_h,
+            const int src_w,
+            const int dst_h,
+            const int dst_w) {
+            const int ox = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+            const int oy = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) + static_cast<int>(threadIdx.y);
+            const int plane = static_cast<int>(blockIdx.z);
+            if (ox >= dst_w || oy >= dst_h)
+                return;
+
+            const int src_plane = plane * src_h * src_w;
+            const int dst_plane = plane * dst_h * dst_w;
+            const int y0 = oy * FACTOR;
+            const int x0 = ox * FACTOR;
+
+            auto acc = Pixels::identity();
+            bool has_sample = false;
+#pragma unroll
+            for (int dy = 0; dy < FACTOR; ++dy) {
+                const int row = src_plane + (y0 + dy) * src_w + x0;
+#pragma unroll
+                for (int dx = 0; dx < FACTOR; ++dx) {
+                    const auto v = Pixels::sanitize(src[row + dx]);
+                    acc = has_sample ? Pixels::combine(acc, v) : v;
+                    has_sample = true;
+                }
+            }
+            dst[dst_plane + oy * dst_w + ox] = has_sample ? acc : static_cast<typename Pixels::Type>(0);
+        }
+
+        template <typename Pixels>
+        __global__ __launch_bounds__(256, 4) void coarse_downsample_mask_area_min_kernel(
+            const typename Pixels::Type* __restrict__ src,
+            typename Pixels::Type* __restrict__ dst,
+            const int src_h,
+            const int src_w,
+            const int dst_h,
+            const int dst_w,
+            const float scale_y,
+            const float scale_x) {
+            const int ox = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+            const int oy = static_cast<int>(blockIdx.y) * static_cast<int>(blockDim.y) + static_cast<int>(threadIdx.y);
+            const int plane = static_cast<int>(blockIdx.z);
+            if (ox >= dst_w || oy >= dst_h)
+                return;
+
+            const float fy0 = static_cast<float>(oy) * scale_y;
+            const float fy1 = static_cast<float>(oy + 1) * scale_y;
+            const float fx0 = static_cast<float>(ox) * scale_x;
+            const float fx1 = static_cast<float>(ox + 1) * scale_x;
+
+            const int iy0 = max(0, static_cast<int>(floorf(fy0)));
+            const int iy1 = min(src_h, static_cast<int>(ceilf(fy1)));
+            const int ix0 = max(0, static_cast<int>(floorf(fx0)));
+            const int ix1 = min(src_w, static_cast<int>(ceilf(fx1)));
+
+            const int src_plane = plane * src_h * src_w;
+            const int dst_plane = plane * dst_h * dst_w;
+
+            auto acc = Pixels::identity();
+            bool has_sample = false;
+            for (int iy = iy0; iy < iy1; ++iy) {
+                const float wy = fminf(fy1, static_cast<float>(iy + 1)) - fmaxf(fy0, static_cast<float>(iy));
+                if (wy <= 0.0f)
+                    continue;
+                const int row = src_plane + iy * src_w;
+                for (int ix = ix0; ix < ix1; ++ix) {
+                    const float wx = fminf(fx1, static_cast<float>(ix + 1)) - fmaxf(fx0, static_cast<float>(ix));
+                    if (wx <= 0.0f)
+                        continue;
+                    const auto v = Pixels::sanitize(src[row + ix]);
+                    acc = has_sample ? Pixels::combine(acc, v) : v;
+                    has_sample = true;
+                }
+            }
+            dst[dst_plane + oy * dst_w + ox] = has_sample ? acc : static_cast<typename Pixels::Type>(0);
+        }
+
+        template <typename Pixels>
+        lfs::core::Tensor downsample_mask_min(
+            const lfs::core::Tensor& src, const int dst_h, const int dst_w, const cudaStream_t stream) {
+            using T = typename Pixels::Type;
+            LFS_ASSERT_MSG(src.device() == lfs::core::Device::CUDA && src.dtype() == Pixels::DTYPE &&
+                               dst_h > 0 && dst_w > 0,
+                           "coarse mask downsampling got an unsupported tensor or size");
+            auto dims = src.shape().dims();
+            const int src_h = static_cast<int>(dims[dims.size() - 2]);
+            const int src_w = static_cast<int>(dims[dims.size() - 1]);
+            dims[dims.size() - 2] = static_cast<size_t>(dst_h);
+            dims[dims.size() - 1] = static_cast<size_t>(dst_w);
+
+            const auto contig = src.is_contiguous() ? src : src.contiguous();
+            contig.sync_to_stream(stream);
+            auto out = lfs::core::Tensor::empty(lfs::core::TensorShape(dims), lfs::core::Device::CUDA, Pixels::DTYPE);
+            out.set_stream(stream);
+            const T* const from = contig.template ptr<T>();
+            T* const to = out.template ptr<T>();
+
+            const dim3 block(16, 16, 1);
+            const dim3 grid(
+                static_cast<unsigned int>((dst_w + 15) / 16),
+                static_cast<unsigned int>((dst_h + 15) / 16),
+                static_cast<unsigned int>(out.numel() / (static_cast<size_t>(dst_h) * static_cast<size_t>(dst_w))));
+            if (src_h == dst_h * 2 && src_w == dst_w * 2) {
+                coarse_downsample_mask_exact_min_kernel<Pixels, 2><<<grid, block, 0, stream>>>(
+                    from, to, src_h, src_w, dst_h, dst_w);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.coarse.downsample_mask_exact_2x");
+                return out;
+            }
+            if (src_h == dst_h * 4 && src_w == dst_w * 4) {
+                coarse_downsample_mask_exact_min_kernel<Pixels, 4><<<grid, block, 0, stream>>>(
+                    from, to, src_h, src_w, dst_h, dst_w);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.coarse.downsample_mask_exact_4x");
+                return out;
+            }
+            coarse_downsample_mask_area_min_kernel<Pixels><<<grid, block, 0, stream>>>(
+                from, to, src_h, src_w, dst_h, dst_w,
+                static_cast<float>(src_h) / static_cast<float>(dst_h),
+                static_cast<float>(src_w) / static_cast<float>(dst_w));
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.coarse.downsample_mask_area");
+            return out;
+        }
 
         template <typename Pixels, int FACTOR>
         __global__ __launch_bounds__(256, 4) void coarse_downsample_exact_box_kernel(
@@ -222,9 +375,14 @@ namespace lfs::training::kernels {
 
     lfs::core::Tensor coarse_downsample_mask(
         const lfs::core::Tensor& src, const int dst_h, const int dst_w, const cudaStream_t stream) {
-        if (src.dtype() != lfs::core::DataType::Bool || has_size(src, dst_h, dst_w))
-            return coarse_downsample_image(src, dst_h, dst_w, stream);
-        return downsample<BoolPixels>(src, dst_h, dst_w, lfs::resolve_stream(stream));
+        if (has_size(src, dst_h, dst_w))
+            return src;
+        const cudaStream_t s = lfs::resolve_stream(stream);
+        if (src.dtype() == lfs::core::DataType::Bool)
+            return downsample_mask_min<BoolMinPixels>(src, dst_h, dst_w, s);
+        if (src.dtype() == lfs::core::DataType::UInt8)
+            return downsample_mask_min<MaskMinPixels<uint8_t>>(src, dst_h, dst_w, s);
+        return downsample_mask_min<MaskMinPixels<float>>(src, dst_h, dst_w, s);
     }
 
     lfs::core::Tensor coarse_downsample_depth(

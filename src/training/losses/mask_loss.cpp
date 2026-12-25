@@ -59,6 +59,9 @@ namespace lfs::training::losses {
         const bool segment_and_ignore,
         const bool require_float) {
         if (!user_mask.is_valid() || user_mask.numel() == 0) {
+            if (require_float && roi_weight.is_valid() && roi_weight.dtype() != lfs::core::DataType::Float32) {
+                return roi_weight.to(lfs::core::DataType::Float32);
+            }
             return roi_weight;
         }
 
@@ -115,6 +118,67 @@ namespace lfs::training::losses {
                 mode);
         }
         return ws.photometric_weight;
+    }
+
+    lfs::core::Tensor erode_normal_ignore_halo(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& base_normal_weight,
+        const lfs::core::Tensor& user_mask,
+        const bool segment_and_ignore,
+        const int radius) {
+        if (radius <= 0 || !base_normal_weight.is_valid() || base_normal_weight.numel() == 0 ||
+            !user_mask.is_valid() || user_mask.numel() == 0) {
+            return base_normal_weight;
+        }
+        LFS_ASSERT_MSG(base_normal_weight.device() == lfs::core::Device::CUDA &&
+                           base_normal_weight.dtype() == lfs::core::DataType::Float32 &&
+                           base_normal_weight.ndim() == 2,
+                       "base_normal_weight must be CUDA 2D Float32");
+        LFS_ASSERT_MSG(user_mask.device() == lfs::core::Device::CUDA &&
+                           user_mask.ndim() == 2 &&
+                           user_mask.shape() == base_normal_weight.shape(),
+                       "user_mask must match base_normal_weight shape on CUDA");
+
+        const auto [H, W] = hw2(base_normal_weight);
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        ensure_plane(ws.normal_erode_temp, H, W);
+        ensure_plane(ws.normal_weight, H, W);
+
+        const auto base_contig = base_normal_weight.is_contiguous() ? base_normal_weight : base_normal_weight.contiguous();
+        const auto mask_contig = user_mask.is_contiguous() ? user_mask : user_mask.contiguous();
+        base_contig.sync_to_stream(stream);
+        mask_contig.sync_to_stream(stream);
+
+        const auto mode = segment_and_ignore
+                              ? lfs::training::kernels::MaskPhotoMode::SegmentAndIgnore
+                              : lfs::training::kernels::MaskPhotoMode::BinaryGt0;
+        if (mask_contig.dtype() == lfs::core::DataType::Float32) {
+            lfs::training::kernels::launch_erode_normal_ignore_halo_f32(
+                mask_contig.ptr<float>(),
+                base_contig.ptr<float>(),
+                ws.normal_erode_temp.ptr<float>(),
+                ws.normal_weight.ptr<float>(),
+                static_cast<int>(H),
+                static_cast<int>(W),
+                radius,
+                mode,
+                stream);
+        } else {
+            LFS_ASSERT_MSG(mask_contig.dtype() == lfs::core::DataType::UInt8 ||
+                               mask_contig.dtype() == lfs::core::DataType::Bool,
+                           "user_mask dtype must be Float32, UInt8, or Bool");
+            lfs::training::kernels::launch_erode_normal_ignore_halo_u8(
+                mask_contig.ptr<uint8_t>(),
+                base_contig.ptr<float>(),
+                ws.normal_erode_temp.ptr<float>(),
+                ws.normal_weight.ptr<float>(),
+                static_cast<int>(H),
+                static_cast<int>(W),
+                radius,
+                mode,
+                stream);
+        }
+        return ws.normal_weight;
     }
 
     MaskOpacityPenalty fuse_mask_opacity_penalty(

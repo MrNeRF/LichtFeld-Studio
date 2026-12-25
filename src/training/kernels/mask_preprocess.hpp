@@ -120,6 +120,31 @@ namespace lfs::training::kernels {
         MaskPhotoMode mode,
         cudaStream_t stream = nullptr);
 
+    /// Morphologically erode the ignore band of `mask` by `radius` pixels (separable
+    /// 1D min filter, clamping to image borders so edges are not eroded) and gate
+    /// `base_weight` into `out` [H,W] Float32. `temp` must hold H*W floats.
+    void launch_erode_normal_ignore_halo_u8(
+        const uint8_t* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        int H,
+        int W,
+        int radius,
+        MaskPhotoMode mode,
+        cudaStream_t stream = nullptr);
+
+    void launch_erode_normal_ignore_halo_f32(
+        const float* mask,
+        const float* base_weight,
+        float* temp,
+        float* out,
+        int H,
+        int W,
+        int radius,
+        MaskPhotoMode mode,
+        cudaStream_t stream = nullptr);
+
     /// Zero `values` [H,W] wherever the mask gives no photometric weight, with the
     /// same per-mode reading as launch_fuse_photometric_mask_weight_*.
     void launch_zero_where_photometric_weight_is_zero_u8(

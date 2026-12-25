@@ -15,6 +15,8 @@ namespace lfs::training::losses {
     struct MaskPreprocessWorkspace {
         lfs::core::Tensor photometric_weight;   // [H,W] Float32
         lfs::core::Tensor censored_weight;      // [H,W] Float32
+        lfs::core::Tensor normal_erode_temp;    // [H,W] Float32
+        lfs::core::Tensor normal_weight;        // [H,W] Float32
         lfs::core::Tensor grad_alpha;           // [H,W] Float32
         lfs::core::Tensor loss_scalar;          // [1] Float32
         lfs::core::Tensor censored_loss_scalar; // [1] Float32
@@ -43,6 +45,16 @@ namespace lfs::training::losses {
         const lfs::core::Tensor& roi_weight,
         bool segment_and_ignore,
         bool require_float = false);
+
+    /// Erode the ignore band of `user_mask` by `radius` pixels (without eroding image
+    /// borders or ROI validity) and gate `base_normal_weight` into `ws.normal_weight`.
+    /// Prevents patch-based normal priors from bleeding across masked-out occluder edges.
+    [[nodiscard]] lfs::core::Tensor erode_normal_ignore_halo(
+        MaskPreprocessWorkspace& ws,
+        const lfs::core::Tensor& base_normal_weight,
+        const lfs::core::Tensor& user_mask,
+        bool segment_and_ignore,
+        int radius);
 
     /// Fuse Segment / SegmentAndIgnore opacity-penalty band + pow + mean/grad.
     [[nodiscard]] MaskOpacityPenalty fuse_mask_opacity_penalty(

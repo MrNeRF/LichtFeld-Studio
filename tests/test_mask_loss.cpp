@@ -1214,3 +1214,83 @@ TEST_F(MaskLossTest, ForwardOnlyMaskedValueMatchesTheTrainingForward) {
                                                        0.2f, empty);
     EXPECT_LT(empty.mask_sum.cpu().item<float>(), 1.0f);
 }
+
+TEST_P(TrainerMaskSupervisionTest, NormalPixelWeightPropagatesRoiMasksAlphaConsistentAndErodesIgnoreHalo) {
+    // Enable normal/depth terms cleanly through opt_params.
+    params.use_depth_loss = true;
+    params.depth_loss_weight = 0.1f;
+
+    // 1) MaskMode::None with a UInt8 ROI (e.g., native fisheye lens validity) must propagate
+    //    into normal_pixel_weight as Float32 rather than dropping to empty/nullptr.
+    {
+        params.mask_mode = param::MaskMode::None;
+        std::vector<uint8_t> roi_bytes(32 * 32, 1u);
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 6; ++x)
+                roi_bytes[y * 32 + x] = 0u;
+        const auto roi_u8 =
+            Tensor::from_blob(roi_bytes.data(), TensorShape({32, 32}), Device::CPU, DataType::UInt8).cuda();
+        const auto res = lfs::training::TrainerMaskSupervisionTestAccess::loss(
+            *trainer, image, target, Tensor{}, params, raw, {}, {}, roi_u8);
+        ASSERT_TRUE(res) << res.error();
+        ASSERT_TRUE(res->normal_pixel_weight.is_valid());
+        EXPECT_EQ(res->normal_pixel_weight.dtype(), DataType::Float32);
+        const auto nw = res->normal_pixel_weight.cpu().to_vector();
+        EXPECT_FLOAT_EQ(nw[16 * 32 + 2], 0.0f);
+        EXPECT_FLOAT_EQ(nw[16 * 32 + 16], 1.0f);
+    }
+
+    // 2) MaskMode::AlphaConsistent must still mask normal_pixel_weight where alpha target is 0.
+    {
+        params.mask_mode = param::MaskMode::AlphaConsistent;
+        std::vector<uint8_t> mask_bytes(32 * 32, 1u);
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 32; ++x)
+                mask_bytes[y * 32 + x] = 0u;
+        const auto mask_u8 =
+            Tensor::from_blob(mask_bytes.data(), TensorShape({32, 32}), Device::CPU, DataType::UInt8).cuda();
+        const auto alpha = Tensor::full({32, 32}, 0.5f, Device::CUDA);
+        const auto res = lfs::training::TrainerMaskSupervisionTestAccess::loss(
+            *trainer, image, target, mask_u8, params, raw, {}, alpha);
+        ASSERT_TRUE(res) << res.error();
+        ASSERT_TRUE(res->normal_pixel_weight.is_valid());
+        EXPECT_EQ(res->normal_pixel_weight.dtype(), DataType::Float32);
+        const auto nw = res->normal_pixel_weight.cpu().to_vector();
+        EXPECT_FLOAT_EQ(nw[4 * 32 + 16], 0.0f);
+        EXPECT_FLOAT_EQ(nw[24 * 32 + 16], 1.0f);
+    }
+
+    // 3) MaskMode::Ignore on >= 128px frames erodes the ignore boundary in normal_pixel_weight
+    //    (guarding against patch-based normal prior bleed) without eroding image borders or
+    //    photometric_pixel_weight.
+    {
+        constexpr int H = 160, W = 160;
+        params.mask_mode = param::MaskMode::Ignore;
+        const auto big_img = Tensor::full({3, H, W}, 0.4f, Device::CUDA);
+        const auto big_tgt = Tensor::full({3, H, W}, 0.7f, Device::CUDA);
+        const auto big_raw = raw.is_valid() ? big_img.clone() : Tensor{};
+        std::vector<uint8_t> mask_bytes(H * W, 1u);
+        for (int y = 70; y < 90; ++y)
+            for (int x = 70; x < 90; ++x)
+                mask_bytes[y * W + x] = 0u;
+        const auto mask_u8 =
+            Tensor::from_blob(mask_bytes.data(), TensorShape({H, W}), Device::CPU, DataType::UInt8).cuda();
+        const auto res = lfs::training::TrainerMaskSupervisionTestAccess::loss(
+            *trainer, big_img, big_tgt, mask_u8, params, big_raw);
+        ASSERT_TRUE(res) << res.error();
+        ASSERT_TRUE(res->normal_pixel_weight.is_valid());
+        ASSERT_TRUE(res->photometric_pixel_weight.is_valid());
+        const auto nw = res->normal_pixel_weight.cpu().to_vector();
+        const auto pw = res->photometric_pixel_weight.to(DataType::Float32).cpu().to_vector();
+        // Inside masked square -> both 0.
+        EXPECT_FLOAT_EQ(nw[80 * W + 80], 0.0f);
+        EXPECT_FLOAT_EQ(pw[80 * W + 80], 0.0f);
+        // 2 px outside masked square -> normal weight eroded to 0, photometric weight still 1.
+        EXPECT_FLOAT_EQ(nw[80 * W + 68], 0.0f);
+        EXPECT_FLOAT_EQ(pw[80 * W + 68], 1.0f);
+        // Image borders and interior well away from the masked square remain 1.
+        EXPECT_FLOAT_EQ(nw[0], 1.0f);
+        EXPECT_FLOAT_EQ(nw[(H - 1) * W + (W - 1)], 1.0f);
+        EXPECT_FLOAT_EQ(nw[20 * W + 20], 1.0f);
+    }
+}
