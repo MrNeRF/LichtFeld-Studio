@@ -151,6 +151,13 @@ namespace lfs::core::image_codecs {
             }
         }
 
+        void remove_partial_regular_file(const std::filesystem::path& path) {
+            std::error_code ec;
+            if (lfs::core::native_fs::is_regular_file(path, ec) && !ec) {
+                lfs::core::native_fs::remove(path, ec);
+            }
+        }
+
         std::FILE* open_binary_file(const std::filesystem::path& path) {
             return open_file(path, "rb");
         }
@@ -1950,8 +1957,7 @@ namespace lfs::core::image_codecs {
                  write_png_chunk(file, "IEND", nullptr, 0);
             const bool closed = std::fclose(file) == 0;
             if (!ok || !closed) {
-                std::error_code ec;
-                lfs::core::native_fs::remove(path, ec);
+                remove_partial_regular_file(path);
                 error = "Could not write PNG output " + path_to_utf8(path);
             }
             return ok && closed;
@@ -2015,8 +2021,7 @@ namespace lfs::core::image_codecs {
         if (setjmp(png_jmpbuf(png))) {
             std::fclose(file);
             png_destroy_write_struct(&png, &info);
-            std::error_code ec;
-            lfs::core::native_fs::remove(path, ec);
+            remove_partial_regular_file(path);
             error = "PNG encode failed";
             return false;
         }
@@ -2049,8 +2054,7 @@ namespace lfs::core::image_codecs {
         png_destroy_write_struct(&png, &info);
         const bool closed = std::fclose(file) == 0;
         if (!encoded || !closed) {
-            std::error_code ec;
-            lfs::core::native_fs::remove(path, ec);
+            remove_partial_regular_file(path);
         }
         if (!encoded)
             error = "PNG encode failed";
