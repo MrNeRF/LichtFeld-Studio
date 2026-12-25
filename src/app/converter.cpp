@@ -786,12 +786,9 @@ namespace lfs::app {
         HeadlessRunCoordinator run;
         try {
             options.settings.validate();
-            const auto binary = std::filesystem::path(options.output_path).replace_extension(".bin");
             std::filesystem::path existing;
             const bool schematic = lfs::core::has_extension(options.output_path, ".schem");
-            std::vector<std::filesystem::path> targets{options.output_path};
-            if (!schematic)
-                targets.push_back(binary);
+            const auto targets = schematic ? std::vector{options.output_path} : io::collisionOutputFiles(options.output_path);
             for (const auto& target : targets) {
                 std::error_code ec;
                 if (target == options.input_path || core::native_fs::equivalent(target, options.input_path, ec))
@@ -803,9 +800,9 @@ namespace lfs::app {
                 }
             }
             if (!options.overwrite && !existing.empty()) {
-                if (!schematic)
-                    std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
-                                 core::path_to_utf8(binary));
+                if (targets.size() > 1)
+                    std::println("Both {} and {} will be replaced.", core::path_to_utf8(targets[0]),
+                                 core::path_to_utf8(targets[1]));
                 if (ask_overwrite(existing, std::cin, std::cout) == OverwriteChoice::NO)
                     return 0;
             }
@@ -820,7 +817,9 @@ namespace lfs::app {
                 return 0;
             }
             auto source = io::loadCollisionSource(options.input_path, stop, io::scale_export_progress(progress, 0, .2f));
-            auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, io::checkCollisionExportMixedBlocks);
+            // The 24-bit block limit belongs to the voxel pair; a mesh has no such index.
+            const auto mixed_blocks = targets.size() > 1 ? std::function<void(uint64_t)>(io::checkCollisionExportMixedBlocks) : nullptr;
+            auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, mixed_blocks);
             source = {};
             io::exportCollision(volume, options.output_path, glm::mat4(1), stop, io::scale_export_progress(progress, .8f, 1));
             bar.complete();

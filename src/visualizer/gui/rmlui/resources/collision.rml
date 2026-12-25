@@ -28,7 +28,15 @@
       <div data-if="!collision_exportable" class="text-muted">@tr:collision.select_export</div>
       <div data-if="collision_exportable">
         <div>{{collision_target}}</div>
-        <div class="text-muted">SuperSplat (.voxel.json + .voxel.bin)</div>
+        <div class="setting-row setting-row--aligned">
+          <span class="setting-row__label-col">@tr:export_dialog.format</span>
+          <div class="setting-row__control-col setting-row__control-col--fill">
+            <select id="collision-export-format" data-value="collision_export_format" data-attrif-disabled="collision_active">
+              <option value="voxel">SuperSplat (.voxel.json + .voxel.bin)</option>
+              <option value="obj">Wavefront OBJ (.obj)</option>
+            </select>
+          </div>
+        </div>
       </div>
     </div>
     <div data-if="collision_active">

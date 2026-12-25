@@ -13,6 +13,7 @@ from .types import Panel
 __lfs_panel_classes__ = ["CollisionPanel"]
 __lfs_panel_ids__ = ["lfs.collision"]
 
+EXPORT_SUFFIXES = {"voxel": ".voxel.json", "obj": ".obj"}
 WALK_FIELDS = ("height", "radius", "step", "speed")
 SPECS = {
     "size": ScrubFieldSpec(.000001, 10, .001, "%.6g"),
@@ -31,6 +32,7 @@ class CollisionPanel(Panel):
         self.export_target = None
         self.handle = None
         self.values = dict(size=.05, opacity=.1, area=0., automatic=False, cleanup=True, error="")
+        self.export_format = "voxel"
         self.path = "collision.voxel.json"
         self.state = {}
         self.scrubs = ScrubFieldController(
@@ -92,6 +94,7 @@ class CollisionPanel(Panel):
         model.bind_func("panel_label", lambda: lf.ui.tr(
             "export.export" if self.export_target is not None else "collision.title"))
         model.bind_func("export_mode", lambda: self.export_target is not None)
+        model.bind("collision_export_format", lambda: self.export_format, self.set_export_format)
         for key in ("automatic", "cleanup"):
             model.bind(f"collision_{key}", lambda k=key: self.values[k],
                        lambda value, k=key: self.set_value(k, value))
@@ -116,6 +119,15 @@ class CollisionPanel(Panel):
             return f"{size:.6g}"
         return lf.ui.tr("projects.gallery.review.estimate_pending")
 
+    def set_export_format(self, value):
+        value = str(value)
+        if value not in EXPORT_SUFFIXES or value == self.export_format:
+            return
+        old, new = EXPORT_SUFFIXES[self.export_format], EXPORT_SUFFIXES[value]
+        self.export_format = value
+        self.path = (self.path[:-len(old)] if self.path.lower().endswith(old) else str(Path(self.path).with_suffix(""))) + new
+        invalidate_panel(self.handle, "*")
+
     def run(self, action):
         try:
             self.values["error"] = ""
@@ -128,12 +140,26 @@ class CollisionPanel(Panel):
         uuid, _ = self.export_target or ("", "")
         if not uuid or self.state.get("active"):
             return
-        destination, confirmed = lf.ui.save_json_file_dialog_with_confirmation(self.path)
+        # Latched like the target: the panel stays live while the picker is open.
+        export_format = self.export_format
+        mesh = export_format == "obj"
+        pick = lf.ui.save_obj_file_dialog_with_confirmation if mesh else lf.ui.save_json_file_dialog_with_confirmation
+        destination, confirmed = pick(self.path)
         if not destination:
             return
         path = Path(destination)
-        self.path = destination
+        if export_format == self.export_format:
+            self.path = destination
         action = lambda: self.run(lambda: lf.export_collision(uuid, str(path)))
+        if mesh:
+            # Native approval does not cover a suffix appended after the picker closed.
+            if confirmed or not path.exists():
+                action()
+                return
+            label = lf.ui.tr("export.overwrite")
+            lf.ui.confirm_dialog(label, str(path), [lf.ui.tr("common.cancel"), label],
+                                 lambda button: action() if button == label else None)
+            return
         # Native approval covers the pair; a BIN-only or post-suffix collision still needs approval.
         if not confirmed and (path.exists() or path.with_suffix(".bin").exists()):
             label = lf.ui.tr("export.export")

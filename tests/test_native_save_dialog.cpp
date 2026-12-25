@@ -89,6 +89,20 @@ TEST(NativeSaveDialogTest, JsonApprovalDoesNotCoverAnAppendedSuffix) {
     std::filesystem::remove(path);
 }
 
+TEST(NativeSaveDialogTest, ObjApprovalDoesNotCoverAnAppendedSuffix) {
+    const auto path = std::filesystem::temp_directory_path() / "lfs-collision-dialog-test.obj";
+    std::ofstream(path).put('x');
+    for (int choice = 0; choice < 3; ++choice) {
+        selected_path = (choice == 1 ? path.parent_path() / path.stem() : path).string();
+        dialog_result = choice == 2 ? NFD_CANCEL : NFD_OKAY;
+        const auto [selected, confirmed] = lfs::vis::gui::SaveObjFileDialogWithConfirmation("collision.obj");
+        EXPECT_EQ(selected, choice == 2 ? std::filesystem::path{} : path);
+        EXPECT_EQ(confirmed, choice == 0);
+    }
+    dialog_result = NFD_OKAY;
+    std::filesystem::remove(path);
+}
+
 TEST(NativeSaveDialogTest, ShaderSaveUsesSlangSuffixAndPreservesTheChosenName) {
     selected_path = "/tmp/generated-shader";
     EXPECT_EQ(lfs::vis::gui::SavePythonFileDialog("generated-shader", {}, lfs::vis::editor::DocumentKind::Shader),

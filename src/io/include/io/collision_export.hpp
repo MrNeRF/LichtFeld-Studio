@@ -4,6 +4,7 @@
 #include "core/collision.hpp"
 #include "io/export_progress.hpp"
 #include <filesystem>
+#include <vector>
 namespace lfs::io {
     // Mixed blocks cannot collapse. An octree with M leaves needs at least
     // ceil((M-1)/7) internal nodes; solid records are intentionally not counted.
@@ -11,7 +12,11 @@ namespace lfs::io {
 
     LFS_IO_API core::CollisionSource loadCollisionSource(const std::filesystem::path&,
                                                          std::stop_token = {}, ExportProgressCallback = {});
-    // Callers approve replacement of BOTH files before calling. Publication rolls
+    // Files that exportCollision writes for a path: the .obj mesh alone, or the voxel pair.
+    LFS_IO_API std::vector<std::filesystem::path> collisionOutputFiles(const std::filesystem::path&);
+    // Writes a SuperSplat pair (.voxel.json + .voxel.bin) or, for an .obj path, the merged
+    // exposed faces of the occupied cells, enclosed cavities included, as a quad mesh in data-world axes.
+    // Callers approve replacement of ALL output files before calling. Pair publication rolls
     // back ordinary failures, but is not crash-atomic or atomic for concurrent readers.
     LFS_IO_API void exportCollision(const core::CollisionVolume&, const std::filesystem::path&,
                                     const glm::mat4& transform = glm::mat4(1),

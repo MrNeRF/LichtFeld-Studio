@@ -2087,6 +2087,9 @@ def save_json_file_dialog(default_name: str = 'config.json') -> str:
 def save_json_file_dialog_with_confirmation(default_name: str = 'config.json') -> tuple[str, bool]:
     """Return (JSON path, overwrite_confirmed); empty path on cancellation."""
 
+def save_obj_file_dialog_with_confirmation(default_name: str = 'collision.obj') -> tuple[str, bool]:
+    """Return (OBJ path, overwrite_confirmed); empty path on cancellation."""
+
 def save_png_file_dialog(default_name: str = 'export.png') -> str:
     """
     Open a save file dialog for PNG images. Returns empty string if cancelled.

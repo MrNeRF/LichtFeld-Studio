@@ -48,6 +48,17 @@ def test_generate_save_and_decode_voxels(lf, numpy, gpu_available, tmp_path):
     lf.io.save_voxels(volume, path, overwrite=True)
     assert (path.read_bytes(), binary.read_bytes()) == original
 
+    mesh = tmp_path / "small.obj"
+    mesh.with_suffix(".bin").write_bytes(b"unrelated")
+    lf.io.save_voxels(volume, mesh)
+    lines = mesh.read_text().splitlines()
+    assert any(line.startswith("v ") for line in lines) and any(line.startswith("f ") for line in lines)
+    assert sum(line.startswith("vn ") for line in lines) == 6
+    with pytest.raises(lf.Error, match="overwrite"):
+        lf.io.save_voxels(volume, mesh)
+    lf.io.save_voxels(volume, mesh, overwrite=True)
+    assert mesh.with_suffix(".bin").read_bytes() == b"unrelated"
+
 
 @pytest.mark.parametrize("kind,key", [
     ("missing", "collision.source_load_failed"),

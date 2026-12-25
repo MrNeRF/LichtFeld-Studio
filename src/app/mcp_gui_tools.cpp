@@ -2962,7 +2962,7 @@ namespace lfs::app {
             });
         registry.register_tool(
             McpTool{.name = "scene.export_collision",
-                    .description = "Export a collision node UUID to a voxel JSON/binary pair; caller approves replacing both files",
+                    .description = "Export a collision node UUID to a .voxel.json/.voxel.bin pair or an .obj mesh, chosen by the path suffix; caller approves replacing existing files",
                     .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"path", {{"type", "string"}}}}, .required = {"uuid", "path"}},
                     .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
             [viewer, viewer_impl](const json& args) -> json {

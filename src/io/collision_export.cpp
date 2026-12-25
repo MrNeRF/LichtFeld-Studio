@@ -2,13 +2,18 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "io/collision_export.hpp"
 #include "core/collision.hpp"
+#include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "io/atomic_output.hpp"
 #include "io/loader.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
+#include <format>
 #include <fstream>
+#include <iterator>
+#include <new>
 #include <nlohmann/json.hpp>
 namespace lfs::io {
     namespace {
@@ -75,7 +80,192 @@ namespace lfs::io {
                                   Error{ErrorCode::WRITE_FAILURE, std::format("Cannot write voxel output: {}", std::strerror(errno ? errno : EIO)), path},
                                   core::path_to_utf8(path));
         }
+        // Occupied cells of the 4x4x4 block starting at p, clipped to the logical grid.
+        uint64_t blockCells(const core::CollisionVolume& v, I3 p) {
+            if (glm::any(glm::lessThan(p, I3(0))) || glm::any(glm::greaterThanEqual(p, v.dimensions)))
+                return 0;
+            uint32_t value = v.words[0];
+            for (int size = v.edge / 2; value > 1 && !(value & core::CollisionVolume::brick_tag); size /= 2)
+                value = v.words[value - 2 + bool(p.x & size) + 2 * bool(p.y & size) + 4 * bool(p.z & size)];
+            if (value > 1) {
+                const auto base = value & ~core::CollisionVolume::brick_tag;
+                return v.words[base] | (uint64_t(v.words[base + 1]) << 32);
+            }
+            if (!value || glm::all(glm::lessThanEqual(p + 4, v.dimensions)))
+                return value ? UINT64_MAX : 0;
+            uint64_t cells = 0;
+            for (int b = 0; b < 64; ++b)
+                if (glm::all(glm::lessThan(p + I3(b & 3, (b >> 2) & 3, b >> 4), v.dimensions)))
+                    cells |= uint64_t(1) << b;
+            return cells;
+        }
+        // Grid corners are linear indices: dimensions reach 2^21, so three packed corner
+        // coordinates would need 66 bits.
+        struct SurfaceQuads {
+            uint64_t row, layer;
+            std::vector<std::array<uint64_t, 4>> quads;
+            explicit SurfaceQuads(I3 dimensions) : row(uint64_t(dimensions.x) + 1), layer(row * (uint64_t(dimensions.y) + 1)) {}
+            uint64_t corner(I3 p) const { return p.x + row * p.y + layer * p.z; }
+            I3 position(uint64_t i) const { return {int(i % row), int(i % layer / row), int(i / layer)}; }
+        };
+        // Faces between an occupied cell and an empty one on side +1 or -1 of an axis, as sorted
+        // (slice, row, column) keys. Row and column follow the axis cyclically.
+        std::vector<uint64_t> exposedFaces(const core::CollisionVolume& v, int axis, int side, const std::stop_token& stop) {
+            constexpr std::array<uint64_t, 3> first_layer{0x1111111111111111u, 0x000f000f000f000fu, 0xffffu};
+            const int column = (axis + 1) % 3, row = (axis + 2) % 3, stride = 1 << (2 * axis);
+            const auto first = first_layer[axis], last = first << (3 * stride);
+            std::vector<uint64_t> faces;
+            auto visit = [&](auto&& self, uint32_t index, I3 lo, int size) -> void {
+                const auto value = v.words[index];
+                const auto hi = glm::min(lo + size, v.dimensions);
+                if (!value || glm::any(glm::greaterThanEqual(lo, hi)))
+                    return;
+                core::reportProgress(stop, {}, 0, "");
+                if (value > 1 && !(value & core::CollisionVolume::brick_tag)) {
+                    for (int c = 0; c < 8; ++c)
+                        self(self, value - 2 + c, lo + I3(c & 1, (c >> 1) & 1, c >> 2) * (size / 2), size / 2);
+                    return;
+                }
+                // A solid node can only be exposed in its outermost blocks.
+                I3 p = lo, step(0);
+                p[axis] = side > 0 ? (hi[axis] - 1) / 4 * 4 : lo[axis];
+                step[axis] = 4 * side;
+                for (p[row] = lo[row]; p[row] < hi[row]; p[row] += 4)
+                    for (p[column] = lo[column]; p[column] < hi[column]; p[column] += 4) {
+                        const auto cells = blockCells(v, p), beyond = blockCells(v, p + step);
+                        const auto covered = side > 0 ? ((cells & ~first) >> stride) | ((beyond & first) << (3 * stride))
+                                                      : ((cells & ~last) << stride) | ((beyond & last) >> (3 * stride));
+                        for (auto open = cells & ~covered; open; open &= open - 1) {
+                            const int b = std::countr_zero(open);
+                            const auto cell = p + I3(b & 3, (b >> 2) & 3, b >> 4);
+                            faces.push_back(uint64_t(cell[axis]) << 42 | uint64_t(cell[row]) << 21 | uint64_t(cell[column]));
+                        }
+                    }
+            };
+            visit(visit, 0, {}, v.edge);
+            std::ranges::sort(faces);
+            return faces;
+        }
+        // Join coplanar faces: runs along a row first, then equal runs of consecutive rows.
+        void mergeFaces(const std::vector<uint64_t>& faces, int axis, int side, bool mirrored, SurfaceQuads& surface, const std::stop_token& stop) {
+            struct Rectangle {
+                int begin, end, row;
+            };
+            const int column_axis = (axis + 1) % 3, row_axis = (axis + 2) % 3;
+            std::vector<Rectangle> open, extended;
+            uint64_t line = 0; // Slice and row of the open rectangles.
+            auto close = [&](const Rectangle& r) {
+                auto corner = [&](int column, int row) {
+                    I3 p;
+                    p[axis] = int(line >> 21) + (side > 0);
+                    p[column_axis] = column;
+                    p[row_axis] = row;
+                    return surface.corner(p);
+                };
+                const int end_row = int(line & 0x1fffff) + 1;
+                std::array quad{corner(r.begin, r.row), corner(r.end, r.row), corner(r.end, end_row), corner(r.begin, end_row)};
+                if ((side < 0) != mirrored)
+                    std::swap(quad[1], quad[3]);
+                surface.quads.push_back(quad);
+            };
+            for (size_t i = 0; i < faces.size();) {
+                core::reportProgress(stop, {}, 0, "");
+                const auto next_line = faces[i] >> 21;
+                if (next_line != line + 1 || next_line >> 21 != line >> 21) {
+                    std::ranges::for_each(open, close);
+                    open.clear();
+                }
+                size_t previous = 0;
+                extended.clear();
+                while (i < faces.size() && faces[i] >> 21 == next_line) {
+                    const int begin = int(faces[i] & 0x1fffff);
+                    int end = begin + 1;
+                    for (++i; i < faces.size() && faces[i] == (next_line << 21 | uint64_t(end)) && end < (1 << 21); ++i)
+                        ++end;
+                    while (previous < open.size() && open[previous].begin < begin)
+                        close(open[previous++]);
+                    if (previous < open.size() && open[previous].begin == begin && open[previous].end == end)
+                        extended.push_back(open[previous++]);
+                    else
+                        extended.push_back({begin, end, int(next_line & 0x1fffff)});
+                }
+                for (; previous < open.size(); ++previous)
+                    close(open[previous]);
+                std::swap(open, extended);
+                line = next_line;
+            }
+            std::ranges::for_each(open, close);
+        }
+        // Unlike the voxel pair, a mesh can carry any invertible affine transform. Coordinates stay in
+        // data-world axes, the ones splat PLY files use, so that both line up in other software.
+        void exportCollisionMesh(const core::CollisionVolume& v, const std::filesystem::path& path, const glm::mat4& world,
+                                 const std::stop_token& stop, const ExportProgressCallback& progress) {
+            core::collisionInverse(world);
+            if (!v.occupied_count)
+                throw core::collisionError("collision.empty", "The collision volume has no occupied cells to export", lfs::ErrorCode::InvalidArgument);
+            const glm::dmat4 transform(world);
+            const bool mirrored = glm::determinant(glm::dmat3(transform)) < 0;
+            SurfaceQuads surface(v.dimensions);
+            // Without normals, importers may smooth across the shared corners and round the voxels off.
+            std::array<glm::dvec3, 6> normals;
+            std::array<size_t, 6> quads_end;
+            for (int i = 0; i < 6; ++i) {
+                core::reportProgress(stop, progress, .1f * float(i + 1), core::collisionStage("export.export", "Building collision mesh"));
+                const int axis = i / 2, side = i % 2 ? 1 : -1;
+                mergeFaces(exposedFaces(v, axis, side, stop), axis, side, mirrored, surface, stop);
+                normals[i] = glm::normalize(glm::cross(glm::dvec3(transform[(axis + 1) % 3]), glm::dvec3(transform[(axis + 2) % 3]))) *
+                             double(mirrored ? -side : side);
+                quads_end[i] = surface.quads.size();
+            }
+            std::vector<uint64_t> corners;
+            corners.reserve(surface.quads.size() * 4);
+            for (const auto& quad : surface.quads)
+                corners.insert(corners.end(), quad.begin(), quad.end());
+            std::ranges::sort(corners);
+            corners.erase(std::ranges::unique(corners).begin(), corners.end());
+            if (auto result = ensure_output_parent_directory(path); !result)
+                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
+            ScopedAtomicOutputFile file(path);
+            write(file.temp_path(), [&](std::ostream& out) {
+                std::string text = "# LichtFeld Studio collision mesh\no collision\n";
+                for (const auto& normal : normals) {
+                    const auto n = normal + 0.;
+                    std::format_to(std::back_inserter(text), "vn {:.10g} {:.10g} {:.10g}\n", n.x, n.y, n.z);
+                }
+                auto lines = [&](size_t count, float begin, float end, auto&& line) {
+                    for (size_t i = 0; i < count; ++i) {
+                        line(i);
+                        if (i % 16384 == 16383 || i + 1 == count) {
+                            core::reportProgress(stop, progress, begin + (end - begin) * float(i + 1) / float(count),
+                                                 core::collisionStage("export.export", "Writing collision mesh"));
+                            out.write(text.data(), std::streamsize(text.size()));
+                            text.clear();
+                        }
+                    }
+                };
+                lines(corners.size(), .6f, .8f, [&](size_t i) {
+                    const auto local = glm::dvec3(v.origin) + double(v.settings.voxel_size) * glm::dvec3(surface.position(corners[i]));
+                    // Ten digits keep cells apart far from the origin; adding zero drops negative zeros.
+                    const auto p = glm::dvec3(transform * glm::dvec4(local, 1)) + 0.;
+                    std::format_to(std::back_inserter(text), "v {:.10g} {:.10g} {:.10g}\n", p.x, p.y, p.z);
+                });
+                lines(surface.quads.size(), .8f, .95f, [&](size_t i) {
+                    const auto normal = std::ranges::upper_bound(quads_end, i) - quads_end.begin() + 1;
+                    text += 'f';
+                    for (const auto corner : surface.quads[i])
+                        std::format_to(std::back_inserter(text), " {}//{}", std::ranges::lower_bound(corners, corner) - corners.begin() + 1, normal);
+                    text += '\n';
+                });
+            });
+            if (auto result = file.commit(); !result)
+                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
+        }
     } // namespace
+    std::vector<std::filesystem::path> collisionOutputFiles(const std::filesystem::path& path) {
+        if (core::has_extension(path, ".obj"))
+            return {path};
+        return {path, std::filesystem::path(path).replace_extension(".bin")};
+    }
     void checkCollisionExportMixedBlocks(uint64_t mixed) {
         constexpr uint64_t limit = uint64_t(1) << 24;
         if (mixed > limit || (mixed && mixed + (mixed + 5) / 7 > limit))
@@ -103,8 +293,14 @@ namespace lfs::io {
     void exportCollision(const core::CollisionVolume& v, const std::filesystem::path& path,
                          const glm::mat4& world, std::stop_token stop, ExportProgressCallback progress) try {
         core::reportProgress(stop, progress, 0, core::collisionStage("runtime.export_preparing_data", "Preparing voxel export"));
+        if (core::has_extension(path, ".obj"))
+            try {
+                return exportCollisionMesh(v, path, world, stop, progress);
+            } catch (const std::bad_alloc&) {
+                throw core::collisionError("collision.output_limit", "Not enough memory to build the collision mesh; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
+            }
         if (!core::path_to_utf8(path.filename()).ends_with(".voxel.json"))
-            throw core::collisionError("collision.export_suffix", "Voxel metadata output must end in .voxel.json: " + core::path_to_utf8(path),
+            throw core::collisionError("collision.export_suffix", "Collision output must end in .voxel.json or .obj: " + core::path_to_utf8(path),
                                        lfs::ErrorCode::InvalidArgument, core::path_to_utf8(path));
         const auto binary = std::filesystem::path(path).replace_extension(".bin");
         glm::mat4 flip(1);

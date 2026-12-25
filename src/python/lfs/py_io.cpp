@@ -39,6 +39,7 @@
 #include "io/splat_path.hpp"
 #include "training/dataset.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -355,10 +356,10 @@ namespace lfs::python {
                 PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
                 nb::gil_scoped_release release;
                 auto source = io::loadCollisionSource(path, {}, io::scale_export_progress(report, 0, .2f));
-                return core::generateCollision(source, settings, {}, io::scale_export_progress(report, .2f, 1), {}, io::checkCollisionExportMixedBlocks);
+                return core::generateCollision(source, settings, {}, io::scale_export_progress(report, .2f, 1));
             },
             nb::arg("path"), nb::arg("settings") = core::CollisionSettings{}, nb::arg("progress") = nb::none(),
-            "Generate owned full-detail occupancy within voxel-pair export limits; callback False cancels.");
+            "Generate owned full-detail occupancy; save_voxels checks the voxel pair's own limits. Callback False cancels.");
         m.def(
             "save_voxels",
             [](const core::CollisionVolume& volume, const LogicalPath& path, bool overwrite,
@@ -369,16 +370,15 @@ namespace lfs::python {
                         throw core::collisionError("collision.export_transform", "transform must contain 16 column-major affine matrix values", ErrorCode::InvalidArgument);
                     std::memcpy(&transform[0][0], matrix.data(), sizeof(transform));
                 }
-                const auto binary = std::filesystem::path(path).replace_extension(".bin");
-                if (!overwrite && (core::native_fs::exists(path) || core::native_fs::exists(binary)))
-                    throw core::collisionError("collision.replace_required", "Voxel pair already exists; approve replacement with overwrite=True", ErrorCode::InvalidArgument, core::path_to_utf8(path));
+                if (!overwrite && std::ranges::any_of(io::collisionOutputFiles(path), [](const auto& file) { return core::native_fs::exists(file); }))
+                    throw core::collisionError("collision.replace_required", "Voxel output already exists; approve replacement with overwrite=True", ErrorCode::InvalidArgument, core::path_to_utf8(path));
                 PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
                 nb::gil_scoped_release release;
                 io::exportCollision(volume, path, transform, {}, report);
             },
             nb::arg("volume"), nb::arg("path"), nb::arg("overwrite") = false,
             nb::arg("transform") = std::vector<float>{}, nb::arg("progress") = nb::none(),
-            "Save a SuperSplat v1.1 voxel pair, baking a captured data-world transform.");
+            "Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform.");
         m.def("native_path", [](const std::filesystem::path& path, const bool force_extended) { return core::path_to_utf8(core::native_fs::native_path(path, force_extended)); }, nb::arg("path"), nb::arg("force_extended") = false, "Return a filename for filesystem I/O, including extended Windows paths. "
                                                                                                                                                                                                                                       "Use force_extended for recursive operations. Keep the original path for UI, JSON and external commands.");
 

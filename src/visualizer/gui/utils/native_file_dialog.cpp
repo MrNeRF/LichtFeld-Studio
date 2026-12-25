@@ -1051,6 +1051,13 @@ namespace lfs::vis::gui {
         return {std::move(result), confirmed};
     }
 
+    std::pair<std::filesystem::path, bool> SaveObjFileDialogWithConfirmation(const std::string& defaultName) {
+        std::filesystem::path result;
+        bool confirmed = false;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("Wavefront OBJ", ".obj"), {}, defaultName, ".obj"), result, &confirmed);
+        return {std::move(result), confirmed};
+    }
+
     std::filesystem::path SavePngFileDialog(const std::string& defaultName,
                                             const std::filesystem::path& defaultPath) {
         std::filesystem::path result;
