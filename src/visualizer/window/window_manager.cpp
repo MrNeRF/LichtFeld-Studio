@@ -798,7 +798,11 @@ namespace lfs::vis {
         if (!initialized)
             return false;
 #else
+        last_error_.clear();
         if (!SDL_Init(SDL_INIT_VIDEO)) {
+            const char* const sdl_err = SDL_GetError();
+            last_error_ = std::string("Failed to initialize SDL video subsystem: ") +
+                          (sdl_err && *sdl_err ? sdl_err : "unknown SDL error");
             reportSdlVideoInitFailure();
             return false;
         }
@@ -816,7 +820,11 @@ namespace lfs::vis {
                 SDL_WINDOW_BORDERLESS);
 #endif
         if (!window_) {
-            std::cerr << "Failed to create SDL window: " << SDL_GetError() << std::endl;
+            const char* const sdl_err = SDL_GetError();
+            last_error_ = std::string("Failed to create SDL window: ") +
+                          (sdl_err && *sdl_err ? sdl_err : "unknown SDL error");
+            LOG_ERROR("{}", last_error_);
+            std::cerr << last_error_ << std::endl;
             SDL_Quit();
             return false;
         }
@@ -875,6 +883,14 @@ namespace lfs::vis {
         int fb_w = 0;
         int fb_h = 0;
         SDL_GetWindowSizeInPixels(window_, &fb_w, &fb_h);
+        if (fb_w <= 0 || fb_h <= 0) {
+            const int raw_fb_w = fb_w;
+            const int raw_fb_h = fb_h;
+            fb_w = window_size_.x > 0 ? window_size_.x : kMinWindowWidth;
+            fb_h = window_size_.y > 0 ? window_size_.y : kMinWindowHeight;
+            LOG_WARN("SDL reported {}x{} initial pixel size for hidden window; falling back to {}x{}",
+                     raw_fb_w, raw_fb_h, fb_w, fb_h);
+        }
         framebuffer_size_ = glm::ivec2(fb_w, fb_h);
 
         vulkan_context_ = std::make_unique<VulkanContext>();
@@ -887,7 +903,9 @@ namespace lfs::vis {
             graphics_ready = vulkan_context_->init(window_, framebuffer_size_.x, framebuffer_size_.y);
         }
         if (!graphics_ready) {
-            std::cerr << "Failed to initialize Vulkan context: " << vulkan_context_->lastError() << std::endl;
+            last_error_ = "Failed to initialize Vulkan context: " + vulkan_context_->lastError();
+            LOG_ERROR("{}", last_error_);
+            std::cerr << last_error_ << std::endl;
             vulkan_context_.reset();
             SDL_DestroyWindow(window_);
             window_ = nullptr;
@@ -896,7 +914,9 @@ namespace lfs::vis {
         }
         lfs::rendering::setExpectedVulkanDeviceUuid(vulkan_context_->deviceUUID());
         if (!vulkan_context_->presentBootstrapFrame(0.11f, 0.11f, 0.14f, 1.0f)) {
-            std::cerr << "Failed to present Vulkan bootstrap frame: " << vulkan_context_->lastError() << std::endl;
+            last_error_ = "Failed to present Vulkan bootstrap frame: " + vulkan_context_->lastError();
+            LOG_ERROR("{}", last_error_);
+            std::cerr << last_error_ << std::endl;
             vulkan_context_.reset();
             SDL_DestroyWindow(window_);
             window_ = nullptr;

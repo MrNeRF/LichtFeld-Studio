@@ -686,6 +686,7 @@ namespace lfs::vis {
         std::vector<std::string> device_extensions_;
         bool swapchain_maintenance1_enabled_ = false;
         bool swapchain_present_scaling_enabled_ = false;
+        bool memory_budget_enabled_ = false;
         bool has_push_descriptor_ = false;
         bool has_conditional_rendering_ = false;
         bool has_host_image_copy_ = false;

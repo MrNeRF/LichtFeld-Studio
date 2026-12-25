@@ -66,6 +66,7 @@ namespace lfs::vis {
         // Vulkan and deviceHooksError() keeps the reason.
         bool init(const VulkanDeviceHooks* device_hooks = nullptr);
         [[nodiscard]] const std::string& deviceHooksError() const { return device_hooks_error_; }
+        [[nodiscard]] const std::string& lastError() const { return last_error_; }
 
         void setInitialWindowState(PersistentWindowState state);
         [[nodiscard]] PersistentWindowState persistentWindowState() const;
@@ -148,6 +149,7 @@ namespace lfs::vis {
         bool gamepad_diagnostics_active_ = false;
         std::unique_ptr<VulkanContext> vulkan_context_;
         std::string device_hooks_error_;
+        std::string last_error_;
         std::unique_ptr<gui::NativeDragContext> native_file_drag_;
         std::unique_ptr<gui::NativeDragScheduler> native_drag_scheduler_;
         std::function<bool()> native_transfer_frame_;

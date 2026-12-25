@@ -193,6 +193,13 @@ namespace {
 } // namespace
 
 #ifdef _WIN32
+// Hint hybrid GPU drivers (NVIDIA Optimus / AMD Switchable Graphics) to route
+// LichtFeld-Studio.exe to the discrete GPU so Vulkan and CUDA select the same adapter.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 int wmain(int argc, wchar_t* wide_argv[]) {
     // The parser expects UTF-8. Narrow CRT argv uses the Windows ANSI code page,
     // which can lose characters in paths opened from Explorer or the command line.

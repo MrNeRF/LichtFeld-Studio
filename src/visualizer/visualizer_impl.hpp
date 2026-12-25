@@ -111,6 +111,7 @@ namespace lfs::vis {
         ~VisualizerImpl() override;
 
         void run() override;
+        [[nodiscard]] std::string lastStartupError() const override { return startup_error_; }
         void setParameters(const lfs::core::param::TrainingParameters& params) override;
         std::expected<void, std::string> loadPLY(const std::filesystem::path& path) override;
         std::expected<void, std::string> addSplatFile(const std::filesystem::path& path) override;
@@ -916,6 +917,7 @@ namespace lfs::vis {
         bool gui_panels_ready_emitted_ = false;
         std::uint64_t startup_plugin_load_status_revision_ = 0;
         std::optional<GpuProgress> startup_gpu_progress_;
+        std::string startup_error_;
         bool plugin_preload_timing_active_ = false;
         std::chrono::nanoseconds plugin_preload_max_update_stall_{};
         std::chrono::high_resolution_clock::time_point last_frame_time_ = std::chrono::high_resolution_clock::now();

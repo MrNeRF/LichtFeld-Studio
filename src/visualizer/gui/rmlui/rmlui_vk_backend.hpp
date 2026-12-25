@@ -538,10 +538,14 @@ private:
                               uint32_t descriptor_count_for_creation = 1) noexcept {
             RMLUI_VK_ASSERTMSG(p_layouts, "you have to pass a valid and initialized VkDescriptorSetLayout (probably you must create it)");
             RMLUI_VK_ASSERTMSG(p_device, "you must pass a valid VkDevice here");
+            if (m_pools.empty())
+                return false;
 
             VkResult status = TryAlloc(p_device, p_layouts, p_sets, descriptor_count_for_creation);
             if (status == VK_ERROR_OUT_OF_POOL_MEMORY || status == VK_ERROR_FRAGMENTED_POOL) {
                 CreatePool(p_device);
+                if (m_pools.empty())
+                    return false;
                 status = TryAlloc(p_device, p_layouts, p_sets, descriptor_count_for_creation);
             }
             RMLUI_VK_ASSERTMSG(status == VkResult::VK_SUCCESS, "failed to vkAllocateDescriptorSets");
@@ -644,18 +648,18 @@ private:
         std::shared_ptr<const std::vector<std::byte>> encoded = {},
         std::optional<lfs::core::UndistortParams> undistort_params = std::nullopt);
 
-    void Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept;
+    [[nodiscard]] bool Initialize_Resources(const VkPhysicalDeviceProperties& physical_device_properties) noexcept;
     void Initialize_Allocator() noexcept;
 
     void Destroy_Resources() noexcept;
     void Destroy_Allocator() noexcept;
 
-    void CreateShaders() noexcept;
-    void CreateDescriptorSetLayout() noexcept;
-    void CreatePipelineLayout() noexcept;
-    void CreateDescriptorSets() noexcept;
-    void CreateSamplers() noexcept;
-    void Create_Pipelines() noexcept;
+    [[nodiscard]] bool CreateShaders() noexcept;
+    [[nodiscard]] bool CreateDescriptorSetLayout() noexcept;
+    [[nodiscard]] bool CreatePipelineLayout() noexcept;
+    [[nodiscard]] bool CreateDescriptorSets() noexcept;
+    [[nodiscard]] bool CreateSamplers() noexcept;
+    [[nodiscard]] bool Create_Pipelines() noexcept;
 
     void UpdateViewportState(const VkExtent2D& real_render_image_size) noexcept;
 

@@ -200,7 +200,27 @@ namespace lfs::vis {
             vk_props2.pNext = &vk_id;
             vkGetPhysicalDeviceProperties2(device, &vk_props2);
             static_assert(sizeof(cuda_props.uuid.bytes) == VK_UUID_SIZE);
-            return std::memcmp(cuda_props.uuid.bytes, vk_id.deviceUUID, VK_UUID_SIZE) == 0;
+            if (std::memcmp(cuda_props.uuid.bytes, vk_id.deviceUUID, VK_UUID_SIZE) == 0) {
+                return true;
+            }
+#ifdef _WIN32
+            static_assert(sizeof(cuda_props.luid) == VK_LUID_SIZE);
+            if (vk_id.deviceLUIDValid == VK_TRUE && cuda_props.luidDeviceNodeMask != 0 &&
+                std::memcmp(cuda_props.luid, vk_id.deviceLUID, VK_LUID_SIZE) == 0) {
+                return true;
+            }
+#endif
+            return false;
+        }
+
+        [[nodiscard]] const char* physicalDeviceTypeName(const VkPhysicalDeviceType type) {
+            switch (type) {
+            case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "discrete";
+            case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "integrated";
+            case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "virtual";
+            case VK_PHYSICAL_DEVICE_TYPE_CPU: return "cpu";
+            default: return "other";
+            }
         }
 
         [[nodiscard]] std::string vulkanApiVersionString(const uint32_t api_version) {
@@ -1111,11 +1131,34 @@ namespace lfs::vis {
         VkClearValue clear_value{};
         clear_value.color = VkClearColorValue{{r, g, b, a}};
 
-        Frame frame{};
-        if (!beginFrame(clear_value, frame)) {
-            return false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            Frame frame{};
+            if (beginFrame(clear_value, frame)) {
+                return endFrame();
+            }
+            if (rendererTerminalState() != RendererTerminalState::Running) {
+                return false;
+            }
+            if (!framebuffer_resized_) {
+                return false;
+            }
+            // Advanced Optimus / DPI / hidden-window transitions can transiently
+            // return VK_ERROR_OUT_OF_DATE_KHR before showWindow(). Recreate once
+            // and defer bootstrap presentation to the main loop if still pending.
+            LOG_WARN("Vulkan bootstrap frame reported out-of-date swapchain (attempt {}); recreating", attempt + 1);
+            if (!recreateSwapchain()) {
+                if (rendererTerminalState() != RendererTerminalState::Running) {
+                    return false;
+                }
+                LOG_WARN("Deferring Vulkan bootstrap frame until window is shown: {}",
+                         last_error_.empty() ? "surface extent unavailable" : last_error_);
+                last_error_.clear();
+                return true;
+            }
         }
-        return endFrame();
+        LOG_WARN("Deferring Vulkan bootstrap frame after repeated out-of-date swapchain");
+        last_error_.clear();
+        return true;
     }
 
     void VulkanContext::resetFrameTimelineWaits() {
@@ -2818,21 +2861,61 @@ namespace lfs::vis {
                                  count);
         devices.resize(count);
 
+        const auto deviceSupportsExternalInterop = [this](VkPhysicalDevice candidate) {
+            if (!instance_external_memory_capabilities_enabled_ ||
+                !instance_external_semaphore_capabilities_enabled_) {
+                return false;
+            }
+            uint32_t ext_count = 0;
+            if (vkEnumerateDeviceExtensionProperties(candidate, nullptr, &ext_count, nullptr) != VK_SUCCESS ||
+                ext_count == 0) {
+                return false;
+            }
+            std::vector<VkExtensionProperties> exts(ext_count);
+            if (vkEnumerateDeviceExtensionProperties(candidate, nullptr, &ext_count, exts.data()) != VK_SUCCESS) {
+                return false;
+            }
+            exts.resize(ext_count);
+#ifdef _WIN32
+            return extensionAvailable(exts, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+#else
+            return extensionAvailable(exts, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME) &&
+                   extensionAvailable(exts, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+#endif
+        };
+
         VkPhysicalDevice fallback = VK_NULL_HANDLE;
+        VkPhysicalDevice first_interop = VK_NULL_HANDLE;
         VkPhysicalDevice first_discrete = VK_NULL_HANDLE;
+        VkPhysicalDevice first_interop_discrete = VK_NULL_HANDLE;
+        VkPhysicalDevice cuda_match_any = VK_NULL_HANDLE;
         for (const auto device : devices) {
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(device, &props);
+            const bool matches_cuda = vulkanDeviceMatchesCudaDevice(device, 0);
+            const bool has_interop = deviceSupportsExternalInterop(device);
+
             const QueueFamilies families = findQueueFamilies(device);
             if (!families.complete() || !deviceSupportsSwapchain(device)) {
+                LOG_INFO("Skipping Vulkan device '{}' ({}, API {}, cuda_match={}, interop={}): missing graphics/present queue or swapchain extension",
+                         props.deviceName, physicalDeviceTypeName(props.deviceType),
+                         vulkanApiVersionString(props.apiVersion), matches_cuda, has_interop);
                 continue;
             }
 
             const SwapchainSupport swapchain = querySwapchainSupport(device);
             if (swapchain.formats.empty() || swapchain.present_modes.empty()) {
+                LOG_INFO("Skipping Vulkan device '{}' ({}, API {}, cuda_match={}, interop={}): no supported surface formats or present modes",
+                         props.deviceName, physicalDeviceTypeName(props.deviceType),
+                         vulkanApiVersionString(props.apiVersion), matches_cuda, has_interop);
                 continue;
             }
 
-            VkPhysicalDeviceProperties props{};
-            vkGetPhysicalDeviceProperties(device, &props);
             if (props.apiVersion < VK_API_VERSION_1_3) {
                 LOG_WARN("Skipping Vulkan device '{}' because it exposes Vulkan {}, but 1.3 is required",
                          props.deviceName,
@@ -2848,8 +2931,18 @@ namespace lfs::vis {
                 continue;
             }
 
+            LOG_INFO("Vulkan candidate: '{}' ({}, API {}, cuda_match={}, interop={})",
+                     props.deviceName, physicalDeviceTypeName(props.deviceType),
+                     vulkanApiVersionString(props.apiVersion), matches_cuda, has_interop);
+
             if (fallback == VK_NULL_HANDLE) {
                 fallback = device;
+            }
+            if (has_interop && first_interop == VK_NULL_HANDLE) {
+                first_interop = device;
+            }
+            if (matches_cuda && has_interop && cuda_match_any == VK_NULL_HANDLE) {
+                cuda_match_any = device;
             }
             if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
                 // Prefer the discrete GPU that matches CUDA's device 0. Picking
@@ -2861,15 +2954,25 @@ namespace lfs::vis {
                 if (first_discrete == VK_NULL_HANDLE) {
                     first_discrete = device;
                 }
-                if (vulkanDeviceMatchesCudaDevice(device, 0)) {
+                if (has_interop && first_interop_discrete == VK_NULL_HANDLE) {
+                    first_interop_discrete = device;
+                }
+                if (matches_cuda && has_interop) {
                     physical_device_ = device;
                     break;
                 }
             }
         }
 
-        // No CUDA-matched discrete GPU: keep the legacy "first discrete" choice,
-        // then any presentable device.
+        if (physical_device_ == VK_NULL_HANDLE) {
+            physical_device_ = cuda_match_any;
+        }
+        if (physical_device_ == VK_NULL_HANDLE) {
+            physical_device_ = first_interop_discrete;
+        }
+        if (physical_device_ == VK_NULL_HANDLE) {
+            physical_device_ = first_interop;
+        }
         if (physical_device_ == VK_NULL_HANDLE) {
             physical_device_ = first_discrete;
         }
@@ -2877,7 +2980,8 @@ namespace lfs::vis {
             physical_device_ = fallback;
         }
         if (physical_device_ == VK_NULL_HANDLE) {
-            return fail("No Vulkan device supports graphics presentation, swapchain creation, Vulkan 1.3, and required features");
+            return fail("No Vulkan device supports graphics presentation, swapchain creation, Vulkan 1.3, and required features. "
+                        "On hybrid laptops (NVIDIA Optimus), ensure LichtFeld-Studio.exe is assigned to the high-performance NVIDIA GPU in Windows Graphics Settings.");
         }
         if (device_hooks_.required_physical_device &&
             device_hooks_.required_physical_device(instance_) != physical_device_) {
@@ -3015,16 +3119,18 @@ namespace lfs::vis {
         }
 
         // Optional extensions with active consumers.
+        const bool enable_memory_budget =
+            extensionAvailable(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        if (enable_memory_budget) {
+            appendUniqueExtension(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        }
         const bool enable_push_descriptor =
             extensionAvailable(available_extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         if (enable_push_descriptor) {
             appendUniqueExtension(extensions, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         }
-        const bool enable_host_image_copy =
+        const bool host_image_copy_available =
             extensionAvailable(available_extensions, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
-        if (enable_host_image_copy) {
-            appendUniqueExtension(extensions, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
-        }
         const bool swapchain_maintenance1_available =
             instance_surface_maintenance_enabled_ &&
             extensionAvailable(available_extensions, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
@@ -3057,7 +3163,7 @@ namespace lfs::vis {
             supported_swapchain_maintenance1.pNext = opt_supported_head;
             opt_supported_head = &supported_swapchain_maintenance1;
         }
-        if (enable_host_image_copy) {
+        if (host_image_copy_available) {
             supported_host_image_copy.pNext = opt_supported_head;
             opt_supported_head = &supported_host_image_copy;
         }
@@ -3123,9 +3229,16 @@ namespace lfs::vis {
 
         VkPhysicalDeviceHostImageCopyFeaturesEXT host_image_copy_features{};
         host_image_copy_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT;
+        const bool disable_host_image_copy =
+            lfs::core::environment::flag("LFS_VK_DISABLE_HOST_IMAGE_COPY", false);
         bool enable_host_image_copy_feature =
-            enable_host_image_copy && supported_host_image_copy.hostImageCopy == VK_TRUE;
+            !disable_host_image_copy &&
+            host_image_copy_available &&
+            supported_host_image_copy.hostImageCopy == VK_TRUE;
         const bool is_pre_volta = isPreVoltaCudaDevice(device_uuid_);
+        if (disable_host_image_copy) {
+            LOG_INFO("Vulkan: disabling VK_EXT_host_image_copy (requested by LFS_VK_DISABLE_HOST_IMAGE_COPY)");
+        }
         // Pascal drivers advertise hostImageCopy but crash inside
         // vkTransitionImageLayoutEXT (#1298).
         if (enable_host_image_copy_feature && is_pre_volta) {
@@ -3133,6 +3246,7 @@ namespace lfs::vis {
             enable_host_image_copy_feature = false;
         }
         if (enable_host_image_copy_feature) {
+            appendUniqueExtension(extensions, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
             host_image_copy_features.hostImageCopy = VK_TRUE;
             host_image_copy_features.pNext = enabled_chain_head;
             enabled_chain_head = &host_image_copy_features;
@@ -3307,6 +3421,7 @@ namespace lfs::vis {
                 static_cast<std::size_t>(maint3.maxMemoryAllocationSize));
         }
         swapchain_maintenance1_enabled_ = enable_swapchain_maintenance1;
+        memory_budget_enabled_ = enable_memory_budget;
         has_push_descriptor_ = enable_push_descriptor;
         has_conditional_rendering_ = enable_conditional_rendering;
         has_host_image_copy_ = enable_host_image_copy_feature;
@@ -3331,7 +3446,9 @@ namespace lfs::vis {
         }
 
         VmaAllocatorCreateInfo create_info{};
-        create_info.flags = VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+        if (memory_budget_enabled_) {
+            create_info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+        }
         create_info.physicalDevice = physical_device_;
         create_info.device = device_;
         create_info.instance = instance_;
@@ -4915,6 +5032,11 @@ namespace lfs::vis {
         const auto [extent, use_present_scaling] = chooseResizeSwapchainExtent(
             support.capabilities, present_mode, framebuffer_width, framebuffer_height, add_resize_headroom);
         if (extent.width == 0 || extent.height == 0) {
+            if (old_swapchain == VK_NULL_HANDLE) {
+                return fail(std::format(
+                    "Vulkan surface reported zero extent during initial swapchain creation (requested={}x{})",
+                    framebuffer_width, framebuffer_height));
+            }
             // Surface reports zero extent (window minimized); skip creation and retry next frame.
             last_error_.clear();
             return false;

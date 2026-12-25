@@ -2184,10 +2184,21 @@ namespace lfs::app {
 
         std::mutex cuda_warmup_progress_mutex;
         std::optional<vis::GpuProgress> cuda_warmup_progress;
+        std::string cuda_warmup_error;
 
         std::optional<vis::GpuProgress> cudaWarmupProgress() {
             std::lock_guard lock(cuda_warmup_progress_mutex);
             return cuda_warmup_progress;
+        }
+
+        std::string cudaWarmupError() {
+            std::lock_guard lock(cuda_warmup_progress_mutex);
+            return cuda_warmup_error;
+        }
+
+        void setCudaWarmupError(std::string message) {
+            std::lock_guard lock(cuda_warmup_progress_mutex);
+            cuda_warmup_error = std::move(message);
         }
 
 #if defined(LFS_BUILD_CUDA_PTX_ONLY)
@@ -2275,9 +2286,11 @@ namespace lfs::app {
                         }();
                     } catch (const std::exception& error) {
                         LOG_ERROR("CUDA startup preparation failed: {}", error.what());
+                        setCudaWarmupError(error.what());
                         status = StartupGpuStatus::Failed;
                     } catch (...) {
                         LOG_ERROR("CUDA startup preparation failed");
+                        setCudaWarmupError("Unknown error during CUDA startup preparation");
                         status = StartupGpuStatus::Failed;
                     }
                     cuda_warmup_status.store(status, std::memory_order_release);
@@ -2456,7 +2469,7 @@ namespace lfs::app {
                     return prepare_lpips_weights(allow_download && !no_download);
                 });
 
-            const auto finish_gui = [&](const int exit_code) -> int {
+            const auto finish_gui = [&](const int exit_code, const bool mark_clean = true) -> int {
                 // GuiManager drains scheduled Python UI work while tearing down the
                 // viewer. Keep the runtime/GIL available until that work and the
                 // Python-backed UI resources have been released.
@@ -2468,7 +2481,8 @@ namespace lfs::app {
 
                 core::teardown_gpu_before_exit();
 
-                core::mark_clean_exit();
+                if (mark_clean)
+                    core::mark_clean_exit();
                 core::flush_and_exit(exit_code);
             };
 
@@ -2550,13 +2564,46 @@ namespace lfs::app {
                     fut.wait();
             });
 
-            viewer->run();
+            std::string fatal_gui_error;
+            int fatal_exit_code = 1;
+            try {
+                viewer->run();
+            } catch (const std::exception& e) {
+                fatal_gui_error = std::format("Unexpected error during GUI startup/runtime: {}", e.what());
+                LOG_ERROR("{}", fatal_gui_error);
+                fatal_exit_code = 70;
+            } catch (...) {
+                fatal_gui_error = "Unexpected unknown error during GUI startup/runtime.";
+                LOG_ERROR("{}", fatal_gui_error);
+                fatal_exit_code = 70;
+            }
 
             vis::setRuntimeServiceControls({});
             mcp::setActiveMcpHttpServer(nullptr);
             mcp_http.stop();
 
-            return finish_gui(startup_failed ? 1 : 0);
+            const std::string viewer_startup_error = viewer ? viewer->lastStartupError() : std::string{};
+            const std::string gpu_error = cudaWarmupError();
+            if (fatal_gui_error.empty() && (startup_failed || !viewer_startup_error.empty())) {
+                if (!viewer_startup_error.empty()) {
+                    fatal_gui_error = viewer_startup_error;
+                } else if (!gpu_error.empty()) {
+                    fatal_gui_error = "GPU startup preparation failed: " + gpu_error;
+                } else {
+                    fatal_gui_error = "LichtFeld Studio failed to initialize graphics or startup state.";
+                }
+            }
+
+            if (!fatal_gui_error.empty()) {
+                const std::string crash_path = core::crash_diagnostic_path();
+                const std::string detail = crash_path.empty()
+                                               ? fatal_gui_error
+                                               : std::format("{}\n\nDiagnostic log: {}", fatal_gui_error, crash_path);
+                reportFatalStartupError("LichtFeld Studio - Startup failed", detail, true);
+                return finish_gui(fatal_exit_code, false);
+            }
+
+            return finish_gui(0, true);
         }
 
 #ifdef WIN32
