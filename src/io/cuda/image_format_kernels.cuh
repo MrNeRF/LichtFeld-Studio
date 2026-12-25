@@ -75,10 +75,10 @@ namespace lfs::io::cuda {
         size_t channels,
         cudaStream_t stream = nullptr, bool exact_mask_alpha = false);
 
-    // Fused kernel: float32 CHW normals [-1,1] -> float32 HWC [0,1]
-    void launch_normal_chw_to_jpeg2k_hwc(
+    // Fused kernel: float32 CHW normals [-1,1] -> uint16 HWC [0,65535]
+    void launch_normal_chw_to_uint16_hwc(
         const float* input,
-        float* output,
+        uint16_t* output,
         size_t height,
         size_t width,
         cudaStream_t stream = nullptr);

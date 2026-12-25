@@ -12,6 +12,7 @@
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "io/cuda/image_format_kernels.cuh"
 #include "io/nvcodec_image_loader.hpp"
 #include "training/dataset.hpp"
 #include "training/prior_window.hpp"
@@ -324,18 +325,58 @@ TEST(PriorOwnSize, SlotChargesPriorsLargerThanTheImageAtTheImagesSize) {
     EXPECT_EQ(lfs::training::pipelined_prior_pixels(camera, {}), image);
 }
 
+TEST(PriorOwnSize, SlotUsesResizedTargetDimensionsBeforeFirstImageLoad) {
+    lfs::core::Camera camera;
+    // Before first load, camera.image_width()/height() still hold unresized 3840x3840 dimensions,
+    // while estimatePipelineMemory() computes the resized target dimensions (1920x1920 at resize_factor=2).
+    camera.set_image_dimensions(3840, 3840);
+    camera.set_prior_sizes({3840, 3840}, {3840, 3840});
+    const size_t resized = size_t{1920} * 1920;
+    EXPECT_EQ(lfs::training::pipelined_prior_pixels(camera, camera.depth_prior_size(), 1920, 1920), resized);
+    EXPECT_EQ(lfs::training::pipelined_prior_pixels(camera, camera.normal_prior_size(), 1920, 1920), resized);
+    EXPECT_EQ(lfs::training::pipelined_prior_pixels(camera, {1024, 1024}, 1920, 1920), size_t{1024} * 1024);
+    EXPECT_EQ(lfs::training::pipelined_prior_pixels(camera, {}, 1920, 1920), resized);
+
+    // Full-resolution cold decode peak before downscaling must be budgeted separately.
+    const size_t full = size_t{3840} * 3840;
+    EXPECT_EQ(lfs::training::pipelined_prior_downscale_decode_bytes(
+                  camera, camera.normal_prior_size(), 1920, 1920, true, false),
+              full * size_t{18});
+    EXPECT_EQ(lfs::training::pipelined_prior_downscale_decode_bytes(
+                  camera, camera.normal_prior_size(), 1920, 1920, true, true),
+              full * size_t{24});
+    EXPECT_EQ(lfs::training::pipelined_prior_downscale_decode_bytes(
+                  camera, camera.depth_prior_size(), 1920, 1920, false, false),
+              full * size_t{6});
+    EXPECT_EQ(lfs::training::pipelined_prior_downscale_decode_bytes(
+                  camera, {1024, 1024}, 1920, 1920, true, false),
+              size_t{0});
+}
+
 namespace {
-    // One lossless J2K round trip of a prior file's own samples, in the two J2K forms the prior
-    // cache uses for them: 16-bit normals as RGB, 8-bit depth as grayscale. (8-bit normals are
-    // kept raw: nvJPEG2000 can hang decoding 8-bit RGB codestreams, as it does for 37x53 noise.)
+    enum class J2kSampleKind { Rgb16,
+                               Gray8,
+                               Gray16 };
+
     struct SampleCase {
-        bool rgb;
+        J2kSampleKind kind;
         size_t height;
         size_t width;
+        bool high_throughput;
     };
 
+    const char* sample_kind_name(const J2kSampleKind kind) {
+        switch (kind) {
+        case J2kSampleKind::Rgb16: return "rgb16";
+        case J2kSampleKind::Gray8: return "gray8";
+        case J2kSampleKind::Gray16: return "gray16";
+        }
+        return "unknown";
+    }
+
     void PrintTo(const SampleCase& sample_case, std::ostream* os) {
-        *os << (sample_case.rgb ? "rgb16 " : "gray8 ") << sample_case.height << "x" << sample_case.width;
+        *os << sample_kind_name(sample_case.kind) << " " << sample_case.height << "x" << sample_case.width
+            << (sample_case.high_throughput ? " htj2k" : " j2k");
     }
 
     class PriorOwnSizeJpeg2k : public ::testing::TestWithParam<SampleCase> {};
@@ -350,10 +391,12 @@ TEST_P(PriorOwnSizeJpeg2k, RoundTripKeepsTheSamples) {
     } catch (const std::exception& e) {
         GTEST_SKIP() << "nvImageCodec unavailable: " << e.what();
     }
-    const auto [rgb, height, width] = GetParam();
+    const auto [kind, height, width, high_throughput] = GetParam();
+    const bool rgb = kind == J2kSampleKind::Rgb16;
+    const bool is_u16 = kind != J2kSampleKind::Gray8;
     const size_t count = height * width * (rgb ? 3 : 1);
     std::mt19937 rng(4092);
-    std::uniform_int_distribution<int> sample(0, rgb ? 65535 : 255);
+    std::uniform_int_distribution<int> sample(0, is_u16 ? 65535 : 255);
     std::vector<uint16_t> u16(count);
     std::vector<uint8_t> u8(count);
     for (size_t i = 0; i < count; ++i) {
@@ -361,35 +404,84 @@ TEST_P(PriorOwnSizeJpeg2k, RoundTripKeepsTheSamples) {
         u8[i] = static_cast<uint8_t>(u16[i]);
     }
     std::vector<uint8_t> bytes;
-    if (rgb) {
+    if (kind == J2kSampleKind::Rgb16) {
         // uint16 samples travel in a Float16 container, as the loader holds them.
         const auto input = Tensor::from_blob(u16.data(), TensorShape({height, width, 3}), Device::CPU, DataType::Float16)
                                .to(Device::CUDA);
-        bytes = codec->encode_to_jpeg2k(input, lfs::io::RgbLayout::HWC);
+        bytes = codec->encode_to_jpeg2k(input, lfs::io::RgbLayout::HWC, nullptr, high_throughput);
+    } else if (kind == J2kSampleKind::Gray16) {
+        const auto input = Tensor::from_blob(u16.data(), TensorShape({height, width}), Device::CPU, DataType::Float16)
+                               .to(Device::CUDA);
+        bytes = codec->encode_grayscale_to_jpeg2k(input, nullptr, high_throughput, false);
     } else {
         const auto input = Tensor::from_blob(u8.data(), TensorShape({height, width}), Device::CPU, DataType::UInt8)
                                .to(Device::CUDA);
-        bytes = codec->encode_grayscale_to_jpeg2k(input, nullptr, true, true);
+        bytes = codec->encode_grayscale_to_jpeg2k(input, nullptr, high_throughput, true);
     }
     const auto decoded = codec->decode_jpeg2k_16bit_from_memory_gpu(bytes, nullptr, true, true);
     ASSERT_EQ(decoded.shape(), rgb ? TensorShape({height, width, 3}) : TensorShape({height, width}));
-    ASSERT_EQ(decoded.dtype(), rgb ? DataType::Float32 : DataType::UInt8);
+    ASSERT_EQ(decoded.dtype(), is_u16 ? DataType::Float32 : DataType::UInt8);
     const auto values = host(decoded);
     for (size_t i = 0; i < count; ++i) {
         // 16-bit samples come back as the first visit scales them, 8-bit ones as they are.
-        const float expected = rgb ? static_cast<float>(u16[i]) * (1.0f / 65535.f) : static_cast<float>(u8[i]);
+        const float expected = is_u16 ? static_cast<float>(u16[i]) * (1.0f / 65535.f) : static_cast<float>(u8[i]);
         ASSERT_EQ(values[i], expected) << "sample " << i;
     }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Sizes, PriorOwnSizeJpeg2k,
-    ::testing::Values(SampleCase{true, 37, 53}, SampleCase{true, 1951, 2610}, SampleCase{false, 37, 53},
-                      SampleCase{false, 1951, 2610}),
+    ::testing::Values(
+        SampleCase{J2kSampleKind::Rgb16, 37, 53, true},
+        SampleCase{J2kSampleKind::Rgb16, 37, 53, false},
+        SampleCase{J2kSampleKind::Rgb16, 1951, 2610, true},
+        SampleCase{J2kSampleKind::Gray8, 37, 53, true},
+        SampleCase{J2kSampleKind::Gray8, 1951, 2610, true},
+        SampleCase{J2kSampleKind::Gray16, 37, 53, true},
+        SampleCase{J2kSampleKind::Gray16, 37, 53, false},
+        SampleCase{J2kSampleKind::Gray16, 1951, 2610, true}),
     [](const ::testing::TestParamInfo<SampleCase>& info) {
-        return std::string(info.param.rgb ? "rgb16_" : "gray8_") + std::to_string(info.param.height) + "x" +
-               std::to_string(info.param.width);
+        return std::string(sample_kind_name(info.param.kind)) + "_" +
+               std::to_string(info.param.height) + "x" + std::to_string(info.param.width) +
+               (info.param.high_throughput ? "_ht" : "_std");
     });
+
+TEST(PriorOwnSize, NormalChwToUint16HwcClampsAndMapsNaNToZero) {
+    if (!has_cuda_device())
+        GTEST_SKIP() << "CUDA device required";
+    // Zero-pixel call must be a safe no-op.
+    lfs::io::cuda::launch_normal_chw_to_uint16_hwc(nullptr, nullptr, 0, 0, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    constexpr size_t H = 2;
+    constexpr size_t W = 3;
+    constexpr size_t N = H * W;
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    // CHW layout: pixels = (-1, 0, +1), (-2.5, +3.0, 0.5), (NaN, 0, 0), (0, NaN, 1), (-0.5, 0.25, -0.75), (0, 0, 0)
+    const std::vector<float> chw = {
+        -1.0f, -2.5f, nan_v, 0.0f, -0.5f, 0.0f,
+        0.0f, 3.0f, 0.0f, nan_v, 0.25f, 0.0f,
+        1.0f, 0.5f, 0.0f, 1.0f, -0.75f, 0.0f};
+    const auto gpu_in = Tensor::from_vector(chw, {3, H, W}, Device::CUDA);
+    auto gpu_out = Tensor::empty({H, W, 3}, Device::CUDA, DataType::Float16);
+    lfs::io::cuda::launch_normal_chw_to_uint16_hwc(
+        gpu_in.ptr<float>(), reinterpret_cast<uint16_t*>(gpu_out.data_ptr()), H, W, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    const auto cpu_out = gpu_out.cpu().contiguous();
+    const auto* out = reinterpret_cast<const uint16_t*>(cpu_out.data_ptr());
+    const auto expected_u16 = [](const float v) -> uint16_t {
+        if (!std::isfinite(v))
+            return 0u;
+        const float s = std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f);
+        return static_cast<uint16_t>(std::lround(s * 65535.0f));
+    };
+    for (size_t i = 0; i < N; ++i) {
+        EXPECT_EQ(out[3 * i + 0], expected_u16(chw[0 * N + i])) << "px " << i << " ch 0";
+        EXPECT_EQ(out[3 * i + 1], expected_u16(chw[1 * N + i])) << "px " << i << " ch 1";
+        EXPECT_EQ(out[3 * i + 2], expected_u16(chw[2 * N + i])) << "px " << i << " ch 2";
+    }
+}
 
 TEST(PriorOwnSize, FitPriorToWindowTileMatchesSliceOfFullFit) {
     if (!has_cuda_device())

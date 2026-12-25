@@ -188,9 +188,9 @@ namespace lfs::io::cuda {
         }
     }
 
-    __global__ void normal_chw_to_jpeg2k_hwc_kernel(
+    __global__ void normal_chw_to_uint16_hwc_kernel(
         const float* __restrict__ input,
-        float* __restrict__ output,
+        uint16_t* __restrict__ output,
         const size_t pixel_count) {
 
         const size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -200,7 +200,7 @@ namespace lfs::io::cuda {
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
             const float encoded = fminf(fmaxf(input[c * pixel_count + idx] * 0.5f + 0.5f, 0.0f), 1.0f);
-            output[idx * 3 + c] = encoded;
+            output[idx * 3 + c] = static_cast<uint16_t>(encoded * 65535.0f + 0.5f);
         }
     }
 
@@ -482,19 +482,21 @@ namespace lfs::io::cuda {
         }
     }
 
-    void launch_normal_chw_to_jpeg2k_hwc(
+    void launch_normal_chw_to_uint16_hwc(
         const float* input,
-        float* output,
+        uint16_t* output,
         size_t height,
         size_t width,
         cudaStream_t stream) {
 
         const size_t pixel_count = height * width;
+        if (pixel_count == 0)
+            return;
         const int num_blocks = static_cast<int>((pixel_count + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-        normal_chw_to_jpeg2k_hwc_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
+        normal_chw_to_uint16_hwc_kernel<<<num_blocks, BLOCK_SIZE, 0, stream>>>(
             input, output, pixel_count);
-        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_to_j2k");
+        LFS_CUDA_LAUNCH_CHECK(stream, "io.image.normal_to_u16_hwc");
     }
 
     void launch_jpeg2k_hwc_to_normal_chw(

@@ -2294,27 +2294,36 @@ namespace lfs::io {
         if (shape.rank() != 2) {
             throw std::runtime_error("Expected 2D tensor, got " + std::to_string(shape.rank()) + "D");
         }
-        if ((image.dtype() != DataType::Float32 && !(eight_bit && image.dtype() == DataType::UInt8)) || image.device() != Device::CUDA) {
-            throw std::runtime_error("encode_grayscale_to_jpeg2k expects Float32 CUDA, or UInt8 for an eight-bit mask");
+        const bool uint16_samples = !eight_bit && image.dtype() == DataType::Float16;
+        if ((image.dtype() != DataType::Float32 && !uint16_samples && !(eight_bit && image.dtype() == DataType::UInt8)) ||
+            image.device() != Device::CUDA) {
+            throw std::runtime_error(
+                "encode_grayscale_to_jpeg2k expects Float32/uint16 CUDA, or UInt8 for an eight-bit mask");
         }
 
         const uint32_t height = static_cast<uint32_t>(shape[0]);
         const uint32_t width = static_cast<uint32_t>(shape[1]);
         constexpr uint32_t channels = 1;
 
-        const CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
-        const Tensor hw_float = image.contiguous();
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const CUDAStreamGuard stream_guard(stream);
+        const Tensor hw_input = image.contiguous();
+        hw_input.sync_to_stream(stream);
         Tensor encoded = eight_bit
-                             ? (hw_float.dtype() == DataType::UInt8 ? hw_float : (hw_float * 255.0f).clamp(0.0f, 255.0f).to(DataType::UInt8))
-                             : Tensor::empty(TensorShape({height, width}), Device::CUDA, DataType::Float16);
-        if (!eight_bit) {
+                             ? (hw_input.dtype() == DataType::UInt8
+                                    ? hw_input
+                                    : (hw_input * 255.0f).clamp(0.0f, 255.0f).to(DataType::UInt8))
+                             : (uint16_samples
+                                    ? hw_input
+                                    : Tensor::empty(TensorShape({height, width}), Device::CUDA, DataType::Float16));
+        if (!eight_bit && !uint16_samples) {
             cuda::launch_float32_hwc_to_uint16_hwc(
-                hw_float.ptr<float>(),
+                hw_input.ptr<float>(),
                 reinterpret_cast<uint16_t*>(encoded.data_ptr()),
-                height, width, channels, static_cast<cudaStream_t>(cuda_stream));
+                height, width, channels, stream);
         }
         encoded = encoded.contiguous();
-        if (const auto err = cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
+        if (const auto err = cudaStreamSynchronize(stream);
             err != cudaSuccess) {
             throw std::runtime_error(std::string("Grayscale JPEG2000 staging failed: ") +
                                      cudaGetErrorString(err));
