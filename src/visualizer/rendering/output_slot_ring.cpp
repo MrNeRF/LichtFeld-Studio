@@ -4,10 +4,16 @@
 
 #include "output_slot_ring.hpp"
 
+#include <atomic>
 #include <format>
 #include <stdexcept>
 
 namespace lfs::vis {
+
+    std::uint64_t nextOutputImageGeneration() noexcept {
+        static std::atomic<std::uint64_t> g_next_output_image_generation{0};
+        return g_next_output_image_generation.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
 
     void OutputSlotRing::checkLogical(const std::size_t logical, const std::string_view what) const {
         if (logical >= kOutputSlotCount) [[unlikely]] {
@@ -115,7 +121,8 @@ namespace lfs::vis {
 
     std::uint64_t OutputSlotRing::bumpGeneration(const std::size_t logical) {
         checkLogical(logical, "bumpGeneration");
-        return ++output_generations_[logical];
+        output_generations_[logical] = nextOutputImageGeneration();
+        return output_generations_[logical];
     }
 
     OutputImageSlot& OutputSlotRing::slotAt(const std::size_t logical, const std::size_t ring) {

@@ -212,9 +212,11 @@ TEST(OutputSlotRing, ClearLogicalInvokesPerSlotCallbackAndZerosColumn) {
     ring.slotAt(logical, 1) = makeSlot(0x20, 2);
     ring.slotAt(logical, 2) = makeSlot(0x30, 3);
     ring.markLatest(logical, 2);
-    (void)ring.bumpGeneration(logical);
-    (void)ring.bumpGeneration(logical);
-    EXPECT_EQ(ring.generation(logical), 2u);
+    const auto g1 = ring.bumpGeneration(logical);
+    const auto g2 = ring.bumpGeneration(logical);
+    EXPECT_GT(g1, 0u);
+    EXPECT_GT(g2, g1);
+    EXPECT_EQ(ring.generation(logical), g2);
 
     // Unrelated logical column must survive.
     ring.slotAt(0, 0) = makeSlot(0xAA);
@@ -239,6 +241,9 @@ TEST(OutputSlotRing, ClearLogicalInvokesPerSlotCallbackAndZerosColumn) {
     }
     EXPECT_EQ(ring.latestRingSlot(logical), 0u);
     EXPECT_EQ(ring.generation(logical), 0u);
+    // Subsequent bumps must remain strictly greater than pre-clear generations
+    // so recycled VkImageView handles never alias stale descriptor sets.
+    EXPECT_GT(ring.bumpGeneration(logical), g2);
 
     // Other column intact.
     EXPECT_EQ(ring.slotAt(0, 0).image.image, fakeImage(0xAA));
@@ -276,14 +281,22 @@ TEST(OutputSlotRing, ResetZerosEverything) {
 TEST(OutputSlotRing, GenerationBumpMonotonic) {
     OutputSlotRing ring;
     EXPECT_EQ(ring.generation(0), 0u);
-    EXPECT_EQ(ring.bumpGeneration(0), 1u);
-    EXPECT_EQ(ring.bumpGeneration(0), 2u);
-    EXPECT_EQ(ring.bumpGeneration(0), 3u);
-    EXPECT_EQ(ring.generation(0), 3u);
-    // Independent per logical slot.
-    EXPECT_EQ(ring.bumpGeneration(1), 1u);
-    EXPECT_EQ(ring.generation(0), 3u);
-    EXPECT_EQ(ring.generation(1), 1u);
+    const auto g0_1 = ring.bumpGeneration(0);
+    const auto g0_2 = ring.bumpGeneration(0);
+    const auto g0_3 = ring.bumpGeneration(0);
+    EXPECT_GT(g0_1, 0u);
+    EXPECT_GT(g0_2, g0_1);
+    EXPECT_GT(g0_3, g0_2);
+    EXPECT_EQ(ring.generation(0), g0_3);
+    // Distinct logical slots and post-reset bumps never reuse prior generations.
+    const auto g1_1 = ring.bumpGeneration(1);
+    EXPECT_GT(g1_1, g0_3);
+    EXPECT_EQ(ring.generation(0), g0_3);
+    EXPECT_EQ(ring.generation(1), g1_1);
+
+    ring.reset();
+    EXPECT_EQ(ring.generation(0), 0u);
+    EXPECT_GT(ring.bumpGeneration(0), g1_1);
 }
 
 TEST(OutputSlotRing, OutOfRangeWaitIsNoOpSuccess) {

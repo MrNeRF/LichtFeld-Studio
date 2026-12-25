@@ -19,6 +19,12 @@
 
 namespace lfs::vis {
 
+    // Process-wide strictly monotonic generation counter shared across Vulkan
+    // output renderers (VkSplat and point-cloud). Never resets to 0 on ring
+    // clear/reset so recycled VkImageView handles cannot alias stale descriptor
+    // caches in VulkanDepthBlitPass or VulkanViewportPass.
+    [[nodiscard]] LFS_VIS_API std::uint64_t nextOutputImageGeneration() noexcept;
+
     // Per (logical × ring) image payload + bookkeeping. Slot images are
     // non-owning copies; OutputImagePool owns destruction via the serials.
     struct OutputImageSlot {

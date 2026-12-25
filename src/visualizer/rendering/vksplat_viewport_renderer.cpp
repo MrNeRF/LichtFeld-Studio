@@ -2796,7 +2796,8 @@ namespace lfs::vis {
         render_complete_external_ = {};
         render_complete_timeline_ = VK_NULL_HANDLE;
         vulkan_render_complete_timeline_ = VK_NULL_HANDLE;
-        last_submitted_render_value_ = 0;
+        last_submitted_render_value_.store(0, std::memory_order_release);
+        ring_graphics_consumer_serial_.fill(0);
         last_lod_page_borrow_value_ = 0;
         retired_input_storages_.clear();
         ring_.reset();
@@ -4014,8 +4015,18 @@ namespace lfs::vis {
 
         // This is the viewer's next use of the shared block (including the
         // training-start prime), so a prior idle boundary no longer permits the
-        // trainer to trim below the viewer's tracked high-water.
+        // trainer to trim below the viewer's tracked high-water. Raise the
+        // floor to at least required_bytes before checking capacity so a
+        // training boundary shrink between ensureSharedScratchArena() and
+        // active_shared_guard acquisition cannot trim below this frame's need.
         shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
+        {
+            std::size_t floor = shared_scratch_.viewer_high_water_bytes.load(std::memory_order_acquire);
+            while (floor < required_bytes &&
+                   !shared_scratch_.viewer_high_water_bytes.compare_exchange_weak(
+                       floor, required_bytes, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            }
+        }
 
         // 12.5% headroom keeps sparse chunk regrows infrequent without
         // over-committing 50% dead tail above the live requirement. Only the
@@ -4049,11 +4060,12 @@ namespace lfs::vis {
         // The per-region rows are published by bindSharedScratchBuffers (the single
         // source of truth for the breakdown); here we only refresh the capacity gauge.
         const auto publish_capacity = [this]() {
+            const std::size_t cap = shared_scratch_.bytes.load(std::memory_order_acquire);
             auto& profiler = lfs::diagnostics::VramProfiler::instance();
             profiler.setGauge("vram.audit.shared_scratch.capacity",
-                              static_cast<double>(shared_scratch_.bytes));
+                              static_cast<double>(cap));
             // C4: first-class process field for ledger root E (shared scratch).
-            profiler.setSharedScratchBytes(shared_scratch_.bytes);
+            profiler.setSharedScratchBytes(cap);
         };
 
         // Grow callback handed to the arena: training-thread append of CUDA
@@ -4061,13 +4073,18 @@ namespace lfs::vis {
         // the render thread in reimportSharedScratchIfGrown.
         const auto make_grow_fn = [this](std::shared_ptr<lfs::core::ExportableBlock> block) {
             return [this, block = std::move(block)](std::size_t need) -> std::size_t {
+                std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
                 const std::size_t exact_need = alignUp(need, kSharedScratchPageBytes);
                 auto grew = lfs::core::growExportableDeviceBlock(block, exact_need);
                 if (!grew) {
                     LOG_ERROR("VkSplat shared scratch grow to {} MiB failed: {}",
                               exact_need >> 20, grew.error());
                 }
-                return block->committedPrefixBytes();
+                const std::size_t committed = block->committedPrefixBytes();
+                if (shared_scratch_.block == block) {
+                    shared_scratch_.bytes.store(committed, std::memory_order_release);
+                }
+                return committed;
             };
         };
 
@@ -4077,7 +4094,8 @@ namespace lfs::vis {
         // while cuMemUnmap/cuMemRelease tears down a chunk.
         const auto make_shrink_fn = [this](std::shared_ptr<lfs::core::ExportableBlock> block) {
             return [this, block = std::move(block)](std::size_t target) -> std::size_t {
-                if (!prepareSharedScratchForArenaShrink(block)) {
+                std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+                if (!prepareSharedScratchForArenaShrinkLocked(block)) {
                     return 0;
                 }
                 auto shrunk = lfs::core::shrinkExportableDeviceBlock(block, target);
@@ -4085,13 +4103,14 @@ namespace lfs::vis {
                     LOG_WARN("VkSplat shared scratch shrink failed: {}", shrunk.error());
                     return 0;
                 }
-                shared_scratch_.bytes = block->committedPrefixBytes();
-                ++shared_scratch_.generation;
+                const std::size_t committed = block->committedPrefixBytes();
+                shared_scratch_.bytes.store(committed, std::memory_order_release);
+                shared_scratch_.generation.fetch_add(1, std::memory_order_acq_rel);
                 auto& profiler = lfs::diagnostics::VramProfiler::instance();
                 profiler.setGauge("vram.audit.shared_scratch.capacity",
-                                  static_cast<double>(shared_scratch_.bytes));
-                profiler.setSharedScratchBytes(shared_scratch_.bytes);
-                return shared_scratch_.bytes;
+                                  static_cast<double>(committed));
+                profiler.setSharedScratchBytes(committed);
+                return committed;
             };
         };
         const auto make_minimum_size_fn = [this]() -> std::size_t {
@@ -4145,8 +4164,22 @@ namespace lfs::vis {
         }
 
         // Fast path: an installed block already large enough for this frame.
-        if (shared_scratch_.block && shared_scratch_.bytes >= required_bytes &&
-            shared_scratch_.imported_buffer.buffer != VK_NULL_HANDLE) {
+        bool fast_path_ready = false;
+        bool fast_path_reimport_pending = false;
+        {
+            std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+            if (shared_scratch_.block) {
+                const std::size_t committed = shared_scratch_.bytes.load(std::memory_order_acquire);
+                if (committed >= required_bytes) {
+                    if (shared_scratch_.imported_buffer.buffer != VK_NULL_HANDLE) {
+                        fast_path_ready = true;
+                    } else {
+                        fast_path_reimport_pending = true;
+                    }
+                }
+            }
+        }
+        if (fast_path_ready) {
             if (shared_scratch_.installed_in_training_arena || try_install_existing()) {
                 shared_scratch_.installed_in_training_arena = true;
                 publish_capacity();
@@ -4155,14 +4188,12 @@ namespace lfs::vis {
             return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
         }
 
-        // Training growth deliberately detaches the stale Vulkan import before
-        // replacing the CUDA physical handle. Keep using that same block and let
-        // reimportSharedScratchIfGrown() recreate the import after the render owns
-        // the arena frame. Falling through to first allocation here would try to
-        // install a second reserve while the grown block is still authoritative.
-        if (shared_scratch_.block &&
-            shared_scratch_.imported_buffer.buffer == VK_NULL_HANDLE &&
-            shared_scratch_.bytes >= required_bytes) {
+        // Training growth/shrink deliberately detaches the stale Vulkan import
+        // before modifying CUDA physical handles. Keep using that same block and
+        // let reimportSharedScratchIfGrown() recreate the import after the render
+        // owns the arena frame. Falling through to first allocation here would try
+        // to install a second reserve while the grown block is still authoritative.
+        if (fast_path_reimport_pending) {
             if (shared_scratch_.installed_in_training_arena || try_install_existing()) {
                 shared_scratch_.installed_in_training_arena = true;
                 return {};
@@ -4176,6 +4207,7 @@ namespace lfs::vis {
             void* const device_ptr = shared_scratch_.block->device_ptr;
             std::string commit_error;
             const auto commit = [&](std::size_t new_size) -> bool {
+                std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
                 auto grew = lfs::core::growExportableDeviceBlock(shared_scratch_.block, new_size);
                 if (!grew) {
                     commit_error = grew.error();
@@ -4196,8 +4228,8 @@ namespace lfs::vis {
                     commit_error = context.lastError();
                     return false;
                 }
-                shared_scratch_.bytes = shared_scratch_.block->committedPrefixBytes();
-                ++shared_scratch_.generation;
+                shared_scratch_.bytes.store(shared_scratch_.block->committedPrefixBytes(), std::memory_order_release);
+                shared_scratch_.generation.fetch_add(1, std::memory_order_acq_rel);
                 return true;
             };
             const std::size_t exact_required_bytes = alignUp(required_bytes, kSharedScratchPageBytes);
@@ -4228,8 +4260,8 @@ namespace lfs::vis {
             publish_capacity();
             LOG_DEBUG(
                 "vksplat.scratch.arena.grow bytes={}MiB generation={} (stable address)",
-                shared_scratch_.bytes >> 20,
-                shared_scratch_.generation);
+                shared_scratch_.bytes.load(std::memory_order_acquire) >> 20,
+                shared_scratch_.generation.load(std::memory_order_acquire));
             return {};
         }
 
@@ -4268,11 +4300,14 @@ namespace lfs::vis {
         // is busy right now so the next retry installs it directly without
         // destroying and reallocating VMM + VkDeviceMemory on every frame.
         releaseSharedScratchImportOnly();
-        shared_scratch_.block = std::move(*block_result);
-        shared_scratch_.imported_buffer = imported;
-        shared_scratch_.bytes = shared_scratch_.block->committedPrefixBytes();
-        shared_scratch_.installed_in_training_arena = installed;
-        ++shared_scratch_.generation;
+        {
+            std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+            shared_scratch_.block = std::move(*block_result);
+            shared_scratch_.imported_buffer = imported;
+            shared_scratch_.bytes.store(shared_scratch_.block->committedPrefixBytes(), std::memory_order_release);
+            shared_scratch_.installed_in_training_arena = installed;
+            shared_scratch_.generation.fetch_add(1, std::memory_order_acq_rel);
+        }
         if (!installed) {
             return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
         }
@@ -4281,14 +4316,15 @@ namespace lfs::vis {
 
         LOG_DEBUG(
             "vksplat.scratch.arena.alloc bytes={}MiB reserve={}MiB generation={}",
-            shared_scratch_.bytes >> 20,
+            shared_scratch_.bytes.load(std::memory_order_acquire) >> 20,
             reserve_bytes >> 20,
-            shared_scratch_.generation);
+            shared_scratch_.generation.load(std::memory_order_acquire));
         return {};
     }
 
     std::expected<void, std::string>
     VksplatViewportRenderer::reimportSharedScratchIfGrown(VulkanContext& context) {
+        std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
         if (!shared_scratch_.block) {
             return {};
         }
@@ -4318,21 +4354,22 @@ namespace lfs::vis {
                     context.lastError()));
             }
         } else {
-            shared_scratch_.bytes = shared_scratch_.block->committedPrefixBytes();
+            shared_scratch_.bytes.store(shared_scratch_.block->committedPrefixBytes(), std::memory_order_release);
             return {};
         }
-        shared_scratch_.bytes = shared_scratch_.block->committedPrefixBytes();
-        ++shared_scratch_.generation;
+        const std::size_t committed = shared_scratch_.block->committedPrefixBytes();
+        shared_scratch_.bytes.store(committed, std::memory_order_release);
+        const std::uint64_t gen = shared_scratch_.generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         {
             auto& profiler = lfs::diagnostics::VramProfiler::instance();
             profiler.setGauge("vram.audit.shared_scratch.capacity",
-                              static_cast<double>(shared_scratch_.bytes));
-            profiler.setSharedScratchBytes(shared_scratch_.bytes);
+                              static_cast<double>(committed));
+            profiler.setSharedScratchBytes(committed);
         }
         LOG_DEBUG(
             "vksplat.scratch.arena.bind_chunks bytes={}MiB generation={} bound={}",
-            shared_scratch_.bytes >> 20,
-            shared_scratch_.generation,
+            committed >> 20,
+            gen,
             shared_scratch_.imported_buffer.bound_chunks);
         return {};
     }
@@ -4370,15 +4407,22 @@ namespace lfs::vis {
         return ensureSharedScratchArena(context, required_shared_scratch);
     }
 
-    void VksplatViewportRenderer::bindSharedScratchBuffers(
+    bool VksplatViewportRenderer::bindSharedScratchBuffers(
         const std::size_t num_splats,
         const std::size_t visible_capacity,
         const bool macro_chain,
         const std::size_t sort_capacity,
         const std::size_t image_width,
         const std::size_t image_height) {
-        if (shared_scratch_.imported_buffer.buffer == VK_NULL_HANDLE) {
-            return;
+        VulkanContext::ExternalBuffer imported_snapshot{};
+        std::size_t committed_bytes = 0;
+        {
+            std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+            if (shared_scratch_.imported_buffer.buffer == VK_NULL_HANDLE) {
+                return false;
+            }
+            imported_snapshot = shared_scratch_.imported_buffer;
+            committed_bytes = shared_scratch_.bytes.load(std::memory_order_acquire);
         }
         // Callers pass logical extents; pixel/tile rows size from the 64-px bucket.
         // Must mirror estimateSharedScratchBytes exactly.
@@ -4404,7 +4448,7 @@ namespace lfs::vis {
         // All region views below collapse to this parent in the barrier planner;
         // without adoption the whole shared-scratch path stays conservative
         // (spec §2.2, sweep_d F-D03).
-        renderer_.trackExternalParent(shared_scratch_.imported_buffer.buffer);
+        renderer_.trackExternalParent(imported_snapshot.buffer);
 
         std::size_t cursor = 0;
         const auto bind_bytes = [&](auto& typed_buffer, const std::size_t bytes) {
@@ -4413,7 +4457,7 @@ namespace lfs::vis {
             renderer_.destroyBuffer(dev);
             cursor = alignUp(cursor, kRegionAlignment);
             const std::size_t capacity = alignUp(std::max<std::size_t>(bytes, 4), kRegionAlignment);
-            dev = makeResizableRegionView(shared_scratch_.imported_buffer, cursor, capacity);
+            dev = makeResizableRegionView(imported_snapshot, cursor, capacity);
             dev.label = label;
             cursor += capacity;
         };
@@ -4488,17 +4532,24 @@ namespace lfs::vis {
         bind_count(buffers_._sorting_histogram_cumsum,
                    _CEIL_DIV(sort_region_elems, std::size_t{512 * 8}) * 256);
 
+        if (cursor > committed_bytes) {
+            LOG_ERROR(
+                "VkSplat shared-scratch binding ({} MiB) exceeds committed block ({} MiB); refusing unbound sparse dispatch",
+                (cursor + (1u << 20) - 1u) >> 20,
+                committed_bytes >> 20);
+            detachSharedScratchBuffers();
+            return false;
+        }
+
         // Track the current frame's scratch requirement (not a forever-monotonic
         // high-water mark) so boundary shrinks can reclaim VRAM when splat count
         // or viewport size drops.
         shared_scratch_.viewer_high_water_bytes.store(cursor, std::memory_order_release);
-        LFS_DEBUG_ASSERT_MSG(
-            cursor <= shared_scratch_.bytes,
-            "viewer shared-scratch binding exceeds the committed shared block");
+        shared_scratch_.bound.store(true, std::memory_order_release);
 
         // Attribute the committed arena exactly: each region's span comes straight from
         // the bind cursor, and reserve_unbound is the committed-but-unbound remainder.
-        // Their sum equals shared_scratch_.bytes (the real committed VMM footprint), so
+        // Their sum equals committed_bytes (the real committed VMM footprint), so
         // the HUD breaks the single "shared" row into its true components with no estimate.
         auto& profiler = lfs::diagnostics::VramProfiler::instance();
         const auto record_region = [&](const char* region, const std::size_t bytes) {
@@ -4510,8 +4561,9 @@ namespace lfs::vis {
         record_region("pixel", pixel_end - tiles_end);
         record_region("scan", cursor - pixel_end);
         record_region("reserve_unbound",
-                      shared_scratch_.bytes > cursor ? shared_scratch_.bytes - cursor : 0);
+                      committed_bytes > cursor ? committed_bytes - cursor : 0);
         profiler.setGauge("vram.audit.shared_scratch.vksplat_view_bytes", static_cast<double>(cursor));
+        return true;
     }
 
     void VksplatViewportRenderer::releasePrivateScratchBuffers() {
@@ -4689,8 +4741,13 @@ namespace lfs::vis {
 
     void VksplatViewportRenderer::detachSharedScratchBuffers() {
         stochastic_projection_cache_ = {};
-        const VkBuffer shared_buffer = shared_scratch_.imported_buffer.buffer;
+        VkBuffer shared_buffer = VK_NULL_HANDLE;
+        {
+            std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+            shared_buffer = shared_scratch_.imported_buffer.buffer;
+        }
         if (shared_buffer == VK_NULL_HANDLE) {
+            shared_scratch_.bound.store(false, std::memory_order_release);
             return;
         }
         renderer_.untrackExternalParent(shared_buffer);
@@ -4746,6 +4803,7 @@ namespace lfs::vis {
 
         buffers_.num_indices = 0;
         buffers_.is_unsorted_1 = true;
+        shared_scratch_.bound.store(false, std::memory_order_release);
     }
 
     void VksplatViewportRenderer::releaseScratchOnIdle(const bool release_shared,
@@ -4798,21 +4856,25 @@ namespace lfs::vis {
         }
     }
 
-    bool VksplatViewportRenderer::prepareSharedScratchForArenaShrink(
+    bool VksplatViewportRenderer::prepareSharedScratchForArenaShrinkLocked(
         const std::shared_ptr<lfs::core::ExportableBlock>& block) {
-        std::lock_guard<std::mutex> readback_lock(readback_mutex_);
         if (!shared_scratch_.block || shared_scratch_.block != block) {
+            return false;
+        }
+        // Fail closed if the viewer currently holds shared-scratch buffer bindings;
+        // buffers_ / renderer_ are viewer-thread owned and must never be mutated
+        // from the training thread.
+        if (shared_scratch_.bound.load(std::memory_order_acquire)) {
             return false;
         }
 
         // The arena has already waited on the external release semaphore. Keep
         // this independent timeline check as a fail-closed guard for callers
         // that reach the callback through a future boundary path.
-        if (!renderTimelineValueRetired(last_submitted_render_value_)) {
+        if (!renderTimelineValueRetired(last_submitted_render_value_.load(std::memory_order_acquire))) {
             return false;
         }
 
-        detachSharedScratchBuffers();
         if (shared_scratch_.imported_buffer.buffer != VK_NULL_HANDLE) {
             if (context_ == nullptr) {
                 return false;
@@ -4824,23 +4886,29 @@ namespace lfs::vis {
 
     void VksplatViewportRenderer::releaseSharedScratchImportOnly() {
         detachSharedScratchBuffers();
-        if (shared_scratch_.imported_buffer.buffer != VK_NULL_HANDLE) {
-            retireSharedScratchBuffer(std::move(shared_scratch_.imported_buffer));
+        VulkanContext::ExternalBuffer old_import{};
+        std::size_t prev_bytes = 0;
+        {
+            std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
+            old_import = std::move(shared_scratch_.imported_buffer);
+            shared_scratch_.imported_buffer = {};
+            prev_bytes = shared_scratch_.bytes.exchange(0, std::memory_order_acq_rel);
+            shared_scratch_.block.reset();
+            shared_scratch_.viewer_high_water_bytes.store(0, std::memory_order_release);
+            shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
+            shared_scratch_.generation.store(0, std::memory_order_release);
+            shared_scratch_.installed_in_training_arena = false;
         }
-        if (shared_scratch_.bytes != 0) {
+        if (old_import.buffer != VK_NULL_HANDLE) {
+            retireSharedScratchBuffer(std::move(old_import));
+        }
+        if (prev_bytes != 0) {
             auto& profiler = lfs::diagnostics::VramProfiler::instance();
             profiler.clearScope("shared.scratch");
             profiler.setGauge("vram.audit.shared_scratch.capacity", 0.0);
             profiler.setGauge("vram.audit.shared_scratch.vksplat_view_bytes", 0.0);
             profiler.setSharedScratchBytes(0);
         }
-        shared_scratch_.block.reset();
-        shared_scratch_.imported_buffer = {};
-        shared_scratch_.bytes = 0;
-        shared_scratch_.viewer_high_water_bytes.store(0, std::memory_order_release);
-        shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
-        shared_scratch_.generation = 0;
-        shared_scratch_.installed_in_training_arena = false;
     }
 
     void VksplatViewportRenderer::releaseSharedScratchArena() {
@@ -5676,11 +5744,12 @@ namespace lfs::vis {
                     pass,
                     vkHandleValue(render_complete_timeline_),
                     vkHandleValue(vulkan_render_complete_timeline_),
-                    last_submitted_render_value_),
+                    last_submitted_render_value_.load(std::memory_order_acquire)),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         }
-        if (last_submitted_render_value_ == std::numeric_limits<std::uint64_t>::max()) {
+        if (last_submitted_render_value_.load(std::memory_order_acquire) ==
+            std::numeric_limits<std::uint64_t>::max()) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::ResourceExhausted,
                 .domain = lfs::ErrorDomain::Rendering,
@@ -5689,7 +5758,7 @@ namespace lfs::vis {
                     "(timeline={:#x}, last_submitted_value={}, uint64_max={})",
                     pass,
                     vkHandleValue(render_complete_timeline_),
-                    last_submitted_render_value_,
+                    last_submitted_render_value_.load(std::memory_order_acquire),
                     std::numeric_limits<std::uint64_t>::max()),
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
@@ -5698,7 +5767,7 @@ namespace lfs::vis {
         // Failed recording leaves last_submitted_render_value_ unchanged. The caller
         // commits only after vkQueueSubmit accepts the timeline signal; a host
         // cancellation signal could overtake an outstanding queue signal.
-        return last_submitted_render_value_ + 1;
+        return last_submitted_render_value_.load(std::memory_order_acquire) + 1;
     }
 
     lfs::Status VksplatViewportRenderer::waitForRingSlot(
@@ -5757,7 +5826,41 @@ namespace lfs::vis {
         }
         // Ring-cell pin (#1574): replace the serialization the old host fence wait
         // provided against the next compute-queue render of this frame-ring cell.
-        return waitReadbackPinsForFrameRingCell(ring_slot);
+        if (auto pin_status = waitReadbackPinsForFrameRingCell(ring_slot); !pin_status) {
+            return pin_status;
+        }
+        // On dedicated async-compute GPUs, the 2-slot training output ring (or a
+        // cached GUI frame) can still have a graphics frame in flight sampling
+        // `ring_slot` even after the compute timeline for that slot has signaled.
+        // Wait for the graphics consumer before async compute transitions/writes
+        // the slot's output images.
+        if (context_ != nullptr && context_->hasDedicatedComputeQueue() &&
+            ring_slot < ring_graphics_consumer_serial_.size()) {
+            const std::uint64_t submitted_gfx = context_->lastFrameSubmitSerial();
+            std::uint64_t required_retired = ring_graphics_consumer_serial_[ring_slot];
+            for (std::size_t logical = 0; logical < OutputSlotRing::kOutputSlotCount; ++logical) {
+                const auto& slot = ring_.slotAt(logical, ring_slot);
+                if (slot.image.image != VK_NULL_HANDLE &&
+                    ring_.latestRingSlot(logical) == ring_slot) {
+                    required_retired = std::max(required_retired, submitted_gfx);
+                }
+            }
+            if (required_retired != 0 &&
+                submitted_gfx >= required_retired &&
+                context_->retiredFrameSubmitSerial() < required_retired) {
+                if (!context_->waitForSubmittedFrames()) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::DeadlineExceeded,
+                        .domain = lfs::ErrorDomain::Rendering,
+                        .user_message = std::format(
+                            "VkSplat {} ring-slot graphics retirement wait failed (slot={}, required_serial={}): {}",
+                            reason, ring_slot, required_retired, context_->lastError()),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+            }
+        }
+        return {};
     }
 
     lfs::Status VksplatViewportRenderer::waitReadbackPinsForFrameRingCell(
@@ -7744,7 +7847,7 @@ namespace lfs::vis {
 
         const auto& output = ring_.latestSlot(outputSlotIndex(output_slot));
         const std::uint64_t completion_value =
-            std::max(output.completion_value, last_submitted_render_value_);
+            std::max(output.completion_value, last_submitted_render_value_.load(std::memory_order_acquire));
         if (vulkan_render_complete_timeline_ == VK_NULL_HANDLE || completion_value == 0) {
             return std::unexpected(
                 "VkSplat depth readback has no submitted render completion to wait on");
@@ -9270,9 +9373,9 @@ namespace lfs::vis {
                 "(timeline={:#x}, candidate_value={}, last_submitted_value={})",
                 vkHandleValue(render_complete_timeline_),
                 completion_value,
-                last_submitted_render_value_));
+                last_submitted_render_value_.load(std::memory_order_acquire)));
         }
-        last_submitted_render_value_ = completion_value;
+        last_submitted_render_value_.store(completion_value, std::memory_order_release);
         if (overlay_arena_guard) {
             overlay_arena_guard->awaitVulkanRelease(render_complete_cuda_.handle(), completion_value, render_stream_);
         }
@@ -9284,6 +9387,9 @@ namespace lfs::vis {
         }
 
         ring_.publishCompletion(ring_slot, completion_value);
+        if (context_ != nullptr && ring_slot < ring_graphics_consumer_serial_.size()) {
+            ring_graphics_consumer_serial_[ring_slot] = context_->lastFrameSubmitSerial() + 1;
+        }
         auto& updated_output = ring_.slotAt(outputSlotIndex(output_slot), ring_slot);
         updated_output.completion_value = completion_value;
         updated_output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
@@ -10029,8 +10135,8 @@ namespace lfs::vis {
                 estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
                                            wave_capacity, image_width, image_height) >>
                     20,
-                shared_scratch_.bytes >> 20,
-                shared_scratch_.generation,
+                shared_scratch_.bytes.load(std::memory_order_acquire) >> 20,
+                shared_scratch_.generation.load(std::memory_order_acquire),
                 wave_capacity,
                 sort_region_elems,
                 buffers_.num_indices,
@@ -10118,13 +10224,32 @@ namespace lfs::vis {
                 }
                 // Now that the render owns the arena frame (training is
                 // excluded), it is safe to re-import the block if training grew
-                // it in place since the last frame — the handle/size are stable.
+                // or shrank it since the last frame — the handle/size are stable.
                 if (auto rok = reimportSharedScratchIfGrown(context); !rok) {
                     release_guard_on_activation_error();
                     return std::unexpected(rok.error());
                 }
-                bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
-                                         wave_capacity, image_width, image_height);
+                const std::size_t committed_shared_scratch =
+                    shared_scratch_.bytes.load(std::memory_order_acquire);
+                if (committed_shared_scratch < required_shared_scratch) {
+                    if (use_group_guard) {
+                        pending_group_scratch_bytes_ =
+                            std::max(pending_group_scratch_bytes_, required_shared_scratch);
+                    }
+                    release_guard_on_activation_error();
+                    return std::unexpected(std::format(
+                        "{}; reason=VkSplat shared scratch training rasterizer arena is busy (shrunk to {}MiB below required {}MiB)",
+                        shared_scratch_context(),
+                        committed_shared_scratch >> 20,
+                        (required_shared_scratch + (1u << 20) - 1u) >> 20));
+                }
+                if (!bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
+                                              wave_capacity, image_width, image_height)) {
+                    release_guard_on_activation_error();
+                    return std::unexpected(std::format(
+                        "{}; reason=VkSplat shared scratch training rasterizer arena is busy (binding exceeded committed capacity)",
+                        shared_scratch_context()));
+                }
                 shared_scratch_bound = true;
                 // Order a second split-view panel strictly after the first
                 // panel's compute work on the same shared scratch block.
@@ -10136,7 +10261,7 @@ namespace lfs::vis {
                 }
                 LOG_PERF("vksplat.memory.shared_scratch required={}MiB capacity={}MiB wave_capacity={} sort_region_elems={} splats={}",
                          required_shared_scratch >> 20,
-                         shared_scratch_.bytes >> 20,
+                         shared_scratch_.bytes.load(std::memory_order_acquire) >> 20,
                          wave_capacity,
                          sort_region_elems,
                          active_splat_count);
@@ -10255,6 +10380,7 @@ namespace lfs::vis {
                 if (use_group_guard) {
                     shared_scratch_group_->backing_abandoned = true;
                 }
+                std::lock_guard<std::mutex> scratch_lock(shared_scratch_.mutex);
                 try {
                     quarantined_scratch_buffers_.emplace_back(
                         std::move(shared_scratch_.block),
@@ -10264,8 +10390,8 @@ namespace lfs::vis {
                 }
                 shared_scratch_.block.reset();
                 shared_scratch_.imported_buffer = {};
-                shared_scratch_.bytes = 0;
-                ++shared_scratch_.generation;
+                shared_scratch_.bytes.store(0, std::memory_order_release);
+                shared_scratch_.generation.fetch_add(1, std::memory_order_acq_rel);
             };
             try {
                 renderer_.waitForPendingBatch();
@@ -10686,12 +10812,12 @@ namespace lfs::vis {
                 "(timeline={:#x}, candidate_value={}, last_submitted_value={})",
                 vkHandleValue(render_complete_timeline_),
                 completion_value,
-                last_submitted_render_value_));
+                last_submitted_render_value_.load(std::memory_order_acquire)));
         }
         // The batch (and its timeline signal) is submitted; hand the release to
         // the arena and the trainer before optional timing bookkeeping or guard
         // teardown lets training reuse the scratch this batch still reads.
-        last_submitted_render_value_ = completion_value;
+        last_submitted_render_value_.store(completion_value, std::memory_order_release);
         last_render_used_macro_chain_ = higs_active;
         resident_depth_wave_armed_ = armed_depth_waves;
         resident_depth_wave_capacity_ = wave_capacity;
@@ -10742,6 +10868,9 @@ namespace lfs::vis {
             releaseLegacyWarmupBuffers(completion_value);
         }
         ring_.publishCompletion(ring_slot, completion_value);
+        if (context_ != nullptr && ring_slot < ring_graphics_consumer_serial_.size()) {
+            ring_graphics_consumer_serial_[ring_slot] = context_->lastFrameSubmitSerial() + 1;
+        }
         auto& output = ring_.slotAt(outputSlotIndex(output_slot), ring_slot);
         output.completion_value = completion_value;
         output.full_exact_depth = publishesFullExactDepth(request, depth_capture_mode_);

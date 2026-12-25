@@ -4777,7 +4777,7 @@ namespace lfs::vis {
         }
 
         const bool render_point_cloud = frame_settings.point_cloud_mode || !has_visible_gaussian_model;
-        const auto release_inactive_point_cloud = [this, &context]() {
+        const auto release_inactive_point_cloud = [this, &context, &rendered_image, &pending_split_view]() {
             if (!point_cloud_vulkan_renderer_ && !point_cloud_colors_cache_.is_valid()) {
                 return;
             }
@@ -4788,6 +4788,9 @@ namespace lfs::vis {
             if (last_vulkan_context_ &&
                 last_vulkan_context_->retiredFrameSubmitSerial() < point_cloud_last_frame_serial_) {
                 return;
+            }
+            if (point_cloud_vulkan_renderer_ && !rendered_image && !pending_split_view.enabled) {
+                unbindViewportSceneImage();
             }
             point_cloud_colors_cache_ = {};
             point_cloud_colors_cache_key_ = nullptr;
@@ -5946,10 +5949,8 @@ namespace lfs::vis {
                                       render_error.empty() ? "missing image payload" : render_error);
             LOG_ERROR("Failed to render Vulkan viewport image: {}",
                       render_error.empty() ? "missing image payload" : render_error);
-            clearVulkanViewportImageState();
+            retireViewportOutput();
             if (!has_point_cloud) {
-                // The last mesh frame may still depth-test against the point-cloud image.
-                clearVulkanMeshFrame();
                 release_inactive_point_cloud();
             }
             return {};

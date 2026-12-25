@@ -11,6 +11,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/cuda_vulkan_interop.hpp"
+#include "rendering/output_slot_ring.hpp"
 #include "rendering/vulkan_wait.hpp"
 #include "vulkan_external_tensor.hpp"
 #include "window/vulkan_result.hpp"
@@ -3205,7 +3206,7 @@ namespace lfs::vis {
 
             slot.color_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             slot.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            ++slot.generation;
+            slot.generation = nextOutputImageGeneration();
             slot.clip_to_view = req.view * glm::inverse(req.view_projection);
             slot.pixel_geometry = req.pixel_geometry.valid()
                                       ? req.pixel_geometry
