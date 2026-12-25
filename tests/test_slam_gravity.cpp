@@ -226,3 +226,23 @@ TEST(Gravity, ActionCamera5ProStabilizedQ9IngestsAttitudeAndGravity) {
     EXPECT_TRUE(m_with_fps.isStabilizedAttitude());
     EXPECT_EQ(m_with_fps.sampleCount(), 1u);
 }
+
+TEST(SlamGravityAlignment, GpsEnuAlignmentProducesRightHandedEastDownNorthFrame) {
+    using namespace lfs::slam;
+    // Arbitrary orthonormal map frame rotated 30 deg about X and 45 deg about Z from ENU.
+    const glm::dmat3 R_map_from_enu =
+        glm::mat3_cast(glm::angleAxis(0.78, glm::dvec3(0.0, 0.0, 1.0)) *
+                       glm::angleAxis(0.52, glm::dvec3(1.0, 0.0, 0.0)));
+    const auto align = makeGpsEnuAlignment(R_map_from_enu, 42, 1.15);
+    ASSERT_TRUE(align.available);
+    EXPECT_EQ(align.source, GravitySource::Gps);
+    EXPECT_STREQ(gravitySourceName(align.source), "gps");
+    EXPECT_NEAR(glm::determinant(align.rotation), 1.0, 1e-6);
+
+    const glm::dvec3 east_out = align.rotation * R_map_from_enu[0];
+    const glm::dvec3 north_out = align.rotation * R_map_from_enu[1];
+    const glm::dvec3 up_out = align.rotation * R_map_from_enu[2];
+    EXPECT_NEAR(glm::length(east_out - glm::dvec3(1.0, 0.0, 0.0)), 0.0, 1e-6);
+    EXPECT_NEAR(glm::length(up_out - glm::dvec3(0.0, -1.0, 0.0)), 0.0, 1e-6);
+    EXPECT_NEAR(glm::length(north_out - glm::dvec3(0.0, 0.0, 1.0)), 0.0, 1e-6);
+}

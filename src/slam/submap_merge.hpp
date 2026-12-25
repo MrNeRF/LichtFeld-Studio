@@ -6,6 +6,7 @@
 #include "engine/geometry.hpp"
 #include "engine/map.hpp"
 #include "engine/place_db.hpp"
+#include "engine/slam_engine.hpp"
 #include "video.hpp"
 
 #include <Eigen/Core>
@@ -126,6 +127,7 @@ namespace lfs::slam {
         std::unique_ptr<engine::SlamMap> merged_map;
         engine::CameraModel merged_camera;
         SubmapMergeReport merge_report;
+        engine::SlamEngine::GpsMetricReport gps_metric_report;
         size_t total_frames_processed = 0;
         size_t workers_used = 0;
         VideoCounterTotals video_counters;

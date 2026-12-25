@@ -393,6 +393,18 @@ namespace lfs::slam {
                     result.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
                 }
             }
+            if (!result.gpmf || result.gpmf->gps.size() < 2) {
+                if (auto srt = readSrtMetadata(video, stop)) {
+                    if (!report.contains("telemetry_format"))
+                        report["telemetry_format"] = "srt";
+                    report["has_gps"] = true;
+                    report["srt_format"] = srt->format;
+                    report["srt_gps_samples"] = srt->gps.size();
+                    if (!srt->source_path.empty())
+                        report["srt_path"] = core::path_to_utf8(srt->source_path);
+                    result.srt = std::make_shared<const SrtMetadata>(std::move(*srt));
+                }
+            }
             if (report["video_tracks"].size() == 1) {
                 const auto& track = report["video_tracks"][0];
                 const int w = track.at("width").get<int>();
@@ -558,6 +570,16 @@ namespace lfs::slam {
         }
         if (inspected != dji_tracks)
             throw std::runtime_error("DJI calibration headers were unavailable within the bounded metadata prefix");
+        if (!result.gpmf || result.gpmf->gps.size() < 2) {
+            if (auto srt = readSrtMetadata(video, stop)) {
+                report["has_gps"] = true;
+                report["srt_format"] = srt->format;
+                report["srt_gps_samples"] = srt->gps.size();
+                if (!srt->source_path.empty())
+                    report["srt_path"] = core::path_to_utf8(srt->source_path);
+                result.srt = std::make_shared<const SrtMetadata>(std::move(*srt));
+            }
+        }
         report["scanned_packet_bytes"] = scanned_bytes;
         appendRecordingLensReport(result);
         return result;

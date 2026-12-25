@@ -1213,7 +1213,18 @@ namespace lfs::slam {
                 imu_est.stabilized_imu = gravity_is_stabilized;
                 if (imu_est.available && (!imu_est.stabilized_imu || state.gravity_alignment.source != GravitySource::VisualNormals)) {
                     state.gravity_alignment = imu_est;
-                } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
+                } else if (engine && engine->lastGpsMetricReport().rescaled &&
+                           engine->lastGpsMetricReport().has_enu_orientation) {
+                    const auto& greport = engine->lastGpsMetricReport();
+                    glm::dmat3 R_enu(1.0);
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            R_enu[c][r] = greport.R_map_from_enu(r, c);
+                    const auto gps_grav = makeGpsEnuAlignment(R_enu, greport.inliers, greport.median_err_m);
+                    if (gps_grav.available)
+                        state.gravity_alignment = gps_grav;
+                } else if (state.gravity_alignment.source != GravitySource::VisualNormals &&
+                           state.gravity_alignment.source != GravitySource::Gps) {
                     const auto visual = estimateVisualGravityFromPoses(traj_samples, nullptr, 0, state.display_rotation);
                     if (visual.available) {
                         const bool accept_visual =

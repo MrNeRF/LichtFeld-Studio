@@ -16630,3 +16630,56 @@ TEST(HighResMonocularRefinement, CancellationAfterExtractionBeforeCommitLeavesMa
         EXPECT_TRUE(lm->position.isApprox(pre_pos, 1e-12));
     }
 }
+
+TEST(DepthFusionConsolidation, ValidatedDepthCorrectionAcceptsWithFarAerialHorizon) {
+    using namespace lfs::slam;
+    constexpr int kW = 256, kH = 256;
+    constexpr float kF = 180.f, kCx = 128.f, kCy = 128.f;
+    const size_t pixels = size_t(kW) * size_t(kH);
+
+    // Oblique aerial view: top strip is distant horizon at 25x ground depth (which previously
+    // shrunk q to ~0 via z_max), while the ground below has inverse-depth shift warp.
+    std::vector<float> seed(pixels, 0.f);
+    std::vector<float> depth(pixels, 0.f);
+    std::vector<float> conf(pixels, 0.f);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t idx = size_t(y) * size_t(kW) + size_t(x);
+            if (y < 24) {
+                seed[idx] = 80.0f;
+                depth[idx] = 80.0f;
+                conf[idx] = 0.0f;
+                continue;
+            }
+            const double inv_true = 0.25 + 0.16 * (double(y) / kH) + 0.04 * (double(x) / kW);
+            const double z_true = 1.0 / inv_true;
+            const double inv_seed = (inv_true - 0.035) / 0.88;
+            const double z_seed = 1.0 / inv_seed;
+            seed[idx] = float(z_seed);
+            const bool is_mvs = (x % 4 == 0 && y % 4 == 0);
+            conf[idx] = is_mvs ? 1.0f : 0.0f;
+            depth[idx] = float(is_mvs ? z_true : z_seed);
+        }
+    }
+
+    const auto depth_tensor = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    const auto normal_tensor = lfs::core::Tensor::zeros({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+    DepthFusionInput input;
+    input.width = kW;
+    input.height = kH;
+    input.fx = kF;
+    input.fy = kF;
+    input.cx = kCx;
+    input.cy = kCy;
+    input.monocular = true;
+    input.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    input.materialize_depth_normal = [depth_tensor, normal_tensor] {
+        return std::pair{depth_tensor, normal_tensor};
+    };
+
+    CameraSample cam;
+    const auto report = applyValidatedLearnedDepthCorrection(input, cam, seed, /*refresh_mvs_normals_when_rejected=*/false);
+    EXPECT_TRUE(report.accepted);
+    EXPECT_LT(report.val_error_after, 0.015);
+    EXPECT_GT(std::abs(report.inv_depth_shift), 0.01);
+}

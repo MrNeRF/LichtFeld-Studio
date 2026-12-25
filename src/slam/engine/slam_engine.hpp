@@ -264,9 +264,14 @@ namespace lfs::slam::engine {
         struct GpsMetricReport {
             bool valid = false;
             bool rescaled = false;
+            bool has_enu_orientation = false;
             double scale_applied = 1.0;
+            double scale = 1.0;
+            Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
             double median_err_m = 0.0;
             double span_m = 0.0;
+            size_t inliers = 0;
             double time_offset_s = 0.0;
             std::map<uint32_t, double> clip_time_offsets;
         };
@@ -276,6 +281,11 @@ namespace lfs::slam::engine {
         [[nodiscard]] size_t loopCandidates() const { return loop_candidates_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
         [[nodiscard]] const GpsMetricReport& lastGpsMetricReport() const { return last_gps_metric_report_; }
+
+        // Reusable GPS Sim(3) fit & metric rescaling helpers shared with multi-video submap merging.
+        [[nodiscard]] static GpsMetricReport fitGpsSim3OnMap(const SlamMap& map);
+        [[nodiscard]] static GpsMetricReport applyGpsMetricRescalingToMap(SlamMap& map,
+                                                                          const CameraModel& camera);
 
     private:
         struct LocalMapCandidate {

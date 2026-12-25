@@ -6,6 +6,7 @@
 #include "gpmf_metadata.hpp"
 #include "insv_metadata.hpp"
 #include "osmo_metadata.hpp"
+#include "srt_metadata.hpp"
 #include <array>
 #include <functional>
 #include <io/video/video_color.hpp>
@@ -31,6 +32,7 @@ namespace lfs::slam {
         std::optional<Calibration> tracking_calibration;
         std::shared_ptr<const InsvMetadata> insta360;
         std::shared_ptr<const GpmfMetadata> gpmf;
+        std::shared_ptr<const SrtMetadata> srt;
         std::shared_ptr<const ViMcapMetadata> vi_mcap;
         std::vector<osmo::OsmoMetadata> dji_osmo;
         std::optional<DjiRecordingIdentity> dji_identity;

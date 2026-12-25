@@ -1,13 +1,17 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "capture_motion.hpp"
 #include "depth_sparse_check.hpp"
 #include "engine/lens_selection.hpp"
 #include "engine/slam_engine.hpp"
+#include "srt_metadata.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <numbers>
 #include <random>
@@ -657,4 +661,156 @@ TEST(SlamSparseDepthCheck, WithoutEvidenceNothingChanges) {
     const auto depth = views[0].depth();
     EXPECT_EQ(blind.maskDepth(0, depth).ptr<float>(), depth.ptr<float>());
     EXPECT_EQ(flagged(SparseDepthCheck({}, groundLandmarks(), {}), points), 0u);
+}
+
+TEST(SlamSparseDepthCheck, CoherentTenPercentUndergroundCraterIsRemoved) {
+    // Models a 10% behind-landmark underground bowl (e.g. 18m crater at 180m aerial range)
+    // surrounded by flat ground landmarks; must be caught by the tight surrounded consensus check.
+    const auto crater = [](int, int, const double d) { return 1.11 * d; };
+    std::vector<SparseCheckView> views;
+    for (int i = 0; i < 4; ++i)
+        views.push_back(groundView(0.3 * i, 0.5 * i));
+    views.push_back(groundView(0.4, 0.2, crater));
+    views.push_back(groundView(0.6, 0.8, crater));
+    std::vector<float> ground, bowl;
+    addSurface(ground, views[1], 0, kDepthWidth, 60, kDepthHeight);
+    addSurface(bowl, views[4], 80, 420, 100, 220);
+    ASSERT_GT(bowl.size(), 1500u);
+
+    const SparseDepthCheck check(views, groundLandmarks(), {});
+    EXPECT_EQ(check.contradictedViews(), 2u);
+    EXPECT_EQ(flagged(check, ground), 0u);
+    EXPECT_GT(flagged(check, bowl), bowl.size() / 3 * 90 / 100);
+}
+
+TEST(SlamSparseDepthCheck, UnrefinedLearnedCraterBetweenMvsLandmarksIsMaskedWhileMvsStays) {
+    // When MVS snaps textured pixels (confidence = 1) to the true ground while leaving
+    // smooth patches (confidence = 0) at raw learned depth 18% behind the landmarks, the
+    // unrefined pixels must be masked via pre-MVS learned_depth while MVS pixels survive.
+    auto mvs_view = groundView(0.4, 0.2);
+    const auto raw_seed_view = groundView(0.4, 0.2, [](int, int, const double d) { return 1.18 * d; });
+    auto conf = lfs::core::Tensor::zeros({size_t(kDepthHeight), size_t(kDepthWidth)}, lfs::core::Device::CPU);
+    auto mixed = lfs::core::Tensor::empty_unpinned({size_t(kDepthHeight), size_t(kDepthWidth)});
+    const auto true_d = mvs_view.depth();
+    const auto seed_d = raw_seed_view.depth();
+    const float* td = true_d.ptr<float>();
+    const float* sd = seed_d.ptr<float>();
+    float* md = mixed.ptr<float>();
+    float* cp = conf.ptr<float>();
+    for (int v = 0; v < kDepthHeight; ++v) {
+        for (int u = 0; u < kDepthWidth; ++u) {
+            const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+            // Smooth patch [180..250) left unrefined; patch [250..320) MVS-trapped near contradicted seed (1.14*d);
+            // surrounding MVS pixels snapped cleanly to the true ground (1.0*d).
+            const bool smooth_gap = u >= 180 && u < 250 && v >= 110 && v < 200;
+            const bool mvs_trapped = u >= 250 && u < 320 && v >= 110 && v < 200;
+            cp[i] = smooth_gap ? 0.f : 1.f;
+            md[i] = smooth_gap ? sd[i] : (mvs_trapped ? float(1.14 * td[i]) : td[i]);
+        }
+    }
+    mvs_view.depth = [mixed]() { return mixed; };
+    mvs_view.learned_depth = raw_seed_view.depth;
+    mvs_view.confidence = conf;
+
+    const SparseDepthCheck check({mvs_view}, groundLandmarks(), {});
+    EXPECT_EQ(check.contradictedViews(), 1u);
+    const auto masked = check.maskDepth(0, mixed);
+    const float* mp = masked.ptr<float>();
+    size_t gap_remaining = 0, mvs_kept = 0, mvs_total = 0;
+    for (int v = 110; v < 200; ++v) {
+        for (int u = 100; u < 400; ++u) {
+            const size_t i = size_t(v) * size_t(kDepthWidth) + size_t(u);
+            if (u >= 180 && u < 320) {
+                if (mp[i] > 0.f)
+                    ++gap_remaining;
+            } else {
+                ++mvs_total;
+                if (mp[i] > 0.f)
+                    ++mvs_kept;
+            }
+        }
+    }
+    EXPECT_LT(gap_remaining, size_t(140 * 90 / 20));
+    EXPECT_EQ(mvs_kept, mvs_total);
+}
+
+TEST(SlamSrtMetadata, ParsesPotensicDjiLegacyDeduplicatesAndBuildsSharedEnuTrack) {
+    using namespace lfs::slam;
+    // Potensic format: GPS:(lon,lat) with repeated 1 Hz fixes across ~0.5s cues + relative H:122m.
+    const std::string potensic_srt =
+        "1\n"
+        "00:00:00,000 --> 00:00:00,500\n"
+        "{\\a2\\fs8}F1.8 SS:1/1433 ISO: 113 EV:0.0 H:122m D:174m HS:0.0km/h DS:0.0km/h GPS:(-81.707985,43.733658) ZOOM:1.00X\n\n"
+        "2\n"
+        "00:00:00,500 --> 00:00:01,000\n"
+        "{\\a2\\fs8}F1.8 SS:1/1433 ISO: 113 EV:0.0 H:122m D:174m HS:0.0km/h DS:0.0km/h GPS:(-81.707985,43.733658) ZOOM:1.00X\n\n"
+        "3\n"
+        "00:00:01,000 --> 00:00:02,000\n"
+        "{\\a2\\fs8}F1.8 SS:1/1433 ISO: 113 EV:0.0 H:122m D:174m HS:10.0km/h DS:0.0km/h GPS:(0.000000,0.000000) ZOOM:1.00X\n\n"
+        "4\n"
+        "00:00:02,000 --> 00:00:03,000\n"
+        "{\\a2\\fs8}F1.8 SS:1/1433 ISO: 113 EV:0.0 H:122m D:175m HS:12.0km/h DS:0.0km/h GPS:(-81.707860,43.733658) ZOOM:1.00X\n";
+
+    const auto parsed = readSrtMetadataFromText(potensic_srt);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->recognized);
+    EXPECT_EQ(parsed->format, "potensic");
+    // Blocks 1 & 2 deduplicate to midpoint 0.5s; block 3 (0,0) rejected; block 4 at 2.5s.
+    ASSERT_EQ(parsed->gps.size(), 2u);
+    EXPECT_NEAR(parsed->gps[0].time_s, 0.5, 1e-6);
+    EXPECT_NEAR(parsed->gps[0].lat_deg, 43.733658, 1e-6);
+    EXPECT_NEAR(parsed->gps[0].lon_deg, -81.707985, 1e-6);
+    EXPECT_NEAR(parsed->gps[0].alt_m, 122.0, 1e-6);
+    EXPECT_FALSE(parsed->gps[0].has_absolute_alt);
+    EXPECT_TRUE(parsed->gps[0].has_relative_alt);
+    EXPECT_NEAR(parsed->gps[1].time_s, 2.5, 1e-6);
+
+    // Build shared ENU tracks across two clips with a common GPS origin.
+    CaptureMotion m1(true);
+    m1.setSrtSource(std::make_shared<const SrtMetadata>(*parsed), 0.0);
+    ASSERT_TRUE(m1.hasGpsTrack());
+    ASSERT_TRUE(m1.gpsOrigin().has_value());
+    const auto fm = m1.frame(1.5);
+    ASSERT_TRUE(fm.gps_track != nullptr);
+    const auto p_mid = fm.gps_track->positionAt(1.5);
+    ASSERT_TRUE(p_mid.has_value());
+    // Delta lon = +0.000125 deg at lat 43.733658 -> ~10.05m East; midpoint ~5.02m East.
+    EXPECT_NEAR(p_mid->x(), 5.02, 0.25);
+    EXPECT_NEAR(p_mid->y(), 0.0, 0.05);
+    EXPECT_NEAR(p_mid->z(), 0.0, 0.05);
+
+    // DJI modern bracketed SRT with both rel_alt and abs_alt.
+    const std::string dji_srt =
+        "1\n"
+        "00:00:00,000 --> 00:00:01,000\n"
+        "[iso: 100] [latitude: 43.733658] [longitude: -81.707985] [rel_alt: 118.000 abs_alt: 318.000]\n\n"
+        "2\n"
+        "00:00:01,000 --> 00:00:02,000\n"
+        "[iso: 100] [latitude: 43.733758] [longitude: -81.707985] [rel_alt: 120.000 abs_alt: 320.000]\n";
+    const auto parsed_dji = readSrtMetadataFromText(dji_srt);
+    ASSERT_TRUE(parsed_dji.has_value());
+    EXPECT_EQ(parsed_dji->format, "dji");
+    ASSERT_EQ(parsed_dji->gps.size(), 2u);
+    EXPECT_TRUE(parsed_dji->gps[0].has_absolute_alt);
+    EXPECT_TRUE(parsed_dji->gps[0].has_relative_alt);
+    EXPECT_NEAR(parsed_dji->gps[0].alt_m, 318.0, 1e-6);
+    EXPECT_NEAR(parsed_dji->gps[0].relative_alt_m, 118.0, 1e-6);
+
+    // Companion .SRT sidecar discovery.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "lfs_test_srt_companion";
+    std::filesystem::create_directories(tmp_dir);
+    const auto fake_mp4 = tmp_dir / "PTSC_9999.MP4";
+    const auto fake_srt = tmp_dir / "PTSC_9999.SRT";
+    {
+        std::ofstream(fake_mp4) << "mp4";
+        std::ofstream(fake_srt) << potensic_srt;
+    }
+    const auto found = findCompanionSrtPath(fake_mp4);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->filename(), "PTSC_9999.SRT");
+    const auto disk_meta = readSrtMetadata(fake_mp4);
+    ASSERT_TRUE(disk_meta.has_value());
+    EXPECT_EQ(disk_meta->gps.size(), 2u);
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
 }
