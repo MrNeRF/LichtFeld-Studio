@@ -357,7 +357,7 @@ namespace lfs::io {
             ec.clear();
             const auto mtime = lfs::core::native_fs::last_write_time(path, ec);
             if (!ec)
-                token += "@" + std::to_string(mtime.time_since_epoch().count());
+                token += "@" + std::to_string(static_cast<std::int64_t>(mtime.time_since_epoch().count()));
             return token;
         }
 
