@@ -483,7 +483,6 @@ namespace lfs::training {
 
     void PPISP::init_runtime_tensors() {
         override_exposure_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
-        override_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
         identity_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
         static_assert(sizeof(kernels::PPISPWarmStartPartial) == 2 * sizeof(int32_t));
         warm_start_partials_ = lfs::core::Tensor::empty(
@@ -511,47 +510,43 @@ namespace lfs::training {
         // clang-format on
     }
 
-    lfs::core::Tensor PPISP::apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
-                                           const float* exposure, const float* color, int num_frames,
-                                           const PPISPRegion& region, const lfs::core::DataType output_dtype,
-                                           const bool clamp_01) {
-        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply");
-        LFS_ASSERT_MSG(output_dtype == lfs::core::DataType::Float32 || output_dtype == lfs::core::DataType::Float16,
-                       "PPISP::apply expects Float32 or Float16 output");
-
-        const auto& shape = rgb.shape();
-        const int h = static_cast<int>(shape[1]);
-        const int w = static_cast<int>(shape[2]);
+    void PPISP::forward_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, const ForwardParams& params,
+                             const PPISPRegion& region, const bool clamp_01) const {
+        const int h = static_cast<int>(rgb.shape()[1]);
+        const int w = static_cast<int>(rgb.shape()[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
         LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
                        "PPISP region out of bounds");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rgb_contig = rgb.contiguous();
-        rgb_contig.sync_to_stream(stream);
-        vignetting_params_.sync_to_stream(stream);
-        crf_params_.sync_to_stream(stream);
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA, output_dtype);
+        for (const auto* const in : {&rgb, &params.exposure, &params.vignetting, &params.color, &params.crf})
+            in->sync_to_stream(stream);
 
-        kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
-                                                 crf_params_.ptr<float>(), kernels::FloatImageView(rgb_contig),
-                                                 kernels::MutableFloatImageView(output), h, w,
-                                                 region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, stream, clamp_01);
+        kernels::launch_ppisp_forward_chw_region(params.exposure.ptr<float>(), params.vignetting.ptr<float>(),
+                                                 params.color.ptr<float>(), params.crf.ptr<float>(),
+                                                 kernels::FloatImageView(rgb), kernels::MutableFloatImageView(output),
+                                                 h, w, region.y_offset, full_h, num_cameras_, num_frames_,
+                                                 params.camera_idx, params.frame_idx, stream, clamp_01);
+    }
 
+    lfs::core::Tensor PPISP::forward(const lfs::core::Tensor& rgb, const ForwardParams& params,
+                                     const PPISPRegion& region, const lfs::core::DataType output_dtype,
+                                     const bool clamp_01) const {
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply");
+        LFS_ASSERT_MSG(output_dtype == lfs::core::DataType::Float32 || output_dtype == lfs::core::DataType::Float16,
+                       "PPISP::apply expects Float32 or Float16 output");
+        auto output = lfs::core::Tensor::empty(rgb.shape(), lfs::core::Device::CUDA, output_dtype);
+        forward_into(rgb.contiguous(), output, params, region, clamp_01);
         return output;
     }
 
     lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
                                    const lfs::core::DataType output_dtype, const bool clamp_01) {
         assert(finalized_ && "Must call finalize() before apply()");
-        const int camera_idx = translate_camera(camera_id);
-        const int frame_idx = translate_frame(uid);
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        exposure_params_.sync_to_stream(stream);
-        color_params_.sync_to_stream(stream);
-        return apply_forward(rgb, camera_idx, frame_idx, exposure_params_.ptr<float>(), color_params_.ptr<float>(),
-                             num_frames_, region, output_dtype, clamp_01);
+        return forward(rgb,
+                       {exposure_params_, vignetting_params_, color_params_, crf_params_,
+                        translate_camera(camera_id), translate_frame(uid)},
+                       region, output_dtype, clamp_01);
     }
 
     void PPISP::apply_in_place(lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
@@ -560,28 +555,14 @@ namespace lfs::training {
         validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply_in_place");
         (void)rgb.data_ptr();
         LFS_ASSERT_MSG(rgb.is_contiguous(), "PPISP::apply_in_place expects contiguous CUDA CHW tensor");
-        const int camera_idx = translate_camera(camera_id);
-        const int frame_idx = translate_frame(uid);
-        const int h = static_cast<int>(rgb.shape()[1]);
-        const int w = static_cast<int>(rgb.shape()[2]);
-        const int full_h = region.full_height > 0 ? region.full_height : h;
-        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
-                       "PPISP region out of bounds");
-
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         rgb.sync_to_stream(stream);
         if (rgb.stream() != stream)
             rgb.set_stream(stream);
-        exposure_params_.sync_to_stream(stream);
-        vignetting_params_.sync_to_stream(stream);
-        color_params_.sync_to_stream(stream);
-        crf_params_.sync_to_stream(stream);
-
-        kernels::launch_ppisp_forward_chw_region(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
-                                                 color_params_.ptr<float>(), crf_params_.ptr<float>(),
-                                                 kernels::FloatImageView(rgb), kernels::MutableFloatImageView(rgb),
-                                                 h, w, region.y_offset, full_h, num_cameras_, num_frames_, camera_idx,
-                                                 frame_idx, stream, clamp_01);
+        forward_into(rgb, rgb,
+                     {exposure_params_, vignetting_params_, color_params_, crf_params_,
+                      translate_camera(camera_id), translate_frame(uid)},
+                     region, clamp_01);
     }
 
     lfs::core::Tensor PPISP::apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
@@ -622,210 +603,42 @@ namespace lfs::training {
             exposure.set_stream(stream);
         if (color.stream() != stream)
             color.set_stream(stream);
-        return apply_forward(rgb, translate_camera(camera_id), 0, exposure.ptr<float>(), color.ptr<float>(), 1, {});
+        return forward(rgb, {exposure, vignetting_params_, color, crf_params_, translate_camera(camera_id), 0});
+    }
+
+    void PPISP::set_override_exposure(const float exposure_ev) {
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (override_exposure_.stream() != stream)
+            override_exposure_.set_stream(stream);
+        override_exposure_.fill_(exposure_ev);
     }
 
     lfs::core::Tensor PPISP::apply_with_exposure(const lfs::core::Tensor& rgb, int camera_id, float exposure_ev,
                                                  const PPISPRegion& region) {
         assert(finalized_ && "Must call finalize() before apply_with_exposure()");
-        const int camera_idx = translate_camera(camera_id);
-        const float clamped = std::clamp(exposure_ev, -16.0f, 16.0f); // PPISP_MIN/MAX_EXPOSURE_EV
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        if (override_exposure_.stream() != stream)
-            override_exposure_.set_stream(stream);
-        override_exposure_.fill_(clamped);
-        identity_color_.sync_to_stream(stream);
-        return apply_forward(rgb, camera_idx, 0, override_exposure_.ptr<float>(), identity_color_.ptr<float>(), 1,
-                             region);
+        set_override_exposure(std::clamp(exposure_ev, -16.0f, 16.0f)); // PPISP_MIN/MAX_EXPOSURE_EV
+        return forward(rgb,
+                       {override_exposure_, vignetting_params_, identity_color_, crf_params_,
+                        translate_camera(camera_id), 0},
+                       region);
     }
 
-    lfs::core::Tensor PPISP::apply_with_exposure_and_overrides(const lfs::core::Tensor& rgb, int camera_id,
-                                                               float exposure_ev,
-                                                               const PPISPRenderOverrides& ov,
-                                                               const PPISPRegion& region) {
-        LFS_ASSERT_MSG(finalized_, "Must call finalize() before apply_with_exposure_and_overrides()");
-        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_exposure_and_overrides");
-        const int camera_idx = translate_camera(camera_id);
-
-        const auto& shape = rgb.shape();
-        const int h = static_cast<int>(shape[1]);
-        const int w = static_cast<int>(shape[2]);
-        const int full_h = region.full_height > 0 ? region.full_height : h;
-        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
-                       "PPISP region out of bounds");
-
+    lfs::core::Tensor PPISP::apply_overridden(const lfs::core::Tensor& rgb, const int camera_idx,
+                                              const float exposure_ev, const lfs::core::Tensor& frame_color,
+                                              const PPISPRenderOverrides& ov, const PPISPRegion& region) {
+        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP overrides");
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rgb_contig = rgb.contiguous();
-        rgb_contig.sync_to_stream(stream);
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        // A changed copy of a few values, so that the learned ones stay as they are.
+        const auto edited = [stream](const lfs::core::Tensor& values, const auto& edit) {
+            auto host = values.cpu();
+            edit(host.ptr<float>());
+            return host.to(lfs::core::Device::CUDA, stream);
+        };
 
-        const float clamped = std::clamp(exposure_ev + ov.exposure_offset, -16.0f, 16.0f);
-        if (override_exposure_.stream() != stream)
-            override_exposure_.set_stream(stream);
-        override_exposure_.fill_(clamped);
-
-        constexpr float COLOR_SCALE = 12.0f;
-        constexpr float WB_SCALE = 24.0f;
-        std::array<float, 8> color{};
-        color[0] = ov.color_blue_x * COLOR_SCALE;
-        color[1] = ov.color_blue_y * COLOR_SCALE;
-        color[2] = ov.color_red_x * COLOR_SCALE;
-        color[3] = ov.color_red_y * COLOR_SCALE;
-        color[4] = ov.color_green_x * COLOR_SCALE;
-        color[5] = ov.color_green_y * COLOR_SCALE;
-        color[6] = ov.wb_temperature * WB_SCALE;
-        color[7] = ov.wb_tint * WB_SCALE;
-        if (override_color_.stream() != stream)
-            override_color_.set_stream(stream);
-        LFS_CUDA_CHECK(cudaMemcpyAsync(override_color_.ptr<float>(), color.data(), color.size() * sizeof(float),
-                                       cudaMemcpyHostToDevice, stream));
-
-        auto vignetting_modified = vignetting_params_.clone();
-        if (vignetting_modified.stream() != stream)
-            vignetting_modified.set_stream(stream);
-        {
-            auto vig_cpu = vignetting_modified.cpu();
-            float* vig_ptr = vig_cpu.ptr<float>();
-            const float mult = ov.vignette_enabled ? ov.vignette_strength : 0.0f;
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 15 + static_cast<size_t>(ch) * 5;
-                vig_ptr[base + 2] *= mult;
-                vig_ptr[base + 3] *= mult;
-                vig_ptr[base + 4] *= mult;
-            }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            std::array<float, 15> vig_slice{};
-            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        auto crf_modified = crf_params_.clone();
-        if (crf_modified.stream() != stream)
-            crf_modified.set_stream(stream);
-        {
-            auto crf_cpu = crf_modified.cpu();
-            float* crf_ptr = crf_cpu.ptr<float>();
-            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
-            const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
-            }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            std::array<float, 12> crf_slice{};
-            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
-                                                 override_color_.ptr<float>(), crf_modified.ptr<float>(),
-                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
-                                                 full_h, num_cameras_, 1, camera_idx, 0, stream);
-        return output;
-    }
-
-    lfs::core::Tensor PPISP::apply_with_controller_params(const lfs::core::Tensor& rgb,
-                                                          const lfs::core::Tensor& controller_params,
-                                                          int camera_idx,
-                                                          const PPISPRegion& region,
-                                                          const lfs::core::DataType output_dtype) {
-        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
-                           controller_params.dtype() == lfs::core::DataType::Float32 &&
-                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
-                           controller_params.shape()[1] == 9,
-                       "PPISP::apply_with_controller_params expects CUDA Float32 [1,9] controller_params");
-        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
-                       "PPISP::apply_with_controller_params camera_idx out of range");
-
-        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply_with_controller_params");
-        LFS_ASSERT_MSG(output_dtype == lfs::core::DataType::Float32 || output_dtype == lfs::core::DataType::Float16,
-                       "PPISP::apply_with_controller_params expects Float32 or Float16 output");
-
-        const auto& shape = rgb.shape();
-        const int h = static_cast<int>(shape[1]);
-        const int w = static_cast<int>(shape[2]);
-        const int full_h = region.full_height > 0 ? region.full_height : h;
-        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
-                       "PPISP region out of bounds");
-
-        // Extract exposure (index 0) and color params (indices 1-8) from controller output
-        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).contiguous();
-        auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).contiguous();
-
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rgb_contig = rgb.contiguous();
-        exposure_temp.sync_to_stream(stream);
-        color_temp.sync_to_stream(stream);
-        rgb_contig.sync_to_stream(stream);
-        vignetting_params_.sync_to_stream(stream);
-        crf_params_.sync_to_stream(stream);
-
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA, output_dtype);
-
-        // Use controller-predicted exposure and color, but existing vignetting and CRF from camera
-        kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
-                                                 color_temp.ptr<float>(), crf_params_.ptr<float>(),
-                                                 kernels::FloatImageView(rgb_contig),
-                                                 kernels::MutableFloatImageView(output), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, stream);
-
-        return output;
-    }
-
-    lfs::core::Tensor PPISP::apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
-                                                                        const lfs::core::Tensor& controller_params,
-                                                                        int camera_idx,
-                                                                        const PPISPRenderOverrides& ov,
-                                                                        const PPISPRegion& region) {
-        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
-                           controller_params.dtype() == lfs::core::DataType::Float32 &&
-                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
-                           controller_params.shape()[1] == 9,
-                       "PPISP::apply_with_controller_params_and_overrides expects CUDA Float32 [1,9] controller_params");
-        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
-                       "PPISP::apply_with_controller_params_and_overrides camera_idx out of range");
-        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_controller_params_and_overrides");
-
-        const auto& shape = rgb.shape();
-        const int h = static_cast<int>(shape[1]);
-        const int w = static_cast<int>(shape[2]);
-        const int full_h = region.full_height > 0 ? region.full_height : h;
-        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
-                       "PPISP region out of bounds");
-
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rgb_contig = rgb.contiguous();
-        rgb_contig.sync_to_stream(stream);
-        controller_params.sync_to_stream(stream);
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
-
-        // Extract and modify exposure from controller output
-        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).clone();
-        if (exposure_temp.stream() != stream)
-            exposure_temp.set_stream(stream);
-        if (ov.exposure_offset != 0.0f) {
-            auto exp_cpu = exposure_temp.cpu();
-            const float exp_val = exp_cpu.ptr<float>()[0] + ov.exposure_offset;
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                exposure_temp.ptr<float>(), &exp_val, sizeof(float), cudaMemcpyHostToDevice, stream));
-        }
-
-        // Color params [b.x, b.y, r.x, r.y, g.x, g.y, n.x, n.y] - latent space, scaled for ZCA transform
-        constexpr float COLOR_SCALE = 12.0f;
-        constexpr float WB_SCALE = 24.0f;
-        auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).clone();
-        if (color_temp.stream() != stream)
-            color_temp.set_stream(stream);
-        {
-            auto color_cpu = color_temp.cpu();
-            std::array<float, 8> p{};
-            std::memcpy(p.data(), color_cpu.ptr<float>(), p.size() * sizeof(float));
+        // [b.x, b.y, r.x, r.y, g.x, g.y, n.x, n.y] in latent space, scaled for the ZCA transform.
+        const auto color = edited(frame_color, [&ov](float* const p) {
+            constexpr float COLOR_SCALE = 12.0f;
+            constexpr float WB_SCALE = 24.0f;
             p[0] += ov.color_blue_x * COLOR_SCALE;
             p[1] += ov.color_blue_y * COLOR_SCALE;
             p[2] += ov.color_red_x * COLOR_SCALE;
@@ -834,170 +647,82 @@ namespace lfs::training {
             p[5] += ov.color_green_y * COLOR_SCALE;
             p[6] += ov.wb_temperature * WB_SCALE;
             p[7] += ov.wb_tint * WB_SCALE;
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                color_temp.ptr<float>(), p.data(), p.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-        }
+        });
 
-        // Vignetting: multiply alpha coefficients by strength (or zero if disabled)
-        auto vignetting_modified = vignetting_params_.clone();
-        if (vignetting_modified.stream() != stream)
-            vignetting_modified.set_stream(stream);
-        {
-            auto vig_cpu = vignetting_modified.cpu();
-            float* vig_ptr = vig_cpu.ptr<float>();
-            const float mult = ov.vignette_enabled ? ov.vignette_strength : 0.0f;
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 15 + static_cast<size_t>(ch) * 5;
-                vig_ptr[base + 2] *= mult;
-                vig_ptr[base + 3] *= mult;
-                vig_ptr[base + 4] *= mult;
-            }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            std::array<float, 15> vig_slice{};
-            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
+        // Per channel [cx, cy, alpha0, alpha1, alpha2]; a strength of zero removes the vignette.
+        const size_t camera = static_cast<size_t>(camera_idx);
+        const auto vignetting = edited(
+            vignetting_params_.slice(0, camera * 15, (camera + 1) * 15), [&ov](float* const p) {
+                const float strength = ov.vignette_enabled ? ov.vignette_strength : 0.0f;
+                for (int channel = 0; channel < 3; ++channel)
+                    for (int alpha = 2; alpha < 5; ++alpha)
+                        p[channel * 5 + alpha] *= strength;
+            });
 
-        // CRF params [toe, shoulder, gamma, center] per channel
-        auto crf_modified = crf_params_.clone();
-        if (crf_modified.stream() != stream)
-            crf_modified.set_stream(stream);
-        {
-            auto crf_cpu = crf_modified.cpu();
-            float* crf_ptr = crf_cpu.ptr<float>();
+        // Per channel [toe, shoulder, gamma, center].
+        const auto crf = edited(crf_params_.slice(0, camera * 12, (camera + 1) * 12), [&ov](float* const p) {
             const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
             const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
+            for (int channel = 0; channel < 3; ++channel) {
+                p[channel * 4 + 0] += ov.crf_toe;
+                p[channel * 4 + 1] += ov.crf_shoulder;
+                p[channel * 4 + 2] += log_gamma_mult + gamma_offsets[channel];
             }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            std::array<float, 12> crf_slice{};
-            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
+        });
 
-        kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
-                                                 color_temp.ptr<float>(), crf_modified.ptr<float>(),
-                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
-                                                 full_h, num_cameras_, 1, camera_idx, 0, stream);
+        set_override_exposure(exposure_ev);
+        return forward(rgb, {override_exposure_, vignetting, color, crf, 0, 0}, region);
+    }
 
-        return output;
+    lfs::core::Tensor PPISP::apply_with_exposure_and_overrides(const lfs::core::Tensor& rgb, int camera_id,
+                                                               float exposure_ev,
+                                                               const PPISPRenderOverrides& ov,
+                                                               const PPISPRegion& region) {
+        LFS_ASSERT_MSG(finalized_, "Must call finalize() before apply_with_exposure_and_overrides()");
+        return apply_overridden(rgb, translate_camera(camera_id),
+                                std::clamp(exposure_ev + ov.exposure_offset, -16.0f, 16.0f),
+                                identity_color_, ov, region);
+    }
+
+    void PPISP::validate_controller_params(const lfs::core::Tensor& controller_params, const int camera_idx) const {
+        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
+                           controller_params.dtype() == lfs::core::DataType::Float32 &&
+                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
+                           controller_params.shape()[1] == 9,
+                       "PPISP expects CUDA Float32 [1,9] controller_params");
+        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_, "PPISP controller camera_idx out of range");
+    }
+
+    lfs::core::Tensor PPISP::apply_with_controller_params(const lfs::core::Tensor& rgb,
+                                                          const lfs::core::Tensor& controller_params,
+                                                          int camera_idx,
+                                                          const PPISPRegion& region,
+                                                          const lfs::core::DataType output_dtype) {
+        validate_controller_params(controller_params, camera_idx);
+        // The controller predicts exposure (index 0) and color (1-8); vignetting and CRF stay the camera's.
+        const auto exposure = controller_params.slice(1, 0, 1).reshape({1}).contiguous();
+        const auto color = controller_params.slice(1, 1, 9).reshape({8}).contiguous();
+        return forward(rgb, {exposure, vignetting_params_, color, crf_params_, camera_idx, 0}, region, output_dtype);
+    }
+
+    lfs::core::Tensor PPISP::apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
+                                                                        const lfs::core::Tensor& controller_params,
+                                                                        int camera_idx,
+                                                                        const PPISPRenderOverrides& ov,
+                                                                        const PPISPRegion& region) {
+        validate_controller_params(controller_params, camera_idx);
+        const auto predicted = controller_params.reshape({9}).cpu();
+        return apply_overridden(rgb, camera_idx, predicted.ptr<float>()[0] + ov.exposure_offset,
+                                predicted.slice(0, 1, 9), ov, region);
     }
 
     lfs::core::Tensor PPISP::apply_with_overrides(const lfs::core::Tensor& rgb, int camera_id, int uid,
                                                   const PPISPRenderOverrides& ov, const PPISPRegion& region) {
         LFS_ASSERT_MSG(finalized_, "Must call finalize() before apply_with_overrides()");
-        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_overrides");
-        const int camera_idx = translate_camera(camera_id);
-        const int frame_idx = translate_frame(uid);
-
-        const auto& shape = rgb.shape();
-        const int h = static_cast<int>(shape[1]);
-        const int w = static_cast<int>(shape[2]);
-        const int full_h = region.full_height > 0 ? region.full_height : h;
-        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
-                       "PPISP region out of bounds");
-
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rgb_contig = rgb.contiguous();
-        rgb_contig.sync_to_stream(stream);
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
-
-        // Exposure: add offset to learned value
-        auto exposure_modified = exposure_params_.clone();
-        if (exposure_modified.stream() != stream)
-            exposure_modified.set_stream(stream);
-        if (ov.exposure_offset != 0.0f) {
-            auto exp_cpu = exposure_modified.slice(0, frame_idx, frame_idx + 1).cpu();
-            const float exp_val = exp_cpu.ptr<float>()[0] + ov.exposure_offset;
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                exposure_modified.ptr<float>() + frame_idx, &exp_val, sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        // Vignetting: multiply alpha coefficients by strength (or zero if disabled)
-        auto vignetting_modified = vignetting_params_.clone();
-        if (vignetting_modified.stream() != stream)
-            vignetting_modified.set_stream(stream);
-        {
-            auto vig_cpu = vignetting_modified.cpu();
-            float* vig_ptr = vig_cpu.ptr<float>();
-            const float mult = ov.vignette_enabled ? ov.vignette_strength : 0.0f;
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 15 + static_cast<size_t>(ch) * 5;
-                vig_ptr[base + 2] *= mult;
-                vig_ptr[base + 3] *= mult;
-                vig_ptr[base + 4] *= mult;
-            }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 15;
-            std::array<float, 15> vig_slice{};
-            std::memcpy(vig_slice.data(), vig_ptr + copy_offset, vig_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                vignetting_modified.ptr<float>() + copy_offset, vig_slice.data(), vig_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        // Color params [b.x, b.y, r.x, r.y, g.x, g.y, n.x, n.y] - latent space, scaled for ZCA transform
-        constexpr float COLOR_SCALE = 12.0f;
-        constexpr float WB_SCALE = 24.0f;
-        auto color_modified = color_params_.clone();
-        if (color_modified.stream() != stream)
-            color_modified.set_stream(stream);
-        {
-            auto color_cpu = color_modified.cpu();
-            float* p = color_cpu.ptr<float>();
-            const size_t base = static_cast<size_t>(frame_idx) * 8;
-            p[base + 0] += ov.color_blue_x * COLOR_SCALE;
-            p[base + 1] += ov.color_blue_y * COLOR_SCALE;
-            p[base + 2] += ov.color_red_x * COLOR_SCALE;
-            p[base + 3] += ov.color_red_y * COLOR_SCALE;
-            p[base + 4] += ov.color_green_x * COLOR_SCALE;
-            p[base + 5] += ov.color_green_y * COLOR_SCALE;
-            p[base + 6] += ov.wb_temperature * WB_SCALE;
-            p[base + 7] += ov.wb_tint * WB_SCALE;
-            std::array<float, 8> color_slice{};
-            std::memcpy(color_slice.data(), p + base, color_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                color_modified.ptr<float>() + base, color_slice.data(), color_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        // CRF params [toe, shoulder, gamma, center] per channel
-        auto crf_modified = crf_params_.clone();
-        if (crf_modified.stream() != stream)
-            crf_modified.set_stream(stream);
-        {
-            auto crf_cpu = crf_modified.cpu();
-            float* crf_ptr = crf_cpu.ptr<float>();
-            const float gamma_offsets[3] = {ov.gamma_red, ov.gamma_green, ov.gamma_blue};
-            const float log_gamma_mult = std::log(ov.gamma_multiplier);
-            for (int ch = 0; ch < 3; ++ch) {
-                const size_t base = static_cast<size_t>(camera_idx) * 12 + static_cast<size_t>(ch) * 4;
-                crf_ptr[base + 0] += ov.crf_toe;
-                crf_ptr[base + 1] += ov.crf_shoulder;
-                crf_ptr[base + 2] += log_gamma_mult + gamma_offsets[ch];
-            }
-            const size_t copy_offset = static_cast<size_t>(camera_idx) * 12;
-            std::array<float, 12> crf_slice{};
-            std::memcpy(crf_slice.data(), crf_ptr + copy_offset, crf_slice.size() * sizeof(float));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                crf_modified.ptr<float>() + copy_offset, crf_slice.data(), crf_slice.size() * sizeof(float),
-                cudaMemcpyHostToDevice, stream));
-        }
-
-        kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
-                                                 color_modified.ptr<float>(), crf_modified.ptr<float>(),
-                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
-                                                 full_h, num_cameras_, num_frames_, camera_idx, frame_idx, stream);
-
-        return output;
+        const size_t frame = static_cast<size_t>(translate_frame(uid));
+        const float exposure_ev = exposure_params_.slice(0, frame, frame + 1).cpu().ptr<float>()[0];
+        return apply_overridden(rgb, translate_camera(camera_id), exposure_ev + ov.exposure_offset,
+                                color_params_.slice(0, frame * 8, (frame + 1) * 8), ov, region);
     }
 
     lfs::core::Tensor PPISP::backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
@@ -1105,14 +830,7 @@ namespace lfs::training {
                                                              const lfs::core::Tensor& controller_params,
                                                              int camera_idx) {
         assert(finalized_ && "Must call finalize() before backward_with_controller_params()");
-        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
-                           controller_params.dtype() == lfs::core::DataType::Float32 &&
-                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
-                           controller_params.shape()[1] == 9,
-                       "PPISP::backward_with_controller_params expects CUDA Float32 [1,9] controller_params");
-        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
-                       "PPISP::backward_with_controller_params camera_idx out of range");
-
+        validate_controller_params(controller_params, camera_idx);
         validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::backward_with_controller_params");
         validate_chw_tensor(grad_output, /*allow_fp16=*/false, "PPISP::backward_with_controller_params grad_output");
         LFS_ASSERT_MSG(grad_output.shape() == rgb.shape(),
@@ -1896,7 +1614,6 @@ namespace lfs::training {
         std::swap(crf_exp_avg_sq_, loaded.crf_exp_avg_sq_);
         std::swap(crf_grad_, loaded.crf_grad_);
         std::swap(override_exposure_, loaded.override_exposure_);
-        std::swap(override_color_, loaded.override_color_);
         std::swap(identity_color_, loaded.identity_color_);
         std::swap(color_pinv_block_diag_, loaded.color_pinv_block_diag_);
         std::swap(ctrl_bwd_exposure_, loaded.ctrl_bwd_exposure_);

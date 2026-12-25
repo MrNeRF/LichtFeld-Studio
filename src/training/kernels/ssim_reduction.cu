@@ -320,7 +320,7 @@ namespace lfs::training::kernels {
     }
 
     template <typename TargetT>
-    void launch_fused_l1_ssim_mean_device_impl(
+    void launch_fused_l1_ssim_mean_device(
         FloatImageView img1,
         const TargetT* img2,
         const float* ssim_map,
@@ -349,40 +349,13 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.final_mean");
     }
 
-    void launch_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const float* img2,
-        const float* ssim_map,
-        float ssim_weight,
-        float* temp_buffer,
-        float* result_buffer,
-        int N, int C, int H, int W,
-        bool apply_valid_padding,
-        cudaStream_t stream) {
-        stream = resolve_stream(stream);
-        launch_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, ssim_weight, temp_buffer, result_buffer,
-            N, C, H, W, apply_valid_padding, stream);
-    }
-
-    void launch_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
-        const float* ssim_map,
-        float ssim_weight,
-        float* temp_buffer,
-        float* result_buffer,
-        int N, int C, int H, int W,
-        bool apply_valid_padding,
-        cudaStream_t stream) {
-        stream = resolve_stream(stream);
-        launch_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, ssim_weight, temp_buffer, result_buffer,
-            N, C, H, W, apply_valid_padding, stream);
-    }
+    template void launch_fused_l1_ssim_mean_device(FloatImageView, const float*, const float*, float, float*, float*,
+                                                   int, int, int, int, bool, cudaStream_t);
+    template void launch_fused_l1_ssim_mean_device(FloatImageView, const uint8_t*, const float*, float, float*, float*,
+                                                   int, int, int, int, bool, cudaStream_t);
 
     template <typename TargetT, typename MaskT>
-    void launch_masked_fused_l1_ssim_mean_device_impl(
+    void launch_masked_fused_l1_ssim_mean_device(
         FloatImageView img1,
         const TargetT* img2,
         const float* ssim_map,
@@ -431,72 +404,17 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.final_masked_mean");
     }
 
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const float* img2,
-        const float* ssim_map,
-        const float* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream, float denominator, const float* denominator_dev) {
-        stream = resolve_stream(stream);
-        launch_masked_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
-    }
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const float* img2,
-        const float* ssim_map,
-        const uint8_t* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream, float denominator, const float* denominator_dev) {
-        stream = resolve_stream(stream);
-        launch_masked_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
-    }
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
-        const float* ssim_map,
-        const float* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream, float denominator, const float* denominator_dev) {
-        stream = resolve_stream(stream);
-        launch_masked_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
-    }
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
-        const float* ssim_map,
-        const uint8_t* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream, float denominator, const float* denominator_dev) {
-        stream = resolve_stream(stream);
-        launch_masked_fused_l1_ssim_mean_device_impl(
-            img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
-    }
+    template void launch_masked_fused_l1_ssim_mean_device(FloatImageView, const float*, const float*, const float*, float,
+                                                          float*, float*, float*, int, int, int, int, cudaStream_t,
+                                                          float, const float*);
+    template void launch_masked_fused_l1_ssim_mean_device(FloatImageView, const float*, const float*, const uint8_t*, float,
+                                                          float*, float*, float*, int, int, int, int, cudaStream_t,
+                                                          float, const float*);
+    template void launch_masked_fused_l1_ssim_mean_device(FloatImageView, const uint8_t*, const float*, const float*, float,
+                                                          float*, float*, float*, int, int, int, int, cudaStream_t,
+                                                          float, const float*);
+    template void launch_masked_fused_l1_ssim_mean_device(FloatImageView, const uint8_t*, const float*, const uint8_t*, float,
+                                                          float*, float*, float*, int, int, int, int, cudaStream_t,
+                                                          float, const float*);
 
 } // namespace lfs::training::kernels

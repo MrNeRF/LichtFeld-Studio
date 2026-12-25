@@ -3542,7 +3542,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModel
                 comp_p, dil_p, nullptr);
             const auto isect_box = gsplat_lfs::intersect_tile(means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>());
             const auto isect = gsplat_lfs::intersect_tile(means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), colors.ptr<float>(), opac.ptr<float>(), nullptr, nullptr, nullptr, comp_p, dil_p, 1, N, static_cast<uint32_t>(isect.n_isects), W, H, tile_size, vm.ptr<float>(), nullptr, K.ptr<float>(), vc.model, ut_params, ::ShutterType::GLOBAL, rad_p, tan_p, tp_p, tile_offsets.ptr<int32_t>(), isect.flatten_ids, renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = means.ptr<float>(), .quats = quats.ptr<float>(), .scales = scales.ptr<float>(), .colors = colors.ptr<float>(), .opacities = opac.ptr<float>(), .compensations = comp_p, .dilations = dil_p, .N = N, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto binned_rgb = renders.cpu().to_vector();
             const auto binned_alpha = alphas.cpu().to_vector();
@@ -3588,7 +3588,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModel
                 offs[n_tiles] = static_cast<int32_t>(n_tiles * M);
                 auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::CUDA);
                 auto fids_d = Tensor::from_vector(fids, {fids.size()}, Device::CUDA);
-                gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(means.ptr<float>(), quats.ptr<float>(), scales.ptr<float>(), colors.ptr<float>(), opac.ptr<float>(), nullptr, nullptr, nullptr, comp_p, dil_p, 1, N, static_cast<uint32_t>(fids.size()), W, H, tile_size, vm.ptr<float>(), nullptr, K.ptr<float>(), vc.model, ut_params, ::ShutterType::GLOBAL, rad_p, tan_p, tp_p, offs_d.ptr<int32_t>(), fids_d.ptr<int32_t>(), renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+                gsplat_lfs::launch_rasterize_fwd({.means = means.ptr<float>(), .quats = quats.ptr<float>(), .scales = scales.ptr<float>(), .colors = colors.ptr<float>(), .opacities = opac.ptr<float>(), .compensations = comp_p, .dilations = dil_p, .N = N, .n_isects = static_cast<uint32_t>(fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
                 EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
                 return std::pair{renders.cpu().to_vector(), alphas.cpu().to_vector()};
             };
@@ -3668,7 +3668,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModel
                 radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
                 nullptr, nullptr, nullptr);
             const auto isect = gsplat_lfs::intersect_tile(means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), N, tile_size, tw, th, tiles_per_gauss.ptr<int32_t>(), tile_offsets.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m2_d.ptr<float>(), q2_d.ptr<float>(), s2_d.ptr<float>(), c2_d.ptr<float>(), o2_d.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, N, static_cast<uint32_t>(isect.n_isects), W, H, tile_size, vm.ptr<float>(), nullptr, K.ptr<float>(), vc.model, ut_params, ::ShutterType::GLOBAL, rad_p, tan_p, tp_p, tile_offsets.ptr<int32_t>(), isect.flatten_ids, renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m2_d.ptr<float>(), .quats = q2_d.ptr<float>(), .scales = s2_d.ptr<float>(), .colors = c2_d.ptr<float>(), .opacities = o2_d.ptr<float>(), .N = N, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto b_rgb = renders.cpu().to_vector();
             const auto b_a = alphas.cpu().to_vector();
@@ -3698,7 +3698,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModel
             offs[n_tiles] = static_cast<int32_t>(n_tiles * M);
             auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::CUDA);
             auto fids_d = Tensor::from_vector(fids, {fids.size()}, Device::CUDA);
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m2_d.ptr<float>(), q2_d.ptr<float>(), s2_d.ptr<float>(), c2_d.ptr<float>(), o2_d.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, N, static_cast<uint32_t>(fids.size()), W, H, tile_size, vm.ptr<float>(), nullptr, K.ptr<float>(), vc.model, ut_params, ::ShutterType::GLOBAL, rad_p, tan_p, tp_p, offs_d.ptr<int32_t>(), fids_d.ptr<int32_t>(), renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m2_d.ptr<float>(), .quats = q2_d.ptr<float>(), .scales = s2_d.ptr<float>(), .colors = c2_d.ptr<float>(), .opacities = o2_d.ptr<float>(), .N = N, .n_isects = static_cast<uint32_t>(fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = vc.model, .radial_coeffs = rad_p, .tangential_coeffs = tan_p, .thin_prism_coeffs = tp_p, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto [psnr_u, max_u, bad1_u, bad2_u] = compare(b_rgb, b_a, renders.cpu().to_vector(), alphas.cpu().to_vector());
             EXPECT_EQ(max_u, 0.0f) << "unoccluded " << vc.name << " psnr=" << psnr_u;
@@ -3724,7 +3724,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintMatchesBruteForceAcrossCameraModel
             offs[t] = static_cast<int32_t>(t);
         auto offs_d = Tensor::from_vector(offs, {n_tiles + 1}, Device::CUDA);
         auto fids_d = Tensor::from_vector(fids, {n_tiles}, Device::CUDA);
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m1.ptr<float>(), q1.ptr<float>(), s1.ptr<float>(), c1.ptr<float>(), o1.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, n_tiles, W, H, tile_size, vm_id.ptr<float>(), nullptr, K_eq.ptr<float>(), ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, offs_d.ptr<int32_t>(), fids_d.ptr<int32_t>(), renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+        gsplat_lfs::launch_rasterize_fwd({.means = m1.ptr<float>(), .quats = q1.ptr<float>(), .scales = s1.ptr<float>(), .colors = c1.ptr<float>(), .opacities = o1.ptr<float>(), .N = 1, .n_isects = n_tiles, .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = vm_id.ptr<float>(), .Ks = K_eq.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = offs_d.ptr<int32_t>(), .flatten_ids = fids_d.ptr<int32_t>()}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         const auto eq_alpha = alphas.cpu().to_vector();
         // Front center (W/2, H/2) sees the splat; antipodal seam (0, H/2) sees zero.
@@ -3809,7 +3809,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         auto renders = Tensor::zeros({1, 3, H, W}, Device::CUDA, DataType::Float32);
         auto alphas = Tensor::zeros({1, H, W, 1}, Device::CUDA, DataType::Float32);
         auto last_ids = Tensor::zeros({1, H, W}, Device::CUDA, DataType::Int32);
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), c.ptr<float>(), o.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(isect.n_isects), W, H, tile_size, id_vm.ptr<float>(), nullptr, K.ptr<float>(), model, ut_params, ::ShutterType::GLOBAL, rad_p, nullptr, tp_p, tile_offsets.ptr<int32_t>(), isect.flatten_ids, renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr, range);
+        gsplat_lfs::launch_rasterize_fwd({.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .thin_prism_coeffs = tp_p, .tile_offsets = tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids, .tiles = range}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         const size_t pix = static_cast<size_t>(probe_y) * W + probe_x;
@@ -3834,7 +3834,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         auto bfids_d = Tensor::from_vector(brute_fids, {brute_fids.size()}, Device::CUDA);
         auto renders_b = Tensor::zeros({1, 3, H, W}, Device::CUDA, DataType::Float32);
         auto alphas_b = Tensor::zeros({1, H, W, 1}, Device::CUDA, DataType::Float32);
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), c.ptr<float>(), o.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(brute_fids.size()), W, H, tile_size, id_vm.ptr<float>(), nullptr, K.ptr<float>(), model, ut_params, ::ShutterType::GLOBAL, rad_p, nullptr, tp_p, boffs_d.ptr<int32_t>(), bfids_d.ptr<int32_t>(), renders_b.ptr<float>(), alphas_b.ptr<float>(), last_ids.ptr<int32_t>(), nullptr, range);
+        gsplat_lfs::launch_rasterize_fwd({.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(brute_fids.size()), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .thin_prism_coeffs = tp_p, .tile_offsets = boffs_d.ptr<int32_t>(), .flatten_ids = bfids_d.ptr<int32_t>(), .tiles = range}, 3, {renders_b.ptr<float>(), alphas_b.ptr<float>(), last_ids.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         float brute_alpha = 0.0f;
@@ -4104,7 +4104,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         auto rend_t = Tensor::zeros({1, 3, H_t, W_t}, Device::CUDA, DataType::Float32);
         auto alp_t = Tensor::zeros({1, H_t, W_t, 1}, Device::CUDA, DataType::Float32);
         auto lids_t = Tensor::zeros({1, H_t, W_t}, Device::CUDA, DataType::Int32);
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_t.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), c_t.ptr<float>(), o_t.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(isect_t.n_isects), W_t, H_t, tile_size, vm_t.ptr<float>(), nullptr, K_t.ptr<float>(), ::PINHOLE, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, toffs_t.ptr<int32_t>(), isect_t.flatten_ids, rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>(), nullptr, range_t);
+        gsplat_lfs::launch_rasterize_fwd({.means = m_t.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_t.n_isects), .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_t.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = toffs_t.ptr<int32_t>(), .flatten_ids = isect_t.flatten_ids, .tiles = range_t}, 3, {rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         float a_t = 0.0f;
         ASSERT_EQ(cudaMemcpy(&a_t, alp_t.ptr<float>() + static_cast<size_t>(2048) * W_t + 2048,
@@ -4158,7 +4158,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         const gsplat_lfs::TileRange range_z{tile_z, tile_z + 1};
         rend_t.zero_();
         alp_t.zero_();
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_z.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), c_t.ptr<float>(), o_t.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(isect_z.n_isects), W_t, H_t, tile_size, vm_z.ptr<float>(), nullptr, K_t.ptr<float>(), ::PINHOLE, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, toffs_t.ptr<int32_t>(), isect_z.flatten_ids, rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>(), nullptr, range_z);
+        gsplat_lfs::launch_rasterize_fwd({.means = m_z.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_z.n_isects), .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_z.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = toffs_t.ptr<int32_t>(), .flatten_ids = isect_z.flatten_ids, .tiles = range_z}, 3, {rend_t.ptr<float>(), alp_t.ptr<float>(), lids_t.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         // Verify brute-force rasterization agrees identically on the target tile (and hits alpha > 0.85).
         std::vector<int32_t> brute_offs_z(tw_t * th_t + 1, 0);
@@ -4167,7 +4167,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         auto boffs_z = Tensor::from_vector(brute_offs_z, {tw_t * th_t + 1}, Device::CUDA);
         auto bfids_z = Tensor::from_vector({0}, {1}, Device::CUDA);
         auto alp_zb = Tensor::zeros({1, H_t, W_t, 1}, Device::CUDA, DataType::Float32);
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_z.ptr<float>(), q_t.ptr<float>(), s_t.ptr<float>(), c_t.ptr<float>(), o_t.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 1, W_t, H_t, tile_size, vm_z.ptr<float>(), nullptr, K_t.ptr<float>(), ::PINHOLE, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, boffs_z.ptr<int32_t>(), bfids_z.ptr<int32_t>(), rend_t.ptr<float>(), alp_zb.ptr<float>(), lids_t.ptr<int32_t>(), nullptr, range_z);
+        gsplat_lfs::launch_rasterize_fwd({.means = m_z.ptr<float>(), .quats = q_t.ptr<float>(), .scales = s_t.ptr<float>(), .colors = c_t.ptr<float>(), .opacities = o_t.ptr<float>(), .N = 1, .n_isects = 1, .image_width = W_t, .image_height = H_t, .tile_size = tile_size, .viewmats0 = vm_z.ptr<float>(), .Ks = K_t.ptr<float>(), .tile_offsets = boffs_z.ptr<int32_t>(), .flatten_ids = bfids_z.ptr<int32_t>(), .tiles = range_z}, 3, {rend_t.ptr<float>(), alp_zb.ptr<float>(), lids_t.ptr<int32_t>()});
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         // Compare all 256 pixels in the projected tile: exact must match brute-force bit-for-bit
         // (and hit a contributing pixel well above ALPHA_THRESHOLD; scale=5e-5 is ~0.2 px wide).
@@ -4534,7 +4534,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
             auto rc_b = Tensor::zeros({1, 3, EH, EW}, Device::CUDA);
             auto ra_b = Tensor::zeros({1, EH, EW, 1}, Device::CUDA);
             auto lid_b = Tensor::zeros({1, EH, EW}, Device::CUDA, DataType::Int32);
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_p.ptr<float>(), q_p.ptr<float>(), s_p.ptr<float>(), c_p.ptr<float>(), o_p.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 1, EW, EH, tile_size, vm_rot.ptr<float>(), nullptr, K_p.ptr<float>(), ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, brute_off_p.ptr<int32_t>(), brute_ids_p.ptr<int32_t>(), rc_b.ptr<float>(), ra_b.ptr<float>(), lid_b.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m_p.ptr<float>(), .quats = q_p.ptr<float>(), .scales = s_p.ptr<float>(), .colors = c_p.ptr<float>(), .opacities = o_p.ptr<float>(), .N = 1, .n_isects = 1, .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = vm_rot.ptr<float>(), .Ks = K_p.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = brute_off_p.ptr<int32_t>(), .flatten_ids = brute_ids_p.ptr<int32_t>()}, 3, {rc_b.ptr<float>(), ra_b.ptr<float>(), lid_b.ptr<int32_t>()});
             gsplat_lfs::projection_ut_3dgs_fused(
                 m_p.ptr<float>(), q_p.ptr<float>(), s_p.ptr<float>(), o_p.ptr<float>(),
                 vm_rot.ptr<float>(), nullptr, K_p.ptr<float>(), 1, 1, EW, EH,
@@ -4544,7 +4544,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
                 nullptr, nullptr, nullptr);
             const auto isect_p = gsplat_lfs::intersect_tile(m2d_p.ptr<float>(), rad_p.ptr<int32_t>(), dep_p.ptr<float>(), 1, tile_size, 1, 1, tpg_p.ptr<int32_t>(), off_p.ptr<int32_t>(), nullptr, {}, con_p.ptr<float>());
             ASSERT_GT(isect_p.n_isects, 0);
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_p.ptr<float>(), q_p.ptr<float>(), s_p.ptr<float>(), c_p.ptr<float>(), o_p.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(isect_p.n_isects), EW, EH, tile_size, vm_rot.ptr<float>(), nullptr, K_p.ptr<float>(), ::EQUIRECTANGULAR, ut_params, ::ShutterType::GLOBAL, nullptr, nullptr, nullptr, off_p.ptr<int32_t>(), isect_p.flatten_ids, rc_p.ptr<float>(), ra_p.ptr<float>(), lid_p.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m_p.ptr<float>(), .quats = q_p.ptr<float>(), .scales = s_p.ptr<float>(), .colors = c_p.ptr<float>(), .opacities = o_p.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_p.n_isects), .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = vm_rot.ptr<float>(), .Ks = K_p.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .tile_offsets = off_p.ptr<int32_t>(), .flatten_ids = isect_p.flatten_ids}, 3, {rc_p.ptr<float>(), ra_p.ptr<float>(), lid_p.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto a_b = ra_b.cpu().to_vector();
             const auto a_p = ra_p.cpu().to_vector();
@@ -4603,7 +4603,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
             auto rc_fb = Tensor::zeros({1, 3, FH, FW}, Device::CUDA);
             auto ra_fb = Tensor::zeros({1, FH, FW, 1}, Device::CUDA);
             auto lid_fb = Tensor::zeros({1, FH, FW}, Device::CUDA, DataType::Int32);
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_f.ptr<float>(), q_f.ptr<float>(), s_f.ptr<float>(), c_f.ptr<float>(), o_f.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, 1, FW, FH, tile_size, vm_rx.ptr<float>(), nullptr, K_f.ptr<float>(), fmodel, ut_params, ::ShutterType::GLOBAL, z4.ptr<float>(), nullptr, tp_p, brute_off_f.ptr<int32_t>(), brute_ids_f.ptr<int32_t>(), rc_fb.ptr<float>(), ra_fb.ptr<float>(), lid_fb.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m_f.ptr<float>(), .quats = q_f.ptr<float>(), .scales = s_f.ptr<float>(), .colors = c_f.ptr<float>(), .opacities = o_f.ptr<float>(), .N = 1, .n_isects = 1, .image_width = FW, .image_height = FH, .tile_size = tile_size, .viewmats0 = vm_rx.ptr<float>(), .Ks = K_f.ptr<float>(), .camera_model = fmodel, .radial_coeffs = z4.ptr<float>(), .thin_prism_coeffs = tp_p, .tile_offsets = brute_off_f.ptr<int32_t>(), .flatten_ids = brute_ids_f.ptr<int32_t>()}, 3, {rc_fb.ptr<float>(), ra_fb.ptr<float>(), lid_fb.ptr<int32_t>()});
             gsplat_lfs::projection_ut_3dgs_fused(
                 m_f.ptr<float>(), q_f.ptr<float>(), s_f.ptr<float>(), o_f.ptr<float>(),
                 vm_rx.ptr<float>(), nullptr, K_f.ptr<float>(), 1, 1, FW, FH,
@@ -4613,7 +4613,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
                 nullptr, nullptr, nullptr);
             const auto isect_f = gsplat_lfs::intersect_tile(m2d_f.ptr<float>(), rad_f.ptr<int32_t>(), dep_f.ptr<float>(), 1, tile_size, ftw, 1, tpg_f.ptr<int32_t>(), off_f.ptr<int32_t>(), nullptr, {}, con_f.ptr<float>());
             ASSERT_GT(isect_f.n_isects, 0);
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m_f.ptr<float>(), q_f.ptr<float>(), s_f.ptr<float>(), c_f.ptr<float>(), o_f.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(isect_f.n_isects), FW, FH, tile_size, vm_rx.ptr<float>(), nullptr, K_f.ptr<float>(), fmodel, ut_params, ::ShutterType::GLOBAL, z4.ptr<float>(), nullptr, tp_p, off_f.ptr<int32_t>(), isect_f.flatten_ids, rc_f.ptr<float>(), ra_f.ptr<float>(), lid_f.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m_f.ptr<float>(), .quats = q_f.ptr<float>(), .scales = s_f.ptr<float>(), .colors = c_f.ptr<float>(), .opacities = o_f.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect_f.n_isects), .image_width = FW, .image_height = FH, .tile_size = tile_size, .viewmats0 = vm_rx.ptr<float>(), .Ks = K_f.ptr<float>(), .camera_model = fmodel, .radial_coeffs = z4.ptr<float>(), .thin_prism_coeffs = tp_p, .tile_offsets = off_f.ptr<int32_t>(), .flatten_ids = isect_f.flatten_ids}, 3, {rc_f.ptr<float>(), ra_f.ptr<float>(), lid_f.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto a_fb = ra_fb.cpu().to_vector();
             const auto a_f = ra_f.cpu().to_vector();
@@ -5012,7 +5012,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
             auto v_sh = Tensor::zeros({1, 1, 3}, Device::CUDA);
             auto v_rc = Tensor::full({1, 3, H, W}, 0.25f, Device::CUDA);
             auto v_ra = Tensor::full({1, H, W, 1}, 0.5f, Device::CUDA);
-            gsplat_lfs::rasterize_from_world_with_sh_bwd(m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), o.ptr<float>(), sh0.ptr<float>(), nullptr, 0, 0, nullptr, nullptr, nullptr, 1, 1, 1, W, H, tile_size, id_vm.ptr<float>(), vm1, K.ptr<float>(), ::PINHOLE, 0.3f, 0.01f, 10000.0f, 0.0f, 1.0f, false, 0, ut_params, shutter, nullptr, nullptr, nullptr, view.alpha.ptr<float>(), view.last_ids.ptr<int32_t>(), view.tile_offsets.ptr<int32_t>(), view.flatten_ids, static_cast<uint32_t>(view.n_sort), view.colors.ptr<float>(), view.radii.ptr<int32_t>(), view.means2d.ptr<float>(), view.depths.ptr<float>(), nullptr, nullptr, v_rc.ptr<float>(), v_ra.ptr<float>(), v_means.ptr<float>(), v_quats.ptr<float>(), v_scales.ptr<float>(), v_opac.ptr<float>(), v_sh.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, view.batches, const_cast<int32_t*>(view.tiles_per_gauss.ptr<int32_t>()), nullptr, {}, false, false, view.conics.ptr<float>());
+            gsplat_lfs::rasterize_from_world_with_sh_bwd({.view = {.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = view.colors.ptr<float>(), .opacities = o.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(view.n_sort), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .viewmats1 = vm1, .Ks = K.ptr<float>(), .rs_type = shutter, .tile_offsets = view.tile_offsets.ptr<int32_t>(), .flatten_ids = view.flatten_ids, .means2d = view.means2d.ptr<float>(), .radii = view.radii.ptr<int32_t>()}, .grads = {.render_alphas = view.alpha.ptr<float>(), .last_ids = view.last_ids.ptr<int32_t>(), .v_render_colors = v_rc.ptr<float>(), .v_render_alphas = v_ra.ptr<float>(), .v_means = v_means.ptr<float>(), .v_quats = v_quats.ptr<float>(), .v_scales = v_scales.ptr<float>(), .v_opacities = v_opac.ptr<float>()}, .sh0 = sh0.ptr<float>(), .v_sh_coeffs = v_sh.ptr<float>(), .batches = view.batches, .tiles_per_gauss = const_cast<int32_t*>(view.tiles_per_gauss.ptr<int32_t>()), .depths = view.depths.ptr<float>(), .slabs = view.conics.ptr<float>()});
             EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             return std::tuple{view.alpha.cpu().to_vector(), v_means.cpu().to_vector(), v_opac.cpu().to_vector()};
         };
@@ -5079,7 +5079,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
                 eradii.ptr<int32_t>(), em2d.ptr<float>(), edep.ptr<float>(), econ.ptr<float>(),
                 nullptr, nullptr, nullptr);
             const auto eisect = gsplat_lfs::intersect_tile(em2d.ptr<float>(), eradii.ptr<int32_t>(), edep.ptr<float>(), 1, tile_size, etw, eth, etpg.ptr<int32_t>(), eoff.ptr<int32_t>());
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(em.ptr<float>(), eq.ptr<float>(), es.ptr<float>(), ec.ptr<float>(), eo.ptr<float>(), nullptr, nullptr, nullptr, nullptr, nullptr, 1, 1, static_cast<uint32_t>(eisect.n_isects), EW, EH, tile_size, id_vm.ptr<float>(), evm1.ptr<float>(), eK.ptr<float>(), ::EQUIRECTANGULAR, ut_params, ::ShutterType::ROLLING_BOTTOM_TO_TOP, nullptr, nullptr, nullptr, eoff.ptr<int32_t>(), eisect.flatten_ids, erc.ptr<float>(), era.ptr<float>(), elid.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = em.ptr<float>(), .quats = eq.ptr<float>(), .scales = es.ptr<float>(), .colors = ec.ptr<float>(), .opacities = eo.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(eisect.n_isects), .image_width = EW, .image_height = EH, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .viewmats1 = evm1.ptr<float>(), .Ks = eK.ptr<float>(), .camera_model = ::EQUIRECTANGULAR, .rs_type = ::ShutterType::ROLLING_BOTTOM_TO_TOP, .tile_offsets = eoff.ptr<int32_t>(), .flatten_ids = eisect.flatten_ids}, 3, {erc.ptr<float>(), era.ptr<float>(), elid.ptr<int32_t>()});
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             const auto ea_h = era.cpu().to_vector();
             EXPECT_GT(ea_h[196 * EW + 256], 0.85f);
@@ -5124,7 +5124,7 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
                 radii.ptr<int32_t>(), means2d.ptr<float>(), depths.ptr<float>(), conics.ptr<float>(),
                 comps.ptr<float>(), dils.ptr<float>(), nullptr);
             const auto isect = gsplat_lfs::intersect_tile(means2d.ptr<float>(), radii.ptr<int32_t>(), depths.ptr<float>(), 1, tile_size, tw, th, tpg.ptr<int32_t>(), offs.ptr<int32_t>(), nullptr, {}, conics.ptr<float>());
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(m.ptr<float>(), q.ptr<float>(), s.ptr<float>(), c.ptr<float>(), o.ptr<float>(), nullptr, nullptr, nullptr, comps.ptr<float>(), dils.ptr<float>(), 1, 1, static_cast<uint32_t>(isect.n_isects), W, H, tile_size, id_vm.ptr<float>(), nullptr, K.ptr<float>(), model, ut_params, ::ShutterType::GLOBAL, rad_p, nullptr, nullptr, offs.ptr<int32_t>(), isect.flatten_ids, renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>(), nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = m.ptr<float>(), .quats = q.ptr<float>(), .scales = s.ptr<float>(), .colors = c.ptr<float>(), .opacities = o.ptr<float>(), .compensations = comps.ptr<float>(), .dilations = dils.ptr<float>(), .N = 1, .n_isects = static_cast<uint32_t>(isect.n_isects), .image_width = W, .image_height = H, .tile_size = tile_size, .viewmats0 = id_vm.ptr<float>(), .Ks = K.ptr<float>(), .camera_model = model, .radial_coeffs = rad_p, .tile_offsets = offs.ptr<int32_t>(), .flatten_ids = isect.flatten_ids}, 3, {renders.ptr<float>(), alphas.ptr<float>(), last_ids.ptr<int32_t>()});
             EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             return alphas.cpu().to_vector();
         };
@@ -5764,7 +5764,7 @@ TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
 
         if (mode == Rays::Uncached) {
             // Repeat the raster pass over its own output, this time computing the rays.
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(), ctx.colors_ptr, ctx.opacities.ptr<float>(), ctx.bg_color.ptr<float>(), nullptr, nullptr, nullptr, nullptr, 1, ctx.N, static_cast<uint32_t>(ctx.n_sort), ctx.image_width, ctx.image_height, ctx.tile_size, ctx.viewmat_ptr, nullptr, ctx.K_ptr, ctx.camera_model, ::UnscentedTransformParameters{}, ::ShutterType::GLOBAL, ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr, ctx.tile_offsets_ptr, ctx.flatten_ids_ptr, ctx.render_colors_ptr, ctx.render_alphas_ptr, ctx.last_ids_ptr, ctx.stream);
+            gsplat_lfs::launch_rasterize_fwd({.means = ctx.means.ptr<float>(), .quats = ctx.quats.ptr<float>(), .scales = ctx.scales.ptr<float>(), .colors = ctx.colors_ptr, .opacities = ctx.opacities.ptr<float>(), .backgrounds = ctx.bg_color.ptr<float>(), .N = ctx.N, .n_isects = static_cast<uint32_t>(ctx.n_sort), .image_width = ctx.image_width, .image_height = ctx.image_height, .tile_size = ctx.tile_size, .viewmats0 = ctx.viewmat_ptr, .Ks = ctx.K_ptr, .camera_model = ctx.camera_model, .radial_coeffs = ctx.radial_ptr, .tangential_coeffs = ctx.tangential_ptr, .thin_prism_coeffs = ctx.thin_prism_ptr, .tile_offsets = ctx.tile_offsets_ptr, .flatten_ids = ctx.flatten_ids_ptr}, 3, {ctx.render_colors_ptr, ctx.render_alphas_ptr, ctx.last_ids_ptr}, ctx.stream);
             ctx.camera_rays_oct_ref.reset();
         } else if (mode == Rays::ReleasedBeforeBackward) {
             EXPECT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());

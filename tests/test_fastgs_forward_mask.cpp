@@ -592,9 +592,9 @@ namespace {
             }
             if (!force_generic) {
                 const float sh_rest_w = sh_degree > 0 ? 0.375f : 0.0f;
-                fast_rasterize_flush_lazy_adam(model, opt, static_cast<int>(kCamSchedule.size()), 0.001f, sh_rest_w);
+                fast_rasterize_flush_lazy_adam(model, opt, 0.001f, sh_rest_w);
                 // Second flush at the same step must be an exact no-op.
-                fast_rasterize_flush_lazy_adam(model, opt, static_cast<int>(kCamSchedule.size()), 0.001f, sh_rest_w);
+                fast_rasterize_flush_lazy_adam(model, opt, 0.001f, sh_rest_w);
             }
             if (cudaDeviceSynchronize() != cudaSuccess)
                 throw std::runtime_error("cudaDeviceSynchronize failed");
@@ -892,7 +892,7 @@ namespace {
         fast_rasterize_backward(fwd->second, grad_img, model, opt, {}, Tensor::ones({h, w}, Device::CUDA),
                                 DensificationType::MRNF, 1, extra, {}, {}, false);
         if (!force_generic)
-            fast_rasterize_flush_lazy_adam(model, opt, 1, 0.0f, extra.sh_rest_reg_weight);
+            fast_rasterize_flush_lazy_adam(model, opt, 0.0f, extra.sh_rest_reg_weight);
         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         return model;
     }
@@ -2145,7 +2145,7 @@ namespace {
             fast_rasterize_backward(fwd->second, grad_img, model, opt, {}, Tensor::ones({size_t{H}, size_t{W}}, Device::CUDA),
                                     DensificationType::MRNF, 1, extra, grad_depth, {}, false);
             if (!force_generic)
-                fast_rasterize_flush_lazy_adam(model, opt, 1, 0.0f, 0.0f);
+                fast_rasterize_flush_lazy_adam(model, opt);
             EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
             return model;
         };

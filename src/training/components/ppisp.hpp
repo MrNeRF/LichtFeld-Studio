@@ -346,11 +346,28 @@ namespace lfs::training {
         int translate_camera(int camera_id) const;
         int translate_frame(int uid) const;
 
-        lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
-                                        const float* exposure, const float* color, int num_frames,
-                                        const PPISPRegion& region,
-                                        lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
-                                        bool clamp_01 = false);
+        struct ForwardParams {
+            const lfs::core::Tensor& exposure;
+            const lfs::core::Tensor& vignetting;
+            const lfs::core::Tensor& color;
+            const lfs::core::Tensor& crf;
+            int camera_idx; // Into vignetting and crf
+            int frame_idx;  // Into exposure and color
+        };
+        // rgb must be contiguous; output may be rgb itself.
+        void forward_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, const ForwardParams& params,
+                          const PPISPRegion& region, bool clamp_01) const;
+        [[nodiscard]] lfs::core::Tensor forward(const lfs::core::Tensor& rgb, const ForwardParams& params,
+                                                const PPISPRegion& region = {},
+                                                lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
+                                                bool clamp_01 = false) const;
+        // The user's adjustments on top of an exposure (its offset already added) and a frame's eight color values.
+        [[nodiscard]] lfs::core::Tensor apply_overridden(const lfs::core::Tensor& rgb, int camera_idx,
+                                                         float exposure_ev, const lfs::core::Tensor& frame_color,
+                                                         const PPISPRenderOverrides& overrides,
+                                                         const PPISPRegion& region);
+        void set_override_exposure(float exposure_ev);
+        void validate_controller_params(const lfs::core::Tensor& controller_params, int camera_idx) const;
 
         void allocate_tensors();
         void init_runtime_tensors();
@@ -383,9 +400,7 @@ namespace lfs::training {
         lfs::core::Tensor crf_exp_avg_sq_;
         lfs::core::Tensor crf_grad_;
 
-        // Manual colour overrides must never overwrite the neutral free-view colour.
         lfs::core::Tensor override_exposure_;
-        lfs::core::Tensor override_color_;
         lfs::core::Tensor identity_color_;
 
         // Scratch buffers for backward_with_controller_params (preallocated)

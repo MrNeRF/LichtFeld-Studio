@@ -14,68 +14,28 @@ namespace lfs::training::kernels {
         bool periodic = false;
     };
 
-    // Slice forwards support exact same-dtype in-place aliasing (rgb.data == output.data && rgb.fp16 == output.fp16);
+    // chw: planar image as the rasterizer writes it, otherwise interleaved. exposure_chroma: 9 PPISP-style
+    // coefficients per cell instead of a 3x4 affine matrix.
+    struct BilateralSliceMode {
+        bool chw = false;
+        bool exposure_chroma = false;
+    };
+
+    // Exact same-dtype in-place aliasing is supported (rgb.data == output.data && rgb.fp16 == output.fp16);
     // mixed-width aliasing and partial buffer overlap are unsupported.
-    // Slice backwards may write grad_rgb over grad_output (exact same-address aliasing): the grid gradient is
-    // taken before grad_rgb is overwritten. A non-null add_grad_in is added to grad_rgb.
-
-    // HWC layout kernels
-
     void launch_bilateral_grid_slice_forward(
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
-        const float* shared_offset,
+        const float* shared_offset, BilateralSliceMode mode,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
 
+    // May write grad_rgb over grad_output (exact same-address aliasing): the grid gradient is taken before grad_rgb
+    // is overwritten. A non-null add_grad_in is added to grad_rgb.
     void launch_bilateral_grid_slice_backward(
         const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
-        const float* add_grad_in = nullptr);
-
-    // CHW layout kernels (zero-copy for rasterizer output)
-
-    void launch_bilateral_grid_slice_forward_chw(
-        const float* grid, FloatImageView rgb, MutableFloatImageView output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
-
-    void launch_bilateral_grid_slice_backward_chw(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
-        const float* add_grad_in = nullptr);
-
-    void launch_bilateral_grid_slice_forward_exposure_chroma(
-        const float* grid, FloatImageView rgb, MutableFloatImageView output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
-        const float* add_grad_in = nullptr);
-
-    void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-        const float* grid, FloatImageView rgb, MutableFloatImageView output,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
+        const float* shared_offset, BilateralSliceMode mode,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
         const float* add_grad_in = nullptr);
 

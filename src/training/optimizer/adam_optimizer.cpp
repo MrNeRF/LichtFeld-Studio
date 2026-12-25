@@ -16,6 +16,7 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "lfs/training/joint_adam_codec.hpp"
+#include "lfs/training/lazy_adam.cuh"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/sh_value_storage.hpp"
 #include <algorithm>
@@ -663,6 +664,7 @@ namespace lfs::training {
                 zeroed_grad_mask_ |= static_cast<std::uint8_t>(1u << param_index(ParamType::Rotation));
                 last_geom_committed_step_ = cur_step;
                 lazy_geom_standalone_ = true;
+                rows_unsettled_ = true;
             } else if (ran_dense_sh0 && ran_dense_rot && iteration > 0) {
                 last_geom_committed_step_ = cur_step;
             }
@@ -1196,8 +1198,9 @@ namespace lfs::training {
                     lazy_n = static_cast<int>(n_live);
                     lazy_cur_step = cur_step;
                     lazy_shn_standalone_ = true;
+                    rows_unsettled_ = true;
                     if ((cur_step & 127u) == 0u) {
-                        fast_lfs::optimizer::tighten_shN_joint_bounds_raw(
+                        fast_lfs::optimizer::tighten_shN_joint_bounds(
                             state.exp_avg.ptr<uint8_t>(),
                             state.joint_bounds.ptr<float>(),
                             static_cast<int>(n_live),
@@ -1491,6 +1494,7 @@ namespace lfs::training {
         if (has_shn) {
             flush_lazy_shn_internal(s, last_shn_committed_step_);
         }
+        mark_rows_settled();
     }
 
     std::uint16_t* AdamOptimizer::ensure_lazy_step_buffer(
@@ -1501,7 +1505,7 @@ namespace lfs::training {
         if (n_live == 0)
             return nullptr;
         const size_t cap = std::max({lazy_reserved_capacity_, n_live, splat_data_.means().capacity()});
-        const std::uint16_t init_step = encode_lazy_step_host(init_committed_step);
+        const std::uint16_t init_step = lazy_adam::encode_lazy_step(init_committed_step);
         if (!buf.is_valid() || buf.ndim() != 2 ||
             buf.shape()[1] != 2 || buf.dtype() != lfs::core::DataType::UInt8 ||
             buf.shape()[0] > n_live || buf.capacity() < n_live) {
@@ -1839,94 +1843,92 @@ namespace lfs::training {
             }
         }
         fused_step_iteration_ = iteration;
+        rows_unsettled_ = true;
         zeroed_grad_mask_ = 0x3Fu;
         lazy_shn_standalone_ = false;
         lazy_geom_standalone_ = false;
+    }
+
+    std::optional<fast_lfs::optimizer::JointZeroBatchEntry> AdamOptimizer::joint_zero_entry(const ParamType type) const {
+        const auto* const state = states_[param_index(type)].get();
+        if (!state || !state->is_joint() || !state->exp_avg.is_valid() || !state->joint_bounds.is_valid())
+            return std::nullopt;
+
+        fast_lfs::optimizer::JointZeroBatchEntry entry{
+            .packed = const_cast<uint8_t*>(state->exp_avg.ptr<uint8_t>()),
+            .bounds = const_cast<float*>(state->joint_bounds.ptr<float>()),
+            .bits = state->joint_bits,
+            .swizzled_sh = type == ParamType::ShN};
+        if (entry.swizzled_sh) {
+            entry.cells_per_row = 4 * static_cast<int>(lfs::core::sh_float4_slots_for_rest(
+                                          static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
+        } else if (const int bytes_per_cell = joint_adam::bytes_per_cell(state->joint_bits); bytes_per_cell > 0) {
+            entry.cells_per_row = static_cast<int>(tensor_row_size(state->exp_avg)) / bytes_per_cell;
+        }
+        return entry.cells_per_row > 0 ? std::optional(entry) : std::nullopt;
+    }
+
+    void AdamOptimizer::zero_moment_rows(
+        const std::span<const ParamType> types, const int64_t* const indices_device, const size_t n_indices) {
+        const auto n_prims = static_cast<size_t>(splat_data_.size());
+        if (n_indices == 0 || n_prims == 0 || indices_device == nullptr)
+            return;
+
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        std::array<fast_lfs::optimizer::JointZeroBatchEntry, 6> entries{};
+        std::array<AdamParamState*, 6> states{};
+        int n_entries = 0;
+        bool geom = false;
+        bool shN = false;
+        for (const ParamType type : types) {
+            const auto entry = joint_zero_entry(type);
+            if (!entry)
+                continue;
+            auto* const state = states_[param_index(type)].get();
+            lfs::core::waitForCUDAStream(stream, state->exp_avg.stream());
+            lfs::core::waitForCUDAStream(stream, state->joint_bounds.stream());
+            entries[n_entries] = *entry;
+            states[n_entries++] = state;
+            geom |= type == ParamType::Means || type == ParamType::Sh0 || type == ParamType::Rotation;
+            shN |= type == ParamType::ShN;
+        }
+        if (n_entries == 0)
+            return;
+
+        const int n_rows = static_cast<int>(n_indices);
+        fast_lfs::optimizer::joint_encode_zero_at_indices(
+            entries.data(), n_entries, indices_device, n_rows, static_cast<int>(n_prims), stream);
+        for (int i = 0; i < n_entries; ++i) {
+            states[i]->exp_avg.set_stream(stream);
+            states[i]->joint_bounds.set_stream(stream);
+        }
+
+        // Zero moments have nothing to catch up on.
+        const auto mark_current = [&](lfs::core::Tensor& last_step, const uint32_t committed_step) {
+            if (!last_step.is_valid() || last_step.shape()[0] != n_prims)
+                return;
+            lfs::core::waitForCUDAStream(stream, last_step.stream());
+            fast_lfs::optimizer::fill_u16_at_indices(
+                reinterpret_cast<uint16_t*>(last_step.ptr<uint8_t>()), indices_device, n_rows,
+                static_cast<int>(n_prims), lazy_adam::encode_lazy_step(committed_step), stream);
+            last_step.set_stream(stream);
+        };
+        if (shN)
+            mark_current(lazy_last_step_, last_shn_committed_step_);
+        if (geom)
+            mark_current(geom_last_step_, last_geom_committed_step_);
     }
 
     void AdamOptimizer::reset_state_at_indices(ParamType type, const std::vector<int64_t>& indices) {
         if (indices.empty())
             return;
 
-        const size_t idx = param_index(type);
-        if (!states_[idx])
-            return;
-
-        // Skip ShN when not initialized (sh_degree=0 case)
-        if (type == ParamType::ShN) {
-            const auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0 ||
-                splat_data_.max_sh_coeffs_rest() == 0) {
-                return; // ShN is empty at max sh-degree 0, nothing to reset
-            }
-        }
-
-        auto& state = *states_[idx];
-
-        if (!state.is_joint() || !state.exp_avg.is_valid() || !state.joint_bounds.is_valid()) {
-            LOG_WARN("reset_state_at_indices: {} joint packed/bounds invalid", param_name(type));
-            return;
-        }
-        // Encode true (m,v)=(0,0) under current block bounds (u=0,log_s=0).
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         const size_t idx_bytes = indices.size() * sizeof(int64_t);
         int64_t* d_indices = nullptr;
         LFS_CUDA_CHECK(cudaMallocAsync(&d_indices, idx_bytes, stream));
         LFS_CUDA_CHECK(cudaMemcpyAsync(d_indices, indices.data(), idx_bytes, cudaMemcpyHostToDevice, stream));
-        lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-        lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-        if (type == ParamType::ShN) {
-            const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-            if (slots > 0) {
-                fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    d_indices,
-                    static_cast<int>(indices.size()),
-                    slots,
-                    state.joint_bits,
-                    static_cast<int>(splat_data_.size()),
-                    stream);
-                if (lazy_last_step_.is_valid() &&
-                    lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                    lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
-                    fast_lfs::optimizer::fill_u16_at_indices(
-                        reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
-                        d_indices, static_cast<int>(indices.size()),
-                        static_cast<int>(splat_data_.size()),
-                        encode_lazy_step_host(last_shn_committed_step_), stream);
-                    lazy_last_step_.set_stream(stream);
-                }
-            }
-        } else {
-            const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-            const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-            const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-            if (n_attr > 0) {
-                fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-                    state.exp_avg.ptr<uint8_t>(),
-                    state.joint_bounds.ptr<float>(),
-                    d_indices,
-                    static_cast<int>(indices.size()),
-                    n_attr,
-                    state.joint_bits,
-                    static_cast<int>(splat_data_.size()),
-                    stream);
-                if ((type == ParamType::Means || type == ParamType::Sh0 || type == ParamType::Rotation) &&
-                    geom_last_step_.is_valid() &&
-                    geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                    lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
-                    fast_lfs::optimizer::fill_u16_at_indices(
-                        reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
-                        d_indices, static_cast<int>(indices.size()),
-                        static_cast<int>(splat_data_.size()),
-                        encode_lazy_step_host(last_geom_committed_step_), stream);
-                    geom_last_step_.set_stream(stream);
-                }
-            }
-        }
-        state.exp_avg.set_stream(stream);
+        relocate_params_at_indices_gpu(type, d_indices, indices.size());
         LFS_CUDA_CHECK(cudaFreeAsync(d_indices, stream));
     }
 
@@ -2196,35 +2198,9 @@ namespace lfs::training {
                 const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                 lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
                 lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                if (type == ParamType::ShN) {
-                    const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                        static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-                    if (slots > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_shN_range(
-                            state.exp_avg.ptr<uint8_t>(),
-                            state.joint_bounds.ptr<float>(),
-                            static_cast<int>(old_prims),
-                            static_cast<int>(n_new),
-                            slots,
-                            state.joint_bits,
-                            static_cast<int>(prim_n),
-                            stream);
-                    }
-                } else {
-                    const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-                    const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-                    const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-                    if (n_attr > 0) {
-                        fast_lfs::optimizer::joint_encode_zero_rows_range(
-                            state.exp_avg.ptr<uint8_t>(),
-                            state.joint_bounds.ptr<float>(),
-                            static_cast<int>(old_prims),
-                            static_cast<int>(n_new),
-                            n_attr,
-                            state.joint_bits,
-                            static_cast<int>(prim_n),
-                            stream);
-                    }
+                if (const auto entry = joint_zero_entry(type)) {
+                    fast_lfs::optimizer::joint_encode_zero_range(
+                        *entry, static_cast<int>(old_prims), static_cast<int>(n_new), static_cast<int>(prim_n), stream);
                 }
                 state.exp_avg.set_stream(stream);
                 state.joint_bounds.set_stream(stream);
@@ -2508,25 +2484,14 @@ namespace lfs::training {
                                                  param_now.device(), /*zero_all=*/false);
                     state.size = new_floats;
                     // Zero-encode new prim rows directly by range [old_N, new_N).
-                    if (n_new > 0 && state.joint_bounds.is_valid()) {
-                        const int slots = static_cast<int>(
-                            lfs::core::sh_float4_slots_for_rest(layout_rest));
-                        if (slots > 0) {
-                            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                            lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-                            lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-                            fast_lfs::optimizer::joint_encode_zero_shN_range(
-                                state.exp_avg.ptr<uint8_t>(),
-                                state.joint_bounds.ptr<float>(),
-                                static_cast<int>(old_N),
-                                static_cast<int>(n_new),
-                                slots,
-                                state.joint_bits,
-                                static_cast<int>(new_N),
-                                stream);
-                            state.exp_avg.set_stream(stream);
-                            state.joint_bounds.set_stream(stream);
-                        }
+                    if (const auto entry = joint_zero_entry(ParamType::ShN); entry && n_new > 0) {
+                        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+                        lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
+                        lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
+                        fast_lfs::optimizer::joint_encode_zero_range(
+                            *entry, static_cast<int>(old_N), static_cast<int>(n_new), static_cast<int>(new_N), stream);
+                        state.exp_avg.set_stream(stream);
+                        state.joint_bounds.set_stream(stream);
                     }
                     LFS_DEBUG_ASSERT_MSG(state.capacity >= state.size,
                                          "add_new_params_gather(shN,joint): capacity < size");
@@ -2557,190 +2522,23 @@ namespace lfs::training {
     }
 
     void AdamOptimizer::relocate_params_at_indices_gpu(ParamType type, const int64_t* indices_device, const size_t n_indices) {
-        if (n_indices == 0)
+        if (n_indices == 0 || !states_[param_index(type)])
             return;
-
-        const size_t idx = param_index(type);
-        if (!states_[idx])
+        // SH-rest is empty at max SH degree 0.
+        if (type == ParamType::ShN && splat_data_.max_sh_coeffs_rest() == 0)
             return;
-
-        // Skip ShN when not initialized (sh_degree=0 case): swizzled storage is 1D.
-        if (type == ParamType::ShN) {
-            const auto& param = get_param(type);
-            if (!param.is_valid() || param.numel() == 0 ||
-                splat_data_.max_sh_coeffs_rest() == 0) {
-                return;
-            }
-        }
-
-        auto& state = *states_[idx];
-
-        if (state.is_joint()) {
-            if (!state.exp_avg.is_valid()) {
-                LOG_WARN("relocate_params_at_indices_gpu: {} joint packed invalid", param_name(type));
-                return;
-            }
-            if (!state.joint_bounds.is_valid()) {
-                LOG_WARN("relocate_params_at_indices_gpu: {} joint bounds invalid", param_name(type));
-                return;
-            }
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            lfs::core::waitForCUDAStream(stream, state.exp_avg.stream());
-            lfs::core::waitForCUDAStream(stream, state.joint_bounds.stream());
-            if (type == ParamType::ShN) {
-                const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(
-                    static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest())));
-                if (slots > 0) {
-                    fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-                        state.exp_avg.ptr<uint8_t>(),
-                        state.joint_bounds.ptr<float>(),
-                        indices_device,
-                        static_cast<int>(n_indices),
-                        slots,
-                        state.joint_bits,
-                        static_cast<int>(splat_data_.size()),
-                        stream);
-                    if (lazy_last_step_.is_valid() &&
-                        lazy_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                        lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
-                        fast_lfs::optimizer::fill_u16_at_indices(
-                            reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
-                            indices_device, static_cast<int>(n_indices),
-                            static_cast<int>(splat_data_.size()),
-                            encode_lazy_step_host(last_shn_committed_step_), stream);
-                        lazy_last_step_.set_stream(stream);
-                    }
-                }
-            } else {
-                const int bpc = joint_adam::bytes_per_cell(state.joint_bits);
-                const int row_bytes = static_cast<int>(tensor_row_size(state.exp_avg));
-                const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-                if (n_attr > 0) {
-                    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-                        state.exp_avg.ptr<uint8_t>(),
-                        state.joint_bounds.ptr<float>(),
-                        indices_device,
-                        static_cast<int>(n_indices),
-                        n_attr,
-                        state.joint_bits,
-                        static_cast<int>(splat_data_.size()),
-                        stream);
-                    if ((type == ParamType::Means || type == ParamType::Sh0 || type == ParamType::Rotation) &&
-                        geom_last_step_.is_valid() &&
-                        geom_last_step_.shape()[0] == static_cast<size_t>(splat_data_.size())) {
-                        lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
-                        fast_lfs::optimizer::fill_u16_at_indices(
-                            reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
-                            indices_device, static_cast<int>(n_indices),
-                            static_cast<int>(splat_data_.size()),
-                            encode_lazy_step_host(last_geom_committed_step_), stream);
-                        geom_last_step_.set_stream(stream);
-                    }
-                }
-            }
-            state.exp_avg.set_stream(stream);
+        if (!joint_zero_entry(type)) {
+            LOG_WARN("relocate_params_at_indices_gpu: {} has no joint moments", param_name(type));
             return;
         }
+        zero_moment_rows(std::span(&type, 1), indices_device, n_indices);
     }
 
     void AdamOptimizer::relocate_rows_all_groups_gpu(const int64_t* indices_device, const size_t n_indices) {
-        const size_t n_prims = static_cast<size_t>(splat_data_.size());
-        if (n_indices == 0 || n_prims == 0 || indices_device == nullptr)
-            return;
-
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        fast_lfs::optimizer::JointZeroBatchEntry contig_entries[5];
-        AdamParamState* contig_states[5] = {};
-        int n_contig = 0;
-
-        constexpr ParamType kContigTypes[] = {
+        static constexpr std::array kAllGroups{
             ParamType::Means, ParamType::Sh0, ParamType::Scaling,
-            ParamType::Rotation, ParamType::Opacity};
-        bool touched_geom = false;
-        for (const auto type : kContigTypes) {
-            auto* st = states_[param_index(type)].get();
-            if (!st || !st->is_joint() || !st->exp_avg.is_valid() || !st->joint_bounds.is_valid())
-                continue;
-            const int bpc = joint_adam::bytes_per_cell(st->joint_bits);
-            const int row_bytes = static_cast<int>(tensor_row_size(st->exp_avg));
-            const int n_attr = bpc > 0 ? row_bytes / bpc : 0;
-            if (n_attr <= 0)
-                continue;
-            lfs::core::waitForCUDAStream(stream, st->exp_avg.stream());
-            lfs::core::waitForCUDAStream(stream, st->joint_bounds.stream());
-            contig_entries[n_contig] = {
-                st->exp_avg.ptr<uint8_t>(),
-                st->joint_bounds.ptr<float>(),
-                n_attr,
-                st->joint_bits};
-            contig_states[n_contig] = st;
-            ++n_contig;
-            if (type == ParamType::Means || type == ParamType::Sh0 || type == ParamType::Rotation) {
-                touched_geom = true;
-            }
-        }
-
-        uint8_t* shN_packed = nullptr;
-        float* shN_bounds = nullptr;
-        int shN_slots = 0;
-        int shN_bits = 8;
-        AdamParamState* shN_state = states_[param_index(ParamType::ShN)].get();
-        if (shN_state && shN_state->is_joint() &&
-            shN_state->exp_avg.is_valid() && shN_state->joint_bounds.is_valid()) {
-            const auto& shN_param = get_param(ParamType::ShN);
-            const auto layout_rest = static_cast<uint32_t>(splat_data_.max_sh_coeffs_rest());
-            if (shN_param.is_valid() && shN_param.numel() > 0 && layout_rest > 0) {
-                const int slots = static_cast<int>(lfs::core::sh_float4_slots_for_rest(layout_rest));
-                if (slots > 0) {
-                    lfs::core::waitForCUDAStream(stream, shN_state->exp_avg.stream());
-                    lfs::core::waitForCUDAStream(stream, shN_state->joint_bounds.stream());
-                    shN_packed = shN_state->exp_avg.ptr<uint8_t>();
-                    shN_bounds = shN_state->joint_bounds.ptr<float>();
-                    shN_slots = slots;
-                    shN_bits = shN_state->joint_bits;
-                }
-            }
-        }
-
-        if (n_contig == 0 && shN_packed == nullptr)
-            return;
-
-        fast_lfs::optimizer::joint_encode_zero_all_groups_at_indices(
-            contig_entries,
-            n_contig,
-            shN_packed,
-            shN_bounds,
-            shN_slots,
-            shN_bits,
-            indices_device,
-            static_cast<int>(n_indices),
-            static_cast<int>(n_prims),
-            stream);
-
-        for (int i = 0; i < n_contig; ++i) {
-            contig_states[i]->exp_avg.set_stream(stream);
-            contig_states[i]->joint_bounds.set_stream(stream);
-        }
-        if (shN_packed != nullptr) {
-            shN_state->exp_avg.set_stream(stream);
-            shN_state->joint_bounds.set_stream(stream);
-            if (lazy_last_step_.is_valid() && lazy_last_step_.shape()[0] == n_prims) {
-                lfs::core::waitForCUDAStream(stream, lazy_last_step_.stream());
-                fast_lfs::optimizer::fill_u16_at_indices(
-                    reinterpret_cast<uint16_t*>(lazy_last_step_.ptr<uint8_t>()),
-                    indices_device, static_cast<int>(n_indices), static_cast<int>(n_prims),
-                    encode_lazy_step_host(last_shn_committed_step_), stream);
-                lazy_last_step_.set_stream(stream);
-            }
-        }
-        if (touched_geom && geom_last_step_.is_valid() && geom_last_step_.shape()[0] == n_prims) {
-            lfs::core::waitForCUDAStream(stream, geom_last_step_.stream());
-            fast_lfs::optimizer::fill_u16_at_indices(
-                reinterpret_cast<uint16_t*>(geom_last_step_.ptr<uint8_t>()),
-                indices_device, static_cast<int>(n_indices), static_cast<int>(n_prims),
-                encode_lazy_step_host(last_geom_committed_step_), stream);
-            geom_last_step_.set_stream(stream);
-        }
+            ParamType::Rotation, ParamType::Opacity, ParamType::ShN};
+        zero_moment_rows(kAllGroups, indices_device, n_indices);
     }
 
     void AdamOptimizer::reset_rows_all_groups(const lfs::core::Tensor& indices) {

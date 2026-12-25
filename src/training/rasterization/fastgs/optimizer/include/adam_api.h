@@ -205,7 +205,7 @@ namespace fast_lfs::optimizer {
         std::uint32_t current_step = 0u,
         const ShNColorGradSource* color_source = nullptr);
 
-    void tighten_shN_joint_bounds_raw(
+    void tighten_shN_joint_bounds(
         std::uint8_t* packed,
         float* bounds,
         int n_prims,
@@ -238,70 +238,30 @@ namespace fast_lfs::optimizer {
         std::uint32_t current_step,
         cudaStream_t stream = nullptr);
 
+    // Joint moments of one parameter group whose rows are reset.
     struct JointZeroBatchEntry {
         std::uint8_t* packed = nullptr;
-        float* bounds = nullptr;
-        int n_attr = 0;
-        int bits = 16;
+        float* bounds = nullptr;  // float4 per 256-splat block; may be widened
+        int cells_per_row = 0;    // SH-rest: 4 per float4 slot
+        int bits = 16;            // 8 or 16
+        bool swizzled_sh = false; // SH-rest layout (shAt) instead of contiguous rows
     };
 
-    // Joint (u,log_s) densify reset: encode true (m,v)=(0,0). Widens block
-    // bounds to include 0 when needed and re-encodes the block.
-    // Contiguous params: n_attr cells/row, bits 8 or 16. n_prims = live N.
-    void joint_encode_zero_rows_at_indices(
-        std::uint8_t* packed,
-        float* bounds, // float4 per 256-splat block (mutable — may widen)
-        const int64_t* indices_device,
-        const int n_indices,
-        const int n_attr,
-        const int bits,
-        const int n_prims,
-        cudaStream_t stream = nullptr);
-
-    // Same for swizzled shN: walks float4 slots via shAt layout.
-    void joint_encode_zero_shN_at_indices(
-        std::uint8_t* packed,
-        float* bounds,
-        const int64_t* indices_device,
-        const int n_indices,
-        const int slots_per_primitive,
-        const int bits,
-        const int n_prims,
-        cudaStream_t stream = nullptr);
-
-    // Batched reset across contiguous groups + optional swizzled shN sharing one
-    // flags/block_touched allocation and one mark launch.
-    void joint_encode_zero_all_groups_at_indices(
-        const JointZeroBatchEntry* contig_entries,
-        int n_contig,
-        std::uint8_t* shN_packed,
-        float* shN_bounds,
-        int shN_slots_per_primitive,
-        int shN_bits,
+    // Densify reset: encodes the true (m, v) = (0, 0) for the listed rows. Block bounds that exclude zero are widened and
+    // their block is re-encoded. n_prims is the live primitive count. All groups share one scan of the indices.
+    void joint_encode_zero_at_indices(
+        const JointZeroBatchEntry* entries,
+        int n_entries,
         const int64_t* indices_device,
         int n_indices,
         int n_prims,
         cudaStream_t stream = nullptr);
 
-    // Contiguous tail range reset [start_prim, start_prim + count): no flags
-    // buffer, no index upload, launches only on touched blocks.
-    void joint_encode_zero_rows_range(
-        std::uint8_t* packed,
-        float* bounds,
+    // Same for the rows [start_prim, start_prim + count); launches only on the blocks that overlap the range.
+    void joint_encode_zero_range(
+        const JointZeroBatchEntry& entry,
         int start_prim,
         int count,
-        int n_attr,
-        int bits,
-        int n_prims,
-        cudaStream_t stream = nullptr);
-
-    void joint_encode_zero_shN_range(
-        std::uint8_t* packed,
-        float* bounds,
-        int start_prim,
-        int count,
-        int slots_per_primitive,
-        int bits,
         int n_prims,
         cudaStream_t stream = nullptr);
 

@@ -29,6 +29,7 @@ namespace lfs::training {
         std::string image_name; // names the view in the summary; its uid does when empty
     };
 
+    // The loss trend of one view: a fast and a slow running mean over its visits.
     struct CameraLossSample {
         float ema_fast = -1.0f;
         float ema_slow = -1.0f;
@@ -48,19 +49,14 @@ namespace lfs::training {
 
         [[nodiscard]] std::size_t camera_count() const noexcept { return neighbors_.size(); }
         // About one new visit per view passes between two checks.
-        [[nodiscard]] std::size_t check_interval() const noexcept { return check_interval_; }
         [[nodiscard]] bool check_due(const std::size_t iter) const noexcept { return iter >= next_check_iter_; }
 
-        // `samples` holds one entry per camera, in constructor order, as of step `iter`.
+        // `samples` holds one entry per camera, in constructor order, as of step `iter`. Ignored when no check is due.
         void evaluate(std::span<const CameraLossSample> samples, std::size_t iter);
 
-        // Forgets every loss trend and flag, for a change of training resolution. Samples taken before `iter` are
-        // ignored from then on.
+        // Forgets every loss trend and flag, for a change of training resolution at step `iter`.
         void reset_baseline(std::size_t iter);
 
-        [[nodiscard]] bool is_confirmed_outlier(const std::size_t camera) const noexcept {
-            return camera < confirmed_.size() && confirmed_[camera] != 0u;
-        }
         [[nodiscard]] std::span<const std::uint8_t> confirmed_outlier_flags() const noexcept { return confirmed_; }
 
         // One line with the views flagged at any point of the run, also when there are none.
@@ -76,7 +72,6 @@ namespace lfs::training {
 
         std::size_t check_interval_ = 0;
         std::size_t next_check_iter_ = 0;
-        std::size_t baseline_iter_ = 0;
         std::vector<Neighbors> neighbors_;
         std::vector<std::string> names_;
 

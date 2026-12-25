@@ -215,15 +215,13 @@ TEST(DualRepOptimizer, JointEncodeZeroUnderBoundsExcludingZero) {
     std::memcpy(idx.ptr<int64_t>(), idx_h.data(), idx_h.size() * sizeof(int64_t));
     idx = idx.to(Device::CUDA);
 
-    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(idx_h.size()),
-        n_attr,
-        bits,
-        n,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = n_attr,
+        .bits = bits};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(idx_h.size()), n);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     // Bounds must have been widened to include 0.

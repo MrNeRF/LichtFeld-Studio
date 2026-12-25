@@ -40,10 +40,8 @@ namespace lfs::training {
                            const std::vector<float>& losses) {
             ASSERT_TRUE(trainer.initialize_camera_loss_heatmap(drawn));
             for (size_t i = 0; i < drawn.size(); ++i)
-                trainer.update_camera_loss_heatmap(*drawn[i], core::Tensor::full({1}, losses[i], core::Device::CUDA));
-            // The first call starts the copy of the losses, the second publishes it.
-            trainer.maybe_publish_camera_loss_heatmap(0, true);
-            trainer.maybe_publish_camera_loss_heatmap(0, true);
+                trainer.update_camera_loss_heatmap(*drawn[i], 1, core::Tensor::full({1}, losses[i], core::Device::CUDA));
+            trainer.publish_camera_loss_heatmap(*trainer.getCameraLossHeatmap(), 1, /*wait=*/true);
         }
     };
 

@@ -849,13 +849,7 @@ TEST(GsplatMacroBinsTest, BackwardRejectsUnsupportedArguments) {
     const auto error_code = [](const uint32_t cameras, const uint32_t tile_size,
                                const float scaling_modifier) -> std::optional<lfs::ErrorCode> {
         try {
-            gsplat_lfs::rasterize_from_world_with_sh_bwd(
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
-                1, cameras, 1, 64, 64, tile_size, nullptr, nullptr, nullptr, ::PINHOLE,
-                0.3f, 0.01f, 100.f, 0.f, scaling_modifier, false, 0, {}, ShutterType::GLOBAL,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+            gsplat_lfs::rasterize_from_world_with_sh_bwd({.view = {.C = cameras, .N = 1, .image_width = 64, .image_height = 64, .tile_size = tile_size}, .scaling_modifier = scaling_modifier});
         } catch (const lfs::Exception& e) {
             return e.error().code();
         }

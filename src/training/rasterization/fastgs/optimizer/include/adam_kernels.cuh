@@ -7,6 +7,7 @@
 #include "adam_api.h"
 #include "lfs/core/warp_reduce.cuh"
 #include "lfs/training/joint_adam_codec.cuh"
+#include "lfs/training/lazy_adam.cuh"
 #include "lfs/training/mean_step_scale.cuh"
 #include "lfs/training/ray_depth_step.cuh"
 #include "lfs/training/screen_share.cuh"
@@ -14,6 +15,13 @@
 #include <cstdint>
 
 namespace fast_lfs::optimizer::kernels::adam {
+
+    using lfs::training::lazy_adam::catch_up_row_16;
+    using lfs::training::lazy_adam::compute_lazy_adam_factors;
+    using lfs::training::lazy_adam::encode_lazy_step;
+    using lfs::training::lazy_adam::lazy_flush_steps;
+    using lfs::training::lazy_adam::lazy_missed_steps;
+    using lfs::training::lazy_adam::LazyAdamFactors;
 
     inline constexpr int kMaxContiguousBatch = 6;
 
@@ -25,95 +33,8 @@ namespace fast_lfs::optimizer::kernels::adam {
         JointZeroBatchEntry entries[kMaxContiguousBatch];
     };
 
-    inline constexpr float kSparseMinU16 = 8.0f;
-    inline constexpr float kSparseMinS16 = 44.0f;
-    inline constexpr float kQ16ZeroExactHiRatio = 32767.0f / 32768.0f;
-    inline constexpr float kQ16ZeroExactHiInvRatio = 32768.0f / 32767.0f;
-
-    struct LazyFactors16 {
-        float decay1;
-        float decay2_half;
-        float coast_sum;
-    };
-
-    __device__ __forceinline__ uint16_t encode_lazy_step_opt(const uint32_t step) {
-        if (step == 0u)
-            return 0u;
-        return static_cast<uint16_t>(1u + ((step - 1u) % 65535u));
-    }
-
-    __device__ __forceinline__ uint32_t lazy_missed_steps_opt(
-        const uint16_t* __restrict__ last_step,
-        const int last_step_n,
-        const uint32_t prim,
-        const uint32_t current_step) {
-        if (last_step == nullptr || current_step == 0u ||
-            prim >= static_cast<uint32_t>(last_step_n))
-            return 0u;
-        const uint32_t prev = static_cast<uint32_t>(last_step[prim]);
-        if (prev == 0u)
-            return 0u;
-        const uint32_t cur = static_cast<uint32_t>(encode_lazy_step_opt(current_step));
-        const uint32_t diff = (cur >= prev) ? (cur - prev) : (65535u - prev + cur);
-        if (diff <= 1u)
-            return 0u;
-        const uint32_t missed = diff - 1u;
-        return missed < 4096u ? missed : 4096u;
-    }
-
-    __device__ __forceinline__ uint32_t lazy_flush_steps_opt(
-        const uint16_t* __restrict__ last_step,
-        const int last_step_n,
-        const uint32_t prim,
-        const uint32_t current_step) {
-        if (last_step == nullptr || current_step == 0u ||
-            prim >= static_cast<uint32_t>(last_step_n))
-            return 0u;
-        const uint32_t prev = static_cast<uint32_t>(last_step[prim]);
-        if (prev == 0u)
-            return 0u;
-        const uint32_t cur = static_cast<uint32_t>(encode_lazy_step_opt(current_step));
-        const uint32_t diff = (cur >= prev) ? (cur - prev) : (65535u - prev + cur);
-        return diff < 4096u ? diff : 4096u;
-    }
-
-    __device__ __forceinline__ LazyFactors16 compute_lazy_factors_opt(
-        const uint32_t dt,
-        const float beta1,
-        const float beta2) {
-        LazyFactors16 f{1.0f, 1.0f, 0.0f};
-        if (dt == 0u)
-            return f;
-        const float sqrt_b2 = sqrtf(beta2);
-        if (dt == 1u) {
-            f.decay1 = beta1;
-            f.decay2_half = sqrt_b2;
-            f.coast_sum = beta1 / sqrt_b2;
-            return f;
-        }
-        const float dtf = static_cast<float>(dt);
-        const float d1 = __powf(beta1, dtf);
-        const float d2_half = __powf(sqrt_b2, dtf);
-        const float r = beta1 / sqrt_b2;
-        const float r_dt = d1 / fmaxf(d2_half, 1e-30f);
-        f.decay1 = d1;
-        f.decay2_half = d2_half;
-        f.coast_sum = r * (1.0f - r_dt) / fmaxf(1.0f - r, 1e-6f);
-        return f;
-    }
-
-    __device__ __forceinline__ uint32_t sparse_sr_hash_opt(
-        const uint32_t step_seed,
-        const uint32_t primitive_idx,
-        const uint32_t channel_tag) {
-        uint32_t h = (step_seed * 0x9e3779b9u) ^ (primitive_idx * 0x85ebca6bu) ^ (channel_tag * 0xc2b2ae35u);
-        h ^= h >> 16u;
-        h *= 0x7feb352du;
-        h ^= h >> 15u;
-        h *= 0x846ca68bu;
-        h ^= h >> 16u;
-        return h;
-    }
+    using Bounds16 = lfs::training::joint_adam::BlockBounds<16>;
+    using lfs::training::joint_adam::Requantizer;
 
     // Core body for non-fused joint Adam step over contiguous [n_prims, n_attr] params.
     // FIXED_ATTR in {1, 3, 4} keeps us_u/us_s strictly in registers (0 local-memory spills).
@@ -378,69 +299,9 @@ namespace fast_lfs::optimizer::kernels::adam {
             screen_share_limit, screen_share_penalty);
     }
 
-    // Fast batched kernel specialized exclusively to n_attr in {1, 3, 4} so NVCC
-    // allocates zero local-memory spill frame.
-    template <int BITS, bool MEAN_STEP_ENABLED = true, bool ZERO_GRAD = false>
-    __global__ void adam_step_joint_contiguous_batched_fast_cu(
-        const __grid_constant__ JointContiguousBatch batch,
-        const bool* frozen_mask,
-        const int frozen_mask_size,
-        const float frozen_lr_scale,
-        const bool* crop_damping_mask,
-        const int crop_damping_mask_size,
-        const float cropbox_lr_scale,
-        const float beta1,
-        const float beta2,
-        const float eps,
-        const float* mean_step_scale_raw,
-        const int mean_step_scale_n,
-        const float mean_step_median_extent,
-        const bool* mean_step_far_mask,
-        const int mean_step_far_mask_n,
-        const float* screen_share_max,
-        const int screen_share_n,
-        const float screen_share_limit,
-        const float screen_share_penalty) {
-        const int e = static_cast<int>(blockIdx.y);
-        const JointContiguousBatchEntry& ent = batch.entries[e];
-        auto* const grad_ptr = const_cast<float*>(ent.grad);
-        if (ent.n_attr == 3) {
-            adam_step_joint_contiguous_body<BITS, 3, MEAN_STEP_ENABLED, ZERO_GRAD>(
-                ent.param, ent.packed, ent.bounds, grad_ptr,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                ent.n_prims, 3, ent.lr, beta1, beta2, eps,
-                ent.bias_correction1_rcp, ent.bias_correction2_sqrt_rcp,
-                ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
-                mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
-                ent.apply_screen_share != 0, screen_share_max, screen_share_n,
-                screen_share_limit, screen_share_penalty);
-        } else if (ent.n_attr == 4) {
-            adam_step_joint_contiguous_body<BITS, 4, MEAN_STEP_ENABLED, ZERO_GRAD>(
-                ent.param, ent.packed, ent.bounds, grad_ptr,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                ent.n_prims, 4, ent.lr, beta1, beta2, eps,
-                ent.bias_correction1_rcp, ent.bias_correction2_sqrt_rcp,
-                ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
-                mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
-                ent.apply_screen_share != 0, screen_share_max, screen_share_n,
-                screen_share_limit, screen_share_penalty);
-        } else {
-            adam_step_joint_contiguous_body<BITS, 1, MEAN_STEP_ENABLED, ZERO_GRAD>(
-                ent.param, ent.packed, ent.bounds, grad_ptr,
-                frozen_mask, frozen_mask_size, frozen_lr_scale,
-                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-                ent.n_prims, 1, ent.lr, beta1, beta2, eps,
-                ent.bias_correction1_rcp, ent.bias_correction2_sqrt_rcp,
-                ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
-                mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
-                ent.apply_screen_share != 0, screen_share_max, screen_share_n,
-                screen_share_limit, screen_share_penalty);
-        }
-    }
-
-    template <int BITS, bool MEAN_STEP_ENABLED = true, bool ZERO_GRAD = false>
+    // One grid row per parameter group. FIXED_ATTRS: every group has 1, 3 or 4 attributes, so that nvcc keeps the row in
+    // registers and allocates no spill frame.
+    template <int BITS, bool FIXED_ATTRS, bool MEAN_STEP_ENABLED, bool ZERO_GRAD>
     __global__ void adam_step_joint_contiguous_batched_cu(
         const __grid_constant__ JointContiguousBatch batch,
         const bool* frozen_mask,
@@ -461,18 +322,27 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int screen_share_n,
         const float screen_share_limit,
         const float screen_share_penalty) {
-        const int e = static_cast<int>(blockIdx.y);
-        const JointContiguousBatchEntry& ent = batch.entries[e];
-        adam_step_joint_contiguous_body<BITS, 0, MEAN_STEP_ENABLED, ZERO_GRAD>(
-            ent.param, ent.packed, ent.bounds, const_cast<float*>(ent.grad),
-            frozen_mask, frozen_mask_size, frozen_lr_scale,
-            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
-            ent.n_prims, ent.n_attr, ent.lr, beta1, beta2, eps,
-            ent.bias_correction1_rcp, ent.bias_correction2_sqrt_rcp,
-            ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
-            mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
-            ent.apply_screen_share != 0, screen_share_max, screen_share_n,
-            screen_share_limit, screen_share_penalty);
+        const JointContiguousBatchEntry& ent = batch.entries[blockIdx.y];
+        const auto step = [&]<int FIXED_ATTR>() {
+            adam_step_joint_contiguous_body<BITS, FIXED_ATTR, MEAN_STEP_ENABLED, ZERO_GRAD>(
+                ent.param, ent.packed, ent.bounds, const_cast<float*>(ent.grad),
+                frozen_mask, frozen_mask_size, frozen_lr_scale,
+                crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale,
+                ent.n_prims, FIXED_ATTR > 0 ? FIXED_ATTR : ent.n_attr, ent.lr, beta1, beta2, eps,
+                ent.bias_correction1_rcp, ent.bias_correction2_sqrt_rcp,
+                ent.apply_mean_step != 0, mean_step_scale_raw, mean_step_scale_n,
+                mean_step_median_extent, mean_step_far_mask, mean_step_far_mask_n,
+                ent.apply_screen_share != 0, screen_share_max, screen_share_n,
+                screen_share_limit, screen_share_penalty);
+        };
+        if constexpr (!FIXED_ATTRS)
+            step.template operator()<0>();
+        else if (ent.n_attr == 3)
+            step.template operator()<3>();
+        else if (ent.n_attr == 4)
+            step.template operator()<4>();
+        else
+            step.template operator()<1>();
     }
 
     // Helper: prepare expand-only 16-bit bounds for one block in-place.
@@ -483,24 +353,18 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int bidx,
         const int prim,
         const bool in_range) {
-        using C = lfs::training::joint_adam::DeviceCodec<16>;
         __shared__ float4 sm_mm;
         __shared__ int sm_need_reencode;
         float4 old_mm;
         if (threadIdx.x == 0) {
             old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f) {
-                const float4 init_mm = make_float4(-kSparseMinU16, kSparseMinU16 * kQ16ZeroExactHiRatio,
-                                                   0.0f, kSparseMinS16);
+            if (Bounds16::unset(old_mm)) {
+                const float4 init_mm = Bounds16::initial();
                 *reinterpret_cast<float4*>(bounds + 4 * bidx) = init_mm;
                 sm_mm = init_mm;
                 sm_need_reencode = 0;
-            } else if (old_mm.x > 0.0f || old_mm.y < 0.0f || old_mm.z > 0.0f ||
-                       old_mm.y <= old_mm.x + 1e-6f || old_mm.w <= old_mm.z + 1e-6f) {
-                const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kQ16ZeroExactHiInvRatio);
-                const float new_u = fmaxf(cur_u, kSparseMinU16);
-                const float new_s = fmaxf(old_mm.w, kSparseMinS16);
-                sm_mm = make_float4(-new_u, new_u * kQ16ZeroExactHiRatio, 0.0f, new_s);
+            } else if (Bounds16::degenerate(old_mm)) {
+                sm_mm = Bounds16::widened(old_mm);
                 sm_need_reencode = 1;
             } else {
                 sm_mm = old_mm;
@@ -511,15 +375,12 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float4 mm = sm_mm;
         if (sm_need_reencode != 0) {
             const float4 src_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            const float inv_u = 1.0f / fmaxf(mm.y - mm.x, lfs::training::joint_adam::kEpsDevice);
-            const float inv_s = 1.0f / fmaxf(mm.w - mm.z, lfs::training::joint_adam::kEpsDevice);
+            const Requantizer<16> requantize(src_mm, mm);
             if (in_range) {
                 const int64_t row_base = static_cast<int64_t>(prim) * ATTR;
 #pragma unroll
-                for (int i = 0; i < ATTR; ++i) {
-                    const float2 us = C::decode_us(packed, row_base + i, src_mm);
-                    C::encode_us(packed, row_base + i, us.x, us.y, mm.x, mm.z, inv_u, inv_s);
-                }
+                for (int i = 0; i < ATTR; ++i)
+                    requantize(packed, row_base + i);
             }
             __syncthreads();
             if (threadIdx.x == 0) {
@@ -540,27 +401,18 @@ namespace fast_lfs::optimizer::kernels::adam {
         const bool in_range,
         const uint32_t need_u_bits,
         const uint32_t need_s_bits) {
-        using C = lfs::training::joint_adam::DeviceCodec<16>;
         __shared__ float4 sm_new_mm;
         if (threadIdx.x == 0) {
-            const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kQ16ZeroExactHiInvRatio);
-            const float need_u = __uint_as_float(need_u_bits);
-            const float need_s = __uint_as_float(need_s_bits);
-            const float new_u = fmaxf(cur_u, fmaxf(need_u * kQ16ZeroExactHiInvRatio * 1.25f, kSparseMinU16));
-            const float new_s = fmaxf(old_mm.w, fmaxf(need_s + 2.0f, kSparseMinS16));
-            sm_new_mm = make_float4(-new_u, new_u * kQ16ZeroExactHiRatio, 0.0f, new_s);
+            sm_new_mm = Bounds16::widened(old_mm, __uint_as_float(need_u_bits), __uint_as_float(need_s_bits));
         }
         __syncthreads();
         const float4 new_mm = sm_new_mm;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
+        const Requantizer<16> requantize(old_mm, new_mm);
         if (in_range) {
             const int64_t row_base = static_cast<int64_t>(prim) * ATTR;
 #pragma unroll
-            for (int i = 0; i < ATTR; ++i) {
-                const float2 us = C::decode_us(packed, row_base + i, old_mm);
-                C::encode_us(packed, row_base + i, us.x, us.y, new_mm.x, new_mm.z, inv_u, inv_s);
-            }
+            for (int i = 0; i < ATTR; ++i)
+                requantize(packed, row_base + i);
         }
         __syncthreads();
         if (threadIdx.x == 0) {
@@ -581,7 +433,7 @@ namespace fast_lfs::optimizer::kernels::adam {
         const float beta1,
         const float beta2,
         const float eps,
-        const LazyFactors16& lazy,
+        const LazyAdamFactors& lazy,
         uint32_t* __restrict__ s_over) {
         using C = lfs::training::joint_adam::DeviceCodec<16>;
         const float u_span = mm.y - mm.x;
@@ -651,6 +503,30 @@ namespace fast_lfs::optimizer::kernels::adam {
             if (out_word != word)
                 packed_u32[cell] = out_word;
         }
+    }
+
+    // Learning-rate factor of a splat under the frozen and crop masks; false when it does not train.
+    __device__ __forceinline__ bool masked_lr_scale(
+        const int prim,
+        const bool* __restrict__ frozen_mask,
+        const int frozen_mask_size,
+        const float frozen_lr_scale,
+        const bool* __restrict__ crop_damping_mask,
+        const int crop_damping_mask_size,
+        const float cropbox_lr_scale,
+        float& lr_scale) {
+        lr_scale = 1.0f;
+        if (frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
+            if (frozen_lr_scale == 0.0f)
+                return false;
+            lr_scale *= frozen_lr_scale;
+        }
+        if (crop_damping_mask != nullptr && prim < crop_damping_mask_size && crop_damping_mask[prim]) {
+            if (cropbox_lr_scale == 0.0f)
+                return false;
+            lr_scale *= cropbox_lr_scale;
+        }
+        return true;
     }
 
     // Closed-form lazy 16-bit joint Adam for Sh0 (3 attrs) + Rotation (4 attrs) sharing
@@ -737,25 +613,12 @@ namespace fast_lfs::optimizer::kernels::adam {
         __syncthreads();
 
         if (has_grad) {
-            float lr_scale = 1.0f;
-            bool apply_step = true;
-            if (frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
-                if (frozen_lr_scale == 0.0f)
-                    apply_step = false;
-                else
-                    lr_scale *= frozen_lr_scale;
-            }
-            if (apply_step && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
-                crop_damping_mask[prim]) {
-                if (cropbox_lr_scale == 0.0f)
-                    apply_step = false;
-                else
-                    lr_scale *= cropbox_lr_scale;
-            }
-            if (apply_step) {
-                const uint32_t missed = lazy_missed_steps_opt(
+            float lr_scale;
+            if (masked_lr_scale(prim, frozen_mask, frozen_mask_size, frozen_lr_scale, crop_damping_mask,
+                                crop_damping_mask_size, cropbox_lr_scale, lr_scale)) {
+                const uint32_t missed = lazy_missed_steps(
                     geom_last_step, geom_last_step_n, static_cast<uint32_t>(prim), current_step);
-                const LazyFactors16 lazy = compute_lazy_factors_opt(missed, beta1, beta2);
+                const LazyAdamFactors lazy = compute_lazy_adam_factors(missed, beta1, beta2);
                 step_lazy_row_16<3>(
                     sh0.param, sh0.packed, mm_sh0, g_sh0, prim,
                     sh0.lr * lr_scale * sh0.bias_correction1_rcp,
@@ -765,7 +628,7 @@ namespace fast_lfs::optimizer::kernels::adam {
                     rot.lr * lr_scale * rot.bias_correction1_rcp,
                     rot.bias_correction2_sqrt_rcp, beta1, beta2, eps, lazy, s_over_rot);
                 if (geom_last_step != nullptr && current_step > 0u && prim < geom_last_step_n) {
-                    geom_last_step[prim] = encode_lazy_step_opt(current_step);
+                    geom_last_step[prim] = encode_lazy_step(current_step);
                 }
             }
         }
@@ -778,92 +641,6 @@ namespace fast_lfs::optimizer::kernels::adam {
         if (s_over_rot[0] != 0u) {
             rebound_lazy_block_16<4>(
                 rot.packed, rot.bounds, mm_rot, bidx, prim, in_range, s_over_rot[1], s_over_rot[2]);
-        }
-    }
-
-    template <int ATTR>
-    __device__ __forceinline__ void flush_lazy_row_16(
-        float* __restrict__ param,
-        uint8_t* __restrict__ packed,
-        const float* __restrict__ bounds,
-        const int prim,
-        const int bidx,
-        const float row_step_size,
-        const float bc2_sqrt_rcp,
-        const float beta2,
-        const float eps,
-        const LazyFactors16& lazy,
-        const uint32_t missed_steps,
-        const uint32_t step_seed,
-        const int slot_tag) {
-        using C = lfs::training::joint_adam::DeviceCodec<16>;
-        const float4 mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-        const float u_span = mm.y - mm.x;
-        const float s_span = mm.w - mm.z;
-        if (u_span <= 1e-6f || s_span <= 1e-6f)
-            return;
-        const float u_dec = u_span * C::kInvQMax;
-        const float s_dec = s_span * C::kInvQMax;
-        const float u_enc = C::kQMax / u_span;
-        const float s_enc = C::kQMax / s_span;
-        uint32_t* const packed_u32 = reinterpret_cast<uint32_t*>(packed);
-
-        const float log_sqrt_b2 = __logf(sqrtf(beta2));
-        const float d_log_s = static_cast<float>(missed_steps) * log_sqrt_b2;
-        const float u_decay_dt = lazy.decay1 / fmaxf(lazy.decay2_half, 1e-30f);
-        const float u_step_dt = (row_step_size / bc2_sqrt_rcp) * lazy.coast_sum;
-        const bool eps_negligible = (eps <= 1e-14f);
-        const float u_zero_tol = 1e-3f * u_dec;
-        const int64_t row_base = static_cast<int64_t>(prim) * ATTR;
-        const float d2 = lazy.decay2_half * lazy.decay2_half;
-
-#pragma unroll
-        for (int i = 0; i < ATTR; ++i) {
-            const int64_t cell = row_base + i;
-            const uint32_t word = packed_u32[cell];
-            const uint32_t s_q_in = word >> 16u;
-            if (s_q_in == 0u && mm.z == 0.0f)
-                continue;
-
-            const float u_raw = mm.x + static_cast<float>(word & 0xffffu) * u_dec;
-            const float u_val = (fabsf(u_raw) <= u_zero_tol) ? 0.0f : u_raw;
-            const float log_s_val = mm.z + static_cast<float>(s_q_in) * s_dec;
-
-            float2 prim_us;
-            if (eps_negligible && log_s_val > 16.0f) {
-                if (u_val != 0.0f) {
-                    param[cell] -= u_step_dt * u_val;
-                }
-                prim_us = make_float2(u_val * u_decay_dt, fmaxf(log_s_val + d_log_s, 0.0f));
-            } else {
-                const float sqrt_g2 = C::inverse_sqrt_g2(log_s_val);
-                float g2 = sqrt_g2 * sqrt_g2;
-                float g1 = (g2 == 0.0f) ? 0.0f : u_val * (sqrt_g2 + lfs::training::joint_adam::kEpsDevice);
-                if (g2 > 0.0f) {
-                    const float denom_old = sqrt_g2 * bc2_sqrt_rcp + eps;
-                    param[cell] -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
-                    g1 *= lazy.decay1;
-                    g2 *= d2;
-                }
-                prim_us = C::g1g2_to_us(g1, g2);
-            }
-
-            const float u_norm = (prim_us.x - mm.x) * u_enc;
-            const float s_norm = (prim_us.y - mm.z) * s_enc;
-            const uint32_t h = sparse_sr_hash_opt(
-                step_seed, static_cast<uint32_t>(prim),
-                (static_cast<uint32_t>(slot_tag) << 3u) | static_cast<uint32_t>(i));
-            const float r_u = static_cast<float>(h & 0xffffu) * (1.0f / 65536.0f);
-            const float r_s = static_cast<float>(h >> 16u) * (1.0f / 65536.0f);
-            const bool use_sr_s = (log_s_val > 16.0f && s_norm >= 2.0f);
-            const bool use_sr_u = (use_sr_s && prim_us.x != 0.0f && fabsf(u_val) < 16.0f * u_dec);
-            const float u_qf = use_sr_u ? floorf(u_norm + r_u) : roundf(u_norm);
-            const float s_qf = (use_sr_s && prim_us.y != 0.0f) ? floorf(s_norm + r_s) : roundf(s_norm);
-            const uint32_t u_q = static_cast<uint32_t>(fminf(fmaxf(u_qf, 0.0f), C::kQMax));
-            const uint32_t s_q = static_cast<uint32_t>(fminf(fmaxf(s_qf, 0.0f), C::kQMax));
-            const uint32_t out_word = u_q | (s_q << 16u);
-            if (out_word != word)
-                packed_u32[cell] = out_word;
         }
     }
 
@@ -896,41 +673,30 @@ namespace fast_lfs::optimizer::kernels::adam {
         const int prim = bidx * kBS + static_cast<int>(threadIdx.x);
         if (prim >= n_prims)
             return;
-        const uint32_t dt = lazy_flush_steps_opt(
+        const uint32_t dt = lazy_flush_steps(
             geom_last_step, geom_last_step_n, static_cast<uint32_t>(prim), current_step);
         if (dt == 0u)
             return;
-        float lr_scale = 1.0f;
-        bool apply_step = true;
-        if (frozen_mask != nullptr && prim < frozen_mask_size && frozen_mask[prim]) {
-            if (frozen_lr_scale == 0.0f)
-                apply_step = false;
-            else
-                lr_scale *= frozen_lr_scale;
-        }
-        if (apply_step && crop_damping_mask != nullptr && prim < crop_damping_mask_size &&
-            crop_damping_mask[prim]) {
-            if (cropbox_lr_scale == 0.0f)
-                apply_step = false;
-            else
-                lr_scale *= cropbox_lr_scale;
-        }
-        if (apply_step) {
-            const LazyFactors16 lazy = compute_lazy_factors_opt(dt, beta1, beta2);
+        float lr_scale;
+        if (masked_lr_scale(prim, frozen_mask, frozen_mask_size, frozen_lr_scale, crop_damping_mask,
+                            crop_damping_mask_size, cropbox_lr_scale, lr_scale)) {
+            const LazyAdamFactors lazy = compute_lazy_adam_factors(dt, beta1, beta2);
             if (rot_param != nullptr && rot_packed != nullptr && rot_bounds != nullptr) {
-                flush_lazy_row_16<4>(
-                    rot_param, rot_packed, rot_bounds, prim, bidx,
+                catch_up_row_16<4>(
+                    rot_param, rot_packed, *reinterpret_cast<const float4*>(rot_bounds + 4 * bidx),
+                    static_cast<int64_t>(prim) * 4, 4, static_cast<uint32_t>(prim),
                     rot_step_size * lr_scale, rot_bc2_sqrt_rcp,
-                    beta2, eps, lazy, dt, current_step, 3);
+                    beta2, eps, lazy, dt, current_step, 3, false);
             }
             if (sh0_param != nullptr && sh0_packed != nullptr && sh0_bounds != nullptr) {
-                flush_lazy_row_16<3>(
-                    sh0_param, sh0_packed, sh0_bounds, prim, bidx,
+                catch_up_row_16<3>(
+                    sh0_param, sh0_packed, *reinterpret_cast<const float4*>(sh0_bounds + 4 * bidx),
+                    static_cast<int64_t>(prim) * 3, 3, static_cast<uint32_t>(prim),
                     sh0_step_size * lr_scale, sh0_bc2_sqrt_rcp,
-                    beta2, eps, lazy, dt, current_step, 1);
+                    beta2, eps, lazy, dt, current_step, 1, false);
             }
         }
-        geom_last_step[prim] = encode_lazy_step_opt(current_step);
+        geom_last_step[prim] = encode_lazy_step(current_step);
     }
 
     __global__ void ray_depth_propose_cu(const RayDepthStepArgs args) {
@@ -983,18 +749,6 @@ namespace fast_lfs::optimizer::kernels::adam {
                    args.log_scales + b3, args.camera, dt, true, args.far_limit);
     }
 
-    // Expand block bounds to include (u,log_s)=(0,0) so encode_us(0,0) is
-    // representable. Raw zero codes under bounds that exclude 0 decode to the
-    // block minimum, not (m,v)=(0,0).
-    __device__ __forceinline__ float4 joint_expand_bounds_include_zero(const float4 mm) {
-        return make_float4(fminf(mm.x, 0.0f), fmaxf(mm.y, 0.0f),
-                           fminf(mm.z, 0.0f), fmaxf(mm.w, 0.0f));
-    }
-
-    __device__ __forceinline__ bool joint_bounds_equal(const float4 a, const float4 b) {
-        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
-    }
-
     __global__ void joint_encode_zero_mark_cu(
         uint8_t* flags,
         uint8_t* block_touched,
@@ -1014,275 +768,74 @@ namespace fast_lfs::optimizer::kernels::adam {
         atomicOr(reinterpret_cast<unsigned int*>(block_touched) + word, 1u << shift);
     }
 
-    // Each thread owns primitive p = blockIdx.x * 256 + threadIdx.x and only
-    // that primitive's cells; no cross-thread overlap on packed data.
-    template <int BITS>
-    __global__ void joint_encode_zero_rows_cu(
-        uint8_t* packed,
-        float* bounds,
-        const uint8_t* flags,
-        const uint8_t* block_touched,
-        const int n_attr,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        const int bidx = static_cast<int>(blockIdx.x);
-        if (!block_touched[bidx])
-            return;
+    // Primitives to reset, given as a bitmap (with one byte per touched 256-splat block) or as a range.
+    struct FlaggedRows {
+        const uint8_t* flags;
+        const uint8_t* block_touched;
 
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
+        __device__ __forceinline__ int block() const { return static_cast<int>(blockIdx.x); }
+        __device__ __forceinline__ bool skips(const int bidx) const { return block_touched[bidx] == 0; }
+        __device__ __forceinline__ bool contains(const int prim) const { return flags[prim] != 0; }
+    };
+    struct RowRange {
+        int first_block;
+        int start;
+        int end;
 
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
+        __device__ __forceinline__ int block() const { return first_block + static_cast<int>(blockIdx.x); }
+        __device__ __forceinline__ bool skips(int) const { return false; }
+        __device__ __forceinline__ bool contains(const int prim) const { return prim >= start && prim < end; }
+    };
 
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                const float2 us = C::decode_us(packed, cell, old_mm);
-                C::encode_us(packed, cell, us.x, us.y, new_mm);
-            }
-        }
-        __syncthreads();
-
-        if (valid && flags[p] != 0) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                C::encode_us(packed, cell, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
-    // Batched variant across all contiguous groups sharing one flags/block_touched bitmap.
-    template <int BITS>
-    __global__ void joint_encode_zero_rows_batched_cu(
-        const __grid_constant__ JointZeroBatch batch,
-        const uint8_t* flags,
-        const uint8_t* block_touched,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        const int bidx = static_cast<int>(blockIdx.x);
-        if (!block_touched[bidx])
+    // Encodes (m, v) = (0, 0) for the selected rows of every group in the batch; one grid row per group.
+    //
+    // Block bounds are first widened to include (u, log_s) = (0, 0): under bounds that exclude it, a zero code decodes to
+    // the block minimum instead. Each thread owns one primitive and only touches that primitive's cells.
+    template <int BITS, bool SWIZZLED_SH, typename Rows>
+    __global__ void joint_encode_zero_cu(const __grid_constant__ JointZeroBatch batch, const Rows rows, const int n_prims) {
+        const int bidx = rows.block();
+        if (rows.skips(bidx))
             return;
         const JointZeroBatchEntry& ent = batch.entries[blockIdx.y];
-        uint8_t* const packed = ent.packed;
-        float* const bounds = ent.bounds;
-        const int n_attr = ent.n_attr;
-
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
-
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                const float2 us = C::decode_us(packed, cell, old_mm);
-                C::encode_us(packed, cell, us.x, us.y, new_mm);
+        const int prim = bidx * lfs::training::joint_adam::kBlockSizeDevice + static_cast<int>(threadIdx.x);
+        const bool valid = prim < n_prims;
+        float4* const bounds = reinterpret_cast<float4*>(ent.bounds) + bidx;
+        const auto cell = [&](const int a) -> int64_t {
+            if constexpr (SWIZZLED_SH) {
+                constexpr uint32_t R = 32u;
+                const uint32_t p = static_cast<uint32_t>(prim);
+                const uint32_t slots = static_cast<uint32_t>(ent.cells_per_row) / 4u;
+                const uint32_t slot = (p / R) * (slots * R) + (static_cast<uint32_t>(a) / 4u) * R + (p % R);
+                return static_cast<int64_t>(slot) * 4 + (a & 3);
+            } else {
+                return static_cast<int64_t>(prim) * ent.cells_per_row + a;
             }
-        }
-        __syncthreads();
-
-        if (valid && flags[p] != 0) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                C::encode_us(packed, cell, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
-    // Contiguous range reset [start_prim, end_prim) launched ONLY on blocks overlapping the range.
-    template <int BITS>
-    __global__ void joint_encode_zero_rows_range_cu(
-        uint8_t* packed,
-        float* bounds,
-        const int first_block,
-        const int start_prim,
-        const int end_prim,
-        const int n_attr,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        const int bidx = first_block + static_cast<int>(blockIdx.x);
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
-
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                const float2 us = C::decode_us(packed, cell, old_mm);
-                C::encode_us(packed, cell, us.x, us.y, new_mm);
-            }
-        }
-        __syncthreads();
-
-        if (valid && p >= start_prim && p < end_prim) {
-            for (int a = 0; a < n_attr; ++a) {
-                const int64_t cell = static_cast<int64_t>(p) * n_attr + a;
-                C::encode_us(packed, cell, 0.0f, 0.0f, new_mm);
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
-    // Each thread owns primitive p = blockIdx.x * 256 + threadIdx.x and only
-    // that primitive's swizzled shN cells; no cross-thread overlap on packed data.
-    template <int BITS>
-    __global__ void joint_encode_zero_shN_cu(
-        uint8_t* packed,
-        float* bounds,
-        const uint8_t* flags,
-        const uint8_t* block_touched,
-        const int slots_per_primitive,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        constexpr uint32_t R = 32u;
-        const int bidx = static_cast<int>(blockIdx.x);
-        if (!block_touched[bidx])
-            return;
-
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
-        const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
-
-        auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
         };
 
         __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
+        if (threadIdx.x == 0)
+            sm_old = *bounds;
         __syncthreads();
-
         const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    const int64_t cell = sh_cell(static_cast<uint32_t>(p), k, c);
-                    const float2 us = C::decode_us(packed, cell, old_mm);
-                    C::encode_us(packed, cell, us.x, us.y, new_mm);
+        const float4 new_mm = make_float4(fminf(old_mm.x, 0.0f), fmaxf(old_mm.y, 0.0f),
+                                          fminf(old_mm.z, 0.0f), fmaxf(old_mm.w, 0.0f));
+        const bool widened = old_mm.x != new_mm.x || old_mm.y != new_mm.y ||
+                             old_mm.z != new_mm.z || old_mm.w != new_mm.w;
+
+        const Requantizer<BITS> requantize(old_mm, new_mm);
+        if (valid) {
+            const bool reset = rows.contains(prim);
+            if (reset || widened) {
+                for (int a = 0; a < ent.cells_per_row; ++a) {
+                    if (reset)
+                        requantize.encode_zero(ent.packed, cell(a));
+                    else
+                        requantize(ent.packed, cell(a));
                 }
             }
         }
-        __syncthreads();
-
-        if (valid && flags[p] != 0 && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    C::encode_us(packed, sh_cell(static_cast<uint32_t>(p), k, c),
-                                 0.0f, 0.0f, new_mm);
-                }
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
-    }
-
-    template <int BITS>
-    __global__ void joint_encode_zero_shN_range_cu(
-        uint8_t* packed,
-        float* bounds,
-        const int first_block,
-        const int start_prim,
-        const int end_prim,
-        const int slots_per_primitive,
-        const int n_prims) {
-        using C = lfs::training::joint_adam::DeviceCodec<BITS>;
-        constexpr int kBS = lfs::training::joint_adam::kBlockSizeDevice;
-        constexpr uint32_t R = 32u;
-        const int bidx = first_block + static_cast<int>(blockIdx.x);
-        const int t = static_cast<int>(threadIdx.x);
-        const int p = bidx * kBS + t;
-        const bool valid = p < n_prims;
-        const uint32_t slots = static_cast<uint32_t>(slots_per_primitive);
-
-        auto sh_cell = [&](const uint32_t prim, const uint32_t k, const int c) -> int64_t {
-            const uint32_t slot = (prim / R) * (slots * R) + k * R + (prim % R);
-            return static_cast<int64_t>(slot) * 4 + c;
-        };
-
-        __shared__ float4 sm_old;
-        __shared__ float4 sm_new;
-        if (t == 0) {
-            const float4 old_mm = *reinterpret_cast<const float4*>(bounds + 4 * bidx);
-            sm_old = old_mm;
-            sm_new = joint_expand_bounds_include_zero(old_mm);
-        }
-        __syncthreads();
-
-        const float4 old_mm = sm_old;
-        const float4 new_mm = sm_new;
-        if (!joint_bounds_equal(old_mm, new_mm) && valid && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    const int64_t cell = sh_cell(static_cast<uint32_t>(p), k, c);
-                    const float2 us = C::decode_us(packed, cell, old_mm);
-                    C::encode_us(packed, cell, us.x, us.y, new_mm);
-                }
-            }
-        }
-        __syncthreads();
-
-        if (valid && p >= start_prim && p < end_prim && slots > 0u) {
-            for (uint32_t k = 0; k < slots; ++k) {
-                for (int c = 0; c < 4; ++c) {
-                    C::encode_us(packed, sh_cell(static_cast<uint32_t>(p), k, c),
-                                 0.0f, 0.0f, new_mm);
-                }
-            }
-        }
-        if (t == 0) {
-            *reinterpret_cast<float4*>(bounds + 4 * bidx) = new_mm;
-        }
+        if (threadIdx.x == 0)
+            *bounds = new_mm;
     }
 
     // after raw gather of packed codes across blocks, re-encode each new

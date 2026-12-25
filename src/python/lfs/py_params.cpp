@@ -13,6 +13,7 @@
 #include "core/path_utils.hpp"
 #include "core/property_defaults.hpp"
 #include "core/property_display_name.hpp"
+#include "core/schedule_policy.hpp"
 #include "python/python_runtime.hpp"
 #include "training/trainer.hpp"
 #include "visualizer/core/parameter_manager.hpp"
@@ -1774,9 +1775,7 @@ namespace lfs::python {
             .def_prop_rw("ppisp_freeze_from_sidecar", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_from_sidecar; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_from_sidecar = v; }); }, "Freeze PPISP learning and reuse a PPISP sidecar during training")
             .def_prop_rw("ppisp_sidecar_path", [](PyOptimizationParams& self) { return lfs::core::path_to_utf8(self.params().ppisp_sidecar_path); }, [](PyOptimizationParams& self, const std::string& v) { self.params().ppisp_sidecar_path = lfs::core::utf8_to_path(v); }, "Path to a PPISP sidecar used for frozen PPISP training")
             .def_prop_rw("ppisp_controller_activation_step", [](PyOptimizationParams& self) { return self.params().ppisp_controller_activation_step; }, [](PyOptimizationParams& self, int v) { self.set("ppisp_controller_activation_step", nb::cast(v)); }, "Iteration to start controller distillation (negative = default schedule)")
-            .def_prop_ro("resolved_ppisp_activation_step", [](PyOptimizationParams& self) {
-                const auto& params = self.params();
-                return params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()); }, "Resolved controller activation iteration for the current schedule")
+            .def_prop_ro("resolved_ppisp_activation_step", [](PyOptimizationParams& self) { return core::param::SchedulePolicy(self.params()).ppisp_controller_start; }, "Resolved controller activation iteration for the current schedule")
             .def_prop_rw("ppisp_controller_lr", [](PyOptimizationParams& self) { return self.params().ppisp_controller_lr; }, [](PyOptimizationParams& self, float v) { self.set("ppisp_controller_lr", nb::cast(v)); }, "Learning rate for PPISP controller")
             .def_prop_rw("ppisp_freeze_gaussians", [](PyOptimizationParams& self) { return self.params().ppisp_freeze_gaussians_on_distill; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.ppisp_freeze_gaussians_on_distill = v; }); }, "Freeze Gaussians during controller distillation")
             .def_prop_rw("export_sky_shell", [](PyOptimizationParams& self) { return self.params().export_sky_shell; }, [](PyOptimizationParams& self, bool v) { self.set("export_sky_shell", nb::cast(v)); }, "Export the learned skysphere as a separate Gaussian shell")
@@ -1799,7 +1798,7 @@ namespace lfs::python {
             .def_prop_rw("training_profile", [](PyOptimizationParams& self) { return self.params().training_profile; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, "Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)")
             .def("apply_training_profile", [](PyOptimizationParams&, const std::string& v) { set_active_training_profile(v); }, nb::arg("profile"), "Apply a named training profile ('sfm' or 'lidar')")
             .def_prop_rw("training_schedule", [](PyOptimizationParams& self) { return self.params().training_schedule; }, [](PyOptimizationParams&, const std::string& v) { set_active_training_schedule(v); }, "Training schedule preset: 'fast' (16k steps, sublinear above 300 images) or 'linear' (classic 30k steps, 10k per 100 images)")
-            .def("apply_training_schedule", [](PyOptimizationParams&, const std::string& v) { set_active_training_schedule(v); }, nb::arg("schedule"), "Apply a named training schedule ('fast' or 'linear')")
+            .def_prop_ro("supports_training_schedule", [](PyOptimizationParams& self) { return self.params().supports_automatic_schedule() && !temporal_training_scene(); }, "Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data")
             .def_prop_rw("flat_init", [](PyOptimizationParams& self) { return self.params().flat_init; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.flat_init = v; }); }, "Initialize Gaussians as flat surfels aligned to point cloud surface normals")
             .def_prop_rw("flat_init_ratio", [](PyOptimizationParams& self) { return self.params().flat_init_ratio; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_ratio", nb::cast(v)); }, "Initial normal-to-tangent thickness ratio when flat_init is enabled")
             .def_prop_rw("flat_init_tangent_scale", [](PyOptimizationParams& self) { return self.params().flat_init_tangent_scale; }, [](PyOptimizationParams& self, float v) { self.set("flat_init_tangent_scale", nb::cast(v)); }, "Tangent disk scale multiplier relative to local kNN spacing when flat_init is enabled")

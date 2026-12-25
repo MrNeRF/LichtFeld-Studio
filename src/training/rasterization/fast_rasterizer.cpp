@@ -1376,7 +1376,7 @@ namespace lfs::training {
         if (deferred && optimizer.geom_last_step_mutable().is_valid()) {
             // The deferred dense step updates every row; settle lazy rotation/sh0
             // coast first and restart tracking from the next fused step.
-            fast_rasterize_flush_lazy_adam(gaussian_model, optimizer, iteration - 1,
+            fast_rasterize_flush_lazy_adam(gaussian_model, optimizer,
                                            fused_extra_gradients.dc_reg_weight,
                                            fused_extra_gradients.sh_rest_reg_weight, stream,
                                            fused_extra_gradients.sh_rest_band_weighted);
@@ -1640,18 +1640,11 @@ namespace lfs::training {
     void fast_rasterize_flush_lazy_adam(
         lfs::core::SplatData& gaussian_model,
         AdamOptimizer& optimizer,
-        const int iteration,
         const float dc_reg_weight,
         const float sh_rest_reg_weight,
         cudaStream_t stream,
         const bool sh_rest_band_weighted) {
-        if (iteration <= 0 || gaussian_model.size() <= 0)
-            return;
-        auto& lazy_step = optimizer.lazy_last_step_mutable();
-        auto& geom_step = optimizer.geom_last_step_mutable();
-        const bool has_shn = lazy_step.is_valid() && lazy_step.numel() > 0;
-        const bool has_geom = geom_step.is_valid() && geom_step.numel() > 0;
-        if (!has_shn && !has_geom)
+        if (gaussian_model.size() == 0 || !optimizer.has_unsettled_rows())
             return;
         if (optimizer.has_standalone_lazy_adam()) {
             optimizer.flush_lazy_adam(stream);
@@ -1659,7 +1652,7 @@ namespace lfs::training {
         }
 
         const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
-        const auto optimizer_fused = optimizer.prepare_fastgs_fused_adam(iteration, s);
+        const auto optimizer_fused = optimizer.prepare_fastgs_fused_adam(optimizer.fused_step_iteration(), s);
         if (!optimizer_fused.enabled)
             return;
 
@@ -1680,10 +1673,10 @@ namespace lfs::training {
             active_sh_bases,
             sh_layout_bases,
             s);
-        if (lazy_step.is_valid())
-            lazy_step.set_stream(s);
-        if (geom_step.is_valid())
-            geom_step.set_stream(s);
+        for (auto* const last_step : {&optimizer.lazy_last_step_mutable(), &optimizer.geom_last_step_mutable()})
+            if (last_step->is_valid())
+                last_step->set_stream(s);
+        optimizer.mark_rows_settled();
     }
 
     bool release_fast_rasterizer_thread_local_caches() noexcept {

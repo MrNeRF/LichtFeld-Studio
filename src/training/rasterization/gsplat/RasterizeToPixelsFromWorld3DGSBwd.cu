@@ -1479,136 +1479,69 @@ namespace gsplat_lfs {
     ////////////////////////////////////////////////////////////////
 
     template <uint32_t CDIM>
-    void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel(
-        const float* means,
-        const float* quats,
-        const float* scales,
-        const float* colors,
-        const float* opacities,
-        const float* backgrounds,
-        const float* bg_images,
-        const bool* masks,
-        const float* compensations,
-        const float* dilations,
-        uint32_t C,
-        uint32_t N,
-        uint32_t n_isects,
-        uint32_t image_width,
-        uint32_t image_height,
-        uint32_t tile_size,
-        const float* viewmats0,
-        const float* viewmats1,
-        const float* Ks,
-        CameraModelType camera_model,
-        const UnscentedTransformParameters& ut_params,
-        ShutterType rs_type,
-        const float* radial_coeffs,
-        const float* tangential_coeffs,
-        const float* thin_prism_coeffs,
-        const int32_t* tile_offsets,
-        const int32_t* flatten_ids,
-        const float* render_alphas,
-        const int32_t* last_ids,
-        const float* v_render_colors,
-        const float* v_render_alphas,
-        float* v_means,
-        float* v_quats,
-        float* v_scales,
-        float* v_colors,
-        float* v_opacities,
-        float* densification_weight,
-        float* densification_error,
-        const float* densification_error_map,
-        const float* edge_weight_map,
-        float* edge_score_out,
-        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad,
-        const float2* camera_rays_oct,
-        const float* means2d,
-        const int32_t* radii) {
-        LFS_ASSERT_MSG(C == 1u, "gsplat from-world backward rasterization requires C == 1");
-        LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
-                       "gsplat tile_size must be in 1..16 or a positive multiple of 16");
-        LFS_ASSERT_MSG(static_cast<uint64_t>(image_width) * image_height <= static_cast<uint64_t>(INT32_MAX),
-                       "gsplat image pixel count exceeds INT32_MAX");
-        const uint32_t tile_width = (image_width + tile_size - 1u) / tile_size;
-        const uint32_t tile_height = (image_height + tile_size - 1u) / tile_size;
-        const uint32_t block_tile_size =
-            (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
-        const uint32_t block_width = (image_width + block_tile_size - 1u) / block_tile_size;
-
-        if (n_isects == 0) {
+    static void launch_rasterize_bwd(const RasterView& view, const RasterGradients& grads, cudaStream_t stream) {
+        const RasterGrid grid(view);
+        if (view.n_isects == 0) {
             // Skip kernel launch if no intersections
             return;
         }
 
-        const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
-        const bool perfect_pinhole = is_perfect_pinhole_launch(
-            camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
-        const bool edge_scoring = edge_weight_map != nullptr && edge_score_out != nullptr;
-        const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
-        const bool mip_filter = (dilations != nullptr || compensations != nullptr);
-
-        // Pixel rows of one launch and the rays for them. ray_d is null when the kernel computes
-        // its own or reads rays_oct, the cached camera rays of the whole image; ray_o is null
-        // whenever the whole image shares one origin.
-        struct RowBand {
-            uint32_t y_begin;
-            uint32_t y_end;
-            const float4* ray_d;
-            const float4* ray_o;
-            const float2* rays_oct = nullptr;
-        };
+        const bool global_shutter = view.global_shutter();
+        const bool perfect_pinhole = view.perfect_pinhole();
+        const bool edge_scoring = grads.edge_weight_map != nullptr && grads.edge_score_out != nullptr;
+        const bool do_dens = grads.densification_error != nullptr && grads.densification_error_map != nullptr;
+        const bool mip_filter = (view.dilations != nullptr || view.compensations != nullptr);
 
         auto launch_args = [&](auto kernel, const RowBand& band, const dim3 threads, const size_t shmem_size) {
             set_kernel_max_dynamic_smem(
                 kernel, static_cast<int>(shmem_size), "gsplat backward");
             const uint32_t block_rows =
-                (band.y_end - band.y_begin + block_tile_size - 1u) / block_tile_size;
-            const dim3 grid(C, block_rows, block_width);
-            kernel<<<grid, threads, shmem_size, stream>>>(
-                C,
-                N,
-                n_isects,
-                reinterpret_cast<const vec3*>(means),
-                reinterpret_cast<const vec4*>(quats),
-                reinterpret_cast<const vec3*>(scales),
-                colors,
-                opacities,
-                backgrounds,
-                bg_images,
-                masks,
-                compensations,
-                dilations,
-                image_width,
-                image_height,
-                tile_size,
-                tile_width,
-                tile_height,
-                viewmats0,
-                Ks,
-                camera_model,
-                band.y_begin / block_tile_size,
+                (band.y_end - band.y_begin + grid.block_tile_size - 1u) / grid.block_tile_size;
+            const dim3 blocks(view.C, block_rows, grid.block_width);
+            kernel<<<blocks, threads, shmem_size, stream>>>(
+                view.C,
+                view.N,
+                view.n_isects,
+                reinterpret_cast<const vec3*>(view.means),
+                reinterpret_cast<const vec4*>(view.quats),
+                reinterpret_cast<const vec3*>(view.scales),
+                view.colors,
+                view.opacities,
+                view.backgrounds,
+                view.bg_images,
+                view.masks,
+                view.compensations,
+                view.dilations,
+                view.image_width,
+                view.image_height,
+                view.tile_size,
+                grid.tile_width,
+                grid.tile_height,
+                view.viewmats0,
+                view.Ks,
+                view.camera_model,
+                band.y_begin / grid.block_tile_size,
                 band.ray_d,
                 band.ray_o,
                 band.rays_oct,
-                tile_offsets,
-                flatten_ids,
-                means2d,
-                radii,
-                render_alphas,
-                last_ids,
-                v_render_colors,
-                v_render_alphas,
-                reinterpret_cast<vec3*>(v_means),
-                reinterpret_cast<vec4*>(v_quats),
-                reinterpret_cast<vec3*>(v_scales),
-                v_colors,
-                v_opacities,
-                densification_weight,
-                densification_error,
-                densification_error_map,
-                edge_weight_map,
-                edge_score_out, tiles, surface_depth, value_only_geometry_grad);
+                view.tile_offsets,
+                view.flatten_ids,
+                view.means2d,
+                view.radii,
+                grads.render_alphas,
+                grads.last_ids,
+                grads.v_render_colors,
+                grads.v_render_alphas,
+                reinterpret_cast<vec3*>(grads.v_means),
+                reinterpret_cast<vec4*>(grads.v_quats),
+                reinterpret_cast<vec3*>(grads.v_scales),
+                grads.v_colors,
+                grads.v_opacities,
+                grads.densification_weight,
+                grads.densification_error,
+                grads.densification_error_map,
+                grads.edge_weight_map,
+                grads.edge_score_out, view.tiles, view.surface_depth, grads.value_only_geometry_grad);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
@@ -1636,7 +1569,7 @@ namespace gsplat_lfs {
 
         auto dispatch = [&]<bool kEdgeScoring, bool kBatched>(const RowBand& band) {
             if constexpr (CDIM == 3) {
-                if (block_tile_size == 16u) {
+                if (grid.block_tile_size == 16u) {
                     if (mip_filter)
                         dispatch_dual.template operator()<kEdgeScoring, kBatched, true>(band);
                     else
@@ -1645,8 +1578,8 @@ namespace gsplat_lfs {
                 }
             }
 
-            const dim3 threads(block_tile_size, block_tile_size, 1);
-            const size_t block_pixels = size_t{block_tile_size} * block_tile_size;
+            const dim3 threads(grid.block_tile_size, grid.block_tile_size, 1);
+            const size_t block_pixels = size_t{grid.block_tile_size} * grid.block_tile_size;
             size_t shmem_size =
                 block_pixels *
                 (sizeof(float4) + sizeof(mat3) + sizeof(float) * (CDIM + 1u) +
@@ -1673,7 +1606,7 @@ namespace gsplat_lfs {
                 band, threads, shmem_size);
         };
         auto dispatch_batched = [&]<bool kEdgeScoring>(const RowBand& band) {
-            if (tiles.end == UINT32_MAX)
+            if (view.tiles.end == UINT32_MAX)
                 dispatch.template operator()<kEdgeScoring, false>(band);
             else
                 dispatch.template operator()<kEdgeScoring, true>(band);
@@ -1685,83 +1618,17 @@ namespace gsplat_lfs {
                 dispatch_batched.template operator()<false>(band);
         };
 
-        if (global_shutter && ((CDIM == 3 && perfect_pinhole) || camera_rays_oct != nullptr)) {
-            backward_rows({0u, image_height, nullptr, nullptr, camera_rays_oct});
+        if (global_shutter && ((CDIM == 3 && perfect_pinhole) || view.camera_rays_oct != nullptr)) {
+            backward_rows({0u, view.image_height, nullptr, nullptr, view.camera_rays_oct});
             return;
         }
 
-        const RayBandPlan plan =
-            plan_ray_bands(image_width, image_height, block_tile_size, !global_shutter);
-        auto* const ray_d = static_cast<float4*>(ensure_gsplat_ray_workspace(plan.bytes, stream));
-        float4* const ray_o = global_shutter ? nullptr : ray_d + plan.pixels;
-        for (uint32_t y_begin = 0; y_begin < image_height; y_begin += plan.rows) {
-            const uint32_t y_end = min(y_begin + plan.rows, image_height);
-            if (!tile_range_touches_rows(tiles, tile_width, tile_size, y_begin, y_end))
-                continue;
-            launch_precompute_world_rays_band(
-                viewmats0, viewmats1, Ks, camera_model, rs_type, radial_coeffs, tangential_coeffs,
-                thin_prism_coeffs, image_width, image_height, tile_size, y_begin, y_end, masks,
-                ray_d, ray_o, stream, tiles);
-            backward_rows({y_begin, y_end, ray_d, ray_o});
-        }
+        for_each_ray_band(view, grid, stream, backward_rows);
     }
 
-    ////////////////////////////////////////////////////////////////
-    // Explicit Instantiations
-    ////////////////////////////////////////////////////////////////
-
-#define __INS__(CDIM)                                                                            \
-    template void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>(                   \
-        const float* means,                                                                      \
-        const float* quats,                                                                      \
-        const float* scales,                                                                     \
-        const float* colors,                                                                     \
-        const float* opacities,                                                                  \
-        const float* backgrounds,                                                                \
-        const float* bg_images,                                                                  \
-        const bool* masks,                                                                       \
-        const float* compensations,                                                              \
-        const float* dilations,                                                                  \
-        uint32_t C,                                                                              \
-        uint32_t N,                                                                              \
-        uint32_t n_isects,                                                                       \
-        uint32_t image_width,                                                                    \
-        uint32_t image_height,                                                                   \
-        uint32_t tile_size,                                                                      \
-        const float* viewmats0,                                                                  \
-        const float* viewmats1,                                                                  \
-        const float* Ks,                                                                         \
-        CameraModelType camera_model,                                                            \
-        const UnscentedTransformParameters& ut_params,                                           \
-        ShutterType rs_type,                                                                     \
-        const float* radial_coeffs,                                                              \
-        const float* tangential_coeffs,                                                          \
-        const float* thin_prism_coeffs,                                                          \
-        const int32_t* tile_offsets,                                                             \
-        const int32_t* flatten_ids,                                                              \
-        const float* render_alphas,                                                              \
-        const int32_t* last_ids,                                                                 \
-        const float* v_render_colors,                                                            \
-        const float* v_render_alphas,                                                            \
-        float* v_means,                                                                          \
-        float* v_quats,                                                                          \
-        float* v_scales,                                                                         \
-        float* v_colors,                                                                         \
-        float* v_opacities,                                                                      \
-        float* densification_weight,                                                             \
-        float* densification_error,                                                              \
-        const float* densification_error_map,                                                    \
-        const float* edge_weight_map,                                                            \
-        float* edge_score_out,                                                                   \
-        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad, \
-        const float2* camera_rays_oct,                                                           \
-        const float* means2d,                                                                    \
-        const int32_t* radii);
-
-    __INS__(1)
-    __INS__(3)
-    __INS__(4)
-    __INS__(8)
-#undef __INS__
+    void launch_rasterize_bwd(const RasterView& view, const uint32_t channels, const RasterGradients& grads,
+                              cudaStream_t stream) {
+        dispatch_channels(channels, [&]<uint32_t CDIM>() { launch_rasterize_bwd<CDIM>(view, grads, stream); });
+    }
 
 } // namespace gsplat_lfs

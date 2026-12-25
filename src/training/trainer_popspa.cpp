@@ -253,6 +253,7 @@ namespace lfs::training {
                                            popspa_controller_.score_view_count(), cameras.size(), popspa_controller_.state_size(), model.size()));
             }
             popspa_dataset_validated_ = true;
+            publish_settled_model();
             while (!popspa_optimizing() && popspa_controller_.phase() != POPSpaPhase::Complete) {
                 handle_control_requests(completed_iteration, stop_token);
                 while (is_paused_.load() && !stop_requested_.load() && !stop_token.stop_requested()) {

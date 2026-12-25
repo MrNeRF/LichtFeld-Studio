@@ -229,22 +229,11 @@ namespace lfs::training {
         _last_retired = mark_retirees(iter, prune_mask);
     }
 
-    size_t MRNF::retire_count(const int iter, const int first_iter, const int stop, const size_t live) {
+    size_t MRNF::retire_count(const int iter, const int first_iter, const int stop, const size_t live, const double rate) {
         if (first_iter < 0 || iter < first_iter || iter >= stop)
             return 0;
         const float taper = static_cast<float>(stop - iter) / static_cast<float>(stop - first_iter);
-        return static_cast<size_t>(MRNF_RETIRE_SHARE * taper * static_cast<float>(live));
-    }
-
-    size_t MRNF::current_retire_quota(
-        const int iter, const int first_iter, const int stop, const size_t live) const {
-        if (!_params || !_params->fast_schedule)
-            return retire_count(iter, first_iter, stop, live);
-        if (first_iter < 0 || iter < first_iter || iter >= stop)
-            return 0;
-        const double taper = static_cast<double>(stop - iter) / static_cast<double>(stop - first_iter);
-        return static_cast<size_t>(
-            static_cast<double>(MRNF_RETIRE_SHARE) * refine_rate_scale() * taper * static_cast<double>(live));
+        return static_cast<size_t>(MRNF_RETIRE_SHARE * static_cast<float>(rate) * taper * static_cast<float>(live));
     }
 
     size_t MRNF::mark_retirees(const int iter, lfs::core::Tensor& prune_mask) {
@@ -255,8 +244,8 @@ namespace lfs::training {
             _retire_first_iter = iter;
         }
         const size_t natural = prune_mask.count_nonzero();
-        const size_t count = current_retire_quota(iter, _retire_first_iter, static_cast<int>(_params->grow_until_iter),
-                                                  active > natural ? active - natural : 0);
+        const size_t count = retire_count(iter, _retire_first_iter, static_cast<int>(_params->grow_until_iter),
+                                          active > natural ? active - natural : 0, _schedule.refine_rate);
         ensure_peak_rows();
         if (count == 0 || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return 0;

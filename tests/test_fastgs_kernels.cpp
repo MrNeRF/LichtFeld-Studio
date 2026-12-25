@@ -2551,15 +2551,13 @@ TEST(JointEncodeZero, Contiguous16BitMultiIndexSameBlock) {
                                       Device::CUDA);
     auto idx = upload_i64(indices);
 
-    fast_lfs::optimizer::joint_encode_zero_rows_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(indices.size()),
-        n_attr,
-        bits,
-        n_prims,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = n_attr,
+        .bits = bits};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(indices.size()), n_prims);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     auto packed_cpu = packed.cpu();
@@ -2662,15 +2660,14 @@ TEST(JointEncodeZero, SwizzledShN8BitMultiIndexSameBlock) {
                                       Device::CUDA);
     auto idx = upload_i64(indices);
 
-    fast_lfs::optimizer::joint_encode_zero_shN_at_indices(
-        packed.ptr<uint8_t>(),
-        bounds.ptr<float>(),
-        idx.ptr<int64_t>(),
-        static_cast<int>(indices.size()),
-        slots,
-        bits,
-        n_prims,
-        nullptr);
+    const fast_lfs::optimizer::JointZeroBatchEntry entry{
+        .packed = packed.ptr<uint8_t>(),
+        .bounds = bounds.ptr<float>(),
+        .cells_per_row = 4 * slots,
+        .bits = bits,
+        .swizzled_sh = true};
+    fast_lfs::optimizer::joint_encode_zero_at_indices(
+        &entry, 1, idx.ptr<int64_t>(), static_cast<int>(indices.size()), n_prims);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     auto packed_cpu = packed.cpu();

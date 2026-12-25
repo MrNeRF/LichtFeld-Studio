@@ -8,6 +8,7 @@
 #include "core/parameter_manager.hpp"
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/services.hpp"
 #include "io/project_chapters.hpp"
 #include "python/lfs/py_params.hpp"
@@ -892,7 +893,7 @@ namespace {
         params.popspa_refine_steps = 5'000;
 
         EXPECT_EQ(params.resolved_total_iterations(), 25'000);
-        EXPECT_EQ(params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()), 20'000);
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(params).ppisp_controller_start, 20'000);
     }
 
     TEST(ParameterManagerTest, PpispAutoControllerTracksImageScaledSchedule) {
@@ -903,7 +904,7 @@ namespace {
             const auto& params = manager.getCurrentParams(strategy);
             EXPECT_EQ(params.iterations, iterations);
             EXPECT_EQ(params.ppisp_controller_activation_step, -1);
-            EXPECT_EQ(params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()), activation);
+            EXPECT_EQ(lfs::core::param::SchedulePolicy(params).ppisp_controller_start, activation);
         };
         manager.autoScaleSteps(300);
         check("mrnf", 16'000, 13'600);
@@ -1517,8 +1518,7 @@ namespace {
         EXPECT_EQ(parameters.copyActiveParams().iterations, 30'900u);
         EXPECT_EQ(parameters.getCurrentParams("mcmc").iterations, 90'000u);
         EXPECT_EQ(parameters.copyActiveParams().ppisp_controller_activation_step, -1);
-        EXPECT_EQ(parameters.copyActiveParams().resolved_ppisp_controller_activation_step(
-                      parameters.copyActiveParams().resolved_total_iterations()),
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(parameters.copyActiveParams()).ppisp_controller_start,
                   26'265);
 
         std::vector<lfs::core::Scene::CameraTrainingFlag> every_third;
@@ -1550,7 +1550,7 @@ namespace {
         EXPECT_EQ(active.iterations, 16'000u);
         EXPECT_EQ(parameters.getCurrentParams("mcmc").iterations, 30'000u);
         EXPECT_EQ(active.ppisp_controller_activation_step, -1);
-        EXPECT_EQ(active.resolved_ppisp_controller_activation_step(active.resolved_total_iterations()), 13'600);
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(active).ppisp_controller_start, 13'600);
     }
 
     TEST(AutoSchedulePolicyTest, ProspectiveMaskComposesWithUserScaler) {

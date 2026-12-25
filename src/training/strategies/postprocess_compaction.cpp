@@ -27,6 +27,7 @@ namespace lfs::training {
         try {
             auto& model = strategy.get_model();
             const size_t old_size = model.size();
+            LFS_DEBUG_ASSERT_MSG(!strategy.get_optimizer().has_unsettled_rows(), "postprocess compaction requires a settled model");
             LFS_ASSERT_MSG(keep_indices.is_valid() && keep_indices.ndim() == 1 &&
                                keep_indices.dtype() == core::DataType::Int64 &&
                                keep_indices.device() == core::Device::CUDA &&

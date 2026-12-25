@@ -349,10 +349,10 @@ namespace {
             BilateralGrid grid(1, 8, 4, 4, 1000, {}, BilateralGridParameterization::Affine);
             fill_test_grid(grid);
             auto alias_buf = Tensor::zeros({3, 4, 4}, Device::CUDA, DataType::Float32);
-            EXPECT_ANY_THROW(launch_bilateral_grid_slice_forward_chw(
+            EXPECT_ANY_THROW(launch_bilateral_grid_slice_forward(
                 grid.grids().ptr<float>(), FloatImageView(alias_buf.data_ptr(), /*is_fp16=*/false),
                 MutableFloatImageView(alias_buf.data_ptr(), /*is_fp16=*/true),
-                4, 4, 8, 4, 4, nullptr, nullptr, {}, false));
+                4, 4, 8, 4, 4, nullptr, BilateralSliceMode{.chw = true}, nullptr, {}, false));
 
             const auto out_ref = grid.apply(img_ref, 0, {}, DataType::Float16, true);
             Tensor out_cross;

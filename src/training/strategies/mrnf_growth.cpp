@@ -278,7 +278,7 @@ namespace lfs::training {
         constexpr double pi = 3.14159265358979323846;
         const double end = static_cast<double>(_params->grow_until_iter);
         const double u = end > 0.0 ? std::clamp(static_cast<double>(iter) / end, 0.0, 1.0) : 1.0;
-        const double share = MRNF_EXCHANGE_SHARE * refine_rate_scale();
+        const double share = MRNF_EXCHANGE_SHARE * _schedule.refine_rate;
         const auto quota = static_cast<size_t>(std::floor(share * 0.5 * (1.0 + std::cos(pi * u)) *
                                                           static_cast<double>(active)));
         const auto credit = static_cast<size_t>(std::floor(MRNF_EXCHANGE_FREED_CREDIT * static_cast<double>(freed)));

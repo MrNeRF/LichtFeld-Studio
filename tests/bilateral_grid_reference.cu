@@ -17,6 +17,16 @@ namespace lfs::test {
 
     constexpr int BLOCK_SIZE = 256;
 
+    // The nine interpolated exposure/chroma coefficients of one grid cell.
+    __device__ __forceinline__ void sample_exposure_chroma(
+        const float* grid, const float* shared_offset, const GridCell& cell,
+        const int L, const int H, const int W, float (&sampled)[9]) {
+        const GridSampler coefficient(grid, shared_offset, cell, L, H, W);
+#pragma unroll
+        for (int ci = 0; ci < 9; ++ci)
+            sampled[ci] = coefficient(ci);
+    }
+
     template <bool Mapped>
     __global__ void bilateral_grid_slice_backward_reference_kernel(
         const float* __restrict__ grid,
@@ -300,11 +310,11 @@ namespace lfs::test {
         const float db = isfinite(grad.b) ? grad.b : 0.0f;
 
         float sampled[9];
-        sample_exposure_chroma_grid_bwd(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
+        sample_exposure_chroma(grid, shared_offset, GridCell{x0, x1, y0, y1, z0, z1, fx, fy, fz, false}, L, H, W, sampled);
 
         float3 grad_rgb_in;
         float dL_dsampled[9];
-        exposure_chroma_param_vjp(sr, sg, sb, sampled, dr, dg, db, grad_rgb_in, dL_dsampled);
+        exposure_chroma_param_vjp(make_float3(sr, sg, sb), sampled, make_float3(dr, dg, db), grad_rgb_in, dL_dsampled);
 
         const float weights[8] = {
             (1 - fx) * (1 - fy) * (1 - fz), fx * (1 - fy) * (1 - fz),
@@ -412,11 +422,11 @@ namespace lfs::test {
         db = isfinite(db) ? db : 0.0f;
 
         float sampled[9];
-        sample_exposure_chroma_grid_bwd(grid, L, H, W, x0, y0, z0, x1, y1, z1, fx, fy, fz, shared_offset, sampled);
+        sample_exposure_chroma(grid, shared_offset, GridCell{x0, x1, y0, y1, z0, z1, fx, fy, fz, false}, L, H, W, sampled);
 
         float3 grad_rgb_in;
         float dL_dsampled[9];
-        exposure_chroma_param_vjp(sr, sg, sb, sampled, dr, dg, db, grad_rgb_in, dL_dsampled);
+        exposure_chroma_param_vjp(make_float3(sr, sg, sb), sampled, make_float3(dr, dg, db), grad_rgb_in, dL_dsampled);
 
         const float weights[8] = {
             (1 - fx) * (1 - fy) * (1 - fz), fx * (1 - fy) * (1 - fz),

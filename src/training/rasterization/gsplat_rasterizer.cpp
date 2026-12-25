@@ -939,71 +939,6 @@ namespace lfs::training {
 
         thread_local GsplatThreadLocalCaches gsplat_thread_caches;
 
-        void dispatch_gsplat_rasterize_fwd(
-            const float* means,
-            const float* quats,
-            const float* scales,
-            const float* colors,
-            const float* opacities,
-            const float* backgrounds,
-            const float* bg_images,
-            const bool* masks,
-            const float* compensations,
-            const float* dilations,
-            const uint32_t C,
-            const uint32_t N,
-            const uint32_t n_isects,
-            const uint32_t channels,
-            const uint32_t image_width,
-            const uint32_t image_height,
-            const uint32_t tile_size,
-            const float* viewmats0,
-            const float* viewmats1,
-            const float* Ks,
-            const CameraModelType camera_model,
-            const UnscentedTransformParameters& ut_params,
-            const ShutterType rs_type,
-            const float* radial_coeffs,
-            const float* tangential_coeffs,
-            const float* thin_prism_coeffs,
-            const int32_t* tile_offsets,
-            const int32_t* flatten_ids,
-            float* renders,
-            float* alphas,
-            int32_t* last_ids,
-            cudaStream_t stream,
-            const gsplat_lfs::TileRange tiles,
-            const bool surface_depth,
-            const float2* camera_rays_oct,
-            const float* means2d,
-            const int32_t* radii) {
-#define LFS_LAUNCH_GSPLAT_FWD(CDIM)                                                   \
-    case CDIM:                                                                        \
-        gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM>(      \
-            means, quats, scales, colors, opacities,                                  \
-            backgrounds, bg_images, masks, compensations, dilations,                  \
-            C, N, n_isects,                                                           \
-            image_width, image_height, tile_size,                                     \
-            viewmats0, viewmats1, Ks, camera_model,                                   \
-            ut_params, rs_type,                                                       \
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,                      \
-            tile_offsets, flatten_ids,                                                \
-            renders, alphas, last_ids, stream, tiles, surface_depth, camera_rays_oct, \
-            means2d, radii);                                                          \
-        break;
-
-            switch (channels) {
-                LFS_LAUNCH_GSPLAT_FWD(1)
-                LFS_LAUNCH_GSPLAT_FWD(3)
-                LFS_LAUNCH_GSPLAT_FWD(4)
-                LFS_LAUNCH_GSPLAT_FWD(8)
-            default:
-                throw std::invalid_argument(
-                    std::format("gsplat_rasterize_forward: unsupported channel count {}", channels));
-            }
-#undef LFS_LAUNCH_GSPLAT_FWD
-        }
-
         struct GsplatLossScratchState {
             gsplat_lfs::DeadSortScratch scratch{};
             std::array<size_t, 4> cursors{};
@@ -1636,19 +1571,37 @@ namespace lfs::training {
                 final_n_sort = batch.n_sort;
                 const uint32_t raster_n_isects =
                     batch.n_isects == 0 ? 0u : static_cast<uint32_t>(batch.n_sort);
-                dispatch_gsplat_rasterize_fwd(
-                    means_ptr, quats_ptr, scales_ptr, colors_ptr_out, opacities_ptr,
-                    render_backgrounds, render_bg_images, nullptr,
-                    compensations_ptr_out, dilations_ptr_out,
-                    C, N, raster_n_isects, channels,
-                    image_width, image_height, active_tile_size,
-                    viewmat_ptr, nullptr, K_ptr, camera_model,
-                    ut_params, ShutterType::GLOBAL,
-                    radial_ptr, tangential_ptr, thin_prism_ptr,
-                    tile_offsets_ptr_out, batch.flatten_ids,
-                    render_colors_ptr_out, render_alphas_ptr_out, last_ids_ptr_out,
-                    fwd_stream, tiles, surface_depth, camera_rays_oct_ptr,
-                    means2d_ptr_out, radii_ptr_out);
+                gsplat_lfs::launch_rasterize_fwd(
+                    {.means = means_ptr,
+                     .quats = quats_ptr,
+                     .scales = scales_ptr,
+                     .colors = colors_ptr_out,
+                     .opacities = opacities_ptr,
+                     .backgrounds = render_backgrounds,
+                     .bg_images = render_bg_images,
+                     .compensations = compensations_ptr_out,
+                     .dilations = dilations_ptr_out,
+                     .N = N,
+                     .n_isects = raster_n_isects,
+                     .image_width = image_width,
+                     .image_height = image_height,
+                     .tile_size = active_tile_size,
+                     .viewmats0 = viewmat_ptr,
+                     .Ks = K_ptr,
+                     .camera_model = camera_model,
+                     .radial_coeffs = radial_ptr,
+                     .tangential_coeffs = tangential_ptr,
+                     .thin_prism_coeffs = thin_prism_ptr,
+                     .tile_offsets = tile_offsets_ptr_out,
+                     .flatten_ids = batch.flatten_ids,
+                     .means2d = means2d_ptr_out,
+                     .radii = radii_ptr_out,
+                     .camera_rays_oct = camera_rays_oct_ptr,
+                     .tiles = tiles,
+                     .surface_depth = surface_depth},
+                    channels,
+                    {.colors = render_colors_ptr_out, .alphas = render_alphas_ptr_out, .last_ids = last_ids_ptr_out},
+                    fwd_stream);
                 if (raster_n_isects > 0u) {
                     gsplat_lfs::record_intersect_scratch_use(fwd_stream);
                 }
@@ -1811,12 +1764,8 @@ namespace lfs::training {
             ctx.tile_size = active_tile_size;
             ctx.tile_width = num_tiles_x;
             ctx.tile_height = num_tiles_y;
-            ctx.eps2d = eps2d;
-            ctx.near_plane = near_plane;
             ctx.far_plane = far_plane;
-            ctx.radius_clip = radius_clip;
             ctx.scaling_modifier = scaling_modifier;
-            ctx.calc_compensations = calc_compensations;
             ctx.surface_depth = surface_depth;
             ctx.render_mode = render_mode;
             ctx.camera_model = camera_model;
@@ -2062,7 +2011,6 @@ namespace lfs::training {
                     }
                 }
             }
-            UnscentedTransformParameters ut_params;
 
             // Get background color and image pointers (same as forward)
             const bool use_bg_image = ctx.bg_image.is_valid() && !ctx.bg_image.is_empty();
@@ -2125,66 +2073,61 @@ namespace lfs::training {
             }
 
             gsplat_lfs::rasterize_from_world_with_sh_bwd(
-                ctx.means.ptr<float>(),
-                ctx.quats.ptr<float>(),
-                ctx.scales.ptr<float>(),
-                ctx.opacities.ptr<float>(),
-                ctx.sh0.ptr<float>(),
-                ctx.shN_ptr,
-                ctx.sh_degree,
-                ctx.sh_layout_degree,
-                bg_color_ptr,
-                bg_image_ptr, // per-pixel background image
-                nullptr,      // masks
-                N,
-                1, // C
-                K,
-                ctx.image_width,
-                ctx.image_height,
-                ctx.tile_size,
-                ctx.viewmat_ptr,
-                nullptr, // viewmats1
-                ctx.K_ptr,
-                ctx.camera_model,
-                ctx.eps2d,
-                ctx.near_plane,
-                ctx.far_plane,
-                ctx.radius_clip,
-                ctx.scaling_modifier,
-                ctx.calc_compensations,
-                static_cast<int>(ctx.render_mode),
-                ut_params,
-                ShutterType::GLOBAL,
-                ctx.radial_ptr,
-                ctx.tangential_ptr,
-                ctx.thin_prism_ptr,
-                ctx.render_alphas_ptr,
-                ctx.last_ids_ptr,
-                ctx.tile_offsets_ptr,
-                ctx.flatten_ids_ptr,
-                // Batched contexts have no retained list; backward replays each leaf.
-                static_cast<uint32_t>(ctx.n_sort),
-                ctx.colors_ptr,
-                ctx.radii_ptr,
-                ctx.means2d_ptr,
-                ctx.depths_ptr,
-                ctx.compensations_ptr,
-                ctx.dilations_ptr,
-                v_render_colors_ptr,
-                v_render_alphas_ptr,
-                v_means_ptr,
-                v_quats_ptr,
-                v_scales_ptr,
-                v_opacities_ptr,
-                nullptr, // SH gradients: sh_grads
-                densification_rows.weight,
-                densification_rows.error,
-                pixel_error_map_ptr,
-                edge_weight_map_ptr,
-                edge_score_out_ptr,
-                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
-                camera_rays_oct_ptr);
+                {.view = {.means = ctx.means.ptr<float>(),
+                          .quats = ctx.quats.ptr<float>(),
+                          .scales = ctx.scales.ptr<float>(),
+                          .colors = ctx.colors_ptr,
+                          .opacities = ctx.opacities.ptr<float>(),
+                          .backgrounds = bg_color_ptr,
+                          .bg_images = bg_image_ptr,
+                          .compensations = ctx.compensations_ptr,
+                          .dilations = ctx.dilations_ptr,
+                          .N = N,
+                          // Batched contexts have no retained list; backward replays each leaf.
+                          .n_isects = static_cast<uint32_t>(ctx.n_sort),
+                          .image_width = ctx.image_width,
+                          .image_height = ctx.image_height,
+                          .tile_size = ctx.tile_size,
+                          .viewmats0 = ctx.viewmat_ptr,
+                          .Ks = ctx.K_ptr,
+                          .camera_model = ctx.camera_model,
+                          .radial_coeffs = ctx.radial_ptr,
+                          .tangential_coeffs = ctx.tangential_ptr,
+                          .thin_prism_coeffs = ctx.thin_prism_ptr,
+                          .tile_offsets = ctx.tile_offsets_ptr,
+                          .flatten_ids = ctx.flatten_ids_ptr,
+                          .means2d = ctx.means2d_ptr,
+                          .radii = ctx.radii_ptr,
+                          .camera_rays_oct = camera_rays_oct_ptr,
+                          .surface_depth = ctx.surface_depth},
+                 .grads = {.render_alphas = ctx.render_alphas_ptr,
+                           .last_ids = ctx.last_ids_ptr,
+                           .v_render_colors = v_render_colors_ptr,
+                           .v_render_alphas = v_render_alphas_ptr,
+                           .v_means = v_means_ptr,
+                           .v_quats = v_quats_ptr,
+                           .v_scales = v_scales_ptr,
+                           .v_opacities = v_opacities_ptr,
+                           .densification_weight = densification_rows.weight,
+                           .densification_error = densification_rows.error,
+                           .densification_error_map = pixel_error_map_ptr,
+                           .edge_weight_map = edge_weight_map_ptr,
+                           .edge_score_out = edge_score_out_ptr,
+                           .value_only_geometry_grad = value_only_geometry_grad},
+                 .render_mode = static_cast<int>(ctx.render_mode),
+                 .scaling_modifier = ctx.scaling_modifier,
+                 .sh0 = ctx.sh0.ptr<float>(),
+                 .shN = ctx.shN_ptr,
+                 .sh_value_bounds = ctx.shN_bounds_ptr,
+                 .sh_degree = ctx.sh_degree,
+                 .sh_layout_degree = ctx.sh_layout_degree,
+                 .K = K,
+                 .sh_grads = sh_grads,
+                 .batches = ctx.batches,
+                 .tiles_per_gauss = ctx.tiles_per_gauss_ptr,
+                 .depths = ctx.depths_ptr,
+                 .slabs = ctx.conics_ptr},
+                stream);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)

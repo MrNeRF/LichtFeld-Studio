@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "camera_priority_scheduler.hpp"
+#include "camera_outlier_detector.hpp"
 #include "checkpoint.hpp"
 #include "components/background_sh.hpp"
 #include "components/bilateral_grid.hpp"
@@ -108,6 +108,10 @@ namespace lfs::vis {
 
 namespace lfs::vis::project {
     class ProjectLifecycle;
+}
+
+namespace lfs::training::kernels {
+    struct CameraLossRecord;
 }
 
 namespace lfs::training {
@@ -735,6 +739,9 @@ namespace lfs::training {
         void evaluate_lidar_enclosure_switch();
         void evaluate_solid_bg_hole_sealing();
         // The photometric mask the loss of a Segment or SegmentAndIgnore view reads; empty for the other modes.
+        // The view's mask as the loader delivered it, or else as read from disk; invalid without one.
+        [[nodiscard]] lfs::core::Tensor training_mask(
+            lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
         [[nodiscard]] std::optional<BackgroundSHMask> skybox_segment_mask(
             lfs::core::Camera& camera, const lfs::core::param::OptimizationParameters& opt);
         // The learned sky behind `camera`. With a segment mask its kept pixels show the random background of
@@ -788,17 +795,15 @@ namespace lfs::training {
         void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
-        void update_camera_loss_heatmap(const lfs::core::Camera& camera,
-                                        const lfs::core::Tensor& image_loss);
+        // Records the losses of one step on the GPU and publishes the frustum colors from time to time.
+        // `mask_penalty` is the part of `image_loss` that is no photometric loss.
+        void update_camera_loss_heatmap(const lfs::core::Camera& camera, int iter,
+                                        const lfs::core::Tensor& total_loss,
+                                        const lfs::core::Tensor& image_loss = {},
+                                        const lfs::core::Tensor& mask_penalty = {});
         // Outlier photos color their frustums and are named in the log once per run; training never uses the flags.
         void start_camera_outlier_detection(std::span<const size_t> drawn_views);
-        void update_camera_outlier_telemetry(const lfs::core::Camera& camera,
-                                             const lfs::core::Tensor& photo_loss,
-                                             int iter);
-        void check_camera_outliers(int iter);
         void reset_camera_outlier_baseline(int iter);
-        void maybe_publish_camera_loss_heatmap(int iter, bool force = false);
-        void publish_camera_loss_heatmap_snapshot();
         // sessions.tsv in the output folder when the photos span two or more capture days.
         [[nodiscard]] lfs::Status write_capture_sessions_report() const;
         // Read once per photograph when training is set up; a camera the map lacks reads its own.
@@ -1061,9 +1066,9 @@ namespace lfs::training {
             // Colours are per photograph: the views of one share its entry, any other camera has its own.
             std::vector<std::size_t> slot_entry;
             std::unordered_map<int, std::size_t> photograph_to_entry;
-            lfs::core::Tensor latest_loss_gpu;
-            lfs::core::Tensor ema_loss_gpu;
-            lfs::core::Tensor ema_loss_stage_cpu;
+            lfs::core::Tensor losses_gpu; // kernels::CameraLossRecord per slot
+            lfs::core::Tensor losses_cpu; // its last copy, as of `snapshot_iter`
+            std::size_t snapshot_iter = 0;
             std::vector<std::array<float, 3>> published_colors;
             std::vector<uint8_t> published_valid;
             std::uint64_t published_generation = 0;
@@ -1071,22 +1076,20 @@ namespace lfs::training {
             cudaStream_t copy_stream = nullptr;
             cudaEvent_t ready_event = nullptr;
             cudaEvent_t done_event = nullptr;
-            cudaStream_t producer_stream = nullptr;
             bool copy_in_flight = false;
             bool dirty = false;
-            lfs::core::Tensor telemetry_gpu; // kernels::CameraLossTelemetry per slot
-            lfs::core::Tensor telemetry_stage_cpu;
-            cudaEvent_t telemetry_ready_event = nullptr;
-            cudaEvent_t telemetry_done_event = nullptr;
-            bool telemetry_copy_in_flight = false;
-            std::size_t telemetry_snapshot_iter = 0;
             std::unique_ptr<CameraOutlierDetector> outliers; // training thread only
             std::vector<std::size_t> outlier_slots;          // the detector's camera -> its slot
 
             ~CameraLossHeatmapState();
+            [[nodiscard]] std::vector<kernels::CameraLossRecord> read_losses() const;
         };
 
         std::shared_ptr<CameraLossHeatmapState> getCameraLossHeatmap() const;
+        // Without `wait` it starts a copy of the losses now and then and publishes it in a later step.
+        void publish_camera_loss_heatmap(CameraLossHeatmapState& heatmap, int iter, bool wait = false);
+        void publish_camera_loss_snapshot(CameraLossHeatmapState& heatmap);
+        [[nodiscard]] bool camera_outlier_check_due(const CameraLossHeatmapState& heatmap, std::size_t iter) const;
         void setCameraLossHeatmap(std::shared_ptr<CameraLossHeatmapState> heatmap);
         std::expected<void, std::string> ensureModelTensorAllocatorStorage(
             lfs::core::SplatData& model,
@@ -1506,14 +1509,19 @@ namespace lfs::training {
         // Monotonic, never rolls back. Incremented at the frozen persistent
         // commit boundaries and embedded in terminal MutationStamp context.
         std::uint64_t mutation_epoch_ = 0;
-        // Tracks the last step that left scaling_raw elongation-clamped so steady-state
-        // steps skip redundant pre-step full-N enforce_model_elongation scans.
-        std::uint64_t last_elongation_clamped_epoch_ = ~std::uint64_t{0};
-        int last_elongation_clamped_iter_ = -1;
-        float last_elongation_max_ratio_ = 0.0f;
-        float last_elongation_min_thickness_ = 0.0f;
-        bool last_elongation_crop_frozen_ = false;
-        bool last_elongation_has_frozen_ = false;
+        // The elongation clamp that a committed step ended on.
+        struct ElongationClamp {
+            std::uint64_t epoch;
+            int iter;
+            float max_ratio;
+            float min_thickness;
+            bool crop_frozen;
+            bool has_frozen;
+
+            bool operator==(const ElongationClamp&) const = default;
+        };
+        // Lets steady-state steps skip a clamp of every Gaussian that would change nothing.
+        std::optional<ElongationClamp> last_elongation_clamp_;
         // Where the last failed train_step stopped.
         MutationStamp failed_step_{};
 
@@ -1562,6 +1570,11 @@ namespace lfs::training {
         void createCudaResources();
         void createSyncPrimitives();
         void destroySyncPrimitives();
+        // Brings every row up to the last step: pending lazy Adam steps, then valid rotations when LiDAR priors are on.
+        // Reading or rewriting the whole model outside the rasterizer needs it first. The caller keeps model
+        // readers out; publish_settled_model does that itself and hands the result to the readers.
+        void settle_model();
+        void publish_settled_model();
         void recordParamsReady();
         void waitForModelReaders();
         void fitDepthAnchors(size_t cameras_with_depth);

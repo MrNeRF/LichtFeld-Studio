@@ -981,7 +981,7 @@ namespace {
                                 s0 = snap(model, peak, {});
                         }
                         if (!dense)
-                            fast_rasterize_flush_lazy_adam(model, opt, steps);
+                            fast_rasterize_flush_lazy_adam(model, opt);
                         mrnf_strategy::launch_mrnf_retire_key(peak.ptr<float>(), model.opacity_raw().ptr<float>(), 0.01f, count, ret.ptr<float>());
                         EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
                         return std::tuple{sp_cnt, std::move(ren), std::move(s0), snap(model, peak, ret)};

@@ -77,31 +77,6 @@ namespace {
         }
     }
 
-    // ------------------------------------------
-    // Utility: Safe pixel fetch w/ zero padding
-    // ------------------------------------------
-    template <typename T>
-    __device__ __forceinline__ float get_pix_value(
-        const T* img,
-        int b, int c, int y, int x,
-        int CH, int H, int W) {
-        if (x < 0 || x >= W || y < 0 || y >= H) {
-            return 0.0f;
-        }
-        return pixel_value(img, b * CH * H * W + c * H * W + y * W + x);
-    }
-
-    __device__ __forceinline__ float get_pix_value(
-        const FloatImageView img,
-        int b, int c, int y, int x,
-        int CH, int H, int W) {
-        if (x < 0 || x >= W || y < 0 || y >= H) {
-            return 0.0f;
-        }
-        return img.load(static_cast<size_t>(b) * CH * H * W + static_cast<size_t>(c) * H * W +
-                        static_cast<size_t>(y) * W + static_cast<size_t>(x));
-    }
-
     // 2D-block FP64 sum reduction over BT_THREADS (16x16) threads using caller-owned shared memory.
     __device__ __forceinline__ double block2d_reduce_sum_f64(double val, double (&warp_sums)[8]) {
         const int tid = threadIdx.y * BLOCK_X + threadIdx.x;
@@ -170,15 +145,300 @@ namespace {
         }
     };
 
-    // ------------------------------------------
-    // Forward Kernel: Fused SSIM
-    //  - Two-pass convolution to get mu1, mu2,
-    //    sigma1_sq, sigma2_sq, sigma12, etc.
-    //  - Writes final SSIM map to ssim_map
-    //  - Optionally writes partial derivatives
-    //    to dm_dmu1, dm_dsigma1_sq, dm_dsigma12
-    //  - Optionally writes fused [H, W] error_map directly
-    // ------------------------------------------
+    __device__ __forceinline__ float pixel_value(const FloatImageView& img, const size_t index) {
+        return img.load(index);
+    }
+
+    // The pixel of the calling thread: one 16x16 block per tile, one layer of blocks per batch image.
+    struct TilePixel {
+        int H, W;
+        int b, y, x, id, num_pix;
+
+        __device__ __forceinline__ TilePixel(const int height, const int width)
+            : H(height),
+              W(width),
+              b(blockIdx.z),
+              y(blockIdx.y * BLOCK_Y + threadIdx.y),
+              x(blockIdx.x * BLOCK_X + threadIdx.x),
+              id(y * W + x),
+              num_pix(H * W) {}
+
+        __device__ __forceinline__ bool inside() const { return x < W && y < H; }
+        // First element of channel c of this batch image, and this pixel in that channel.
+        __device__ __forceinline__ size_t plane(const int c, const int CH) const {
+            return (static_cast<size_t>(b) * CH + c) * num_pix;
+        }
+        __device__ __forceinline__ int in_channel(const int c, const int CH) const {
+            return b * CH * num_pix + c * num_pix + id;
+        }
+        __device__ __forceinline__ int in_map() const { return b * num_pix + id; }
+    };
+
+    // Pixels whose whole window lies in the image; without valid padding every pixel counts.
+    __device__ __forceinline__ bool in_valid_region(const int y, const int x, const int H, const int W,
+                                                    const bool apply_valid_padding) {
+        return !apply_valid_padding ||
+               ((H <= 10 || (y >= 5 && y < H - 5)) &&
+                (W <= 10 || (x >= 5 && x < W - 5)));
+    }
+
+    // Loads the tile and its halo, one plane per source, zero outside the image.
+    template <int Planes, typename... Sources>
+    __device__ __forceinline__ void load_tile(float (&tile)[SHARED_Y][SHARED_X][Planes], const size_t plane,
+                                              const int H, const int W, const Sources&... source) {
+        static_assert(sizeof...(Sources) == Planes);
+        constexpr int size = SHARED_Y * SHARED_X;
+        constexpr int threads = BLOCK_X * BLOCK_Y;
+        for (int s = 0; s < (size + threads - 1) / threads; ++s) {
+            const int i = s * threads + threadIdx.y * BLOCK_X + threadIdx.x;
+            if (i < size) {
+                const int y = i / SHARED_X;
+                const int x = i % SHARED_X;
+                const int gy = blockIdx.y * BLOCK_Y + y - HALO;
+                const int gx = blockIdx.x * BLOCK_X + x - HALO;
+                int k = 0;
+                if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+                    const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
+                    ((tile[y][x][k++] = pixel_value(source, gidx)), ...);
+                } else {
+#pragma unroll
+                    for (; k < Planes; ++k)
+                        tile[y][x][k] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // Symmetric 11-tap Gaussian over K values at once; sample(d, v) reads the values at offset d.
+    template <int K, typename Sample>
+    __device__ __forceinline__ void gauss_sum(float (&sum)[K], const Sample& sample) {
+#pragma unroll
+        for (int k = 0; k < K; ++k)
+            sum[k] = 0.0f;
+#pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            float lo[K], hi[K];
+            sample(-d, lo);
+            sample(d, hi);
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+                sum[k] += (lo[k] + hi[k]) * w;
+        }
+        float mid[K];
+        sample(0, mid);
+        const float wc = cGauss[HALO];
+#pragma unroll
+        for (int k = 0; k < K; ++k)
+            sum[k] += mid[k] * wc;
+    }
+
+    // The same with one more weight per sample.
+    template <int K, typename Sample, typename Weight>
+    __device__ __forceinline__ void gauss_sum(float (&sum)[K], const Sample& sample, const Weight& weight) {
+#pragma unroll
+        for (int k = 0; k < K; ++k)
+            sum[k] = 0.0f;
+#pragma unroll
+        for (int d = 1; d <= HALO; ++d) {
+            const float w = cGauss[HALO - d];
+            float lo[K], hi[K];
+            sample(-d, lo);
+            sample(d, hi);
+            const float wl = weight(-d) * w;
+            const float wr = weight(d) * w;
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+                sum[k] += lo[k] * wl + hi[k] * wr;
+        }
+        float mid[K];
+        sample(0, mid);
+        const float wc = cGauss[HALO] * weight(0);
+#pragma unroll
+        for (int k = 0; k < K; ++k)
+            sum[k] += mid[k] * wc;
+    }
+
+    // Moments of one sample: x, x^2, y, y^2, x*y of the last two images. A third image in front (the corrected one
+    // of the decoupled loss) contributes only its mean, as moment 0.
+    template <int Images>
+    __device__ __forceinline__ void moments_of(const float (&images)[Images], float (&m)[Images + 3]) {
+        constexpr int first = Images - 2;
+        if constexpr (Images == 3)
+            m[0] = images[0];
+        const float x = images[first];
+        const float y = images[first + 1];
+        m[first] = x;
+        m[first + 1] = x * x;
+        m[first + 2] = y;
+        m[first + 3] = y * y;
+        m[first + 4] = x * y;
+    }
+
+    // Horizontal pass of the moments: each thread filters its column in one or two of the CONV_Y rows.
+    template <bool Weighted, int Images>
+    __device__ __forceinline__ void moment_rows(const float (&tile)[SHARED_Y][SHARED_X][Images],
+                                                const float (*const mask)[SHARED_X],
+                                                float (&rows)[CONV_Y][CONV_X][Images + 3]) {
+        const int x = threadIdx.x + HALO;
+        const auto run_row = [&](const int y) {
+            const auto sample = [&](const int d, float(&m)[Images + 3]) { moments_of(tile[y][x + d], m); };
+            float sum[Images + 3];
+            if constexpr (Weighted)
+                gauss_sum(sum, sample, [&](const int d) { return mask[y][x + d]; });
+            else
+                gauss_sum(sum, sample);
+#pragma unroll
+            for (int k = 0; k < Images + 3; ++k)
+                rows[y][threadIdx.x][k] = sum[k];
+        };
+        for (int y = threadIdx.y; y < CONV_Y; y += BLOCK_Y)
+            run_row(y);
+    }
+
+    // Vertical pass at this thread's pixel.
+    template <int K>
+    __device__ __forceinline__ void gauss_column(const float (&rows)[CONV_Y][CONV_X][K], float (&sum)[K]) {
+        gauss_sum(sum, [&](const int d, float(&v)[K]) {
+#pragma unroll
+            for (int k = 0; k < K; ++k)
+                v[k] = rows[threadIdx.y + HALO + d][threadIdx.x][k];
+        });
+    }
+
+    // SSIM = C * D / (A * B) of one window, and its partial derivatives, from the moments x, x^2, y, y^2, x*y.
+    struct SsimTerms {
+        float mu1, mu2, sigma1_sq, sigma2_sq, sigma12;
+        float A, B, C, D;
+
+        __device__ __forceinline__ SsimTerms(const float (&m)[5], const float C1, const float C2) {
+            mu1 = m[0];
+            mu2 = m[2];
+            const float mu1_sq = mu1 * mu1;
+            const float mu2_sq = mu2 * mu2;
+            sigma1_sq = m[1] - mu1_sq;
+            sigma2_sq = m[3] - mu2_sq;
+            sigma12 = m[4] - mu1 * mu2;
+            A = mu1_sq + mu2_sq + C1;
+            B = sigma1_sq + sigma2_sq + C2;
+            C = 2.f * mu1 * mu2 + C1;
+            D = 2.f * sigma12 + C2;
+        }
+        __device__ __forceinline__ float value() const { return (C * D) / (A * B); }
+        // Contrast * structure with its own stabilizer, for the densification map.
+        __device__ __forceinline__ float contrast_structure(const float c2) const {
+            return (2.f * sigma12 + c2) / (sigma1_sq + sigma2_sq + c2);
+        }
+        __device__ __forceinline__ float d_mu1() const {
+            return (mu2 * 2.f * D) / (A * B) - (mu2 * 2.f * C) / (A * B) - (mu1 * 2.f * C * D) / (A * A * B) +
+                   (mu1 * 2.f * C * D) / (A * B * B);
+        }
+        __device__ __forceinline__ float d_sigma1_sq() const { return (-C * D) / (A * B * B); }
+        __device__ __forceinline__ float d_sigma12() const { return (2.f * C) / (A * B); }
+    };
+
+    // Stabilizer of the contrast-structure densification map relative to the SSIM constant C2.
+    constexpr float CS_MAP_C2_SCALE = 0.25f;
+
+    // Optional per-pixel outputs averaged over the channels. A kernel that writes them between image
+    // loads takes the pointers as restrict parameters: passed in this struct, they might overlap the images, and the
+    // compiler would drop the read-only cache for those.
+    struct SsimMaps {
+        float* ssim;
+        float* cs;
+        float* error;
+        bool error_square;
+        bool error_from_cs;
+
+        __device__ __forceinline__ bool needs_cs() const { return cs != nullptr || (error != nullptr && error_from_cs); }
+        __device__ __forceinline__ void write(const size_t at, const float ssim_avg, const float cs_avg) const {
+            if (ssim)
+                ssim[at] = ssim_avg;
+            if (cs)
+                cs[at] = cs_avg;
+            if (error) {
+                const float err = fmaxf(1.0f - (error_from_cs ? cs_avg : ssim_avg), 0.0f);
+                error[at] = error_square ? err * err : err;
+            }
+        }
+    };
+
+    __device__ __forceinline__ void clear_partial(__half* const partial, const int index) {
+        if (partial)
+            partial[index] = __float2half(0.0f);
+    }
+
+    // Factors for the mean partial and for the variance and covariance partials.
+    struct PartialScale {
+        float mean, sigma;
+    };
+
+    // The masked decoupled forward stores its raw mean partial divided by this.
+    constexpr float RAW_MEAN_PARTIAL_SCALE = 16.0f;
+
+    // Loads the stored partial derivatives of the tile and its halo, times scale(gidx, gy, gx).
+    template <int Planes, typename Scale>
+    __device__ __forceinline__ void load_partials(float (&data)[SHARED_Y][SHARED_X][Planes],
+                                                  const __half* const (&partials)[Planes], const size_t plane,
+                                                  const int H, const int W, const Scale& scale) {
+        const int tid = threadIdx.y * BLOCK_X + threadIdx.x;
+        constexpr int num_warps = BLOCK_X * BLOCK_Y / 32;
+        for (int row = tid / 32; row < SHARED_Y; row += num_warps) {
+            const int gy = blockIdx.y * BLOCK_Y + row - HALO;
+            for (int col = tid % 32; col < SHARED_X; col += 32) {
+                const int gx = blockIdx.x * BLOCK_X + col - HALO;
+                if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
+                    const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
+                    const PartialScale s = scale(gidx, gy, gx);
+#pragma unroll
+                    for (int k = 0; k < Planes; ++k)
+                        data[row][col][k] = __half2float(partials[k][gidx]) * (k == 0 ? s.mean : s.sigma);
+                } else {
+#pragma unroll
+                    for (int k = 0; k < Planes; ++k)
+                        data[row][col][k] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // Horizontal pass of the partials, the counterpart of moment_rows in the backward kernels.
+    template <int Planes>
+    __device__ __forceinline__ void partial_rows(const float (&data)[SHARED_Y][SHARED_X][Planes],
+                                                 float (&rows)[CONV_Y][CONV_X][Planes]) {
+        const int x = threadIdx.x + HALO;
+        for (int pass = 0; pass < 2; ++pass) {
+            const int y = threadIdx.y + pass * BLOCK_Y;
+            if (y < CONV_Y) {
+                float sum[Planes];
+                gauss_sum(sum, [&](const int d, float(&v)[Planes]) {
+#pragma unroll
+                    for (int k = 0; k < Planes; ++k)
+                        v[k] = data[y][x + d][k];
+                });
+#pragma unroll
+                for (int k = 0; k < Planes; ++k)
+                    rows[y][threadIdx.x][k] = sum[k];
+            }
+        }
+    }
+
+    // Gradient of the SSIM term at a pixel from its filtered partials. With one plane the variance and covariance
+    // partials are identically zero (corrected image of the decoupled loss).
+    template <int Planes>
+    __device__ __forceinline__ float ssim_adjoint(const float (&sum)[Planes], const float p1, const float p2) {
+        if constexpr (Planes == 1)
+            return sum[0];
+        else
+            return sum[0] + (2.f * p1) * sum[1] + p2 * sum[2];
+    }
+
+    __device__ __forceinline__ float l1_sign(const float p1, const float p2) {
+        return (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
+    }
+
+    // SSIM forward: one map value per channel, optionally the partial derivatives for fusedssim_backwardCUDA and a
+    // channel-averaged [H, W] error map.
     template <typename TargetT>
     __global__ void fusedssimCUDA(
         int H,
@@ -196,241 +456,52 @@ namespace {
         float* __restrict__ error_map_out = nullptr,
         bool error_map_square = false,
         bool error_map_cs = false) {
-        auto block = cg::this_thread_block();
-        const int bIdx = block.group_index().z; // batch index
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-
-        // Shared memory for the tile (img1, img2): 8-byte aligned for 64-bit LDS/STS.
+        const TilePixel at(H, W);
+        // 8-byte aligned for 64-bit LDS/STS.
         __shared__ float sTile[SHARED_Y][SHARED_X][2];
-        // After horizontal pass, store partial sums here
-        // xconv[y][x] -> (sumX, sumX^2, sumY, sumY^2, sumXY)
         __shared__ float xconv[CONV_Y][CONV_X][5];
 
         float err_accum = 0.0f;
-        // Each block processes B x C sub-batches. We loop over channels:
         for (int c = 0; c < CH; ++c) {
-            // ------------------------------------------------------------
-            // 1) Load (img1, img2) tile + halo into shared memory
-            // ------------------------------------------------------------
-            {
-                const int tileSize = SHARED_Y * SHARED_X;
-                const int threads = BLOCK_X * BLOCK_Y;
-                const int steps = (tileSize + threads - 1) / threads;
+            load_tile(sTile, at.plane(c, CH), H, W, img1, img2);
+            __syncthreads();
+            moment_rows<false>(sTile, nullptr, xconv);
+            __syncthreads();
 
-                const int tileStartY = block.group_index().y * BLOCK_Y;
-                const int tileStartX = block.group_index().x * BLOCK_X;
-                const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
-
-                for (int s = 0; s < steps; ++s) {
-                    int tid = s * threads + block.thread_rank();
-                    if (tid < tileSize) {
-                        int local_y = tid / SHARED_X;
-                        int local_x = tid % SHARED_X;
-                        int gy = tileStartY + local_y - HALO;
-                        int gx = tileStartX + local_x - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sTile[local_y][local_x][0] = img1.load(gidx);
-                            sTile[local_y][local_x][1] = pixel_value(img2, gidx);
-                        } else {
-                            sTile[local_y][local_x][0] = 0.0f;
-                            sTile[local_y][local_x][1] = 0.0f;
-                        }
-                    }
+            float m[5];
+            gauss_column(xconv, m);
+            if (at.inside()) {
+                const SsimTerms t(m, C1, C2);
+                const float val = t.value();
+                const float cs_val = t.D / t.B;
+                const int global_idx = at.in_channel(c, CH);
+                if (ssim_map)
+                    ssim_map[global_idx] = val;
+                if (cs_map)
+                    cs_map[global_idx] = cs_val;
+                if (error_map_out)
+                    err_accum += error_map_cs ? cs_val : val;
+                if (dm_dmu1) {
+                    dm_dmu1[global_idx] = static_cast<__half>(t.d_mu1());
+                    dm_dsigma1_sq[global_idx] = static_cast<__half>(t.d_sigma1_sq());
+                    dm_dsigma12[global_idx] = static_cast<__half>(t.d_sigma12());
                 }
             }
-            block.sync();
-
-            // ------------------------------------------------------------
-            // 2) Horizontal convolution (11x1) in shared memory
-            //    We'll accumulate symmetrical pairs around center.
-            // ------------------------------------------------------------
-            {
-                int ly = threadIdx.y;
-                int lx = threadIdx.x + HALO; // skip left halo
-
-                float sumX = 0.f;
-                float sumX2 = 0.f;
-                float sumY = 0.f;
-                float sumY2 = 0.f;
-                float sumXY = 0.f;
-
-                // #pragma unroll for those 5 pairs
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float Xleft = sTile[ly][lx - d][0];
-                    float Yleft = sTile[ly][lx - d][1];
-                    float Xright = sTile[ly][lx + d][0];
-                    float Yright = sTile[ly][lx + d][1];
-
-                    sumX += (Xleft + Xright) * w;
-                    sumX2 += ((Xleft * Xleft) + (Xright * Xright)) * w;
-                    sumY += (Yleft + Yright) * w;
-                    sumY2 += ((Yleft * Yleft) + (Yright * Yright)) * w;
-                    sumXY += ((Xleft * Yleft) + (Xright * Yright)) * w;
-                }
-                // center
-                {
-                    float centerX = sTile[ly][lx][0];
-                    float centerY = sTile[ly][lx][1];
-                    float wc = cGauss[HALO];
-                    sumX += centerX * wc;
-                    sumX2 += (centerX * centerX) * wc;
-                    sumY += centerY * wc;
-                    sumY2 += (centerY * centerY) * wc;
-                    sumXY += (centerX * centerY) * wc;
-                }
-
-                // Write out partial sums
-                xconv[ly][threadIdx.x][0] = sumX;
-                xconv[ly][threadIdx.x][1] = sumX2;
-                xconv[ly][threadIdx.x][2] = sumY;
-                xconv[ly][threadIdx.x][3] = sumY2;
-                xconv[ly][threadIdx.x][4] = sumXY;
-
-                // Possibly handle second row in same warp
-                int ly2 = ly + BLOCK_Y;
-                if (ly2 < CONV_Y) {
-                    sumX = 0.f;
-                    sumX2 = 0.f;
-                    sumY = 0.f;
-                    sumY2 = 0.f;
-                    sumXY = 0.f;
-
-#pragma unroll
-                    for (int d = 1; d <= HALO; ++d) {
-                        float w = cGauss[HALO - d];
-                        float Xleft = sTile[ly2][lx - d][0];
-                        float Yleft = sTile[ly2][lx - d][1];
-                        float Xright = sTile[ly2][lx + d][0];
-                        float Yright = sTile[ly2][lx + d][1];
-
-                        sumX += (Xleft + Xright) * w;
-                        sumX2 += ((Xleft * Xleft) + (Xright * Xright)) * w;
-                        sumY += (Yleft + Yright) * w;
-                        sumY2 += ((Yleft * Yleft) + (Yright * Yright)) * w;
-                        sumXY += ((Xleft * Yleft) + (Xright * Yright)) * w;
-                    }
-                    // center
-                    {
-                        float cx = sTile[ly2][lx][0];
-                        float cy = sTile[ly2][lx][1];
-                        float wc = cGauss[HALO];
-                        sumX += cx * wc;
-                        sumX2 += (cx * cx) * wc;
-                        sumY += cy * wc;
-                        sumY2 += (cy * cy) * wc;
-                        sumXY += (cx * cy) * wc;
-                    }
-                    xconv[ly2][threadIdx.x][0] = sumX;
-                    xconv[ly2][threadIdx.x][1] = sumX2;
-                    xconv[ly2][threadIdx.x][2] = sumY;
-                    xconv[ly2][threadIdx.x][3] = sumY2;
-                    xconv[ly2][threadIdx.x][4] = sumXY;
-                }
-            }
-            block.sync();
-
-            // ------------------------------------------------------------
-            // 3) Vertical convolution (1x11) + final SSIM
-            // ------------------------------------------------------------
-            {
-                int ly = threadIdx.y + HALO;
-                int lx = threadIdx.x;
-
-                float out0 = 0.f, out1 = 0.f, out2 = 0.f, out3 = 0.f, out4 = 0.f;
-
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float* top = xconv[ly - d][lx];
-                    float* bot = xconv[ly + d][lx];
-
-                    out0 += (top[0] + bot[0]) * w;
-                    out1 += (top[1] + bot[1]) * w;
-                    out2 += (top[2] + bot[2]) * w;
-                    out3 += (top[3] + bot[3]) * w;
-                    out4 += (top[4] + bot[4]) * w;
-                }
-                // center
-                {
-                    float wC = cGauss[HALO];
-                    float* ctr = xconv[ly][lx];
-                    out0 += ctr[0] * wC;
-                    out1 += ctr[1] * wC;
-                    out2 += ctr[2] * wC;
-                    out3 += ctr[3] * wC;
-                    out4 += ctr[4] * wC;
-                }
-
-                if (pix_x < W && pix_y < H) {
-                    float mu1 = out0;
-                    float mu2 = out2;
-                    float mu1_sq = mu1 * mu1;
-                    float mu2_sq = mu2 * mu2;
-
-                    float sigma1_sq = out1 - mu1_sq;
-                    float sigma2_sq = out3 - mu2_sq;
-                    float sigma12 = out4 - mu1 * mu2;
-
-                    float A = mu1_sq + mu2_sq + C1;
-                    float B = sigma1_sq + sigma2_sq + C2;
-                    float C_ = 2.f * mu1 * mu2 + C1;
-                    float D_ = 2.f * sigma12 + C2;
-
-                    float val = (C_ * D_) / (A * B);
-                    float cs_val = D_ / B;
-
-                    int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                    if (ssim_map) {
-                        ssim_map[global_idx] = val;
-                    }
-                    if (cs_map) {
-                        cs_map[global_idx] = cs_val;
-                    }
-                    if (error_map_out) {
-                        err_accum += error_map_cs ? cs_val : val;
-                    }
-
-                    if (dm_dmu1) {
-                        // partial derivatives
-                        float d_m_dmu1 = ((mu2 * 2.f * D_) / (A * B) - (mu2 * 2.f * C_) / (A * B) - (mu1 * 2.f * C_ * D_) / (A * A * B) + (mu1 * 2.f * C_ * D_) / (A * B * B));
-                        float d_m_dsigma1_sq = (-C_ * D_) / (A * B * B);
-                        float d_m_dsigma12 = (2.f * C_) / (A * B);
-
-                        dm_dmu1[global_idx] = static_cast<__half>(d_m_dmu1);
-                        dm_dsigma1_sq[global_idx] = static_cast<__half>(d_m_dsigma1_sq);
-                        dm_dsigma12[global_idx] = static_cast<__half>(d_m_dsigma12);
-                    }
-                }
-            }
-            block.sync();
+            __syncthreads();
         }
-        if (error_map_out && pix_x < W && pix_y < H) {
+        if (error_map_out && at.inside()) {
             const float inv_c = 1.0f / static_cast<float>(CH);
             const float err = fmaxf(1.0f - err_accum * inv_c, 0.0f);
-            error_map_out[bIdx * num_pix + pix_id] = error_map_square ? err * err : err;
+            error_map_out[at.in_map()] = error_map_square ? err * err : err;
         }
     }
 
-    // ------------------------------------------
-    // Backward Kernel: Apply chain rule to get
-    //    dL/d(img1) from partial derivatives
-    //    (dm_dmu1, dm_dsigma1_sq, dm_dsigma12)
-    //    and either dL/dmap (HasGradMap=true) or scalar grad_per_pixel (HasGradMap=false).
-    // ------------------------------------------
+    // SSIM backward: chains the stored partials with dL/dmap (HasGradMap) or with one scalar for every pixel.
     template <typename TargetT, bool HasGradMap = true>
     __global__ void fusedssim_backwardCUDA(
         int H,
         int W,
         int CH,
-        float C1,
-        float C2,
         FloatImageView img1,
         const TargetT* __restrict__ img2,
         const float* __restrict__ dL_dmap,
@@ -440,139 +511,37 @@ namespace {
         const __half* __restrict__ dm_dsigma12,
         float grad_per_pixel = 0.0f,
         bool apply_valid_padding = false) {
-        auto block = cg::this_thread_block();
-
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-        const int bIdx = block.group_index().z;
-
-        // Shared memory for the fused data:
-        // [0]: dm_dmu1*dL, [1]: dm_dsigma1_sq*dL, [2]: dm_dsigma12*dL
+        const TilePixel at(H, W);
         __shared__ float sData[SHARED_Y][SHARED_X][3];
         __shared__ float sScratch[CONV_Y][CONV_X][3];
 
         for (int c = 0; c < CH; ++c) {
-            const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
+            const size_t plane = at.plane(c, CH);
             float p1 = 0.f, p2 = 0.f;
-            if (pix_x < W && pix_y < H) {
-                const size_t gidx = plane + static_cast<size_t>(pix_y) * W + pix_x;
-                p1 = img1.load(gidx);
-                p2 = pixel_value(img2, gidx);
+            if (at.inside()) {
+                p1 = pixel_value(img1, plane + at.id);
+                p2 = pixel_value(img2, plane + at.id);
             }
 
-            // (1) Load + fuse multiplication
-            {
-                const int start_y = block.group_index().y * BLOCK_Y;
-                const int start_x = block.group_index().x * BLOCK_X;
+            load_partials<3>(sData, {dm_dmu1, dm_dsigma1_sq, dm_dsigma12}, plane, H, W,
+                             [&](const size_t gidx, const int gy, const int gx) -> PartialScale {
+                                 float chain;
+                                 if constexpr (HasGradMap)
+                                     chain = dL_dmap[gidx];
+                                 else
+                                     chain = in_valid_region(gy, gx, H, W, apply_valid_padding) ? grad_per_pixel : 0.0f;
+                                 return {chain, chain};
+                             });
+            __syncthreads();
+            partial_rows(sData, sScratch);
+            __syncthreads();
 
-                int tid = threadIdx.y * blockDim.x + threadIdx.x;
-                int warp_id = tid / 32;
-                int lane_id = tid % 32;
-                int totalThreads = BLOCK_X * BLOCK_Y;
-                int num_warps = (totalThreads + 31) / 32;
-
-                for (int row = warp_id; row < SHARED_Y; row += num_warps) {
-                    int gy = start_y + row - HALO;
-                    for (int col = lane_id; col < SHARED_X; col += 32) {
-                        int gx = start_x + col - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            float chain = 0.0f;
-                            if constexpr (HasGradMap) {
-                                chain = dL_dmap[gidx];
-                            } else {
-                                const bool inside_valid =
-                                    !apply_valid_padding ||
-                                    ((H <= 10 || (gy >= 5 && gy < H - 5)) &&
-                                     (W <= 10 || (gx >= 5 && gx < W - 5)));
-                                chain = inside_valid ? grad_per_pixel : 0.0f;
-                            }
-                            sData[row][col][0] = __half2float(dm_dmu1[gidx]) * chain;
-                            sData[row][col][1] = __half2float(dm_dsigma1_sq[gidx]) * chain;
-                            sData[row][col][2] = __half2float(dm_dsigma12[gidx]) * chain;
-                        } else {
-                            sData[row][col][0] = 0.0f;
-                            sData[row][col][1] = 0.0f;
-                            sData[row][col][2] = 0.0f;
-                        }
-                    }
-                }
+            if (at.inside()) {
+                float sum[3];
+                gauss_column(sScratch, sum);
+                dL_dimg1[at.in_channel(c, CH)] = ssim_adjoint(sum, p1, p2);
             }
-            block.sync();
-
-            // (2) Horizontal pass
-            {
-                int ly = threadIdx.y;
-                int lx = threadIdx.x + HALO;
-
-                for (int pass = 0; pass < 2; ++pass) {
-                    int yy = ly + pass * BLOCK_Y;
-                    if (yy < CONV_Y) {
-                        float accum0 = 0.f, accum1 = 0.f, accum2 = 0.f;
-
-#pragma unroll
-                        for (int d = 1; d <= HALO; ++d) {
-                            float w = cGauss[HALO - d];
-                            float* left = sData[yy][lx - d];
-                            float* right = sData[yy][lx + d];
-
-                            accum0 += (left[0] + right[0]) * w;
-                            accum1 += (left[1] + right[1]) * w;
-                            accum2 += (left[2] + right[2]) * w;
-                        }
-                        // center
-                        {
-                            float wc = cGauss[HALO];
-                            float* ctr = sData[yy][lx];
-                            accum0 += ctr[0] * wc;
-                            accum1 += ctr[1] * wc;
-                            accum2 += ctr[2] * wc;
-                        }
-
-                        sScratch[yy][threadIdx.x][0] = accum0;
-                        sScratch[yy][threadIdx.x][1] = accum1;
-                        sScratch[yy][threadIdx.x][2] = accum2;
-                    }
-                }
-            }
-            block.sync();
-
-            // (3) Vertical pass -> finalize dL/d(img1)
-            if (pix_x < W && pix_y < H) {
-                int ly = threadIdx.y + HALO;
-                int lx = threadIdx.x;
-
-                float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
-
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float* top = sScratch[ly - d][lx];
-                    float* bot = sScratch[ly + d][lx];
-
-                    sum0 += (top[0] + bot[0]) * w;
-                    sum1 += (top[1] + bot[1]) * w;
-                    sum2 += (top[2] + bot[2]) * w;
-                }
-                // center
-                {
-                    float wc = cGauss[HALO];
-                    float* ctr = sScratch[ly][lx];
-                    sum0 += ctr[0] * wc;
-                    sum1 += ctr[1] * wc;
-                    sum2 += ctr[2] * wc;
-                }
-
-                // final accumulation
-                float dL_dpix = sum0 + (2.f * p1) * sum1 + (p2)*sum2;
-
-                int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                dL_dimg1[out_idx] = dL_dpix;
-            }
-            block.sync();
+            __syncthreads();
         }
     }
 
@@ -594,12 +563,8 @@ namespace {
             FloatImageView img1,
             const TargetT* __restrict__ img2,
             float* __restrict__ grad_img,
-            float* __restrict__ ssim_map,
-            float* __restrict__ cs_map,
             double* __restrict__ partial_loss_sums,
-            float* __restrict__ error_map_out,
-            bool error_map_square,
-            bool error_map_cs) {
+            SsimMaps maps) {
         constexpr int FUSED_TALL = 4;
         constexpr int RING36 = BLOCK_Y + 4 * HALO; // 36
         constexpr int RING26 = SHARED_Y;           // 26
@@ -627,7 +592,7 @@ namespace {
         const float l1_weight = 1.0f - ssim_weight;
         const float partial_scale = -ssim_weight * grad_per_pixel;
         const float inv_c = 1.0f / static_cast<float>(CH);
-        const float c2_cs = C2 * 0.25f;
+        const float c2_cs = C2 * CS_MAP_C2_SCALE;
         const double sw_d = static_cast<double>(ssim_weight);
         const double l1w_d = 1.0 - sw_d;
         const double ch_d = static_cast<double>(CH);
@@ -722,35 +687,13 @@ namespace {
                                 const int lx = q + HALO;
                                 const int slot = ring36(r_base + hr);
 
-                                float sumX = 0.f, sumX2 = 0.f, sumY = 0.f, sumY2 = 0.f, sumXY = 0.f;
+                                float sum[5];
+                                gauss_sum(sum, [&](const int d, float(&m)[5]) {
+                                    moments_of({img1_ring[slot][lx + d], tile_to_float(img2_ring[slot][lx + d])}, m);
+                                });
 #pragma unroll
-                                for (int d = 1; d <= HALO; ++d) {
-                                    const float w = cGauss[HALO - d];
-                                    const float xl = img1_ring[slot][lx - d];
-                                    const float xr = img1_ring[slot][lx + d];
-                                    const float yl = tile_to_float(img2_ring[slot][lx - d]);
-                                    const float yr = tile_to_float(img2_ring[slot][lx + d]);
-                                    sumX += (xl + xr) * w;
-                                    sumX2 += (xl * xl + xr * xr) * w;
-                                    sumY += (yl + yr) * w;
-                                    sumY2 += (yl * yl + yr * yr) * w;
-                                    sumXY += (xl * yl + xr * yr) * w;
-                                }
-                                {
-                                    const float cx = img1_ring[slot][lx];
-                                    const float cy = tile_to_float(img2_ring[slot][lx]);
-                                    const float wc = cGauss[HALO];
-                                    sumX += cx * wc;
-                                    sumX2 += (cx * cx) * wc;
-                                    sumY += cy * wc;
-                                    sumY2 += (cy * cy) * wc;
-                                    sumXY += (cx * cy) * wc;
-                                }
-                                work.xconv[hc][hr][0] = sumX;
-                                work.xconv[hc][hr][1] = sumX2;
-                                work.xconv[hc][hr][2] = sumY;
-                                work.xconv[hc][hr][3] = sumY2;
-                                work.xconv[hc][hr][4] = sumXY;
+                                for (int k = 0; k < 5; ++k)
+                                    work.xconv[hc][hr][k] = sum[k];
                             }
                             __syncthreads();
 
@@ -761,44 +704,17 @@ namespace {
                                 const int q = half * HALF_COLS + hc;
                                 const int vy = vr + HALO;
 
-                                float out0 = 0.f, out1 = 0.f, out2 = 0.f, out3 = 0.f, out4 = 0.f;
+                                float m[5];
+                                gauss_sum(m, [&](const int d, float(&v)[5]) {
 #pragma unroll
-                                for (int d = 1; d <= HALO; ++d) {
-                                    const float w = cGauss[HALO - d];
-                                    const float* top = work.xconv[hc][vy - d];
-                                    const float* bot = work.xconv[hc][vy + d];
-                                    out0 += (top[0] + bot[0]) * w;
-                                    out1 += (top[1] + bot[1]) * w;
-                                    out2 += (top[2] + bot[2]) * w;
-                                    out3 += (top[3] + bot[3]) * w;
-                                    out4 += (top[4] + bot[4]) * w;
-                                }
-                                {
-                                    const float wc = cGauss[HALO];
-                                    const float* ctr = work.xconv[hc][vy];
-                                    out0 += ctr[0] * wc;
-                                    out1 += ctr[1] * wc;
-                                    out2 += ctr[2] * wc;
-                                    out3 += ctr[3] * wc;
-                                    out4 += ctr[4] * wc;
-                                }
-
-                                const float mu1 = out0;
-                                const float mu2 = out2;
-                                const float mu1_sq = mu1 * mu1;
-                                const float mu2_sq = mu2 * mu2;
-                                const float sigma1_sq = out1 - mu1_sq;
-                                const float sigma2_sq = out3 - mu2_sq;
-                                const float sigma12 = out4 - mu1 * mu2;
-
-                                const float A = mu1_sq + mu2_sq + C1;
-                                const float B = sigma1_sq + sigma2_sq + C2;
-                                const float C_ = 2.f * mu1 * mu2 + C1;
-                                const float D_ = 2.f * sigma12 + C2;
+                                    for (int k = 0; k < 5; ++k)
+                                        v[k] = work.xconv[hc][vy + d][k];
+                                });
+                                const SsimTerms terms(m, C1, C2);
 
                                 if (q >= HALO && q < HALO + BLOCK_X) {
-                                    const float sv = (C_ * D_) / (A * B);
-                                    const float cv = (2.f * sigma12 + c2_cs) / (sigma1_sq + sigma2_sq + c2_cs);
+                                    const float sv = terms.value();
+                                    const float cv = terms.contrast_structure(c2_cs);
                                     if (r >= HALO && r < HALO + BLOCK_Y) {
                                         ssim_cur[r - HALO][q - HALO] = sv;
                                         cs_cur[r - HALO][q - HALO] = cv;
@@ -812,21 +728,13 @@ namespace {
                                 const int gx = x0 + q - HALO;
                                 const bool inside_valid =
                                     gx >= 0 && gx < W && gy >= 0 && gy < H &&
-                                    (!apply_valid_padding ||
-                                     ((H <= 10 || (gy >= 5 && gy < H - 5)) &&
-                                      (W <= 10 || (gx >= 5 && gx < W - 5))));
+                                    in_valid_region(gy, gx, H, W, apply_valid_padding);
 
                                 const int pslot = ring26(r);
                                 if (inside_valid && ssim_weight > 0.0f) {
-                                    const float d_m_dmu1 =
-                                        ((mu2 * 2.f * D_) / (A * B) - (mu2 * 2.f * C_) / (A * B) -
-                                         (mu1 * 2.f * C_ * D_) / (A * A * B) +
-                                         (mu1 * 2.f * C_ * D_) / (A * B * B));
-                                    const float d_m_dsigma1_sq = (-C_ * D_) / (A * B * B);
-                                    const float d_m_dsigma12 = (2.f * C_) / (A * B);
-                                    partials_ring[pslot][q * 3 + 0] = partial_scale * d_m_dmu1;
-                                    partials_ring[pslot][q * 3 + 1] = partial_scale * d_m_dsigma1_sq;
-                                    partials_ring[pslot][q * 3 + 2] = partial_scale * d_m_dsigma12;
+                                    partials_ring[pslot][q * 3 + 0] = partial_scale * terms.d_mu1();
+                                    partials_ring[pslot][q * 3 + 1] = partial_scale * terms.d_sigma1_sq();
+                                    partials_ring[pslot][q * 3 + 2] = partial_scale * terms.d_sigma12();
                                 } else {
                                     partials_ring[pslot][q * 3 + 0] = 0.0f;
                                     partials_ring[pslot][q * 3 + 1] = 0.0f;
@@ -854,29 +762,15 @@ namespace {
                             const int yy = ly + pass * BLOCK_Y;
                             if (yy < CONV_Y) {
                                 const int pslot = ring26(yy);
-                                float accum0 = 0.f, accum1 = 0.f, accum2 = 0.f;
+                                float sum[3];
+                                gauss_sum(sum, [&](const int d, float(&v)[3]) {
 #pragma unroll
-                                for (int d = 1; d <= HALO; ++d) {
-                                    const float w = cGauss[HALO - d];
-                                    accum0 += (partials_ring[pslot][(lx - d) * 3 + 0] +
-                                               partials_ring[pslot][(lx + d) * 3 + 0]) *
-                                              w;
-                                    accum1 += (partials_ring[pslot][(lx - d) * 3 + 1] +
-                                               partials_ring[pslot][(lx + d) * 3 + 1]) *
-                                              w;
-                                    accum2 += (partials_ring[pslot][(lx - d) * 3 + 2] +
-                                               partials_ring[pslot][(lx + d) * 3 + 2]) *
-                                              w;
-                                }
-                                {
-                                    const float wc = cGauss[HALO];
-                                    accum0 += partials_ring[pslot][lx * 3 + 0] * wc;
-                                    accum1 += partials_ring[pslot][lx * 3 + 1] * wc;
-                                    accum2 += partials_ring[pslot][lx * 3 + 2] * wc;
-                                }
-                                work.sScratch[yy][threadIdx.x][0] = accum0;
-                                work.sScratch[yy][threadIdx.x][1] = accum1;
-                                work.sScratch[yy][threadIdx.x][2] = accum2;
+                                    for (int k = 0; k < 3; ++k)
+                                        v[k] = partials_ring[pslot][(lx + d) * 3 + k];
+                                });
+#pragma unroll
+                                for (int k = 0; k < 3; ++k)
+                                    work.sScratch[yy][threadIdx.x][k] = sum[k];
                             }
                         }
                     }
@@ -884,34 +778,12 @@ namespace {
 
                     // 4) Adjoint vertical pass + L1 gradient -> grad_img
                     if (in_image) {
-                        const int ly = threadIdx.y + HALO;
-                        const int lx = threadIdx.x;
-                        float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
-#pragma unroll
-                        for (int d = 1; d <= HALO; ++d) {
-                            const float w = cGauss[HALO - d];
-                            const float* top = work.sScratch[ly - d][lx];
-                            const float* bot = work.sScratch[ly + d][lx];
-                            sum0 += (top[0] + bot[0]) * w;
-                            sum1 += (top[1] + bot[1]) * w;
-                            sum2 += (top[2] + bot[2]) * w;
-                        }
-                        {
-                            const float wc = cGauss[HALO];
-                            const float* ctr = work.sScratch[ly][lx];
-                            sum0 += ctr[0] * wc;
-                            sum1 += ctr[1] * wc;
-                            sum2 += ctr[2] * wc;
-                        }
-
-                        const float grad_ssim = sum0 + (2.f * p1) * sum1 + p2 * sum2;
-                        const bool inside_valid =
-                            !apply_valid_padding ||
-                            ((H <= 10 || (pix_y >= 5 && pix_y < H - 5)) &&
-                             (W <= 10 || (pix_x >= 5 && pix_x < W - 5)));
-                        const float chain_local = inside_valid ? grad_per_pixel : 0.0f;
-                        const float sign_grad = (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
-                        const float grad_l1 = l1_weight * sign_grad * chain_local;
+                        float sum[3];
+                        gauss_column(work.sScratch, sum);
+                        const float grad_ssim = ssim_adjoint(sum, p1, p2);
+                        const float chain_local =
+                            in_valid_region(pix_y, pix_x, H, W, apply_valid_padding) ? grad_per_pixel : 0.0f;
+                        const float grad_l1 = l1_weight * l1_sign(p1, p2) * chain_local;
 
                         grad_img[plane + static_cast<size_t>(pix_y) * W + pix_x] = grad_ssim + grad_l1;
                     }
@@ -919,7 +791,7 @@ namespace {
                 }
             }
 
-            // Epilogue: write ssim_map, cs_map, optional error_map_out, and accumulate FP64 loss.
+            // Epilogue: write the maps and accumulate the FP64 loss.
             for (int sub = 0; sub < n_subs; ++sub) {
                 const int pix_y = (y_tile0 + sub) * BLOCK_Y + threadIdx.y;
                 if (pix_x < W && pix_y < H) {
@@ -927,20 +799,8 @@ namespace {
                     const float ssim_avg = ssim_sum.get(sub) * inv_c;
                     const float cs_avg = cs_sum.get(sub) * inv_c;
                     const size_t out_idx = static_cast<size_t>(bIdx) * num_pix + pix_id;
-                    if (ssim_map)
-                        ssim_map[out_idx] = ssim_avg;
-                    if (cs_map)
-                        cs_map[out_idx] = cs_avg;
-                    if (error_map_out) {
-                        const float src = error_map_cs ? cs_avg : ssim_avg;
-                        const float err = fmaxf(1.0f - src, 0.0f);
-                        error_map_out[out_idx] = error_map_square ? err * err : err;
-                    }
-                    const bool inside_valid =
-                        !apply_valid_padding ||
-                        ((H <= 10 || (pix_y >= 5 && pix_y < H - 5)) &&
-                         (W <= 10 || (pix_x >= 5 && pix_x < W - 5)));
-                    if (inside_valid) {
+                    maps.write(out_idx, ssim_avg, cs_avg);
+                    if (in_valid_region(pix_y, pix_x, H, W, apply_valid_padding)) {
                         thread_loss_acc +=
                             l1w_d * static_cast<double>(l1_sum.get(sub)) +
                             sw_d * ch_d * (1.0 - static_cast<double>(ssim_avg));
@@ -954,17 +814,13 @@ namespace {
             partial_loss_sums[blockIdx.x] = block_sum;
     }
 
-    // Fused L1+SSIM Backward Kernel (used by decoupled appearance and raw branches).
-    // HasSigmaPartials=false: sigma partials are identically zero (decoupled
-    // appearance branch). Avoids a full-image zero_terms buffer.
+    // L1 + SSIM backward of the decoupled (appearance) loss. HasSigmaPartials=false: only the mean partial exists.
     template <typename TargetT, bool HasSigmaPartials = true, bool Accumulate = false>
     __global__ void fusedL1SSIMBackwardCUDA(
         float ssim_weight,
         int H,
         int W,
         int CH,
-        float C1,
-        float C2,
         float grad_per_pixel,
         bool apply_valid_padding,
         FloatImageView img1,
@@ -973,14 +829,7 @@ namespace {
         const __half* __restrict__ dm_dmu1,
         const __half* __restrict__ dm_dsigma1_sq,
         const __half* __restrict__ dm_dsigma12) {
-
-        auto block = cg::this_thread_block();
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-        const int bIdx = block.group_index().z;
-
+        const TilePixel at(H, W);
         const float l1_weight = 1.0f - ssim_weight;
 
         constexpr int Planes = HasSigmaPartials ? 3 : 1;
@@ -988,116 +837,40 @@ namespace {
         __shared__ float sScratch[CONV_Y][CONV_X][Planes];
 
         for (int c = 0; c < CH; ++c) {
+            const size_t plane = at.plane(c, CH);
             float p1 = 0.f, p2 = 0.f;
-            const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
-            if (pix_x < W && pix_y < H) {
-                const size_t gidx = plane + static_cast<size_t>(pix_y) * W + pix_x;
-                p1 = img1.load(gidx);
-                p2 = pixel_value(img2, gidx);
+            if (at.inside()) {
+                p1 = pixel_value(img1, plane + at.id);
+                p2 = pixel_value(img2, plane + at.id);
             }
 
-            // 1) Load + fuse multiplication
-            {
-                const int start_y = block.group_index().y * BLOCK_Y;
-                const int start_x = block.group_index().x * BLOCK_X;
+            const auto scale = [&](const size_t, const int gy, const int gx) -> PartialScale {
+                const float chain =
+                    in_valid_region(gy, gx, H, W, apply_valid_padding) ? (-ssim_weight * grad_per_pixel) : 0.0f;
+                return {chain, chain};
+            };
+            if constexpr (HasSigmaPartials)
+                load_partials<3>(sData, {dm_dmu1, dm_dsigma1_sq, dm_dsigma12}, plane, H, W, scale);
+            else
+                load_partials<1>(sData, {dm_dmu1}, plane, H, W, scale);
+            __syncthreads();
+            partial_rows(sData, sScratch);
+            __syncthreads();
 
-                int tid = threadIdx.y * blockDim.x + threadIdx.x;
-                int warp_id = tid / 32;
-                int lane_id = tid % 32;
-                int totalThreads = BLOCK_X * BLOCK_Y;
-                int num_warps = (totalThreads + 31) / 32;
+            if (at.inside()) {
+                float sum[Planes];
+                gauss_column(sScratch, sum);
+                const float grad_ssim = ssim_adjoint(sum, p1, p2);
+                const float chain = in_valid_region(at.y, at.x, H, W, apply_valid_padding) ? grad_per_pixel : 0.0f;
+                const float grad_l1 = l1_weight * l1_sign(p1, p2) * chain;
 
-                for (int row = warp_id; row < SHARED_Y; row += num_warps) {
-                    int gy = start_y + row - HALO;
-                    for (int col = lane_id; col < SHARED_X; col += 32) {
-                        int gx = start_x + col - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const bool inside_valid_region =
-                                !apply_valid_padding ||
-                                ((H <= 10 || (gy >= 5 && gy < H - 5)) &&
-                                 (W <= 10 || (gx >= 5 && gx < W - 5)));
-                            const float scale = inside_valid_region ? (-ssim_weight * grad_per_pixel) : 0.0f;
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sData[row][col][0] = __half2float(dm_dmu1[gidx]) * scale;
-                            if constexpr (HasSigmaPartials) {
-                                sData[row][col][1] = __half2float(dm_dsigma1_sq[gidx]) * scale;
-                                sData[row][col][2] = __half2float(dm_dsigma12[gidx]) * scale;
-                            }
-                        } else {
-                            sData[row][col][0] = 0.0f;
-                            if constexpr (HasSigmaPartials) {
-                                sData[row][col][1] = 0.0f;
-                                sData[row][col][2] = 0.0f;
-                            }
-                        }
-                    }
-                }
-            }
-            block.sync();
-
-            // 2) Horizontal pass
-            {
-                int ly = threadIdx.y;
-                int lx = threadIdx.x + HALO;
-
-                for (int pass = 0; pass < 2; ++pass) {
-                    int yy = ly + pass * BLOCK_Y;
-                    if (yy < CONV_Y) {
-                        float accum[Planes] = {};
-#pragma unroll
-                        for (int d = 1; d <= HALO; ++d)
-#pragma unroll
-                            for (int k = 0; k < Planes; ++k)
-                                accum[k] += (sData[yy][lx - d][k] + sData[yy][lx + d][k]) * cGauss[HALO - d];
-#pragma unroll
-                        for (int k = 0; k < Planes; ++k)
-                            sScratch[yy][threadIdx.x][k] = accum[k] + sData[yy][lx][k] * cGauss[HALO];
-                    }
-                }
-            }
-            block.sync();
-
-            // 3) Vertical pass + L1 gradient + output
-            if (pix_x < W && pix_y < H) {
-                int ly = threadIdx.y + HALO;
-                int lx = threadIdx.x;
-
-                float sum[Planes] = {};
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d)
-#pragma unroll
-                    for (int k = 0; k < Planes; ++k)
-                        sum[k] += (sScratch[ly - d][lx][k] + sScratch[ly + d][lx][k]) * cGauss[HALO - d];
-#pragma unroll
-                for (int k = 0; k < Planes; ++k)
-                    sum[k] += sScratch[ly][lx][k] * cGauss[HALO];
-
-                float ssim_sum = sum[0];
-                if constexpr (HasSigmaPartials)
-                    ssim_sum = sum[0] + (2.f * p1) * sum[1] + p2 * sum[2];
-                const float grad_ssim = ssim_sum;
-
-                // L1 gradient: sign(p1 - p2) * l1_weight * chain
-                int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                float chain_local = 0.0f;
-                const bool inside_valid_region =
-                    !apply_valid_padding ||
-                    ((H <= 10 || (pix_y >= 5 && pix_y < H - 5)) &&
-                     (W <= 10 || (pix_x >= 5 && pix_x < W - 5)));
-                if (inside_valid_region) {
-                    chain_local = grad_per_pixel;
-                }
-                float sign_grad = (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
-                float grad_l1 = l1_weight * sign_grad * chain_local;
-
-                // Combined gradient
+                const int out_idx = at.in_channel(c, CH);
                 if constexpr (Accumulate)
                     dL_dimg1[out_idx] += grad_ssim + grad_l1;
                 else
                     dL_dimg1[out_idx] = grad_ssim + grad_l1;
             }
-            block.sync();
+            __syncthreads();
         }
     }
 
@@ -1159,113 +932,7 @@ namespace {
         return window_mass_reciprocal(tile, scratch, all_one, full_support);
     }
 
-    // Full-support tiles retain the cheaper symmetric convolution.
-    template <bool Weighted>
-    __device__ __forceinline__ void masked_horizontal_moments(
-        const float (&sTile)[SHARED_Y][SHARED_X][2],
-        const float (&mask_tile)[SHARED_Y][SHARED_X],
-        float (&xconv)[CONV_Y][CONV_X][5]) {
-        int ly = threadIdx.y;
-        int lx = threadIdx.x + HALO;
-
-        float sumX = 0.f, sumX2 = 0.f, sumY = 0.f, sumY2 = 0.f, sumXY = 0.f;
-
-#pragma unroll
-        for (int d = 1; d <= HALO; ++d) {
-            float w = cGauss[HALO - d];
-            float Xleft = sTile[ly][lx - d][0];
-            float Yleft = sTile[ly][lx - d][1];
-            float Xright = sTile[ly][lx + d][0];
-            float Yright = sTile[ly][lx + d][1];
-            if constexpr (Weighted) {
-                const float ml = mask_tile[ly][lx - d] * w;
-                const float mr = mask_tile[ly][lx + d] * w;
-
-                sumX += Xleft * ml + Xright * mr;
-                sumX2 += (Xleft * Xleft) * ml + (Xright * Xright) * mr;
-                sumY += Yleft * ml + Yright * mr;
-                sumY2 += (Yleft * Yleft) * ml + (Yright * Yright) * mr;
-                sumXY += (Xleft * Yleft) * ml + (Xright * Yright) * mr;
-            } else {
-                sumX += (Xleft + Xright) * w;
-                sumX2 += (Xleft * Xleft + Xright * Xright) * w;
-                sumY += (Yleft + Yright) * w;
-                sumY2 += (Yleft * Yleft + Yright * Yright) * w;
-                sumXY += (Xleft * Yleft + Xright * Yright) * w;
-            }
-        }
-        {
-            float centerX = sTile[ly][lx][0];
-            float centerY = sTile[ly][lx][1];
-            float wc = cGauss[HALO];
-            if constexpr (Weighted)
-                wc *= mask_tile[ly][lx];
-            sumX += centerX * wc;
-            sumX2 += (centerX * centerX) * wc;
-            sumY += centerY * wc;
-            sumY2 += (centerY * centerY) * wc;
-            sumXY += (centerX * centerY) * wc;
-        }
-
-        xconv[ly][threadIdx.x][0] = sumX;
-        xconv[ly][threadIdx.x][1] = sumX2;
-        xconv[ly][threadIdx.x][2] = sumY;
-        xconv[ly][threadIdx.x][3] = sumY2;
-        xconv[ly][threadIdx.x][4] = sumXY;
-
-        int ly2 = ly + BLOCK_Y;
-        if (ly2 < CONV_Y) {
-            sumX = 0.f;
-            sumX2 = 0.f;
-            sumY = 0.f;
-            sumY2 = 0.f;
-            sumXY = 0.f;
-
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                float w = cGauss[HALO - d];
-                float Xleft = sTile[ly2][lx - d][0];
-                float Yleft = sTile[ly2][lx - d][1];
-                float Xright = sTile[ly2][lx + d][0];
-                float Yright = sTile[ly2][lx + d][1];
-                if constexpr (Weighted) {
-                    const float ml = mask_tile[ly2][lx - d] * w;
-                    const float mr = mask_tile[ly2][lx + d] * w;
-
-                    sumX += Xleft * ml + Xright * mr;
-                    sumX2 += (Xleft * Xleft) * ml + (Xright * Xright) * mr;
-                    sumY += Yleft * ml + Yright * mr;
-                    sumY2 += (Yleft * Yleft) * ml + (Yright * Yright) * mr;
-                    sumXY += (Xleft * Yleft) * ml + (Xright * Yright) * mr;
-                } else {
-                    sumX += (Xleft + Xright) * w;
-                    sumX2 += (Xleft * Xleft + Xright * Xright) * w;
-                    sumY += (Yleft + Yright) * w;
-                    sumY2 += (Yleft * Yleft + Yright * Yright) * w;
-                    sumXY += (Xleft * Yleft + Xright * Yright) * w;
-                }
-            }
-            {
-                float cx = sTile[ly2][lx][0];
-                float cy = sTile[ly2][lx][1];
-                float wc = cGauss[HALO];
-                if constexpr (Weighted)
-                    wc *= mask_tile[ly2][lx];
-                sumX += cx * wc;
-                sumX2 += (cx * cx) * wc;
-                sumY += cy * wc;
-                sumY2 += (cy * cy) * wc;
-                sumXY += (cx * cy) * wc;
-            }
-            xconv[ly2][threadIdx.x][0] = sumX;
-            xconv[ly2][threadIdx.x][1] = sumX2;
-            xconv[ly2][threadIdx.x][2] = sumY;
-            xconv[ly2][threadIdx.x][3] = sumY2;
-            xconv[ly2][threadIdx.x][4] = sumXY;
-        }
-    }
-
-    // Masked Fused L1+SSIM Forward Kernel.
+    // Masked L1 + SSIM forward: window moments normalized by the mask's Gaussian mass.
     template <typename TargetT, typename MaskT>
     __global__ void maskedFusedL1SSIMForwardCUDA(
         int H,
@@ -1281,603 +948,77 @@ namespace {
         __half* __restrict__ dm_dsigma12,
         float* __restrict__ ssim_map,
         float* __restrict__ cs_map,
-        float* __restrict__ error_map_out = nullptr,
-        bool error_map_square = false,
-        bool error_map_cs = false) {
-
-        auto block = cg::this_thread_block();
-        const int bIdx = block.group_index().z;
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-
+        float* __restrict__ error_map,
+        bool error_map_square,
+        bool error_map_cs) {
+        const SsimMaps maps{ssim_map, cs_map, error_map, error_map_square, error_map_cs};
+        const TilePixel at(H, W);
         __shared__ float sTile[SHARED_Y][SHARED_X][2];
         __shared__ float xconv[CONV_Y][CONV_X][5];
-
         __shared__ float mask_tile[SHARED_Y][SHARED_X];
+
         bool full_support;
         const float inv_window = load_mask_window(mask, H, W, mask_tile, xconv, full_support);
         const float center_weight = mask_tile[threadIdx.y + HALO][threadIdx.x + HALO];
         const float derivative_weight = center_weight * inv_window;
         // Ignored centers contribute no loss or partials, even near a kept tile.
-        if (!__syncthreads_or(pix_x < W && pix_y < H && center_weight != 0.0f)) {
-            if (pix_x < W && pix_y < H) {
+        if (!__syncthreads_or(at.inside() && center_weight != 0.0f)) {
+            if (at.inside()) {
                 for (int c = 0; c < CH; ++c) {
-                    const int index = bIdx * CH * num_pix + c * num_pix + pix_id;
-                    if (dm_dmu1)
-                        dm_dmu1[index] = __float2half(0.0f);
-                    if (dm_dsigma1_sq)
-                        dm_dsigma1_sq[index] = __float2half(0.0f);
-                    if (dm_dsigma12)
-                        dm_dsigma12[index] = __float2half(0.0f);
+                    const int global_idx = at.in_channel(c, CH);
+                    clear_partial(dm_dmu1, global_idx);
+                    clear_partial(dm_dsigma1_sq, global_idx);
+                    clear_partial(dm_dsigma12, global_idx);
                 }
-                if (ssim_map)
-                    ssim_map[bIdx * num_pix + pix_id] = 1.0f;
-                if (cs_map)
-                    cs_map[bIdx * num_pix + pix_id] = 1.0f;
-                if (error_map_out)
-                    error_map_out[bIdx * num_pix + pix_id] = 0.0f;
+                maps.write(at.in_map(), 1.0f, 1.0f);
             }
             return;
         }
 
-        const bool need_cs = cs_map != nullptr || (error_map_out != nullptr && error_map_cs);
+        const bool need_cs = maps.needs_cs();
         float ssim_sum = 0.0f;
         float cs_sum = 0.0f;
         for (int c = 0; c < CH; ++c) {
-            // 1) Load tile
-            {
-                const int tileSize = SHARED_Y * SHARED_X;
-                const int threads = BLOCK_X * BLOCK_Y;
-                const int steps = (tileSize + threads - 1) / threads;
-                const int tileStartY = block.group_index().y * BLOCK_Y;
-                const int tileStartX = block.group_index().x * BLOCK_X;
-                const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
-
-                for (int s = 0; s < steps; ++s) {
-                    int tid = s * threads + block.thread_rank();
-                    if (tid < tileSize) {
-                        int local_y = tid / SHARED_X;
-                        int local_x = tid % SHARED_X;
-                        int gy = tileStartY + local_y - HALO;
-                        int gx = tileStartX + local_x - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sTile[local_y][local_x][0] = img1.load(gidx);
-                            sTile[local_y][local_x][1] = pixel_value(img2, gidx);
-                        } else {
-                            sTile[local_y][local_x][0] = 0.0f;
-                            sTile[local_y][local_x][1] = 0.0f;
-                        }
-                    }
-                }
-            }
-            block.sync();
-
+            load_tile(sTile, at.plane(c, CH), H, W, img1, img2);
+            __syncthreads();
+            // Full-support tiles retain the cheaper symmetric convolution.
             if (full_support)
-                masked_horizontal_moments<false>(sTile, mask_tile, xconv);
+                moment_rows<false>(sTile, mask_tile, xconv);
             else
-                masked_horizontal_moments<true>(sTile, mask_tile, xconv);
-            block.sync();
+                moment_rows<true>(sTile, mask_tile, xconv);
+            __syncthreads();
 
-            // 3) Vertical convolution + SSIM
-            {
-                int ly = threadIdx.y + HALO;
-                int lx = threadIdx.x;
-
-                float out0 = 0.f, out1 = 0.f, out2 = 0.f, out3 = 0.f, out4 = 0.f;
-
+            float m[5];
+            gauss_column(xconv, m);
+            if (at.inside()) {
 #pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float* top = xconv[ly - d][lx];
-                    float* bot = xconv[ly + d][lx];
+                for (int k = 0; k < 5; ++k)
+                    m[k] *= inv_window;
+                const SsimTerms t(m, C1, C2);
+                ssim_sum += t.value();
+                if (need_cs)
+                    cs_sum += t.contrast_structure(C2 * CS_MAP_C2_SCALE);
 
-                    out0 += (top[0] + bot[0]) * w;
-                    out1 += (top[1] + bot[1]) * w;
-                    out2 += (top[2] + bot[2]) * w;
-                    out3 += (top[3] + bot[3]) * w;
-                    out4 += (top[4] + bot[4]) * w;
-                }
-                {
-                    float wC = cGauss[HALO];
-                    float* ctr = xconv[ly][lx];
-                    out0 += ctr[0] * wC;
-                    out1 += ctr[1] * wC;
-                    out2 += ctr[2] * wC;
-                    out3 += ctr[3] * wC;
-                    out4 += ctr[4] * wC;
-                }
-
-                if (pix_x < W && pix_y < H) {
-                    float mu1 = out0 * inv_window;
-                    float mu2 = out2 * inv_window;
-                    float mu1_sq = mu1 * mu1;
-                    float mu2_sq = mu2 * mu2;
-
-                    float sigma1_sq = out1 * inv_window - mu1_sq;
-                    float sigma2_sq = out3 * inv_window - mu2_sq;
-                    float sigma12 = out4 * inv_window - mu1 * mu2;
-
-                    float A = mu1_sq + mu2_sq + C1;
-                    float B = sigma1_sq + sigma2_sq + C2;
-                    float C_ = 2.f * mu1 * mu2 + C1;
-                    float D_ = 2.f * sigma12 + C2;
-
-                    float ssim_val = (C_ * D_) / (A * B);
-
-                    int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-
-                    ssim_sum += ssim_val;
-                    if (need_cs) {
-                        const float c2_cs = C2 * 0.25f;
-                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma1_sq + sigma2_sq + c2_cs);
-                    }
-
-                    if (dm_dmu1) {
-                        float d_m_dmu1 = ((mu2 * 2.f * D_) / (A * B) - (mu2 * 2.f * C_) / (A * B) - (mu1 * 2.f * C_ * D_) / (A * A * B) + (mu1 * 2.f * C_ * D_) / (A * B * B));
-                        float d_m_dsigma1_sq = (-C_ * D_) / (A * B * B);
-                        float d_m_dsigma12 = (2.f * C_) / (A * B);
-
-                        dm_dmu1[global_idx] = static_cast<__half>(d_m_dmu1 * derivative_weight);
-                        dm_dsigma1_sq[global_idx] = static_cast<__half>(d_m_dsigma1_sq * derivative_weight);
-                        dm_dsigma12[global_idx] = static_cast<__half>(d_m_dsigma12 * derivative_weight);
-                    }
+                if (dm_dmu1) {
+                    const int global_idx = at.in_channel(c, CH);
+                    dm_dmu1[global_idx] = static_cast<__half>(t.d_mu1() * derivative_weight);
+                    dm_dsigma1_sq[global_idx] = static_cast<__half>(t.d_sigma1_sq() * derivative_weight);
+                    dm_dsigma12[global_idx] = static_cast<__half>(t.d_sigma12() * derivative_weight);
                 }
             }
-            block.sync();
+            __syncthreads();
         }
 
-        if (pix_x < W && pix_y < H) {
+        if (at.inside()) {
             const float inv_c = 1.0f / static_cast<float>(CH);
-            const float ssim_avg = center_weight > 0.0f ? ssim_sum * inv_c : 1.0f;
-            const float cs_avg = center_weight > 0.0f ? cs_sum * inv_c : 1.0f;
-            if (ssim_map) {
-                ssim_map[bIdx * num_pix + pix_id] = ssim_avg;
-            }
-            if (cs_map) {
-                cs_map[bIdx * num_pix + pix_id] = cs_avg;
-            }
-            if (error_map_out) {
-                const float src = error_map_cs ? cs_avg : ssim_avg;
-                const float err = fmaxf(1.0f - src, 0.0f);
-                error_map_out[bIdx * num_pix + pix_id] = error_map_square ? err * err : err;
-            }
+            maps.write(at.in_map(), center_weight > 0.0f ? ssim_sum * inv_c : 1.0f,
+                       center_weight > 0.0f ? cs_sum * inv_c : 1.0f);
         }
     }
 
-    // Full-support tiles in masked decoupled forward also retain symmetric unweighted convolution.
-    template <bool Weighted>
-    __device__ __forceinline__ void masked_decoupled_horizontal_moments(
-        const float (&sTile)[SHARED_Y][SHARED_X][3],
-        const float (&mask_tile)[SHARED_Y][SHARED_X],
-        float (&xconv)[CONV_Y][CONV_X][6]) {
-        const int ly = threadIdx.y;
-        const int lx = threadIdx.x + HALO;
-        const auto run_row = [&](const int row) {
-            float sum_corrected = 0.f;
-            float sum_raw = 0.f;
-            float sum_raw_sq = 0.f;
-            float sum_gt = 0.f;
-            float sum_gt_sq = 0.f;
-            float sum_raw_gt = 0.f;
-
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d) {
-                const float w = cGauss[HALO - d];
-                const float corrected_left = sTile[row][lx - d][0];
-                const float corrected_right = sTile[row][lx + d][0];
-                const float raw_left = sTile[row][lx - d][1];
-                const float raw_right = sTile[row][lx + d][1];
-                const float gt_left = sTile[row][lx - d][2];
-                const float gt_right = sTile[row][lx + d][2];
-                if constexpr (Weighted) {
-                    const float ml = mask_tile[row][lx - d] * w;
-                    const float mr = mask_tile[row][lx + d] * w;
-                    sum_corrected += corrected_left * ml + corrected_right * mr;
-                    sum_raw += raw_left * ml + raw_right * mr;
-                    sum_raw_sq += (raw_left * raw_left) * ml + (raw_right * raw_right) * mr;
-                    sum_gt += gt_left * ml + gt_right * mr;
-                    sum_gt_sq += (gt_left * gt_left) * ml + (gt_right * gt_right) * mr;
-                    sum_raw_gt += (raw_left * gt_left) * ml + (raw_right * gt_right) * mr;
-                } else {
-                    sum_corrected += (corrected_left + corrected_right) * w;
-                    sum_raw += (raw_left + raw_right) * w;
-                    sum_raw_sq += (raw_left * raw_left + raw_right * raw_right) * w;
-                    sum_gt += (gt_left + gt_right) * w;
-                    sum_gt_sq += (gt_left * gt_left + gt_right * gt_right) * w;
-                    sum_raw_gt += (raw_left * gt_left + raw_right * gt_right) * w;
-                }
-            }
-            {
-                const float corrected_center = sTile[row][lx][0];
-                const float raw_center = sTile[row][lx][1];
-                const float gt_center = sTile[row][lx][2];
-                float wc = cGauss[HALO];
-                if constexpr (Weighted)
-                    wc *= mask_tile[row][lx];
-                sum_corrected += corrected_center * wc;
-                sum_raw += raw_center * wc;
-                sum_raw_sq += (raw_center * raw_center) * wc;
-                sum_gt += gt_center * wc;
-                sum_gt_sq += (gt_center * gt_center) * wc;
-                sum_raw_gt += (raw_center * gt_center) * wc;
-            }
-            xconv[row][threadIdx.x][0] = sum_corrected;
-            xconv[row][threadIdx.x][1] = sum_raw;
-            xconv[row][threadIdx.x][2] = sum_raw_sq;
-            xconv[row][threadIdx.x][3] = sum_gt;
-            xconv[row][threadIdx.x][4] = sum_gt_sq;
-            xconv[row][threadIdx.x][5] = sum_raw_gt;
-        };
-        run_row(ly);
-        const int ly2 = ly + BLOCK_Y;
-        if (ly2 < CONV_Y)
-            run_row(ly2);
-    }
-
+    // Decoupled forward: luminance from the corrected image, contrast and structure from the raw one. MaskT = void is
+    // the unmasked loss.
     template <typename TargetT, typename MaskT>
-    __global__ void maskedDecoupledFusedL1SSIMForwardCUDA(
-        int H,
-        int W,
-        int CH,
-        float C1,
-        float C2,
-        float ssim_weight,
-        FloatImageView corrected_img,
-        FloatImageView raw_img,
-        const TargetT* __restrict__ gt_img,
-        const MaskT* __restrict__ mask,
-        __half* __restrict__ app_dm_dmu1,
-        __half* __restrict__ raw_dm_dmu1,
-        __half* __restrict__ raw_dm_dsigma1_sq,
-        __half* __restrict__ raw_dm_dsigma12,
-        float* __restrict__ ssim_map,
-        float* __restrict__ cs_map,
-        float* __restrict__ error_map_out = nullptr,
-        bool error_map_square = false,
-        bool error_map_cs = false) {
-
-        auto block = cg::this_thread_block();
-        const int bIdx = block.group_index().z;
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-
-        __shared__ float sTile[SHARED_Y][SHARED_X][3];
-        // [0]=corrected, [1]=raw, [2]=raw^2, [3]=gt, [4]=gt^2, [5]=raw*gt
-        // 8-byte aligned row stride (96 floats) preserves 0-conflict LDS.64/STS.64.
-        __shared__ float xconv[CONV_Y][CONV_X][6];
-
-        __shared__ float mask_tile[SHARED_Y][SHARED_X];
-        bool full_support;
-        const float inv_window = load_mask_window(mask, H, W, mask_tile, xconv, full_support);
-        const float center_weight = mask_tile[threadIdx.y + HALO][threadIdx.x + HALO];
-        const float derivative_weight = center_weight * inv_window;
-        // Ignored centers contribute no loss or partials, even near a kept tile.
-        if (!__syncthreads_or(pix_x < W && pix_y < H && center_weight != 0.0f)) {
-            if (pix_x < W && pix_y < H) {
-                for (int c = 0; c < CH; ++c) {
-                    const int index = bIdx * CH * num_pix + c * num_pix + pix_id;
-                    if (app_dm_dmu1)
-                        app_dm_dmu1[index] = __float2half(0.0f);
-                    if (raw_dm_dmu1)
-                        raw_dm_dmu1[index] = __float2half(0.0f);
-                    if (raw_dm_dsigma1_sq)
-                        raw_dm_dsigma1_sq[index] = __float2half(0.0f);
-                    if (raw_dm_dsigma12)
-                        raw_dm_dsigma12[index] = __float2half(0.0f);
-                }
-                if (ssim_map)
-                    ssim_map[bIdx * num_pix + pix_id] = 1.0f;
-                if (cs_map)
-                    cs_map[bIdx * num_pix + pix_id] = 1.0f;
-                if (error_map_out)
-                    error_map_out[bIdx * num_pix + pix_id] = 0.0f;
-            }
-            return;
-        }
-
-        const bool need_cs = cs_map != nullptr || (error_map_out != nullptr && error_map_cs);
-        float ssim_sum = 0.0f;
-        float cs_sum = 0.0f;
-        for (int c = 0; c < CH; ++c) {
-            {
-                const int tileSize = SHARED_Y * SHARED_X;
-                const int threads = BLOCK_X * BLOCK_Y;
-                const int steps = (tileSize + threads - 1) / threads;
-                const int tileStartY = block.group_index().y * BLOCK_Y;
-                const int tileStartX = block.group_index().x * BLOCK_X;
-                const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
-
-                for (int s = 0; s < steps; ++s) {
-                    int tid = s * threads + block.thread_rank();
-                    if (tid < tileSize) {
-                        int local_y = tid / SHARED_X;
-                        int local_x = tid % SHARED_X;
-                        int gy = tileStartY + local_y - HALO;
-                        int gx = tileStartX + local_x - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sTile[local_y][local_x][0] = corrected_img.load(gidx);
-                            sTile[local_y][local_x][1] = raw_img.load(gidx);
-                            sTile[local_y][local_x][2] = pixel_value(gt_img, gidx);
-                        } else {
-                            sTile[local_y][local_x][0] = 0.0f;
-                            sTile[local_y][local_x][1] = 0.0f;
-                            sTile[local_y][local_x][2] = 0.0f;
-                        }
-                    }
-                }
-            }
-            block.sync();
-
-            if (full_support)
-                masked_decoupled_horizontal_moments<false>(sTile, mask_tile, xconv);
-            else
-                masked_decoupled_horizontal_moments<true>(sTile, mask_tile, xconv);
-            block.sync();
-
-            {
-                const int ly = threadIdx.y + HALO;
-                const int lx = threadIdx.x;
-
-                float corrected_conv = 0.f;
-                float raw_conv = 0.f;
-                float raw_sq_conv = 0.f;
-                float gt_conv = 0.f;
-                float gt_sq_conv = 0.f;
-                float raw_gt_conv = 0.f;
-
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    const float w = cGauss[HALO - d];
-                    const float* top = xconv[ly - d][lx];
-                    const float* bot = xconv[ly + d][lx];
-
-                    corrected_conv += (top[0] + bot[0]) * w;
-                    raw_conv += (top[1] + bot[1]) * w;
-                    raw_sq_conv += (top[2] + bot[2]) * w;
-                    gt_conv += (top[3] + bot[3]) * w;
-                    gt_sq_conv += (top[4] + bot[4]) * w;
-                    raw_gt_conv += (top[5] + bot[5]) * w;
-                }
-
-                {
-                    const float wc = cGauss[HALO];
-                    const float* ctr = xconv[ly][lx];
-                    corrected_conv += ctr[0] * wc;
-                    raw_conv += ctr[1] * wc;
-                    raw_sq_conv += ctr[2] * wc;
-                    gt_conv += ctr[3] * wc;
-                    gt_sq_conv += ctr[4] * wc;
-                    raw_gt_conv += ctr[5] * wc;
-                }
-
-                if (pix_x < W && pix_y < H) {
-                    const float mu_corrected = corrected_conv * inv_window;
-                    const float mu_raw = raw_conv * inv_window;
-                    const float mu_gt = gt_conv * inv_window;
-
-                    const float mu_corrected_sq = mu_corrected * mu_corrected;
-                    const float mu_raw_sq = mu_raw * mu_raw;
-                    const float mu_gt_sq = mu_gt * mu_gt;
-
-                    const float sigma_raw_sq = raw_sq_conv * inv_window - mu_raw_sq;
-                    const float sigma_gt_sq = gt_sq_conv * inv_window - mu_gt_sq;
-                    const float sigma12 = raw_gt_conv * inv_window - mu_raw * mu_gt;
-
-                    const float A_app = mu_corrected_sq + mu_gt_sq + C1;
-                    const float C_app = 2.f * mu_corrected * mu_gt + C1;
-                    const float luminance = C_app / A_app;
-
-                    const float B_raw = sigma_raw_sq + sigma_gt_sq + C2;
-                    const float D_raw = 2.f * sigma12 + C2;
-                    const float contrast_structure = D_raw / B_raw;
-
-                    const int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                    const float ssim_val = luminance * contrast_structure;
-                    ssim_sum += ssim_val;
-                    if (need_cs) {
-                        const float c2_cs = C2 * 0.25f;
-                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma_raw_sq + sigma_gt_sq + c2_cs);
-                    }
-
-                    if (app_dm_dmu1) {
-                        const float dl_dmu1 =
-                            2.f * (mu_gt * A_app - mu_corrected * C_app) / (A_app * A_app);
-                        app_dm_dmu1[global_idx] = static_cast<__half>(contrast_structure * dl_dmu1 * derivative_weight);
-
-                        const float ds1sq = ssim_weight * (-(luminance * D_raw) / (B_raw * B_raw));
-                        const float ds12 = ssim_weight * ((2.f * luminance) / B_raw);
-                        raw_dm_dsigma1_sq[global_idx] = static_cast<__half>(ds1sq * derivative_weight);
-                        raw_dm_dsigma12[global_idx] = static_cast<__half>(ds12 * derivative_weight);
-                        // center / mass < 16 can overflow the raw mean partial
-                        // in half even for raw RGB = 3. Remove that amplification
-                        // with an exact power of two; backward restores it in float.
-                        raw_dm_dmu1[global_idx] =
-                            static_cast<__half>((ds1sq * (-2.f * mu_raw) + ds12 * (-mu_gt)) * (derivative_weight * (1.0f / 16.0f)));
-                    }
-                }
-            }
-            block.sync();
-        }
-
-        if (pix_x < W && pix_y < H) {
-            const float inv_c = 1.0f / static_cast<float>(CH);
-            const float ssim_avg = center_weight > 0.0f ? ssim_sum * inv_c : 1.0f;
-            const float cs_avg = center_weight > 0.0f ? cs_sum * inv_c : 1.0f;
-            if (ssim_map) {
-                ssim_map[bIdx * num_pix + pix_id] = ssim_avg;
-            }
-            if (cs_map) {
-                cs_map[bIdx * num_pix + pix_id] = cs_avg;
-            }
-            if (error_map_out) {
-                const float src = error_map_cs ? cs_avg : ssim_avg;
-                const float err = fmaxf(1.0f - src, 0.0f);
-                error_map_out[bIdx * num_pix + pix_id] = error_map_square ? err * err : err;
-            }
-        }
-    }
-
-    // Masked Fused L1+SSIM Backward Kernel.
-    // HasSigmaPartials=false: appearance branch skips unused sigma partials.
-    template <typename TargetT, typename MaskT, bool HasSigmaPartials = true, bool Accumulate = false, bool ScaledMeanPartial = false>
-    __global__ void maskedFusedL1SSIMBackwardCUDA(
-        float ssim_weight,
-        float inv_mask_sum, // 1.0 / mask_sum for normalization (ignored when mask_sum_dev != nullptr)
-        int H,
-        int W,
-        int CH,
-        float C1,
-        float C2,
-        FloatImageView img1,
-        const TargetT* __restrict__ img2,
-        const MaskT* __restrict__ mask,
-        float* __restrict__ dL_dimg1,
-        const __half* __restrict__ dm_dmu1,
-        const __half* __restrict__ dm_dsigma1_sq,
-        const __half* __restrict__ dm_dsigma12,
-        const float* __restrict__ mask_sum_dev = nullptr) {
-
-        auto block = cg::this_thread_block();
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-        const int bIdx = block.group_index().z;
-
-        const float l1_weight = 1.0f - ssim_weight;
-        const float effective_inv_mask_sum = mask_sum_dev ? (1.0f / mask_sum_dev[0]) : inv_mask_sum;
-
-        // Get mask value
-        float mask_val = 0.0f;
-        if (pix_x < W && pix_y < H) {
-            mask_val = mask_value(mask, pix_y * W + pix_x);
-        }
-
-        // No sample gradient can cross into an ignored output tile.
-        if (!__syncthreads_or(mask_val != 0.0f)) {
-            if constexpr (!Accumulate) {
-                if (pix_x < W && pix_y < H)
-                    for (int c = 0; c < CH; ++c)
-                        dL_dimg1[bIdx * CH * num_pix + c * num_pix + pix_id] = 0.0f;
-            }
-            return;
-        }
-
-        constexpr int Planes = HasSigmaPartials ? 3 : 1;
-        __shared__ float sData[SHARED_Y][SHARED_X][Planes];
-        __shared__ float sScratch[CONV_Y][CONV_X][Planes];
-        const float base_scale = -ssim_weight * effective_inv_mask_sum;
-        const float mu_scale = ScaledMeanPartial ? (base_scale * 16.0f) : base_scale;
-
-        for (int c = 0; c < CH; ++c) {
-            const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
-            float p1 = 0.f, p2 = 0.f;
-            if (pix_x < W && pix_y < H) {
-                const size_t gidx = plane + static_cast<size_t>(pix_y) * W + pix_x;
-                p1 = img1.load(gidx);
-                p2 = pixel_value(img2, gidx);
-            }
-
-            // 1) Load SSIM derivatives (weighted by mask and inv_mask_sum)
-            {
-                const int start_y = block.group_index().y * BLOCK_Y;
-                const int start_x = block.group_index().x * BLOCK_X;
-
-                int tid = threadIdx.y * blockDim.x + threadIdx.x;
-                int warp_id = tid / 32;
-                int lane_id = tid % 32;
-                int totalThreads = BLOCK_X * BLOCK_Y;
-                int num_warps = (totalThreads + 31) / 32;
-
-                for (int row = warp_id; row < SHARED_Y; row += num_warps) {
-                    int gy = start_y + row - HALO;
-                    for (int col = lane_id; col < SHARED_X; col += 32) {
-                        int gx = start_x + col - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sData[row][col][0] = __half2float(dm_dmu1[gidx]) * mu_scale;
-                            if constexpr (HasSigmaPartials) {
-                                sData[row][col][1] = __half2float(dm_dsigma1_sq[gidx]) * base_scale;
-                                sData[row][col][2] = __half2float(dm_dsigma12[gidx]) * base_scale;
-                            }
-                        } else {
-                            sData[row][col][0] = 0.0f;
-                            if constexpr (HasSigmaPartials) {
-                                sData[row][col][1] = 0.0f;
-                                sData[row][col][2] = 0.0f;
-                            }
-                        }
-                    }
-                }
-            }
-            block.sync();
-
-            // 2) Horizontal pass
-            {
-                int ly = threadIdx.y;
-                int lx = threadIdx.x + HALO;
-
-                for (int pass = 0; pass < 2; ++pass) {
-                    int yy = ly + pass * BLOCK_Y;
-                    if (yy < CONV_Y) {
-                        float accum[Planes] = {};
-#pragma unroll
-                        for (int d = 1; d <= HALO; ++d)
-#pragma unroll
-                            for (int k = 0; k < Planes; ++k)
-                                accum[k] += (sData[yy][lx - d][k] + sData[yy][lx + d][k]) * cGauss[HALO - d];
-#pragma unroll
-                        for (int k = 0; k < Planes; ++k)
-                            sScratch[yy][threadIdx.x][k] = accum[k] + sData[yy][lx][k] * cGauss[HALO];
-                    }
-                }
-            }
-            block.sync();
-
-            // 3) Vertical pass + L1 gradient
-            if (pix_x < W && pix_y < H) {
-                int ly = threadIdx.y + HALO;
-                int lx = threadIdx.x;
-
-                float sum[Planes] = {};
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d)
-#pragma unroll
-                    for (int k = 0; k < Planes; ++k)
-                        sum[k] += (sScratch[ly - d][lx][k] + sScratch[ly + d][lx][k]) * cGauss[HALO - d];
-#pragma unroll
-                for (int k = 0; k < Planes; ++k)
-                    sum[k] += sScratch[ly][lx][k] * cGauss[HALO];
-
-                float ssim_sum = sum[0];
-                if constexpr (HasSigmaPartials)
-                    ssim_sum = sum[0] + (2.f * p1) * sum[1] + p2 * sum[2];
-                const float grad_ssim = mask_val * ssim_sum;
-
-                // L1 gradient with mask
-                float sign_grad = (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
-                float grad_l1 = l1_weight * sign_grad * mask_val * effective_inv_mask_sum;
-
-                int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                if constexpr (Accumulate)
-                    dL_dimg1[out_idx] += grad_ssim + grad_l1;
-                else
-                    dL_dimg1[out_idx] = grad_ssim + grad_l1;
-            }
-            block.sync();
-        }
-    }
-
-    template <typename TargetT>
     __global__ void decoupledFusedL1SSIMForwardCUDA(
         int H,
         int W,
@@ -1888,236 +1029,211 @@ namespace {
         FloatImageView corrected_img,
         FloatImageView raw_img,
         const TargetT* __restrict__ gt_img,
+        const MaskT* __restrict__ mask,
         __half* __restrict__ app_dm_dmu1,
         __half* __restrict__ raw_dm_dmu1,
         __half* __restrict__ raw_dm_dsigma1_sq,
         __half* __restrict__ raw_dm_dsigma12,
         float* __restrict__ ssim_map,
         float* __restrict__ cs_map,
-        float* __restrict__ error_map_out = nullptr,
-        bool error_map_square = false,
-        bool error_map_cs = false) {
-
-        auto block = cg::this_thread_block();
-        const int bIdx = block.group_index().z;
-        const int pix_y = block.group_index().y * BLOCK_Y + block.thread_index().y;
-        const int pix_x = block.group_index().x * BLOCK_X + block.thread_index().x;
-        const int pix_id = pix_y * W + pix_x;
-        const int num_pix = H * W;
-
+        float* __restrict__ error_map,
+        bool error_map_square,
+        bool error_map_cs) {
+        const SsimMaps maps{ssim_map, cs_map, error_map, error_map_square, error_map_cs};
+        constexpr bool Masked = !std::is_void_v<MaskT>;
+        const TilePixel at(H, W);
         __shared__ float sTile[SHARED_Y][SHARED_X][3];
         // [0]=corrected, [1]=raw, [2]=raw^2, [3]=gt, [4]=gt^2, [5]=raw*gt
+        // 8-byte aligned row stride (96 floats) preserves 0-conflict LDS.64/STS.64.
         __shared__ float xconv[CONV_Y][CONV_X][6];
+        __shared__ float mask_tile[Masked ? SHARED_Y : 1][SHARED_X];
 
-        const bool need_cs = cs_map != nullptr || (error_map_out != nullptr && error_map_cs);
+        bool full_support = true;
+        float inv_window = 1.0f, center_weight = 1.0f, derivative_weight = 1.0f;
+        if constexpr (Masked) {
+            inv_window = load_mask_window(mask, H, W, mask_tile, xconv, full_support);
+            center_weight = mask_tile[threadIdx.y + HALO][threadIdx.x + HALO];
+            derivative_weight = center_weight * inv_window;
+            // Ignored centers contribute no loss or partials, even near a kept tile.
+            if (!__syncthreads_or(at.inside() && center_weight != 0.0f)) {
+                if (at.inside()) {
+                    for (int c = 0; c < CH; ++c) {
+                        const int global_idx = at.in_channel(c, CH);
+                        clear_partial(app_dm_dmu1, global_idx);
+                        clear_partial(raw_dm_dmu1, global_idx);
+                        clear_partial(raw_dm_dsigma1_sq, global_idx);
+                        clear_partial(raw_dm_dsigma12, global_idx);
+                    }
+                    maps.write(at.in_map(), 1.0f, 1.0f);
+                }
+                return;
+            }
+        }
+
+        const bool need_cs = maps.needs_cs();
         float ssim_sum = 0.0f;
         float cs_sum = 0.0f;
         for (int c = 0; c < CH; ++c) {
-            {
-                const int tileSize = SHARED_Y * SHARED_X;
-                const int threads = BLOCK_X * BLOCK_Y;
-                const int steps = (tileSize + threads - 1) / threads;
-                const int tileStartY = block.group_index().y * BLOCK_Y;
-                const int tileStartX = block.group_index().x * BLOCK_X;
-                const size_t plane = (static_cast<size_t>(bIdx) * CH + c) * num_pix;
+            load_tile(sTile, at.plane(c, CH), H, W, corrected_img, raw_img, gt_img);
+            __syncthreads();
+            if (full_support)
+                moment_rows<false>(sTile, mask_tile, xconv);
+            else if constexpr (Masked)
+                moment_rows<true>(sTile, mask_tile, xconv);
+            __syncthreads();
 
-                for (int s = 0; s < steps; ++s) {
-                    int tid = s * threads + block.thread_rank();
-                    if (tid < tileSize) {
-                        int local_y = tid / SHARED_X;
-                        int local_x = tid % SHARED_X;
-                        int gy = tileStartY + local_y - HALO;
-                        int gx = tileStartX + local_x - HALO;
-
-                        if (gx >= 0 && gx < W && gy >= 0 && gy < H) {
-                            const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
-                            sTile[local_y][local_x][0] = corrected_img.load(gidx);
-                            sTile[local_y][local_x][1] = raw_img.load(gidx);
-                            sTile[local_y][local_x][2] = pixel_value(gt_img, gidx);
-                        } else {
-                            sTile[local_y][local_x][0] = 0.0f;
-                            sTile[local_y][local_x][1] = 0.0f;
-                            sTile[local_y][local_x][2] = 0.0f;
-                        }
-                    }
-                }
-            }
-            block.sync();
-
-            {
-                const int ly = threadIdx.y;
-                const int lx = threadIdx.x + HALO;
-                const auto run_row = [&](const int row) {
-                    float sum_corrected = 0.f;
-                    float sum_raw = 0.f;
-                    float sum_raw_sq = 0.f;
-                    float sum_gt = 0.f;
-                    float sum_gt_sq = 0.f;
-                    float sum_raw_gt = 0.f;
-
+            float m[6];
+            gauss_column(xconv, m);
+            if (at.inside()) {
+                if constexpr (Masked) {
 #pragma unroll
-                    for (int d = 1; d <= HALO; ++d) {
-                        const float w = cGauss[HALO - d];
-                        const float corrected_left = sTile[row][lx - d][0];
-                        const float corrected_right = sTile[row][lx + d][0];
-                        const float raw_left = sTile[row][lx - d][1];
-                        const float raw_right = sTile[row][lx + d][1];
-                        const float gt_left = sTile[row][lx - d][2];
-                        const float gt_right = sTile[row][lx + d][2];
+                    for (int k = 0; k < 6; ++k)
+                        m[k] *= inv_window;
+                }
+                const float mu_corrected = m[0];
+                const float mu_raw = m[1];
+                const float mu_gt = m[3];
+                const float mu_corrected_sq = mu_corrected * mu_corrected;
+                const float mu_raw_sq = mu_raw * mu_raw;
+                const float mu_gt_sq = mu_gt * mu_gt;
 
-                        sum_corrected += (corrected_left + corrected_right) * w;
-                        sum_raw += (raw_left + raw_right) * w;
-                        sum_raw_sq += ((raw_left * raw_left) + (raw_right * raw_right)) * w;
-                        sum_gt += (gt_left + gt_right) * w;
-                        sum_gt_sq += ((gt_left * gt_left) + (gt_right * gt_right)) * w;
-                        sum_raw_gt += ((raw_left * gt_left) + (raw_right * gt_right)) * w;
-                    }
+                const float sigma_raw_sq = m[2] - mu_raw_sq;
+                const float sigma_gt_sq = m[4] - mu_gt_sq;
+                const float sigma12 = m[5] - mu_raw * mu_gt;
 
-                    {
-                        const float corrected_center = sTile[row][lx][0];
-                        const float raw_center = sTile[row][lx][1];
-                        const float gt_center = sTile[row][lx][2];
-                        const float wc = cGauss[HALO];
+                const float A_app = mu_corrected_sq + mu_gt_sq + C1;
+                const float C_app = 2.f * mu_corrected * mu_gt + C1;
+                const float luminance = C_app / A_app;
 
-                        sum_corrected += corrected_center * wc;
-                        sum_raw += raw_center * wc;
-                        sum_raw_sq += (raw_center * raw_center) * wc;
-                        sum_gt += gt_center * wc;
-                        sum_gt_sq += (gt_center * gt_center) * wc;
-                        sum_raw_gt += (raw_center * gt_center) * wc;
-                    }
+                const float B_raw = sigma_raw_sq + sigma_gt_sq + C2;
+                const float D_raw = 2.f * sigma12 + C2;
+                const float contrast_structure = D_raw / B_raw;
 
-                    xconv[row][threadIdx.x][0] = sum_corrected;
-                    xconv[row][threadIdx.x][1] = sum_raw;
-                    xconv[row][threadIdx.x][2] = sum_raw_sq;
-                    xconv[row][threadIdx.x][3] = sum_gt;
-                    xconv[row][threadIdx.x][4] = sum_gt_sq;
-                    xconv[row][threadIdx.x][5] = sum_raw_gt;
-                };
-                run_row(ly);
-                const int ly2 = ly + BLOCK_Y;
-                if (ly2 < CONV_Y)
-                    run_row(ly2);
-            }
-            block.sync();
-
-            {
-                const int ly = threadIdx.y + HALO;
-                const int lx = threadIdx.x;
-
-                float corrected_conv = 0.f;
-                float raw_conv = 0.f;
-                float raw_sq_conv = 0.f;
-                float gt_conv = 0.f;
-                float gt_sq_conv = 0.f;
-                float raw_gt_conv = 0.f;
-
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    const float w = cGauss[HALO - d];
-                    const float* top = xconv[ly - d][lx];
-                    const float* bot = xconv[ly + d][lx];
-
-                    corrected_conv += (top[0] + bot[0]) * w;
-                    raw_conv += (top[1] + bot[1]) * w;
-                    raw_sq_conv += (top[2] + bot[2]) * w;
-                    gt_conv += (top[3] + bot[3]) * w;
-                    gt_sq_conv += (top[4] + bot[4]) * w;
-                    raw_gt_conv += (top[5] + bot[5]) * w;
+                ssim_sum += luminance * contrast_structure;
+                if (need_cs) {
+                    const float c2_cs = C2 * CS_MAP_C2_SCALE;
+                    cs_sum += (2.f * sigma12 + c2_cs) / (sigma_raw_sq + sigma_gt_sq + c2_cs);
                 }
 
-                {
-                    const float wc = cGauss[HALO];
-                    const float* ctr = xconv[ly][lx];
-                    corrected_conv += ctr[0] * wc;
-                    raw_conv += ctr[1] * wc;
-                    raw_sq_conv += ctr[2] * wc;
-                    gt_conv += ctr[3] * wc;
-                    gt_sq_conv += ctr[4] * wc;
-                    raw_gt_conv += ctr[5] * wc;
-                }
-
-                if (pix_x < W && pix_y < H) {
-                    const float mu_corrected = corrected_conv;
-                    const float mu_raw = raw_conv;
-                    const float mu_gt = gt_conv;
-
-                    const float mu_corrected_sq = mu_corrected * mu_corrected;
-                    const float mu_raw_sq = mu_raw * mu_raw;
-                    const float mu_gt_sq = mu_gt * mu_gt;
-
-                    const float sigma_raw_sq = raw_sq_conv - mu_raw_sq;
-                    const float sigma_gt_sq = gt_sq_conv - mu_gt_sq;
-                    const float sigma12 = raw_gt_conv - mu_raw * mu_gt;
-
-                    const float A_app = mu_corrected_sq + mu_gt_sq + C1;
-                    const float C_app = 2.f * mu_corrected * mu_gt + C1;
-                    const float luminance = C_app / A_app;
-
-                    const float B_raw = sigma_raw_sq + sigma_gt_sq + C2;
-                    const float D_raw = 2.f * sigma12 + C2;
-                    const float contrast_structure = D_raw / B_raw;
-
-                    const int global_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
-                    const float ssim_val = luminance * contrast_structure;
-                    ssim_sum += ssim_val;
-                    if (need_cs) {
-                        const float c2_cs = C2 * 0.25f;
-                        cs_sum += (2.f * sigma12 + c2_cs) / (sigma_raw_sq + sigma_gt_sq + c2_cs);
-                    }
-
-                    if (app_dm_dmu1) {
-                        const float dl_dmu1 =
-                            2.f * (mu_gt * A_app - mu_corrected * C_app) / (A_app * A_app);
+                if (app_dm_dmu1) {
+                    const int global_idx = at.in_channel(c, CH);
+                    const float dl_dmu1 = 2.f * (mu_gt * A_app - mu_corrected * C_app) / (A_app * A_app);
+                    const float ds1sq = ssim_weight * (-(luminance * D_raw) / (B_raw * B_raw));
+                    const float ds12 = ssim_weight * ((2.f * luminance) / B_raw);
+                    const float raw_dmu1 = ds1sq * (-2.f * mu_raw) + ds12 * (-mu_gt);
+                    if constexpr (Masked) {
+                        app_dm_dmu1[global_idx] = static_cast<__half>(contrast_structure * dl_dmu1 * derivative_weight);
+                        raw_dm_dsigma1_sq[global_idx] = static_cast<__half>(ds1sq * derivative_weight);
+                        raw_dm_dsigma12[global_idx] = static_cast<__half>(ds12 * derivative_weight);
+                        // center / mass < 16 can overflow the raw mean partial in half even for raw RGB = 3. Remove
+                        // that amplification with an exact power of two; backward restores it in float.
+                        raw_dm_dmu1[global_idx] =
+                            static_cast<__half>(raw_dmu1 * (derivative_weight * (1.0f / RAW_MEAN_PARTIAL_SCALE)));
+                    } else {
                         app_dm_dmu1[global_idx] = static_cast<__half>(contrast_structure * dl_dmu1);
-
-                        const float ds1sq = ssim_weight * (-(luminance * D_raw) / (B_raw * B_raw));
-                        const float ds12 = ssim_weight * ((2.f * luminance) / B_raw);
                         raw_dm_dsigma1_sq[global_idx] = static_cast<__half>(ds1sq);
                         raw_dm_dsigma12[global_idx] = static_cast<__half>(ds12);
-                        raw_dm_dmu1[global_idx] =
-                            static_cast<__half>(ds1sq * (-2.f * mu_raw) + ds12 * (-mu_gt));
+                        raw_dm_dmu1[global_idx] = static_cast<__half>(raw_dmu1);
                     }
                 }
             }
-            block.sync();
+            __syncthreads();
         }
 
-        if (pix_x < W && pix_y < H) {
+        if (at.inside()) {
             const float inv_c = 1.0f / static_cast<float>(CH);
-            const float ssim_avg = ssim_sum * inv_c;
-            const float cs_avg = cs_sum * inv_c;
-            if (ssim_map) {
-                ssim_map[bIdx * num_pix + pix_id] = ssim_avg;
-            }
-            if (cs_map) {
-                cs_map[bIdx * num_pix + pix_id] = cs_avg;
-            }
-            if (error_map_out) {
-                const float src = error_map_cs ? cs_avg : ssim_avg;
-                const float err = fmaxf(1.0f - src, 0.0f);
-                error_map_out[bIdx * num_pix + pix_id] = error_map_square ? err * err : err;
-            }
+            maps.write(at.in_map(), center_weight > 0.0f ? ssim_sum * inv_c : 1.0f,
+                       center_weight > 0.0f ? cs_sum * inv_c : 1.0f);
         }
     }
 
-    // Evaluation needs only the map: normalized masked moments, without backward
-    // partials or contrast buffers. Keep the unmasked kernels independent.
+    // Masked L1 + SSIM backward. HasSigmaPartials=false: only the mean partial exists (corrected image of the
+    // decoupled loss). ScaledMeanPartial: undoes RAW_MEAN_PARTIAL_SCALE.
+    template <typename TargetT, typename MaskT, bool HasSigmaPartials = true, bool Accumulate = false, bool ScaledMeanPartial = false>
+    __global__ void maskedFusedL1SSIMBackwardCUDA(
+        float ssim_weight,
+        float inv_mask_sum, // 1.0 / mask_sum for normalization (ignored when mask_sum_dev != nullptr)
+        int H,
+        int W,
+        int CH,
+        FloatImageView img1,
+        const TargetT* __restrict__ img2,
+        const MaskT* __restrict__ mask,
+        float* __restrict__ dL_dimg1,
+        const __half* __restrict__ dm_dmu1,
+        const __half* __restrict__ dm_dsigma1_sq,
+        const __half* __restrict__ dm_dsigma12,
+        const float* __restrict__ mask_sum_dev = nullptr) {
+        const TilePixel at(H, W);
+        const float l1_weight = 1.0f - ssim_weight;
+        const float effective_inv_mask_sum = mask_sum_dev ? (1.0f / mask_sum_dev[0]) : inv_mask_sum;
+        const float mask_val = at.inside() ? mask_value(mask, at.id) : 0.0f;
+
+        // No sample gradient can cross into an ignored output tile.
+        if (!__syncthreads_or(mask_val != 0.0f)) {
+            if constexpr (!Accumulate) {
+                if (at.inside())
+                    for (int c = 0; c < CH; ++c)
+                        dL_dimg1[at.in_channel(c, CH)] = 0.0f;
+            }
+            return;
+        }
+
+        constexpr int Planes = HasSigmaPartials ? 3 : 1;
+        __shared__ float sData[SHARED_Y][SHARED_X][Planes];
+        __shared__ float sScratch[CONV_Y][CONV_X][Planes];
+        const float base_scale = -ssim_weight * effective_inv_mask_sum;
+        const float mu_scale = ScaledMeanPartial ? (base_scale * RAW_MEAN_PARTIAL_SCALE) : base_scale;
+
+        for (int c = 0; c < CH; ++c) {
+            const size_t plane = at.plane(c, CH);
+            float p1 = 0.f, p2 = 0.f;
+            if (at.inside()) {
+                p1 = pixel_value(img1, plane + at.id);
+                p2 = pixel_value(img2, plane + at.id);
+            }
+
+            const auto scale = [&](size_t, int, int) { return PartialScale{mu_scale, base_scale}; };
+            if constexpr (HasSigmaPartials)
+                load_partials<3>(sData, {dm_dmu1, dm_dsigma1_sq, dm_dsigma12}, plane, H, W, scale);
+            else
+                load_partials<1>(sData, {dm_dmu1}, plane, H, W, scale);
+            __syncthreads();
+            partial_rows(sData, sScratch);
+            __syncthreads();
+
+            if (at.inside()) {
+                float sum[Planes];
+                gauss_column(sScratch, sum);
+                const float grad_ssim = mask_val * ssim_adjoint(sum, p1, p2);
+                const float grad_l1 = l1_weight * l1_sign(p1, p2) * mask_val * effective_inv_mask_sum;
+
+                const int out_idx = at.in_channel(c, CH);
+                if constexpr (Accumulate)
+                    dL_dimg1[out_idx] += grad_ssim + grad_l1;
+                else
+                    dL_dimg1[out_idx] = grad_ssim + grad_l1;
+            }
+            __syncthreads();
+        }
+    }
+
+    // Evaluation needs only the map: normalized masked moments, without backward partials or contrast buffers. With
+    // full support it rounds exactly like fusedssimCUDA, whose helpers it uses.
     template <typename TargetT, typename MaskT>
     __global__ void maskedSSIMMapCUDA(
         int H, int W, int CH, FloatImageView pred,
         const TargetT* __restrict__ target, const MaskT* __restrict__ mask,
         float* __restrict__ map) {
-        const auto block = cg::this_thread_block();
-        const int start_y = block.group_index().y * BLOCK_Y;
-        const int start_x = block.group_index().x * BLOCK_X;
-        const int py = start_y + threadIdx.y, px = start_x + threadIdx.x;
-        const int b = block.group_index().z;
+        const TilePixel at(H, W);
+        const int start_y = blockIdx.y * BLOCK_Y;
+        const int start_x = blockIdx.x * BLOCK_X;
+        const int tid = threadIdx.y * BLOCK_X + threadIdx.x;
         __shared__ float samples[SHARED_Y][SHARED_X][2];
         __shared__ float weights[SHARED_Y][SHARED_X];
         __shared__ float horizontal[CONV_Y][CONV_X][5];
         bool all_one = true;
-        for (int i = block.thread_rank(); i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
+        for (int i = tid; i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
             const int y = i / SHARED_X, x = i % SHARED_X;
             const int gy = start_y + y - HALO, gx = start_x + x - HALO;
             // Byte masks represent binary support, as in the training loss.
@@ -2127,102 +1243,43 @@ namespace {
             weights[y][x] = value;
             all_one = all_one && value == 1.0f;
         }
-        const bool full_support = __syncthreads_and(all_one);
-        const bool kept = px < W && py < H && weights[threadIdx.y + HALO][threadIdx.x + HALO] > 0.0f;
+        bool full_support;
+        const float inv_mass = window_mass_reciprocal(weights, horizontal, all_one, full_support);
+        const bool kept = at.inside() && weights[threadIdx.y + HALO][threadIdx.x + HALO] > 0.0f;
         if (!__syncthreads_or(kept)) {
-            if (px < W && py < H)
+            if (at.inside())
                 for (int c = 0; c < CH; ++c)
-                    map[(b * CH + c) * H * W + py * W + px] = 1.0f;
+                    map[at.in_channel(c, CH)] = 1.0f;
             return;
         }
-        float inv_mass = 1.0f;
-        if (!full_support) {
-            const int x = threadIdx.x + HALO;
-            for (int y = threadIdx.y; y < CONV_Y; y += BLOCK_Y) {
-                float mass = weights[y][x] * cGauss[HALO];
-#pragma unroll
-                for (int d = 1; d <= HALO; ++d)
-                    mass += (weights[y][x - d] + weights[y][x + d]) * cGauss[HALO - d];
-                horizontal[y][threadIdx.x][0] = mass;
-            }
-            block.sync();
-            const int y = threadIdx.y + HALO;
-            float mass = horizontal[y][threadIdx.x][0] * cGauss[HALO];
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d)
-                mass += (horizontal[y - d][threadIdx.x][0] + horizontal[y + d][threadIdx.x][0]) * cGauss[HALO - d];
-            // Tiny support is neutral, including when subnormals are retained.
-            inv_mass = mass >= 1.0e-30f ? 1.0f / mass : 0.0f;
-            block.sync();
-        }
+        constexpr float C1 = 0.01f * 0.01f, C2 = 0.03f * 0.03f;
         for (int c = 0; c < CH; ++c) {
-            for (int i = block.thread_rank(); i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
+            const size_t plane = at.plane(c, CH);
+            for (int i = tid; i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
                 const int y = i / SHARED_X, x = i % SHARED_X;
                 const int gy = start_y + y - HALO, gx = start_x + x - HALO;
-                const bool supported = weights[y][x] > 0.0f;
-                samples[y][x][0] = supported ? get_pix_value(pred, b, c, gy, gx, CH, H, W) : 0.0f;
-                samples[y][x][1] = supported ? get_pix_value(target, b, c, gy, gx, CH, H, W) : 0.0f;
+                const bool supported = weights[y][x] > 0.0f && gx >= 0 && gx < W && gy >= 0 && gy < H;
+                const size_t gidx = plane + static_cast<size_t>(gy) * W + gx;
+                samples[y][x][0] = supported ? pixel_value(pred, gidx) : 0.0f;
+                samples[y][x][1] = supported ? pixel_value(target, gidx) : 0.0f;
             }
-            block.sync();
-            const int x = threadIdx.x + HALO;
-            for (int y = threadIdx.y; y < CONV_Y; y += BLOCK_Y) {
-                float sx = 0, sxx = 0, sy = 0, syy = 0, sxy = 0;
+            __syncthreads();
+            if (full_support)
+                moment_rows<false>(samples, weights, horizontal);
+            else
+                moment_rows<true>(samples, weights, horizontal);
+            __syncthreads();
+            float m[5];
+            gauss_column(horizontal, m);
+            if (at.inside()) {
+                if (!full_support) {
 #pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    const float w = cGauss[HALO - d];
-                    const float xl = samples[y][x - d][0], xr = samples[y][x + d][0];
-                    const float yl = samples[y][x - d][1], yr = samples[y][x + d][1];
-                    if (full_support) {
-                        sx = __fmaf_rn(xl + xr, w, sx);
-                        sxx = __fmaf_rn(xl * xl + xr * xr, w, sxx);
-                        sy = __fmaf_rn(yl + yr, w, sy);
-                        syy = __fmaf_rn(yl * yl + yr * yr, w, syy);
-                        sxy = __fmaf_rn(xl * yl + xr * yr, w, sxy);
-                    } else {
-                        const float ml = weights[y][x - d] * w, mr = weights[y][x + d] * w;
-                        sx += xl * ml + xr * mr;
-                        sxx += xl * xl * ml + xr * xr * mr;
-                        sy += yl * ml + yr * mr;
-                        syy += yl * yl * ml + yr * yr * mr;
-                        sxy += xl * yl * ml + xr * yr * mr;
-                    }
+                    for (int k = 0; k < 5; ++k)
+                        m[k] *= inv_mass;
                 }
-                const float cx = samples[y][x][0], cy = samples[y][x][1];
-                const float wc = full_support ? cGauss[HALO] : cGauss[HALO] * weights[y][x];
-                horizontal[y][threadIdx.x][0] = sx + cx * wc;
-                horizontal[y][threadIdx.x][1] = sxx + cx * cx * wc;
-                horizontal[y][threadIdx.x][2] = sy + cy * wc;
-                horizontal[y][threadIdx.x][3] = syy + cy * cy * wc;
-                horizontal[y][threadIdx.x][4] = sxy + cx * cy * wc;
+                map[at.in_channel(c, CH)] = kept ? SsimTerms(m, C1, C2).value() : 1.0f;
             }
-            block.sync();
-            const int y = threadIdx.y + HALO;
-            float moments[5] = {};
-#pragma unroll
-            for (int d = 1; d <= HALO; ++d)
-#pragma unroll
-                for (int k = 0; k < 5; ++k)
-                    moments[k] += (horizontal[y - d][threadIdx.x][k] + horizontal[y + d][threadIdx.x][k]) * cGauss[HALO - d];
-#pragma unroll
-            for (int k = 0; k < 5; ++k)
-                moments[k] += horizontal[y][threadIdx.x][k] * cGauss[HALO];
-            // Preserve the unmasked kernel's FMA rounding with full support.
-            if (!full_support) {
-#pragma unroll
-                for (int k = 0; k < 5; ++k)
-                    moments[k] *= inv_mass;
-            }
-            if (px < W && py < H) {
-                const float mx = moments[0], my = moments[2];
-                const float xx = mx * mx, yy = my * my;
-                const float vx = moments[1] - xx, vy = moments[3] - yy;
-                const float xy = moments[4] - mx * my;
-                constexpr float C1 = 0.01f * 0.01f, C2 = 0.03f * 0.03f;
-                const float A = xx + yy + C1, B = vx + vy + C2;
-                const float C = __fmaf_rn(2.0f * mx, my, C1), D = 2.0f * xy + C2;
-                map[(b * CH + c) * H * W + py * W + px] = kept ? (C * D) / (A * B) : 1.0f;
-            }
-            block.sync();
+            __syncthreads();
         }
     }
 
@@ -2697,9 +1754,6 @@ namespace lfs::training::kernels {
         validate_ssim_context(ctx);
         LFS_ASSERT_MSG(std::isfinite(grad_loss), "SSIM loss gradient must be finite");
 
-        const float C1 = 0.01f * 0.01f;
-        const float C2 = 0.03f * 0.03f;
-
         // Compute gradient map size (after cropping if applicable)
         int grad_h = ctx.original_h;
         int grad_w = ctx.original_w;
@@ -2732,16 +1786,7 @@ namespace lfs::training::kernels {
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             fusedssim_backwardCUDA<TargetT, /*HasGradMap=*/false><<<grid, block, 0, stream>>>(
-                ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
-                FloatImageView(ctx.img1),
-                img2_ptr,
-                /*dL_dmap=*/nullptr,
-                dL_dimg1.ptr<float>(),
-                ctx.dm_dmu1.ptr<__half>(),
-                ctx.dm_dsigma1_sq.ptr<__half>(),
-                ctx.dm_dsigma12.ptr<__half>(),
-                grad_per_pixel,
-                ctx.apply_valid_padding);
+                ctx.original_h, ctx.original_w, static_cast<int>(C), FloatImageView(ctx.img1), img2_ptr, /*dL_dmap=*/nullptr, dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>(), grad_per_pixel, ctx.apply_valid_padding);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.backward");
         });
         bridge_borrowed_partials_back(
@@ -2766,8 +1811,6 @@ namespace lfs::training::kernels {
                            "SSIM gradient map must match the context image (gradient={}, image={})",
                            gradient_map.shape().str(), ctx.img1.shape().str()));
 
-        constexpr float C1 = 0.01f * 0.01f;
-        constexpr float C2 = 0.03f * 0.03f;
         const size_t N = ctx.img1.shape()[0];
         const size_t C = ctx.img1.shape()[1];
         const auto stream = lfs::core::getCurrentCUDAStream();
@@ -2780,10 +1823,7 @@ namespace lfs::training::kernels {
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             fusedssim_backwardCUDA<TargetT, /*HasGradMap=*/true><<<grid, block, 0, stream>>>(
-                ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
-                FloatImageView(ctx.img1), img2_ptr, gradient_map.ptr<float>(),
-                dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(),
-                ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>());
+                ctx.original_h, ctx.original_w, static_cast<int>(C), FloatImageView(ctx.img1), img2_ptr, gradient_map.ptr<float>(), dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.backward_grad_map");
         });
         bridge_borrowed_partials_back(
@@ -2874,9 +1914,6 @@ namespace lfs::training::kernels {
         LFS_ASSERT_MSG(std::isfinite(grad_loss), "SSIM loss gradient must be finite");
         workspace.ensure_size(ctx.img1.shape().dims());
 
-        const float C1 = 0.01f * 0.01f;
-        const float C2 = 0.03f * 0.03f;
-
         // Compute gradient map size (after cropping if applicable)
         int grad_h = ctx.original_h;
         int grad_w = ctx.original_w;
@@ -2906,16 +1943,7 @@ namespace lfs::training::kernels {
         dispatch_target_ptr(ctx.img2, [&](auto* img2_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             fusedssim_backwardCUDA<TargetT, /*HasGradMap=*/false><<<grid, block, 0, stream>>>(
-                ctx.original_h, ctx.original_w, static_cast<int>(C), C1, C2,
-                FloatImageView(ctx.img1),
-                img2_ptr,
-                /*dL_dmap=*/nullptr,
-                workspace.dL_dimg1.ptr<float>(),
-                ctx.dm_dmu1.ptr<__half>(),
-                ctx.dm_dsigma1_sq.ptr<__half>(),
-                ctx.dm_dsigma12.ptr<__half>(),
-                grad_per_pixel,
-                ctx.apply_valid_padding);
+                ctx.original_h, ctx.original_w, static_cast<int>(C), FloatImageView(ctx.img1), img2_ptr, /*dL_dmap=*/nullptr, workspace.dL_dimg1.ptr<float>(), ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>(), grad_per_pixel, ctx.apply_valid_padding);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.backward");
         });
         bridge_borrowed_partials_back(
@@ -2977,14 +2005,7 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(img2_ptr)>>;
             const FloatImageView img1_view(img1);
             fusedL1SSIMForwardBackwardCUDA<TargetT><<<grid, block, 0, stream>>>(
-                N, C, H, W, C1, C2,
-                ssim_weight, grad_per_pixel, apply_valid_padding,
-                img1_view, img2_ptr,
-                workspace.grad_img.ptr<float>(),
-                workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
-                partial_sums_f64,
-                err_out.ptr, error_map_square, error_map_cs);
+                N, C, H, W, C1, C2, ssim_weight, grad_per_pixel, apply_valid_padding, img1_view, img2_ptr, workspace.grad_img.ptr<float>(), partial_sums_f64, SsimMaps{workspace.ssim_map.ptr<float>(), workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr, err_out.ptr, error_map_square, error_map_cs});
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.fused_l1_forward_backward");
 
             launch_fused_l1_ssim_mean_f64(
@@ -3079,16 +2100,8 @@ namespace lfs::training::kernels {
         dispatch_target_ptr(gt, [&](auto* gt_ptr) {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
             const FloatImageView corrected_view(corrected);
-            decoupledFusedL1SSIMForwardCUDA<TargetT><<<grid, block, 0, stream>>>(
-                H, W, C, C1, C2, ssim_weight,
-                corrected_view, FloatImageView(raw), gt_ptr,
-                workspace.app_dm_dmu1.ptr<__half>(),
-                workspace.raw_dm_dmu1.ptr<__half>(),
-                workspace.raw_dm_dsigma1_sq.ptr<__half>(),
-                workspace.raw_dm_dsigma12.ptr<__half>(),
-                workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
-                err_out.ptr, error_map_square, error_map_cs);
+            decoupledFusedL1SSIMForwardCUDA<TargetT, void><<<grid, block, 0, stream>>>(
+                H, W, C, C1, C2, ssim_weight, corrected_view, FloatImageView(raw), gt_ptr, static_cast<const void*>(nullptr), workspace.app_dm_dmu1.ptr<__half>(), workspace.raw_dm_dmu1.ptr<__half>(), workspace.raw_dm_dsigma1_sq.ptr<__half>(), workspace.raw_dm_dsigma12.ptr<__half>(), workspace.ssim_map.ptr<float>(), workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr, err_out.ptr, error_map_square, error_map_cs);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
@@ -3130,9 +2143,6 @@ namespace lfs::training::kernels {
         validate_loss_weight(ctx.ssim_weight);
         workspace.ensure_size(ctx.corrected_img.shape().dims());
 
-        constexpr float C1 = 0.01f * 0.01f;
-        constexpr float C2 = 0.03f * 0.03f;
-
         const size_t N = ctx.corrected_img.shape()[0];
         const size_t C = ctx.corrected_img.shape()[1];
 
@@ -3155,13 +2165,7 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
             fusedL1SSIMBackwardCUDA<TargetT, /*HasSigmaPartials=*/false>
                 <<<grid, block, 0, stream>>>(
-                    ctx.ssim_weight, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
-                    grad_per_pixel, ctx.apply_valid_padding,
-                    FloatImageView(ctx.corrected_img), gt_ptr,
-                    workspace.grad_corrected.ptr<float>(),
-                    ctx.app_dm_dmu1.ptr<__half>(),
-                    /*dm_dsigma1_sq=*/nullptr,
-                    /*dm_dsigma12=*/nullptr);
+                    ctx.ssim_weight, ctx.H, ctx.W, static_cast<int>(C), grad_per_pixel, ctx.apply_valid_padding, FloatImageView(ctx.corrected_img), gt_ptr, workspace.grad_corrected.ptr<float>(), ctx.app_dm_dmu1.ptr<__half>(), /*dm_dsigma1_sq=*/nullptr, /*dm_dsigma12=*/nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_fused_l1_backward");
         });
         bridge_borrowed_partials_back(stream, {&ctx.app_dm_dmu1});
@@ -3214,9 +2218,6 @@ namespace lfs::training::kernels {
             if (grad_image.stream() != stream)
                 grad_image.set_stream(stream);
 
-            constexpr float C1 = 0.01f * 0.01f;
-            constexpr float C2 = 0.03f * 0.03f;
-
             const size_t N = raw.raw_img.shape()[0];
             const size_t C = raw.raw_img.shape()[1];
             const dim3 grid((raw.W + BLOCK_X - 1) / BLOCK_X, (raw.H + BLOCK_Y - 1) / BLOCK_Y, N);
@@ -3235,13 +2236,7 @@ namespace lfs::training::kernels {
                         using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                         maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true, Accumulate, /*ScaledMeanPartial=*/true>
                             <<<grid, block, 0, stream>>>(
-                                1.0f, inv_mask_sum, raw.H, raw.W, static_cast<int>(C), C1, C2,
-                                FloatImageView(raw.raw_img), gt_ptr, mask_ptr,
-                                grad_image.ptr<float>(),
-                                raw.raw_dm_dmu1.ptr<__half>(),
-                                raw.raw_dm_dsigma1_sq.ptr<__half>(),
-                                raw.raw_dm_dsigma12.ptr<__half>(),
-                                raw.mask_sum_dev);
+                                1.0f, inv_mask_sum, raw.H, raw.W, static_cast<int>(C), FloatImageView(raw.raw_img), gt_ptr, mask_ptr, grad_image.ptr<float>(), raw.raw_dm_dmu1.ptr<__half>(), raw.raw_dm_dsigma1_sq.ptr<__half>(), raw.raw_dm_dsigma12.ptr<__half>(), raw.mask_sum_dev);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_decoupled_raw_backward");
                     });
                 });
@@ -3264,13 +2259,7 @@ namespace lfs::training::kernels {
                 using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(gt_ptr)>>;
                 fusedL1SSIMBackwardCUDA<TargetT, /*HasSigmaPartials=*/true, Accumulate>
                     <<<grid, block, 0, stream>>>(
-                        1.0f, raw.H, raw.W, static_cast<int>(C), C1, C2,
-                        grad_per_pixel, raw.apply_valid_padding,
-                        FloatImageView(raw.raw_img), gt_ptr,
-                        grad_image.ptr<float>(),
-                        raw.raw_dm_dmu1.ptr<__half>(),
-                        raw.raw_dm_dsigma1_sq.ptr<__half>(),
-                        raw.raw_dm_dsigma12.ptr<__half>());
+                        1.0f, raw.H, raw.W, static_cast<int>(C), grad_per_pixel, raw.apply_valid_padding, FloatImageView(raw.raw_img), gt_ptr, grad_image.ptr<float>(), raw.raw_dm_dmu1.ptr<__half>(), raw.raw_dm_dsigma1_sq.ptr<__half>(), raw.raw_dm_dsigma12.ptr<__half>());
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_backward");
             });
             bridge_borrowed_partials_back(
@@ -3373,14 +2362,7 @@ namespace lfs::training::kernels {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 const FloatImageView img1_view(img1);
                 maskedFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, C1, C2,
-                    img1_view, img2_ptr, mask_ptr,
-                    workspace.dm_dmu1.ptr<__half>(),
-                    workspace.dm_dsigma1_sq.ptr<__half>(),
-                    workspace.dm_dsigma12.ptr<__half>(),
-                    workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
-                    err_out.ptr, error_map_square, error_map_cs);
+                    H, W, C, C1, C2, img1_view, img2_ptr, mask_ptr, workspace.dm_dmu1.ptr<__half>(), workspace.dm_dsigma1_sq.ptr<__half>(), workspace.dm_dsigma12.ptr<__half>(), workspace.ssim_map.ptr<float>(), workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr, err_out.ptr, error_map_square, error_map_cs);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -3475,20 +2457,12 @@ namespace lfs::training::kernels {
                 const FloatImageView corrected_view(corrected);
                 // Null partials and cs_map: the kernels write only the SSIM map.
                 if (decoupled) {
-                    maskedDecoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
-                        H, W, C, C1, C2, ssim_weight,
-                        corrected_view, FloatImageView(raw), target_ptr, mask_ptr,
-                        nullptr, nullptr, nullptr, nullptr,
-                        workspace.ssim_map.ptr<float>(),
-                        nullptr);
+                    decoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
+                        H, W, C, C1, C2, ssim_weight, corrected_view, FloatImageView(raw), target_ptr, mask_ptr, nullptr, nullptr, nullptr, nullptr, workspace.ssim_map.ptr<float>(), nullptr, nullptr, false, false);
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_decoupled_fused_l1_value");
                 } else {
                     maskedFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
-                        H, W, C, C1, C2,
-                        corrected_view, target_ptr, mask_ptr,
-                        nullptr, nullptr, nullptr,
-                        workspace.ssim_map.ptr<float>(),
-                        nullptr);
+                        H, W, C, C1, C2, corrected_view, target_ptr, mask_ptr, nullptr, nullptr, nullptr, workspace.ssim_map.ptr<float>(), nullptr, nullptr, false, false);
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_fused_l1_value");
                 }
 
@@ -3527,9 +2501,6 @@ namespace lfs::training::kernels {
         const auto mask = prepare_loss_mask(ctx.mask, ctx.img1);
         workspace.ensure_size(ctx.img1.shape().dims());
 
-        constexpr float C1 = 0.01f * 0.01f;
-        constexpr float C2 = 0.03f * 0.03f;
-
         const size_t N = ctx.img1.shape()[0];
         const size_t C = ctx.img1.shape()[1];
         const float inv_mask_sum = ctx.mask_sum_dev ? 0.0f : (1.0f / ctx.mask_sum_value);
@@ -3548,12 +2519,7 @@ namespace lfs::training::kernels {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/true>
                     <<<grid, block, 0, stream>>>(
-                        ctx.ssim_weight, inv_mask_sum, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
-                        FloatImageView(ctx.img1), img2_ptr, mask_ptr,
-                        workspace.grad_img.ptr<float>(),
-                        ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(),
-                        ctx.dm_dsigma12.ptr<__half>(),
-                        ctx.mask_sum_dev);
+                        ctx.ssim_weight, inv_mask_sum, ctx.H, ctx.W, static_cast<int>(C), FloatImageView(ctx.img1), img2_ptr, mask_ptr, workspace.grad_img.ptr<float>(), ctx.dm_dmu1.ptr<__half>(), ctx.dm_dsigma1_sq.ptr<__half>(), ctx.dm_dsigma12.ptr<__half>(), ctx.mask_sum_dev);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_fused_l1_backward");
             });
         });
@@ -3607,16 +2573,8 @@ namespace lfs::training::kernels {
             dispatch_mask_ptr(mask_2d, [&](auto* mask_ptr) {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 const FloatImageView corrected_view(corrected);
-                maskedDecoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
-                    H, W, C, C1, C2, ssim_weight,
-                    corrected_view, FloatImageView(raw), gt_ptr, mask_ptr,
-                    workspace.app_dm_dmu1.ptr<__half>(),
-                    workspace.raw_dm_dmu1.ptr<__half>(),
-                    workspace.raw_dm_dsigma1_sq.ptr<__half>(),
-                    workspace.raw_dm_dsigma12.ptr<__half>(),
-                    workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
-                    err_out.ptr, error_map_square, error_map_cs);
+                decoupledFusedL1SSIMForwardCUDA<TargetT, MaskT><<<grid, block, 0, stream>>>(
+                    H, W, C, C1, C2, ssim_weight, corrected_view, FloatImageView(raw), gt_ptr, mask_ptr, workspace.app_dm_dmu1.ptr<__half>(), workspace.raw_dm_dmu1.ptr<__half>(), workspace.raw_dm_dsigma1_sq.ptr<__half>(), workspace.raw_dm_dsigma12.ptr<__half>(), workspace.ssim_map.ptr<float>(), workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr, err_out.ptr, error_map_square, error_map_cs);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_decoupled_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -3670,9 +2628,6 @@ namespace lfs::training::kernels {
         const auto mask = prepare_loss_mask(ctx.mask, ctx.corrected_img);
         workspace.ensure_size(ctx.corrected_img.shape().dims());
 
-        constexpr float C1 = 0.01f * 0.01f;
-        constexpr float C2 = 0.03f * 0.03f;
-
         const size_t N = ctx.corrected_img.shape()[0];
         const size_t C = ctx.corrected_img.shape()[1];
         const float inv_mask_sum = ctx.mask_sum_dev ? 0.0f : (1.0f / ctx.mask_sum_value);
@@ -3689,13 +2644,7 @@ namespace lfs::training::kernels {
                 using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(mask_ptr)>>;
                 maskedFusedL1SSIMBackwardCUDA<TargetT, MaskT, /*HasSigmaPartials=*/false>
                     <<<grid, block, 0, stream>>>(
-                        ctx.ssim_weight, inv_mask_sum, ctx.H, ctx.W, static_cast<int>(C), C1, C2,
-                        FloatImageView(ctx.corrected_img), gt_ptr, mask_ptr,
-                        workspace.grad_corrected.ptr<float>(),
-                        ctx.app_dm_dmu1.ptr<__half>(),
-                        /*dm_dsigma1_sq=*/nullptr,
-                        /*dm_dsigma12=*/nullptr,
-                        ctx.mask_sum_dev);
+                        ctx.ssim_weight, inv_mask_sum, ctx.H, ctx.W, static_cast<int>(C), FloatImageView(ctx.corrected_img), gt_ptr, mask_ptr, workspace.grad_corrected.ptr<float>(), ctx.app_dm_dmu1.ptr<__half>(), /*dm_dsigma1_sq=*/nullptr, /*dm_dsigma12=*/nullptr, ctx.mask_sum_dev);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.masked_decoupled_fused_l1_backward");
             });
         });

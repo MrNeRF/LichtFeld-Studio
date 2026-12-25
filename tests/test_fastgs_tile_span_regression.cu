@@ -42,7 +42,7 @@ namespace {
 
     template <class... Lens>
     cudaError_t preprocess(Buffers& b, uint count, Lens... lens) {
-        forward::preprocess_single_pass_cu<1, false, Lens...><<<1, raster::config::block_size_preprocess>>>(
+        forward::preprocess_single_pass_cu<1, false, true, Lens...><<<1, raster::config::block_size_preprocess>>>(
             b.means, b.scales, b.rotations, b.opacities, b.sh, nullptr, nullptr, 0, 0,
             b.w2c, &b.camera, &b.scan, &b.scan_tile, nullptr, nullptr, b.work, b.visible,
             b.depth_keys, nullptr, b.counts, b.bounds, b.geometry, b.attrs, nullptr,

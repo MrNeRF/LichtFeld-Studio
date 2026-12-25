@@ -312,15 +312,13 @@ namespace lfs::training {
     }
 
     double fast_group_lr_boost(
-        const lfs::core::param::OptimizationParameters& params,
+        const lfs::core::param::SchedulePolicy& schedule,
         const ParamType type) {
-        if (!params.fast_schedule || !lfs::core::param::is_mrnf_strategy(params.strategy))
-            return 1.0;
         switch (type) {
         case ParamType::Opacity:
         case ParamType::Scaling:
         case ParamType::ShN:
-        case ParamType::Rotation: return params.fast_lr_compression();
+        case ParamType::Rotation: return schedule.lr_boost;
         case ParamType::Means:
         case ParamType::Sh0: break;
         }
@@ -333,6 +331,7 @@ namespace lfs::training {
 
         // Create Adam config with per-parameter learning rates
         AdamConfig config;
+        const lfs::core::param::SchedulePolicy schedule(params);
         config.lr = params.means_lr * splat_data.get_scene_scale(); // Default LR (for means)
         // Use double literals (not float!) to match legacy precision
         config.beta1 = 0.9;
@@ -343,10 +342,10 @@ namespace lfs::training {
         config.param_lrs["means"] = params.means_lr * splat_data.get_scene_scale();
         config.param_lrs["sh0"] = params.shs_lr;
         // ShN uses reduced LR (1/20 of SH0)
-        config.param_lrs["shN"] = params.shs_lr / 20.0f * fast_group_lr_boost(params, ParamType::ShN);
-        config.param_lrs["scaling"] = params.scaling_lr * fast_group_lr_boost(params, ParamType::Scaling);
-        config.param_lrs["rotation"] = params.rotation_lr * fast_group_lr_boost(params, ParamType::Rotation);
-        config.param_lrs["opacity"] = params.opacity_lr * fast_group_lr_boost(params, ParamType::Opacity);
+        config.param_lrs["shN"] = params.shs_lr / 20.0f * fast_group_lr_boost(schedule, ParamType::ShN);
+        config.param_lrs["scaling"] = params.scaling_lr * fast_group_lr_boost(schedule, ParamType::Scaling);
+        config.param_lrs["rotation"] = params.rotation_lr * fast_group_lr_boost(schedule, ParamType::Rotation);
+        config.param_lrs["opacity"] = params.opacity_lr * fast_group_lr_boost(schedule, ParamType::Opacity);
         config.sh_warmup = !lfs::core::param::is_mrnf_strategy(params.strategy);
         config.fixed_geometry = params.colors_only;
 

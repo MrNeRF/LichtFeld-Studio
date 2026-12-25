@@ -1549,9 +1549,9 @@ TEST_F(PipelinedImageLoaderTest, DecodedU8HostCacheStrictlyObeysByteBudgetCapAnd
         return ready.tensor.cpu().contiguous().to_vector_uint8();
     };
 
-    // Subtest A: tight cap holding strictly 1 frame forces LRU eviction while keeping bytes exact.
+    // Subtest A: a cap that holds one frame keeps the first one and decodes the others every time.
     for (const bool use_gpu_decode : {true, false}) {
-        SCOPED_TRACE(::testing::Message() << "lru use_gpu_jpeg_decode=" << use_gpu_decode);
+        SCOPED_TRACE(::testing::Message() << "full use_gpu_jpeg_decode=" << use_gpu_decode);
         auto settings = config();
         settings.use_gpu_jpeg_decode = use_gpu_decode;
         settings.max_decoded_cache_bytes = FRAME_BYTES + FRAME_BYTES / 2;
@@ -1560,37 +1560,25 @@ TEST_F(PipelinedImageLoaderTest, DecodedU8HostCacheStrictlyObeysByteBudgetCapAnd
         ASSERT_LE(cap, settings.max_decoded_cache_bytes);
         ASSERT_GE(cap, FRAME_BYTES);
 
-        const auto a1 = load_u8(loader, 0, paths[0]);
-        ASSERT_EQ(a1.size(), FRAME_BYTES);
+        std::array<std::vector<uint8_t>, 3> first_epoch;
+        size_t sequence = 0;
+        for (size_t view = 0; view < paths.size(); ++view) {
+            first_epoch[view] = load_u8(loader, sequence++, paths[view]);
+            ASSERT_EQ(first_epoch[view].size(), FRAME_BYTES);
+        }
         auto st = loader.get_stats();
-        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
-        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
+        EXPECT_EQ(st.decoded_u8_cache_hits, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_bypasses, 2u);
 
-        const auto b1 = load_u8(loader, 1, paths[1]);
-        ASSERT_EQ(b1.size(), FRAME_BYTES);
-        st = loader.get_stats();
-        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
-        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
-        EXPECT_GE(st.decoded_u8_cache_evictions, 1u);
-
-        // B is resident -> cache hit with bit-exact bytes.
-        const auto b2 = load_u8(loader, 2, paths[1]);
-        EXPECT_EQ(b2, b1);
-        st = loader.get_stats();
-        EXPECT_EQ(st.decoded_u8_cache_hits, 1u);
-        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
-
-        // C evicts B; then A was evicted earlier and must cleanly fall back to decode with bit-exact bytes.
-        const auto c1 = load_u8(loader, 3, paths[2]);
-        ASSERT_EQ(c1.size(), FRAME_BYTES);
-        EXPECT_LE(loader.get_stats().decoded_u8_cache_bytes, cap);
-
-        const auto a2 = load_u8(loader, 4, paths[0]);
-        EXPECT_EQ(a2, a1);
-        st = loader.get_stats();
-        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
-        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
-        EXPECT_GE(st.decoded_u8_cache_evictions, 3u);
+        for (size_t epoch = 1; epoch <= 2; ++epoch) {
+            for (const size_t view : {2, 0, 1})
+                EXPECT_EQ(load_u8(loader, sequence++, paths[view]), first_epoch[view]) << view;
+            st = loader.get_stats();
+            EXPECT_EQ(st.decoded_u8_cache_hits, epoch);
+            EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
+            EXPECT_EQ(st.decoded_u8_cache_bytes, FRAME_BYTES);
+            EXPECT_EQ(st.decoded_u8_cache_evictions, 0u);
+        }
     }
 
     // Subtest B: cap smaller than one frame gracefully bypasses caching and falls back to decode.

@@ -15,6 +15,7 @@
 #include "lfs/training/ray_depth_step.cuh"
 #include "native_projection.cuh"
 #include "rasterization_config.h"
+#include "sh_rest_bounds.cuh"
 #include "utils.h"
 #include "warp_gradient_reduce.cuh"
 #include <cmath>
@@ -39,6 +40,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         return make_float4(clamp_grad(g.x), clamp_grad(g.y), clamp_grad(g.z), clamp_grad(g.w));
     }
 
+    // Cold helper: bit-exact in-register scale elongation/thickness clamp + joint-16
+    // outward first-moment zeroing, matching enforce_elongation_scales_kernel.
+    // Takes only the narrow scaling fields by value so callers never spill FusedAdamParam.
     static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
         const float log_max_ratio,
         const float log_min_thickness,
@@ -56,26 +60,112 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ joint_bounds,
         const int joint_bits,
         const uint prim,
-        const uint bidx);
+        const uint bidx) {
+        if (scaling_param == nullptr || static_cast<std::size_t>(prim) * 3u + 2u >= static_cast<std::size_t>(scaling_n_elements))
+            return;
+        if (frozen_mask != nullptr && prim < static_cast<uint>(frozen_mask_size) && frozen_mask[prim])
+            return;
+        if (deleted_mask != nullptr && static_cast<std::size_t>(prim) < deleted_mask_size && deleted_mask[prim])
+            return;
+        if (skip_mask != nullptr && static_cast<std::size_t>(prim) < skip_mask_size && skip_mask[prim])
+            return;
 
-    struct DepthPlaneBackwardOut;
+        float* const s = scaling_param + static_cast<std::size_t>(prim) * 3u;
+        float vals[3] = {s[0], s[1], s[2]};
+        if (!isfinite(vals[0]) || !isfinite(vals[1]) || !isfinite(vals[2]))
+            return;
 
-    static __device__ __noinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward_noinline(
-        const float3 grad_plane,
-        const bool surface_depth,
-        const float depth_safe,
-        const float3 mean3d,
-        const float3 cam_pos,
-        const float4 w2c_r1,
-        const float4 w2c_r2,
-        const float fx,
-        const float fy,
-        const mat3x3 rotation,
-        const float3 raw_scale,
-        const float3 variance,
-        const float3 cov2d,
-        const float4 conic_opacity,
-        const float kernel_size);
+        uint32_t upper_clamped_mask = 0u;
+        uint32_t lower_clamped_mask = 0u;
+
+        if (log_max_ratio > 0.0f || log_min_thickness < 0.0f) {
+            int max_ax = 0;
+            float s_max = vals[0];
+            if (vals[1] > s_max) {
+                max_ax = 1;
+                s_max = vals[1];
+            }
+            if (vals[2] > s_max) {
+                max_ax = 2;
+                s_max = vals[2];
+            }
+            int min_ax = 0;
+            float s_min = vals[0];
+            if (vals[1] < s_min) {
+                min_ax = 1;
+                s_min = vals[1];
+            }
+            if (vals[2] < s_min) {
+                min_ax = 2;
+                s_min = vals[2];
+            }
+            float s_mid = s_max;
+            if (max_ax != min_ax) {
+                const int mid_ax = 3 - max_ax - min_ax;
+                s_mid = vals[mid_ax];
+            }
+            if (log_max_ratio > 0.0f) {
+                const float cap = s_mid + log_max_ratio;
+                if (s_max > cap) {
+                    vals[max_ax] = cap;
+                    upper_clamped_mask |= (1u << max_ax);
+                }
+            }
+            if (log_min_thickness < 0.0f &&
+                !(flat_skip_mask != nullptr && static_cast<std::size_t>(prim) < flat_skip_mask_size && flat_skip_mask[prim])) {
+                const float floor_val = s_mid + log_min_thickness;
+                if (s_min < floor_val) {
+                    vals[min_ax] = floor_val;
+                    lower_clamped_mask |= (1u << min_ax);
+                }
+            }
+        }
+
+        const uint32_t clamped_mask = upper_clamped_mask | lower_clamped_mask;
+        if (clamped_mask == 0u)
+            return;
+
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            if (clamped_mask & (1u << a))
+                s[a] = vals[a];
+        }
+
+        if (joint_bits == 16 && joint_packed != nullptr && joint_bounds != nullptr) {
+            using C16 = lfs::training::joint_adam::DeviceCodec<16>;
+            const float4 old_mm = *reinterpret_cast<const float4*>(joint_bounds + 4u * bidx);
+            const float u_span = old_mm.y - old_mm.x;
+            if (u_span >= lfs::training::joint_adam::kEpsDevice && old_mm.x <= 0.0f && 0.0f <= old_mm.y) {
+                const float inv_u = 1.0f / u_span;
+                const uint16_t u0_q_base = static_cast<uint16_t>(
+                    fminf(fmaxf(roundf(C16::kQMax * (-old_mm.x) * inv_u), 0.0f), C16::kQMax));
+                const float u_dec_base = old_mm.x + u_span * (static_cast<float>(u0_q_base) * C16::kInvQMax);
+                uint16_t u0_q_ge0 = u0_q_base;
+                if (u_dec_base < 0.0f && u0_q_ge0 < 65535u)
+                    ++u0_q_ge0;
+                uint16_t u0_q_le0 = u0_q_base;
+                if (u_dec_base > 0.0f && u0_q_le0 > 0u)
+                    --u0_q_le0;
+                auto* const p16 = reinterpret_cast<uint16_t*>(joint_packed);
+#pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    const uint32_t bit = 1u << a;
+                    if (clamped_mask & bit) {
+                        const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
+                        const float2 raw_us = C16::decode_us(joint_packed, cell, old_mm);
+                        const float sqrt_g2 = C16::inverse_sqrt_g2(raw_us.y);
+                        if (sqrt_g2 * sqrt_g2 > 0.0f) {
+                            if ((upper_clamped_mask & bit) && raw_us.x < 0.0f) {
+                                p16[cell * 2 + 0] = u0_q_ge0;
+                            } else if ((lower_clamped_mask & bit) && raw_us.x > 0.0f) {
+                                p16[cell * 2 + 0] = u0_q_le0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     __device__ __forceinline__ void load_sky_coeffs_smem(
         float* const s_sky_coeffs,
@@ -451,6 +541,105 @@ namespace fast_lfs::rasterization::kernels::backward {
             m_bar.z * m_local.x + d_world.z * inv_var_mbar_local.x,
             m_bar.z * m_local.y + d_world.z * inv_var_mbar_local.y,
             m_bar.z * m_local.z + d_world.z * inv_var_mbar_local.z};
+        return out;
+    }
+
+    static __device__ __noinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward_noinline(
+        const float3 grad_plane,
+        const bool surface_depth,
+        const float depth_safe,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float4 w2c_r1,
+        const float4 w2c_r2,
+        const float fx,
+        const float fy,
+        const mat3x3 rotation,
+        const float3 raw_scale,
+        const float3 variance,
+        const float3 cov2d,
+        const float4 conic_opacity,
+        const float kernel_size) {
+        return accumulate_depth_plane_backward(
+            grad_plane, surface_depth, depth_safe, mean3d, cam_pos,
+            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, cov2d, conic_opacity, kernel_size);
+    }
+
+    // EWA projection Jacobian J at the (clip-box clamped) camera-space centre, and the two rows of J * W.
+    struct EwaJacobian {
+        float tx, ty;
+        float j11, j13, j22, j23;
+        float3 jw_r1, jw_r2;
+    };
+
+    __device__ __forceinline__ EwaJacobian ewa_jacobian(
+        const float x, const float y, const float inv_depth, const float fx, const float fy,
+        const float clip_left, const float clip_right, const float clip_top, const float clip_bottom,
+        const float4& w2c_r1, const float4& w2c_r2, const float4& w2c_r3) {
+        EwaJacobian out;
+        out.tx = clamp(x, clip_left, clip_right);
+        out.ty = clamp(y, clip_top, clip_bottom);
+        out.j11 = fx * inv_depth;
+        out.j13 = -out.j11 * out.tx;
+        out.j22 = fy * inv_depth;
+        out.j23 = -out.j22 * out.ty;
+        out.jw_r1 = make_float3(
+            out.j11 * w2c_r1.x + out.j13 * w2c_r3.x,
+            out.j11 * w2c_r1.y + out.j13 * w2c_r3.y,
+            out.j11 * w2c_r1.z + out.j13 * w2c_r3.z);
+        out.jw_r2 = make_float3(
+            out.j22 * w2c_r2.x + out.j23 * w2c_r3.x,
+            out.j22 * w2c_r2.y + out.j23 * w2c_r3.y,
+            out.j22 * w2c_r2.z + out.j23 * w2c_r3.z);
+        return out;
+    }
+
+    // dL/dSigma = (J W)^T dL/dSigma' (J W), upper triangle.
+    __device__ __forceinline__ mat3x3_triu cov3d_gradient(
+        const float3& jw_r1, const float3& jw_r2, const float3& dL_dcov2d) {
+        return {
+            (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
+            (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
+            (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
+            (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
+            (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
+            (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z,
+        };
+    }
+
+    // One row of dL/d(J W) = 2 dL/dSigma' (J W) Sigma; (g1, g2) is the matching row of dL/dSigma'.
+    __device__ __forceinline__ float3 jw_row_gradient(
+        const float3& jwc_r1, const float3& jwc_r2, const float g1, const float g2) {
+        return 2.0f * make_float3(
+                          jwc_r1.x * g1 + jwc_r2.x * g2,
+                          jwc_r1.y * g1 + jwc_r2.y * g2,
+                          jwc_r1.z * g1 + jwc_r2.z * g2);
+    }
+
+    // Camera-space centre gradient of the EWA projection, through mean2d and through J. The clamped
+    // coordinates tx/ty only depend on the centre inside the clip box.
+    __device__ __forceinline__ float3 ewa_mean3d_cam_gradient(
+        const EwaJacobian& jac, const float x, const float y, const float inv_depth,
+        const float clip_left, const float clip_right, const float clip_top, const float clip_bottom,
+        const float2& dL_dmean2d, const float dL_ddepth, const float3& dL_djw_r1, const float3& dL_djw_r2,
+        const float4& w2c_r1, const float4& w2c_r2, const float4& w2c_r3) {
+        const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
+        const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
+        const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
+        const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
+        float3 out = make_float3(
+            jac.j11 * dL_dmean2d.x,
+            jac.j22 * dL_dmean2d.y,
+            -jac.j11 * x * dL_dmean2d.x - jac.j22 * y * dL_dmean2d.y + dL_ddepth);
+        const bool valid_x = x >= clip_left && x <= clip_right;
+        const bool valid_y = y >= clip_top && y <= clip_bottom;
+        if (valid_x)
+            out.x -= jac.j11 * dL_dj13 * inv_depth;
+        if (valid_y)
+            out.y -= jac.j22 * dL_dj23 * inv_depth;
+        const float factor_x = 1.0f + static_cast<float>(valid_x);
+        const float factor_y = 1.0f + static_cast<float>(valid_y);
+        out.z += (jac.j11 * (factor_x * jac.tx * dL_dj13 - dL_dj11) + jac.j22 * (factor_y * jac.ty * dL_dj23 - dL_dj22)) * inv_depth;
         return out;
     }
 
@@ -877,20 +1066,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             };
 
             // ewa splatting gradient helpers (clip box is grid-uniform; computed once on the host)
-            const float tx = clamp(x, clip_left, clip_right);
-            const float ty = clamp(y, clip_top, clip_bottom);
-            const float j11 = fx * inv_depth;
-            const float j13 = -j11 * tx;
-            const float j22 = fy * inv_depth;
-            const float j23 = -j22 * ty;
-            float3 jw_r1 = make_float3(
-                j11 * w2c_r1.x + j13 * w2c_r3.x,
-                j11 * w2c_r1.y + j13 * w2c_r3.y,
-                j11 * w2c_r1.z + j13 * w2c_r3.z);
-            float3 jw_r2 = make_float3(
-                j22 * w2c_r2.x + j23 * w2c_r3.x,
-                j22 * w2c_r2.y + j23 * w2c_r3.y,
-                j22 * w2c_r2.z + j23 * w2c_r3.z);
+            EwaJacobian jac = ewa_jacobian(
+                x, y, inv_depth, fx, fy, clip_left, clip_right, clip_top, clip_bottom, w2c_r1, w2c_r2, w2c_r3);
             [[maybe_unused]] native::Projection<float> projection;
             if constexpr (NATIVE) {
                 projection = native::project<float>(
@@ -898,23 +1075,23 @@ namespace fast_lfs::rasterization::kernels::backward {
                     w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
                     w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
                     depth);
-                jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
-                jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
+                jac.jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
+                jac.jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
             }
             const float3 jwc_r1 = make_float3(
-                jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
-                jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
-                jw_r1.x * cov3d.m13 + jw_r1.y * cov3d.m23 + jw_r1.z * cov3d.m33);
+                jac.jw_r1.x * cov3d.m11 + jac.jw_r1.y * cov3d.m12 + jac.jw_r1.z * cov3d.m13,
+                jac.jw_r1.x * cov3d.m12 + jac.jw_r1.y * cov3d.m22 + jac.jw_r1.z * cov3d.m23,
+                jac.jw_r1.x * cov3d.m13 + jac.jw_r1.y * cov3d.m23 + jac.jw_r1.z * cov3d.m33);
             const float3 jwc_r2 = make_float3(
-                jw_r2.x * cov3d.m11 + jw_r2.y * cov3d.m12 + jw_r2.z * cov3d.m13,
-                jw_r2.x * cov3d.m12 + jw_r2.y * cov3d.m22 + jw_r2.z * cov3d.m23,
-                jw_r2.x * cov3d.m13 + jw_r2.y * cov3d.m23 + jw_r2.z * cov3d.m33);
+                jac.jw_r2.x * cov3d.m11 + jac.jw_r2.y * cov3d.m12 + jac.jw_r2.z * cov3d.m13,
+                jac.jw_r2.x * cov3d.m12 + jac.jw_r2.y * cov3d.m22 + jac.jw_r2.z * cov3d.m23,
+                jac.jw_r2.x * cov3d.m13 + jac.jw_r2.y * cov3d.m23 + jac.jw_r2.z * cov3d.m33);
 
             // 2d covariance gradient (use same dilation as forward pass)
             const float kernel_size = (MIP_FILTER ? config::dilation_mip_filter : config::dilation) * dilation_scale;
-            const float raw_a = dot(jwc_r1, jw_r1);
-            const float raw_b = dot(jwc_r1, jw_r2);
-            const float raw_c = dot(jwc_r2, jw_r2);
+            const float raw_a = dot(jwc_r1, jac.jw_r1);
+            const float raw_b = dot(jwc_r1, jac.jw_r2);
+            const float raw_c = dot(jwc_r2, jac.jw_r2);
             const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
             const float aa = a * a, bb = b * b, cc = c * c;
             const float ac = a * c, ab = a * b, bc = b * c;
@@ -1029,48 +1206,18 @@ namespace fast_lfs::rasterization::kernels::backward {
             opacity_grads[0] = op_grad;
 
             // 3d covariance gradient
-            const mat3x3_triu dL_dcov3d = {
-                (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
-                (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
-                (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
-                (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
-                (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
-                (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z,
-            };
+            const mat3x3_triu dL_dcov3d = cov3d_gradient(jac.jw_r1, jac.jw_r2, dL_dcov2d);
 
             // gradient of J * W
-            const float3 dL_djw_r1 = 2.0f * make_float3(
-                                                jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
-                                                jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
-                                                jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
-            const float3 dL_djw_r2 = 2.0f * make_float3(
-                                                jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
-                                                jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
-                                                jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
+            const float3 dL_djw_r1 = jw_row_gradient(jwc_r1, jwc_r2, dL_dcov2d.x, dL_dcov2d.y);
+            const float3 dL_djw_r2 = jw_row_gradient(jwc_r1, jwc_r2, dL_dcov2d.y, dL_dcov2d.z);
 
-            // gradient of non-zero entries in J
-            const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
-            const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
-            const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
-            const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
-
-            // mean3d camera space gradient from J and mean2d (accounts for tx/ty clipping)
             const float2 raw_grad_mean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
             const float2 dL_dmean2d = raw_grad_mean2d + depth_plane_bwd.dL_dmean2d;
             const float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
-            float3 dL_dmean3d_cam = make_float3(
-                j11 * dL_dmean2d.x,
-                j22 * dL_dmean2d.y,
-                -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
-            const bool valid_x = x >= clip_left && x <= clip_right;
-            const bool valid_y = y >= clip_top && y <= clip_bottom;
-            if (valid_x)
-                dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
-            if (valid_y)
-                dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
-            const float factor_x = 1.0f + static_cast<float>(valid_x);
-            const float factor_y = 1.0f + static_cast<float>(valid_y);
-            dL_dmean3d_cam.z += (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
+            float3 dL_dmean3d_cam = ewa_mean3d_cam_gradient(
+                jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, dL_dmean2d, dL_ddepth,
+                dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
             if constexpr (NATIVE)
                 dL_dmean3d_cam = native::mean3d_cam_grad(lens..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                          dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
@@ -1175,28 +1322,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                               2.0f * bc * conic_pose.y - cc * conic_pose.x - bb * conic_pose.z,
                                                               bc * conic_pose.x - (ac + bb) * conic_pose.y + ab * conic_pose.z,
                                                               2.0f * ab * conic_pose.y - bb * conic_pose.x - aa * conic_pose.z);
-                    dL_djw_r1_pose = 2.0f * make_float3(
-                                                jwc_r1.x * cov2d_pose.x + jwc_r2.x * cov2d_pose.y,
-                                                jwc_r1.y * cov2d_pose.x + jwc_r2.y * cov2d_pose.y,
-                                                jwc_r1.z * cov2d_pose.x + jwc_r2.z * cov2d_pose.y);
-                    dL_djw_r2_pose = 2.0f * make_float3(
-                                                jwc_r1.x * cov2d_pose.y + jwc_r2.x * cov2d_pose.z,
-                                                jwc_r1.y * cov2d_pose.y + jwc_r2.y * cov2d_pose.z,
-                                                jwc_r1.z * cov2d_pose.y + jwc_r2.z * cov2d_pose.z);
+                    dL_djw_r1_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.x, cov2d_pose.y);
+                    dL_djw_r2_pose = jw_row_gradient(jwc_r1, jwc_r2, cov2d_pose.y, cov2d_pose.z);
                     if constexpr (NATIVE) {
                         dL_dmean3d_cam_pose = native::mean3d_cam_grad(lens..., projection, fx, fy, raw_grad_mean2d,
                                                                       0.f, dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
                     } else {
-                        const float dj11_p = w2c_r1.x * dL_djw_r1_pose.x + w2c_r1.y * dL_djw_r1_pose.y + w2c_r1.z * dL_djw_r1_pose.z;
-                        const float dj22_p = w2c_r2.x * dL_djw_r2_pose.x + w2c_r2.y * dL_djw_r2_pose.y + w2c_r2.z * dL_djw_r2_pose.z;
-                        const float dj13_p = w2c_r3.x * dL_djw_r1_pose.x + w2c_r3.y * dL_djw_r1_pose.y + w2c_r3.z * dL_djw_r1_pose.z;
-                        const float dj23_p = w2c_r3.x * dL_djw_r2_pose.x + w2c_r3.y * dL_djw_r2_pose.y + w2c_r3.z * dL_djw_r2_pose.z;
-                        const float2 mean2d_pose = raw_grad_mean2d;
-                        dL_dmean3d_cam_pose = make_float3(
-                            j11 * mean2d_pose.x - (valid_x ? j11 * dj13_p * inv_depth : 0.0f),
-                            j22 * mean2d_pose.y - (valid_y ? j22 * dj23_p * inv_depth : 0.0f),
-                            -j11 * x * mean2d_pose.x - j22 * y * mean2d_pose.y +
-                                (j11 * (factor_x * tx * dj13_p - dj11_p) + j22 * (factor_y * ty * dj23_p - dj22_p)) * inv_depth);
+                        dL_dmean3d_cam_pose = ewa_mean3d_cam_gradient(
+                            jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, raw_grad_mean2d, 0.0f,
+                            dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
                     }
                     dL_dn_pose = make_float3(0.0f);
                     dL_dW0_plane = make_float3(0.0f);
@@ -1214,9 +1348,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                     dL_dW2 = row(2, dL_dmean3d_cam_pose.z, dL_dn_pose.z,
                                  fused_adam.value_only_geometry_grad ? make_float3(0.f) : native_plane.dL_dW2);
                 } else {
-                    dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + j11 * dL_djw_r1_pose + dL_dn_pose.x * normal_world + dL_dW0_plane;
-                    dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + j22 * dL_djw_r2_pose + dL_dn_pose.y * normal_world + dL_dW1_plane;
-                    dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + j13 * dL_djw_r1_pose + j23 * dL_djw_r2_pose +
+                    dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + jac.j11 * dL_djw_r1_pose + dL_dn_pose.x * normal_world + dL_dW0_plane;
+                    dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + jac.j22 * dL_djw_r2_pose + dL_dn_pose.y * normal_world + dL_dW1_plane;
+                    dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + jac.j13 * dL_djw_r1_pose + jac.j23 * dL_djw_r2_pose +
                              dL_dn_pose.z * normal_world;
                 }
                 const float3 dL_dcam_sum = dL_dmean3d_from_color + dL_dcam_plane;
@@ -1370,20 +1504,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
-    // Tight initial expand-only block bounds for sparse single-pass backward preprocessing.
-    // Blocks expand tightly on actual overflow and periodic re-tightening shrinks 8-bit SH
-    // blocks back down after transient spikes. Zero-exact hi/lo ratios map center codes
-    // (32768 for 16-bit, 128 for 8-bit) bit-exactly to 0.0f so decayed moments reach true zero.
-    inline constexpr float kSparseMinU16 = 8.0f;
-    inline constexpr float kSparseMinS16 = 44.0f;
-    inline constexpr float kSparseMinU8 = 8.0f;
-    inline constexpr float kSparseMinS8 = 36.0f;
-    inline constexpr float kSparseMinVHalf = 0.25f;
-    inline constexpr float kQ16ZeroExactHiRatio = 32767.0f / 32768.0f;
-    inline constexpr float kQ16ZeroExactHiInvRatio = 32768.0f / 32767.0f;
-    inline constexpr float kQ8ZeroExactHiRatio = 127.0f / 128.0f;
-    inline constexpr float kQ8ZeroExactHiInvRatio = 128.0f / 127.0f;
-
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     __global__ void prepare_sparse_bounds_cu(
         FusedAdamSettings fused_adam,
@@ -1393,25 +1513,24 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (bidx >= rebound.n_blocks)
             return;
 
-        auto check_joint = [&](const FusedAdamParam& p, const int slot, const int expected_bits,
-                               const float min_u, const float min_s, const float hi_ratio) {
-            if (!p.enabled || p.joint_bits != expected_bits ||
+        auto check_joint = [&]<int BITS>(const FusedAdamParam& p, const int slot) {
+            using Bounds = lfs::training::joint_adam::BlockBounds<BITS>;
+            if (!p.enabled || p.joint_bits != BITS ||
                 p.joint_packed == nullptr || p.joint_bounds == nullptr)
                 return;
             if (p.n_primitives > 0 && bidx * 256u >= static_cast<uint>(p.n_primitives))
                 return;
             float4* const bptr = reinterpret_cast<float4*>(p.joint_bounds) + bidx;
             const float4 mm = *bptr;
-            if (mm.x == 0.0f && mm.y == 0.0f && mm.z == 0.0f && mm.w == 0.0f) {
+            if (Bounds::unset(mm)) {
                 // Zero-initialized block: every cell has s_q==0, which still decodes
                 // to exact (m,v)=(0,0) under s_min==0.0f without touching packed bytes.
-                *bptr = make_float4(-min_u, min_u * hi_ratio, 0.0f, min_s);
+                *bptr = Bounds::initial();
                 return;
             }
             // Only pre-rebound blocks whose range excludes zero (u=0 or s=0) or has
             // degenerate spans; healthy tight bounds stay untouched until overflow.
-            if (mm.x > 0.0f || mm.y < 0.0f || mm.z > 0.0f ||
-                mm.y <= mm.x + 1e-6f || mm.w <= mm.z + 1e-6f) {
+            if (Bounds::degenerate(mm)) {
                 const uint pos = atomicAdd(rebound.counts_pre + slot, 1u);
                 if (pos < rebound.n_blocks) {
                     rebound.rebound_list[static_cast<size_t>(slot) * rebound.n_blocks + pos] = bidx;
@@ -1419,19 +1538,19 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         };
 
-        check_joint(fused_adam.means, 0, 16, kSparseMinU16, kSparseMinS16, kQ16ZeroExactHiRatio);
-        check_joint(fused_adam.sh0, 1, 16, kSparseMinU16, kSparseMinS16, kQ16ZeroExactHiRatio);
-        check_joint(fused_adam.scaling, 2, 16, kSparseMinU16, kSparseMinS16, kQ16ZeroExactHiRatio);
-        check_joint(fused_adam.rotation, 3, 16, kSparseMinU16, kSparseMinS16, kQ16ZeroExactHiRatio);
-        check_joint(fused_adam.opacity, 4, 16, kSparseMinU16, kSparseMinS16, kQ16ZeroExactHiRatio);
+        check_joint.template operator()<16>(fused_adam.means, 0);
+        check_joint.template operator()<16>(fused_adam.sh0, 1);
+        check_joint.template operator()<16>(fused_adam.scaling, 2);
+        check_joint.template operator()<16>(fused_adam.rotation, 3);
+        check_joint.template operator()<16>(fused_adam.opacity, 4);
         if (sh_layout_slots > 0u) {
-            check_joint(fused_adam.shN, 5, 8, kSparseMinU8, kSparseMinS8, kQ8ZeroExactHiRatio);
+            check_joint.template operator()<8>(fused_adam.shN, 5);
             const FusedAdamParam& shN = fused_adam.shN;
             if (shN.enabled && shN.sh_value_bits == 16 &&
                 shN.sh_value_bounds != nullptr && shN.sh_value_n_cells > 0) {
                 if (shN.n_primitives <= 0 || bidx * 256u < static_cast<uint>(shN.n_primitives)) {
                     const float2 vmm = reinterpret_cast<const float2*>(shN.sh_value_bounds)[bidx];
-                    if (vmm.y <= vmm.x + 1e-6f) {
+                    if (ShValueBounds::degenerate(vmm)) {
                         const uint pos = atomicAdd(rebound.counts_pre + 6, 1u);
                         if (pos < rebound.n_blocks) {
                             rebound.rebound_list[static_cast<size_t>(6) * rebound.n_blocks + pos] = bidx;
@@ -1442,101 +1561,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
-    // Periodic re-tightening of 8-bit shN joint-moment bounds so transient spikes
-    // (early steps or post-refinement children) never leave blocks permanently coarse.
-    __global__ void tighten_shN_joint_bounds_cu(
-        const FusedAdamParam p,
-        const uint n_primitives,
-        const uint sh_layout_slots) {
-        using C8 = lfs::training::joint_adam::DeviceCodec<8>;
-        const uint bidx = blockIdx.x;
-        const uint n_prims_param = p.n_primitives > 0 ? static_cast<uint>(p.n_primitives) : n_primitives;
-        if (!p.enabled || p.joint_bits != 8 || p.joint_packed == nullptr || p.joint_bounds == nullptr ||
-            sh_layout_slots == 0u || bidx * 256u >= n_prims_param)
-            return;
-
-        const float4 old_mm = reinterpret_cast<const float4*>(p.joint_bounds)[bidx];
-        if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f)
-            return;
-
-        const uint prim = bidx * 256u + threadIdx.x;
-        float local_max_u = 0.0f;
-        float local_max_s = 0.0f;
-        if (prim < n_prims_param) {
-            const float u_span = old_mm.y - old_mm.x;
-            const float s_span = old_mm.w - old_mm.z;
-            const uint slot0 = shAt(prim, 0u, sh_layout_slots);
-            const uint2* const packed_base = reinterpret_cast<const uint2*>(p.joint_packed) + slot0;
-            for (uint k = 0; k < sh_layout_slots; ++k) {
-                const uint2 words = packed_base[k * config::sh_reorder_size];
-#pragma unroll
-                for (uint c = 0; c < 4u; ++c) {
-                    const uint32_t word = (c < 2u) ? words.x : words.y;
-                    const uint32_t shift = (c & 1u) ? 16u : 0u;
-                    const uint32_t pair = (word >> shift) & 0xffffu;
-                    const uint32_t s_q = pair >> 8u;
-                    if (s_q != 0u || old_mm.z > 0.0f) {
-                        const float u_val = old_mm.x + u_span * (static_cast<float>(pair & 0xffu) * C8::kInvQMax);
-                        const float s_val = old_mm.z + s_span * (static_cast<float>(s_q) * C8::kInvQMax);
-                        local_max_u = fmaxf(local_max_u, fabsf(u_val));
-                        local_max_s = fmaxf(local_max_s, s_val);
-                    }
-                }
-            }
-        }
-
-        const float2 red = lfs::core::warp_ops::block_reduce_min2(make_float2(-local_max_u, -local_max_s));
-        __shared__ float4 sm_new_mm;
-        __shared__ int sm_do_reencode;
-        if (threadIdx.x == 0) {
-            const float max_u = -red.x;
-            const float max_s = -red.y;
-            const float target_u = fmaxf(max_u * kQ8ZeroExactHiInvRatio * 1.2f, 0.25f);
-            const float target_s = fmaxf(max_s + 2.0f, 16.0f);
-            const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kQ8ZeroExactHiInvRatio);
-            const bool shrink = (cur_u > target_u * 1.35f) || (old_mm.w > target_s + 4.0f) || (old_mm.z > 0.0f);
-            sm_do_reencode = shrink ? 1 : 0;
-            sm_new_mm = make_float4(-target_u, target_u * kQ8ZeroExactHiRatio, 0.0f, target_s);
-        }
-        __syncthreads();
-        if (!sm_do_reencode)
-            return;
-
-        const float4 new_mm = sm_new_mm;
-        const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-        const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
-        if (prim < n_prims_param) {
-            const float u_span = old_mm.y - old_mm.x;
-            const float s_span = old_mm.w - old_mm.z;
-            const uint slot0 = shAt(prim, 0u, sh_layout_slots);
-            uint2* const packed_base = reinterpret_cast<uint2*>(p.joint_packed) + slot0;
-            for (uint k = 0; k < sh_layout_slots; ++k) {
-                const uint2 words = packed_base[k * config::sh_reorder_size];
-                uint2 out_words = make_uint2(0u, 0u);
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const uint32_t word = (c < 2) ? words.x : words.y;
-                    const uint32_t shift = (c & 1) ? 16u : 0u;
-                    const uint32_t pair = (word >> shift) & 0xffffu;
-                    const float u_val = old_mm.x + u_span * (static_cast<float>(pair & 0xffu) * C8::kInvQMax);
-                    const float s_val = old_mm.z + s_span * (static_cast<float>(pair >> 8u) * C8::kInvQMax);
-                    const uint32_t u_q = static_cast<uint32_t>(
-                        fminf(fmaxf(roundf(C8::kQMax * (u_val - new_mm.x) * inv_u), 0.0f), C8::kQMax));
-                    const uint32_t s_q = static_cast<uint32_t>(
-                        fminf(fmaxf(roundf(C8::kQMax * (s_val - new_mm.z) * inv_s), 0.0f), C8::kQMax));
-                    const uint32_t out_pair = u_q | (s_q << 8u);
-                    if (c < 2)
-                        out_words.x |= (out_pair << shift);
-                    else
-                        out_words.y |= (out_pair << shift);
-                }
-                packed_base[k * config::sh_reorder_size] = out_words;
-            }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0)
-            reinterpret_cast<float4*>(p.joint_bounds)[bidx] = new_mm;
-    }
 #endif
 
     template <bool IS_POST_OVERFLOW>
@@ -1553,7 +1577,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             return;
 
         if (slot < 5u) {
-            using C16 = lfs::training::joint_adam::DeviceCodec<16>;
+            using Bounds16 = lfs::training::joint_adam::BlockBounds<16>;
             const FusedAdamParam& p = (slot == 0u)   ? fused_adam.means
                                       : (slot == 1u) ? fused_adam.sh0
                                       : (slot == 2u) ? fused_adam.scaling
@@ -1567,35 +1591,25 @@ namespace fast_lfs::rasterization::kernels::backward {
             for (uint item = blockIdx.x; item < count; item += gridDim.x) {
                 const uint bidx = rebound.rebound_list[static_cast<size_t>(slot) * rebound.n_blocks + item];
                 const float4 old_mm = reinterpret_cast<const float4*>(p.joint_bounds)[bidx];
-                const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kQ16ZeroExactHiInvRatio);
                 float4 new_mm;
                 if constexpr (IS_POST_OVERFLOW) {
                     const float need_u = __uint_as_float(
                         rebound.needed_u[static_cast<size_t>(slot) * rebound.n_blocks + bidx]);
                     const float need_s = __uint_as_float(
                         rebound.needed_s[static_cast<size_t>(slot) * rebound.n_blocks + bidx]);
-                    const float new_u = fmaxf(cur_u, fmaxf(need_u * kQ16ZeroExactHiInvRatio * 1.25f, kSparseMinU16));
-                    const float new_s = fmaxf(old_mm.w, fmaxf(need_s + 2.0f, kSparseMinS16));
-                    new_mm = make_float4(-new_u, new_u * kQ16ZeroExactHiRatio, 0.0f, new_s);
+                    new_mm = Bounds16::widened(old_mm, need_u, need_s);
                 } else {
-                    const float new_u = fmaxf(cur_u, kSparseMinU16);
-                    new_mm = make_float4(-new_u, new_u * kQ16ZeroExactHiRatio, 0.0f,
-                                         fmaxf(old_mm.w, kSparseMinS16));
+                    new_mm = Bounds16::widened(old_mm);
                 }
-                const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-                const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
+                const lfs::training::joint_adam::Requantizer<16> requantize(old_mm, new_mm);
                 const uint prim = bidx * 256u + threadIdx.x;
                 if (prim < n_prims_param) {
                     const uint base = prim * n_attr;
                     const uint row = base < static_cast<uint>(p.n_elements)
                                          ? min(n_attr, static_cast<uint>(p.n_elements) - base)
                                          : 0u;
-                    for (uint i = 0; i < row; ++i) {
-                        const int64_t cell = static_cast<int64_t>(base + i);
-                        const float2 us = C16::decode_us(p.joint_packed, cell, old_mm);
-                        C16::encode_us(p.joint_packed, cell, us.x, us.y,
-                                       new_mm.x, new_mm.z, inv_u, inv_s);
-                    }
+                    for (uint i = 0; i < row; ++i)
+                        requantize(p.joint_packed, static_cast<int64_t>(base + i));
                 }
                 __syncthreads();
                 if (threadIdx.x == 0)
@@ -1605,7 +1619,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
 
         if (slot == 5u) {
-            using C8 = lfs::training::joint_adam::DeviceCodec<8>;
             const FusedAdamParam& p = fused_adam.shN;
             if (!p.enabled || p.joint_bits != 8 || p.joint_packed == nullptr || p.joint_bounds == nullptr ||
                 sh_layout_slots == 0u)
@@ -1614,52 +1627,19 @@ namespace fast_lfs::rasterization::kernels::backward {
             for (uint item = blockIdx.x; item < count; item += gridDim.x) {
                 const uint bidx = rebound.rebound_list[static_cast<size_t>(5) * rebound.n_blocks + item];
                 const float4 old_mm = reinterpret_cast<const float4*>(p.joint_bounds)[bidx];
-                const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kQ8ZeroExactHiInvRatio);
                 float4 new_mm;
                 if constexpr (IS_POST_OVERFLOW) {
                     const float need_u = __uint_as_float(
                         rebound.needed_u[static_cast<size_t>(5) * rebound.n_blocks + bidx]);
                     const float need_s = __uint_as_float(
                         rebound.needed_s[static_cast<size_t>(5) * rebound.n_blocks + bidx]);
-                    const float new_u = fmaxf(cur_u, fmaxf(need_u * kQ8ZeroExactHiInvRatio * 1.25f, kSparseMinU8));
-                    const float new_s = fmaxf(old_mm.w, fmaxf(need_s + 2.0f, kSparseMinS8));
-                    new_mm = make_float4(-new_u, new_u * kQ8ZeroExactHiRatio, 0.0f, new_s);
+                    new_mm = ShMomentBounds::widened(old_mm, need_u, need_s);
                 } else {
-                    const float new_u = fmaxf(cur_u, kSparseMinU8);
-                    new_mm = make_float4(-new_u, new_u * kQ8ZeroExactHiRatio, 0.0f,
-                                         fmaxf(old_mm.w, kSparseMinS8));
+                    new_mm = ShMomentBounds::widened(old_mm);
                 }
-                const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-                const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
                 const uint prim = bidx * 256u + threadIdx.x;
-                if (prim < n_prims_param) {
-                    const float u_span = old_mm.y - old_mm.x;
-                    const float s_span = old_mm.w - old_mm.z;
-                    const uint slot0 = shAt(prim, 0u, sh_layout_slots);
-                    uint2* const packed_base = reinterpret_cast<uint2*>(p.joint_packed) + slot0;
-                    for (uint k = 0; k < sh_layout_slots; ++k) {
-                        const uint2 words = packed_base[k * config::sh_reorder_size];
-                        uint2 out_words = make_uint2(0u, 0u);
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            const uint32_t word = (c < 2) ? words.x : words.y;
-                            const uint32_t shift = (c & 1) ? 16u : 0u;
-                            const uint32_t pair = (word >> shift) & 0xffffu;
-                            const float u_val = old_mm.x + u_span * (static_cast<float>(pair & 0xffu) * C8::kInvQMax);
-                            const float s_val = old_mm.z + s_span * (static_cast<float>(pair >> 8u) * C8::kInvQMax);
-                            const uint32_t u_q = static_cast<uint32_t>(
-                                fminf(fmaxf(roundf(C8::kQMax * (u_val - new_mm.x) * inv_u), 0.0f), C8::kQMax));
-                            const uint32_t s_q = static_cast<uint32_t>(
-                                fminf(fmaxf(roundf(C8::kQMax * (s_val - new_mm.z) * inv_s), 0.0f), C8::kQMax));
-                            const uint32_t out_pair = u_q | (s_q << 8u);
-                            if (c < 2)
-                                out_words.x |= (out_pair << shift);
-                            else
-                                out_words.y |= (out_pair << shift);
-                        }
-                        packed_base[k * config::sh_reorder_size] = out_words;
-                    }
-                }
+                if (prim < n_prims_param)
+                    requantize_sh_moment_row(p.joint_packed, prim, sh_layout_slots, old_mm, new_mm);
                 __syncthreads();
                 if (threadIdx.x == 0)
                     reinterpret_cast<float4*>(p.joint_bounds)[bidx] = new_mm;
@@ -1668,7 +1648,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
 
         // slot == 6: q16 SH-rest value bounds.
-        using VC = lfs::core::sh_value::DeviceCodec16;
         const FusedAdamParam& p = fused_adam.shN;
         if (!p.enabled || p.sh_value_bits != 16 || p.sh_value_bounds == nullptr || p.sh_value_n_cells <= 0)
             return;
@@ -1678,28 +1657,17 @@ namespace fast_lfs::rasterization::kernels::backward {
         for (uint item = blockIdx.x; item < count; item += gridDim.x) {
             const uint bidx = rebound.rebound_list[static_cast<size_t>(6) * rebound.n_blocks + item];
             const float2 old_vmm = reinterpret_cast<const float2*>(p.sh_value_bounds)[bidx];
-            const float cur_half = fmaxf(fabsf(old_vmm.x), fabsf(old_vmm.y) * kQ16ZeroExactHiInvRatio);
-            float new_half;
+            float2 new_vmm;
             if constexpr (IS_POST_OVERFLOW) {
                 const float need_v = __uint_as_float(
                     rebound.needed_u[static_cast<size_t>(6) * rebound.n_blocks + bidx]);
-                new_half = fmaxf(cur_half, fmaxf(need_v * kQ16ZeroExactHiInvRatio * 1.25f, kSparseMinVHalf));
+                new_vmm = ShValueBounds::widened(old_vmm, need_v);
             } else {
-                new_half = fmaxf(cur_half, kSparseMinVHalf);
+                new_vmm = ShValueBounds::widened(old_vmm);
             }
-            const float2 new_vmm = make_float2(-new_half, new_half * kQ16ZeroExactHiRatio);
-            const float inv_range = 1.0f / fmaxf(new_vmm.y - new_vmm.x, lfs::core::sh_value::kEpsDevice);
             const uint prim = bidx * 256u + threadIdx.x;
-            if (prim < n_prims_param) {
-                for (uint c = 0; c < n_cells; ++c) {
-                    const uint idx = lfs::core::sh_value::shAtU16(prim, c, n_cells);
-                    const float v = VC::decode(param_u16[idx], old_vmm.x, old_vmm.y);
-                    const float qf = fminf(
-                        fmaxf(roundf(lfs::core::sh_value::kQMaxDevice * (v - new_vmm.x) * inv_range), 0.0f),
-                        lfs::core::sh_value::kQMaxDevice);
-                    param_u16[idx] = static_cast<uint16_t>(qf);
-                }
-            }
+            if (prim < n_prims_param)
+                requantize_sh_value_row(param_u16, prim, n_cells, old_vmm, new_vmm);
             __syncthreads();
             if (threadIdx.x == 0)
                 reinterpret_cast<float2*>(p.sh_value_bounds)[bidx] = new_vmm;
@@ -1794,133 +1762,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         out.flat_skip_mask = p.flat_skip_mask;
         out.flat_skip_mask_size = p.flat_skip_mask_size;
         return out;
-    }
-
-    // Cold helper: bit-exact in-register scale elongation/thickness clamp + joint-16
-    // outward first-moment zeroing, matching enforce_elongation_scales_kernel.
-    // Takes only the narrow scaling fields by value so callers never spill FusedAdamParam.
-    static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
-        const float log_max_ratio,
-        const float log_min_thickness,
-        const bool* __restrict__ deleted_mask,
-        const std::size_t deleted_mask_size,
-        const bool* __restrict__ skip_mask,
-        const std::size_t skip_mask_size,
-        const bool* __restrict__ flat_skip_mask,
-        const std::size_t flat_skip_mask_size,
-        float* __restrict__ scaling_param,
-        const int scaling_n_elements,
-        const bool* __restrict__ frozen_mask,
-        const int frozen_mask_size,
-        std::uint8_t* __restrict__ joint_packed,
-        const float* __restrict__ joint_bounds,
-        const int joint_bits,
-        const uint prim,
-        const uint bidx) {
-        if (scaling_param == nullptr || static_cast<std::size_t>(prim) * 3u + 2u >= static_cast<std::size_t>(scaling_n_elements))
-            return;
-        if (frozen_mask != nullptr && prim < static_cast<uint>(frozen_mask_size) && frozen_mask[prim])
-            return;
-        if (deleted_mask != nullptr && static_cast<std::size_t>(prim) < deleted_mask_size && deleted_mask[prim])
-            return;
-        if (skip_mask != nullptr && static_cast<std::size_t>(prim) < skip_mask_size && skip_mask[prim])
-            return;
-
-        float* const s = scaling_param + static_cast<std::size_t>(prim) * 3u;
-        float vals[3] = {s[0], s[1], s[2]};
-        if (!isfinite(vals[0]) || !isfinite(vals[1]) || !isfinite(vals[2]))
-            return;
-
-        uint32_t upper_clamped_mask = 0u;
-        uint32_t lower_clamped_mask = 0u;
-
-        if (log_max_ratio > 0.0f || log_min_thickness < 0.0f) {
-            int max_ax = 0;
-            float s_max = vals[0];
-            if (vals[1] > s_max) {
-                max_ax = 1;
-                s_max = vals[1];
-            }
-            if (vals[2] > s_max) {
-                max_ax = 2;
-                s_max = vals[2];
-            }
-            int min_ax = 0;
-            float s_min = vals[0];
-            if (vals[1] < s_min) {
-                min_ax = 1;
-                s_min = vals[1];
-            }
-            if (vals[2] < s_min) {
-                min_ax = 2;
-                s_min = vals[2];
-            }
-            float s_mid = s_max;
-            if (max_ax != min_ax) {
-                const int mid_ax = 3 - max_ax - min_ax;
-                s_mid = vals[mid_ax];
-            }
-            if (log_max_ratio > 0.0f) {
-                const float cap = s_mid + log_max_ratio;
-                if (s_max > cap) {
-                    vals[max_ax] = cap;
-                    upper_clamped_mask |= (1u << max_ax);
-                }
-            }
-            if (log_min_thickness < 0.0f &&
-                !(flat_skip_mask != nullptr && static_cast<std::size_t>(prim) < flat_skip_mask_size && flat_skip_mask[prim])) {
-                const float floor_val = s_mid + log_min_thickness;
-                if (s_min < floor_val) {
-                    vals[min_ax] = floor_val;
-                    lower_clamped_mask |= (1u << min_ax);
-                }
-            }
-        }
-
-        const uint32_t clamped_mask = upper_clamped_mask | lower_clamped_mask;
-        if (clamped_mask == 0u)
-            return;
-
-#pragma unroll
-        for (int a = 0; a < 3; ++a) {
-            if (clamped_mask & (1u << a))
-                s[a] = vals[a];
-        }
-
-        if (joint_bits == 16 && joint_packed != nullptr && joint_bounds != nullptr) {
-            using C16 = lfs::training::joint_adam::DeviceCodec<16>;
-            const float4 old_mm = *reinterpret_cast<const float4*>(joint_bounds + 4u * bidx);
-            const float u_span = old_mm.y - old_mm.x;
-            if (u_span >= lfs::training::joint_adam::kEpsDevice && old_mm.x <= 0.0f && 0.0f <= old_mm.y) {
-                const float inv_u = 1.0f / u_span;
-                const uint16_t u0_q_base = static_cast<uint16_t>(
-                    fminf(fmaxf(roundf(C16::kQMax * (-old_mm.x) * inv_u), 0.0f), C16::kQMax));
-                const float u_dec_base = old_mm.x + u_span * (static_cast<float>(u0_q_base) * C16::kInvQMax);
-                uint16_t u0_q_ge0 = u0_q_base;
-                if (u_dec_base < 0.0f && u0_q_ge0 < 65535u)
-                    ++u0_q_ge0;
-                uint16_t u0_q_le0 = u0_q_base;
-                if (u_dec_base > 0.0f && u0_q_le0 > 0u)
-                    --u0_q_le0;
-                auto* const p16 = reinterpret_cast<uint16_t*>(joint_packed);
-#pragma unroll
-                for (int a = 0; a < 3; ++a) {
-                    const uint32_t bit = 1u << a;
-                    if (clamped_mask & bit) {
-                        const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
-                        const float2 raw_us = C16::decode_us(joint_packed, cell, old_mm);
-                        const float sqrt_g2 = C16::inverse_sqrt_g2(raw_us.y);
-                        if (sqrt_g2 * sqrt_g2 > 0.0f) {
-                            if ((upper_clamped_mask & bit) && raw_us.x < 0.0f) {
-                                p16[cell * 2 + 0] = u0_q_ge0;
-                            } else if ((lower_clamped_mask & bit) && raw_us.x > 0.0f) {
-                                p16[cell * 2 + 0] = u0_q_le0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     __device__ __forceinline__ void apply_elongation_clamp_fused(
@@ -2511,27 +2352,6 @@ namespace fast_lfs::rasterization::kernels::backward {
             camera_xyz, dt, valid_bperp, ray_depth_far_limit);
     }
 
-    static __device__ __noinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward_noinline(
-        const float3 grad_plane,
-        const bool surface_depth,
-        const float depth_safe,
-        const float3 mean3d,
-        const float3 cam_pos,
-        const float4 w2c_r1,
-        const float4 w2c_r2,
-        const float fx,
-        const float fy,
-        const mat3x3 rotation,
-        const float3 raw_scale,
-        const float3 variance,
-        const float3 cov2d,
-        const float4 conic_opacity,
-        const float kernel_size) {
-        return accumulate_depth_plane_backward(
-            grad_plane, surface_depth, depth_safe, mean3d, cam_pos,
-            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, cov2d, conic_opacity, kernel_size);
-    }
-
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     // Visible geometry + sh0 half of sparse backward preprocessing: launched per 256-splat
     // block so all geometry + 16-bit moment accesses are 100% coalesced and bounds are CTA-uniform.
@@ -2768,20 +2588,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const float4 w2c_r2 = w2c[1];
                 const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
 
-                const float tx = clamp(x, clip_left, clip_right);
-                const float ty = clamp(y, clip_top, clip_bottom);
-                const float j11 = fx * inv_depth;
-                const float j13 = -j11 * tx;
-                const float j22 = fy * inv_depth;
-                const float j23 = -j22 * ty;
-                float3 jw_r1 = make_float3(
-                    j11 * w2c_r1.x + j13 * w2c_r3.x,
-                    j11 * w2c_r1.y + j13 * w2c_r3.y,
-                    j11 * w2c_r1.z + j13 * w2c_r3.z);
-                float3 jw_r2 = make_float3(
-                    j22 * w2c_r2.x + j23 * w2c_r3.x,
-                    j22 * w2c_r2.y + j23 * w2c_r3.y,
-                    j22 * w2c_r2.z + j23 * w2c_r3.z);
+                EwaJacobian jac = ewa_jacobian(
+                    x, y, inv_depth, fx, fy, clip_left, clip_right, clip_top, clip_bottom, w2c_r1, w2c_r2, w2c_r3);
                 [[maybe_unused]] native::Projection<float> projection;
                 if constexpr (NATIVE) {
                     projection = native::project<float>(
@@ -2789,8 +2597,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                         w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
                         w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
                         depth);
-                    jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
-                    jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
+                    jac.jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
+                    jac.jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
                 }
 
                 float3 jwc_r1;
@@ -2806,19 +2614,19 @@ namespace fast_lfs::rasterization::kernels::backward {
                     const float rs31 = rotation.m31 * variance.x, rs32 = rotation.m32 * variance.y, rs33 = rotation.m33 * variance.z;
                     const float c33 = rs31 * rotation.m31 + rs32 * rotation.m32 + rs33 * rotation.m33;
                     jwc_r1 = make_float3(
-                        jw_r1.x * c11 + jw_r1.y * c12 + jw_r1.z * c13,
-                        jw_r1.x * c12 + jw_r1.y * c22 + jw_r1.z * c23,
-                        jw_r1.x * c13 + jw_r1.y * c23 + jw_r1.z * c33);
+                        jac.jw_r1.x * c11 + jac.jw_r1.y * c12 + jac.jw_r1.z * c13,
+                        jac.jw_r1.x * c12 + jac.jw_r1.y * c22 + jac.jw_r1.z * c23,
+                        jac.jw_r1.x * c13 + jac.jw_r1.y * c23 + jac.jw_r1.z * c33);
                     jwc_r2 = make_float3(
-                        jw_r2.x * c11 + jw_r2.y * c12 + jw_r2.z * c13,
-                        jw_r2.x * c12 + jw_r2.y * c22 + jw_r2.z * c23,
-                        jw_r2.x * c13 + jw_r2.y * c23 + jw_r2.z * c33);
+                        jac.jw_r2.x * c11 + jac.jw_r2.y * c12 + jac.jw_r2.z * c13,
+                        jac.jw_r2.x * c12 + jac.jw_r2.y * c22 + jac.jw_r2.z * c23,
+                        jac.jw_r2.x * c13 + jac.jw_r2.y * c23 + jac.jw_r2.z * c33);
                 }
 
                 const float kernel_size = (MIP_FILTER ? config::dilation_mip_filter : config::dilation) * dilation_scale;
-                const float raw_a = dot(jwc_r1, jw_r1);
-                const float raw_b = dot(jwc_r1, jw_r2);
-                const float raw_c = dot(jwc_r2, jw_r2);
+                const float raw_a = dot(jwc_r1, jac.jw_r1);
+                const float raw_b = dot(jwc_r1, jac.jw_r2);
+                const float raw_c = dot(jwc_r2, jac.jw_r2);
                 const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
                 const float aa = a * a, bb = b * b, cc = c * c;
                 const float ac = a * c, ab = a * b, bc = b * c;
@@ -2889,28 +2697,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                     }
                 }
 
-                dL_dcov3d = {
-                    (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
-                    (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
-                    (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
-                    (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
-                    (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
-                    (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z,
-                };
+                dL_dcov3d = cov3d_gradient(jac.jw_r1, jac.jw_r2, dL_dcov2d);
 
-                const float3 dL_djw_r1 = 2.0f * make_float3(
-                                                    jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
-                                                    jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
-                                                    jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
-                const float3 dL_djw_r2 = 2.0f * make_float3(
-                                                    jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
-                                                    jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
-                                                    jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
-
-                const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
-                const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
-                const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
-                const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
+                const float3 dL_djw_r1 = jw_row_gradient(jwc_r1, jwc_r2, dL_dcov2d.x, dL_dcov2d.y);
+                const float3 dL_djw_r2 = jw_row_gradient(jwc_r1, jwc_r2, dL_dcov2d.y, dL_dcov2d.z);
 
                 float2 dL_dmean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
                 float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f);
@@ -2918,20 +2708,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                     dL_dmean2d += depth_plane_bwd.dL_dmean2d;
                     dL_ddepth += depth_plane_bwd.dL_ddepth;
                 }
-                float3 dL_dmean3d_cam = make_float3(
-                    j11 * dL_dmean2d.x,
-                    j22 * dL_dmean2d.y,
-                    -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
-                const bool valid_x = x >= clip_left && x <= clip_right;
-                const bool valid_y = y >= clip_top && y <= clip_bottom;
-                if (valid_x)
-                    dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
-                if (valid_y)
-                    dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
-                const float factor_x = 1.0f + static_cast<float>(valid_x);
-                const float factor_y = 1.0f + static_cast<float>(valid_y);
-                dL_dmean3d_cam.z +=
-                    (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
+                float3 dL_dmean3d_cam = ewa_mean3d_cam_gradient(
+                    jac, x, y, inv_depth, clip_left, clip_right, clip_top, clip_bottom, dL_dmean2d, dL_ddepth,
+                    dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
                 if constexpr (NATIVE)
                     dL_dmean3d_cam = native::mean3d_cam_grad(lens.calibration..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                              dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
@@ -3299,14 +3078,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                             (invis_adam.dc_reg_weight > 0.0f) ? (2.0f * invis_adam.dc_reg_weight / 3.0f) : 0.0f;
                         if constexpr (LAZY_MEANS) {
                             adam_catchup_row_16_lazy<3, false>(
-                                invis_adam.means, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
+                                invis_adam.means, primitive_idx, blockIdx.x, invis_adam.beta2,
                                 invis_adam.eps, lazy, missed, invis_adam.step_seed, 0);
                         }
                         adam_catchup_row_16_lazy<4, false>(
-                            invis_adam.rotation, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
+                            invis_adam.rotation, primitive_idx, blockIdx.x, invis_adam.beta2,
                             invis_adam.eps, lazy, missed, invis_adam.step_seed, 3);
                         adam_catchup_row_16_lazy<3, true>(
-                            invis_adam.sh0, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
+                            invis_adam.sh0, primitive_idx, blockIdx.x, invis_adam.beta2,
                             invis_adam.eps, lazy, missed, invis_adam.step_seed, 1, 0.5f / kSh0Lazy, dc_scale);
                     }
                     invis_adam.geom_last_step[primitive_idx] = encode_lazy_step(invis_adam.step_seed);
@@ -3434,14 +3213,14 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float dc_scale = (geom.dc_reg_weight > 0.0f) ? (2.0f * geom.dc_reg_weight / 3.0f) : 0.0f;
         if (geom.lazy_means) {
             adam_catchup_row_16_lazy<3, false>(
-                geom.means, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
+                geom.means, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
                 lazy, dt, geom.step_seed, 0);
         }
         adam_catchup_row_16_lazy<4, false>(
-            geom.rotation, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
+            geom.rotation, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
             lazy, dt, geom.step_seed, 3);
         adam_catchup_row_16_lazy<3, true>(
-            geom.sh0, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
+            geom.sh0, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
             lazy, dt, geom.step_seed, 1, 0.5f / kSh0, dc_scale);
         geom.geom_last_step[primitive_idx] = encode_lazy_step(geom.step_seed);
     }
@@ -3467,8 +3246,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             using C8 = lfs::training::joint_adam::DeviceCodec<8>;
             float4* const bptr = reinterpret_cast<float4*>(sh_adam.shN.joint_bounds) + blockIdx.x;
             float4 mm_lut = *bptr;
-            if (mm_lut.x == 0.0f && mm_lut.y == 0.0f && mm_lut.z == 0.0f && mm_lut.w == 0.0f) {
-                mm_lut = make_float4(-kSparseMinU8, kSparseMinU8 * kQ8ZeroExactHiRatio, 0.0f, kSparseMinS8);
+            if (ShMomentBounds::unset(mm_lut)) {
+                mm_lut = ShMomentBounds::initial();
                 if (threadIdx.x == 0)
                     *bptr = mm_lut;
             }
@@ -3567,6 +3346,88 @@ namespace fast_lfs::rasterization::kernels::backward {
                 atomicMax(dst, max_bits);
         }
 #endif
+    }
+
+    // Row of the visible work list for one tile-list entry. An entry that points outside the list is
+    // reported in the status buffer and returns false.
+    __device__ __forceinline__ bool resolve_contributor(
+        const uint* __restrict__ instance_primitive_indices,
+        const uint* __restrict__ primitive_work_indices,
+        const uint n_primitives,
+        const uint n_visible,
+        const uint n_instances,
+        const uint2 tile_instance_range,
+        const uint tile_idx,
+        const int entry,
+        FastGSForwardStatus* __restrict__ status,
+        uint& work_idx) {
+        const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
+        const uint raw_id = instance_primitive_indices[instance_idx];
+        work_idx = raw_id;
+        bool valid = false;
+        if (primitive_work_indices != nullptr) {
+            if (raw_id < n_primitives) {
+                work_idx = primitive_work_indices[raw_id];
+                valid = work_idx < n_visible;
+            }
+        } else {
+            valid = work_idx < n_visible;
+        }
+        if (!valid)
+            report_fastgs_status(
+                status,
+                kFastGSForwardStatusPrimitiveIndexOutOfRange,
+                instance_idx,
+                tile_idx,
+                raw_id,
+                make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
+                primitive_work_indices != nullptr ? n_primitives : n_visible,
+                raw_id);
+        return valid;
+    }
+
+    // Compacts the next hits of a tile list into the warp's staging slice. Reads up to four 32-entry
+    // coverage chunks in one load wave, keeps at most 32 hits, and advances cursor past the chunks it
+    // used. BACK_TO_FRONT counts cursor down from the list end, otherwise it counts up from the start.
+    // coverage_at(entry) reads the 8-bit coverage, store(slot, entry) receives each hit; the return
+    // value is the number of hits.
+    template <bool BACK_TO_FRONT, class Coverage, class Store>
+    __device__ __forceinline__ int compact_warp_hits(
+        const Coverage& coverage_at,
+        const int list_size,
+        const unsigned subtile_bit,
+        const uint warp_base,
+        const unsigned lane,
+        int& cursor,
+        const Store& store) {
+        const auto entry_at = [&](const int c) {
+            return BACK_TO_FRONT ? cursor - 1 - c * 32 - static_cast<int>(lane)
+                                 : cursor + c * 32 + static_cast<int>(lane);
+        };
+        const unsigned lanes_below = (1u << lane) - 1u;
+        unsigned char coverage[4];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int e = entry_at(c);
+            const bool in_list = BACK_TO_FRONT ? e >= 0 : e < list_size;
+            coverage[c] = in_list ? coverage_at(e) : 0u;
+        }
+        int n_hits = 0;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (BACK_TO_FRONT ? cursor <= 0 : cursor >= list_size)
+                break;
+            const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
+            const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
+            const int count = __popc(chunk_mask);
+            if (n_hits + count > 32)
+                break;
+            if (chunk_hit)
+                store(warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below), entry_at(0));
+            n_hits += count;
+            cursor += BACK_TO_FRONT ? -32 : 32;
+        }
+        return n_hits;
     }
 
     // ---------------------------------------------------------------------------
@@ -4028,28 +3889,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
                 const unsigned coverage = contributor_masks != nullptr ? contributor_masks[instance_idx] : 0xffu;
                 if (WARP_CULL_MODE == 1 || (coverage & warp_regions) != 0u) {
-                    const uint raw_id = instance_primitive_indices[instance_idx];
-                    uint work_idx = raw_id;
-                    bool valid = false;
-                    if (primitive_work_indices != nullptr) {
-                        if (raw_id < n_primitives) {
-                            work_idx = primitive_work_indices[raw_id];
-                            valid = work_idx < n_visible;
-                        }
-                    } else {
-                        valid = work_idx < n_visible;
-                    }
-                    if (!valid) {
-                        report_fastgs_status(
-                            status,
-                            kFastGSForwardStatusPrimitiveIndexOutOfRange,
-                            instance_idx,
-                            tile_idx,
-                            raw_id,
-                            make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                            primitive_work_indices != nullptr ? n_primitives : n_visible,
-                            raw_id);
-                    } else {
+                    uint work_idx;
+                    if (resolve_contributor(
+                            instance_primitive_indices, primitive_work_indices, n_primitives, n_visible, n_instances,
+                            tile_instance_range, tile_idx, entry, status, work_idx)) {
                         hit_top = (WARP_CULL_MODE == 1) || ((coverage & top_bit) != 0u);
                         hit_bot = (WARP_CULL_MODE == 1) || ((coverage & bot_bit) != 0u);
                         if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
@@ -4412,7 +4255,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float4 s_cb2[64];  // {cb2.x, cb2.y, cb2.z, color.y}
         __shared__ float3 s_depth_plane[DEPTH_CHANNEL ? 64 : 1];
         const uint warp_base = local_warp * 32u;
-        const unsigned lanes_below = (1u << lane) - 1u;
         const uint last_key = ::min(last, 0x1fffffffu) << 3;
 
         // Masked-out regions have no gradient, error or edge weight in the whole warp. All sums are
@@ -4436,28 +4278,10 @@ namespace fast_lfs::rasterization::kernels::backward {
             int remaining = traversal_count;
             while (remaining > 0) {
                 // Same coverage scan as the gradient walk below.
-                unsigned char coverage[4];
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const int e = remaining - 1 - c * 32 - static_cast<int>(lane);
-                    coverage[c] = e >= 0 ? contributor_masks[tile_instance_range.x + static_cast<uint>(e)] : 0u;
-                }
-                int n_hits = 0;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    if (remaining <= 0)
-                        break;
-                    const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
-                    const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
-                    const int count = __popc(chunk_mask);
-                    if (n_hits + count > 32)
-                        break;
-                    if (chunk_hit)
-                        s_meta[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)].x =
-                            static_cast<uint>(remaining - 1 - static_cast<int>(lane));
-                    n_hits += count;
-                    remaining -= 32;
-                }
+                const int n_hits = compact_warp_hits<true>(
+                    [&](const int e) { return contributor_masks[tile_instance_range.x + static_cast<uint>(e)]; },
+                    traversal_count, subtile_bit, warp_base, lane, remaining,
+                    [&](const uint slot, const int e) { s_meta[slot].x = static_cast<uint>(e); });
                 if (n_hits == 0)
                     continue;
                 __syncwarp();
@@ -4466,28 +4290,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                 if (static_cast<int>(lane) < n_hits) {
                     const int entry = static_cast<int>(s_meta[warp_base + lane].x);
                     const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
-                    const uint raw_id = instance_primitive_indices[instance_idx];
-                    uint work_idx = raw_id;
-                    bool valid = false;
-                    if (primitive_work_indices != nullptr) {
-                        if (raw_id < n_primitives) {
-                            work_idx = primitive_work_indices[raw_id];
-                            valid = work_idx < n_visible;
-                        }
-                    } else {
-                        valid = work_idx < n_visible;
-                    }
-                    if (!valid) {
-                        report_fastgs_status(
-                            status,
-                            kFastGSForwardStatusPrimitiveIndexOutOfRange,
-                            instance_idx,
-                            tile_idx,
-                            raw_id,
-                            make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                            primitive_work_indices != nullptr ? n_primitives : n_visible,
-                            raw_id);
-                    } else {
+                    uint work_idx;
+                    if (resolve_contributor(
+                            instance_primitive_indices, primitive_work_indices, n_primitives, n_visible, n_instances,
+                            tile_instance_range, tile_idx, entry, status, work_idx)) {
                         if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
                             primitive_touched[work_idx] = 1u;
                         if constexpr (kSumsWithoutSignal) {
@@ -4642,28 +4448,10 @@ namespace fast_lfs::rasterization::kernels::backward {
         while (end > 0) {
             // Scan up to four 32-entry coverage chunks in one load wave and compact their
             // hits (at most 32) so a single parallel wave gathers the projected records.
-            unsigned char coverage[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const int e = end - 1 - c * 32 - static_cast<int>(lane);
-                coverage[c] = e >= 0 ? contributor_masks[tile_instance_range.x + static_cast<uint>(e)] : 0u;
-            }
-            int n_hits = 0;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                if (end <= 0)
-                    break;
-                const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
-                const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
-                const int count = __popc(chunk_mask);
-                if (n_hits + count > 32)
-                    break;
-                if (chunk_hit)
-                    s_meta[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)].x =
-                        static_cast<uint>(end - 1 - static_cast<int>(lane));
-                n_hits += count;
-                end -= 32;
-            }
+            const int n_hits = compact_warp_hits<true>(
+                [&](const int e) { return contributor_masks[tile_instance_range.x + static_cast<uint>(e)]; },
+                traversal_count, subtile_bit, warp_base, lane, end,
+                [&](const uint slot, const int e) { s_meta[slot].x = static_cast<uint>(e); });
             if (n_hits == 0)
                 continue;
             __syncwarp();
@@ -4675,28 +4463,10 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             bool valid_hit = false;
             if (hit) {
-                const uint raw_id = instance_primitive_indices[instance_idx];
-                uint work_idx = raw_id;
-                bool valid = false;
-                if (primitive_work_indices != nullptr) {
-                    if (raw_id < n_primitives) {
-                        work_idx = primitive_work_indices[raw_id];
-                        valid = work_idx < n_visible;
-                    }
-                } else {
-                    valid = work_idx < n_visible;
-                }
-                if (!valid) {
-                    report_fastgs_status(
-                        status,
-                        kFastGSForwardStatusPrimitiveIndexOutOfRange,
-                        instance_idx,
-                        tile_idx,
-                        raw_id,
-                        make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                        primitive_work_indices != nullptr ? n_primitives : n_visible,
-                        raw_id);
-                } else {
+                uint work_idx;
+                if (resolve_contributor(
+                        instance_primitive_indices, primitive_work_indices, n_primitives, n_visible, n_instances,
+                        tile_instance_range, tile_idx, entry, status, work_idx)) {
                     valid_hit = true;
                     // Most hits revisit an already-marked splat; skip the redundant
                     // byte store so its L2 line is not re-dirtied.
@@ -5139,8 +4909,11 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float s_sky_carve_w[64];
 
         const uint warp_base = local_warp * 32u;
-        const unsigned lanes_below = (1u << lane) - 1u;
         const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
+        const auto coverage_at = [&](const int e) -> unsigned char {
+            return contributor_masks != nullptr ? contributor_masks[tile_range.x + static_cast<uint>(e)] : 0xffu;
+        };
+        const auto store_hit = [&](const uint slot, const int e) { s_hit_entry[slot] = e; };
 
         // Pass 1 (only on warps with band-scanned solid pixels): compact hits on
         // contributor_masks before loading projected records, exiting early once z > z_s + back_m.
@@ -5152,33 +4925,8 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             int pos = 0;
             while (pos < n_points_total && __any_sync(0xffffffffu, scan_live)) {
-                unsigned char coverage[4];
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    const int e = pos + c * 32 + static_cast<int>(lane);
-                    coverage[c] = (e < n_points_total)
-                                      ? (contributor_masks != nullptr
-                                             ? contributor_masks[tile_range.x + static_cast<uint>(e)]
-                                             : static_cast<unsigned char>(0xffu))
-                                      : 0u;
-                }
-                int n_hits = 0;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    if (pos >= n_points_total)
-                        break;
-                    const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
-                    const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
-                    const int count = __popc(chunk_mask);
-                    if (n_hits + count > 32)
-                        break;
-                    if (chunk_hit) {
-                        s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
-                            pos + static_cast<int>(lane);
-                    }
-                    n_hits += count;
-                    pos += 32;
-                }
+                const int n_hits = compact_warp_hits<false>(
+                    coverage_at, n_points_total, subtile_bit, warp_base, lane, pos, store_hit);
                 if (n_hits == 0)
                     continue;
                 __syncwarp();
@@ -5255,33 +5003,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         float transmittance = 1.0f;
         int pos = 0;
         while (pos < n_points_total && __any_sync(0xffffffffu, live)) {
-            unsigned char coverage[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                const int e = pos + c * 32 + static_cast<int>(lane);
-                coverage[c] = (e < n_points_total)
-                                  ? (contributor_masks != nullptr
-                                         ? contributor_masks[tile_range.x + static_cast<uint>(e)]
-                                         : static_cast<unsigned char>(0xffu))
-                                  : 0u;
-            }
-            int n_hits = 0;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                if (pos >= n_points_total)
-                    break;
-                const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
-                const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
-                const int count = __popc(chunk_mask);
-                if (n_hits + count > 32)
-                    break;
-                if (chunk_hit) {
-                    s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
-                        pos + static_cast<int>(lane);
-                }
-                n_hits += count;
-                pos += 32;
-            }
+            const int n_hits = compact_warp_hits<false>(
+                coverage_at, n_points_total, subtile_bit, warp_base, lane, pos, store_hit);
             if (n_hits == 0)
                 continue;
             __syncwarp();

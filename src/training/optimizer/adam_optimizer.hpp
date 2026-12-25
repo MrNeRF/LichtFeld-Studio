@@ -12,6 +12,7 @@
 #include <cuda_runtime_api.h>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -33,8 +34,9 @@
  */
 
 namespace fast_lfs::optimizer {
+    struct JointZeroBatchEntry;
     struct ShNColorGradSource;
-}
+} // namespace fast_lfs::optimizer
 
 namespace lfs::training {
 
@@ -165,6 +167,13 @@ namespace lfs::training {
         [[nodiscard]] bool has_standalone_lazy_adam() const noexcept {
             return lazy_shn_standalone_ || lazy_geom_standalone_;
         }
+        // True while rows still owe lazy steps, so their sh0, rotation and SH-rest lag behind the last step.
+        [[nodiscard]] bool has_unsettled_rows() const noexcept {
+            return rows_unsettled_ && (lazy_last_step_.is_valid() || geom_last_step_.is_valid());
+        }
+        // Iteration of the last committed FastGS step.
+        [[nodiscard]] int fused_step_iteration() const noexcept { return static_cast<int>(fused_step_iteration_); }
+        void mark_rows_settled() noexcept { rows_unsettled_ = false; }
         [[nodiscard]] cudaStream_t last_execution_stream() const noexcept { return last_execution_stream_; }
         void set_frozen_mask(lfs::core::Tensor mask);
         [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
@@ -312,6 +321,9 @@ namespace lfs::training {
         void sync_param_lr_cache() noexcept;
         void flush_lazy_geom_internal(cudaStream_t stream, std::uint32_t target_step);
         void flush_lazy_shn_internal(cudaStream_t stream, std::uint32_t target_step);
+        // The joint moments of one group as a reset target; empty when the group has none.
+        [[nodiscard]] std::optional<fast_lfs::optimizer::JointZeroBatchEntry> joint_zero_entry(ParamType type) const;
+        void zero_moment_rows(std::span<const ParamType> types, const int64_t* indices_device, size_t n_indices);
         static void note_slow_path_grow(const char* site, const std::string& name);
         std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
@@ -357,10 +369,7 @@ namespace lfs::training {
         std::uint32_t last_geom_committed_step_ = 0u;
         bool lazy_shn_standalone_ = false;
         bool lazy_geom_standalone_ = false;
-
-        static constexpr std::uint16_t encode_lazy_step_host(const std::uint32_t step) noexcept {
-            return step == 0u ? 0u : static_cast<std::uint16_t>(1u + ((step - 1u) % 65535u));
-        }
+        bool rows_unsettled_ = false;
 
         std::uint16_t* ensure_lazy_step_buffer(
             lfs::core::Tensor& buf, size_t n_live, std::uint32_t init_committed_step, cudaStream_t stream);

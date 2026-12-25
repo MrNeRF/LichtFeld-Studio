@@ -5,6 +5,7 @@
 #pragma once
 
 #include "blob_seeding.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
 #include "istrategy.hpp"
@@ -94,16 +95,6 @@ namespace lfs::training {
     // Child rows of one split chunk in parent order: the reused free slots, then the appended rows.
     lfs::core::Tensor split_child_rows(const lfs::core::Tensor& reused_rows, size_t first_appended_row, size_t appended);
 
-    // Multipliers of opacity_decay for a transparent and for a fully opaque splat.
-    struct OpacityDecayScales {
-        float haze = 1.0f;
-        float solid = 1.0f;
-        friend bool operator==(const OpacityDecayScales&, const OpacityDecayScales&) = default;
-    };
-
-    // The fast schedule's split: the full rate on haze, the 30k schedule's per-step rate on solid splats.
-    [[nodiscard]] OpacityDecayScales fast_opacity_decay_scales(float rate_scale, size_t refine_every) noexcept;
-
     class MRNF : public IStrategy, public ICheckpointStateAdopter, public ITemporalTrainingStrategy {
     public:
         MRNF() = delete;
@@ -183,8 +174,7 @@ namespace lfs::training {
         void set_coarse_resolution_cap(float cap_fraction) override;
         // True once the blob seeder has seen what the sampler will show it.
         [[nodiscard]] bool blob_views_complete() const noexcept;
-        [[nodiscard]] double refine_rate_scale() const noexcept;
-        [[nodiscard]] OpacityDecayScales opacity_decay_scales() const noexcept;
+        [[nodiscard]] const lfs::core::param::SchedulePolicy& schedule() const noexcept { return _schedule; }
         // What the schedule makes of the private state at `iter`, read by tests only.
         struct DebugState {
             float coarse_resolution_cap;
@@ -202,7 +192,9 @@ namespace lfs::training {
                     .growth_capacity = growth_capacity(iter),
                     .exchange_quota = exchange_quota(iter, live, 0)};
         }
-        [[nodiscard]] size_t current_retire_quota(int iter, int first_iter, int stop, size_t live) const;
+        // MRNF_RETIRE_SHARE x rate x live at iter, tapering linearly from first_iter (the first refine at the
+        // cap) to 0 at stop; 0 before the cap.
+        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live, double rate = 1.0);
         // The shape regularisers act on rendered splats only.
         bool regularize_rendered_only() const override { return true; }
 
@@ -325,9 +317,6 @@ namespace lfs::training {
         void flush_blend_peak_scale();
         void fold_blend_peak();
         void retire_lowest_reach(int iter, lfs::core::Tensor& prune_mask);
-        // MRNF_RETIRE_SHARE x live at iter, tapering linearly from first_iter (the first refine at the
-        // cap) to 0 at stop; 0 before the cap.
-        [[nodiscard]] static size_t retire_count(int iter, int first_iter, int stop, size_t live);
         // Adds the retirees to prune_mask and returns their count.
         size_t mark_retirees(int iter, lfs::core::Tensor& prune_mask);
         void update_covered_size_floor(const lfs::core::Tensor& prune_mask);
@@ -423,6 +412,7 @@ namespace lfs::training {
         std::unique_ptr<ExponentialLR> _scheduler;
         lfs::core::SplatData* _splat_data = nullptr;
         std::unique_ptr<const lfs::core::param::OptimizationParameters> _params;
+        lfs::core::param::SchedulePolicy _schedule; // of _params
 
         std::shared_ptr<CameraDataset> _views;
 

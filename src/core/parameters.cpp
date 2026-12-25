@@ -814,15 +814,6 @@ namespace lfs::core {
                        : 0.0f;
         }
 
-        int OptimizationParameters::calibration_correction_start_iteration() const {
-            if (fast_schedule)
-                return std::clamp(static_cast<int>(std::lround(0.033 * static_cast<double>(iterations))),
-                                  300, CALIBRATION_CORRECTION_START_ITER);
-            // A scaler of zero or below means no step scaling; the field never starts on the untrained scene.
-            const float scaler = steps_scaler > 0.f ? steps_scaler : 1.f;
-            return std::max(1, static_cast<int>(std::lround(CALIBRATION_CORRECTION_START_ITER * scaler)));
-        }
-
         void OptimizationParameters::apply_step_scaling() {
             if (steps_scaler <= 0.f || steps_scaler == 1.f)
                 return;
@@ -902,14 +893,6 @@ namespace lfs::core {
             }
         }
 
-        float OptimizationParameters::fast_lr_compression() const {
-            if (!fast_schedule || !is_mrnf_strategy(strategy))
-                return 1.0f;
-            const float classic_iterations = 30'000.0f * std::max(image_count_scaler, 1.0f);
-            return std::clamp(classic_iterations / static_cast<float>(std::max<size_t>(iterations, 1)),
-                              1.0f, kAutomaticMrnfLrBoostCap);
-        }
-
         void OptimizationParameters::freeze_all_but_colors() {
             fast_schedule = false; // Its short warm-ups would replace the ones set below
             enable_sparsity = false;
@@ -975,46 +958,6 @@ namespace lfs::core {
                 grow_fraction = mrnf_grow_fraction_for_capacity(max_cap);
             if (shs_lr < 0.0f)
                 shs_lr = mrnf_shs_lr_for_capacity(max_cap);
-        }
-
-        int OptimizationParameters::resolved_ppisp_controller_activation_step(const int total_iterations) const {
-            if (ppisp_controller_activation_step >= 0)
-                return ppisp_controller_activation_step;
-
-            if (fast_schedule) {
-                const int tail = std::clamp(static_cast<int>(std::lround(0.15 * total_iterations)), 1500, 5000);
-                return tail >= total_iterations ? 0 : total_iterations - tail;
-            }
-            const float clamped_scaler = std::max(steps_scaler, 1.0f);
-            const double tail = std::round(static_cast<double>(5000.0f * clamped_scaler));
-            return tail >= total_iterations ? 0 : total_iterations - static_cast<int>(tail);
-        }
-
-        namespace {
-            // A start or warm-up step of the automatic schedule: a share of the run, at most the classic step.
-            int automatic_step(const double fraction, const int total_iterations, const int minimum, const int classic) {
-                return std::clamp(static_cast<int>(std::lround(fraction * std::max(1, total_iterations))), minimum, classic);
-            }
-        } // namespace
-
-        int OptimizationParameters::resolved_gradient_loss_start_step(const int total_iterations) const noexcept {
-            constexpr int classic = 2000;
-            return fast_schedule ? automatic_step(0.067, total_iterations, 500, classic) : classic;
-        }
-
-        int OptimizationParameters::resolved_ppisp_warmup_steps(const int total_iterations) const noexcept {
-            return fast_schedule ? std::min(ppisp_warmup_steps, automatic_step(0.030, total_iterations, 200, 500))
-                                 : ppisp_warmup_steps;
-        }
-
-        int OptimizationParameters::resolved_bilateral_grid_warmup_steps(const int total_iterations) const noexcept {
-            constexpr int classic = 1000;
-            return fast_schedule ? automatic_step(0.033, total_iterations, 300, classic) : classic;
-        }
-
-        int OptimizationParameters::resolved_mrnf_ghost_prune_start_iter(const int total_iterations) const noexcept {
-            constexpr int classic = 3000;
-            return fast_schedule ? automatic_step(0.10, total_iterations, 800, classic) : classic;
         }
 
         bool is_eval_mask_box(const std::string_view spec) {

@@ -3519,29 +3519,39 @@ def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(
     assert '<option value="lidar"' in rml
 
 
-def _schedule_params(**overrides):
-    values = dict(
-        has_params=lambda: True, strategy="mrnf", training_profile="sfm",
-        training_schedule="fast", gut=False, use_lidar_priors=False,
-        colors_only=False, temporal_training=False, auto_schedule_locked=True,
-    )
-    values.update(overrides)
-    params = SimpleNamespace(**values)
-    params.applied = []
+class _ScheduleParams:
+    """Stands in for the C++ parameters, which own the schedule's names and where it applies."""
 
-    def _apply(schedule):
-        params.applied.append(schedule)
-        params.training_schedule = schedule
+    supports_training_schedule = True
+    temporal_training = False
+    auto_schedule_locked = True
 
-    params.apply_training_schedule = _apply
-    return params
+    def __init__(self, schedule="fast"):
+        self.applied = []
+        self._schedule = schedule
+
+    def has_params(self):
+        return True
+
+    def builtin_default(self, prop):
+        assert prop == "training_schedule"
+        return "fast"
+
+    @property
+    def training_schedule(self):
+        return self._schedule
+
+    @training_schedule.setter
+    def training_schedule(self, schedule):
+        self.applied.append(schedule)
+        self._schedule = schedule
 
 
 def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
     training_panel_module, monkeypatch
 ):
     module = training_panel_module
-    params = _schedule_params()
+    params = _ScheduleParams()
     applied = params.applied
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
 
@@ -3562,29 +3572,21 @@ def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
     assert get_schedule() == "linear"
     assert len(refreshed) == 1
 
-    # Re-selecting the active schedule, also under its alias, is a no-op.
+    # Re-selecting the active schedule is a no-op.
     set_schedule("linear")
-    set_schedule("classic")
     assert applied == ["linear"]
     assert len(refreshed) == 1
 
-    # Aliases normalize before they are applied.
-    set_schedule("default")
+    set_schedule("fast")
     assert applied == ["linear", "fast"]
-    set_schedule("auto")
-    assert applied == ["linear", "fast"]
-    set_schedule("classic")
-    assert applied == ["linear", "fast", "linear"]
-    set_schedule("auto")
-    assert applied == ["linear", "fast", "linear", "fast"]
-    assert len(refreshed) == 4
+    assert len(refreshed) == 2
 
     # Switching is blocked once configuration editing is locked (e.g., training active).
     monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
     set_schedule("linear")
-    assert applied == ["linear", "fast", "linear", "fast"]
+    assert applied == ["linear", "fast"]
     assert params.training_schedule == "fast"
-    assert len(refreshed) == 4
+    assert len(refreshed) == 2
 
     # Training RML exposes Schedule directly after Profile, hidden where it does not apply.
     project_root = Path(__file__).parent.parent.parent
@@ -3597,53 +3599,38 @@ def test_training_schedule_selector_switches_fast_and_linear_and_refreshes_ui(
     assert 'data-value="training_schedule"' in row
     assert 'data-if="!pv_search_active && show_training_schedule"' in row
     assert row.index('<option value="fast"') < row.index('<option value="linear"')
-    assert row.count("<option ") == len(module.TRAINING_SCHEDULE_VALUES)
+    assert row.count("<option ") == 2
 
 
-@pytest.mark.parametrize("schedule,expected", [
-    ("fast", "fast"), ("default", "fast"), ("auto", "fast"), ("", "fast"),
-    (None, "fast"), ("unknown", "fast"), (" Linear ", "linear"), ("classic", "linear"),
-])
-def test_training_schedule_names_normalize(training_panel_module, schedule, expected):
-    assert training_panel_module._training_schedule_or_default(schedule) == expected
-
-
-@pytest.mark.parametrize("overrides,visible", [
-    ({}, True),
-    ({"training_schedule": "linear"}, True),
-    ({"training_profile": "default"}, True),
-    ({"strategy": "mcmc"}, False),
-    ({"strategy": "igs+"}, False),
-    ({"training_profile": "lidar"}, False),
-    ({"gut": True}, False),
-    ({"use_lidar_priors": True}, False),
-    ({"colors_only": True}, False),
-    ({"temporal_training": True}, False),
-    ({"has_params": lambda: False}, False),
-])
-def test_training_schedule_row_shows_only_where_both_schedules_apply(
-    training_panel_module, overrides, visible
-):
+def test_training_schedule_row_shows_only_where_both_schedules_apply(training_panel_module):
     module = training_panel_module
-    params = _schedule_params(**overrides)
+    params = _ScheduleParams()
     model = _ModelStub()
     module.TrainingPanel()._bind_visibility(model, lambda: params, lambda: None)
-    assert model.bindings["show_training_schedule"][0]() is visible
-    assert module._supports_training_schedule(params) is visible
+    shown = model.bindings["show_training_schedule"][0]
+    assert shown() is True
+    params.supports_training_schedule = False
+    assert shown() is False
+    params.supports_training_schedule = True
+    params.has_params = lambda: False
+    assert shown() is False
     assert module._supports_training_schedule(None) is False
 
 
 def test_training_schedule_switch_refreshes_step_buffers(training_panel_module, monkeypatch):
     module = training_panel_module
-    params = _ParamsStub()
-    params.iterations = 16_000
+
+    class Params(_ParamsStub):
+        @property
+        def training_schedule(self):
+            return "fast" if self.iterations == 16_000 else "linear"
+
+        @training_schedule.setter
+        def training_schedule(self, schedule):
+            self.iterations = {"fast": 16_000, "linear": 30_000}[schedule]
+
+    params = Params()
     params.training_schedule = "fast"
-
-    def _apply(schedule):
-        params.training_schedule = schedule
-        params.iterations = 30_000
-
-    params.apply_training_schedule = _apply
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     panel = module.TrainingPanel()
     panel._handle = _HandleStub()
@@ -3666,7 +3653,7 @@ def test_training_schedule_switch_refreshes_step_buffers(training_panel_module, 
 
 def test_training_schedule_label_reset_applies_the_fast_schedule(training_panel_module, monkeypatch):
     module = training_panel_module
-    params = _schedule_params(training_schedule="linear")
+    params = _ScheduleParams("linear")
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     panel = module.TrainingPanel()
     monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
@@ -3675,10 +3662,9 @@ def test_training_schedule_label_reset_applies_the_fast_schedule(training_panel_
     assert panel._apply_reset("training_schedule", "fast") is True
     assert params.applied == ["fast"]
 
-    params.training_schedule = "linear"
-    params.gut = True
+    params.supports_training_schedule = False
     assert panel._reset_default("training_schedule") is None
-    params.gut = False
+    params.supports_training_schedule = True
     monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
     assert panel._apply_reset("training_schedule", "fast") is False
     assert params.applied == ["fast"]

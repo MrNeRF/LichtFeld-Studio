@@ -81,16 +81,7 @@ namespace lfs::test {
         };
         const auto rasterize = [&](const gsplat_lfs::IntersectTileResult& isect,
                                    const gsplat_lfs::TileRange tiles) {
-            gsplat_lfs::launch_rasterize_to_pixels_from_world_3dgs_fwd_kernel<3>(
-                in.means, in.quats, in.scales, out.colors.ptr<float>(), in.opacities,
-                in.background, nullptr, in.tile_mask, nullptr, nullptr,
-                1, in.N, static_cast<uint32_t>(isect.n_sort), in.width, in.height, in.tile_size,
-                in.viewmat, in.viewmat_end, in.K, ::PINHOLE, ut_params, in.shutter,
-                nullptr, nullptr, nullptr, out.tile_offsets.ptr<int32_t>(), isect.flatten_ids,
-                out.image.ptr<float>(), out.alpha.ptr<float>(), out.last_ids.ptr<int32_t>(),
-                nullptr, tiles, false, nullptr,
-                global ? out.means2d.ptr<float>() : nullptr,
-                global ? out.radii.ptr<int32_t>() : nullptr);
+            gsplat_lfs::launch_rasterize_fwd({.means = in.means, .quats = in.quats, .scales = in.scales, .colors = out.colors.ptr<float>(), .opacities = in.opacities, .backgrounds = in.background, .masks = in.tile_mask, .N = in.N, .n_isects = static_cast<uint32_t>(isect.n_sort), .image_width = in.width, .image_height = in.height, .tile_size = in.tile_size, .viewmats0 = in.viewmat, .viewmats1 = in.viewmat_end, .Ks = in.K, .rs_type = in.shutter, .tile_offsets = out.tile_offsets.ptr<int32_t>(), .flatten_ids = isect.flatten_ids, .means2d = global ? out.means2d.ptr<float>() : nullptr, .radii = global ? out.radii.ptr<int32_t>() : nullptr, .tiles = tiles}, 3, {out.image.ptr<float>(), out.alpha.ptr<float>(), out.last_ids.ptr<int32_t>()});
             gsplat_lfs::record_intersect_scratch_use(nullptr);
         };
 

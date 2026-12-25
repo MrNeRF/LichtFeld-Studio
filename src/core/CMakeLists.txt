@@ -107,6 +107,7 @@ set(CORE_SOURCES
         provenance.cpp
         reactive_store.cpp
         scene.cpp
+        schedule_policy.cpp
         skybox_shell.cpp
         session_breadcrumb.cpp
         uuid.cpp

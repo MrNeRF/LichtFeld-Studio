@@ -112,8 +112,8 @@ namespace lfs::io {
         // Maximum host RAM for decoded uint8 CHW frames (0 = auto-sized within the host
         // RAM cache budget and earlyoom-safe headroom). Set > 0 to enforce an explicit cap.
         size_t max_decoded_cache_bytes = config::DEFAULT_MAX_DECODED_CACHE_BYTES;
-        // Enable the bounded host-RAM cache for decoded uint8 CHW frames so Epoch 2+
-        // streams directly via reusable pinned staging buffers without re-decoding.
+        // Keep decoded uint8 CHW frames in host RAM, up to the cap, so that later epochs
+        // upload them instead of decoding again.
         bool enable_decoded_u8_cache = true;
     };
 
@@ -333,11 +333,14 @@ namespace lfs::io {
         [[nodiscard]] std::filesystem::path run_spill_directory() const;
 
     private:
+        // An RGB image in [3, height, width] layout.
         struct DecodedU8Frame {
-            uint32_t channels = 0;
-            uint32_t height = 0;
-            uint32_t width = 0;
-            std::vector<uint8_t> pixels;
+            size_t height = 0;
+            size_t width = 0;
+            std::unique_ptr<uint8_t[]> pixels;
+
+            [[nodiscard]] size_t bytes() const { return 3 * height * width; }
+            [[nodiscard]] lfs::core::TensorShape shape() const { return {3, height, width}; }
         };
 
         struct PinnedStagingSlot {
@@ -523,7 +526,7 @@ namespace lfs::io {
 
         void prefetch_thread_func();
         void gpu_batch_decode_thread_func();
-        void cold_process_thread_func(size_t worker_index, cudaStream_t stream);
+        void cold_process_thread_func(cudaStream_t stream);
 
         std::string make_cache_key(const std::filesystem::path& path, const LoadParams& params) const;
         bool decodes_16bit(const LoadParams& params) const { return config_.use_16bit_color || params.decode_16bit; }
@@ -619,6 +622,7 @@ namespace lfs::io {
         CUevent_st* record_sidecar_ready_event(cudaStream_t stream);
         std::pair<int, int> sidecar_target_size(const PrefetchedImage& item, int src_w, int src_h) const;
 
+        [[nodiscard]] HostMemorySnapshot sample_host_memory() const;
         [[nodiscard]] HostMemorySnapshot sample_host_memory_cached() const;
         [[nodiscard]] bool is_decoded_u8_cache_eligible(const LoadParams& params) const;
         [[nodiscard]] size_t current_decoded_u8_budget_bytes() const;
@@ -626,23 +630,23 @@ namespace lfs::io {
         std::shared_ptr<const DecodedU8Frame> get_from_decoded_u8_cache(const std::string& cache_key);
         std::shared_ptr<const DecodedU8Frame> load_cached_decoded_u8(const std::string& cache_key,
                                                                      const LoadParams& params);
+        // A full cache keeps the frames it holds. Every view comes up once per epoch, so making room for one frame by
+        // dropping another cannot raise the hit rate, but would cost a copy and an allocation on every miss.
+        [[nodiscard]] bool has_room_for_decoded_u8_frame(size_t frame_bytes) const;
         bool put_in_decoded_u8_cache(const std::string& cache_key,
                                      std::shared_ptr<const DecodedU8Frame> frame,
                                      std::uint64_t expected_generation);
         size_t trim_decoded_u8_cache_to_bytes(size_t target_bytes, bool count_evictions);
         void invalidate_decoded_u8_cache_entry(const std::string& cache_key);
-        void clear_decoded_u8_cache();
         void capture_decoded_u8_tensor(const std::string& cache_key,
                                        const LoadParams& params,
                                        const lfs::core::Tensor& tensor,
                                        cudaStream_t stream,
-                                       PinnedStagingSlot* staging_slot,
                                        std::uint64_t expected_generation);
         void* ensure_pinned_staging_slot(PinnedStagingSlot& slot, size_t required_bytes);
         void release_pinned_staging_slot(PinnedStagingSlot& slot);
-        lfs::core::Tensor upload_decoded_u8_frame(const DecodedU8Frame& frame,
-                                                  cudaStream_t stream,
-                                                  PinnedStagingSlot* staging_slot);
+        static void copy_decoded_u8_frame(const DecodedU8Frame& frame, lfs::core::Tensor& output, cudaStream_t stream);
+        static lfs::core::Tensor upload_decoded_u8_frame(const DecodedU8Frame& frame, cudaStream_t stream);
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);
@@ -748,7 +752,6 @@ namespace lfs::io {
         std::atomic<size_t> decoded_u8_cache_bytes_{0};
         std::atomic<size_t> decoded_u8_freed_since_trim_{0};
         std::array<PinnedStagingSlot, PINNED_STAGING_SLOTS> decode_pinned_staging_{};
-        std::vector<PinnedStagingSlot> cold_pinned_staging_;
         std::atomic<bool> pinned_staging_unavailable_{false};
 
         std::atomic<std::int64_t> next_host_memory_check_ns_{0};

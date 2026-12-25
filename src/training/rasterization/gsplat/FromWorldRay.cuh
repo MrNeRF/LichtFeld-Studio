@@ -2,8 +2,12 @@
 
 #include "Cameras.cuh"
 #include "Common.h"
+#include "GeometryFeatures.h"
+#include "Rasterization.h"
 
 #include <cassert>
+#include <stdexcept>
+#include <string>
 
 namespace gsplat_lfs {
 
@@ -661,21 +665,66 @@ namespace gsplat_lfs {
         return ray;
     }
 
-    inline bool is_global_shutter_launch(
-        const ShutterType rs_type,
-        const float* viewmats1) {
-        return rs_type == ShutterType::GLOBAL && viewmats1 == nullptr;
+    // Block layout of one raster launch.
+    struct RasterGrid {
+        uint32_t tile_width;
+        uint32_t tile_height;
+        uint32_t block_tile_size;
+        uint32_t block_width;
+
+        explicit RasterGrid(const RasterView& v) {
+            LFS_ASSERT_MSG(v.C == 1u, "gsplat from-world rasterization requires C == 1");
+            LFS_ASSERT_MSG(v.tile_size > 0u && (v.tile_size <= 16u || (v.tile_size % 16u) == 0u),
+                           "gsplat tile_size must be in 1..16 or a positive multiple of 16");
+            LFS_ASSERT_MSG(static_cast<uint64_t>(v.image_width) * v.image_height <= static_cast<uint64_t>(INT32_MAX),
+                           "gsplat image pixel count exceeds INT32_MAX");
+            tile_width = (v.image_width + v.tile_size - 1u) / v.tile_size;
+            tile_height = (v.image_height + v.tile_size - 1u) / v.tile_size;
+            block_tile_size = v.tile_size >= 16u ? 16u : v.tile_size;
+            block_width = (v.image_width + block_tile_size - 1u) / block_tile_size;
+        }
+    };
+
+    // Pixel rows of one launch and the rays for them. ray_d is null when the kernel computes its own or reads rays_oct,
+    // the cached camera rays of the whole image; ray_o is null whenever the whole image shares one origin.
+    struct RowBand {
+        uint32_t y_begin;
+        uint32_t y_end;
+        const float4* ray_d;
+        const float4* ray_o;
+        const float2* rays_oct = nullptr;
+    };
+
+    // Precomputes world rays in bands that fit the ray workspace and calls render(band) for each.
+    template <typename Render>
+    void for_each_ray_band(const RasterView& v, const RasterGrid& grid, const cudaStream_t stream, Render&& render) {
+        const bool per_pixel_origin = !v.global_shutter();
+        const RayBandPlan plan =
+            plan_ray_bands(v.image_width, v.image_height, grid.block_tile_size, per_pixel_origin);
+        auto* const ray_d = static_cast<float4*>(ensure_gsplat_ray_workspace(plan.bytes, stream));
+        float4* const ray_o = per_pixel_origin ? ray_d + plan.pixels : nullptr;
+        for (uint32_t y_begin = 0; y_begin < v.image_height; y_begin += plan.rows) {
+            const uint32_t y_end = min(y_begin + plan.rows, v.image_height);
+            if (!tile_range_touches_rows(v.tiles, grid.tile_width, v.tile_size, y_begin, y_end))
+                continue;
+            launch_precompute_world_rays_band(
+                v.viewmats0, v.viewmats1, v.Ks, v.camera_model, v.rs_type, v.radial_coeffs, v.tangential_coeffs,
+                v.thin_prism_coeffs, v.image_width, v.image_height, v.tile_size, y_begin, y_end, v.masks,
+                ray_d, ray_o, stream, v.tiles);
+            render(RowBand{y_begin, y_end, ray_d, ray_o});
+        }
     }
 
-    inline bool is_perfect_pinhole_launch(
-        const CameraModelType camera_model,
-        const float* radial_coeffs,
-        const float* tangential_coeffs,
-        const float* thin_prism_coeffs) {
-        return camera_model == PINHOLE &&
-               radial_coeffs == nullptr &&
-               tangential_coeffs == nullptr &&
-               thin_prism_coeffs == nullptr;
+    // Calls fn.operator()<CDIM>() for a supported channel count.
+    template <typename Fn>
+    void dispatch_channels(const uint32_t channels, Fn&& fn) {
+        switch (channels) {
+        case 1: return fn.template operator()<1>();
+        case 3: return fn.template operator()<3>();
+        case 4: return fn.template operator()<4>();
+        case 8: return fn.template operator()<8>();
+        default: throw std::invalid_argument("gsplat: unsupported channel count " + std::to_string(channels));
+        }
     }
 
 } // namespace gsplat_lfs

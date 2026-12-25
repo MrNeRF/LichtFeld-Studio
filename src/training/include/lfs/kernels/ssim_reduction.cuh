@@ -53,20 +53,11 @@ namespace lfs::training::kernels {
      * without materializing an intermediate full-resolution loss map. `ssim_map`
      * is a channel-mean map with shape [N, 1, H, W].
      */
+    // Instantiated for float and uint8_t targets.
+    template <typename TargetT>
     void launch_fused_l1_ssim_mean_device(
         FloatImageView img1,
-        const float* img2,
-        const float* ssim_map,
-        float ssim_weight,
-        float* temp_buffer,
-        float* result_buffer,
-        int N, int C, int H, int W,
-        bool apply_valid_padding,
-        cudaStream_t stream = nullptr);
-
-    void launch_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
+        const TargetT* img2,
         const float* ssim_map,
         float ssim_weight,
         float* temp_buffer,
@@ -82,50 +73,13 @@ namespace lfs::training::kernels {
      * `ssim_map` is a channel-mean map with shape [N, 1, H, W].
      * `temp_buffer` must provide room for 2 * min(1024, total_pixels/256) floats.
      */
+    // Instantiated for float and uint8_t targets and masks.
+    template <typename TargetT, typename MaskT>
     void launch_masked_fused_l1_ssim_mean_device(
         FloatImageView img1,
-        const float* img2,
+        const TargetT* img2,
         const float* ssim_map,
-        const float* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream = nullptr, float denominator = 0.0f,
-        const float* denominator_dev = nullptr);
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const float* img2,
-        const float* ssim_map,
-        const uint8_t* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream = nullptr, float denominator = 0.0f,
-        const float* denominator_dev = nullptr);
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
-        const float* ssim_map,
-        const float* mask,
-        float ssim_weight,
-        float* temp_buffer,
-        float* loss_buffer,
-        float* mask_sum_buffer,
-        int N, int C, int H, int W,
-        cudaStream_t stream = nullptr, float denominator = 0.0f,
-        const float* denominator_dev = nullptr);
-
-    void launch_masked_fused_l1_ssim_mean_device(
-        FloatImageView img1,
-        const uint8_t* img2,
-        const float* ssim_map,
-        const uint8_t* mask,
+        const MaskT* mask,
         float ssim_weight,
         float* temp_buffer,
         float* loss_buffer,

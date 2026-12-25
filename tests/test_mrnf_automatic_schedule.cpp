@@ -6,6 +6,7 @@
 #include "core/camera.hpp"
 #include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
+#include "core/schedule_policy.hpp"
 #include "core/splat_data.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/coarse_downsample.cuh"
@@ -305,12 +306,14 @@ TEST(MrnfAutomaticScheduleTest, EveryStepValueFollowsTheRunLength) {
     EXPECT_EQ(small.save_steps, std::vector<size_t>{16'000});
     EXPECT_EQ(small.exposure_correction_grid_start_iter, 528);
     EXPECT_EQ(small.ppisp_warmup_steps, 480);
-    EXPECT_EQ(small.calibration_correction_start_iteration(), 528);
-    EXPECT_EQ(small.resolved_gradient_loss_start_step(16'000), 1'072);
-    EXPECT_EQ(small.resolved_ppisp_warmup_steps(16'000), 480);
-    EXPECT_EQ(small.resolved_bilateral_grid_warmup_steps(16'000), 528);
-    EXPECT_EQ(small.resolved_mrnf_ghost_prune_start_iter(16'000), 1'600);
-    EXPECT_EQ(small.resolved_ppisp_controller_activation_step(16'000), 13'600);
+    const SchedulePolicy small_schedule(small);
+    EXPECT_TRUE(small_schedule.fast);
+    EXPECT_EQ(small_schedule.calibration_correction_start, 528);
+    EXPECT_EQ(small_schedule.gradient_loss_start, 1'072);
+    EXPECT_EQ(small_schedule.ppisp_warmup, 480);
+    EXPECT_EQ(small_schedule.bilateral_grid_warmup, 528);
+    EXPECT_EQ(small_schedule.ghost_prune_start, 1'600);
+    EXPECT_EQ(small_schedule.ppisp_controller_start, 13'600);
 
     // Starts and warm-ups never get longer than on the classic schedule.
     const auto large = automatic_params(1'000);
@@ -320,26 +323,73 @@ TEST(MrnfAutomaticScheduleTest, EveryStepValueFollowsTheRunLength) {
     EXPECT_EQ(large.morton_reorder_interval, 5'483u);
     EXPECT_EQ(large.eval_steps, (std::vector<size_t>{15'000, 32'900}));
     EXPECT_EQ(large.save_steps, std::vector<size_t>{32'900});
-    EXPECT_EQ(large.calibration_correction_start_iteration(), 1'000);
-    EXPECT_EQ(large.resolved_gradient_loss_start_step(32'900), 2'000);
-    EXPECT_EQ(large.resolved_ppisp_warmup_steps(32'900), 500);
-    EXPECT_EQ(large.resolved_bilateral_grid_warmup_steps(32'900), 1'000);
-    EXPECT_EQ(large.resolved_mrnf_ghost_prune_start_iter(32'900), 3'000);
-    EXPECT_EQ(large.resolved_ppisp_controller_activation_step(32'900), 27'965);
+    const SchedulePolicy large_schedule(large);
+    EXPECT_EQ(large_schedule.calibration_correction_start, 1'000);
+    EXPECT_EQ(large_schedule.gradient_loss_start, 2'000);
+    EXPECT_EQ(large_schedule.ppisp_warmup, 500);
+    EXPECT_EQ(large_schedule.bilateral_grid_warmup, 1'000);
+    EXPECT_EQ(large_schedule.ghost_prune_start, 3'000);
+    EXPECT_EQ(large_schedule.ppisp_controller_start, 27'965);
 
-    for (const auto& classic : {OptimizationParameters::mrnf_defaults(), OptimizationParameters::mcmc_defaults(),
-                                OptimizationParameters::igs_plus_defaults()}) {
-        SCOPED_TRACE(classic.strategy);
-        EXPECT_FALSE(classic.fast_schedule);
-        EXPECT_EQ(classic.calibration_correction_start_iteration(), 1'000);
-        for (const int total : {16'000, 30'000}) {
-            EXPECT_EQ(classic.resolved_gradient_loss_start_step(total), 2'000);
-            EXPECT_EQ(classic.resolved_ppisp_warmup_steps(total), 500);
-            EXPECT_EQ(classic.resolved_bilateral_grid_warmup_steps(total), 1'000);
-            EXPECT_EQ(classic.resolved_mrnf_ghost_prune_start_iter(total), 3'000);
+    for (const auto& defaults : {OptimizationParameters::mrnf_defaults(), OptimizationParameters::mcmc_defaults(),
+                                 OptimizationParameters::igs_plus_defaults()}) {
+        SCOPED_TRACE(defaults.strategy);
+        EXPECT_FALSE(defaults.fast_schedule);
+        auto classic = defaults;
+        for (const size_t iterations : {16'000u, 30'000u}) {
+            classic.iterations = iterations;
+            const SchedulePolicy schedule(classic);
+            EXPECT_FALSE(schedule.fast);
+            EXPECT_EQ(schedule.calibration_correction_start, 1'000);
+            EXPECT_EQ(schedule.gradient_loss_start, 2'000);
+            EXPECT_EQ(schedule.ppisp_warmup, 500);
+            EXPECT_EQ(schedule.bilateral_grid_warmup, 1'000);
+            EXPECT_EQ(schedule.ghost_prune_start, 3'000);
+            EXPECT_EQ(schedule.ppisp_controller_start, static_cast<int>(iterations) - 5'000);
         }
-        EXPECT_EQ(classic.resolved_ppisp_controller_activation_step(30'000), 25'000);
     }
+}
+
+// With fixed steps a 16,000-step run opened the windows at twice their share of the run and never reached the last one.
+TEST(MrnfAutomaticScheduleTest, SkyWindowsOpenAtTheSameShareOfEveryRun) {
+    const auto first_steps = [](const SchedulePolicy& schedule, const size_t iterations) {
+        std::vector<int> steps;
+        for (int iter = 1; iter <= static_cast<int>(iterations); ++iter) {
+            if (schedule.in_void_seed_window(iter) && !schedule.in_void_seed_window(iter - 1))
+                steps.push_back(iter);
+        }
+        return steps;
+    };
+    const auto classic_params = OptimizationParameters::mrnf_defaults();
+    const SchedulePolicy classic(classic_params);
+    EXPECT_EQ(classic.sky_vote_start, 1'500);
+    EXPECT_EQ(classic.sky_prune_refine_start, 1'600);
+    EXPECT_EQ(classic.sky_prune_start, 3'500);
+    const auto classic_steps = first_steps(classic, classic_params.iterations);
+    EXPECT_EQ(classic_steps, (std::vector<int>{2'400, 4'400, 6'900, 9'900}));
+    EXPECT_TRUE(classic.in_void_seed_window(10'080));
+    EXPECT_FALSE(classic.in_void_seed_window(10'081));
+
+    for (const size_t views : {kViewsFor16k, kViewsFor24k, size_t{3'000}}) {
+        SCOPED_TRACE(views);
+        const auto params = automatic_params(views);
+        const SchedulePolicy fast(params);
+        const double run = static_cast<double>(params.iterations) / 30'000.0;
+        EXPECT_NEAR(fast.sky_vote_start, 1'500 * run, 1.0);
+        EXPECT_NEAR(fast.sky_prune_refine_start, 1'600 * run, 1.0);
+        EXPECT_NEAR(fast.sky_prune_start, 3'500 * run, 1.0);
+        const auto steps = first_steps(fast, params.iterations);
+        ASSERT_EQ(steps.size(), classic_steps.size());
+        for (size_t i = 0; i < steps.size(); ++i) {
+            EXPECT_NEAR(steps[i], classic_steps[i] * run, 1.0);
+            EXPECT_TRUE(fast.in_void_seed_window(steps[i] + SchedulePolicy::kVoidSeedWindow)) << "a window counts views";
+        }
+    }
+
+    // A run that stops refining early stops seeding at 60% of its refinements.
+    auto short_refine = classic_params;
+    short_refine.stop_refine = 10'000;
+    EXPECT_EQ(first_steps(SchedulePolicy(short_refine), 30'000), (std::vector<int>{2'400, 4'400}));
 }
 
 TEST(MrnfAutomaticScheduleTest, ApplyingTheScheduleAgainChangesNothing) {
@@ -463,7 +513,7 @@ TEST(MrnfAutomaticScheduleTest, AnyStepValueFromTheUserGivesTheClassicSchedule) 
         EXPECT_FALSE(opened.fast_schedule);
         EXPECT_EQ(opened.training_schedule, "linear");
         EXPECT_EQ(opened.iterations, iterations);
-        EXPECT_EQ(opened.fast_lr_compression(), 1.0f);
+        EXPECT_EQ(SchedulePolicy(opened).lr_boost, 1.0f);
     }
     {
         // --iter leaves the refinement of the classic schedule alone.
@@ -564,7 +614,7 @@ TEST(MrnfAutomaticScheduleTest, TheScheduleFlagSelectsTheSteps) {
             const auto opened = opened_in_app(*params, views);
             EXPECT_EQ(opened.training_schedule, "linear");
             EXPECT_EQ(capture_step_schedule(opened), capture_step_schedule(expected));
-            EXPECT_EQ(opened.fast_lr_compression(), 1.0f);
+            EXPECT_EQ(SchedulePolicy(opened).lr_boost, 1.0f);
         }
     }
 
@@ -659,8 +709,8 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
     MRNF strategy(splat);
     const auto classic = small_model_params();
     strategy.initialize(classic);
-    EXPECT_DOUBLE_EQ(strategy.refine_rate_scale(), 1.0);
-    const double classic_integral = cumulative_decay_integral(classic, strategy.refine_rate_scale());
+    EXPECT_DOUBLE_EQ(strategy.schedule().refine_rate, 1.0);
+    const double classic_integral = cumulative_decay_integral(classic, strategy.schedule().refine_rate);
 
     // Fewer or more refinements than the classic run, each with a rate that makes up for it.
     for (const size_t views : {kViewsFor16k, size_t{375}, kViewsFor24k, size_t{900}, size_t{1'200},
@@ -668,7 +718,7 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
         auto params = classic;
         params.apply_automatic_schedule(views);
         strategy.set_optimization_params(params);
-        const double scale = strategy.refine_rate_scale();
+        const double scale = strategy.schedule().refine_rate;
         EXPECT_GE(scale, 0.15) << views;
         EXPECT_LE(scale, 1.50) << views;
         EXPECT_NEAR(cumulative_decay_integral(params, scale), classic_integral, 0.06 * classic_integral) << views;
@@ -678,13 +728,13 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
     auto params = classic;
     params.apply_automatic_schedule(kViewsFor16k);
     strategy.set_optimization_params(params);
-    EXPECT_DOUBLE_EQ(strategy.refine_rate_scale(), 1.50);
+    EXPECT_DOUBLE_EQ(strategy.schedule().refine_rate, 1.50);
     const int stop = static_cast<int>(params.grow_until_iter);
-    const size_t fast_retire = strategy.current_retire_quota(5'000, 4'000, stop, 100'000);
+    const size_t fast_retire = MRNF::retire_count(5'000, 4'000, stop, 100'000, strategy.schedule().refine_rate);
     const size_t fast_exchange = strategy.debug_state(5'000, 100'000).exchange_quota;
     params.fast_schedule = false;
     strategy.set_optimization_params(params);
-    EXPECT_GT(fast_retire, strategy.current_retire_quota(5'000, 4'000, stop, 100'000));
+    EXPECT_GT(fast_retire, MRNF::retire_count(5'000, 4'000, stop, 100'000, strategy.schedule().refine_rate));
     EXPECT_GT(fast_exchange, strategy.debug_state(5'000, 100'000).exchange_quota);
 }
 
@@ -785,9 +835,9 @@ TEST(MrnfAutomaticScheduleTest, BlobSeedingWaitsForEveryViewAfterTheCoarseStage)
 // MRNF names this test as a friend.
 TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRates) {
     auto params = OptimizationParameters::mrnf_defaults();
-    EXPECT_EQ(params.fast_lr_compression(), 1.0f);
+    EXPECT_EQ(SchedulePolicy(params).lr_boost, 1.0f);
     params.iterations = 7'000;
-    EXPECT_EQ(params.fast_lr_compression(), 1.0f) << "a short classic run keeps its rates";
+    EXPECT_EQ(SchedulePolicy(params).lr_boost, 1.0f) << "a short classic run keeps its rates";
     for (const auto [views, expected] : std::initializer_list<std::pair<size_t, float>>{
              {1, 1.5f},
              {kViewsFor16k, 1.5f},
@@ -796,7 +846,7 @@ TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRa
              {kViewsFor24k, 1.5f},
              {3'000, 1.5f},
              {13'946, 1.5f}})
-        EXPECT_FLOAT_EQ(automatic_params(views).fast_lr_compression(), expected) << views;
+        EXPECT_FLOAT_EQ(SchedulePolicy(automatic_params(views)).lr_boost, expected) << views;
     // It compares with the classic run on the same views: 30,000 steps up to 300 views, 60,000 on 600.
     for (const auto [views, iterations, expected] : std::initializer_list<std::tuple<size_t, size_t, float>>{
              {kViewsFor16k, 24'000, 1.25f},
@@ -807,7 +857,7 @@ TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRa
              {kViewsFor24k, 60'000, 1.0f}}) {
         auto longer = automatic_params(views);
         longer.iterations = iterations;
-        EXPECT_FLOAT_EQ(longer.fast_lr_compression(), expected) << views << ' ' << iterations;
+        EXPECT_FLOAT_EQ(SchedulePolicy(longer).lr_boost, expected) << views << ' ' << iterations;
     }
 
     const auto automatic = automatic_params(kViewsFor16k);
@@ -818,9 +868,9 @@ TEST(MrnfAutomaticScheduleTest, FastLrCompressionRaisesOnlyMrnfOpacityAndScaleRa
     mcmc.fast_schedule = true;
     for (const auto type : AdamOptimizer::all_param_types()) {
         const bool raised = type != ParamType::Means && type != ParamType::Sh0;
-        EXPECT_DOUBLE_EQ(fast_group_lr_boost(automatic, type), raised ? 1.5 : 1.0);
-        EXPECT_EQ(fast_group_lr_boost(same_steps_classic, type), 1.0);
-        EXPECT_EQ(fast_group_lr_boost(mcmc, type), 1.0);
+        EXPECT_DOUBLE_EQ(fast_group_lr_boost(SchedulePolicy(automatic), type), raised ? 1.5 : 1.0);
+        EXPECT_EQ(fast_group_lr_boost(SchedulePolicy(same_steps_classic), type), 1.0);
+        EXPECT_EQ(fast_group_lr_boost(SchedulePolicy(mcmc), type), 1.0);
     }
     // The stored rates stay as they are, so they cannot be raised twice.
     const auto defaults = OptimizationParameters::mrnf_defaults();
@@ -897,11 +947,11 @@ TEST(MrnfAutomaticScheduleTest, SolidSplatsKeepTheClassicDecayPerStep) {
     MRNF strategy(splat);
     auto params = small_model_params();
     strategy.initialize(params);
-    EXPECT_EQ(strategy.opacity_decay_scales(), (OpacityDecayScales{1.0f, 1.0f}));
+    EXPECT_EQ(strategy.schedule().opacity_decay, (OpacityDecayScales{1.0f, 1.0f}));
     params.apply_automatic_schedule(kViewsFor16k);
     strategy.set_optimization_params(params);
-    EXPECT_EQ(strategy.opacity_decay_scales(), (OpacityDecayScales{1.5f, kSolid}));
-    EXPECT_DOUBLE_EQ(strategy.refine_rate_scale(), 1.5) << "scale decay, exchange and retirement keep the full rate";
+    EXPECT_EQ(strategy.schedule().opacity_decay, (OpacityDecayScales{1.5f, kSolid}));
+    EXPECT_DOUBLE_EQ(strategy.schedule().refine_rate, 1.5) << "scale decay, exchange and retirement keep the full rate";
 }
 
 TEST(MrnfAutomaticScheduleTest, SolidPreservingDecayKernelTapersWithOpacity) {
@@ -955,31 +1005,32 @@ TEST(MrnfAutomaticScheduleTest, SolidPreservingDecayKernelTapersWithOpacity) {
 }
 
 TEST(MrnfAutomaticScheduleTest, CoarseCurriculumStageAndDownsampleExactness) {
+    const SchedulePolicy fast(automatic_params(kViewsFor16k));
     // 1.3K image (<1600): d=2 up to 0.15T, then d=1.
-    const auto s_13k_early = kernels::coarse_curriculum_stage(100, 16'000, 1297, 840, true);
+    const auto s_13k_early = fast.coarse_stage(100, 1297, 840);
     EXPECT_EQ(s_13k_early.factor, 2);
     EXPECT_FLOAT_EQ(s_13k_early.cap_fraction, 0.35f);
     EXPECT_EQ(s_13k_early.width, 648);
     EXPECT_EQ(s_13k_early.height, 420);
 
-    const auto s_13k_full = kernels::coarse_curriculum_stage(2400, 16'000, 1297, 840, true);
+    const auto s_13k_full = fast.coarse_stage(2400, 1297, 840);
     EXPECT_EQ(s_13k_full.factor, 1);
     EXPECT_FLOAT_EQ(s_13k_full.cap_fraction, 1.0f);
     EXPECT_EQ(s_13k_full.width, 1297);
     EXPECT_EQ(s_13k_full.height, 840);
 
     // 2K image (>=1600): d=4 on [0, 0.06T), d=2 on [0.06T, 0.15T), d=1 after.
-    const auto s_2k_q = kernels::coarse_curriculum_stage(500, 16'000, 2594, 1681, true);
+    const auto s_2k_q = fast.coarse_stage(500, 2594, 1681);
     EXPECT_EQ(s_2k_q.factor, 4);
     EXPECT_FLOAT_EQ(s_2k_q.cap_fraction, 0.15f);
     EXPECT_EQ(s_2k_q.width, 648);
     EXPECT_EQ(s_2k_q.height, 420);
 
-    const auto s_2k_h = kernels::coarse_curriculum_stage(1200, 16'000, 2594, 1681, true);
+    const auto s_2k_h = fast.coarse_stage(1200, 2594, 1681);
     EXPECT_EQ(s_2k_h.factor, 2);
     EXPECT_FLOAT_EQ(s_2k_h.cap_fraction, 0.35f);
 
-    const auto s_off = kernels::coarse_curriculum_stage(100, 16'000, 2594, 1681, false);
+    const auto s_off = SchedulePolicy{}.coarse_stage(100, 2594, 1681);
     EXPECT_EQ(s_off.factor, 1);
     EXPECT_FLOAT_EQ(s_off.cap_fraction, 1.0f);
 

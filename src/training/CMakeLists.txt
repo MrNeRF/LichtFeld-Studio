@@ -142,7 +142,7 @@ set(TRAINING_NEW_SOURCES
         training_snapshot_service.cpp
         progress.cpp
         training_cropbox_mask.cpp
-        camera_priority_scheduler.cpp
+        camera_outlier_detector.cpp
         trainer.cpp
         trainer_popspa.cpp
         lidar/lidar_prior_projection.cu

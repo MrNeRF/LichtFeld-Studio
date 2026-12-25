@@ -1,0 +1,83 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/export.hpp"
+
+#include <array>
+#include <cstddef>
+
+namespace lfs::core::param {
+
+    struct OptimizationParameters;
+
+    // Training resolution and growth cap of one step of the coarse-to-fine curriculum.
+    struct CoarseStage {
+        int factor = 1;            // 1 (full), 2 (half) or 4 (quarter)
+        float cap_fraction = 1.0f; // Share of the splat cap that growth may fill at this resolution
+        int width = 0;
+        int height = 0;
+    };
+
+    // Multipliers of opacity_decay for a transparent and for a fully opaque splat.
+    struct OpacityDecayScales {
+        float haze = 1.0f;
+        float solid = 1.0f;
+        friend bool operator==(const OpacityDecayScales&, const OpacityDecayScales&) = default;
+    };
+
+    // The fast schedule's split: the full rate on haze, the classic run's per-step rate on solid splats.
+    [[nodiscard]] LFS_CORE_API OpacityDecayScales fast_opacity_decay_scales(float rate, size_t refine_every) noexcept;
+
+    // Every number that training derives from its step schedule. The classic schedule states them in steps of a
+    // 30,000-step run and never rescales the ones below. The fast schedule (OptimizationParameters::fast_schedule)
+    // trains MRNF in fewer steps, so its starts and windows follow the run length and its rates make up for the
+    // missing steps. A default policy is the classic one.
+    struct LFS_CORE_API SchedulePolicy {
+        SchedulePolicy() = default;
+        explicit SchedulePolicy(const OptimizationParameters& params);
+
+        bool fast = false;
+
+        // First steps and warm-up lengths.
+        int gradient_loss_start = 2'000;
+        int ghost_prune_start = 3'000;
+        int calibration_correction_start = 1'000;
+        int ppisp_warmup = 500;
+        int ppisp_controller_start = 25'000;
+        int bilateral_grid_warmup = 1'000;
+
+        // Learning-rate factor of the opacity, scale, SH-rest and rotation groups: the steps of the classic run on the
+        // same dataset over the steps of this one. Apply it to a rate in use, never to a parameter.
+        float lr_boost = 1.0f;
+        // Share of the decay, exchange and retirement of a classic refinement that each refinement applies, so that
+        // more or fewer of them add up to the same total. The bounds win on very large captures.
+        double refine_rate = 1.0;
+        OpacityDecayScales opacity_decay;
+        // Growth per refinement, and the least share of the candidates split until early_grow_end.
+        float grow_boost = 1.0f;
+        float early_grow_fraction = 0.0f;
+        int early_grow_end = -1;
+        // Length of the haze and depth-coherence ramps, which are given in steps of a 30,000-step run.
+        float ramp_scale = 1.0f;
+
+        // Runs with a skybox: first votes, first pruning at a refinement and between refinements, and the windows that
+        // look for sealed surfaces without splats. A window keeps its length, since it counts views.
+        int sky_vote_start = 1'500;
+        int sky_prune_refine_start = 1'600;
+        int sky_prune_start = 3'500;
+        static constexpr int kVoidSeedWindow = 180;
+        std::array<int, 4> void_seed_starts{2'400, 4'400, 6'900, 9'900};
+        int void_seed_end = 10'080;
+        [[nodiscard]] bool in_void_seed_window(int iter) const noexcept;
+
+        // Coarse-to-fine curriculum: quarter resolution until coarse_quarter_end for images of 1,600 pixels and more,
+        // half resolution until coarse_end. Zero on the classic schedule.
+        int coarse_quarter_end = 0;
+        int coarse_end = 0;
+        [[nodiscard]] CoarseStage coarse_stage(int iter, int width, int height) const noexcept;
+    };
+
+} // namespace lfs::core::param

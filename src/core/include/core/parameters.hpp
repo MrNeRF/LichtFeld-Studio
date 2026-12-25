@@ -391,10 +391,8 @@ namespace lfs::core {
             bool pose_opt = false;
 
             // Aligns each training photo to the render with a smooth per-photo displacement field before the loss
-            // (training/components/calibration_correction.hpp), from calibration_correction_start_iteration() on.
+            // (training/components/calibration_correction.hpp), from SchedulePolicy::calibration_correction_start on.
             bool calibration_correction = true;
-            static constexpr int CALIBRATION_CORRECTION_START_ITER = 1000;
-            [[nodiscard]] int calibration_correction_start_iteration() const;
 
             // PPISP (Physically-Plausible ISP) parameters
             bool use_ppisp = false;
@@ -505,10 +503,6 @@ namespace lfs::core {
                        scaling_lr <= 0.0f && scaling_lr_end <= 0.0f &&
                        rotation_lr <= 0.0f && opacity_lr <= 0.0f;
             }
-            // Learning-rate factor that makes up for the fewer steps of the automatic schedule: the steps of the classic
-            // run on the same dataset over iterations, from 1 to kAutomaticMrnfLrBoostCap; 1 on the classic schedule.
-            // Apply it to a rate in use, never to a field.
-            [[nodiscard]] float fast_lr_compression() const;
             [[nodiscard]] int resolved_total_iterations() const;
             [[nodiscard]] float color_variance_weight_at(int iteration) const;
             [[nodiscard]] bool normal_supervision_active(int iter) const;
@@ -516,11 +510,6 @@ namespace lfs::core {
             void resolve_mrnf_capacity_defaults();
             // Every test_every-th image is withheld from training for evaluation.
             [[nodiscard]] bool holds_out_eval_images() const { return enable_eval && !eval_all; }
-            [[nodiscard]] int resolved_ppisp_controller_activation_step(int total_iterations) const;
-            [[nodiscard]] int resolved_gradient_loss_start_step(int total_iterations) const noexcept;
-            [[nodiscard]] int resolved_ppisp_warmup_steps(int total_iterations) const noexcept;
-            [[nodiscard]] int resolved_bilateral_grid_warmup_steps(int total_iterations) const noexcept;
-            [[nodiscard]] int resolved_mrnf_ghost_prune_start_iter(int total_iterations) const noexcept;
 
             nlohmann::json to_json() const;
             // Reads stored parameters: a key left out takes the strategy's default, except that calibration

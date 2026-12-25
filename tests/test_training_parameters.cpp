@@ -8,6 +8,7 @@
 #include "core/optimization_step_schedule.hpp"
 #include "core/parameters.hpp"
 #include "core/property_registry.hpp"
+#include "core/schedule_policy.hpp"
 #include "python/lfs/py_params.hpp"
 #include "training/progress.hpp"
 
@@ -405,14 +406,16 @@ namespace {
         auto p = OptimizationParameters::mrnf_defaults();
         p.ppisp_controller_activation_step = -1;
         p.steps_scaler = 1'000'000.0f;
-        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(std::numeric_limits<int>::max()), 0);
+        p.iterations = std::numeric_limits<int>::max();
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(p).ppisp_controller_start, 0);
     }
 
     TEST_F(TrainingParametersTest, ControllerTailKeepsFloat32Rounding) {
         auto p = OptimizationParameters::mrnf_defaults();
         p.ppisp_controller_activation_step = -1;
         p.steps_scaler = 1.0005f;
-        EXPECT_EQ(p.resolved_ppisp_controller_activation_step(30'000), 24'997);
+        ASSERT_EQ(p.iterations, 30'000u);
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(p).ppisp_controller_start, 24'997);
     }
 
     TEST_F(TrainingParametersTest, GenericScalingKeepsFloat32ScheduleRounding) {

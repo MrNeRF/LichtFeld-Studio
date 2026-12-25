@@ -33,12 +33,10 @@ namespace {
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
     using lfs::training::kernels::AppearanceGradientGate;
+    using lfs::training::kernels::BilateralSliceMode;
     using lfs::training::kernels::GridCoordinates;
     using lfs::training::kernels::kSealSolidAlpha;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw;
 
     class BilateralGridBackwardTiledTest : public tensor_hardening::CudaTest {};
 
@@ -291,42 +289,25 @@ namespace {
         return Tensor::from_vector(values, shape, Device::CUDA);
     }
 
-    using Launcher = void (*)(const float*, const float*, const float*, float*, float*,
-                              int, int, int, int, int, const float*, cudaStream_t);
-
-    void launch_affine_hwc(const float* g, const float* rgb, const float* gout, float* gg, float* gr,
-                           int L, int H, int W, int h, int w, const float* off, cudaStream_t s) {
-        launch_bilateral_grid_slice_backward(g, rgb, gout, gg, gr, L, H, W, h, w, off, s);
-    }
-    void launch_affine_chw(const float* g, const float* rgb, const float* gout, float* gg, float* gr,
-                           int L, int H, int W, int h, int w, const float* off, cudaStream_t s) {
-        launch_bilateral_grid_slice_backward_chw(g, rgb, gout, gg, gr, L, H, W, h, w, off, s);
-    }
-    void launch_chroma_hwc(const float* g, const float* rgb, const float* gout, float* gg, float* gr,
-                           int L, int H, int W, int h, int w, const float* off, cudaStream_t s) {
-        launch_bilateral_grid_slice_backward_exposure_chroma(g, rgb, gout, gg, gr, L, H, W, h, w, off, s);
-    }
-    void launch_chroma_chw(const float* g, const float* rgb, const float* gout, float* gg, float* gr,
-                           int L, int H, int W, int h, int w, const float* off, cudaStream_t s) {
-        launch_bilateral_grid_slice_backward_exposure_chroma_chw(g, rgb, gout, gg, gr, L, H, W, h, w, off, s);
-    }
-
     struct BackwardVariant {
         const char* name;
         BilateralGridParameterization param;
         bool chw;
-        Launcher launch;
         ReferenceLauncher reference;
+
+        [[nodiscard]] BilateralSliceMode mode() const {
+            return {.chw = chw, .exposure_chroma = param == BilateralGridParameterization::ExposureChroma};
+        }
     };
 
     const BackwardVariant kVariants[] = {
-        {"affine HWC", BilateralGridParameterization::Affine, false, launch_affine_hwc,
+        {"affine HWC", BilateralGridParameterization::Affine, false,
          launch_bilateral_grid_slice_backward_reference},
-        {"affine CHW", BilateralGridParameterization::Affine, true, launch_affine_chw,
+        {"affine CHW", BilateralGridParameterization::Affine, true,
          launch_bilateral_grid_slice_backward_chw_reference},
-        {"chroma HWC", BilateralGridParameterization::ExposureChroma, false, launch_chroma_hwc,
+        {"chroma HWC", BilateralGridParameterization::ExposureChroma, false,
          launch_bilateral_grid_slice_backward_exposure_chroma_reference},
-        {"chroma CHW", BilateralGridParameterization::ExposureChroma, true, launch_chroma_chw,
+        {"chroma CHW", BilateralGridParameterization::ExposureChroma, true,
          launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference},
     };
 
@@ -446,10 +427,11 @@ namespace {
                     auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
                     const auto grid_cuda = grid.grids().cuda().contiguous();
                     const auto launch = [&]() {
-                        variant.launch(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
-                                       grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
-                                       grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                                       size.h, size.w, grid.shared_offset().ptr<float>(), nullptr);
+                        launch_bilateral_grid_slice_backward(
+                            grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                            grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                            grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                            size.h, size.w, grid.shared_offset().ptr<float>(), variant.mode());
                     };
                     for (int i = 0; i < 5; ++i)
                         launch();
@@ -638,20 +620,16 @@ namespace {
         BilateralGrid grid(1, 8, 8, 4, 20);
         const auto grid_cuda = grid.grids().cuda().contiguous();
         auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
-        for (const auto& [launch, chw] : std::initializer_list<std::pair<decltype(&launch_bilateral_grid_slice_backward), bool>>{
-                 {launch_bilateral_grid_slice_backward, false},
-                 {launch_bilateral_grid_slice_backward_chw, true},
-                 {launch_bilateral_grid_slice_backward_exposure_chroma, false},
-                 {launch_bilateral_grid_slice_backward_exposure_chroma_chw, true}}) {
-            const auto& image = chw ? chw_tile : hwc_tile;
+        for (const auto& variant : kVariants) {
+            const auto& image = variant.chw ? chw_tile : hwc_tile;
             auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
             for (const AppearanceGradientGate& bad : {
                      AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .full_width = full_w, .full_height = full_h},
                      AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_x_offset = 6},
                      AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_y_offset = 6}})
-                EXPECT_THROW(launch(grid_cuda.ptr<float>(), image.ptr<float>(), image.ptr<float>(), grad_grid.ptr<float>(),
-                                    grad_rgb.ptr<float>(), grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                                    tile_h, tile_w, grid.shared_offset().ptr<float>(), nullptr, {}, bad, nullptr),
+                EXPECT_THROW(launch_bilateral_grid_slice_backward(grid_cuda.ptr<float>(), image.ptr<float>(), image.ptr<float>(), grad_grid.ptr<float>(),
+                                                                  grad_rgb.ptr<float>(), grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                                                                  tile_h, tile_w, grid.shared_offset().ptr<float>(), variant.mode(), nullptr, {}, bad, nullptr),
                              std::runtime_error);
         }
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -710,18 +688,11 @@ namespace {
                     return 0.5f * (times[14] + times[15]);
                 };
                 const float tiled_ms = measure([&]() {
-                    if (variant.param == BilateralGridParameterization::ExposureChroma)
-                        launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-                            grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
-                            grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
-                            grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                            h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
-                    else
-                        launch_bilateral_grid_slice_backward_chw(
-                            grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
-                            grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
-                            grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                            h, w, grid.shared_offset().ptr<float>(), nullptr, coords);
+                    launch_bilateral_grid_slice_backward(
+                        grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),
+                        grad_grid.ptr<float>(), grad_rgb.ptr<float>(),
+                        grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
+                        h, w, grid.shared_offset().ptr<float>(), variant.mode(), nullptr, coords);
                 });
                 const float ref_ms = measure([&]() {
                     variant.reference(grid_cuda.ptr<float>(), image.ptr<float>(), gout.ptr<float>(),

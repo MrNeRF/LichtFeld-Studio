@@ -3,56 +3,35 @@
 
 #pragma once
 
+#include "training/camera_outlier_detector.hpp"
+
 #include <cstddef>
-#include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
 
-    // Legacy 1-EMA heatmap update (preserved for backward compatibility).
-    void launch_update_camera_loss_heatmap(
-        const float* loss_scalar,
-        int camera_slot,
-        float ema_alpha,
-        float* latest_losses,
-        float* ema_losses,
-        std::size_t slot_count,
-        cudaStream_t stream);
-
-    // Packed per-camera 2-timescale pure-photometric telemetry stored contiguously on GPU
-    // (20 B/camera = 6 KB @ 300 cams, 100 KB @ 5,000 cams) so a single async D2H transfers
-    // the full lookahead snapshot without stalling the training stream.
-    struct CameraLossTelemetry {
-        float latest_loss;
-        float ema_fast;
-        float ema_slow;
-        std::uint32_t visit_count;
-        std::uint32_t last_visit_iter;
+    // The losses of one training view, kept on the GPU. Negative losses: not visited yet.
+    struct CameraLossRecord {
+        float latest_loss = -1.0f;
+        float ema_loss = -1.0f;       // colors the camera frustums
+        CameraLossSample photometric; // without priors and mask penalties, for the outlier detector
     };
-    static_assert(sizeof(CameraLossTelemetry) == 20u, "CameraLossTelemetry must be tightly packed");
+    static_assert(sizeof(CameraLossRecord) == 20u);
 
-    // Initializes packed telemetry entries to unseen sentinel state (-1.0f losses, 0 visits/iter).
-    void launch_init_camera_loss_telemetry(
-        CameraLossTelemetry* telemetry,
-        std::size_t slot_count,
+    inline constexpr float CAMERA_LOSS_EMA_ALPHA = 0.2f;
+    inline constexpr float CAMERA_LOSS_FAST_ALPHA = 0.35f;
+    inline constexpr float CAMERA_LOSS_SLOW_ALPHA = 0.08f;
+
+    // Adds one visit to `record`. All losses are device scalars. `image_loss` is null when only the total is known;
+    // `mask_penalty` is the share of `image_loss` that is no photometric loss, or null.
+    void launch_update_camera_loss(
+        const float* total_loss,
+        const float* image_loss,
+        const float* mask_penalty,
+        CameraLossRecord* record,
         cudaStream_t stream);
 
-    // Updates one camera's packed 2-timescale telemetry from a pure-photometric scalar on device.
-    void launch_update_camera_loss_telemetry(
-        const float* loss_scalar,
-        int camera_slot,
-        std::uint32_t iteration,
-        float ema_fast_alpha,
-        float ema_slow_alpha,
-        CameraLossTelemetry* telemetry,
-        std::size_t slot_count,
-        cudaStream_t stream);
-
-    // Resets fast/slow EMAs and visit_count across all slots on resolution-curriculum
-    // transitions (e.g. 0.5x -> 1.0x) without erasing UI heatmap arrays or last_visit_iter.
-    void launch_reset_camera_loss_telemetry_baseline(
-        CameraLossTelemetry* telemetry,
-        std::size_t slot_count,
-        cudaStream_t stream);
+    // Starts the photometric trends of all views over and keeps the losses of the heatmap.
+    void reset_camera_loss_trends(CameraLossRecord* records, std::size_t count, cudaStream_t stream);
 
 } // namespace lfs::training::kernels

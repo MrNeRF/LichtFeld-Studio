@@ -479,104 +479,63 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     const bool compute_surface_depth = surface_depth && render_depth_planes;
     const bool need_aux_outputs = compute_surface_depth || (primitive_normals != nullptr);
     auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>(const NativeLensArg&... native_lens) {
+        const auto launch = [&]<bool HAS_AUX>() {
+            kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16, HAS_AUX, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
+                means,
+                scales_raw,
+                rotations_raw,
+                opacities_raw,
+                sh_coefficients_0,
+                sh_coefficients_rest,
+                sh_value_bounds,
+                sh_value_n_cells,
+                sh_value_bits,
+                w2c,
+                cam_position,
+                per_primitive_buffers.scan_header,
+                per_primitive_buffers.scan_tiles,
+                active_block_flag,
+                active_block_ids,
+                primitive_work_indices,
+                visible_indices,
+                per_primitive_buffers.depth_keys,
+                render_depth_planes ? per_primitive_buffers.depth_planes : nullptr,
+                per_primitive_buffers.n_touched_tiles,
+                per_primitive_buffers.screen_bounds,
+                per_primitive_buffers.projected_geometry,
+                per_primitive_buffers.projected_attrs,
+                primitive_normals,
+                static_cast<uint>(n_primitives),
+                static_cast<uint>(visible_cap),
+                n_blocks,
+                grid.x,
+                grid.y,
+                sh_layout_slots,
+                fx,
+                fy,
+                cx,
+                cy,
+                clip_left,
+                clip_right,
+                clip_top,
+                clip_bottom,
+                near_,
+                far_,
+                mip_filter,
+                dilation_scale,
+                compute_surface_depth,
+                radial_sort,
+                max_screen_share,
+                native_lens...);
+            LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass");
+        };
         if constexpr (sizeof...(NativeLensArg) == 0) {
             if (!need_aux_outputs) {
-                kernels::forward::preprocess_single_pass_fast_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
-                    means,
-                    scales_raw,
-                    rotations_raw,
-                    opacities_raw,
-                    sh_coefficients_0,
-                    sh_coefficients_rest,
-                    sh_value_bounds,
-                    sh_value_n_cells,
-                    sh_value_bits,
-                    w2c,
-                    cam_position,
-                    per_primitive_buffers.scan_header,
-                    per_primitive_buffers.scan_tiles,
-                    active_block_flag,
-                    active_block_ids,
-                    primitive_work_indices,
-                    visible_indices,
-                    per_primitive_buffers.depth_keys,
-                    render_depth_planes ? per_primitive_buffers.depth_planes : nullptr,
-                    per_primitive_buffers.n_touched_tiles,
-                    per_primitive_buffers.screen_bounds,
-                    per_primitive_buffers.projected_geometry,
-                    per_primitive_buffers.projected_attrs,
-                    static_cast<uint>(n_primitives),
-                    static_cast<uint>(visible_cap),
-                    n_blocks,
-                    grid.x,
-                    grid.y,
-                    sh_layout_slots,
-                    fx,
-                    fy,
-                    cx,
-                    cy,
-                    clip_left,
-                    clip_right,
-                    clip_top,
-                    clip_bottom,
-                    near_,
-                    far_,
-                    mip_filter,
-                    dilation_scale,
-                    radial_sort,
-                    max_screen_share);
-                LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass_fast");
+                launch.template operator()<false>();
                 return;
             }
         }
-        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
-            means,
-            scales_raw,
-            rotations_raw,
-            opacities_raw,
-            sh_coefficients_0,
-            sh_coefficients_rest,
-            sh_value_bounds,
-            sh_value_n_cells,
-            sh_value_bits,
-            w2c,
-            cam_position,
-            per_primitive_buffers.scan_header,
-            per_primitive_buffers.scan_tiles,
-            active_block_flag,
-            active_block_ids,
-            primitive_work_indices,
-            visible_indices,
-            per_primitive_buffers.depth_keys,
-            render_depth_planes ? per_primitive_buffers.depth_planes : nullptr,
-            per_primitive_buffers.n_touched_tiles,
-            per_primitive_buffers.screen_bounds,
-            per_primitive_buffers.projected_geometry,
-            per_primitive_buffers.projected_attrs,
-            primitive_normals,
-            static_cast<uint>(n_primitives),
-            static_cast<uint>(visible_cap),
-            n_blocks,
-            grid.x,
-            grid.y,
-            sh_layout_slots,
-            fx,
-            fy,
-            cx,
-            cy,
-            clip_left,
-            clip_right,
-            clip_top,
-            clip_bottom,
-            near_,
-            far_,
-            mip_filter,
-            dilation_scale,
-            compute_surface_depth,
-            radial_sort,
-            max_screen_share,
-            native_lens...);
-        LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass");
+        launch.template operator()<true>();
     };
     auto launch_preprocess_for_bases = [&]<int ACTIVE_SH_BASES>(const auto&... native_lens) {
         if (sh_is_q16)
@@ -1063,17 +1022,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             blend_batch_override);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend");
     };
-    if (quadrant_blend && depth != nullptr) {
-        static const bool quadrant_depth_carved = []() {
+    auto launch_quadrant_blend = [&]<bool DEPTH>() {
+        static const bool carved = []() {
             LFS_FASTGS_CUDA_CALL(
                 cudaFuncSetAttribute(
-                    kernels::forward::blend_quadrant_depth_cu,
+                    kernels::forward::blend_quadrant_cu<DEPTH>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 50),
-                "cudaFuncSetAttribute(blend_quadrant_depth_cu)");
+                "cudaFuncSetAttribute(blend_quadrant_cu)");
             return true;
         }();
-        (void)quadrant_depth_carved;
-        kernels::forward::blend_quadrant_depth_cu<<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
+        (void)carved;
+        kernels::forward::blend_quadrant_cu<DEPTH><<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
             per_tile_buffers.instance_ranges,
             use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
             sorted_primitive_indices,
@@ -1091,34 +1050,13 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             width,
             height,
             grid.x);
-        LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend_quadrant_depth");
-    } else if (quadrant_blend) {
-        static const bool quadrant_carved = []() {
-            LFS_FASTGS_CUDA_CALL(
-                cudaFuncSetAttribute(
-                    kernels::forward::blend_quadrant_cu,
-                    cudaFuncAttributePreferredSharedMemoryCarveout, 50),
-                "cudaFuncSetAttribute(blend_quadrant_cu)");
-            return true;
-        }();
-        (void)quadrant_carved;
-        kernels::forward::blend_quadrant_cu<<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
-            per_tile_buffers.instance_ranges,
-            use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
-            sorted_primitive_indices,
-            contributor_masks,
-            per_primitive_buffers.projected_geometry,
-            per_primitive_buffers.projected_attrs,
-            image,
-            alpha,
-            per_tile_buffers.n_contributions,
-            per_tile_buffers.final_transmittance,
-            bg_color,
-            bg_image,
-            width,
-            height,
-            grid.x);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend_quadrant");
+    };
+    if (quadrant_blend) {
+        if (depth != nullptr)
+            launch_quadrant_blend.template operator()<true>();
+        else
+            launch_quadrant_blend.template operator()<false>();
     } else if (normal != nullptr) {
         if (depth != nullptr)
             launch_blend.template operator()<true, true>();

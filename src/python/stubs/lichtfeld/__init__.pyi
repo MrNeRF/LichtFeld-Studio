@@ -2876,8 +2876,11 @@ class OptimizationParams:
     @training_schedule.setter
     def training_schedule(self, arg: str, /) -> None: ...
 
-    def apply_training_schedule(self, schedule: str) -> None:
-        """Apply a named training schedule ('fast' or 'linear')"""
+    @property
+    def supports_training_schedule(self) -> bool:
+        """
+        Whether these settings can train on the fast schedule: MRNF without GUT, LiDAR, frozen geometry and temporal data
+        """
 
     @property
     def flat_init(self) -> bool:

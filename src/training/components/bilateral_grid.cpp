@@ -410,35 +410,11 @@ namespace lfs::training {
         const float* grid_ptr = device_slice(slot, 0);
         const float* offset_ptr = shared_offset_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
-        const kernels::FloatImageView in_view(rgb_cont);
-        const kernels::MutableFloatImageView out_view(output);
-
-        if (layout.chw) {
-            if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-                kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-                    grid_ptr, in_view, out_view,
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream, coords, clamp_01);
-            } else {
-                kernels::launch_bilateral_grid_slice_forward_chw(
-                    grid_ptr, in_view, out_view,
-                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, stream, coords, clamp_01);
-            }
-            return output;
-        }
-
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
-                grid_ptr, in_view, out_view,
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream, coords, clamp_01);
-        } else {
-            kernels::launch_bilateral_grid_slice_forward(
-                grid_ptr, in_view, out_view,
-                grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, stream, coords, clamp_01);
-        }
+        kernels::launch_bilateral_grid_slice_forward(
+            grid_ptr, kernels::FloatImageView(rgb_cont), kernels::MutableFloatImageView(output),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr,
+            {.chw = layout.chw, .exposure_chroma = parameterization_ == BilateralGridParameterization::ExposureChroma},
+            stream, coords, clamp_01);
         return output;
     }
 
@@ -615,21 +591,11 @@ namespace lfs::training {
         LFS_CUDA_CHECK(cudaMemsetAsync(
             grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
 
-        const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
-        const kernels::FloatImageView rgb_view(rgb_cont);
-        const auto dispatch = [&](auto kernel) {
-            kernel(grid_ptr, rgb_view, grad_out_cont.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
-                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, stream, coords,
-                   gate, add_grad_ptr);
-        };
-        if (layout.chw && chroma)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw);
-        else if (layout.chw)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_chw);
-        else if (chroma)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma);
-        else
-            dispatch(kernels::launch_bilateral_grid_slice_backward);
+        kernels::launch_bilateral_grid_slice_backward(
+            grid_ptr, kernels::FloatImageView(rgb_cont), grad_out_cont.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr,
+            {.chw = layout.chw, .exposure_chroma = parameterization_ == BilateralGridParameterization::ExposureChroma},
+            stream, coords, gate, add_grad_ptr);
         kernels::record_borrowed_loss_view_use(grad_out_cont, stream, grad_out_producer_stream);
         if (grad_rgb.data_ptr() != grad_out_cont.data_ptr())
             kernels::record_borrowed_loss_view_use(grad_rgb, stream, grad_rgb_producer_stream);

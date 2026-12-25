@@ -10,6 +10,7 @@
 #include "helper_math.h"
 #include "lfs/core/warp_reduce.cuh"
 #include "lfs/training/joint_adam_codec.cuh"
+#include "lfs/training/lazy_adam.cuh"
 #include "lfs/training/screen_share.cuh"
 #include "native_projection.cuh"
 #include "rasterization_config.h"
@@ -18,6 +19,13 @@
 #include <cuda_fp16.h>
 
 namespace fast_lfs::rasterization::kernels {
+
+    using lfs::training::lazy_adam::compute_lazy_adam_factors;
+    using lfs::training::lazy_adam::encode_lazy_step;
+    using lfs::training::lazy_adam::lazy_flush_steps;
+    using lfs::training::lazy_adam::lazy_missed_steps;
+    using lfs::training::lazy_adam::LazyAdamFactors;
+    using lfs::training::lazy_adam::sparse_sr_hash;
 
     __device__ __forceinline__ void prefetch_l2(const void* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -1109,84 +1117,6 @@ namespace fast_lfs::rasterization::kernels {
         // Non-joint state is unsupported (joint is the only codec).
     }
 
-    struct LazyAdamFactors {
-        float decay1;      // beta1^dt (1.0f when dt == 0)
-        float decay2_half; // beta2^(dt/2)
-        float coast_sum;   // r * (1 - r^dt) / (1 - r), r = beta1 / sqrt(beta2)
-        float reg_sum;     // dt - beta1 * (1 - beta1^dt) / (1 - beta1)
-    };
-
-    __device__ __forceinline__ uint16_t encode_lazy_step(const uint32_t step) {
-        if (step == 0u)
-            return 0u;
-        return static_cast<uint16_t>(1u + ((step - 1u) % 65535u));
-    }
-
-    __device__ __forceinline__ uint32_t lazy_missed_steps(
-        const uint16_t* __restrict__ last_step,
-        const int last_step_n,
-        const uint primitive_idx,
-        const uint32_t current_step) {
-        if (last_step == nullptr || current_step == 0u ||
-            primitive_idx >= static_cast<uint>(last_step_n))
-            return 0u;
-        const uint32_t prev = static_cast<uint32_t>(last_step[primitive_idx]);
-        if (prev == 0u)
-            return 0u;
-        const uint32_t cur = static_cast<uint32_t>(encode_lazy_step(current_step));
-        const uint32_t diff = (cur >= prev) ? (cur - prev) : (65535u - prev + cur);
-        if (diff <= 1u)
-            return 0u;
-        return min(diff - 1u, 4096u);
-    }
-
-    // Number of pending lazy coast steps up to and including `current_step`
-    // for an explicit flush before refine / eval / save.
-    __device__ __forceinline__ uint32_t lazy_flush_steps(
-        const uint16_t* __restrict__ last_step,
-        const int last_step_n,
-        const uint primitive_idx,
-        const uint32_t current_step) {
-        if (last_step == nullptr || current_step == 0u ||
-            primitive_idx >= static_cast<uint>(last_step_n))
-            return 0u;
-        const uint32_t prev = static_cast<uint32_t>(last_step[primitive_idx]);
-        if (prev == 0u)
-            return 0u;
-        const uint32_t cur = static_cast<uint32_t>(encode_lazy_step(current_step));
-        const uint32_t diff = (cur >= prev) ? (cur - prev) : (65535u - prev + cur);
-        return min(diff, 4096u);
-    }
-
-    __device__ __forceinline__ LazyAdamFactors compute_lazy_adam_factors(
-        const uint32_t dt,
-        const float beta1,
-        const float beta2) {
-        LazyAdamFactors f{1.0f, 1.0f, 0.0f, 0.0f};
-        if (dt == 0u)
-            return f;
-        const float sqrt_b2 = sqrtf(beta2);
-        if (dt == 1u) {
-            f.decay1 = beta1;
-            f.decay2_half = sqrt_b2;
-            f.coast_sum = beta1 / sqrt_b2;
-            f.reg_sum = 1.0f - beta1;
-            return f;
-        }
-        const float dtf = static_cast<float>(dt);
-        const float d1 = __powf(beta1, dtf);
-        const float d2_half = __powf(sqrt_b2, dtf);
-        const float r = beta1 / sqrt_b2;
-        const float r_dt = d1 / fmaxf(d2_half, 1e-30f);
-        const float coast_sum = r * (1.0f - r_dt) / fmaxf(1.0f - r, 1e-6f);
-        const float reg_sum = dtf - beta1 * (1.0f - d1) / fmaxf(1.0f - beta1, 1e-6f);
-        f.decay1 = d1;
-        f.decay2_half = d2_half;
-        f.coast_sum = coast_sum;
-        f.reg_sum = fmaxf(reg_sum, 0.0f);
-        return f;
-    }
-
     __device__ __forceinline__ void sparse_rebound_mark(
         const SparseReboundState& rebound,
         const int slot,
@@ -1425,19 +1355,6 @@ namespace fast_lfs::rasterization::kernels {
         }
     }
 
-    __device__ __forceinline__ uint32_t sparse_sr_hash(
-        const uint32_t step_seed,
-        const uint32_t primitive_idx,
-        const uint32_t channel_tag) {
-        uint32_t h = (step_seed * 0x9e3779b9u) ^ (primitive_idx * 0x85ebca6bu) ^ (channel_tag * 0xc2b2ae35u);
-        h ^= h >> 16u;
-        h *= 0x7feb352du;
-        h ^= h >> 15u;
-        h *= 0x846ca68bu;
-        h ^= h >> 16u;
-        return h;
-    }
-
     // Ultra-lightweight exact invisible-row 16-bit joint Adam decay helper.
     // Skips zero-variance cells completely, skips param load/store when m==0,
     // cancels sqrt(g2) in log-space for normal cells (log_s > 16, g==0, eps<=1e-14),
@@ -1576,15 +1493,13 @@ namespace fast_lfs::rasterization::kernels {
         }
     }
 
-    // Closed-form multi-step catch-up for one 16-bit joint Adam row under read-only
-    // block bounds. Applies the coast of lazily skipped zero-gradient steps when a
+    // Applies the coast of lazily skipped zero-gradient steps to one 16-bit joint Adam row when a
     // splat contributes again, and in flush_lazy_geom_cu before full-model consumers.
-    template <uint ROW_DIM, bool HAS_DC_REG = false, bool CHECK_SCREEN_SHARE = false>
+    template <uint ROW_DIM, bool HAS_DC_REG = false>
     __device__ __forceinline__ void adam_catchup_row_16_lazy(
         const FusedAdamParam& param,
         const uint primitive_idx,
         const uint bidx,
-        const float beta1,
         const float beta2,
         const float eps,
         const LazyAdamFactors& lazy,
@@ -1593,7 +1508,6 @@ namespace fast_lfs::rasterization::kernels {
         const int slot_tag,
         const float dc_limit = 0.0f,
         const float dc_grad_scale = 0.0f) {
-        using C = lfs::training::joint_adam::DeviceCodec<16>;
         if (missed_steps == 0u || lazy.decay1 >= 1.0f || !param.enabled ||
             param.n_attributes <= 0 || param.joint_bits != 16 ||
             param.joint_packed == nullptr || param.joint_bounds == nullptr)
@@ -1609,165 +1523,11 @@ namespace fast_lfs::rasterization::kernels {
             return;
         const uint row = min(n_attr, static_cast<uint>(param.n_elements) - base);
 
-        const float4 mm = *reinterpret_cast<const float4*>(param.joint_bounds + 4u * bidx);
-        const float u_span = mm.y - mm.x;
-        const float s_span = mm.w - mm.z;
-        if (u_span <= 1e-6f || s_span <= 1e-6f)
-            return;
-        const float u_dec = u_span * C::kInvQMax;
-        const float s_dec = s_span * C::kInvQMax;
-        const float u_enc = C::kQMax / u_span;
-        const float s_enc = C::kQMax / s_span;
-        uint32_t* const packed_u32 = reinterpret_cast<uint32_t*>(param.joint_packed);
-
-        const float log_sqrt_b2 = __logf(sqrtf(beta2));
-        const float d_log_s = static_cast<float>(missed_steps) * log_sqrt_b2;
-        const float u_decay_dt = lazy.decay1 / fmaxf(lazy.decay2_half, 1e-30f);
-        const float u_step_dt = (row_step_size / param.bias_correction2_sqrt_rcp) * lazy.coast_sum;
-        const bool eps_negligible = (eps <= 1e-14f);
-        const float u_zero_tol = 1e-3f * u_dec;
-
-        float screen_share_val = 0.0f;
-        bool has_hinge = false;
-        if constexpr (CHECK_SCREEN_SHARE) {
-            if (param.screen_share_max != nullptr &&
-                primitive_idx < static_cast<uint>(param.screen_share_n)) {
-                screen_share_val = param.screen_share_max[primitive_idx];
-                has_hinge = (param.screen_share_limit > 0.0f &&
-                             param.screen_share_limit < 1.0f &&
-                             screen_share_val > param.screen_share_limit &&
-                             param.screen_share_penalty > 0.0f);
-            }
-        }
-
-#pragma unroll
-        for (uint i = 0; i < ROW_DIM; ++i) {
-            if (i < row) {
-                const int64_t cell = static_cast<int64_t>(base + i);
-                const uint32_t word = packed_u32[cell];
-                const uint32_t s_q_in = word >> 16u;
-
-                float g_reg_miss = 0.0f;
-                float delta_miss = 0.0f;
-                float p_val = 0.0f;
-                bool p_loaded = false;
-                if constexpr (HAS_DC_REG) {
-                    if (dc_grad_scale > 0.0f) {
-                        p_val = param.param[base + i];
-                        p_loaded = true;
-                        delta_miss = (p_val > dc_limit)
-                                         ? (p_val - dc_limit)
-                                         : ((p_val < -dc_limit) ? (p_val + dc_limit) : 0.0f);
-                        g_reg_miss = dc_grad_scale * delta_miss;
-                    }
-                }
-                if (s_q_in == 0u && g_reg_miss == 0.0f && !has_hinge)
-                    continue;
-
-                const float u_raw = mm.x + static_cast<float>(word & 0xffffu) * u_dec;
-                const float u_val = (fabsf(u_raw) <= u_zero_tol) ? 0.0f : u_raw;
-                const float log_s_val = mm.z + static_cast<float>(s_q_in) * s_dec;
-
-                float2 prim;
-                if (__builtin_expect(g_reg_miss == 0.0f && !has_hinge && eps_negligible && log_s_val > 16.0f, 1)) {
-                    if (!param.hold_invisible && u_val != 0.0f) {
-                        if (!p_loaded)
-                            p_val = param.param[base + i];
-                        param.param[base + i] = p_val - u_step_dt * u_val;
-                    }
-                    prim = make_float2(u_val * u_decay_dt, fmaxf(log_s_val + d_log_s, 0.0f));
-                } else {
-                    if (!p_loaded && !param.hold_invisible)
-                        p_val = param.param[base + i];
-                    const float sqrt_g2 = C::inverse_sqrt_g2(log_s_val);
-                    float g2 = sqrt_g2 * sqrt_g2;
-                    float g1 = (g2 == 0.0f) ? 0.0f : u_val * (sqrt_g2 + lfs::training::joint_adam::kEpsDevice);
-                    if constexpr (HAS_DC_REG) {
-                        float step_miss = 0.0f;
-                        if (g2 > 0.0f) {
-                            const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
-                            step_miss = row_step_size * (g1 / denom_old) * lazy.coast_sum;
-                        }
-                        float g_reg_eff = g_reg_miss;
-                        if (g_reg_miss != 0.0f) {
-                            const float v_mid =
-                                g2 * lazy.decay2_half + g_reg_miss * g_reg_miss * (1.0f - lazy.decay2_half);
-                            const float denom_reg = sqrtf(v_mid) * param.bias_correction2_sqrt_rcp + eps;
-                            const float raw_reg_step = row_step_size * (g_reg_miss / denom_reg) * lazy.reg_sum;
-                            float reg_step = raw_reg_step;
-                            if (fabsf(raw_reg_step) >= fabsf(delta_miss)) {
-                                reg_step = copysignf(fabsf(delta_miss), raw_reg_step);
-                                g_reg_eff = 0.0f;
-                            }
-                            step_miss += reg_step;
-                        }
-                        if (!param.hold_invisible && step_miss != 0.0f) {
-                            p_val -= step_miss;
-                            param.param[base + i] = p_val;
-                        }
-                        g1 = g1 * lazy.decay1 + g_reg_eff * (1.0f - lazy.decay1);
-                        const float d2 = lazy.decay2_half * lazy.decay2_half;
-                        g2 = g2 * d2 + g_reg_miss * g_reg_miss * (1.0f - d2);
-                        prim = C::g1g2_to_us(g1, g2);
-                    } else if constexpr (CHECK_SCREEN_SHARE) {
-                        if (__builtin_expect(has_hinge, 0)) {
-                            const uint steps = min(missed_steps, 32u);
-                            for (uint s = 0u; s < steps; ++s) {
-                                const float h = lfs::training::screen_share_hinge_extra_grad(
-                                    screen_share_val, param.screen_share_limit, param.screen_share_penalty,
-                                    g2, param.bias_correction2_sqrt_rcp, eps);
-                                g1 = beta1 * g1 + (1.0f - beta1) * h;
-                                g2 = beta2 * g2;
-                                if (!param.hold_invisible && g1 != 0.0f) {
-                                    const float d = sqrtf(g2) * param.bias_correction2_sqrt_rcp + eps;
-                                    p_val -= row_step_size * g1 / d;
-                                }
-                            }
-                            if (!param.hold_invisible)
-                                param.param[base + i] = p_val;
-                        } else if (g2 > 0.0f) {
-                            if (!param.hold_invisible) {
-                                const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
-                                p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
-                                param.param[base + i] = p_val;
-                            }
-                            g1 *= lazy.decay1;
-                            const float d2 = lazy.decay2_half * lazy.decay2_half;
-                            g2 *= d2;
-                        }
-                        prim = C::g1g2_to_us(g1, g2);
-                    } else {
-                        if (g2 > 0.0f) {
-                            if (!param.hold_invisible) {
-                                const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
-                                p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
-                                param.param[base + i] = p_val;
-                            }
-                            g1 *= lazy.decay1;
-                            const float d2 = lazy.decay2_half * lazy.decay2_half;
-                            g2 *= d2;
-                        }
-                        prim = C::g1g2_to_us(g1, g2);
-                    }
-                }
-
-                const float u_norm = (prim.x - mm.x) * u_enc;
-                const float s_norm = (prim.y - mm.z) * s_enc;
-                const uint32_t h = sparse_sr_hash(step_seed, primitive_idx,
-                                                  (static_cast<uint32_t>(slot_tag) << 3u) | i);
-                const float r_u = static_cast<float>(h & 0xffffu) * (1.0f / 65536.0f);
-                const float r_s = static_cast<float>(h >> 16u) * (1.0f / 65536.0f);
-                const bool use_sr_s = (g_reg_miss == 0.0f && !has_hinge && log_s_val > 16.0f && s_norm >= 2.0f);
-                const bool use_sr_u = (use_sr_s && prim.x != 0.0f && fabsf(u_val) < 16.0f * u_dec);
-                const float u_qf = use_sr_u ? floorf(u_norm + r_u) : roundf(u_norm);
-                const float s_qf = (use_sr_s && prim.y != 0.0f) ? floorf(s_norm + r_s) : roundf(s_norm);
-                const uint32_t u_q = static_cast<uint32_t>(fminf(fmaxf(u_qf, 0.0f), C::kQMax));
-                const uint32_t s_q = static_cast<uint32_t>(fminf(fmaxf(s_qf, 0.0f), C::kQMax));
-                const uint32_t out_word = u_q | (s_q << 16u);
-                if (out_word != word)
-                    packed_u32[cell] = out_word;
-            }
-        }
+        lfs::training::lazy_adam::catch_up_row_16<static_cast<int>(ROW_DIM), HAS_DC_REG>(
+            param.param, param.joint_packed, *reinterpret_cast<const float4*>(param.joint_bounds + 4u * bidx),
+            static_cast<int64_t>(base), static_cast<int>(row), primitive_idx, row_step_size,
+            param.bias_correction2_sqrt_rcp, beta2, eps, lazy, missed_steps, step_seed, slot_tag,
+            param.hold_invisible, dc_limit, dc_grad_scale);
     }
 
     // Evaluate SH-rest basis function B_i(dir) and its partial derivatives (dB_i/dx, dB_i/dy, dB_i/dz)

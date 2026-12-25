@@ -7,6 +7,7 @@
 #include "core/native_fs.hpp"
 
 #include "checkpoint.hpp"
+#include "core/assert.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error_typed.hpp"
 #include "core/logger.hpp"
@@ -21,6 +22,7 @@
 #include "io/project_container.hpp"
 #include "lfs/cuda_scratch.hpp"
 #include "lfs/training/sh_value_codec.hpp"
+#include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
 
 #include <algorithm>
@@ -2713,6 +2715,7 @@ namespace lfs::training {
     TrainingSnapshotService::capture(
         PreparedTrainingSnapshot prepared,
         const TrainingSnapshotCaptureRequest& request) {
+        LFS_DEBUG_ASSERT_MSG(!request.strategy.get_optimizer().has_unsettled_rows(), "a snapshot requires a settled model");
         if (!prepared.impl_) {
             return snapshot_error(
                 lfs::ErrorCode::FailedPrecondition,

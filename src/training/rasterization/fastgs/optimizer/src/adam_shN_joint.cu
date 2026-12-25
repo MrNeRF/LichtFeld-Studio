@@ -5,6 +5,7 @@
 #include "adam_api.h"
 #include "fused_adam_types.h"
 #include "kernel_utils.cuh"
+#include "sh_rest_bounds.cuh"
 #include "utils.h"
 
 #include <stdexcept>
@@ -12,14 +13,6 @@
 namespace fast_lfs::optimizer {
 
     namespace {
-
-        constexpr float kShSparseMinU8 = 8.0f;
-        constexpr float kShSparseMinS8 = 36.0f;
-        constexpr float kShSparseMinVHalf = 0.25f;
-        constexpr float kShQ8ZeroExactHiRatio = 127.0f / 128.0f;
-        constexpr float kShQ8ZeroExactHiInvRatio = 128.0f / 127.0f;
-        constexpr float kShQ16ZeroExactHiRatio = 32767.0f / 32768.0f;
-        constexpr float kShQ16ZeroExactHiInvRatio = 32768.0f / 32767.0f;
 
         __host__ __device__ constexpr unsigned int active_slot_count(const int active_sh_bases) {
             return active_sh_bases > 9 ? 12u : active_sh_bases > 4 ? 6u
@@ -195,11 +188,15 @@ namespace fast_lfs::optimizer {
             const ShNColorGradSource color_source) {
             using C8 = lfs::training::joint_adam::DeviceCodec<8>;
             using VC = lfs::core::sh_value::DeviceCodec16;
-            using fast_lfs::rasterization::kernels::compute_lazy_adam_factors;
-            using fast_lfs::rasterization::kernels::encode_lazy_step;
-            using fast_lfs::rasterization::kernels::lazy_missed_steps;
-            using fast_lfs::rasterization::kernels::LazyAdamFactors;
+            using fast_lfs::rasterization::kernels::requantize_sh_moment_row;
+            using fast_lfs::rasterization::kernels::requantize_sh_value_row;
             using fast_lfs::rasterization::kernels::shAt;
+            using fast_lfs::rasterization::kernels::ShMomentBounds;
+            using fast_lfs::rasterization::kernels::ShValueBounds;
+            using lfs::training::lazy_adam::compute_lazy_adam_factors;
+            using lfs::training::lazy_adam::encode_lazy_step;
+            using lfs::training::lazy_adam::lazy_missed_steps;
+            using lfs::training::lazy_adam::LazyAdamFactors;
             constexpr unsigned int kReorder = fast_lfs::rasterization::config::sh_reorder_size;
             constexpr unsigned int kActiveSlots = active_slot_count(ACTIVE_SH_BASES);
             constexpr unsigned int kActiveCells = static_cast<unsigned int>(ACTIVE_SH_BASES - 1) * 3u;
@@ -222,18 +219,13 @@ namespace fast_lfs::optimizer {
             __shared__ int sm_need_pre_vmm;
             if (threadIdx.x == 0u) {
                 const float4 old_mm = *reinterpret_cast<const float4*>(p.joint_bounds + 4u * bidx);
-                if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f) {
-                    const float4 init_mm = make_float4(
-                        -kShSparseMinU8, kShSparseMinU8 * kShQ8ZeroExactHiRatio, 0.0f, kShSparseMinS8);
+                if (ShMomentBounds::unset(old_mm)) {
+                    const float4 init_mm = ShMomentBounds::initial();
                     *reinterpret_cast<float4*>(p.joint_bounds + 4u * bidx) = init_mm;
                     sm_mm = init_mm;
                     sm_need_pre_mm = 0;
-                } else if (old_mm.x > 0.0f || old_mm.y < 0.0f || old_mm.z > 0.0f ||
-                           old_mm.y <= old_mm.x + 1e-6f || old_mm.w <= old_mm.z + 1e-6f) {
-                    const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kShQ8ZeroExactHiInvRatio);
-                    const float new_u = fmaxf(cur_u, kShSparseMinU8);
-                    const float new_s = fmaxf(old_mm.w, kShSparseMinS8);
-                    sm_mm = make_float4(-new_u, new_u * kShQ8ZeroExactHiRatio, 0.0f, new_s);
+                } else if (ShMomentBounds::degenerate(old_mm)) {
+                    sm_mm = ShMomentBounds::widened(old_mm);
                     sm_need_pre_mm = 1;
                 } else {
                     sm_mm = old_mm;
@@ -242,11 +234,8 @@ namespace fast_lfs::optimizer {
 
                 if constexpr (VALUE_Q16) {
                     const float2 old_vmm = *reinterpret_cast<const float2*>(p.sh_value_bounds + 2u * bidx);
-                    if (old_vmm.y <= old_vmm.x + 1e-6f) {
-                        const float cur_half =
-                            fmaxf(fabsf(old_vmm.x), fabsf(old_vmm.y) * kShQ16ZeroExactHiInvRatio);
-                        const float new_half = fmaxf(cur_half, kShSparseMinVHalf);
-                        sm_vmm = make_float2(-new_half, new_half * kShQ16ZeroExactHiRatio);
+                    if (ShValueBounds::degenerate(old_vmm)) {
+                        sm_vmm = ShValueBounds::widened(old_vmm);
                         sm_need_pre_vmm = 1;
                     } else {
                         sm_vmm = old_vmm;
@@ -262,19 +251,8 @@ namespace fast_lfs::optimizer {
             const float4 mm = sm_mm;
             if (sm_need_pre_mm != 0) {
                 const float4 src_mm = *reinterpret_cast<const float4*>(p.joint_bounds + 4u * bidx);
-                const float inv_u = 1.0f / fmaxf(mm.y - mm.x, lfs::training::joint_adam::kEpsDevice);
-                const float inv_s = 1.0f / fmaxf(mm.w - mm.z, lfs::training::joint_adam::kEpsDevice);
-                if (in_range) {
-                    for (unsigned int k = 0; k < sh_layout_slots; ++k) {
-                        const unsigned int slot = slot0 + k * kReorder;
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            const int64_t cell = static_cast<int64_t>(slot) * 4 + c;
-                            const float2 us = C8::decode_us(p.joint_packed, cell, src_mm);
-                            C8::encode_us(p.joint_packed, cell, us.x, us.y, mm.x, mm.z, inv_u, inv_s);
-                        }
-                    }
-                }
+                if (in_range)
+                    requantize_sh_moment_row(p.joint_packed, primitive_idx, sh_layout_slots, src_mm, mm);
                 __syncthreads();
                 if (threadIdx.x == 0u) {
                     *reinterpret_cast<float4*>(p.joint_bounds + 4u * bidx) = mm;
@@ -288,19 +266,9 @@ namespace fast_lfs::optimizer {
             if constexpr (VALUE_Q16) {
                 if (sm_need_pre_vmm != 0) {
                     const float2 src_vmm = *reinterpret_cast<const float2*>(p.sh_value_bounds + 2u * bidx);
-                    const float inv_range = 1.0f / fmaxf(vmm.y - vmm.x, lfs::core::sh_value::kEpsDevice);
-                    uint16_t* const param_u16 = reinterpret_cast<uint16_t*>(p.param);
-                    if (in_range) {
-                        for (unsigned int c = 0; c < n_value_cells; ++c) {
-                            const unsigned int idx =
-                                lfs::core::sh_value::shAtU16(primitive_idx, c, n_value_cells);
-                            const float v = VC::decode(param_u16[idx], src_vmm.x, src_vmm.y);
-                            const float qf = fminf(
-                                fmaxf(roundf(lfs::core::sh_value::kQMaxDevice * (v - vmm.x) * inv_range), 0.0f),
-                                lfs::core::sh_value::kQMaxDevice);
-                            param_u16[idx] = static_cast<uint16_t>(qf);
-                        }
-                    }
+                    if (in_range)
+                        requantize_sh_value_row(
+                            reinterpret_cast<uint16_t*>(p.param), primitive_idx, n_value_cells, src_vmm, vmm);
                     __syncthreads();
                     if (threadIdx.x == 0u) {
                         *reinterpret_cast<float2*>(p.sh_value_bounds + 2u * bidx) = vmm;
@@ -321,25 +289,9 @@ namespace fast_lfs::optimizer {
             __syncthreads();
 
             if (has_grad) {
-                float row_step_size = p.step_size;
-                bool apply_step = true;
-                if (p.frozen_mask != nullptr &&
-                    primitive_idx < static_cast<unsigned int>(p.frozen_mask_size) &&
-                    p.frozen_mask[primitive_idx]) {
-                    if (p.frozen_lr_scale == 0.0f)
-                        apply_step = false;
-                    else
-                        row_step_size *= p.frozen_lr_scale;
-                }
-                if (apply_step && p.crop_damping_mask != nullptr &&
-                    primitive_idx < static_cast<unsigned int>(p.crop_damping_mask_size) &&
-                    p.crop_damping_mask[primitive_idx]) {
-                    if (p.cropbox_lr_scale == 0.0f)
-                        apply_step = false;
-                    else
-                        row_step_size *= p.cropbox_lr_scale;
-                }
-
+                float row_step_size;
+                const bool apply_step =
+                    fast_lfs::rasterization::kernels::effective_row_step_size(p, primitive_idx, p.step_size, row_step_size);
                 if (!apply_step) {
                     grad.discard();
                 } else {
@@ -539,29 +491,13 @@ namespace fast_lfs::optimizer {
             if ((ov & 1u) != 0u) {
                 __shared__ float4 sm_new_mm;
                 if (threadIdx.x == 0u) {
-                    const float cur_u = fmaxf(fabsf(mm.x), fabsf(mm.y) * kShQ8ZeroExactHiInvRatio);
-                    const float need_u = __uint_as_float(s_over_state[1]);
-                    const float need_s = __uint_as_float(s_over_state[2]);
-                    const float new_u =
-                        fmaxf(cur_u, fmaxf(need_u * kShQ8ZeroExactHiInvRatio * 1.25f, kShSparseMinU8));
-                    const float new_s = fmaxf(mm.w, fmaxf(need_s + 2.0f, kShSparseMinS8));
-                    sm_new_mm = make_float4(-new_u, new_u * kShQ8ZeroExactHiRatio, 0.0f, new_s);
+                    sm_new_mm = ShMomentBounds::widened(
+                        mm, __uint_as_float(s_over_state[1]), __uint_as_float(s_over_state[2]));
                 }
                 __syncthreads();
                 const float4 new_mm = sm_new_mm;
-                const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-                const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
-                if (in_range) {
-                    for (unsigned int k = 0; k < sh_layout_slots; ++k) {
-                        const unsigned int slot = slot0 + k * kReorder;
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            const int64_t cell = static_cast<int64_t>(slot) * 4 + c;
-                            const float2 us = C8::decode_us(p.joint_packed, cell, mm);
-                            C8::encode_us(p.joint_packed, cell, us.x, us.y, new_mm.x, new_mm.z, inv_u, inv_s);
-                        }
-                    }
-                }
+                if (in_range)
+                    requantize_sh_moment_row(p.joint_packed, primitive_idx, sh_layout_slots, mm, new_mm);
                 __syncthreads();
                 if (threadIdx.x == 0u) {
                     *reinterpret_cast<float4*>(p.joint_bounds + 4u * bidx) = new_mm;
@@ -572,28 +508,13 @@ namespace fast_lfs::optimizer {
                 if ((ov & 2u) != 0u) {
                     __shared__ float2 sm_new_vmm;
                     if (threadIdx.x == 0u) {
-                        const float cur_half =
-                            fmaxf(fabsf(vmm.x), fabsf(vmm.y) * kShQ16ZeroExactHiInvRatio);
-                        const float need_v = __uint_as_float(s_over_state[3]);
-                        const float new_half = fmaxf(
-                            cur_half, fmaxf(need_v * kShQ16ZeroExactHiInvRatio * 1.25f, kShSparseMinVHalf));
-                        sm_new_vmm = make_float2(-new_half, new_half * kShQ16ZeroExactHiRatio);
+                        sm_new_vmm = ShValueBounds::widened(vmm, __uint_as_float(s_over_state[3]));
                     }
                     __syncthreads();
                     const float2 new_vmm = sm_new_vmm;
-                    const float inv_range = 1.0f / fmaxf(new_vmm.y - new_vmm.x, lfs::core::sh_value::kEpsDevice);
-                    uint16_t* const param_u16 = reinterpret_cast<uint16_t*>(p.param);
-                    if (in_range) {
-                        for (unsigned int c = 0; c < n_value_cells; ++c) {
-                            const unsigned int idx =
-                                lfs::core::sh_value::shAtU16(primitive_idx, c, n_value_cells);
-                            const float v = VC::decode(param_u16[idx], vmm.x, vmm.y);
-                            const float qf = fminf(
-                                fmaxf(roundf(lfs::core::sh_value::kQMaxDevice * (v - new_vmm.x) * inv_range), 0.0f),
-                                lfs::core::sh_value::kQMaxDevice);
-                            param_u16[idx] = static_cast<uint16_t>(qf);
-                        }
-                    }
+                    if (in_range)
+                        requantize_sh_value_row(
+                            reinterpret_cast<uint16_t*>(p.param), primitive_idx, n_value_cells, vmm, new_vmm);
                     __syncthreads();
                     if (threadIdx.x == 0u) {
                         *reinterpret_cast<float2*>(p.sh_value_bounds + 2u * bidx) = new_vmm;
@@ -602,20 +523,24 @@ namespace fast_lfs::optimizer {
             }
         }
 
-        __global__ void tighten_shN_joint_bounds_standalone_cu(
+        // Periodic re-tightening of the 8-bit SH-rest moment bounds, so that transient spikes (early steps, children
+        // after refinement) never leave a block permanently coarse.
+        __global__ void tighten_shN_joint_bounds_cu(
             uint8_t* __restrict__ packed,
             float* __restrict__ bounds,
             const unsigned int n_prims,
             const unsigned int sh_layout_slots) {
             using C8 = lfs::training::joint_adam::DeviceCodec<8>;
+            using fast_lfs::rasterization::kernels::requantize_sh_moment_row;
             using fast_lfs::rasterization::kernels::shAt;
+            using fast_lfs::rasterization::kernels::ShMomentBounds;
             constexpr unsigned int kReorder = fast_lfs::rasterization::config::sh_reorder_size;
 
             const unsigned int bidx = blockIdx.x;
             if (bidx * 256u >= n_prims || sh_layout_slots == 0u)
                 return;
             const float4 old_mm = reinterpret_cast<const float4*>(bounds)[bidx];
-            if (old_mm.x == 0.0f && old_mm.y == 0.0f && old_mm.z == 0.0f && old_mm.w == 0.0f)
+            if (ShMomentBounds::unset(old_mm))
                 return;
 
             const unsigned int prim = bidx * 256u + threadIdx.x;
@@ -650,31 +575,20 @@ namespace fast_lfs::optimizer {
             if (threadIdx.x == 0u) {
                 const float max_u = -red.x;
                 const float max_s = -red.y;
-                const float target_u = fmaxf(max_u * kShQ8ZeroExactHiInvRatio * 1.2f, 0.25f);
+                const float target_u = fmaxf(max_u * ShMomentBounds::kHiInvRatio * 1.2f, 0.25f);
                 const float target_s = fmaxf(max_s + 2.0f, 16.0f);
-                const float cur_u = fmaxf(fabsf(old_mm.x), fabsf(old_mm.y) * kShQ8ZeroExactHiInvRatio);
+                const float cur_u = ShMomentBounds::half_width_u(old_mm);
                 const bool shrink = (cur_u > target_u * 1.35f) || (old_mm.w > target_s + 4.0f) || (old_mm.z > 0.0f);
                 sm_do_reencode = shrink ? 1 : 0;
-                sm_new_mm = make_float4(-target_u, target_u * kShQ8ZeroExactHiRatio, 0.0f, target_s);
+                sm_new_mm = ShMomentBounds::make(target_u, target_s);
             }
             __syncthreads();
             if (sm_do_reencode == 0)
                 return;
 
             const float4 new_mm = sm_new_mm;
-            const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
-            const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
-            if (prim < n_prims) {
-                for (unsigned int k = 0; k < sh_layout_slots; ++k) {
-                    const unsigned int slot = shAt(prim, k, sh_layout_slots);
-#pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        const int64_t cell = static_cast<int64_t>(slot) * 4 + c;
-                        const float2 us = C8::decode_us(packed, cell, old_mm);
-                        C8::encode_us(packed, cell, us.x, us.y, new_mm.x, new_mm.z, inv_u, inv_s);
-                    }
-                }
-            }
+            if (prim < n_prims)
+                requantize_sh_moment_row(packed, prim, sh_layout_slots, old_mm, new_mm);
             __syncthreads();
             if (threadIdx.x == 0u)
                 reinterpret_cast<float4*>(bounds)[bidx] = new_mm;
@@ -692,11 +606,12 @@ namespace fast_lfs::optimizer {
             const float beta2,
             const float eps) {
             using C8 = lfs::training::joint_adam::DeviceCodec<8>;
-            using fast_lfs::rasterization::kernels::compute_lazy_adam_factors;
-            using fast_lfs::rasterization::kernels::encode_lazy_step;
-            using fast_lfs::rasterization::kernels::lazy_flush_steps;
-            using fast_lfs::rasterization::kernels::LazyAdamFactors;
+            using fast_lfs::rasterization::kernels::ShMomentBounds;
             using fast_lfs::rasterization::kernels::shN_flush_lazy_sparse;
+            using lfs::training::lazy_adam::compute_lazy_adam_factors;
+            using lfs::training::lazy_adam::encode_lazy_step;
+            using lfs::training::lazy_adam::lazy_flush_steps;
+            using lfs::training::lazy_adam::LazyAdamFactors;
 
             const unsigned int primitive_idx = blockIdx.x * blockDim.x + threadIdx.x;
             const bool in_range = primitive_idx < n_prims;
@@ -709,9 +624,8 @@ namespace fast_lfs::optimizer {
             {
                 float4* const bptr = reinterpret_cast<float4*>(p.joint_bounds) + blockIdx.x;
                 float4 mm_lut = *bptr;
-                if (mm_lut.x == 0.0f && mm_lut.y == 0.0f && mm_lut.z == 0.0f && mm_lut.w == 0.0f) {
-                    mm_lut = make_float4(-kShSparseMinU8, kShSparseMinU8 * kShQ8ZeroExactHiRatio,
-                                         0.0f, kShSparseMinS8);
+                if (ShMomentBounds::unset(mm_lut)) {
+                    mm_lut = ShMomentBounds::initial();
                     if (threadIdx.x == 0u)
                         *bptr = mm_lut;
                 }
@@ -881,7 +795,7 @@ namespace fast_lfs::optimizer {
         }
     }
 
-    void tighten_shN_joint_bounds_raw(
+    void tighten_shN_joint_bounds(
         std::uint8_t* packed,
         float* bounds,
         const int n_prims,
@@ -891,10 +805,10 @@ namespace fast_lfs::optimizer {
             return;
         constexpr int kBS = 256;
         const int n_blocks = (n_prims + kBS - 1) / kBS;
-        tighten_shN_joint_bounds_standalone_cu<<<n_blocks, kBS, 0, stream>>>(
+        tighten_shN_joint_bounds_cu<<<n_blocks, kBS, 0, stream>>>(
             packed, bounds, static_cast<unsigned int>(n_prims),
             static_cast<unsigned int>(sh_layout_slots));
-        LFS_CUDA_LAUNCH_CHECK(stream, "tighten_shN_joint_bounds_raw");
+        LFS_CUDA_LAUNCH_CHECK(stream, "tighten_shN_joint_bounds");
     }
 
     void flush_lazy_shN_raw(

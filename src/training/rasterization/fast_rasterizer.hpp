@@ -347,12 +347,11 @@ namespace lfs::training {
         const FastGSColorVarianceLoss& color_variance = {},
         TemporalRasterTensors* temporal_gradient_scratch = nullptr);
 
-    // Flush deferred closed-form lazy Adam updates for all pending rows up to `iteration`.
-    // No-op when the sparse lazy step buffer has not been initialized.
+    // Applies the closed-form lazy Adam updates that rows still owe as of the last committed step.
+    // No-op when every row is settled.
     void fast_rasterize_flush_lazy_adam(
         lfs::core::SplatData& gaussian_model,
         AdamOptimizer& optimizer,
-        int iteration,
         float dc_reg_weight = 0.0f,
         float sh_rest_reg_weight = 0.0f,
         cudaStream_t stream = nullptr,

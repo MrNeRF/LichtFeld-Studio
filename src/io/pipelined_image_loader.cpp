@@ -192,6 +192,17 @@ namespace lfs::io {
         constexpr size_t MAX_PINNED_STAGING_SLOT_BYTES = size_t{64} << 20;
         constexpr size_t PINNED_STAGING_ALLOC_GRANULARITY = size_t{1} << 20;
 
+        // Host RAM that the caches must leave free.
+        size_t reserved_host_ram(const size_t total_ram) {
+            return static_cast<size_t>(static_cast<double>(total_ram) * HOST_FREE_RAM_EVICTION_RATIO);
+        }
+
+        bool under_swap_pressure(const HostMemorySnapshot& snap) {
+            return snap.total_swap > 0 &&
+                   snap.free_swap <
+                       static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+        }
+
         void return_freed_heap_to_os() {
 #ifdef __GLIBC__
             malloc_trim(0);
@@ -944,12 +955,11 @@ namespace lfs::io {
         const auto startup_mem = get_host_memory_snapshot();
         total_physical_ram_bytes_ =
             startup_mem.total_ram ? startup_mem.total_ram : get_total_physical_memory();
+        const size_t total = total_physical_ram_bytes_;
+        const size_t available = startup_mem.available_ram;
+        const size_t min_free = reserved_host_ram(total);
+        const size_t headroom = available > min_free ? (available - min_free) : 0;
         if (config_.max_cache_bytes == 0) {
-            const size_t total = total_physical_ram_bytes_;
-            const size_t available = startup_mem.available_ram;
-            const size_t min_free = static_cast<size_t>(
-                static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
-            const size_t headroom = available > min_free ? (available - min_free) : 0;
             const bool spill_enabled = !run_spill_folder_.empty();
             const double cap_ratio = spill_enabled ? AUTO_CACHE_RAM_RATIO_WITH_SPILL
                                                    : AUTO_CACHE_RAM_RATIO_NO_SPILL;
@@ -967,11 +977,6 @@ namespace lfs::io {
         if (!config_.enable_decoded_u8_cache) {
             max_decoded_u8_cache_bytes_ = 0;
         } else {
-            const size_t total = total_physical_ram_bytes_;
-            const size_t available = startup_mem.available_ram;
-            const size_t min_free = static_cast<size_t>(
-                static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
-            const size_t headroom = available > min_free ? (available - min_free) : 0;
             const size_t avail_quarter = static_cast<size_t>(
                 static_cast<double>(available) * DECODED_CACHE_AVAIL_RAM_RATIO);
             const size_t host_safety_cap =
@@ -1032,9 +1037,8 @@ namespace lfs::io {
         }
 
         if (config_.cold_process_threads > 0) {
-            // Every stream and staging slot exists before the first worker starts.
+            // Every stream exists before the first worker starts.
             cold_streams_.assign(config_.cold_process_threads, nullptr);
-            cold_pinned_staging_.resize(config_.cold_process_threads);
             for (auto& stream : cold_streams_) {
                 if (const cudaError_t err = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
                     err != cudaSuccess) {
@@ -1043,11 +1047,8 @@ namespace lfs::io {
                     stream = nullptr;
                 }
             }
-            for (size_t worker_idx = 0; worker_idx < cold_streams_.size(); ++worker_idx) {
-                const cudaStream_t stream = cold_streams_[worker_idx];
-                cold_process_threads_.emplace_back([this, worker_idx, stream] {
-                    cold_process_thread_func(worker_idx, stream);
-                });
+            for (const cudaStream_t stream : cold_streams_) {
+                cold_process_threads_.emplace_back([this, stream] { cold_process_thread_func(stream); });
             }
         }
 
@@ -1127,10 +1128,6 @@ namespace lfs::io {
         for (auto& slot : decode_pinned_staging_) {
             release_pinned_staging_slot(slot);
         }
-        for (auto& slot : cold_pinned_staging_) {
-            release_pinned_staging_slot(slot);
-        }
-        cold_pinned_staging_.clear();
         if (decode_stream_) {
             lfs::core::CudaMemoryPool::instance().release_stream(decode_stream_);
             log_cuda_error_if_failed(cudaStreamDestroy(decode_stream_), "cudaStreamDestroy(decode)");
@@ -1673,7 +1670,7 @@ namespace lfs::io {
             extra_mask_cpu_cache_.clear();
             extra_mask_cache_bytes_ = 0;
         }
-        clear_decoded_u8_cache();
+        trim_decoded_u8_cache_to_bytes(0, false);
     }
 
     void PipelinedImageLoader::reclaim_idle_decoded_frames() {
@@ -1787,7 +1784,7 @@ namespace lfs::io {
                 const cudaStream_t stream = params.cuda_stream
                                                 ? static_cast<cudaStream_t>(params.cuda_stream)
                                                 : lfs::core::getCurrentCUDAStream();
-                return upload_decoded_u8_frame(*decoded_frame, stream, nullptr);
+                return upload_decoded_u8_frame(*decoded_frame, stream);
             }
         }
 
@@ -2433,20 +2430,23 @@ namespace lfs::io {
             src_w, src_h, item.params.resize_factor, item.params.max_width);
     }
 
-    HostMemorySnapshot PipelinedImageLoader::sample_host_memory_cached() const {
-        const auto now = std::chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> lock(host_mem_mutex_);
-            if (cached_host_mem_.available_ram != 0 && now < next_host_mem_sample_)
-                return cached_host_mem_;
-        }
+    HostMemorySnapshot PipelinedImageLoader::sample_host_memory() const {
         HostMemorySnapshot snap = get_host_memory_snapshot();
         if (snap.total_ram == 0)
             snap.total_ram = total_physical_ram_bytes_;
         std::lock_guard<std::mutex> lock(host_mem_mutex_);
         cached_host_mem_ = snap;
-        next_host_mem_sample_ = now + PUT_RAM_SAMPLE_INTERVAL;
+        next_host_mem_sample_ = std::chrono::steady_clock::now() + PUT_RAM_SAMPLE_INTERVAL;
         return snap;
+    }
+
+    HostMemorySnapshot PipelinedImageLoader::sample_host_memory_cached() const {
+        {
+            std::lock_guard<std::mutex> lock(host_mem_mutex_);
+            if (cached_host_mem_.available_ram != 0 && std::chrono::steady_clock::now() < next_host_mem_sample_)
+                return cached_host_mem_;
+        }
+        return sample_host_memory();
     }
 
     bool PipelinedImageLoader::is_decoded_u8_cache_eligible(const LoadParams& params) const {
@@ -2495,99 +2495,27 @@ namespace lfs::io {
         return get_from_decoded_u8_cache(cache_key);
     }
 
+    bool PipelinedImageLoader::has_room_for_decoded_u8_frame(const size_t frame_bytes) const {
+        return decoded_u8_cache_bytes_.load(std::memory_order_relaxed) + frame_bytes <=
+               current_decoded_u8_budget_bytes();
+    }
+
     bool PipelinedImageLoader::put_in_decoded_u8_cache(
         const std::string& cache_key,
         std::shared_ptr<const DecodedU8Frame> frame,
         const std::uint64_t expected_generation) {
-        if (!frame || frame->pixels.empty() || !config_.enable_decoded_u8_cache ||
-            max_decoded_u8_cache_bytes_ == 0) {
-            return false;
-        }
+        const size_t entry_bytes = frame->bytes();
+        std::lock_guard<std::mutex> lock(decoded_u8_cache_mutex_);
         if (loader_generation_.load(std::memory_order_acquire) != expected_generation ||
-            host_cache_release_active_.load(std::memory_order_acquire) != 0) {
+            host_cache_release_active_.load(std::memory_order_acquire) != 0 ||
+            decoded_u8_cache_.contains(cache_key) || !has_room_for_decoded_u8_frame(entry_bytes)) {
             return false;
         }
-
-        const size_t entry_bytes = frame->pixels.size();
-        const auto snap = sample_host_memory_cached();
-        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
-        const size_t min_free = static_cast<size_t>(
-            static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
-        const bool swap_pressure =
-            snap.total_swap > 0 &&
-            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
-        if (swap_pressure || snap.available_ram < min_free) {
-            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-            ++stats_.decoded_u8_cache_bypasses;
-            return false;
-        }
-        const size_t dynamic_headroom = snap.available_ram - min_free;
-
-        std::vector<std::shared_ptr<const DecodedU8Frame>> dropped_frames;
-        size_t evicted_count = 0;
-        size_t freed_bytes = 0;
-        bool bypassed = false;
-        {
-            std::lock_guard<std::mutex> lock(decoded_u8_cache_mutex_);
-            if (loader_generation_.load(std::memory_order_acquire) != expected_generation ||
-                host_cache_release_active_.load(std::memory_order_acquire) != 0) {
-                return false;
-            }
-            const size_t budget = current_decoded_u8_budget_bytes();
-            const size_t cached = decoded_u8_cache_bytes_.load(std::memory_order_relaxed);
-            const size_t ram_limited_budget =
-                dynamic_headroom > (std::numeric_limits<size_t>::max() - cached)
-                    ? budget
-                    : std::min(budget, cached + dynamic_headroom);
-            if (entry_bytes > ram_limited_budget) {
-                bypassed = true;
-            } else {
-                if (const auto it = decoded_u8_cache_.find(cache_key); it != decoded_u8_cache_.end()) {
-                    decoded_u8_cache_bytes_.fetch_sub(it->second.size_bytes, std::memory_order_relaxed);
-                    freed_bytes += it->second.size_bytes;
-                    dropped_frames.push_back(std::move(it->second.frame));
-                    decoded_u8_lru_.erase(it->second.lru_it);
-                    decoded_u8_cache_.erase(it);
-                }
-                while (decoded_u8_cache_bytes_.load(std::memory_order_relaxed) + entry_bytes > ram_limited_budget &&
-                       !decoded_u8_lru_.empty()) {
-                    const std::string oldest_key = std::move(decoded_u8_lru_.back());
-                    decoded_u8_lru_.pop_back();
-                    if (const auto it = decoded_u8_cache_.find(oldest_key); it != decoded_u8_cache_.end()) {
-                        decoded_u8_cache_bytes_.fetch_sub(it->second.size_bytes, std::memory_order_relaxed);
-                        freed_bytes += it->second.size_bytes;
-                        dropped_frames.push_back(std::move(it->second.frame));
-                        decoded_u8_cache_.erase(it);
-                        ++evicted_count;
-                    }
-                }
-                if (decoded_u8_cache_bytes_.load(std::memory_order_relaxed) + entry_bytes <= ram_limited_budget) {
-                    decoded_u8_lru_.push_front(cache_key);
-                    decoded_u8_cache_[cache_key] = DecodedU8CacheEntry{
-                        std::move(frame), decoded_u8_lru_.begin(), entry_bytes};
-                    decoded_u8_cache_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
-                } else {
-                    bypassed = true;
-                }
-            }
-        }
-
-        dropped_frames.clear();
-        if (freed_bytes > 0) {
-            const size_t accum =
-                decoded_u8_freed_since_trim_.fetch_add(freed_bytes, std::memory_order_relaxed) + freed_bytes;
-            if (accum >= MALLOC_TRIM_BYTES_INTERVAL) {
-                decoded_u8_freed_since_trim_.store(0, std::memory_order_relaxed);
-                return_freed_heap_to_os();
-            }
-        }
-        if (evicted_count > 0 || bypassed) {
-            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-            stats_.decoded_u8_cache_evictions += evicted_count;
-            if (bypassed)
-                ++stats_.decoded_u8_cache_bypasses;
-        }
-        return !bypassed;
+        decoded_u8_lru_.push_front(cache_key);
+        decoded_u8_cache_.emplace(
+            cache_key, DecodedU8CacheEntry{std::move(frame), decoded_u8_lru_.begin(), entry_bytes});
+        decoded_u8_cache_bytes_.fetch_add(entry_bytes, std::memory_order_relaxed);
+        return true;
     }
 
     size_t PipelinedImageLoader::trim_decoded_u8_cache_to_bytes(
@@ -2640,81 +2568,37 @@ namespace lfs::io {
         dropped.reset();
     }
 
-    void PipelinedImageLoader::clear_decoded_u8_cache() {
-        std::vector<std::shared_ptr<const DecodedU8Frame>> dropped;
-        size_t freed_bytes = 0;
-        {
-            std::lock_guard<std::mutex> lock(decoded_u8_cache_mutex_);
-            dropped.reserve(decoded_u8_cache_.size());
-            for (auto& [key, entry] : decoded_u8_cache_) {
-                (void)key;
-                freed_bytes += entry.size_bytes;
-                dropped.push_back(std::move(entry.frame));
-            }
-            decoded_u8_cache_.clear();
-            decoded_u8_lru_.clear();
-            decoded_u8_cache_bytes_.store(0, std::memory_order_relaxed);
-        }
-        dropped.clear();
-        if (freed_bytes > 0) {
-            decoded_u8_freed_since_trim_.store(0, std::memory_order_relaxed);
-            return_freed_heap_to_os();
-        }
-    }
-
     void* PipelinedImageLoader::ensure_pinned_staging_slot(
         PinnedStagingSlot& slot, const size_t required_bytes) {
-        if (required_bytes == 0 ||
-            required_bytes > MAX_PINNED_STAGING_SLOT_BYTES ||
+        if (required_bytes > MAX_PINNED_STAGING_SLOT_BYTES ||
             pinned_staging_unavailable_.load(std::memory_order_relaxed)) {
             return nullptr;
         }
-        if (slot.ptr && slot.capacity >= required_bytes) {
-            if (!slot.ready_event) {
-                const cudaError_t ev_err =
-                    cudaEventCreateWithFlags(&slot.ready_event, cudaEventDisableTiming);
-                if (ev_err != cudaSuccess) {
-                    log_cuda_error_if_failed(ev_err, "cudaEventCreateWithFlags(pinned_staging)");
-                    slot.ready_event = nullptr;
+        if (slot.capacity < required_bytes) {
+            release_pinned_staging_slot(slot);
+            const size_t alloc_bytes =
+                ((required_bytes + PINNED_STAGING_ALLOC_GRANULARITY - 1) /
+                 PINNED_STAGING_ALLOC_GRANULARITY) *
+                PINNED_STAGING_ALLOC_GRANULARITY;
+            void* new_ptr = nullptr;
+            const cudaError_t alloc_err = cudaHostAlloc(&new_ptr, alloc_bytes, cudaHostAllocDefault);
+            if (alloc_err != cudaSuccess || !new_ptr) {
+                (void)cudaGetLastError();
+                if (!pinned_staging_unavailable_.exchange(true, std::memory_order_relaxed)) {
+                    LOG_DEBUG("[PipelinedImageLoader] Pinned staging allocation ({:.1f} MiB) unavailable ({}); "
+                              "falling back to pageable uploads",
+                              static_cast<double>(alloc_bytes) / (1024.0 * 1024.0),
+                              cudaGetErrorString(alloc_err));
                 }
+                return nullptr;
             }
-            return slot.ptr;
+            slot.ptr = new_ptr;
+            slot.capacity = alloc_bytes;
         }
-
-        if (slot.ready_event) {
-            log_cuda_error_if_failed(cudaEventSynchronize(slot.ready_event),
-                                     "cudaEventSynchronize(pinned_staging_grow)");
-        }
-        if (slot.ptr) {
-            log_cuda_error_if_failed(cudaFreeHost(slot.ptr), "cudaFreeHost(pinned_staging_grow)");
-            slot.ptr = nullptr;
-            slot.capacity = 0;
-        }
-
-        const size_t rounded =
-            ((required_bytes + PINNED_STAGING_ALLOC_GRANULARITY - 1) /
-             PINNED_STAGING_ALLOC_GRANULARITY) *
-            PINNED_STAGING_ALLOC_GRANULARITY;
-        const size_t alloc_bytes = std::min(rounded, MAX_PINNED_STAGING_SLOT_BYTES);
-        void* new_ptr = nullptr;
-        const cudaError_t alloc_err = cudaHostAlloc(&new_ptr, alloc_bytes, cudaHostAllocDefault);
-        if (alloc_err != cudaSuccess || !new_ptr) {
-            (void)cudaGetLastError();
-            if (!pinned_staging_unavailable_.exchange(true, std::memory_order_relaxed)) {
-                LOG_DEBUG("[PipelinedImageLoader] Pinned staging allocation ({:.1f} MiB) unavailable ({}); "
-                          "falling back to pageable H2D/D2H transfers",
-                          static_cast<double>(alloc_bytes) / (1024.0 * 1024.0),
-                          cudaGetErrorString(alloc_err));
-            }
-            return nullptr;
-        }
-        slot.ptr = new_ptr;
-        slot.capacity = alloc_bytes;
         if (!slot.ready_event) {
-            const cudaError_t ev_err =
-                cudaEventCreateWithFlags(&slot.ready_event, cudaEventDisableTiming);
-            if (ev_err != cudaSuccess) {
-                log_cuda_error_if_failed(ev_err, "cudaEventCreateWithFlags(pinned_staging)");
+            if (const cudaError_t err = cudaEventCreateWithFlags(&slot.ready_event, cudaEventDisableTiming);
+                err != cudaSuccess) {
+                log_cuda_error_if_failed(err, "cudaEventCreateWithFlags(pinned_staging)");
                 slot.ready_event = nullptr;
             }
         }
@@ -2738,79 +2622,40 @@ namespace lfs::io {
         const LoadParams& params,
         const lfs::core::Tensor& tensor,
         const cudaStream_t stream,
-        PinnedStagingSlot* const staging_slot,
         const std::uint64_t expected_generation) {
         if (!is_decoded_u8_cache_eligible(params))
             return;
         if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA ||
             tensor.dtype() != lfs::core::DataType::UInt8 || tensor.ndim() != 3 ||
-            tensor.shape()[0] != 3 || !tensor.is_contiguous()) {
+            tensor.shape()[0] != 3 || tensor.numel() == 0 || !tensor.is_contiguous()) {
             return;
         }
-        const size_t frame_bytes = tensor.bytes();
-        if (frame_bytes == 0)
-            return;
         if (loader_generation_.load(std::memory_order_acquire) != expected_generation ||
-            host_cache_release_active_.load(std::memory_order_acquire) != 0) {
-            return;
-        }
-        if (has_decoded_u8_cache_entry(cache_key))
-            return;
-
-        const size_t budget = current_decoded_u8_budget_bytes();
-        if (frame_bytes > budget) {
-            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-            ++stats_.decoded_u8_cache_bypasses;
+            host_cache_release_active_.load(std::memory_order_acquire) != 0 ||
+            has_decoded_u8_cache_entry(cache_key)) {
             return;
         }
 
+        const size_t frame_bytes = tensor.bytes();
         const auto snap = sample_host_memory_cached();
-        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
-        const size_t min_free = static_cast<size_t>(
-            static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
-        const bool swap_pressure =
-            snap.total_swap > 0 &&
-            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
-        if (swap_pressure || snap.available_ram < min_free) {
+        if (!has_room_for_decoded_u8_frame(frame_bytes) || under_swap_pressure(snap) ||
+            snap.available_ram < reserved_host_ram(snap.total_ram) + frame_bytes) {
             std::lock_guard<std::mutex> stats_lock(stats_mutex_);
             ++stats_.decoded_u8_cache_bypasses;
             return;
         }
 
         try {
-            auto frame = std::make_shared<DecodedU8Frame>();
-            frame->channels = static_cast<uint32_t>(tensor.shape()[0]);
-            frame->height = static_cast<uint32_t>(tensor.shape()[1]);
-            frame->width = static_cast<uint32_t>(tensor.shape()[2]);
-            frame->pixels.resize(frame_bytes);
-
-            void* staging = nullptr;
-            if (staging_slot) {
-                if (staging_slot->ready_event) {
-                    const cudaError_t wait_err = cudaEventSynchronize(staging_slot->ready_event);
-                    if (wait_err != cudaSuccess) {
-                        log_cuda_error_if_failed(wait_err, "cudaEventSynchronize(capture_d2h)");
-                        return;
-                    }
-                }
-                staging = ensure_pinned_staging_slot(*staging_slot, frame_bytes);
-            }
-
-            void* const dst = staging ? staging : frame->pixels.data();
-            const cudaError_t copy_err = cudaMemcpyAsync(
-                dst, tensor.data_ptr(), frame_bytes, cudaMemcpyDeviceToHost, stream);
-            if (copy_err != cudaSuccess) {
-                log_cuda_error_if_failed(copy_err, "cudaMemcpyAsync(decoded_u8_d2h)");
+            auto frame = std::make_shared<DecodedU8Frame>(DecodedU8Frame{
+                .height = tensor.shape()[1],
+                .width = tensor.shape()[2],
+                .pixels = std::make_unique_for_overwrite<uint8_t[]>(frame_bytes)});
+            // Returns when the copy into the pageable host buffer is complete.
+            if (const cudaError_t err = cudaMemcpyAsync(
+                    frame->pixels.get(), tensor.data_ptr(), frame_bytes, cudaMemcpyDeviceToHost, stream);
+                err != cudaSuccess) {
+                log_cuda_error_if_failed(err, "cudaMemcpyAsync(decoded_u8_d2h)");
                 return;
-            }
-            const cudaError_t sync_err =
-                stream ? cudaStreamSynchronize(stream) : cudaStreamSynchronize(nullptr);
-            if (sync_err != cudaSuccess) {
-                log_cuda_error_if_failed(sync_err, "cudaStreamSynchronize(decoded_u8_d2h)");
-                return;
-            }
-            if (staging) {
-                std::memcpy(frame->pixels.data(), staging, frame_bytes);
             }
             (void)put_in_decoded_u8_cache(cache_key, std::move(frame), expected_generation);
         } catch (...) {
@@ -2819,58 +2664,26 @@ namespace lfs::io {
         }
     }
 
-    lfs::core::Tensor PipelinedImageLoader::upload_decoded_u8_frame(
-        const DecodedU8Frame& frame,
-        const cudaStream_t stream,
-        PinnedStagingSlot* const staging_slot) {
-        using lfs::core::DataType;
-        using lfs::core::Device;
-        using lfs::core::Tensor;
-        using lfs::core::TensorShape;
-
-        const size_t expected_bytes =
-            static_cast<size_t>(frame.channels) * static_cast<size_t>(frame.height) *
-            static_cast<size_t>(frame.width);
-        if (frame.channels != 3 || frame.height == 0 || frame.width == 0 ||
-            frame.pixels.size() != expected_bytes) {
-            throw std::runtime_error("Invalid decoded uint8 CHW cache frame");
+    void PipelinedImageLoader::copy_decoded_u8_frame(
+        const DecodedU8Frame& frame, lfs::core::Tensor& output, const cudaStream_t stream) {
+        cudaError_t err = cudaMemcpyAsync(
+            output.data_ptr(), frame.pixels.get(), frame.bytes(), cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess)
+            err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("Decoded uint8 H2D copy failed: ") + cudaGetErrorString(err));
         }
+    }
 
+    lfs::core::Tensor PipelinedImageLoader::upload_decoded_u8_frame(
+        const DecodedU8Frame& frame, const cudaStream_t stream) {
         const lfs::core::CUDAStreamGuard stream_guard(stream);
-        const TensorShape dst_shape({frame.channels, frame.height, frame.width});
-        Tensor output = Tensor::empty_exact(dst_shape, DataType::UInt8);
+        auto output = lfs::core::Tensor::empty_exact(frame.shape(), lfs::core::DataType::UInt8);
         if (stream) {
             output.set_stream(stream);
         }
-
-        void* staging = nullptr;
-        if (staging_slot) {
-            if (staging_slot->ready_event) {
-                const cudaError_t wait_err = cudaEventSynchronize(staging_slot->ready_event);
-                if (wait_err != cudaSuccess) {
-                    throw std::runtime_error(
-                        std::string("Pinned staging sync failed: ") + cudaGetErrorString(wait_err));
-                }
-            }
-            staging = ensure_pinned_staging_slot(*staging_slot, expected_bytes);
-        }
-        const void* src = frame.pixels.data();
-        if (staging) {
-            std::memcpy(staging, frame.pixels.data(), expected_bytes);
-            src = staging;
-        }
-        const cudaError_t copy_err = cudaMemcpyAsync(
-            output.data_ptr(), src, expected_bytes, cudaMemcpyHostToDevice, stream);
-        if (copy_err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("Decoded uint8 H2D copy failed: ") + cudaGetErrorString(copy_err));
-        }
-        const cudaError_t sync_err =
-            stream ? cudaStreamSynchronize(stream) : cudaStreamSynchronize(nullptr);
-        if (sync_err != cudaSuccess) {
-            throw std::runtime_error(
-                std::string("Decoded uint8 H2D sync failed: ") + cudaGetErrorString(sync_err));
-        }
+        copy_decoded_u8_frame(frame, output, stream);
         return output;
     }
 
@@ -2904,14 +2717,10 @@ namespace lfs::io {
             if (entry_bytes > 0 && entry_bytes <= config_.max_cache_bytes &&
                 host_cache_release_active_.load(std::memory_order_acquire) == 0) {
                 const auto snap = sample_host_memory_cached();
-                const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
                 const size_t promotion_floor = static_cast<size_t>(
-                    static_cast<double>(total) *
+                    static_cast<double>(snap.total_ram) *
                     (HOST_FREE_RAM_EVICTION_RATIO + HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO));
-                const bool swap_pressure =
-                    snap.total_swap > 0 &&
-                    snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
-                if (snap.available_ram >= promotion_floor + entry_bytes && !swap_pressure) {
+                if (snap.available_ram >= promotion_floor + entry_bytes && !under_swap_pressure(snap)) {
                     std::lock_guard<std::mutex> lock(jpeg_cache_mutex_);
                     const auto it = spill_cache_.find(cache_key);
                     if (host_cache_release_active_.load(std::memory_order_acquire) == 0 &&
@@ -3057,14 +2866,11 @@ namespace lfs::io {
     void PipelinedImageLoader::evict_jpeg_cache_if_needed_locked(size_t required_bytes) {
         size_t target = config_.max_cache_bytes;
         const auto snap = sample_host_memory_cached();
-        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
-        const size_t min_free = static_cast<size_t>(static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
+        const size_t min_free = reserved_host_ram(snap.total_ram);
         const size_t available = snap.available_ram;
 
         const size_t cached = jpeg_cache_bytes_.load(std::memory_order_relaxed);
-        const bool swap_pressure =
-            snap.total_swap > 0 &&
-            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+        const bool swap_pressure = under_swap_pressure(snap);
         if (cached > 0 && (available < min_free + required_bytes || swap_pressure)) {
             const size_t ram_deficit = available < min_free + required_bytes
                                            ? (min_free + required_bytes) - available
@@ -3331,9 +3137,8 @@ namespace lfs::io {
     }
 
     void PipelinedImageLoader::relieve_host_memory_pressure() {
-        const auto now_tp = std::chrono::steady_clock::now();
         const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                     now_tp.time_since_epoch())
+                                     std::chrono::steady_clock::now().time_since_epoch())
                                      .count();
         std::int64_t due = next_host_memory_check_ns_.load(std::memory_order_relaxed);
         if (now < due ||
@@ -3347,24 +3152,16 @@ namespace lfs::io {
             return;
         }
 
-        const auto snap = get_host_memory_snapshot();
-        const size_t total = snap.total_ram ? snap.total_ram : total_physical_ram_bytes_;
-        const auto min_free = static_cast<size_t>(static_cast<double>(total) * HOST_FREE_RAM_EVICTION_RATIO);
+        const auto snap = sample_host_memory();
+        const size_t min_free = reserved_host_ram(snap.total_ram);
         const size_t available = snap.available_ram;
-        {
-            std::lock_guard<std::mutex> lock(host_mem_mutex_);
-            cached_host_mem_ = snap;
-            next_host_mem_sample_ = now_tp + PUT_RAM_SAMPLE_INTERVAL;
-        }
-        const bool swap_pressure =
-            snap.total_swap > 0 &&
-            snap.free_swap < static_cast<size_t>(static_cast<double>(snap.total_swap) * HOST_FREE_SWAP_EVICTION_RATIO);
+        const bool swap_pressure = under_swap_pressure(snap);
         if (available >= min_free && !swap_pressure)
             return;
 
         const size_t ram_deficit = available < min_free ? (min_free - available) : 0;
         const size_t base_relief =
-            ram_deficit + static_cast<size_t>(total * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO);
+            ram_deficit + static_cast<size_t>(snap.total_ram * HOST_FREE_RAM_RELIEF_HYSTERESIS_RATIO);
         const size_t relief = std::clamp(
             swap_pressure ? std::max(base_relief, SWAP_PRESSURE_RELIEF_BYTES) : base_relief,
             MIN_INCREMENTAL_SPILL_BYTES,
@@ -4375,16 +4172,7 @@ namespace lfs::io {
 
                             const size_t index = decoded_u8_batch_indices[j];
                             const DecodedU8Frame& frame = *batch[index].decoded_u8;
-                            const size_t frame_bytes =
-                                static_cast<size_t>(frame.channels) * static_cast<size_t>(frame.height) *
-                                static_cast<size_t>(frame.width);
-                            if (frame.channels != 3 || frame.height == 0 || frame.width == 0 ||
-                                frame.pixels.size() != frame_bytes) {
-                                invalidate_decoded_u8_cache_entry(batch[index].cache_key);
-                                throw std::runtime_error("Corrupt decoded uint8 CHW cache frame");
-                            }
-
-                            const lfs::core::TensorShape dst_shape({frame.channels, frame.height, frame.width});
+                            const lfs::core::TensorShape dst_shape = frame.shape();
                             lfs::core::Tensor gpu_tensor;
                             if (leases[j]->storage.is_valid() &&
                                 leases[j]->storage.shape() == dst_shape &&
@@ -4400,11 +4188,11 @@ namespace lfs::io {
                             }
 
                             auto& staging_slot = decode_pinned_staging_[slot_idx];
-                            void* const staging = ensure_pinned_staging_slot(staging_slot, frame_bytes);
+                            void* const staging = ensure_pinned_staging_slot(staging_slot, frame.bytes());
                             if (staging) {
-                                std::memcpy(staging, frame.pixels.data(), frame_bytes);
+                                std::memcpy(staging, frame.pixels.get(), frame.bytes());
                                 const cudaError_t copy_err = cudaMemcpyAsync(
-                                    gpu_tensor.data_ptr(), staging, frame_bytes,
+                                    gpu_tensor.data_ptr(), staging, frame.bytes(),
                                     cudaMemcpyHostToDevice, decode_stream_);
                                 if (copy_err != cudaSuccess) {
                                     throw std::runtime_error(
@@ -4427,20 +4215,7 @@ namespace lfs::io {
                                     .event = recorded_event,
                                     .active = true};
                             } else {
-                                const cudaError_t copy_err = cudaMemcpyAsync(
-                                    gpu_tensor.data_ptr(), frame.pixels.data(), frame_bytes,
-                                    cudaMemcpyHostToDevice, decode_stream_);
-                                if (copy_err != cudaSuccess) {
-                                    throw std::runtime_error(
-                                        std::string("Pageable H2D copy failed: ") + cudaGetErrorString(copy_err));
-                                }
-                                const cudaError_t sync_err =
-                                    decode_stream_ ? cudaStreamSynchronize(decode_stream_)
-                                                   : cudaStreamSynchronize(nullptr);
-                                if (sync_err != cudaSuccess) {
-                                    throw std::runtime_error(
-                                        std::string("Pageable H2D sync failed: ") + cudaGetErrorString(sync_err));
-                                }
+                                copy_decoded_u8_frame(frame, gpu_tensor, decode_stream_);
                                 std::shared_ptr<void> lease = leases[j];
                                 try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
                                                   std::move(gpu_tensor), std::nullopt, nullptr, std::nullopt,
@@ -4574,8 +4349,7 @@ namespace lfs::io {
                         if (rgb_output_uint8) {
                             capture_decoded_u8_tensor(
                                 batch[index].cache_key, batch[index].params, decoded[j],
-                                decode_stream_, &decode_pinned_staging_[0],
-                                batch[index].loader_generation);
+                                decode_stream_, batch[index].loader_generation);
                         }
                         std::shared_ptr<void> lease = leases[j];
                         try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
@@ -4615,8 +4389,7 @@ namespace lfs::io {
                             tensor = std::move(uint8_tensor);
                             capture_decoded_u8_tensor(
                                 batch[index].cache_key, batch[index].params, tensor,
-                                decode_stream_, &decode_pinned_staging_[0],
-                                batch[index].loader_generation);
+                                decode_stream_, batch[index].loader_generation);
                         }
                         try_complete_pair(batch[index].sequence_id, batch[index].loader_generation,
                                           std::move(tensor), std::nullopt, nullptr, std::nullopt,
@@ -4706,8 +4479,7 @@ namespace lfs::io {
 
                         } else {
                             if (batch[i].decoded_u8) {
-                                auto tensor = upload_decoded_u8_frame(
-                                    *batch[i].decoded_u8, decode_stream_, &decode_pinned_staging_[0]);
+                                auto tensor = upload_decoded_u8_frame(*batch[i].decoded_u8, decode_stream_);
                                 try_complete_pair(batch[i].sequence_id, batch[i].loader_generation,
                                                   std::move(tensor), std::nullopt, nullptr);
                                 decoded_as_pair[i] = true;
@@ -4760,8 +4532,7 @@ namespace lfs::io {
                             } else if (batch[i].params.output_uint8) {
                                 capture_decoded_u8_tensor(
                                     batch[i].cache_key, batch[i].params, tensor,
-                                    decode_stream_, &decode_pinned_staging_[0],
-                                    batch[i].loader_generation);
+                                    decode_stream_, batch[i].loader_generation);
                             }
 
                             try_complete_pair(batch[i].sequence_id, batch[i].loader_generation,
@@ -4871,8 +4642,7 @@ namespace lfs::io {
         }
     }
 
-    void PipelinedImageLoader::cold_process_thread_func(
-        const size_t worker_index, const cudaStream_t sidecar_stream) {
+    void PipelinedImageLoader::cold_process_thread_func(const cudaStream_t sidecar_stream) {
         LFS_VRAM_SCOPE("io.image_loader.cold");
         while (running_) {
             PrefetchedImage item;
@@ -5472,8 +5242,6 @@ namespace lfs::io {
                             : sidecar_stream;
                     const lfs::core::CUDAStreamGuard stream_guard(rgb_stream);
                     item.params.cuda_stream = rgb_stream;
-                    PinnedStagingSlot* const cold_staging =
-                        worker_index < cold_pinned_staging_.size() ? &cold_pinned_staging_[worker_index] : nullptr;
                     if (!nvcodec && is_decoded_u8_cache_eligible(item.params)) {
                         if (auto cached_decoded = load_cached_decoded_u8(item.cache_key, item.params)) {
                             item.rgb_mask.reset();
@@ -5482,7 +5250,7 @@ namespace lfs::io {
                                 std::lock_guard<std::mutex> lock(stats_mutex_);
                                 ++stats_.decoded_u8_cache_hits;
                             }
-                            auto decoded = upload_decoded_u8_frame(*cached_decoded, rgb_stream, cold_staging);
+                            auto decoded = upload_decoded_u8_frame(*cached_decoded, rgb_stream);
                             try_complete_pair(item.sequence_id, item.loader_generation,
                                               std::move(decoded), std::nullopt, rgb_stream);
                             continue;
@@ -5610,7 +5378,7 @@ namespace lfs::io {
                     }
                     if (!nvcodec && !(item.undistort && derived_budget_ == 0)) {
                         capture_decoded_u8_tensor(item.cache_key, item.params, decoded, rgb_stream,
-                                                  cold_staging, item.loader_generation);
+                                                  item.loader_generation);
                     }
 
                     try_complete_pair(item.sequence_id, item.loader_generation,

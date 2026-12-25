@@ -103,12 +103,8 @@ namespace lfs::training {
         uint32_t image_width = 0;
         uint32_t image_height = 0;
         uint32_t tile_size = 0;
-        float eps2d = 0.0f;
-        float near_plane = 0.0f;
         float far_plane = 0.0f;
-        float radius_clip = 0.0f;
         float scaling_modifier = 1.0f;
-        bool calc_compensations = false;
         bool surface_depth = false;
         GsplatRenderMode render_mode = GsplatRenderMode::RGB;
         CameraModelType camera_model = PINHOLE;

@@ -1,7 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
-#include "camera_priority_scheduler.hpp"
+#include "camera_outlier_detector.hpp"
 
 #include "core/logger.hpp"
 
@@ -233,7 +233,7 @@ namespace lfs::training {
 
     void CameraOutlierDetector::evaluate(const std::span<const CameraLossSample> samples, const std::size_t iter) {
         const std::size_t m = camera_count();
-        if (iter < baseline_iter_ || samples.size() != m)
+        if (!check_due(iter) || samples.size() != m)
             return;
         next_check_iter_ = iter + check_interval_;
 
@@ -323,7 +323,6 @@ namespace lfs::training {
     }
 
     void CameraOutlierDetector::reset_baseline(const std::size_t iter) {
-        baseline_iter_ = iter;
         next_check_iter_ = iter + check_interval_;
         std::ranges::fill(previous_z_, std::numeric_limits<float>::quiet_NaN());
         std::ranges::fill(streak_, 0);
@@ -348,7 +347,7 @@ namespace lfs::training {
             }
             if (flagged > kMaxNames)
                 names += std::format(", +{} more", flagged - kMaxNames);
-            LOG_INFO("[CameraPriority] Outlier summary: {}/{} views flagged [{}] in {} loss checks, {} flagged at the last one",
+            LOG_INFO("[CameraOutlier] Summary: {}/{} views flagged [{}] in {} loss checks, {} flagged at the last one",
                      flagged, camera_count(), names, checks_, std::ranges::count(confirmed_, std::uint8_t{1}));
             summary_logged_ = true;
         } catch (...) {

@@ -5,7 +5,7 @@
 #include "core/camera_views.hpp"
 #include "core/logger.hpp"
 #include "core/tensor.hpp"
-#include "training/camera_priority_scheduler.hpp"
+#include "training/camera_outlier_detector.hpp"
 #include "training/dataset.hpp"
 #include "training/kernels/camera_loss_heatmap.cuh"
 
@@ -20,9 +20,11 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,6 +62,10 @@ namespace {
     // The loss of one view after a number of visits to every view.
     using LossAt = std::function<float(std::size_t view, int round)>;
 
+    std::size_t check_interval(const CameraOutlierDetector& detector) {
+        return std::max<std::size_t>(detector.camera_count(), 128u);
+    }
+
     // Runs the checks of rounds [first, last), in which every view gets one more visit.
     void run_checks(CameraOutlierDetector& detector, const int first, const int last, const LossAt& loss) {
         std::vector<CameraLossSample> samples(detector.camera_count());
@@ -68,7 +74,7 @@ namespace {
                 samples[view] = {.ema_fast = loss(view, round),
                                  .ema_slow = loss(view, std::max(0, round - 2)),
                                  .visit_count = static_cast<std::uint32_t>(round + 2)};
-            const std::size_t iter = detector.check_interval() * static_cast<std::size_t>(round + 1);
+            const std::size_t iter = check_interval(detector) * static_cast<std::size_t>(round + 1);
             ASSERT_TRUE(detector.check_due(iter));
             detector.evaluate(samples, iter);
             ASSERT_FALSE(detector.check_due(iter));
@@ -78,7 +84,7 @@ namespace {
     std::vector<std::size_t> flagged_views(const CameraOutlierDetector& detector) {
         std::vector<std::size_t> views;
         for (std::size_t view = 0; view < detector.camera_count(); ++view) {
-            if (detector.is_confirmed_outlier(view))
+            if (detector.confirmed_outlier_flags()[view] != 0u)
                 views.push_back(view);
         }
         return views;
@@ -95,7 +101,7 @@ namespace {
         SummaryCapture()
             : token_(lfs::core::Logger::get().add_log_handler(
                   [this](lfs::core::LogLevel, const lfs::core::SourceSite&, const std::string_view message) {
-                      if (message.starts_with("[CameraPriority]"))
+                      if (message.starts_with("[CameraOutlier]"))
                           lines.emplace_back(message);
                   })) {}
         ~SummaryCapture() { lfs::core::Logger::get().remove_log_handler(token_); }
@@ -201,16 +207,16 @@ namespace {
     TEST(CameraOutlierGuardTest, ChangeOfResolutionStartsTheComparisonOver) {
         constexpr std::size_t kViews = 162;
         CameraOutlierDetector detector(make_ring(kViews));
-        EXPECT_EQ(detector.check_interval(), kViews);
         EXPECT_FALSE(detector.check_due(kViews - 1));
         EXPECT_TRUE(detector.check_due(kViews));
-        EXPECT_EQ(CameraOutlierDetector(make_ring(20)).check_interval(), 128u);
+        EXPECT_FALSE(CameraOutlierDetector(make_ring(20)).check_due(127));
+        EXPECT_TRUE(CameraOutlierDetector(make_ring(20)).check_due(128));
 
         const auto loss = [](const std::size_t view, const int round) {
             return view == 50 ? 0.145f : healthy_loss(view, round);
         };
         ASSERT_NO_FATAL_FAILURE(run_checks(detector, 0, 4, loss));
-        ASSERT_TRUE(detector.is_confirmed_outlier(50));
+        ASSERT_EQ(flagged_views(detector), std::vector<std::size_t>{50});
 
         constexpr std::size_t kSwitch = 700;
         detector.reset_baseline(kSwitch);
@@ -249,7 +255,7 @@ namespace {
         }
         // Views that recovered are still named, and the destructor adds no second line.
         ASSERT_EQ(capture.lines.size(), 1u);
-        EXPECT_EQ(capture.lines[0], "[CameraPriority] Outlier summary: 2/60 views flagged [photo_0.jpg, uid 1] "
+        EXPECT_EQ(capture.lines[0], "[CameraOutlier] Summary: 2/60 views flagged [photo_0.jpg, uid 1] "
                                     "in 5 loss checks, 0 flagged at the last one");
 
         capture.lines.clear();
@@ -259,7 +265,7 @@ namespace {
         }
         ASSERT_EQ(capture.lines.size(), 1u) << "a run that ended early has its summary too";
         EXPECT_EQ(capture.lines[0],
-                  "[CameraPriority] Outlier summary: 0/60 views flagged [] in 3 loss checks, 0 flagged at the last one");
+                  "[CameraOutlier] Summary: 0/60 views flagged [] in 3 loss checks, 0 flagged at the last one");
 
         capture.lines.clear();
         {
@@ -317,52 +323,61 @@ namespace {
         EXPECT_EQ(valid[40], 0u) << "a view without a loss has no color, flagged or not";
     }
 
-    TEST(CameraOutlierGuardTest, TelemetryKernelTracksTwoLossTrendsPerView) {
-        using lfs::core::DataType;
+    TEST(CameraOutlierGuardTest, LossKernelTracksTheHeatmapAndTwoTrendsPerView) {
         using lfs::core::Device;
         using lfs::core::Tensor;
         using namespace lfs::training::kernels;
 
         constexpr std::size_t kSlots = 8;
-        constexpr float kFast = 0.35f;
-        constexpr float kSlow = 0.08f;
-        Tensor storage = Tensor::empty({kSlots * sizeof(CameraLossTelemetry)}, Device::CUDA, DataType::UInt8);
-        auto* const telemetry = reinterpret_cast<CameraLossTelemetry*>(storage.ptr<std::uint8_t>());
+        constexpr std::size_t kSlot = 3;
+        std::vector<CameraLossRecord> host(kSlots);
+        Tensor storage = Tensor::empty({kSlots * sizeof(CameraLossRecord)}, Device::CUDA, lfs::core::DataType::UInt8);
+        auto* const records = reinterpret_cast<CameraLossRecord*>(storage.data_ptr());
+        ASSERT_EQ(cudaMemcpy(records, host.data(), storage.bytes(), cudaMemcpyHostToDevice), cudaSuccess);
         const auto read = [&] {
-            std::vector<CameraLossTelemetry> host(kSlots);
-            EXPECT_EQ(cudaMemcpy(host.data(), telemetry, kSlots * sizeof(CameraLossTelemetry), cudaMemcpyDeviceToHost),
-                      cudaSuccess);
-            return host;
-        };
-        // The trainer's call: the loss of the heatmap stays untouched.
-        const auto update = [&](const float loss, const std::uint32_t iter) {
-            const Tensor scalar = Tensor::full({1}, loss, Device::CUDA);
-            launch_update_camera_loss_telemetry(scalar.ptr<float>(), 3, iter, kFast, kSlow,
-                                                telemetry, kSlots, nullptr);
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(host.data(), records, storage.bytes(), cudaMemcpyDeviceToHost), cudaSuccess);
+        };
+        const auto update = [&](const float total, const std::optional<float> image, const float mask_penalty) {
+            const auto scalar = [](const float loss) { return Tensor::full({1}, loss, Device::CUDA); };
+            const Tensor total_loss = scalar(total);
+            const Tensor image_loss = scalar(image.value_or(0.0f));
+            const Tensor penalty = scalar(mask_penalty);
+            launch_update_camera_loss(total_loss.ptr<float>(), image ? image_loss.ptr<float>() : nullptr,
+                                      mask_penalty > 0.0f ? penalty.ptr<float>() : nullptr, records + kSlot, nullptr);
+            ASSERT_NO_FATAL_FAILURE(read());
         };
 
-        launch_init_camera_loss_telemetry(telemetry, kSlots, nullptr);
-        ASSERT_NO_FATAL_FAILURE(update(0.40f, 10));
-        ASSERT_NO_FATAL_FAILURE(update(0.20f, 25));
-        auto host = read();
-        EXPECT_EQ(host[3].visit_count, 2u);
-        EXPECT_EQ(host[3].last_visit_iter, 25u);
-        EXPECT_NEAR(host[3].latest_loss, 0.20f, 1e-6f);
-        EXPECT_NEAR(host[3].ema_fast, 0.40f - 0.20f * kFast, 1e-6f);
-        EXPECT_NEAR(host[3].ema_slow, 0.40f - 0.20f * kSlow, 1e-6f);
-        for (const std::size_t other : {2u, 4u}) {
-            EXPECT_EQ(host[other].visit_count, 0u);
-            EXPECT_LT(host[other].ema_fast, 0.0f);
-        }
+        ASSERT_NO_FATAL_FAILURE(update(1.0f, 0.40f, 0.0f));
+        ASSERT_NO_FATAL_FAILURE(update(0.5f, 0.45f, 0.25f)); // 0.20 without the mask penalty
+        const float ema = 1.0f - 0.5f * CAMERA_LOSS_EMA_ALPHA;
+        const auto expect_trends = [&] {
+            EXPECT_EQ(host[kSlot].photometric.visit_count, 2u);
+            EXPECT_NEAR(host[kSlot].photometric.ema_fast, 0.40f - 0.20f * CAMERA_LOSS_FAST_ALPHA, 1e-6f);
+            EXPECT_NEAR(host[kSlot].photometric.ema_slow, 0.40f - 0.20f * CAMERA_LOSS_SLOW_ALPHA, 1e-6f);
+        };
+        expect_trends();
+        EXPECT_EQ(host[kSlot].latest_loss, 0.5f);
+        EXPECT_NEAR(host[kSlot].ema_loss, ema, 1e-6f);
 
-        launch_reset_camera_loss_telemetry_baseline(telemetry, kSlots, nullptr);
-        host = read();
-        EXPECT_EQ(host[3].visit_count, 0u);
-        EXPECT_LT(host[3].ema_fast, 0.0f);
-        EXPECT_LT(host[3].ema_slow, 0.0f);
-        EXPECT_NEAR(host[3].latest_loss, 0.20f, 1e-6f);
-        EXPECT_EQ(host[3].last_visit_iter, 25u);
+        // Without a usable image loss only the heatmap moves.
+        ASSERT_NO_FATAL_FAILURE(update(ema, std::nullopt, 0.0f));
+        ASSERT_NO_FATAL_FAILURE(update(ema, std::numeric_limits<float>::quiet_NaN(), 0.0f));
+        ASSERT_NO_FATAL_FAILURE(update(ema, 0.1f, 0.2f));
+        expect_trends();
+        EXPECT_NEAR(host[kSlot].latest_loss, ema, 1e-6f);
+
+        reset_camera_loss_trends(records, kSlots, nullptr);
+        ASSERT_NO_FATAL_FAILURE(read());
+        for (std::size_t slot = 0; slot < kSlots; ++slot) {
+            EXPECT_EQ(host[slot].photometric.visit_count, 0u);
+            EXPECT_NEAR(host[slot].latest_loss, slot == kSlot ? ema : -1.0f, 1e-6f);
+            EXPECT_NEAR(host[slot].ema_loss, slot == kSlot ? ema : -1.0f, 1e-6f);
+        }
+        ASSERT_NO_FATAL_FAILURE(update(0.5f, 0.3f, 0.0f));
+        EXPECT_EQ(host[kSlot].photometric.visit_count, 1u);
+        EXPECT_EQ(host[kSlot].photometric.ema_fast, 0.3f);
+        EXPECT_EQ(host[kSlot].photometric.ema_slow, 0.3f);
     }
 
     // A photograph split into several views is trained as often as a plain one, also when some of its views are not

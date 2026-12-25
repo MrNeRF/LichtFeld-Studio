@@ -4,6 +4,7 @@
 
 #define FASTLFS_BACKWARD_SPLIT_TU
 #define FASTLFS_DEFINE_SPARSE_GEOM_KERNELS
+#include "adam_api.h"
 #include "backward_detail.h"
 #include "kernels_backward.cuh"
 #include "utils.h"
@@ -59,9 +60,11 @@ namespace fast_lfs::rasterization::detail {
             args.fused_adam.shN.enabled && args.sh_layout_slots > 0u && args.fused_adam.shN.joint_bits == 8 &&
             args.fused_adam.shN.joint_packed != nullptr && args.fused_adam.shN.joint_bounds != nullptr;
         if (can_update_shN && args.fused_adam.step_seed > 0u && (args.fused_adam.step_seed & 127u) == 0u) {
-            kernels::backward::tighten_shN_joint_bounds_cu<<<n_blocks, 256u, 0, args.stream>>>(
-                args.fused_adam.shN, static_cast<uint>(args.n_primitives), args.sh_layout_slots);
-            LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.tighten_shN_joint_bounds");
+            const FusedAdamParam& shN = args.fused_adam.shN;
+            fast_lfs::optimizer::tighten_shN_joint_bounds(
+                shN.joint_packed, shN.joint_bounds,
+                shN.n_primitives > 0 ? shN.n_primitives : static_cast<int>(args.n_primitives),
+                static_cast<int>(args.sh_layout_slots), args.stream);
         }
 
         kernels::backward::prepare_sparse_bounds_cu<<<div_round_up(n_blocks, 256u), 256u, 0, args.stream>>>(

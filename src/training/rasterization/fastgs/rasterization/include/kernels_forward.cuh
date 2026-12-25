@@ -192,7 +192,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // HAS_AUX=false specializes the hot RGB/center-depth path (no surface_depth plane or
     // camera normals) so rotation/variance/cov3d die before tile counting -> 0 local spills.
     template <int ACTIVE_SH_BASES, bool SH_Q16, bool HAS_AUX, typename... NativeLensArg>
-    __device__ __forceinline__ void preprocess_single_pass_impl(
+    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
         const float4* __restrict__ raw_rotations,
@@ -723,126 +723,6 @@ namespace fast_lfs::rasterization::kernels::forward {
                 make_float4(conic, output_opacity),
                 make_float4(sh_color, depth)};
         }
-    }
-
-    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
-    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
-        const float3* __restrict__ means,
-        const float3* __restrict__ raw_scales,
-        const float4* __restrict__ raw_rotations,
-        const float* __restrict__ raw_opacities,
-        const float3* __restrict__ sh_coefficients_0,
-        const float4* __restrict__ sh_coefficients_rest,
-        const float2* __restrict__ sh_value_bounds,
-        const uint sh_value_n_cells,
-        const uint sh_value_bits,
-        const float4* __restrict__ w2c,
-        const float3* __restrict__ cam_position,
-        ScanHeader* __restrict__ scan_header,
-        std::uint64_t* __restrict__ scan_tiles,
-        std::uint8_t* __restrict__ active_block_flag,
-        uint* __restrict__ active_block_ids,
-        uint* __restrict__ primitive_work_indices,
-        uint* __restrict__ visible_indices,
-        uint* __restrict__ primitive_depth_keys,
-        float3* __restrict__ primitive_depth_planes,
-        uint* __restrict__ primitive_n_touched_tiles,
-        ushort4* __restrict__ primitive_screen_bounds,
-        PackedMeanBBox* __restrict__ projected_geometry,
-        ProjectedAttrs* __restrict__ projected_attrs,
-        float3* __restrict__ primitive_normals,
-        const uint n_primitives,
-        const uint visible_cap,
-        const uint n_blocks,
-        const uint grid_width,
-        const uint grid_height,
-        const uint sh_layout_slots,
-        const float fx,
-        const float fy,
-        const float cx,
-        const float cy,
-        const float clip_left,
-        const float clip_right,
-        const float clip_top,
-        const float clip_bottom,
-        const float near_,
-        const float far_,
-        const bool mip_filter,
-        const float dilation_scale,
-        const bool surface_depth,
-        const bool radial_sort,
-        float* __restrict__ max_screen_share,
-        const NativeLensArg... lens) {
-        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, NativeLensArg...>(
-            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
-            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
-            scan_header, scan_tiles, active_block_flag, active_block_ids,
-            primitive_work_indices, visible_indices, primitive_depth_keys,
-            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
-            projected_geometry, projected_attrs, primitive_normals,
-            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
-            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
-            near_, far_, mip_filter, dilation_scale, surface_depth, radial_sort, max_screen_share,
-            lens...);
-    }
-
-    // Specialized hot Pinhole RGB/center-depth entry point (no surface-depth plane or camera normals):
-    // compiles to 64 regs with 0 B stack and 0/0 local-memory spills at 4 blocks/SM.
-    template <int ACTIVE_SH_BASES, bool SH_Q16>
-    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_fast_cu(
-        const float3* __restrict__ means,
-        const float3* __restrict__ raw_scales,
-        const float4* __restrict__ raw_rotations,
-        const float* __restrict__ raw_opacities,
-        const float3* __restrict__ sh_coefficients_0,
-        const float4* __restrict__ sh_coefficients_rest,
-        const float2* __restrict__ sh_value_bounds,
-        const uint sh_value_n_cells,
-        const uint sh_value_bits,
-        const float4* __restrict__ w2c,
-        const float3* __restrict__ cam_position,
-        ScanHeader* __restrict__ scan_header,
-        std::uint64_t* __restrict__ scan_tiles,
-        std::uint8_t* __restrict__ active_block_flag,
-        uint* __restrict__ active_block_ids,
-        uint* __restrict__ primitive_work_indices,
-        uint* __restrict__ visible_indices,
-        uint* __restrict__ primitive_depth_keys,
-        float3* __restrict__ primitive_depth_planes,
-        uint* __restrict__ primitive_n_touched_tiles,
-        ushort4* __restrict__ primitive_screen_bounds,
-        PackedMeanBBox* __restrict__ projected_geometry,
-        ProjectedAttrs* __restrict__ projected_attrs,
-        const uint n_primitives,
-        const uint visible_cap,
-        const uint n_blocks,
-        const uint grid_width,
-        const uint grid_height,
-        const uint sh_layout_slots,
-        const float fx,
-        const float fy,
-        const float cx,
-        const float cy,
-        const float clip_left,
-        const float clip_right,
-        const float clip_top,
-        const float clip_bottom,
-        const float near_,
-        const float far_,
-        const bool mip_filter,
-        const float dilation_scale,
-        const bool radial_sort,
-        float* __restrict__ max_screen_share) {
-        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, false>(
-            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
-            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
-            scan_header, scan_tiles, active_block_flag, active_block_ids,
-            primitive_work_indices, visible_indices, primitive_depth_keys,
-            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
-            projected_geometry, projected_attrs, nullptr,
-            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
-            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
-            near_, far_, mip_filter, dilation_scale, false, radial_sort, max_screen_share);
     }
 
     template <bool NATIVE, typename Key>
@@ -1426,192 +1306,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         tile_n_contributions[pixel_idx] = contributions;
     }
 
-    // Front-to-back RGB blend split into four 64-thread quadrants per 16x16 tile: each
+    // Front-to-back RGB blend, optionally with depth, split into four 64-thread quadrants per 16x16 tile: each
     // CTA owns one 16x4 band (two 8x4 warps), exits as soon as its own 64 pixels are
     // complete, and leaves the tile instance list uncompacted. Consumes work_idx
     // directly, checks 16x4 band overlap on PackedMeanBBox (16B) before loading
     // ProjectedAttrs (32B), and defers color loads into accepted fragments.
-    static __global__ void __launch_bounds__(64, 20) blend_quadrant_cu(
-        const uint2* __restrict__ tile_instance_ranges,
-        const uint* __restrict__ tile_order,
-        const uint* __restrict__ instance_work_indices,
-        unsigned char* __restrict__ contributor_masks,
-        const PackedMeanBBox* __restrict__ projected_geometry,
-        const ProjectedAttrs* __restrict__ projected_attrs,
-        float* __restrict__ image,
-        float* __restrict__ alpha_map,
-        uint* __restrict__ tile_n_contributions,
-        float* __restrict__ tile_final_transmittance,
-        const float* __restrict__ bg_color,
-        const float* __restrict__ bg_image,
-        const uint width,
-        const uint height,
-        const uint grid_width) {
-        static_assert(config::tile_width == 16 && config::tile_height == 16, "quadrant layout assumes 16x16 tiles");
-        static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
-                      "coverage bits address 8x4 regions");
-        constexpr int kBatch = 64;
-
-        const uint thread_rank = threadIdx.x;
-        const uint lane = thread_rank & 31u;
-        const uint local_warp = thread_rank >> 5;
-        const uint tile_pos = blockIdx.x >> 2;
-        const uint band = blockIdx.x & 3u;
-        const uint sub_base = band << 1;
-        const uint warp = sub_base + local_warp;
-        const uint tile_x = (warp & 1u) * 8u + (lane & 7u);
-        const uint tile_y = (warp >> 1) * 4u + (lane >> 3);
-
-        const uint tile_idx = (tile_order != nullptr) ? tile_order[tile_pos] : tile_pos;
-        const uint origin_x = (tile_idx % grid_width) * static_cast<uint>(config::tile_width);
-        const uint origin_y = (tile_idx / grid_width) * static_cast<uint>(config::tile_height);
-        const uint pixel_x = origin_x + tile_x;
-        const uint pixel_y = origin_y + tile_y;
-        const float center_x = __uint2float_rn(pixel_x) + 0.5f;
-        // Match the dual-row (mean2d.y - center_y0) - row_off rounding to preserve exact pixel values.
-        const float center_y_pair = __uint2float_rn(pixel_y & ~1u) + 0.5f;
-        const float dy_row_off = (pixel_y & 1u) ? 1.0f : 0.0f;
-
-        const bool inside = pixel_x < width && pixel_y < height;
-        float transmittance = signed_transmittance(1.0f, !inside);
-        float3 color = make_float3(0.0f);
-        uint contributions = 0u;
-
-        const uint2 tile_range = tile_instance_ranges[tile_idx];
-        const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
-        const uint band_y0 = origin_y + band * 4u;
-
-        __shared__ float2 collected_mean2d[kBatch];
-        __shared__ float4 collected_conic_opacity[kBatch];
-        __shared__ float3 collected_color[kBatch];
-        __shared__ unsigned char collected_regions[kBatch];
-        __shared__ uint s_chunk_blended[2][2];
-
-        for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
-            const int fetch_idx = static_cast<int>(tile_range.x) + batch_base + static_cast<int>(thread_rank);
-            {
-                unsigned regions = 0u;
-                if (fetch_idx < static_cast<int>(tile_range.y)) {
-                    const uint work_idx = instance_work_indices[fetch_idx];
-                    const PackedMeanBBox geom = projected_geometry[work_idx];
-                    const ushort4 bb = geom.pixel_bbox;
-                    if (static_cast<uint>(bb.z) < band_y0 + 4u && static_cast<uint>(bb.w) > band_y0) {
-                        if (static_cast<uint>(bb.x) < origin_x + 8u && static_cast<uint>(bb.y) > origin_x)
-                            regions |= 1u;
-                        if (static_cast<uint>(bb.x) < origin_x + 16u && static_cast<uint>(bb.y) > origin_x + 8u)
-                            regions |= 2u;
-                    }
-                    if (regions != 0u) {
-                        const ProjectedAttrs attrs = projected_attrs[work_idx];
-                        collected_mean2d[thread_rank] = geom.mean2d;
-                        collected_conic_opacity[thread_rank] =
-                            make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
-                        collected_color[thread_rank] =
-                            fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
-                    }
-                }
-                collected_regions[thread_rank] = static_cast<unsigned char>(regions);
-            }
-            __syncthreads();
-
-            const int current_batch_size = min(kBatch, n_points_total - batch_base);
-#pragma unroll
-            for (int chunk = 0; chunk < 2; ++chunk) {
-                const int j_base = chunk * 32;
-                unsigned blended = 0u;
-                if (j_base < current_batch_size) {
-                    const int j_test = j_base + static_cast<int>(lane);
-                    const unsigned regions = j_test < current_batch_size ? collected_regions[j_test] : 0u;
-                    unsigned mine = __ballot_sync(0xffffffffu, (regions >> local_warp) & 1u);
-                    if (!__any_sync(0xffffffffu, !transmittance_complete(transmittance)))
-                        mine = 0u;
-                    while (mine) {
-                        const int k = __ffs(mine) - 1;
-                        mine &= mine - 1;
-                        const int j = j_base + k;
-                        const float4 conic_opacity = collected_conic_opacity[j];
-                        const float2 mean2d = collected_mean2d[j];
-                        const bool active_lane = !transmittance_complete(transmittance);
-                        const float3 conic = make_float3(conic_opacity);
-                        const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
-                        const float dy = (mean2d.y - center_y_pair) - dy_row_off;
-                        const float power = __fmaf_rn(__fmaf_rn(conic.z, dy, column.slope), dy, column.constant);
-                        // For opacity <= 1, power < -8 guarantees opacity * exp2(power) < 1/256 < 1/255.
-                        const bool maybe = active_lane && (power >= -8.0f || conic_opacity.w > 1.0f);
-                        if (__any_sync(0xffffffffu, maybe)) {
-                            if (maybe) {
-                                const float unclamped = __fmul_rn(column.opacity, exp2_approx(power));
-                                if (alpha_accepted(unclamped)) {
-                                    const float alpha = clamped_alpha(unclamped);
-                                    const float magnitude = transmittance_magnitude(transmittance);
-                                    const float weight = magnitude * alpha;
-                                    color += weight * collected_color[j];
-                                    const float after = magnitude * (1.0f - alpha);
-                                    const bool complete = after < config::transmittance_threshold;
-                                    transmittance = signed_transmittance(after, complete);
-                                    contributions = static_cast<uint>(batch_base + j + 1);
-                                    blended |= (1u << k);
-                                }
-                            }
-                        }
-                    }
-                    __syncwarp();
-#if __CUDA_ARCH__ >= 800
-                    blended = __reduce_or_sync(0xffffffffu, blended);
-#else
-#pragma unroll
-                    for (int offset = 16; offset > 0; offset >>= 1)
-                        blended |= __shfl_xor_sync(0xffffffffu, blended, offset);
-#endif
-                }
-                if (lane == 0u)
-                    s_chunk_blended[chunk][local_warp] = blended;
-            }
-
-            // One barrier publishes the chunk masks and checks whether the band is done.
-            const bool all_done = __syncthreads_count(transmittance_complete(transmittance)) == kBatch;
-            {
-                // Consecutive lanes own consecutive mask bytes; OR the up to four bytes
-                // of one 32-bit word inside the warp so its lowest lane issues one atomic.
-                const uint chunk = thread_rank >> 5;
-                const uint cov2 = static_cast<int>(thread_rank) < current_batch_size
-                                      ? ((s_chunk_blended[chunk][0] >> lane) & 1u) |
-                                            (((s_chunk_blended[chunk][1] >> lane) & 1u) << 1)
-                                      : 0u;
-                const uint idx = static_cast<uint>(fetch_idx);
-                const uint byte_in_word = idx & 3u;
-                uint word_bits = (cov2 << sub_base) << (byte_in_word * 8u);
-                const uint next1 = __shfl_down_sync(0xffffffffu, word_bits, 1);
-                if (byte_in_word != 3u && lane != 31u)
-                    word_bits |= next1;
-                const uint next2 = __shfl_down_sync(0xffffffffu, word_bits, 2);
-                if (byte_in_word < 2u && lane < 30u)
-                    word_bits |= next2;
-                if ((byte_in_word == 0u || lane == 0u) && word_bits != 0u)
-                    atomicOr(reinterpret_cast<unsigned int*>(contributor_masks) + (idx >> 2), word_bits);
-            }
-            if (all_done)
-                break;
-        }
-
-        const int n_pixels = width * height;
-        const float final_transmittance = transmittance_magnitude(transmittance);
-        const uint pixel_rank = tile_y * static_cast<uint>(config::tile_width) + tile_x;
-        tile_final_transmittance[tile_idx * config::block_size_blend + pixel_rank] = inside ? final_transmittance : 1.0f;
-        if (!inside)
-            return;
-        const int pixel_idx = width * pixel_y + pixel_x;
-        const float3 bg = load_pixel_background(bg_image, bg_color, pixel_idx, n_pixels);
-        image[pixel_idx] = color.x + final_transmittance * bg.x;
-        image[pixel_idx + n_pixels] = color.y + final_transmittance * bg.y;
-        image[pixel_idx + n_pixels * 2] = color.z + final_transmittance * bg.z;
-        alpha_map[pixel_idx] = 1.0f - final_transmittance;
-        tile_n_contributions[pixel_idx] = contributions;
-    }
-
-    // blend_quadrant_cu with a depth channel: the same layout and coverage record, and the depth
-    // arithmetic of blend_cu<false, true>. A separate kernel leaves the RGB one as it is.
-    static __global__ void __launch_bounds__(64, 16) blend_quadrant_depth_cu(
+    template <bool DEPTH>
+    __global__ void __launch_bounds__(64, DEPTH ? 16 : 20) blend_quadrant_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_work_indices,
@@ -1667,7 +1368,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         __shared__ float2 collected_mean2d[kBatch];
         __shared__ float4 collected_conic_opacity[kBatch];
         __shared__ float3 collected_color[kBatch];
-        __shared__ float3 collected_depth_plane[kBatch];
+        __shared__ float3 collected_depth_plane[kBatch]; // takes no space unless DEPTH uses it
         __shared__ unsigned char collected_regions[kBatch];
         __shared__ uint s_chunk_blended[2][2];
 
@@ -1692,7 +1393,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                             make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
                         collected_color[thread_rank] =
                             fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
-                        collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                        if constexpr (DEPTH)
+                            collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
                     }
                 }
                 collected_regions[thread_rank] = static_cast<unsigned char>(regions);
@@ -1721,6 +1423,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                         const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
                         const float dy = (mean2d.y - center_y_pair) - dy_row_off;
                         const float power = __fmaf_rn(__fmaf_rn(conic.z, dy, column.slope), dy, column.constant);
+                        // For opacity <= 1, power < -8 guarantees opacity * exp2(power) < 1/256 < 1/255.
                         const bool maybe = active_lane && (power >= -8.0f || conic_opacity.w > 1.0f);
                         if (__any_sync(0xffffffffu, maybe)) {
                             if (maybe) {
@@ -1730,12 +1433,14 @@ namespace fast_lfs::rasterization::kernels::forward {
                                     const float magnitude = transmittance_magnitude(transmittance);
                                     const float weight = magnitude * alpha;
                                     color += weight * collected_color[j];
-                                    const float3 splat_plane = collected_depth_plane[j];
-                                    const float inv_z = splat_plane.x +
-                                                        splat_plane.y * (center_x - mean2d.x) +
-                                                        splat_plane.z * (-dy);
-                                    const float splat_depth = 1.0f / fmaxf(inv_z, 0.25f * splat_plane.x);
-                                    depth += weight * splat_depth;
+                                    if constexpr (DEPTH) {
+                                        const float3 splat_plane = collected_depth_plane[j];
+                                        const float inv_z = splat_plane.x +
+                                                            splat_plane.y * (center_x - mean2d.x) +
+                                                            splat_plane.z * (-dy);
+                                        const float splat_depth = 1.0f / fmaxf(inv_z, 0.25f * splat_plane.x);
+                                        depth += weight * splat_depth;
+                                    }
                                     const float after = magnitude * (1.0f - alpha);
                                     const bool complete = after < config::transmittance_threshold;
                                     transmittance = signed_transmittance(after, complete);
@@ -1796,7 +1501,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         image[pixel_idx + n_pixels] = color.y + final_transmittance * bg.y;
         image[pixel_idx + n_pixels * 2] = color.z + final_transmittance * bg.z;
         alpha_map[pixel_idx] = 1.0f - final_transmittance;
-        depth_map[pixel_idx] = depth;
+        if constexpr (DEPTH)
+            depth_map[pixel_idx] = depth;
         tile_n_contributions[pixel_idx] = contributions;
     }
 

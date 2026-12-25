@@ -21,4 +21,18 @@ namespace lfs {
         return stream ? stream : lfs::core::getCurrentCUDAStream();
     }
 
+    // Calls fn.template operator()<flags...>(), turning runtime flags into kernel template arguments.
+    template <bool... Fixed, typename Fn>
+    void dispatch_flags(const Fn& fn) {
+        fn.template operator()<Fixed...>();
+    }
+
+    template <bool... Fixed, typename Fn, typename... Rest>
+    void dispatch_flags(const Fn& fn, const bool next, const Rest... rest) {
+        if (next)
+            dispatch_flags<Fixed..., true>(fn, rest...);
+        else
+            dispatch_flags<Fixed..., false>(fn, rest...);
+    }
+
 } // namespace lfs

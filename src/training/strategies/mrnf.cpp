@@ -52,7 +52,6 @@ namespace lfs::training {
         constexpr float MRNF_RAW_OPACITY_PRUNE_THRESHOLD = -5.54126358f; // logit(1 / 255)
         constexpr float MRNF_GHOST_RAW_OPACITY_THRESHOLD = -3.17805383f; // logit(0.04)
         constexpr float MRNF_GHOST_MIN_RENDERS = 30.0f;
-        constexpr int MRNF_GHOST_PRUNE_START_ITER = 3000;
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
 
@@ -501,6 +500,7 @@ namespace lfs::training {
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(
             with_noise_outside_cap(resolved_params, _splat_data));
+        _schedule = lfs::core::param::SchedulePolicy(*_params);
 
         if (_params->max_cap > 0) {
             const size_t capacity = static_cast<size_t>(_params->max_cap);
@@ -584,17 +584,16 @@ namespace lfs::training {
         _optimizer->allocate_gradients(_params->max_cap > 0 ? static_cast<size_t>(_params->max_cap) : 0);
         _scheduler = create_scheduler(*_params, *_optimizer);
         _mean_lr_unscaled = _params->means_lr;
-        const double lr_boost = fast_group_lr_boost(*_params, ParamType::Scaling);
+        const double lr_boost = fast_group_lr_boost(_schedule, ParamType::Scaling);
         _scale_lr_current = _params->scaling_lr * lr_boost;
         _mean_lr_gamma = compute_decay_gamma(_params->means_lr, _params->means_lr_end, _params->iterations);
         _scale_lr_gamma = compute_decay_gamma(_params->scaling_lr * lr_boost, _params->scaling_lr_end * lr_boost,
                                               _params->iterations);
-        if (_params->fast_schedule) {
-            const auto decay = opacity_decay_scales();
+        if (_schedule.fast) {
             LOG_INFO("MRNF fast schedule: learning rates x{:.3f} on opacity, scale, shN and rotation, "
                      "opacity decay x{:.3f} on haze and x{:.3f} on solid splats, scale decay x{:.3f}, growth x{:.2f}",
-                     lr_boost, decay.haze, decay.solid, refine_rate_scale(),
-                     lfs::core::param::kAutomaticMrnfGrowBoost);
+                     lr_boost, _schedule.opacity_decay.haze, _schedule.opacity_decay.solid, _schedule.refine_rate,
+                     _schedule.grow_boost);
         }
 
         // A run that never refines (colors only) keeps no densification statistics.
@@ -1383,10 +1382,7 @@ namespace lfs::training {
         // backing with renders < grace, and real high-peak edges/twigs). Post-freeze final
         // polish only removes hard-invalid rows above so low-opacity backing splats are never
         // wiped after replacement is no longer possible.
-        const int ghost_prune_start =
-            _params ? _params->resolved_mrnf_ghost_prune_start_iter(_params->resolved_total_iterations())
-                    : MRNF_GHOST_PRUNE_START_ITER;
-        if (iter >= ghost_prune_start) {
+        if (iter >= _schedule.ghost_prune_start) {
             if (peak_rows_on() &&
                 _blend_peak.is_valid() && _blend_peak.numel() == n &&
                 _renders.is_valid() && _renders.numel() == n) {
@@ -1926,12 +1922,9 @@ namespace lfs::training {
                        4 * sizeof(int64_t), cudaMemcpyDeviceToHost),
             "MRNF grow packed counts D2H");
         float effective_grow_fraction = _params->grow_fraction;
-        if (_params->fast_schedule) {
-            // Outside the coarse stage, refines of the first half split at least 15% of the candidates.
-            if (_coarse_resolution_cap >= 1.0f && iter <= static_cast<int>(_params->iterations / 2))
-                effective_grow_fraction = std::max(effective_grow_fraction, 0.15f);
-            effective_grow_fraction *= lfs::core::param::kAutomaticMrnfGrowBoost;
-        }
+        if (_coarse_resolution_cap >= 1.0f && iter <= _schedule.early_grow_end)
+            effective_grow_fraction = std::max(effective_grow_fraction, _schedule.early_grow_fraction);
+        effective_grow_fraction *= _schedule.grow_boost;
         const int desired_total = static_cast<int>(
             std::round(static_cast<float>(host_counts[0]) * effective_grow_fraction));
         const int selectable_replace = static_cast<int>(host_counts[2]);
@@ -2722,8 +2715,8 @@ namespace lfs::training {
         if (use_planar_decay_mask) {
             _planar_surfel_mask.sync_to_stream(lfs::core::getCurrentCUDAStream());
         }
-        const float rate_scale = static_cast<float>(refine_rate_scale());
-        const auto opacity_scales = opacity_decay_scales();
+        const float rate_scale = static_cast<float>(_schedule.refine_rate);
+        const auto opacity_scales = _schedule.opacity_decay;
         mrnf_strategy::launch_mrnf_decay(
             _splat_data->opacity_raw().ptr<float>(),
             _splat_data->scaling_raw().ptr<float>(),
@@ -3127,8 +3120,7 @@ namespace lfs::training {
         // Capture from the first step on: the first epoch showed every view. After a coarse stage it starts inside an
         // epoch, so wait for the missing views. Two epochs of draws hold a complete epoch; a view still missing then is
         // one the sampler leaves out, and waiting longer would drop all seeds.
-        const bool may_miss_views = _params && _params->fast_schedule;
-        return !may_miss_views || _full_res_blob_view_uids.size() >= views || draws >= 2 * views;
+        return !_schedule.fast || _full_res_blob_view_uids.size() >= views || draws >= 2 * views;
     }
 
     size_t MRNF::append_external_zone_b_seeds(const std::vector<float>& means,
@@ -3569,12 +3561,12 @@ namespace lfs::training {
         // _scale_lr_current already holds its boost.
         _optimizer->set_param_lr(ParamType::Scaling, _scale_lr_current * factor);
         _optimizer->set_param_lr(ParamType::Rotation,
-                                 _params->rotation_lr * fast_group_lr_boost(*_params, ParamType::Rotation) * factor);
+                                 _params->rotation_lr * fast_group_lr_boost(_schedule, ParamType::Rotation) * factor);
         _optimizer->set_param_lr(ParamType::Opacity,
-                                 _params->opacity_lr * fast_group_lr_boost(*_params, ParamType::Opacity) * factor);
+                                 _params->opacity_lr * fast_group_lr_boost(_schedule, ParamType::Opacity) * factor);
         _optimizer->set_param_lr(ParamType::Sh0, static_cast<double>(_params->shs_lr) * factor);
         _optimizer->set_param_lr(ParamType::ShN,
-                                 _params->shs_lr / 20.0f * fast_group_lr_boost(*_params, ParamType::ShN) * factor);
+                                 _params->shs_lr / 20.0f * fast_group_lr_boost(_schedule, ParamType::ShN) * factor);
     }
 
     void MRNF::remove_gaussians(const lfs::core::Tensor& mask) {
@@ -3869,7 +3861,7 @@ namespace lfs::training {
             _mean_lr_unscaled = _params ? _params->means_lr : _mean_lr_unscaled;
             _scale_lr_current = optimizer_scaling_lr > 0.0
                                     ? optimizer_scaling_lr
-                                    : (_params ? _params->scaling_lr * fast_group_lr_boost(*_params, ParamType::Scaling)
+                                    : (_params ? _params->scaling_lr * fast_group_lr_boost(_schedule, ParamType::Scaling)
                                                : _scale_lr_current);
         }
 
@@ -4007,6 +3999,7 @@ namespace lfs::training {
         auto resolved_params = params;
         resolved_params.resolve_mrnf_capacity_defaults();
         _params = std::make_unique<const lfs::core::param::OptimizationParameters>(with_noise_outside_cap(resolved_params, _splat_data));
+        _schedule = lfs::core::param::SchedulePolicy(*_params);
         if (renderer_changed || was_persistent != persistent_growth())
             reset_exchange_state();
         if ((support_changed || renderer_changed) && params.gut && params.opacity_decay_rendered_only)
@@ -4022,7 +4015,7 @@ namespace lfs::training {
             _mean_lr_unscaled = _params->means_lr;
         }
         if (_scale_lr_current <= 0.0) {
-            _scale_lr_current = _params->scaling_lr * fast_group_lr_boost(*_params, ParamType::Scaling);
+            _scale_lr_current = _params->scaling_lr * fast_group_lr_boost(_schedule, ParamType::Scaling);
         }
 
         refresh_decay_schedule_from_current_state();
@@ -4054,31 +4047,6 @@ namespace lfs::training {
             (std::isfinite(cap_fraction) && cap_fraction > 0.0f) ? std::clamp(cap_fraction, 0.05f, 1.0f) : 1.0f;
     }
 
-    double MRNF::refine_rate_scale() const noexcept {
-        if (!_params || !_params->fast_schedule)
-            return 1.0;
-        const size_t every = std::max<size_t>(1u, _params->refine_every);
-        const size_t window = (_params->stop_refine > _params->start_refine)
-                                  ? (_params->stop_refine - _params->start_refine)
-                                  : every;
-        const double num_refines = std::max(1.0, static_cast<double>(window) / static_cast<double>(every));
-        return std::clamp(175.0 / num_refines, 0.15, 1.50);
-    }
-
-    OpacityDecayScales MRNF::opacity_decay_scales() const noexcept {
-        const float rate_scale = static_cast<float>(refine_rate_scale());
-        if (!_params || !_params->fast_schedule)
-            return {.haze = rate_scale, .solid = rate_scale};
-        return fast_opacity_decay_scales(rate_scale, _params->refine_every);
-    }
-
-    OpacityDecayScales fast_opacity_decay_scales(const float rate_scale, const size_t refine_every) noexcept {
-        // The 30k schedule decays once per 163 steps. A shorter interval takes the same share per step.
-        constexpr float kReferenceRefineEvery = 163.0f;
-        const float per_step = std::min(1.0f, static_cast<float>(refine_every) / kReferenceRefineEvery);
-        return {.haze = rate_scale, .solid = std::min(rate_scale, per_step)};
-    }
-
     void MRNF::refresh_decay_schedule_from_current_state() {
         const int64_t completed_steps = _optimizer ? std::max<int64_t>(0, _optimizer->get_step_count(ParamType::Means))
                                                    : 0;
@@ -4089,7 +4057,7 @@ namespace lfs::training {
 
         const double mean_lr_end = _params ? _params->means_lr_end : _mean_lr_unscaled;
         const double scaling_lr_end =
-            _params ? _params->scaling_lr_end * fast_group_lr_boost(*_params, ParamType::Scaling) : _scale_lr_current;
+            _params ? _params->scaling_lr_end * fast_group_lr_boost(_schedule, ParamType::Scaling) : _scale_lr_current;
         _mean_lr_gamma = compute_decay_gamma(_mean_lr_unscaled, mean_lr_end, remaining_steps);
         _scale_lr_gamma = compute_decay_gamma(_scale_lr_current, scaling_lr_end, remaining_steps);
     }

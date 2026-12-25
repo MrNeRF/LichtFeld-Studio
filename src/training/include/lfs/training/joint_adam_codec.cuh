@@ -111,4 +111,65 @@ namespace lfs::training::joint_adam {
         }
     };
 
+    /// Expand-only bounds of one 256-splat block of joint moments.
+    ///
+    /// The upper u bound is a hair smaller than the lower one, so that the centre code decodes to exactly 0.0f and
+    /// decayed momentum reaches true zero.
+    template <int BITS>
+    struct BlockBounds {
+        static constexpr float kCentre = static_cast<float>(1 << (BITS - 1));
+        static constexpr float kHiRatio = (kCentre - 1.0f) / kCentre;
+        static constexpr float kHiInvRatio = kCentre / (kCentre - 1.0f);
+        static constexpr float kMinU = 8.0f;
+        static constexpr float kMinS = (BITS == 16) ? 44.0f : 36.0f;
+
+        __device__ static __forceinline__ float4 make(const float u, const float s) {
+            return make_float4(-u, u * kHiRatio, 0.0f, s);
+        }
+        __device__ static __forceinline__ float4 initial() { return make(kMinU, kMinS); }
+
+        __device__ static __forceinline__ bool unset(const float4 mm) {
+            return mm.x == 0.0f && mm.y == 0.0f && mm.z == 0.0f && mm.w == 0.0f;
+        }
+        /// Bounds that cannot represent zero momentum, or have no width.
+        __device__ static __forceinline__ bool degenerate(const float4 mm) {
+            return mm.x > 0.0f || mm.y < 0.0f || mm.z > 0.0f ||
+                   mm.y <= mm.x + 1e-6f || mm.w <= mm.z + 1e-6f;
+        }
+        __device__ static __forceinline__ float half_width_u(const float4 mm) {
+            return fmaxf(fabsf(mm.x), fabsf(mm.y) * kHiInvRatio);
+        }
+        __device__ static __forceinline__ float4 widened(const float4 mm) {
+            return make(fmaxf(half_width_u(mm), kMinU), fmaxf(mm.w, kMinS));
+        }
+        /// Widened with headroom to hold |u| = need_u and log_s = need_s.
+        __device__ static __forceinline__ float4 widened(const float4 mm, const float need_u, const float need_s) {
+            return make(fmaxf(half_width_u(mm), fmaxf(need_u * kHiInvRatio * 1.25f, kMinU)),
+                        fmaxf(mm.w, fmaxf(need_s + 2.0f, kMinS)));
+        }
+    };
+
+    /// Re-encodes cells of a block after its bounds changed.
+    template <int BITS>
+    struct Requantizer {
+        float4 from;
+        float4 to;
+        float inv_u;
+        float inv_s;
+
+        __device__ __forceinline__ Requantizer(const float4 from_mm, const float4 to_mm)
+            : from(from_mm),
+              to(to_mm),
+              inv_u(1.0f / fmaxf(to_mm.y - to_mm.x, kEpsDevice)),
+              inv_s(1.0f / fmaxf(to_mm.w - to_mm.z, kEpsDevice)) {}
+
+        __device__ __forceinline__ void operator()(uint8_t* __restrict__ packed, const int64_t cell) const {
+            const float2 us = DeviceCodec<BITS>::decode_us(packed, cell, from);
+            DeviceCodec<BITS>::encode_us(packed, cell, us.x, us.y, to.x, to.z, inv_u, inv_s);
+        }
+        __device__ __forceinline__ void encode_zero(uint8_t* __restrict__ packed, const int64_t cell) const {
+            DeviceCodec<BITS>::encode_us(packed, cell, 0.0f, 0.0f, to.x, to.z, inv_u, inv_s);
+        }
+    };
+
 } // namespace lfs::training::joint_adam

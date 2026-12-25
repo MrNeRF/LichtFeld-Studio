@@ -12,6 +12,7 @@
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
+#include "core/schedule_policy.hpp"
 #include "io/project_path.hpp"
 #include "io/video/video_color.hpp"
 #include "licht_test_support.hpp"
@@ -3881,16 +3882,16 @@ TEST(ArgumentParserTest, CalibrationCorrectionIsOnByDefaultAndTurnsOff) {
                                  OptimizationParameters::mcmc_defaults(), OptimizationParameters::igs_plus_defaults()})
         EXPECT_TRUE(defaults.calibration_correction);
     OptimizationParameters defaults;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1000);
     defaults.steps_scaler = .7506f;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 751);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 751);
     // Zero or below means no step scaling, and the correction never starts on the untrained scene.
     for (const float unscaled : {0.f, -1.f}) {
         defaults.steps_scaler = unscaled;
-        EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1000) << unscaled;
+        EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1000) << unscaled;
     }
     defaults.steps_scaler = 1e-4f;
-    EXPECT_EQ(defaults.calibration_correction_start_iteration(), 1);
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(defaults).calibration_correction_start, 1);
 
     const auto data = make_test_path("calibration_args");
     const char* plain[]{"trainer", "--headless", "-d", data.c_str(), "-o", data.c_str()};
@@ -4530,8 +4531,7 @@ TEST(ArgumentParserTest, PpispAutomaticActivationSentinelSurvivesParsing) {
     EXPECT_TRUE(optimization.ppisp_use_controller);
     EXPECT_EQ(optimization.ppisp_controller_activation_step, -1);
     EXPECT_EQ(optimization.iterations, 60'000u);
-    EXPECT_EQ(optimization.resolved_ppisp_controller_activation_step(
-                  optimization.resolved_total_iterations()),
+    EXPECT_EQ(lfs::core::param::SchedulePolicy(optimization).ppisp_controller_start,
               50'000);
 }
 
@@ -4550,7 +4550,7 @@ TEST(ArgumentParserTest, PpispExplicitActivationRemainsAbsolute) {
     std::filesystem::remove(path);
     ASSERT_TRUE(parsed) << parsed.error();
     EXPECT_EQ((*parsed)->optimization.ppisp_controller_activation_step, 1'234);
-    EXPECT_EQ((*parsed)->optimization.resolved_ppisp_controller_activation_step(90'000),
+    EXPECT_EQ(lfs::core::param::SchedulePolicy((*parsed)->optimization).ppisp_controller_start,
               1'234);
 }
 
