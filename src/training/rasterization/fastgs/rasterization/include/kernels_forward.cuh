@@ -1306,13 +1306,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         tile_n_contributions[pixel_idx] = contributions;
     }
 
-    // Front-to-back RGB blend, optionally with depth, split into four 64-thread quadrants per 16x16 tile: each
+    // Front-to-back RGB blend, optionally with depth and normals, split into four 64-thread quadrants per 16x16 tile: each
     // CTA owns one 16x4 band (two 8x4 warps), exits as soon as its own 64 pixels are
     // complete, and leaves the tile instance list uncompacted. Consumes work_idx
     // directly, checks 16x4 band overlap on PackedMeanBBox (16B) before loading
     // ProjectedAttrs (32B), and defers color loads into accepted fragments.
-    template <bool DEPTH>
-    __global__ void __launch_bounds__(64, DEPTH ? 16 : 20) blend_quadrant_cu(
+    template <bool DEPTH, bool NORMAL = false>
+    __global__ void __launch_bounds__(64, (DEPTH || NORMAL) ? 16 : 20) blend_quadrant_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_work_indices,
@@ -1320,9 +1320,11 @@ namespace fast_lfs::rasterization::kernels::forward {
         const PackedMeanBBox* __restrict__ projected_geometry,
         const ProjectedAttrs* __restrict__ projected_attrs,
         const float3* __restrict__ primitive_depth_planes,
+        const float3* __restrict__ primitive_normals,
         float* __restrict__ image,
         float* __restrict__ alpha_map,
         float* __restrict__ depth_map,
+        float* __restrict__ normal_map,
         uint* __restrict__ tile_n_contributions,
         float* __restrict__ tile_final_transmittance,
         const float* __restrict__ bg_color,
@@ -1359,6 +1361,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         float transmittance = signed_transmittance(1.0f, !inside);
         float3 color = make_float3(0.0f);
         float depth = 0.0f;
+        float3 normal_acc = make_float3(0.0f);
         uint contributions = 0u;
 
         const uint2 tile_range = tile_instance_ranges[tile_idx];
@@ -1368,7 +1371,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         __shared__ float2 collected_mean2d[kBatch];
         __shared__ float4 collected_conic_opacity[kBatch];
         __shared__ float3 collected_color[kBatch];
-        __shared__ float3 collected_depth_plane[kBatch]; // takes no space unless DEPTH uses it
+        __shared__ float3 collected_depth_plane[DEPTH ? kBatch : 1];
+        __shared__ float3 collected_normal[NORMAL ? kBatch : 1];
         __shared__ unsigned char collected_regions[kBatch];
         __shared__ uint s_chunk_blended[2][2];
 
@@ -1395,6 +1399,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                             fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
                         if constexpr (DEPTH)
                             collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                        if constexpr (NORMAL)
+                            collected_normal[thread_rank] = primitive_normals[work_idx];
                     }
                 }
                 collected_regions[thread_rank] = static_cast<unsigned char>(regions);
@@ -1441,6 +1447,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                                         const float splat_depth = 1.0f / fmaxf(inv_z, 0.25f * splat_plane.x);
                                         depth += weight * splat_depth;
                                     }
+                                    if constexpr (NORMAL)
+                                        normal_acc += weight * collected_normal[j];
                                     const float after = magnitude * (1.0f - alpha);
                                     const bool complete = after < config::transmittance_threshold;
                                     transmittance = signed_transmittance(after, complete);
@@ -1503,6 +1511,11 @@ namespace fast_lfs::rasterization::kernels::forward {
         alpha_map[pixel_idx] = 1.0f - final_transmittance;
         if constexpr (DEPTH)
             depth_map[pixel_idx] = depth;
+        if constexpr (NORMAL) {
+            normal_map[pixel_idx] = normal_acc.x;
+            normal_map[pixel_idx + n_pixels] = normal_acc.y;
+            normal_map[pixel_idx + n_pixels * 2] = normal_acc.z;
+        }
         tile_n_contributions[pixel_idx] = contributions;
     }
 

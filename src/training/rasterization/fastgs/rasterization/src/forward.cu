@@ -606,9 +606,10 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     const int warp_cull_mode = g_warp_cull_mode.load(std::memory_order_relaxed);
     const int blend_batch_override = g_blend_batch_size_override.load(std::memory_order_relaxed);
     const bool touched_gating_enabled = g_touched_gating.load(std::memory_order_relaxed);
-    // Renders without normals take the quadrant blend: the instance lists stay uncompacted,
-    // no per-instance position array is needed, and sorted indices store work_idx directly.
-    const bool quadrant_blend = normal == nullptr && warp_cull_mode == 0 && blend_batch_override == 0;
+    // Production renders (including depth and normals) take the 64-thread quadrant blend:
+    // the instance lists stay uncompacted, no per-instance position array is needed, and
+    // sorted indices store work_idx directly.
+    const bool quadrant_blend = warp_cull_mode == 0 && blend_batch_override == 0;
     const bool emit_work_idx = quadrant_blend;
 
     char* const phase_prefix_base = reinterpret_cast<char*>(phase_buffers.scan_header);
@@ -1022,17 +1023,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             blend_batch_override);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend");
     };
-    auto launch_quadrant_blend = [&]<bool DEPTH>() {
+    auto launch_quadrant_blend = [&]<bool DEPTH, bool NORMAL>() {
         static const bool carved = []() {
             LFS_FASTGS_CUDA_CALL(
                 cudaFuncSetAttribute(
-                    kernels::forward::blend_quadrant_cu<DEPTH>,
+                    kernels::forward::blend_quadrant_cu<DEPTH, NORMAL>,
                     cudaFuncAttributePreferredSharedMemoryCarveout, 50),
                 "cudaFuncSetAttribute(blend_quadrant_cu)");
             return true;
         }();
         (void)carved;
-        kernels::forward::blend_quadrant_cu<DEPTH><<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
+        kernels::forward::blend_quadrant_cu<DEPTH, NORMAL><<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
             per_tile_buffers.instance_ranges,
             use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
             sorted_primitive_indices,
@@ -1040,9 +1041,11 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             per_primitive_buffers.projected_geometry,
             per_primitive_buffers.projected_attrs,
             per_primitive_buffers.depth_planes,
+            primitive_normals,
             image,
             alpha,
             depth,
+            normal,
             per_tile_buffers.n_contributions,
             per_tile_buffers.final_transmittance,
             bg_color,
@@ -1053,10 +1056,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend_quadrant");
     };
     if (quadrant_blend) {
-        if (depth != nullptr)
-            launch_quadrant_blend.template operator()<true>();
-        else
-            launch_quadrant_blend.template operator()<false>();
+        if (normal != nullptr) {
+            if (depth != nullptr)
+                launch_quadrant_blend.template operator()<true, true>();
+            else
+                launch_quadrant_blend.template operator()<false, true>();
+        } else {
+            if (depth != nullptr)
+                launch_quadrant_blend.template operator()<true, false>();
+            else
+                launch_quadrant_blend.template operator()<false, false>();
+        }
     } else if (normal != nullptr) {
         if (depth != nullptr)
             launch_blend.template operator()<true, true>();

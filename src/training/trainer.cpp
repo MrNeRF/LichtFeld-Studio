@@ -59,6 +59,7 @@
 #include "io/splat_chapter.hpp"
 #include "io/video/video_color.hpp"
 #include "kernels/background_sh.hpp"
+#include "kernels/blob_seeding.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
 #include "lfs/kernels/regularization.cuh"
@@ -12091,56 +12092,24 @@ namespace lfs::training {
                                 gt_image.numel() == static_cast<size_t>(3 * vw * vh);
                             if (seal_mask_t.is_valid() && seal_mask_t.numel() == static_cast<size_t>(vw * vh) &&
                                 gt_ok && vw >= 64 && vh >= 64) {
-                                const auto seal_cpu = seal_mask_t.cpu().contiguous();
-                                const auto alpha_cpu = output.alpha.cpu().contiguous();
-                                lfs::core::Tensor mask_cpu;
-                                const float* mask_f32 = nullptr;
-                                const bool mask_is_byte =
-                                    mask_tile.is_valid() &&
-                                    (mask_tile.dtype() == lfs::core::DataType::UInt8 ||
-                                     mask_tile.dtype() == lfs::core::DataType::Bool);
+                                constexpr int kPitch = 16;
                                 const bool mask_is_seg_ignore =
                                     step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                                if (use_mask && mask_tile.is_valid() && mask_tile.numel() == static_cast<size_t>(vw * vh)) {
-                                    mask_cpu = mask_tile.to(lfs::core::DataType::Float32).cpu().contiguous();
-                                    mask_f32 = mask_cpu.ptr<float>();
-                                }
-                                lfs::core::Tensor roi_cpu;
-                                const float* roi_f32 = nullptr;
-                                if (roi_weight.is_valid() && roi_weight.numel() == static_cast<size_t>(vw * vh)) {
-                                    roi_cpu = roi_weight.to(lfs::core::DataType::Float32).cpu().contiguous();
-                                    roi_f32 = roi_cpu.ptr<float>();
-                                }
-                                const uint8_t* sp = seal_cpu.ptr<uint8_t>();
-                                const float* ap = alpha_cpu.ptr<float>();
-                                constexpr int kPitch = 16;
-                                std::vector<std::pair<int, int>> void_cells;
-                                void_cells.reserve(256);
-                                for (int y = kPitch; y < vh - kPitch; y += kPitch) {
-                                    for (int x = kPitch; x < vw - kPitch; x += kPitch) {
-                                        const size_t idx = static_cast<size_t>(y) * vw + x;
-                                        if (sp[idx] != 255u || ap[idx] >= 0.25f)
-                                            continue;
-                                        if (roi_f32 && roi_f32[idx] <= 0.0f)
-                                            continue;
-                                        if (mask_f32) {
-                                            const float mv = mask_f32[idx];
-                                            const bool kept =
-                                                mask_is_seg_ignore
-                                                    ? (mv > (mask_is_byte ? 250.0f : lfs::training::kernels::kMaskKeepMin))
-                                                    : (mask_is_byte ? (mv > 0.0f) : (mv >= 0.5f));
-                                            if (!kept)
-                                                continue;
-                                        }
-                                        // Require strictly interior sealed cell (all 4 +/-kPitch neighbors sealed).
-                                        if (sp[idx - kPitch] != 255u || sp[idx + kPitch] != 255u ||
-                                            sp[idx - static_cast<size_t>(kPitch) * vw] != 255u ||
-                                            sp[idx + static_cast<size_t>(kPitch) * vw] != 255u)
-                                            continue;
-                                        void_cells.emplace_back(x, y);
-                                    }
-                                }
+                                const lfs::core::Tensor active_mask =
+                                    (use_mask && mask_tile.is_valid() &&
+                                     mask_tile.numel() == static_cast<size_t>(vw * vh))
+                                        ? mask_tile
+                                        : lfs::core::Tensor();
+                                const lfs::core::Tensor active_roi =
+                                    (roi_weight.is_valid() && roi_weight.numel() == static_cast<size_t>(vw * vh))
+                                        ? roi_weight
+                                        : lfs::core::Tensor();
+                                const auto void_cells = lfs::training::kernels::blob_seeding::collect_void_seed_cells(
+                                    seal_mask_t, output.alpha, active_mask, active_roi, vw, vh, kPitch,
+                                    mask_is_seg_ignore, lfs::training::kernels::kMaskKeepMin, 8);
                                 if (void_cells.size() >= 8) {
+                                    const auto alpha_cpu = output.alpha.cpu().contiguous();
+                                    const float* ap = alpha_cpu.ptr<float>();
                                     const auto depth_cpu = output.depth.cpu().contiguous();
                                     const auto gt_cpu = gt_image.cpu().contiguous();
                                     lfs::core::Tensor lidar_sd_cpu;

@@ -124,22 +124,16 @@ namespace {
         return CoefficientLayout{.stride = stride, .count = count};
     }
 
-    lfs::core::CudaDeviceMemory<float> allocate_coefficients(
+    lfs::core::Tensor allocate_coefficients(
         const size_t count,
-        const std::string_view axis) {
-        float* pointer = nullptr;
-        const cudaError_t status = cudaMalloc(&pointer, count * sizeof(float));
-        if (status != cudaSuccess) {
-            LFS_ENSURE_CUDA_SUCCESS_MSG(
-                status,
-                "cudaMalloc(Lanczos coefficients)",
-                lfs::core::detail::format_cuda_safe(
-                    "axis={}, element_count={}, requested_bytes={}",
-                    axis, count, count * sizeof(float)));
+        const cudaStream_t cuda_stream) {
+        auto allocation = lfs::core::Tensor::empty(
+            lfs::core::TensorShape({count}),
+            lfs::core::Device::CUDA,
+            lfs::core::DataType::Float32);
+        if (allocation.stream() != cuda_stream) {
+            allocation.set_stream(cuda_stream);
         }
-
-        lfs::core::CudaDeviceMemory<float> allocation;
-        allocation.reset(pointer, count);
         return allocation;
     }
 
@@ -492,6 +486,9 @@ namespace lfs::core {
                 return Tensor();
             }
 
+            const Tensor source = input.contiguous();
+            prepare_inputs_for_stream({&source}, cuda_stream);
+
             auto output = Tensor::empty(
                 TensorShape({static_cast<size_t>(channels),
                              static_cast<size_t>(output_h),
@@ -501,10 +498,6 @@ namespace lfs::core {
                 output.set_stream(cuda_stream);
             }
 
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(output.data_ptr(), 0, output.bytes(), cuda_stream),
-                "Lanczos RGB output bytes={}", output.bytes());
-
             const auto layout_x = coefficient_layout(input_w, output_w, kernel_size);
             const auto layout_y = coefficient_layout(input_h, output_h, kernel_size);
             if (!layout_x || !layout_y) {
@@ -512,15 +505,15 @@ namespace lfs::core {
                 return {};
             }
 
-            auto coef_x = allocate_coefficients(layout_x->count, "x");
-            auto coef_y = allocate_coefficients(layout_y->count, "y");
+            auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+            auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
             const int threads = BLOCK_X * BLOCK_Y;
             detail::PreComputeCoef<<<(output_w + threads - 1) / threads, threads, 0, cuda_stream>>>(
-                input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+                input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos x coefficient kernel launch");
             detail::PreComputeCoef<<<(output_h + threads - 1) / threads, threads, 0, cuda_stream>>>(
-                input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+                input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
             LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos y coefficient kernel launch");
 
             const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X,
@@ -532,8 +525,8 @@ namespace lfs::core {
                     <<<tile_grid, block, 0, cuda_stream>>>(
                         input_h, input_w, output_h, output_w, kernel_size,
                         layout_x->stride, layout_y->stride,
-                        coef_x.get(), coef_y.get(),
-                        input.ptr<T>(), output.ptr<float>());
+                        coef_x.ptr<float>(), coef_y.ptr<float>(),
+                        source.ptr<T>(), output.ptr<float>());
                 LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos interleaved resample kernel launch");
             };
             switch (channels) {
@@ -542,7 +535,6 @@ namespace lfs::core {
             case 3: launch.template operator()<3>(); break;
             default: launch.template operator()<4>(); break;
             }
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos interleaved resample completion");
             return output;
         }
 
@@ -636,10 +628,6 @@ namespace lfs::core {
             output.set_stream(cuda_stream);
         }
 
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(output.data_ptr(), 0, output.bytes(), cuda_stream),
-            "Lanczos grayscale output bytes={}", output.bytes());
-
         if (sampling == MaskSampling::ThreeClass) {
             constexpr int kMaxGridYExtent = 65535 * BLOCK_Y;
             if (output_w > INT_MAX - BLOCK_X || output_h > kMaxGridYExtent) {
@@ -667,7 +655,6 @@ namespace lfs::core {
                     quadrature_x, quadrature_y, source.ptr<float>(), output.ptr<float>());
                 LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Three-class mask resize kernel launch");
             }
-            LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Three-class mask resize completion");
             return output;
         }
 
@@ -678,15 +665,15 @@ namespace lfs::core {
             return {};
         }
 
-        auto coef_x = allocate_coefficients(layout_x->count, "x");
-        auto coef_y = allocate_coefficients(layout_y->count, "y");
+        auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+        auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
         detail::PreComputeCoef<<<(output_w + BLOCK_X * BLOCK_Y - 1) / (BLOCK_X * BLOCK_Y), BLOCK_X * BLOCK_Y, 0, cuda_stream>>>(
-            input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+            input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale x coefficient kernel launch");
 
         detail::PreComputeCoef<<<(output_h + BLOCK_X * BLOCK_Y - 1) / (BLOCK_X * BLOCK_Y), BLOCK_X * BLOCK_Y, 0, cuda_stream>>>(
-            input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+            input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale y coefficient kernel launch");
 
         const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
@@ -697,14 +684,14 @@ namespace lfs::core {
                 detail::LanczosResampleGrayscaleCUDA<uint8_t, true><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w, kernel_size,
                     layout_x->stride, layout_y->stride,
-                    coef_x.get(), coef_y.get(),
+                    coef_x.ptr<float>(), coef_y.ptr<float>(),
                     source.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
                 LFS_CUDA_LAUNCH_CHECK(cuda_stream, "core.lanczos.grayscale_resample");
             } else {
                 detail::LanczosResampleGrayscaleCUDA<uint8_t><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w, kernel_size,
                     layout_x->stride, layout_y->stride,
-                    coef_x.get(), coef_y.get(),
+                    coef_x.ptr<float>(), coef_y.ptr<float>(),
                     source.ptr<uint8_t>(), 1.0f / 255.0f, output.ptr<float>());
                 LFS_CUDA_LAUNCH_CHECK(cuda_stream, "core.lanczos.grayscale_resample");
             }
@@ -712,11 +699,10 @@ namespace lfs::core {
             detail::LanczosResampleGrayscaleCUDA<float><<<tile_grid, block, 0, cuda_stream>>>(
                 input_h, input_w, output_h, output_w, kernel_size,
                 layout_x->stride, layout_y->stride,
-                coef_x.get(), coef_y.get(),
+                coef_x.ptr<float>(), coef_y.ptr<float>(),
                 source.ptr<float>(), 1.0f, output.ptr<float>());
         }
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos grayscale resample kernel launch");
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos grayscale resample completion");
 
         return output;
     }
@@ -759,6 +745,9 @@ namespace lfs::core {
             return Tensor();
         }
 
+        const Tensor source = input.contiguous();
+        prepare_inputs_for_stream({&source}, cuda_stream);
+
         auto output = Tensor::empty(
             TensorShape({static_cast<size_t>(channels),
                          static_cast<size_t>(output_h),
@@ -768,10 +757,6 @@ namespace lfs::core {
             output.set_stream(cuda_stream);
         }
 
-        LFS_CUDA_CHECK_MSG(
-            cudaMemsetAsync(output.data_ptr(), 0, output.bytes(), cuda_stream),
-            "Lanczos CHW output bytes={}", output.bytes());
-
         const auto layout_x = coefficient_layout(input_w, output_w, kernel_size);
         const auto layout_y = coefficient_layout(input_h, output_h, kernel_size);
         if (!layout_x || !layout_y) {
@@ -779,15 +764,15 @@ namespace lfs::core {
             return {};
         }
 
-        auto coef_x = allocate_coefficients(layout_x->count, "x");
-        auto coef_y = allocate_coefficients(layout_y->count, "y");
+        auto coef_x = allocate_coefficients(layout_x->count, cuda_stream);
+        auto coef_y = allocate_coefficients(layout_y->count, cuda_stream);
 
         const int threads = BLOCK_X * BLOCK_Y;
         detail::PreComputeCoef<<<(output_w + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_w, output_w, kernel_size, layout_x->stride, coef_x.get());
+            input_w, output_w, kernel_size, layout_x->stride, coef_x.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW x coefficient kernel launch");
         detail::PreComputeCoef<<<(output_h + threads - 1) / threads, threads, 0, cuda_stream>>>(
-            input_h, output_h, kernel_size, layout_y->stride, coef_y.get());
+            input_h, output_h, kernel_size, layout_y->stride, coef_y.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW y coefficient kernel launch");
 
         const dim3 tile_grid((output_w + BLOCK_X - 1) / BLOCK_X, (output_h + BLOCK_Y - 1) / BLOCK_Y);
@@ -796,10 +781,9 @@ namespace lfs::core {
         detail::LanczosResamplePlanarCUDA<NUM_CHANNELS><<<tile_grid, block, 0, cuda_stream>>>(
             input_h, input_w, output_h, output_w, kernel_size,
             layout_x->stride, layout_y->stride,
-            coef_x.get(), coef_y.get(),
-            input.ptr<float>(), output.ptr<float>());
+            coef_x.ptr<float>(), coef_y.ptr<float>(),
+            source.ptr<float>(), output.ptr<float>());
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Lanczos CHW resample kernel launch");
-        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Lanczos CHW resample completion");
 
         return output;
     }
@@ -833,11 +817,11 @@ namespace lfs::core {
     }
 
     Tensor resize_depth_prior(const Tensor& input, int output_h, int output_w, cudaStream_t stream) {
-        return resize_prior<1>(input, output_h, output_w, stream, true);
+        return resize_prior<1>(input, output_h, output_w, stream, false);
     }
 
     Tensor resize_normal_prior(const Tensor& input, int output_h, int output_w, cudaStream_t stream) {
-        return resize_prior<3>(input, output_h, output_w, stream, true);
+        return resize_prior<3>(input, output_h, output_w, stream, false);
     }
 
     template <int Channels>

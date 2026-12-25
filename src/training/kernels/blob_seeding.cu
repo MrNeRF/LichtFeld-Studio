@@ -330,6 +330,56 @@ namespace lfs::training::kernels::blob_seeding {
                 output[(static_cast<size_t>(c) * height + y) * width + x] = sum / block / denominator;
             }
         }
+
+        __global__ void collect_void_seed_cells_kernel(
+            const uint8_t* __restrict__ seal,
+            const float* __restrict__ alpha,
+            const float* __restrict__ mask_f32,
+            const uint8_t* __restrict__ mask_u8,
+            const float* __restrict__ roi_f32,
+            int width,
+            int height,
+            int pitch,
+            int gx,
+            int gy,
+            bool mask_is_seg_ignore,
+            float mask_keep_min,
+            int* __restrict__ count_out,
+            int2* __restrict__ cells_out,
+            int max_cells) {
+            const int tx = blockIdx.x * blockDim.x + threadIdx.x;
+            const int ty = blockIdx.y * blockDim.y + threadIdx.y;
+            if (tx >= gx || ty >= gy)
+                return;
+            const int x = pitch + tx * pitch;
+            const int y = pitch + ty * pitch;
+            if (x >= width - pitch || y >= height - pitch)
+                return;
+            const size_t idx = static_cast<size_t>(y) * width + x;
+            if (seal[idx] != 255u || alpha[idx] >= 0.25f)
+                return;
+            if (roi_f32 != nullptr && roi_f32[idx] <= 0.0f)
+                return;
+            if (mask_u8 != nullptr) {
+                const float mv = static_cast<float>(mask_u8[idx]);
+                const bool kept = mask_is_seg_ignore ? (mv > 250.0f) : (mv > 0.0f);
+                if (!kept)
+                    return;
+            } else if (mask_f32 != nullptr) {
+                const float mv = mask_f32[idx];
+                const bool kept = mask_is_seg_ignore ? (mv > mask_keep_min) : (mv >= 0.5f);
+                if (!kept)
+                    return;
+            }
+            if (seal[idx - pitch] != 255u || seal[idx + pitch] != 255u ||
+                seal[idx - static_cast<size_t>(pitch) * width] != 255u ||
+                seal[idx + static_cast<size_t>(pitch) * width] != 255u)
+                return;
+            const int slot = atomicAdd(count_out, 1);
+            if (slot < max_cells) {
+                cells_out[slot] = make_int2(x, y);
+            }
+        }
     } // namespace
 
     Tensor downsample_rgb(const Tensor& image, const int factor, DetectionWorkspace& workspace) {
@@ -467,6 +517,114 @@ namespace lfs::training::kernels::blob_seeding {
         }
         nvtxRangePop();
         return out;
+    }
+
+    std::vector<std::pair<int, int>> collect_void_seed_cells(
+        const Tensor& seal_mask,
+        const Tensor& alpha,
+        const Tensor& mask_tile,
+        const Tensor& roi_weight,
+        const int width,
+        const int height,
+        const int pitch,
+        const bool mask_is_seg_ignore,
+        const float mask_keep_min,
+        const int min_cells) {
+        if (pitch <= 0 || width <= 2 * pitch || height <= 2 * pitch ||
+            !seal_mask.is_valid() || !alpha.is_valid()) {
+            return {};
+        }
+        const int gx = (width - 2 * pitch + pitch - 1) / pitch;
+        const int gy = (height - 2 * pitch + pitch - 1) / pitch;
+        const int max_cells = gx * gy;
+        if (max_cells <= 0)
+            return {};
+
+        const cudaStream_t stream = alpha.stream();
+        const Tensor seal_contig = seal_mask.is_contiguous() ? seal_mask : seal_mask.contiguous();
+        const Tensor alpha_contig = alpha.is_contiguous() ? alpha : alpha.contiguous();
+        seal_contig.sync_to_stream(stream);
+
+        Tensor mask_hold;
+        const float* mask_f32 = nullptr;
+        const uint8_t* mask_u8 = nullptr;
+        if (mask_tile.is_valid() && mask_tile.numel() == static_cast<size_t>(width) * height) {
+            mask_hold = mask_tile.is_contiguous() ? mask_tile : mask_tile.contiguous();
+            mask_hold.sync_to_stream(stream);
+            if (mask_hold.dtype() == DataType::UInt8 || mask_hold.dtype() == DataType::Bool) {
+                mask_u8 = mask_hold.ptr<uint8_t>();
+            } else {
+                if (mask_hold.dtype() != DataType::Float32) {
+                    mask_hold = mask_hold.to(DataType::Float32).contiguous();
+                    mask_hold.sync_to_stream(stream);
+                }
+                mask_f32 = mask_hold.ptr<float>();
+            }
+        }
+
+        Tensor roi_hold;
+        const float* roi_f32 = nullptr;
+        if (roi_weight.is_valid() && roi_weight.numel() == static_cast<size_t>(width) * height) {
+            roi_hold = roi_weight.is_contiguous() ? roi_weight : roi_weight.contiguous();
+            if (roi_hold.dtype() != DataType::Float32)
+                roi_hold = roi_hold.to(DataType::Float32).contiguous();
+            roi_hold.sync_to_stream(stream);
+            roi_f32 = roi_hold.ptr<float>();
+        }
+
+        auto count_dev = Tensor::empty({1}, Device::CUDA, DataType::Int32);
+        count_dev.set_stream(stream);
+        LFS_CUDA_CHECK_MSG(cudaMemsetAsync(count_dev.ptr<int>(), 0, sizeof(int), stream),
+                           "void_seed count zero");
+        auto cells_dev = Tensor::empty({static_cast<size_t>(max_cells) * 2u}, Device::CUDA, DataType::Int32);
+        cells_dev.set_stream(stream);
+
+        const dim3 block(16, 16);
+        const dim3 grid((gx + 15) / 16, (gy + 15) / 16);
+        collect_void_seed_cells_kernel<<<grid, block, 0, stream>>>(
+            seal_contig.ptr<uint8_t>(),
+            alpha_contig.ptr<float>(),
+            mask_f32,
+            mask_u8,
+            roi_f32,
+            width,
+            height,
+            pitch,
+            gx,
+            gy,
+            mask_is_seg_ignore,
+            mask_keep_min,
+            count_dev.ptr<int>(),
+            reinterpret_cast<int2*>(cells_dev.ptr<int>()),
+            max_cells);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.blob_seeding.collect_void_seed_cells");
+
+        int count_host = 0;
+        LFS_CUDA_CHECK_MSG(
+            cudaMemcpyAsync(&count_host, count_dev.ptr<int>(), sizeof(int), cudaMemcpyDeviceToHost, stream),
+            "void_seed count d2h");
+        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream), "void_seed count sync");
+        const int n = std::min(count_host, max_cells);
+        if (n < min_cells) {
+            return {};
+        }
+
+        std::vector<int2> host_cells(static_cast<size_t>(n));
+        LFS_CUDA_CHECK_MSG(
+            cudaMemcpyAsync(host_cells.data(), cells_dev.ptr<int>(),
+                            static_cast<size_t>(n) * sizeof(int2), cudaMemcpyDeviceToHost, stream),
+            "void_seed cells d2h");
+        LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(stream), "void_seed cells sync");
+
+        std::vector<std::pair<int, int>> result;
+        result.reserve(static_cast<size_t>(n));
+        for (const int2& cell : host_cells) {
+            result.emplace_back(cell.x, cell.y);
+        }
+        std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+            return a.second != b.second ? (a.second < b.second) : (a.first < b.first);
+        });
+        return result;
     }
 
 } // namespace lfs::training::kernels::blob_seeding

@@ -4093,9 +4093,9 @@ namespace fast_lfs::rasterization::kernels::backward {
     // is enabled, DepthS0/S1/S2 pack into the unused local_y==1..3 slots of
     // out_index==1 with zero additional horizontal shuffles.
     // ---------------------------------------------------------------------------
-    // 20 blocks/SM caps every variant at 48 registers; shared memory allows 21 (RGB) or 17 (depth).
-    template <DensificationType DENSIFICATION_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL, bool DEPTH_CHANNEL = false, bool ZCONC_CHANNEL = false>
-    __global__ void __launch_bounds__(64, 20) blend_backward_subtile_cu(
+    // 20 blocks/SM caps RGB/depth at 48 registers; NORMAL_CHANNEL relaxes to 16 blocks/SM to avoid spilling.
+    template <DensificationType DENSIFICATION_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL, bool DEPTH_CHANNEL = false, bool ZCONC_CHANNEL = false, bool NORMAL_CHANNEL = false>
+    __global__ void __launch_bounds__(64, NORMAL_CHANNEL ? 16 : 20) blend_backward_subtile_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_primitive_indices,
@@ -4105,15 +4105,18 @@ namespace fast_lfs::rasterization::kernels::backward {
         const PackedMeanBBox* __restrict__ projected_geometry,
         const ProjectedAttrs* __restrict__ projected_attrs,
         const float3* __restrict__ primitive_depth_planes,
+        const float3* __restrict__ primitive_normals,
         const float* __restrict__ grad_image,
         const BackgroundAlphaGradient background_grad,
         const float* __restrict__ grad_depth_map,
+        const float* __restrict__ grad_normal_map,
         const uint* __restrict__ tile_n_contributions,
         const float* __restrict__ tile_final_transmittance,
         GradGeom* __restrict__ grad_geom,
         GradColor* __restrict__ grad_color,
         float* __restrict__ grad_edge,
         float3* __restrict__ grad_depth_plane,
+        float3* __restrict__ grad_normal_out,
         const float* __restrict__ densification_error_map,
         const float* __restrict__ edge_weight_map,
         std::uint8_t* __restrict__ primitive_touched,
@@ -4192,6 +4195,14 @@ namespace fast_lfs::rasterization::kernels::backward {
             if (inside && grad_depth_map != nullptr)
                 grad_d = grad_depth_map[pixel_idx];
         }
+        float3 grad_n = make_float3(0.0f);
+        if constexpr (NORMAL_CHANNEL) {
+            if (inside && grad_normal_map != nullptr) {
+                grad_n = make_float3(grad_normal_map[pixel_idx],
+                                     grad_normal_map[n_pixels + pixel_idx],
+                                     grad_normal_map[2u * n_pixels + pixel_idx]);
+            }
+        }
         float pixel_error = 1.0f;
         if constexpr (DENSIFICATION_TYPE == DensificationType::MCMC) {
             pixel_error = inside ? densification_error_map[pixel_idx] : 1.0f;
@@ -4254,6 +4265,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float4 s_geom[64]; // {mean2d.x, mean2d.y, opacity, color.x}
         __shared__ float4 s_cb2[64];  // {cb2.x, cb2.y, cb2.z, color.y}
         __shared__ float3 s_depth_plane[DEPTH_CHANNEL ? 64 : 1];
+        __shared__ float3 s_normal[NORMAL_CHANNEL ? 64 : 1];
         const uint warp_base = local_warp * 32u;
         const uint last_key = ::min(last, 0x1fffffffu) << 3;
 
@@ -4263,6 +4275,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         bool lane_signal = grad_c.x != 0.0f || grad_c.y != 0.0f || grad_c.z != 0.0f || grad_T != 0.0f;
         if constexpr (DEPTH_CHANNEL)
             lane_signal = lane_signal || (grad_d != 0.0f);
+        if constexpr (NORMAL_CHANNEL)
+            lane_signal = lane_signal || (grad_n.x != 0.0f || grad_n.y != 0.0f || grad_n.z != 0.0f);
         if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF || DENSIFICATION_TYPE == DensificationType::MCMC)
             lane_signal = lane_signal || (inside && pixel_error != 0.0f);
         if constexpr (EDGE_CHANNEL)
@@ -4356,10 +4370,12 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         constexpr int kUConicZ = 0;
         constexpr int kUColor = 1;
+        constexpr int kUNormal = 4;
+        constexpr int kNormalFields = NORMAL_CHANNEL ? 3 : 0;
         constexpr int kDensFields = DENSIFICATION_TYPE == DensificationType::MRNF   ? 2
                                     : DENSIFICATION_TYPE == DensificationType::MCMC ? 1
                                                                                     : 0;
-        constexpr int kUDens = 4;
+        constexpr int kUDens = kUNormal + kNormalFields;
         constexpr int kUEdge = kUDens + kDensFields;
         constexpr int kUZconc = kUEdge + (EDGE_CHANNEL ? 1 : 0);
         constexpr int kU = kUZconc + (ZCONC_CHANNEL ? 1 : 0);
@@ -4367,7 +4383,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         constexpr int kFieldMeanX = 0, kFieldMeanY = 1, kFieldConicX = 2, kFieldConicY = 3, kFieldConicZ = 4;
         constexpr int kFieldDepthS0 = 5, kFieldDepthS1 = 6, kFieldDepthS2 = 7;
         constexpr int kFieldOpacity = 8, kFieldColor = 9;
-        constexpr int kFieldDens = 12;
+        constexpr int kFieldNormal = 12;
+        constexpr int kFieldDens = kFieldNormal + kNormalFields;
         constexpr int kFieldEdge = kFieldDens + kDensFields;
         constexpr int kFieldZconc = kFieldEdge + (EDGE_CHANNEL ? 1 : 0);
 
@@ -4393,8 +4410,10 @@ namespace fast_lfs::rasterization::kernels::backward {
             const int u = halving_index<kU, 16u, 2>(lane, out_index - 2);
             if (u == kUConicZ)
                 out_field = kFieldConicZ;
-            else if (u >= kUColor && u < kUDens)
+            else if (u >= kUColor && u < kUNormal)
                 out_field = kFieldColor + (u - kUColor);
+            else if (NORMAL_CHANNEL && u >= kUNormal && u < kUDens)
+                out_field = kFieldNormal + (u - kUNormal);
             else if (u >= kUDens && u < kUEdge)
                 out_field = kFieldDens + (u - kUDens);
             else if (EDGE_CHANNEL && u == kUEdge)
@@ -4420,10 +4439,15 @@ namespace fast_lfs::rasterization::kernels::backward {
             } else if (out_field == kFieldOpacity) {
                 out_base = &grad_geom[0].opacity;
                 out_meta = 8u | 16u;
-            } else if (out_field < kFieldDens) {
+            } else if (out_field < kFieldNormal) {
                 const uint ch = static_cast<uint>(out_field - kFieldColor);
                 out_base = reinterpret_cast<float*>(grad_color) + ch;
                 out_meta = 4u | 16u | ((1u << ch) << 5);
+            } else if (NORMAL_CHANNEL && out_field < kFieldDens) {
+                out_base = grad_normal_out != nullptr
+                               ? reinterpret_cast<float*>(grad_normal_out) + (out_field - kFieldNormal)
+                               : nullptr;
+                out_meta = 3u | 16u;
             } else if (out_field < kFieldEdge) {
                 if (DENSIFICATION_TYPE == DensificationType::MRNF && out_field == kFieldDens) {
                     out_base = &grad_geom[0].dens_weight;
@@ -4492,6 +4516,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     s_cb2[slot] = make_float4(cb2.x, cb2.y, cb2.z, color_clamped.y);
                     if constexpr (DEPTH_CHANNEL)
                         s_depth_plane[slot] = primitive_depth_planes[work_idx];
+                    if constexpr (NORMAL_CHANNEL)
+                        s_normal[slot] = primitive_normals[work_idx];
                 }
             }
             mask = __ballot_sync(0xffffffffu, valid_hit);
@@ -4544,6 +4570,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                         e = w * grad_d * (r_k * r_k);
                         if (!value_only_geometry_grad)
                             contrib_dot += depth_k * grad_d;
+                    }
+                    if constexpr (NORMAL_CHANNEL) {
+                        const float3 normal_s = s_normal[slot];
+                        if (!value_only_geometry_grad)
+                            contrib_dot += dot(normal_s, grad_n);
+                        u[kUNormal + 0] = w * grad_n.x;
+                        u[kUNormal + 1] = w * grad_n.y;
+                        u[kUNormal + 2] = w * grad_n.z;
                     }
                     const float dL_dalpha = T_before * (contrib_dot - grad_T);
                     h = saturated ? 0.0f : (-alpha * dL_dalpha);

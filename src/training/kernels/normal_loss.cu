@@ -17,7 +17,6 @@ namespace lfs::training::kernels {
         constexpr size_t kMaxBlocks = 1024;
 
         constexpr int kStatCount = 4;
-        constexpr int kLossStatCount = 1;
 
         [[nodiscard]] size_t normal_loss_block_count(const size_t num_pixels) {
             return std::min((num_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock, kMaxBlocks);
@@ -164,6 +163,7 @@ namespace lfs::training::kernels {
         __global__ void normal_loss_finalize_kernel(
             const double* __restrict__ block_partials,
             float* __restrict__ finals,
+            float* __restrict__ loss_out,
             const int num_blocks,
             const float weight) {
 
@@ -180,12 +180,16 @@ namespace lfs::training::kernels {
             const bool valid = count >= kNormalLossMinValidCount &&
                                n_eff >= kNormalLossMinValidWeight &&
                                sum_alpha > 0.0;
+            const float inv_norm = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = inv_norm;
+            if (loss_out != nullptr) {
+                loss_out[0] = valid ? inv_norm * static_cast<float>(sum_alpha - sums[2]) : 0.0f;
+            }
         }
 
         template <bool Weighted, bool HasConfidence>
@@ -197,26 +201,27 @@ namespace lfs::training::kernels {
             const float* __restrict__ confidence,
             float* __restrict__ grad_normal,
             const float* __restrict__ finals,
-            double* __restrict__ block_partials,
-            const size_t num_pixels,
-            const int num_blocks) {
+            const size_t num_pixels) {
 
             const float inv_norm = finals[slots::kInvNorm];
 
-            double sums[kLossStatCount] = {};
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
                  idx < num_pixels;
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const PixelSample s = load_pixel<Weighted, HasConfidence>(
-                    rendered_normal, rendered_alpha, target_normal, pixel_weight, confidence, idx, num_pixels);
-                if (!s.active || inv_norm == 0.0f) {
+                if (inv_norm == 0.0f) {
                     grad_normal[idx] = 0.0f;
                     grad_normal[num_pixels + idx] = 0.0f;
                     grad_normal[2 * num_pixels + idx] = 0.0f;
                     continue;
                 }
-
-                sums[0] += static_cast<double>(s.alpha) * (1.0 - s.cos);
+                const PixelSample s = load_pixel<Weighted, HasConfidence>(
+                    rendered_normal, rendered_alpha, target_normal, pixel_weight, confidence, idx, num_pixels);
+                if (!s.active) {
+                    grad_normal[idx] = 0.0f;
+                    grad_normal[num_pixels + idx] = 0.0f;
+                    grad_normal[2 * num_pixels + idx] = 0.0f;
+                    continue;
+                }
 
                 // d(1 - cos)/dn = -(t_hat - cos * n_hat) / |n|
                 const float scale = -inv_norm * s.alpha / s.render_norm;
@@ -224,21 +229,6 @@ namespace lfs::training::kernels {
                 grad_normal[num_pixels + idx] = scale * (s.target_hat.y - s.cos * s.render_hat.y);
                 grad_normal[2 * num_pixels + idx] = scale * (s.target_hat.z - s.cos * s.render_hat.z);
             }
-            reduce_and_store(sums, block_partials, num_blocks);
-        }
-
-        __global__ void normal_loss_finalize_loss_kernel(
-            const double* __restrict__ block_partials,
-            const float* __restrict__ finals,
-            float* __restrict__ loss_out,
-            const int num_blocks) {
-
-            double sums[kLossStatCount] = {};
-            reduce_block_partials(block_partials, sums, num_blocks);
-            if (threadIdx.x != 0) {
-                return;
-            }
-            loss_out[0] = finals[slots::kInvNorm] * static_cast<float>(sums[0]);
         }
     } // namespace
 
@@ -281,6 +271,7 @@ namespace lfs::training::kernels {
             normal_loss_finalize_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
                 finals,
+                loss_out,
                 num_blocks,
                 weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_loss.finalize_stats");
@@ -292,16 +283,8 @@ namespace lfs::training::kernels {
                 confidence,
                 grad_normal,
                 finals,
-                block_partials,
-                num_pixels,
-                num_blocks);
+                num_pixels);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_loss.grad");
-            normal_loss_finalize_loss_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
-                block_partials,
-                finals,
-                loss_out,
-                num_blocks);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_loss.finalize_loss");
         }
     } // namespace
 

@@ -66,17 +66,30 @@ namespace {
         copy(data.last.data(), view.last_contributors, data.last.size() * sizeof(unsigned), raw.stream);
         copy(data.ranges.data(), view.tile_ranges, data.ranges.size() * sizeof(uint2), raw.stream);
         if (raw.contributor_masks) {
-            std::vector<unsigned> positions(raw.n_instances);
+            std::vector<unsigned> positions;
+            if (raw.contributor_positions) {
+                positions.resize(raw.n_instances);
+                copy(positions.data(), raw.contributor_positions, positions.size() * sizeof(unsigned), raw.stream);
+            }
+            std::vector<unsigned> visible_ids;
+            if (raw.sorted_indices_are_work_indices && raw.visible_indices) {
+                visible_ids.resize(raw.n_visible);
+                copy(visible_ids.data(), raw.visible_indices, visible_ids.size() * sizeof(unsigned), raw.stream);
+            }
             std::vector<unsigned char> masks(raw.n_instances);
-            copy(positions.data(), raw.contributor_positions, positions.size() * sizeof(unsigned), raw.stream);
             copy(masks.data(), raw.contributor_masks, masks.size(), raw.stream);
             if (cudaStreamSynchronize(raw.stream) != cudaSuccess)
                 throw std::runtime_error("Could not synchronize contributor capture");
             for (size_t tile = 0; tile < data.ranges.size(); ++tile) {
                 const auto range = data.ranges[tile];
                 for (unsigned i = range.x; i < range.y; ++i) {
-                    if (masks[i])
-                        data.contributors.push_back({static_cast<unsigned>(tile), positions[i], data.indices[i], masks[i]});
+                    if (masks[i]) {
+                        const unsigned pos = raw.contributor_positions ? positions[i] : (i - range.x);
+                        const unsigned prim_id = (raw.sorted_indices_are_work_indices && !visible_ids.empty())
+                                                     ? visible_ids[data.indices[i]]
+                                                     : data.indices[i];
+                        data.contributors.push_back({static_cast<unsigned>(tile), pos, prim_id, masks[i]});
+                    }
                 }
             }
         }

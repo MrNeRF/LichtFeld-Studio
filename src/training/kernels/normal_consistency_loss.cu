@@ -18,7 +18,6 @@ namespace lfs::training::kernels {
         constexpr size_t kMaxBlocks = 1024;
 
         constexpr int kStatCount = 4;
-        constexpr int kLossStatCount = 1;
 
         constexpr float kMinExpectedDepth = 1.0e-6f;
         constexpr float kMinCrossNormSq = 1.0e-36f;
@@ -259,17 +258,13 @@ namespace lfs::training::kernels {
         }
 
         template <typename Sample>
-        __device__ void accumulate_depth_normal_backward(
+        __device__ __forceinline__ void depth_normal_tangent_grads(
             const Sample& s,
             const float3 target_hat,
             const float cos,
             const float g_w,
-            const Intrinsics k,
-            const int x,
-            const int y,
-            const int width,
-            float* __restrict__ grad_depth_accum,
-            float* __restrict__ grad_alpha) {
+            float3& g_tx,
+            float3& g_ty) {
             // d(1 - cos)/dn_raw = -sign * (target_hat - cos * n_d) / |n_raw|
             const float nraw_scale = -g_w * s.sign / s.nraw_norm;
             const float3 g_raw = make_float3(
@@ -278,36 +273,14 @@ namespace lfs::training::kernels {
                 nraw_scale * (target_hat.z - cos * s.nd.z));
 
             // n_raw = tx x ty: grad_tx = ty x g_raw, grad_ty = g_raw x tx
-            const float3 g_tx = make_float3(
+            g_tx = make_float3(
                 s.ty.y * g_raw.z - s.ty.z * g_raw.y,
                 s.ty.z * g_raw.x - s.ty.x * g_raw.z,
                 s.ty.x * g_raw.y - s.ty.y * g_raw.x);
-            const float3 g_ty = make_float3(
+            g_ty = make_float3(
                 g_raw.y * s.tx.z - g_raw.z * s.tx.y,
                 g_raw.z * s.tx.x - g_raw.x * s.tx.z,
                 g_raw.x * s.tx.y - g_raw.y * s.tx.x);
-
-            // tx = E_xp*r_xp - E_xm*r_xm, ty = E_yp*r_yp - E_ym*r_ym
-            const float3 ray_xp = pixel_ray(k, x + 1, y);
-            const float3 ray_xm = pixel_ray(k, x - 1, y);
-            const float3 ray_yp = pixel_ray(k, x, y + 1);
-            const float3 ray_ym = pixel_ray(k, x, y - 1);
-            const float g_e[4] = {
-                g_tx.x * ray_xp.x + g_tx.y * ray_xp.y + g_tx.z * ray_xp.z,
-                -(g_tx.x * ray_xm.x + g_tx.y * ray_xm.y + g_tx.z * ray_xm.z),
-                g_ty.x * ray_yp.x + g_ty.y * ray_yp.y + g_ty.z * ray_yp.z,
-                -(g_ty.x * ray_ym.x + g_ty.y * ray_ym.y + g_ty.z * ray_ym.z)};
-
-            const size_t idx = static_cast<size_t>(y) * width + x;
-            const size_t neighbor_idx[4] = {static_cast<size_t>(y) * width + (x + 1) % width,
-                                            static_cast<size_t>(y) * width + (x + width - 1) % width,
-                                            idx + width, idx - width};
-            for (int i = 0; i < 4; ++i) {
-                // E = max(accum, 0)/alpha: dE/daccum = 1/alpha, dE/dalpha = -E/alpha
-                const float inv_a = 1.0f / s.neighbor_alpha[i];
-                atomicAdd(&grad_depth_accum[neighbor_idx[i]], g_e[i] * inv_a);
-                atomicAdd(&grad_alpha[neighbor_idx[i]], -g_e[i] * s.neighbor_e[i] * inv_a);
-            }
         }
 
         // Sequential block reductions share warp_reduce's static shared buffer;
@@ -384,6 +357,7 @@ namespace lfs::training::kernels {
         __global__ void consistency_finalize_stats_kernel(
             const double* __restrict__ block_partials,
             float* __restrict__ finals,
+            float* __restrict__ loss_out,
             const int num_blocks,
             const float weight) {
 
@@ -397,16 +371,22 @@ namespace lfs::training::kernels {
             const double count = sums[1];
             const bool valid = count >= kNormalConsistencyMinValidCount &&
                                sum_alpha >= kNormalConsistencyMinValidWeight;
+            const float inv_norm = valid ? static_cast<float>(weight / fmax(sum_alpha, 1.0)) : 0.0f;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(sum_alpha, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = inv_norm;
+            if (loss_out != nullptr) {
+                loss_out[0] = valid ? inv_norm * static_cast<float>(sum_alpha - sums[2]) : 0.0f;
+            }
         }
 
+        // Zero-atomic 2D tile gather: each pixel receives g_tx from (x-1,y)/(x+1,y) and
+        // g_ty from (x,y-1)/(x,y+1) via shared memory, then dots once with ray(x,y).
         template <bool Weighted>
-        __global__ void consistency_grad_kernel(
+        __global__ void consistency_grad_tile_kernel(
             const float* __restrict__ rendered_normal,
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
@@ -415,45 +395,117 @@ namespace lfs::training::kernels {
             float* __restrict__ grad_depth_accum,
             float* __restrict__ grad_alpha,
             const float* __restrict__ finals,
-            double* __restrict__ block_partials,
             const Intrinsics k,
             const int width,
-            const int height,
-            const int num_blocks) {
+            const int height) {
 
             const float inv_norm = finals[slots::kInvNorm];
-            const size_t num_pixels = static_cast<size_t>(width) * height;
-
-            double sums[kLossStatCount] = {};
-            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-                 idx < num_pixels;
-                 idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const int x = static_cast<int>(idx % width);
-                const int y = static_cast<int>(idx / width);
-                const ConsistencySample s = load_sample<Weighted>(
-                    rendered_normal, depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
-                if (!s.active || inv_norm == 0.0f) {
-                    continue;
-                }
-                const float aw = effective_alpha<Weighted>(s.alpha, pixel_weight, idx);
-                if (aw == 0.0f) {
-                    continue;
-                }
-
-                sums[0] += static_cast<double>(aw) * (1.0 - s.cos);
-
-                const float g_w = inv_norm * aw;
-
-                // d(1 - cos)/dn_render = -(n_d - cos * n_hat) / |n_render|
-                const float nr_scale = -g_w / s.nr_norm;
-                grad_normal[idx] += nr_scale * (s.nd.x - s.cos * s.nr_hat.x);
-                grad_normal[num_pixels + idx] += nr_scale * (s.nd.y - s.cos * s.nr_hat.y);
-                grad_normal[2 * num_pixels + idx] += nr_scale * (s.nd.z - s.cos * s.nr_hat.z);
-
-                accumulate_depth_normal_backward(
-                    s, s.nr_hat, s.cos, g_w, k, x, y, width, grad_depth_accum, grad_alpha);
+            if (inv_norm == 0.0f) {
+                return;
             }
-            reduce_and_store(sums, block_partials, num_blocks);
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            __shared__ float3 s_gtx[18][18];
+            __shared__ float3 s_gty[18][18];
+
+            const int tx = static_cast<int>(threadIdx.x);
+            const int ty = static_cast<int>(threadIdx.y);
+            const int bx = static_cast<int>(blockIdx.x) * 16;
+            const int by = static_cast<int>(blockIdx.y) * 16;
+
+            const auto eval_cell = [&](const int cx_raw, const int cy, const bool write_render_grad,
+                                       float3& out_gtx, float3& out_gty) {
+                out_gtx = make_float3(0.0f, 0.0f, 0.0f);
+                out_gty = make_float3(0.0f, 0.0f, 0.0f);
+                if (cy <= 0 || cy >= height - 1)
+                    return;
+                int cx = cx_raw;
+                if (k.wrap) {
+                    if (cx < 0 || cx >= width)
+                        cx = ((cx % width) + width) % width;
+                } else if (cx <= 0 || cx >= width - 1) {
+                    return;
+                }
+                const ConsistencySample s = load_sample<Weighted>(
+                    rendered_normal, depth_accum, alpha_map, pixel_weight, k, cx, cy, width, height, num_pixels);
+                if (!s.active)
+                    return;
+                const size_t idx = static_cast<size_t>(cy) * width + cx;
+                const float aw = effective_alpha<Weighted>(s.alpha, pixel_weight, idx);
+                if (aw == 0.0f)
+                    return;
+                const float g_w = inv_norm * aw;
+                if (write_render_grad) {
+                    const float nr_scale = -g_w / s.nr_norm;
+                    grad_normal[idx] += nr_scale * (s.nd.x - s.cos * s.nr_hat.x);
+                    grad_normal[num_pixels + idx] += nr_scale * (s.nd.y - s.cos * s.nr_hat.y);
+                    grad_normal[2 * num_pixels + idx] += nr_scale * (s.nd.z - s.cos * s.nr_hat.z);
+                }
+                depth_normal_tangent_grads(s, s.nr_hat, s.cos, g_w, out_gtx, out_gty);
+            };
+
+            const int px = bx + tx;
+            const int py = by + ty;
+            const bool inside = (px < width && py < height);
+            if (inside || (k.wrap && px == width && py < height)) {
+                eval_cell(px, py, inside, s_gtx[ty + 1][tx + 1], s_gty[ty + 1][tx + 1]);
+            } else {
+                s_gtx[ty + 1][tx + 1] = make_float3(0.0f, 0.0f, 0.0f);
+                s_gty[ty + 1][tx + 1] = make_float3(0.0f, 0.0f, 0.0f);
+            }
+
+            const int tid = ty * 16 + tx;
+            if (tid < 64) {
+                int sx = 0, sy = 0, cx = 0, cy = 0;
+                if (tid < 16) {
+                    sx = tid + 1;
+                    sy = 0;
+                    cx = bx + tid;
+                    cy = by - 1;
+                } else if (tid < 32) {
+                    const int i = tid - 16;
+                    sx = i + 1;
+                    sy = 17;
+                    cx = bx + i;
+                    cy = by + 16;
+                } else if (tid < 48) {
+                    const int i = tid - 32;
+                    sx = 0;
+                    sy = i + 1;
+                    cx = bx - 1;
+                    cy = by + i;
+                } else {
+                    const int i = tid - 48;
+                    sx = 17;
+                    sy = i + 1;
+                    cx = bx + 16;
+                    cy = by + i;
+                }
+                eval_cell(cx, cy, false, s_gtx[sy][sx], s_gty[sy][sx]);
+            }
+            __syncthreads();
+
+            if (!inside)
+                return;
+            const int sx = tx + 1;
+            const int sy = ty + 1;
+            const float3 g_vec = make_float3(
+                s_gtx[sy][sx - 1].x - s_gtx[sy][sx + 1].x + s_gty[sy - 1][sx].x - s_gty[sy + 1][sx].x,
+                s_gtx[sy][sx - 1].y - s_gtx[sy][sx + 1].y + s_gty[sy - 1][sx].y - s_gty[sy + 1][sx].y,
+                s_gtx[sy][sx - 1].z - s_gtx[sy][sx + 1].z + s_gty[sy - 1][sx].z - s_gty[sy + 1][sx].z);
+            if (g_vec.x == 0.0f && g_vec.y == 0.0f && g_vec.z == 0.0f)
+                return;
+
+            const size_t idx = static_cast<size_t>(py) * width + px;
+            float e_c, a_c;
+            if (!expected_depth_at(depth_accum, alpha_map, idx, e_c, a_c))
+                return;
+            const float3 ray_c = pixel_ray(k, px, py);
+            const float g_e = g_vec.x * ray_c.x + g_vec.y * ray_c.y + g_vec.z * ray_c.z;
+            const float inv_a = 1.0f / a_c;
+            grad_depth_accum[idx] += g_e * inv_a;
+            if (grad_alpha != nullptr) {
+                grad_alpha[idx] += -g_e * e_c * inv_a;
+            }
         }
 
         __device__ __forceinline__ bool prior_normal_at(
@@ -528,6 +580,7 @@ namespace lfs::training::kernels {
         __global__ void prior_depth_finalize_stats_kernel(
             const double* __restrict__ block_partials,
             float* __restrict__ finals,
+            float* __restrict__ loss_out,
             const int num_blocks,
             const float weight) {
 
@@ -544,16 +597,20 @@ namespace lfs::training::kernels {
             const bool valid = count >= kNormalConsistencyMinValidCount &&
                                n_eff >= kNormalConsistencyMinValidWeight &&
                                sum_alpha > 0.0;
+            const float inv_norm = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
 
             finals[slots::kValid] = valid ? 1.0f : 0.0f;
             finals[slots::kSumAlpha] = static_cast<float>(sum_alpha);
             finals[slots::kCount] = static_cast<float>(count);
             finals[slots::kMeanCos] = sum_alpha > 0.0 ? static_cast<float>(sums[2] / sum_alpha) : 0.0f;
-            finals[slots::kInvNorm] = valid ? static_cast<float>(weight / fmax(n_eff, 1.0)) : 0.0f;
+            finals[slots::kInvNorm] = inv_norm;
+            if (loss_out != nullptr) {
+                loss_out[0] = valid ? inv_norm * static_cast<float>(sum_alpha - sums[2]) : 0.0f;
+            }
         }
 
         template <bool Weighted, bool HasConfidence>
-        __global__ void prior_depth_grad_kernel(
+        __global__ void prior_depth_grad_tile_kernel(
             const float* __restrict__ prior_normal,
             const float* __restrict__ depth_accum,
             const float* __restrict__ alpha_map,
@@ -562,66 +619,120 @@ namespace lfs::training::kernels {
             float* __restrict__ grad_depth_accum,
             float* __restrict__ grad_alpha,
             const float* __restrict__ finals,
-            double* __restrict__ block_partials,
             const Intrinsics k,
             const int width,
-            const int height,
-            const int num_blocks) {
+            const int height) {
 
             const float inv_norm = finals[slots::kInvNorm];
+            if (inv_norm == 0.0f) {
+                return;
+            }
             const size_t num_pixels = static_cast<size_t>(width) * height;
+            __shared__ float3 s_gtx[18][18];
+            __shared__ float3 s_gty[18][18];
 
-            double sums[kLossStatCount] = {};
-            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-                 idx < num_pixels;
-                 idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
-                const int x = static_cast<int>(idx % width);
-                const int y = static_cast<int>(idx / width);
+            const int tx = static_cast<int>(threadIdx.x);
+            const int ty = static_cast<int>(threadIdx.y);
+            const int bx = static_cast<int>(blockIdx.x) * 16;
+            const int by = static_cast<int>(blockIdx.y) * 16;
+
+            const auto eval_cell = [&](const int cx_raw, const int cy,
+                                       float3& out_gtx, float3& out_gty) {
+                out_gtx = make_float3(0.0f, 0.0f, 0.0f);
+                out_gty = make_float3(0.0f, 0.0f, 0.0f);
+                if (cy <= 0 || cy >= height - 1)
+                    return;
+                int cx = cx_raw;
+                if (k.wrap) {
+                    if (cx < 0 || cx >= width)
+                        cx = ((cx % width) + width) % width;
+                } else if (cx <= 0 || cx >= width - 1) {
+                    return;
+                }
                 const DepthNormalSample s = load_depth_normal_sample<Weighted>(
-                    depth_accum, alpha_map, pixel_weight, k, x, y, width, height, num_pixels);
+                    depth_accum, alpha_map, pixel_weight, k, cx, cy, width, height, num_pixels);
                 float3 prior_hat;
-                const bool active = s.active && prior_normal_at(prior_normal, idx, num_pixels, prior_hat);
-                float cos = 0.0f;
-                if (active) {
-                    cos = s.nd.x * prior_hat.x + s.nd.y * prior_hat.y + s.nd.z * prior_hat.z;
-                }
-                if (!active || inv_norm == 0.0f) {
-                    continue;
-                }
+                const size_t idx = static_cast<size_t>(cy) * width + cx;
+                if (!s.active || !prior_normal_at(prior_normal, idx, num_pixels, prior_hat))
+                    return;
                 const float aw = effective_alpha<Weighted>(s.alpha, pixel_weight, idx);
-                if (aw == 0.0f) {
-                    continue;
-                }
+                if (aw == 0.0f)
+                    return;
                 float conf = 1.0f;
                 if constexpr (HasConfidence) {
                     const float c = confidence[idx];
-                    if (!isfinite(c) || c <= 0.0f) {
-                        continue;
-                    }
+                    if (!isfinite(c) || c <= 0.0f)
+                        return;
                     conf = c;
                 }
-                const float wa = aw * conf;
+                const float cos = s.nd.x * prior_hat.x + s.nd.y * prior_hat.y + s.nd.z * prior_hat.z;
+                const float g_w = inv_norm * (aw * conf);
+                depth_normal_tangent_grads(s, prior_hat, cos, g_w, out_gtx, out_gty);
+            };
 
-                sums[0] += static_cast<double>(wa) * (1.0 - cos);
-                const float g_w = inv_norm * wa;
-                accumulate_depth_normal_backward(
-                    s, prior_hat, cos, g_w, k, x, y, width, grad_depth_accum, grad_alpha);
+            const int px = bx + tx;
+            const int py = by + ty;
+            const bool inside = (px < width && py < height);
+            if (inside || (k.wrap && px == width && py < height)) {
+                eval_cell(px, py, s_gtx[ty + 1][tx + 1], s_gty[ty + 1][tx + 1]);
+            } else {
+                s_gtx[ty + 1][tx + 1] = make_float3(0.0f, 0.0f, 0.0f);
+                s_gty[ty + 1][tx + 1] = make_float3(0.0f, 0.0f, 0.0f);
             }
-            reduce_and_store(sums, block_partials, num_blocks);
-        }
 
-        __global__ void consistency_finalize_loss_kernel(
-            const double* __restrict__ block_partials,
-            const float* __restrict__ finals,
-            float* __restrict__ loss_out,
-            const int num_blocks) {
+            const int tid = ty * 16 + tx;
+            if (tid < 64) {
+                int sx = 0, sy = 0, cx = 0, cy = 0;
+                if (tid < 16) {
+                    sx = tid + 1;
+                    sy = 0;
+                    cx = bx + tid;
+                    cy = by - 1;
+                } else if (tid < 32) {
+                    const int i = tid - 16;
+                    sx = i + 1;
+                    sy = 17;
+                    cx = bx + i;
+                    cy = by + 16;
+                } else if (tid < 48) {
+                    const int i = tid - 32;
+                    sx = 0;
+                    sy = i + 1;
+                    cx = bx - 1;
+                    cy = by + i;
+                } else {
+                    const int i = tid - 48;
+                    sx = 17;
+                    sy = i + 1;
+                    cx = bx + 16;
+                    cy = by + i;
+                }
+                eval_cell(cx, cy, s_gtx[sy][sx], s_gty[sy][sx]);
+            }
+            __syncthreads();
 
-            double sums[kLossStatCount] = {};
-            reduce_block_partials(block_partials, sums, num_blocks);
-            if (threadIdx.x != 0) {
+            if (!inside)
                 return;
+            const int sx = tx + 1;
+            const int sy = ty + 1;
+            const float3 g_vec = make_float3(
+                s_gtx[sy][sx - 1].x - s_gtx[sy][sx + 1].x + s_gty[sy - 1][sx].x - s_gty[sy + 1][sx].x,
+                s_gtx[sy][sx - 1].y - s_gtx[sy][sx + 1].y + s_gty[sy - 1][sx].y - s_gty[sy + 1][sx].y,
+                s_gtx[sy][sx - 1].z - s_gtx[sy][sx + 1].z + s_gty[sy - 1][sx].z - s_gty[sy + 1][sx].z);
+            if (g_vec.x == 0.0f && g_vec.y == 0.0f && g_vec.z == 0.0f)
+                return;
+
+            const size_t idx = static_cast<size_t>(py) * width + px;
+            float e_c, a_c;
+            if (!expected_depth_at(depth_accum, alpha_map, idx, e_c, a_c))
+                return;
+            const float3 ray_c = pixel_ray(k, px, py);
+            const float g_e = g_vec.x * ray_c.x + g_vec.y * ray_c.y + g_vec.z * ray_c.z;
+            const float inv_a = 1.0f / a_c;
+            grad_depth_accum[idx] += g_e * inv_a;
+            if (grad_alpha != nullptr) {
+                grad_alpha[idx] += -g_e * e_c * inv_a;
             }
-            loss_out[0] = finals[slots::kInvNorm] * static_cast<float>(sums[0]);
         }
     } // namespace
 
@@ -672,10 +783,13 @@ namespace lfs::training::kernels {
             consistency_finalize_stats_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
                 finals,
+                loss_out,
                 num_blocks,
                 weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_consistency.finalize_stats");
-            consistency_grad_kernel<Weighted><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            const dim3 tile_block(16, 16);
+            const dim3 tile_grid((width + 15) / 16, (height + 15) / 16);
+            consistency_grad_tile_kernel<Weighted><<<tile_grid, tile_block, 0, stream>>>(
                 rendered_normal,
                 rendered_depth_accum,
                 rendered_alpha,
@@ -684,18 +798,10 @@ namespace lfs::training::kernels {
                 grad_depth_accum,
                 grad_alpha,
                 finals,
-                block_partials,
                 k,
                 width,
-                height,
-                num_blocks);
+                height);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_consistency.grad");
-            consistency_finalize_loss_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
-                block_partials,
-                finals,
-                loss_out,
-                num_blocks);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_consistency.finalize_loss");
         }
 
         template <bool Weighted, bool HasConfidence>
@@ -739,10 +845,13 @@ namespace lfs::training::kernels {
             prior_depth_finalize_stats_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
                 block_partials,
                 finals,
+                loss_out,
                 num_blocks,
                 weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_prior_depth.finalize_stats");
-            prior_depth_grad_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+            const dim3 tile_block(16, 16);
+            const dim3 tile_grid((width + 15) / 16, (height + 15) / 16);
+            prior_depth_grad_tile_kernel<Weighted, HasConfidence><<<tile_grid, tile_block, 0, stream>>>(
                 prior_normal,
                 rendered_depth_accum,
                 rendered_alpha,
@@ -751,18 +860,10 @@ namespace lfs::training::kernels {
                 grad_depth_accum,
                 grad_alpha,
                 finals,
-                block_partials,
                 k,
                 width,
-                height,
-                num_blocks);
+                height);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_prior_depth.grad");
-            consistency_finalize_loss_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
-                block_partials,
-                finals,
-                loss_out,
-                num_blocks);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.normal_prior_depth.finalize_loss");
         }
     } // namespace
 

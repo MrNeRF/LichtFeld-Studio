@@ -59,13 +59,15 @@ namespace gsplat_lfs {
     // Result bits of contribute_pixel.
     constexpr uint32_t kPixelHit = 1u;       // the gaussian contributes to the pixel
     constexpr uint32_t kPixelGrad = 2u;      // ... and the pixel has a loss gradient
-    constexpr uint32_t kPixelUnclamped = 4u; // ... and alpha is not clamped, so geometry gets one
+    constexpr uint32_t kPixelUnclamped = 4u; // ... and geometry gets a gradient (unclamped alpha or surface depth)
+    constexpr uint32_t kPixelMt = 8u;        // ... and Mt / scale / quat get a gradient
 
     // Per-slot CTA accumulation flags in s_flags[128].
     constexpr uint32_t kFlagGrad = 1u;
     constexpr uint32_t kFlagUnclamped = 2u;
     constexpr uint32_t kFlagDens = 4u;
     constexpr uint32_t kFlagEdge = 8u;
+    constexpr uint32_t kFlagMt = 16u;
 
     template <bool kPerfectPinhole, bool kEdgeScoring>
     __device__ __forceinline__ void init_pixel_bwd(
@@ -304,6 +306,34 @@ namespace gsplat_lfs {
         const float s1 = keep0 + __shfl_xor_sync(0xffffffffu, send0, 1);
 
         return s1 + __shfl_xor_sync(0xffffffffu, s1, 16);
+    }
+
+    // Transposed warp reduce-scatter for 8 fields in 9 SHFLs.
+    // On return, lane l holds sum_{j=0..31} a_j[l & 7].
+    __device__ __forceinline__ float warp_reduce_scatter_8(const float (&a)[8], const uint32_t lane) {
+        float s4[4];
+        const bool b2 = (lane & 4u) != 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float keep = b2 ? a[i + 4] : a[i];
+            const float send = b2 ? a[i] : a[i + 4];
+            s4[i] = keep + __shfl_xor_sync(0xffffffffu, send, 4);
+        }
+
+        float s2[2];
+        const bool b1 = (lane & 2u) != 0u;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float keep = b1 ? s4[i + 2] : s4[i];
+            const float send = b1 ? s4[i] : s4[i + 2];
+            s2[i] = keep + __shfl_xor_sync(0xffffffffu, send, 2);
+        }
+
+        const bool b0 = (lane & 1u) != 0u;
+        float s = (b0 ? s2[1] : s2[0]) + __shfl_xor_sync(0xffffffffu, b0 ? s2[0] : s2[1], 1);
+        s += __shfl_xor_sync(0xffffffffu, s, 8);
+        s += __shfl_xor_sync(0xffffffffu, s, 16);
+        return s;
     }
 
     // Transposed warp reduce-scatter for up to 4 fields in 6 SHFLs.
@@ -870,6 +900,818 @@ namespace gsplat_lfs {
                     if constexpr (kEdgeScoring) {
                         if (flags & kFlagEdge) {
                             const uint32_t edge_slot = do_dens ? 18u : 16u;
+                            const float es = acc[edge_slot];
+                            acc[edge_slot] = 0.0f;
+                            if (es != 0.0f) {
+                                gpuAtomicAdd(edge_score_out + g, es);
+                            }
+                        }
+                    }
+
+                    s_flags[tr] = 0u;
+                }
+            }
+        }
+    }
+
+    ////////////////////////////////////////////////////////////////
+    // Backward Dual-Pixel Geometry Kernel (CDIM == 4 or 8, 16x16 CTA)
+    ////////////////////////////////////////////////////////////////
+
+    template <uint32_t CDIM>
+    struct PixelBwdGeom {
+        int32_t bin_final;
+        bool has_loss_grad;
+        vec3 ray_d;
+        float sigma_px;
+        float T;
+        float buffer[CDIM];
+        float v_render_c[CDIM];
+        float tail_alpha_grad;
+        float pixel_error;
+        float edge_weight;
+    };
+
+    template <uint32_t CDIM>
+    struct SplatGradGeom {
+        float v_rgb[CDIM] = {0.f};
+        vec3 v_gro = vec3(0.f);
+        mat3 v_Mt = mat3(0.f);
+        float v_opacity = 0.f;
+        vec3 v_mean_extra = vec3(0.f);
+        float dens_w = 0.f;
+        float dens_e = 0.f;
+        float edge_score = 0.f;
+    };
+
+    template <uint32_t CDIM, bool kPerfectPinhole, bool kEdgeScoring>
+    __device__ __forceinline__ void init_pixel_bwd_geom(
+        PixelBwdGeom<CDIM>& pix,
+        const uint32_t i,
+        const uint32_t j,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const GlobalShutterPose& pose,
+        const float* viewmat0,
+        const CameraModelType camera_model_type,
+        const float4* ray_d_band,
+        const uint32_t band_y0,
+        const float2* camera_rays_oct,
+        const float* render_alphas,
+        const int32_t* last_ids,
+        const float* v_render_colors,
+        const float* v_render_alphas,
+        const float* backgrounds,
+        const float* bg_images,
+        const bool do_dens,
+        const bool have_dens_weight,
+        const float* densification_error_map,
+        const float* edge_weight_map) {
+        pix = PixelBwdGeom<CDIM>{};
+        pix.bin_final = -1;
+        pix.sigma_px = 1.0f;
+        if (i >= image_height || j >= image_width)
+            return;
+        const int64_t num_pix = static_cast<int64_t>(image_width) * image_height;
+        const int64_t pix_id = static_cast<int64_t>(i) * image_width + j;
+        bool has_grad = false;
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            pix.v_render_c[k] = v_render_colors[static_cast<int64_t>(k) * num_pix + pix_id];
+            has_grad = has_grad || (pix.v_render_c[k] != 0.f);
+        }
+        const float v_render_a = v_render_alphas != nullptr ? v_render_alphas[pix_id] : 0.f;
+        pix.has_loss_grad = has_grad || (v_render_a != 0.f);
+        if (do_dens)
+            pix.pixel_error = densification_error_map[pix_id];
+        if constexpr (kEdgeScoring)
+            pix.edge_weight = edge_weight_map[pix_id];
+        const bool need_dens = do_dens && (have_dens_weight || pix.pixel_error != 0.f);
+        const bool need_edge = kEdgeScoring && pix.edge_weight > 0.f;
+        if (!pix.has_loss_grad && !need_dens && !need_edge)
+            return;
+
+        if constexpr (kPerfectPinhole) {
+            const CameraRay camera_ray =
+                perfect_pinhole_camera_ray(pose, static_cast<float>(j) + 0.5f, static_cast<float>(i) + 0.5f);
+            if (!camera_ray.valid_flag)
+                return;
+            pix.ray_d = pose.to_world(camera_ray.ray_dir);
+        } else if (camera_rays_oct != nullptr) {
+            const CameraRay camera_ray = decode_camera_ray_oct(camera_rays_oct[pix_id]);
+            if (!camera_ray.valid_flag)
+                return;
+            pix.ray_d = pose.to_world(camera_ray.ray_dir);
+        } else {
+            const float4 d = ray_d_band[static_cast<size_t>(i - band_y0) * image_width + j];
+            if (d.w == 0.f)
+                return;
+            pix.ray_d = vec3(d.x, d.y, d.z);
+        }
+
+        if (camera_model_type == CameraModelType::PINHOLE) {
+            pix.sigma_px = viewmat0[8] * pix.ray_d.x + viewmat0[9] * pix.ray_d.y + viewmat0[10] * pix.ray_d.z;
+        }
+
+        float bg_accum = 0.f;
+        if (bg_images != nullptr || backgrounds != nullptr) {
+#pragma unroll
+            for (uint32_t k = 0; k < 3u; ++k) {
+                const float bg_val = bg_images != nullptr
+                                         ? bg_images[static_cast<int64_t>(k) * num_pix + pix_id]
+                                         : backgrounds[k];
+                bg_accum += bg_val * pix.v_render_c[k];
+            }
+        }
+        const float T_final = 1.0f - render_alphas[pix_id];
+        pix.T = T_final;
+        pix.tail_alpha_grad = T_final * (v_render_a - bg_accum);
+        pix.bin_final = last_ids[pix_id];
+    }
+
+    template <uint32_t CDIM, bool kSharedOrigin, bool kEdgeScoring>
+    __device__ __forceinline__ uint32_t contribute_pixel_geom(
+        PixelBwdGeom<CDIM>& pix,
+        const int32_t isect_idx,
+        const float opac,
+        const float max_gray_dist,
+        const mat3& Mt,
+        const vec3& gro,
+        const vec3& o_minus_mu,
+        const float* __restrict__ rgbs,
+        const bool surface_depth,
+        const bool value_only_geometry_grad,
+        const bool do_dens,
+        SplatGradGeom<CDIM>& grad) {
+        constexpr uint32_t kDepthCh = 3u;
+        if (isect_idx > pix.bin_final) {
+            return 0u;
+        }
+        const vec3 grd = Mt * pix.ray_d;
+        bool use_fast = (max_gray_dist >= 0.0f);
+        if constexpr (!kSharedOrigin) {
+            if (use_fast) {
+                const float gro_max = fmaxf(fabsf(gro.x), fmaxf(fabsf(gro.y), fabsf(gro.z)));
+                use_fast = (gro_max >= 1e-7f && gro_max <= 1e7f);
+            }
+        }
+        vec3 grd_n(0.f);
+        vec3 gcrod(0.f);
+        vec3 c_unnorm(0.f);
+        float inv_len = 0.f;
+        float grayDist;
+        if (use_fast) {
+            if (!(glm::dot(grd, gro) < 0.0f)) {
+                return 0u;
+            }
+            const float grd_sq = glm::dot(grd, grd);
+            c_unnorm = glm::cross(grd, gro);
+            const float c_sq = glm::dot(c_unnorm, c_unnorm);
+            if (!(c_sq <= max_gray_dist * grd_sq)) {
+                return 0u;
+            }
+            inv_len = rsqrtf(grd_sq);
+            grayDist = c_sq * (inv_len * inv_len);
+        } else {
+            grd_n = safe_normalize(grd);
+            if (!(glm::dot(grd_n, gro) < 0.0f)) {
+                return 0u;
+            }
+            gcrod = glm::cross(grd_n, gro);
+            grayDist = glm::dot(gcrod, gcrod);
+        }
+        if (!(grayDist >= 0.0f) || !isfinite(grayDist)) {
+            return 0u;
+        }
+        const float vis = __expf(-0.5f * grayDist);
+        const float raw_alpha = opac * vis;
+        if (!(raw_alpha >= ALPHA_THRESHOLD) || !isfinite(raw_alpha)) {
+            return 0u;
+        }
+        const float alpha = fminf(0.999f, raw_alpha);
+
+        const float ra = 1.0f / (1.0f - alpha);
+        pix.T *= ra;
+        const float fac = alpha * pix.T;
+        if constexpr (kEdgeScoring) {
+            const float edge_contribution = fac * pix.edge_weight;
+            if (pix.edge_weight > 0.0f && isfinite(edge_contribution)) {
+                grad.edge_score += edge_contribution;
+            }
+        }
+        if (do_dens) {
+            grad.dens_w += fac;
+            grad.dens_e += fac * pix.pixel_error;
+        }
+        if (!pix.has_loss_grad) {
+            return kPixelHit;
+        }
+
+        bool use_surface_val = false;
+        bool use_surface_grad = false;
+        float clamp_tc_scale = 0.0f;
+        float clamp_inv_rd_sq = 0.0f;
+        float grd_s = 1.0f;
+        float grd_inv_ms = 0.0f;
+        float b_sq_u = 0.0f;
+        vec3 grd_u(0.f);
+        vec3 gro_u(0.f);
+        float t_star = 0.0f;
+        float depth_val = rgbs[kDepthCh];
+        if (surface_depth) {
+            const float grd_m = fmaxf(fabsf(grd.x), fmaxf(fabsf(grd.y), fabsf(grd.z)));
+            if (grd_m > 1e-10f && isfinite(grd_m)) {
+                grd_s = safe_rescale_factor(grd_m);
+                grd_inv_ms = 1.0f / (grd_m * grd_s);
+                grd_u = (grd * grd_s) * grd_inv_ms;
+                gro_u = (gro * grd_s) * grd_inv_ms;
+                b_sq_u = glm::dot(grd_u, grd_u);
+                const float raw_t = -glm::dot(grd_u, gro_u) / b_sq_u;
+                const float rd_sq = glm::dot(pix.ray_d, pix.ray_d);
+                const float t_c =
+                    (rd_sq > 1e-20f) ? (-glm::dot(o_minus_mu, pix.ray_d) / rd_sq) : 0.0f;
+                if (isfinite(raw_t) && t_c > 1e-4f) {
+                    const float t_lo = 0.67f * t_c;
+                    const float t_hi = 2.0f * t_c;
+                    use_surface_val = true;
+                    if (raw_t > t_lo && raw_t < t_hi) {
+                        t_star = raw_t;
+                        use_surface_grad = true;
+                    } else if (raw_t <= t_lo) {
+                        t_star = t_lo;
+                        clamp_tc_scale = 0.67f;
+                        clamp_inv_rd_sq = 1.0f / rd_sq;
+                    } else {
+                        t_star = t_hi;
+                        clamp_tc_scale = 2.0f;
+                        clamp_inv_rd_sq = 1.0f / rd_sq;
+                    }
+                    depth_val = pix.sigma_px * t_star;
+                }
+            }
+        }
+
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            if (k == kDepthCh && use_surface_val)
+                continue;
+            grad.v_rgb[k] += fac * pix.v_render_c[k];
+        }
+
+        float v_alpha = pix.tail_alpha_grad * ra;
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            if (value_only_geometry_grad && k >= 3u)
+                continue;
+            const float ck = (k == kDepthCh) ? depth_val : rgbs[k];
+            v_alpha += (ck * pix.T - pix.buffer[k] * ra) * pix.v_render_c[k];
+        }
+
+        uint32_t result = kPixelHit | kPixelGrad;
+        const bool vis_unclamped = (raw_alpha <= 0.999f);
+        const float s_surf = use_surface_grad ? (fac * pix.v_render_c[kDepthCh] * pix.sigma_px) : 0.f;
+        if (vis_unclamped || s_surf != 0.f) {
+            result |= kPixelUnclamped | kPixelMt;
+            vec3 v_gro(0.f);
+            vec3 v_grd(0.f);
+            if (vis_unclamped) {
+                if (use_fast) {
+                    grd_n = grd * inv_len;
+                    gcrod = c_unnorm * inv_len;
+                }
+                const float v_vis = opac * v_alpha;
+                const float v_gradDist = -0.5f * vis * v_vis;
+                const vec3 v_gcrod = 2.0f * v_gradDist * gcrod;
+                const vec3 v_grd_n = -glm::cross(v_gcrod, gro);
+                v_gro = glm::cross(v_gcrod, grd_n);
+                v_grd = use_fast ? safe_normalize_bw_fast(grd_n, inv_len, v_grd_n)
+                                 : safe_normalize_bw(grd, v_grd_n);
+                grad.v_opacity += vis * v_alpha;
+            }
+            if (s_surf != 0.f) {
+                const float inv_b_u = ((-s_surf / b_sq_u) * grd_s) * grd_inv_ms;
+                v_gro += inv_b_u * grd_u;
+                v_grd += inv_b_u * (gro_u + (2.0f * t_star) * grd_u);
+            }
+            const bool gro_finite = all_finite(v_gro);
+            if (gro_finite) {
+                grad.v_gro += v_gro;
+            }
+            if (all_finite(v_grd) && (kSharedOrigin || gro_finite)) {
+                mat3 v_Mt = glm::outerProduct(v_grd, pix.ray_d);
+                if constexpr (!kSharedOrigin) {
+                    v_Mt += glm::outerProduct(v_gro, o_minus_mu);
+                }
+                if (all_finite(v_Mt[0]) && all_finite(v_Mt[1]) && all_finite(v_Mt[2])) {
+                    grad.v_Mt += v_Mt;
+                }
+            }
+        }
+        if (clamp_tc_scale > 0.0f) {
+            result |= kPixelUnclamped;
+            const float s_clamp =
+                clamp_tc_scale * fac * pix.v_render_c[kDepthCh] * pix.sigma_px * clamp_inv_rd_sq;
+            grad.v_mean_extra += s_clamp * pix.ray_d;
+        }
+
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            const float ck = (k == kDepthCh) ? depth_val : rgbs[k];
+            pix.buffer[k] += ck * fac;
+        }
+        return result;
+    }
+
+    template <uint32_t CDIM, typename scalar_t, bool kSharedOrigin, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched, bool kMipFilter>
+    __global__ void __launch_bounds__(kBwdDualThreads, CDIM == 4u ? 4 : 3)
+        rasterize_to_pixels_from_world_3dgs_bwd_dual_geom_kernel(
+            const uint32_t C,
+            const uint32_t N,
+            const uint32_t n_isects,
+            const vec3* __restrict__ means,
+            const vec4* __restrict__ quats,
+            const vec3* __restrict__ scales,
+            const scalar_t* __restrict__ colors,
+            const scalar_t* __restrict__ opacities,
+            const scalar_t* __restrict__ backgrounds,
+            const scalar_t* __restrict__ bg_images,
+            const bool* __restrict__ masks,
+            const scalar_t* __restrict__ compensations,
+            const scalar_t* __restrict__ dilations,
+            const uint32_t image_width,
+            const uint32_t image_height,
+            const uint32_t tile_size,
+            const uint32_t tile_width,
+            const uint32_t tile_height,
+            const scalar_t* __restrict__ viewmats0,
+            const scalar_t* __restrict__ Ks,
+            const CameraModelType camera_model_type,
+            const uint32_t block_y_offset,
+            const float4* __restrict__ ray_d_band,
+            const float4* __restrict__ ray_o_band,
+            const float2* __restrict__ camera_rays_oct,
+            const int32_t* __restrict__ tile_offsets,
+            const int32_t* __restrict__ flatten_ids,
+            const float* __restrict__ means2d,
+            const int32_t* __restrict__ radii,
+            const scalar_t* __restrict__ render_alphas,
+            const int32_t* __restrict__ last_ids,
+            const scalar_t* __restrict__ v_render_colors,
+            const scalar_t* __restrict__ v_render_alphas,
+            vec3* __restrict__ v_means,
+            vec4* __restrict__ v_quats,
+            vec3* __restrict__ v_scales,
+            scalar_t* __restrict__ v_colors,
+            scalar_t* __restrict__ v_opacities,
+            float* __restrict__ densification_weight,
+            float* __restrict__ densification_error,
+            const scalar_t* __restrict__ densification_error_map,
+            const float* __restrict__ edge_weight_map,
+            float* __restrict__ edge_score_out,
+            const TileRange tiles,
+            const bool surface_depth,
+            const bool value_only_geometry_grad) {
+        static_assert(CDIM == 4u || CDIM == 8u);
+        static_assert(!kPerfectPinhole || kSharedOrigin);
+
+        auto block = cg::this_thread_block();
+        const uint32_t cid = block.group_index().x;
+        const uint32_t band_y0 = block_y_offset * 16u;
+        const uint32_t block_y0 = band_y0 + block.group_index().y * 16u;
+        const uint32_t block_x0 = block.group_index().z * 16u;
+        const uint32_t tile_id =
+            (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
+        if constexpr (kBatched) {
+            if (tile_id < tiles.begin || tile_id >= tiles.end)
+                return;
+        }
+
+        const uint32_t tr = block.thread_rank();
+        const uint32_t warp_id = tr >> 5;
+        const uint32_t lane = tr & 31u;
+        const uint32_t qx = warp_id & 1u;
+        const uint32_t qy = warp_id >> 1;
+        const uint32_t lx = lane & 3u;
+        const uint32_t ly = lane >> 2;
+        const uint32_t i = block_y0 + qy * 8u + ly;
+        const uint32_t j0 = block_x0 + qx * 8u + lx * 2u;
+        const uint32_t j1 = j0 + 1u;
+
+        const size_t num_pix = static_cast<size_t>(image_height) * image_width;
+        const size_t cam_tiles = static_cast<size_t>(tile_height) * tile_width;
+        tile_offsets += static_cast<size_t>(cid) * cam_tiles;
+        render_alphas += static_cast<size_t>(cid) * num_pix;
+        last_ids += static_cast<size_t>(cid) * num_pix;
+        v_render_colors += static_cast<size_t>(cid) * num_pix * CDIM;
+        if (v_render_alphas != nullptr) {
+            v_render_alphas += static_cast<size_t>(cid) * num_pix;
+        }
+        if (backgrounds != nullptr) {
+            backgrounds += static_cast<size_t>(cid) * CDIM;
+        }
+        if (bg_images != nullptr) {
+            bg_images += static_cast<size_t>(cid) * 3u * num_pix;
+        }
+        if (masks != nullptr) {
+            masks += static_cast<size_t>(cid) * cam_tiles;
+        }
+        if constexpr (kEdgeScoring) {
+            edge_weight_map += static_cast<size_t>(cid) * num_pix;
+            edge_score_out += static_cast<size_t>(cid) * N;
+        }
+        if (masks != nullptr && !masks[tile_id]) {
+            return;
+        }
+        const int32_t range_start = tile_offsets[tile_id];
+        const int32_t range_end = tile_offsets[tile_id + 1];
+        if (range_end <= range_start) {
+            return;
+        }
+
+        const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
+
+        __shared__ GlobalShutterPose s_pose;
+        __shared__ int32_t s_warp_max[kMaxBlockWarps];
+        __shared__ uint32_t s_warp_bits[4][4];
+        if constexpr (kSharedOrigin) {
+            if (tr == 0u)
+                init_global_shutter_pose(s_pose, viewmats0 + cid * 16u, Ks + cid * 9u);
+            if (kPerfectPinhole || camera_rays_oct != nullptr)
+                block.sync();
+        }
+
+        PixelBwdGeom<CDIM> pix0, pix1;
+        init_pixel_bwd_geom<CDIM, kPerfectPinhole, kEdgeScoring>(
+            pix0, i, j0, image_width, image_height, s_pose, viewmats0 + cid * 16u, camera_model_type,
+            ray_d_band, band_y0, kSharedOrigin ? camera_rays_oct : nullptr,
+            render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
+            do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
+        init_pixel_bwd_geom<CDIM, kPerfectPinhole, kEdgeScoring>(
+            pix1, i, j1, image_width, image_height, s_pose, viewmats0 + cid * 16u, camera_model_type,
+            ray_d_band, band_y0, kSharedOrigin ? camera_rays_oct : nullptr,
+            render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
+            do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
+
+        cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+        const int32_t warp_bin_final =
+            cg::reduce(warp, max(pix0.bin_final, pix1.bin_final), cg::greater<int>());
+        const int32_t eff_range_end =
+            block_effective_range_end(block, warp, s_warp_max, warp_bin_final, range_end);
+        if (eff_range_end <= range_start) {
+            return;
+        }
+
+        vec3 cam_o(0.f);
+        vec3 ray_o0(0.f);
+        vec3 ray_o1(0.f);
+        if constexpr (kSharedOrigin) {
+            cam_o = s_pose.origin();
+        } else {
+            const size_t band_row = static_cast<size_t>(i - band_y0) * image_width;
+            if (pix0.bin_final >= 0) {
+                const float4 o = ray_o_band[band_row + j0];
+                ray_o0 = vec3(o.x, o.y, o.z);
+            }
+            if (pix1.bin_final >= 0) {
+                const float4 o = ray_o_band[band_row + j1];
+                ray_o1 = vec3(o.x, o.y, o.z);
+            }
+        }
+
+        const uint32_t num_batches =
+            (eff_range_end - range_start + static_cast<int32_t>(kBwdDualBatch) - 1) /
+            static_cast<int32_t>(kBwdDualBatch);
+        const uint32_t raw_stride = 16u + CDIM + (do_dens ? 2u : 0u) + (kEdgeScoring ? 1u : 0u);
+        const uint32_t s_acc_stride = raw_stride | 1u;
+
+        extern __shared__ float4 s[];
+        float4* origin_opacity_batch = s;
+        float4* xyz_maxdist_batch = &origin_opacity_batch[kBwdDualBatch];
+        mat3* mt_batch = reinterpret_cast<mat3*>(&xyz_maxdist_batch[kBwdDualBatch]);
+        float* rgbs_batch = reinterpret_cast<float*>(&mt_batch[kBwdDualBatch]);
+        int32_t* id_batch = reinterpret_cast<int32_t*>(&rgbs_batch[kBwdDualBatch * CDIM]);
+        uint32_t* s_flags = reinterpret_cast<uint32_t*>(&id_batch[kBwdDualBatch]);
+        float* s_acc = reinterpret_cast<float*>(&s_flags[kBwdDualBatch]);
+
+        s_flags[tr] = 0u;
+        {
+            float* const my_acc = &s_acc[tr * s_acc_stride];
+            for (uint32_t f = 0u; f < s_acc_stride; ++f) {
+                my_acc[f] = 0.0f;
+            }
+        }
+
+        const float bx0_f = static_cast<float>(block_x0);
+        const float by0_f = static_cast<float>(block_y0);
+
+        for (uint32_t b = 0; b < num_batches; ++b) {
+            const int32_t batch_end = eff_range_end - 1 - static_cast<int32_t>(kBwdDualBatch * b);
+            const int32_t batch_size = min(static_cast<int32_t>(kBwdDualBatch), batch_end + 1 - range_start);
+            const int32_t idx = batch_end - static_cast<int32_t>(tr);
+
+            uint8_t qmask = 0u;
+            if (idx >= range_start) {
+                const int32_t g = flatten_ids[idx];
+                qmask = compute_quad_mask_16x16(means2d, radii, g, bx0_f, by0_f);
+                if (qmask != 0u) {
+                    float opac = activated_opacity(opacities[g]);
+                    if constexpr (kMipFilter) {
+                        if (compensations != nullptr)
+                            opac *= compensations[g];
+                    }
+                    if (isfinite(opac) && opac >= ALPHA_THRESHOLD) {
+                        id_batch[tr] = g;
+                        vec3 scale = activated_scale(scales[g]);
+                        if constexpr (kMipFilter) {
+                            if (dilations != nullptr)
+                                scale = dilated_scale(scale, dilations[g]);
+                        }
+                        const mat3 Mt = inverse_scale_rotation(quat_to_rotmat(quats[g]), scale);
+                        mt_batch[tr] = Mt;
+                        const vec3 xyz = means[g];
+                        vec3 origin = xyz;
+                        if constexpr (kSharedOrigin)
+                            origin = Mt * (cam_o - xyz);
+                        origin_opacity_batch[tr] = make_float4(origin.x, origin.y, origin.z, opac);
+
+                        const float min_s = fminf(scale.x, fminf(scale.y, scale.z));
+                        const float max_s = fmaxf(scale.x, fmaxf(scale.y, scale.z));
+                        bool safe_range = (min_s >= 1e-7f && max_s <= 1e7f);
+                        if constexpr (kSharedOrigin) {
+                            const float gro_max = fmaxf(fabsf(origin.x), fmaxf(fabsf(origin.y), fabsf(origin.z)));
+                            safe_range = safe_range && (gro_max >= 1e-7f && gro_max <= 1e7f);
+                        }
+                        const float max_gray_dist = safe_range ? (2.0f * logf(opac * 255.0f) + 1e-3f) : -2.0f;
+                        xyz_maxdist_batch[tr] = make_float4(xyz.x, xyz.y, xyz.z, max_gray_dist);
+                        if constexpr (CDIM == 4u) {
+                            const float4 c = load_float4(colors + static_cast<size_t>(g) * 4u);
+                            rgbs_batch[tr * 4u + 0u] = c.x;
+                            rgbs_batch[tr * 4u + 1u] = c.y;
+                            rgbs_batch[tr * 4u + 2u] = c.z;
+                            rgbs_batch[tr * 4u + 3u] = c.w;
+                        } else {
+#pragma unroll
+                            for (uint32_t k = 0; k < CDIM; ++k) {
+                                rgbs_batch[tr * CDIM + k] = colors[static_cast<size_t>(g) * CDIM + k];
+                            }
+                        }
+                    } else {
+                        qmask = 0u;
+                    }
+                }
+            }
+            const uint32_t m0 = __ballot_sync(0xffffffffu, (qmask & 1u) != 0u);
+            const uint32_t m1 = __ballot_sync(0xffffffffu, (qmask & 2u) != 0u);
+            const uint32_t m2 = __ballot_sync(0xffffffffu, (qmask & 4u) != 0u);
+            const uint32_t m3 = __ballot_sync(0xffffffffu, (qmask & 8u) != 0u);
+            if (lane == 0u) {
+                s_warp_bits[0][warp_id] = m0;
+                s_warp_bits[1][warp_id] = m1;
+                s_warp_bits[2][warp_id] = m2;
+                s_warp_bits[3][warp_id] = m3;
+            }
+
+            block.sync();
+
+            uint32_t t_begin = static_cast<uint32_t>(batch_size);
+            if (warp_bin_final >= batch_end - (batch_size - 1)) {
+                t_begin = (warp_bin_final >= batch_end)
+                              ? 0u
+                              : static_cast<uint32_t>(batch_end - warp_bin_final);
+            }
+            const uint32_t t_end = static_cast<uint32_t>(batch_size);
+
+#pragma unroll
+            for (uint32_t chunk = 0u; chunk < 4u; ++chunk) {
+                const uint32_t chunk_base = chunk << 5;
+                if (chunk_base >= t_end)
+                    break;
+                if (chunk_base + 32u <= t_begin)
+                    continue;
+                uint32_t mask = s_warp_bits[warp_id][chunk];
+                if (t_begin > chunk_base) {
+                    mask &= (0xffffffffu << (t_begin - chunk_base));
+                }
+                if (t_end < chunk_base + 32u) {
+                    mask &= ((1u << (t_end - chunk_base)) - 1u);
+                }
+                while (mask != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(__ffs(mask) - 1);
+                    mask &= mask - 1u;
+                    const uint32_t t = chunk_base + bit;
+                    const int32_t isect_idx = batch_end - static_cast<int32_t>(t);
+                    const float4 origin_opac = origin_opacity_batch[t];
+                    const vec3 origin(origin_opac.x, origin_opac.y, origin_opac.z);
+                    const float opac = origin_opac.w;
+                    const float4 xyz_md = xyz_maxdist_batch[t];
+                    const vec3 xyz(xyz_md.x, xyz_md.y, xyz_md.z);
+                    const mat3 Mt = mt_batch[t];
+                    const float* const rgbs = &rgbs_batch[t * CDIM];
+
+                    SplatGradGeom<CDIM> grad;
+                    uint32_t hit = 0u;
+                    if constexpr (kSharedOrigin) {
+                        const vec3 o_minus_mu = cam_o - xyz;
+                        hit = contribute_pixel_geom<CDIM, true, kEdgeScoring>(
+                            pix0, isect_idx, opac, xyz_md.w, Mt, origin, o_minus_mu,
+                            rgbs, surface_depth, value_only_geometry_grad, do_dens, grad);
+                        hit |= contribute_pixel_geom<CDIM, true, kEdgeScoring>(
+                            pix1, isect_idx, opac, xyz_md.w, Mt, origin, o_minus_mu,
+                            rgbs, surface_depth, value_only_geometry_grad, do_dens, grad);
+                    } else {
+                        const vec3 o_minus_mu0 = ray_o0 - xyz;
+                        const vec3 o_minus_mu1 = ray_o1 - xyz;
+                        hit = contribute_pixel_geom<CDIM, false, kEdgeScoring>(
+                            pix0, isect_idx, opac, xyz_md.w, Mt, Mt * o_minus_mu0, o_minus_mu0,
+                            rgbs, surface_depth, value_only_geometry_grad, do_dens, grad);
+                        hit |= contribute_pixel_geom<CDIM, false, kEdgeScoring>(
+                            pix1, isect_idx, opac, xyz_md.w, Mt, Mt * o_minus_mu1, o_minus_mu1,
+                            rgbs, surface_depth, value_only_geometry_grad, do_dens, grad);
+                    }
+
+                    const unsigned valid_mask = __ballot_sync(0xffffffffu, hit != 0u);
+                    if (valid_mask == 0u) {
+                        continue;
+                    }
+                    const unsigned grad_mask = __ballot_sync(0xffffffffu, (hit & kPixelGrad) != 0u);
+                    const unsigned geom_mask = __ballot_sync(0xffffffffu, (hit & kPixelUnclamped) != 0u);
+                    const unsigned mt_mask = __ballot_sync(0xffffffffu, (hit & kPixelMt) != 0u);
+
+                    float my_val = 0.0f;
+                    bool do_write = false;
+                    uint32_t warp_flags = 0u;
+
+                    if (geom_mask != 0u) {
+                        warp_flags |= kFlagUnclamped;
+                        if (mt_mask != 0u)
+                            warp_flags |= kFlagMt;
+                        const float a[16] = {
+                            grad.v_gro.x, grad.v_gro.y, grad.v_gro.z,
+                            grad.v_Mt[0].x, grad.v_Mt[0].y, grad.v_Mt[0].z,
+                            grad.v_Mt[1].x, grad.v_Mt[1].y, grad.v_Mt[1].z,
+                            grad.v_Mt[2].x, grad.v_Mt[2].y, grad.v_Mt[2].z,
+                            grad.v_opacity,
+                            grad.v_mean_extra.x, grad.v_mean_extra.y, grad.v_mean_extra.z};
+                        const float core_sum = warp_reduce_scatter_16(a, lane);
+                        if (lane < 16u) {
+                            my_val = core_sum;
+                            do_write = true;
+                        }
+                    }
+
+                    if (grad_mask != 0u) {
+                        warp_flags |= kFlagGrad;
+                        float color_sum = 0.0f;
+                        if constexpr (CDIM == 4u) {
+                            color_sum = warp_reduce_scatter_4(
+                                grad.v_rgb[0], grad.v_rgb[1], grad.v_rgb[2], grad.v_rgb[3], lane);
+                        } else {
+                            color_sum = warp_reduce_scatter_8(grad.v_rgb, lane);
+                        }
+                        if (lane >= 16u && lane < 16u + CDIM) {
+                            my_val = color_sum;
+                            do_write = true;
+                        }
+                    }
+
+                    if (do_dens || kEdgeScoring) {
+                        constexpr uint32_t kStatsBase = 16u + CDIM;
+                        float stats_sum = 0.0f;
+                        uint32_t stats_count = 0u;
+                        if (do_dens) {
+                            warp_flags |= kFlagDens;
+                            if constexpr (kEdgeScoring) {
+                                warp_flags |= kFlagEdge;
+                                stats_sum = warp_reduce_scatter_4(
+                                    grad.dens_e, grad.dens_w, grad.edge_score, 0.0f, lane);
+                                stats_count = 3u;
+                            } else {
+                                stats_sum = warp_reduce_scatter_2(grad.dens_e, grad.dens_w, lane);
+                                stats_count = 2u;
+                            }
+                        } else if constexpr (kEdgeScoring) {
+                            warp_flags |= kFlagEdge;
+                            stats_sum = warp_reduce_1(grad.edge_score);
+                            stats_count = 1u;
+                        }
+                        if (lane >= kStatsBase && lane < kStatsBase + stats_count) {
+                            my_val = stats_sum;
+                            do_write = true;
+                        }
+                    }
+
+                    if (do_write && my_val != 0.0f) {
+                        atomicAdd(&s_acc[t * s_acc_stride + lane], my_val);
+                    }
+                    if (lane == 0u && warp_flags != 0u) {
+                        atomicOr(&s_flags[t], warp_flags);
+                    }
+                }
+            }
+
+            block.sync();
+
+            if (tr < static_cast<uint32_t>(batch_size)) {
+                const uint32_t flags = s_flags[tr];
+                if (flags != 0u) {
+                    const int32_t g = id_batch[tr];
+                    float* const acc = &s_acc[tr * s_acc_stride];
+
+                    if (flags & kFlagGrad) {
+                        float* const v_rgb_ptr = v_colors + static_cast<size_t>(g) * CDIM;
+#pragma unroll
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            const float vk = acc[16u + k];
+                            acc[16u + k] = 0.0f;
+                            if (vk != 0.0f) {
+                                gpuAtomicAdd(v_rgb_ptr + k, vk);
+                            }
+                        }
+                    }
+
+                    if (flags & kFlagUnclamped) {
+                        const vec3 v_gro(acc[0], acc[1], acc[2]);
+                        mat3 v_Mt(
+                            vec3(acc[3], acc[4], acc[5]),
+                            vec3(acc[6], acc[7], acc[8]),
+                            vec3(acc[9], acc[10], acc[11]));
+                        float v_opacity = acc[12];
+                        const vec3 v_mean_extra(acc[13], acc[14], acc[15]);
+#pragma unroll
+                        for (uint32_t f = 0u; f < 16u; ++f) {
+                            acc[f] = 0.0f;
+                        }
+
+                        const mat3 Mt = mt_batch[tr];
+                        const vec3 v_mean = -(glm::transpose(Mt) * v_gro) + v_mean_extra;
+                        if ((v_mean.x != 0.0f || v_mean.y != 0.0f || v_mean.z != 0.0f) && all_finite(v_mean)) {
+                            atomic_add_vec3(v_means + g, v_mean);
+                        }
+
+                        if (flags & kFlagMt) {
+                            vec3 v_scale_raw = -(Mt[0] * v_Mt[0] + Mt[1] * v_Mt[1] + Mt[2] * v_Mt[2]);
+                            if constexpr (kSharedOrigin) {
+                                const float4 orig_opac = origin_opacity_batch[tr];
+                                const vec3 gro(orig_opac.x, orig_opac.y, orig_opac.z);
+                                v_scale_raw -= v_gro * gro;
+                            }
+                            if (!isfinite(v_scale_raw.x))
+                                v_scale_raw.x = 0.0f;
+                            if (!isfinite(v_scale_raw.y))
+                                v_scale_raw.y = 0.0f;
+                            if (!isfinite(v_scale_raw.z))
+                                v_scale_raw.z = 0.0f;
+
+                            const vec3 scale_act = activated_scale(scales[g]);
+                            vec3 eff_scale = scale_act;
+                            if constexpr (kMipFilter) {
+                                if (dilations != nullptr) {
+                                    eff_scale = dilated_scale(scale_act, dilations[g]);
+                                    v_scale_raw *= log_scale_chain(scale_act, eff_scale, true);
+                                }
+                            }
+                            if (v_scale_raw.x != 0.0f || v_scale_raw.y != 0.0f || v_scale_raw.z != 0.0f) {
+                                atomic_add_vec3(v_scales + g, v_scale_raw);
+                            }
+
+                            if constexpr (kSharedOrigin) {
+                                const float4 xyz_md = xyz_maxdist_batch[tr];
+                                v_Mt += glm::outerProduct(v_gro, cam_o - vec3(xyz_md.x, xyz_md.y, xyz_md.z));
+                            }
+                            vec4 v_quat(0.f, 0.f, 0.f, 0.f);
+                            quat_log_scale_to_preci_half_vjp_quat_only(
+                                quats[g], eff_scale, glm::transpose(v_Mt), v_quat);
+                            if (v_quat.x != 0.0f || v_quat.y != 0.0f || v_quat.z != 0.0f || v_quat.w != 0.0f) {
+                                atomic_add_vec4(v_quats + g, v_quat);
+                            }
+                        }
+
+                        if (v_opacity != 0.0f) {
+                            if constexpr (kMipFilter) {
+                                if (compensations != nullptr)
+                                    v_opacity *= compensations[g];
+                            }
+                            gpuAtomicAdd(v_opacities + g,
+                                         v_opacity * lfs::core::sigmoid_derivative_from_logit(opacities[g]));
+                        }
+                    }
+
+                    if (flags & kFlagDens) {
+                        const float de = acc[16u + CDIM];
+                        const float dw = acc[16u + CDIM + 1u];
+                        acc[16u + CDIM] = 0.0f;
+                        acc[16u + CDIM + 1u] = 0.0f;
+                        if (densification_weight != nullptr && dw != 0.0f) {
+                            gpuAtomicAdd(densification_weight + g, dw);
+                        }
+                        if (de != 0.0f) {
+                            gpuAtomicAdd(densification_error + g, de);
+                        }
+                    }
+
+                    if constexpr (kEdgeScoring) {
+                        if (flags & kFlagEdge) {
+                            const uint32_t edge_slot = 16u + CDIM + (do_dens ? 2u : 0u);
                             const float es = acc[edge_slot];
                             acc[edge_slot] = 0.0f;
                             if (es != 0.0f) {
@@ -1567,6 +2409,31 @@ namespace gsplat_lfs {
             }
         };
 
+        auto dispatch_dual_geom = [&]<bool kEdgeScoring, bool kBatched, bool kMipFilter>(const RowBand& band) {
+            if constexpr (CDIM == 4 || CDIM == 8) {
+                const dim3 threads(kBwdDualThreads, 1, 1);
+                const uint32_t raw_stride = 16u + CDIM + (do_dens ? 2u : 0u) + (kEdgeScoring ? 1u : 0u);
+                const uint32_t s_acc_stride = raw_stride | 1u;
+                const size_t shmem_size =
+                    size_t{kBwdDualBatch} *
+                    (2u * sizeof(float4) + sizeof(mat3) + sizeof(int32_t) + sizeof(uint32_t) +
+                     (size_t{CDIM} + size_t{s_acc_stride}) * sizeof(float));
+                if (global_shutter && perfect_pinhole) {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_dual_geom_kernel<CDIM, float, true, true, kEdgeScoring, kBatched, kMipFilter>,
+                        band, threads, shmem_size);
+                } else if (global_shutter) {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_dual_geom_kernel<CDIM, float, true, false, kEdgeScoring, kBatched, kMipFilter>,
+                        band, threads, shmem_size);
+                } else {
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_dual_geom_kernel<CDIM, float, false, false, kEdgeScoring, kBatched, kMipFilter>,
+                        band, threads, shmem_size);
+                }
+            }
+        };
+
         auto dispatch = [&]<bool kEdgeScoring, bool kBatched>(const RowBand& band) {
             if constexpr (CDIM == 3) {
                 if (grid.block_tile_size == 16u) {
@@ -1574,6 +2441,14 @@ namespace gsplat_lfs {
                         dispatch_dual.template operator()<kEdgeScoring, kBatched, true>(band);
                     else
                         dispatch_dual.template operator()<kEdgeScoring, kBatched, false>(band);
+                    return;
+                }
+            } else if constexpr (CDIM == 4 || CDIM == 8) {
+                if (grid.block_tile_size == 16u) {
+                    if (mip_filter)
+                        dispatch_dual_geom.template operator()<kEdgeScoring, kBatched, true>(band);
+                    else
+                        dispatch_dual_geom.template operator()<kEdgeScoring, kBatched, false>(band);
                     return;
                 }
             }
@@ -1618,7 +2493,10 @@ namespace gsplat_lfs {
                 dispatch_batched.template operator()<false>(band);
         };
 
-        if (global_shutter && ((CDIM == 3 && perfect_pinhole) || view.camera_rays_oct != nullptr)) {
+        const bool supports_inline_pinhole =
+            perfect_pinhole &&
+            (CDIM == 3 || ((CDIM == 4 || CDIM == 8) && grid.block_tile_size == 16u));
+        if (global_shutter && (supports_inline_pinhole || view.camera_rays_oct != nullptr)) {
             backward_rows({0u, view.image_height, nullptr, nullptr, view.camera_rays_oct});
             return;
         }

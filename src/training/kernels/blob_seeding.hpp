@@ -9,6 +9,8 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace lfs::training::kernels::blob_seeding {
 
@@ -65,5 +67,19 @@ namespace lfs::training::kernels::blob_seeding {
     LFS_CUDA_API lfs::core::Tensor sweep_peaks(const lfs::core::Tensor& peaks,
                                                const SweepView* views,
                                                const lfs::core::Tensor& neighbors);
+
+    // Collects interior low-alpha sealed foreground cells on a pitch-spaced grid on GPU so callers
+    // avoid downloading full-frame seal/alpha/mask/ROI maps when fewer than min_cells qualify.
+    LFS_CUDA_API std::vector<std::pair<int, int>> collect_void_seed_cells(
+        const lfs::core::Tensor& seal_mask,
+        const lfs::core::Tensor& alpha,
+        const lfs::core::Tensor& mask_tile,
+        const lfs::core::Tensor& roi_weight,
+        int width,
+        int height,
+        int pitch,
+        bool mask_is_seg_ignore,
+        float mask_keep_min,
+        int min_cells);
 
 } // namespace lfs::training::kernels::blob_seeding
