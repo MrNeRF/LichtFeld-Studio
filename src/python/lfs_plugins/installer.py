@@ -4,6 +4,7 @@
 from _lfs_path_io import native_path, open, executable_kwargs
 
 from collections import deque
+import csv
 from dataclasses import asdict, dataclass
 import hashlib
 import hmac
@@ -882,10 +883,9 @@ class PluginInstaller:
                     "Existing plugin venv was not created from bundled Python, recreating: %s",
                     venv_path,
                 )
-                shutil.rmtree(native_path(venv_path, force_extended=True), ignore_errors=True)
             else:
                 logger.warning("Broken venv (missing python), removing: %s", venv_path)
-                shutil.rmtree(native_path(venv_path, force_extended=True))
+            _remove_venv_directory(venv_path)
 
         uv = self._find_uv()
         if not uv:
@@ -943,12 +943,19 @@ class PluginInstaller:
         raise PluginDependencyError("Failed to create venv:\n" + "\n".join(failures))
 
     DEPS_STAMP = ".deps_installed"
+    SYNC_IN_PROGRESS_STAMP = ".deps_syncing"
 
     def _deps_stamp_path(self) -> Path:
         assert self.plugin.venv_path is not None
         return self.plugin.venv_path / self.DEPS_STAMP
 
+    def _syncing_stamp_path(self) -> Path:
+        assert self.plugin.venv_path is not None
+        return self.plugin.venv_path / self.SYNC_IN_PROGRESS_STAMP
+
     def _deps_already_installed(self) -> bool:
+        if self._syncing_stamp_path().exists():
+            return False
         stamp = self._deps_stamp_path()
         if not stamp.exists():
             return False
@@ -959,10 +966,94 @@ class PluginInstaller:
                 return False
         return True
 
+    def find_corrupted_distributions(self, site_packages: Optional[Path] = None) -> list[str]:
+        """Inspect *.dist-info/RECORD files and return distributions missing installed files."""
+        sp = site_packages
+        if sp is None and self.plugin.venv_path is not None:
+            lib_dir = self.plugin.venv_path / "lib"
+            if lib_dir.exists():
+                for candidate in lib_dir.iterdir():
+                    if candidate.name.startswith("python"):
+                        unix_sp = candidate / "site-packages"
+                        if unix_sp.exists():
+                            sp = unix_sp
+                            break
+            if sp is None:
+                win_sp = self.plugin.venv_path / "Lib" / "site-packages"
+                if win_sp.exists():
+                    sp = win_sp
+        if sp is None or not sp.exists():
+            return []
+
+        corrupted: list[str] = []
+        seen: set[str] = set()
+        try:
+            dist_infos = sorted(
+                entry for entry in sp.iterdir()
+                if entry.is_dir() and entry.name.endswith(".dist-info")
+            )
+        except OSError:
+            return []
+
+        for dist_info in dist_infos:
+            record_path = dist_info / "RECORD"
+            if not os.path.isfile(native_path(record_path)):
+                continue
+
+            missing_file = False
+            try:
+                with open(record_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                    for row in csv.reader(f):
+                        if not row:
+                            continue
+                        rel_str = row[0].strip()
+                        if not rel_str:
+                            continue
+                        posix_rel = PurePosixPath(rel_str)
+                        if posix_rel.is_absolute() or ".." in posix_rel.parts:
+                            continue
+                        if "__pycache__" in posix_rel.parts or posix_rel.suffix in (".pyc", ".pyo"):
+                            continue
+                        if len(posix_rel.parts) == 2 and posix_rel.parts[0] == dist_info.name and posix_rel.parts[1] == "RECORD":
+                            continue
+                        target = sp.joinpath(*posix_rel.parts)
+                        if not os.path.exists(native_path(target)):
+                            missing_file = True
+                            break
+            except OSError:
+                missing_file = True
+
+            if not missing_file:
+                continue
+
+            dist_name = ""
+            metadata_path = dist_info / "METADATA"
+            if os.path.isfile(native_path(metadata_path)):
+                try:
+                    with open(metadata_path, "r", encoding="utf-8", errors="replace") as mf:
+                        for line in mf:
+                            if line.startswith("Name:"):
+                                dist_name = line.split(":", 1)[1].strip()
+                                break
+                            if line.strip() == "":
+                                break
+                except OSError:
+                    pass
+            if not dist_name:
+                dist_name = dist_info.name[:-len(".dist-info")].split("-", 1)[0]
+            key = dist_name.lower()
+            if dist_name and key not in seen:
+                seen.add(key)
+                corrupted.append(dist_name)
+        return corrupted
+
     def install_dependencies(
         self,
         on_progress: Optional[Callable[[str], None]] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
+        *,
+        force_reinstall: bool = False,
+        reinstall_packages: Optional[list[str]] = None,
     ) -> bool:
         """Install plugin dependencies via uv sync."""
         if _cancel_requested(should_cancel):
@@ -974,7 +1065,11 @@ class PluginInstaller:
         if not (plugin_path / "pyproject.toml").exists():
             return True
 
-        if self._deps_already_installed():
+        syncing_stamp = self._syncing_stamp_path()
+        was_interrupted = syncing_stamp.exists()
+        requested_packages = [pkg for pkg in (reinstall_packages or []) if pkg]
+
+        if not force_reinstall and not requested_packages and not was_interrupted and self._deps_already_installed():
             return True
 
         logger.info("Installing dependencies for %s...", self.plugin.info.name)
@@ -997,6 +1092,11 @@ class PluginInstaller:
             "--no-managed-python",
             "--no-python-downloads",
         ]
+        if force_reinstall or was_interrupted:
+            cmd.append("--reinstall")
+        elif requested_packages:
+            for pkg in requested_packages:
+                cmd.extend(["--reinstall-package", pkg])
 
         logger.info("uv sync command: %s", " ".join(cmd))
 
@@ -1005,6 +1105,13 @@ class PluginInstaller:
                 "plugin_marketplace.progress.sync_dependencies",
                 "Syncing dependencies with uv...",
             ))
+
+        deps_stamp = self._deps_stamp_path()
+        try:
+            deps_stamp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        syncing_stamp.touch()
 
         result = _run_cancellable_process(
             cmd,
@@ -1019,7 +1126,11 @@ class PluginInstaller:
 
         if _cancel_requested(should_cancel):
             raise PluginLoadCancelled("Plugin loading cancelled after dependency installation")
-        self._deps_stamp_path().touch()
+        deps_stamp.touch()
+        try:
+            syncing_stamp.unlink(missing_ok=True)
+        except OSError:
+            pass
         logger.info("Dependencies installed for %s", self.plugin.info.name)
         return True
 
@@ -1247,6 +1358,59 @@ def update_plugin(
     return True
 
 
+def _rmtree_with_retries(directory: Path) -> None:
+    """Remove a directory tree, clearing read-only bits and retrying transient Windows locks."""
+    def _on_remove_error(func, path, exc):
+        if isinstance(exc, PermissionError):
+            os.chmod(native_path(path), stat.S_IWRITE)
+            func(path)
+            return
+        raise exc
+
+    def _on_remove_error_legacy(func, path, exc_info):
+        _on_remove_error(func, path, exc_info[1])
+
+    rmtree_kwargs = (
+        {"onexc": _on_remove_error}
+        if sys.version_info >= (3, 12)
+        else {"onerror": _on_remove_error_legacy}
+    )
+
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            shutil.rmtree(native_path(directory, force_extended=True), **rmtree_kwargs)
+            return
+        except PermissionError as e:
+            last_error = e
+            if os.name != "nt":
+                raise
+            # WinError 5 = access denied, 32 = sharing violation
+            if getattr(e, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(0.15 * (attempt + 1))
+
+    assert last_error is not None
+    raise last_error
+
+
+def _remove_venv_directory(venv_path: Path) -> None:
+    """Remove a broken/incompatible plugin venv without leaving a half-deleted tree behind."""
+    if not venv_path.exists():
+        return
+    try:
+        _rmtree_with_retries(venv_path)
+    except OSError as exc:
+        raise PluginDependencyError(
+            f"Failed to remove existing plugin environment '{venv_path}': {exc}. "
+            "A file inside .venv is likely locked by another process; restart LichtFeld Studio and retry."
+        ) from exc
+    if venv_path.exists():
+        raise PluginDependencyError(
+            f"Plugin environment '{venv_path}' could not be completely removed before recreation."
+        )
+
+
 def uninstall_plugin(plugin_dir: Path) -> bool:
     """Remove a plugin directory.
 
@@ -1259,30 +1423,11 @@ def uninstall_plugin(plugin_dir: Path) -> bool:
     if not plugin_dir.exists():
         return False
 
-    def _on_remove_error(func, path, exc):
-        # Git marks object/pack files read-only; make writable and retry.
-        if isinstance(exc, PermissionError):
-            os.chmod(native_path(path), stat.S_IWRITE)
-            func(path)
-            return
-        raise exc
-
-    # Retry for transient Windows locks (indexer, AV, file scanner).
-    last_error: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            shutil.rmtree(native_path(plugin_dir, force_extended=True), onexc=_on_remove_error)
-            return True
-        except PermissionError as e:
-            last_error = e
-            if os.name != "nt":
-                raise
-            # WinError 5 = access denied, 32 = sharing violation
-            if getattr(e, "winerror", None) not in (5, 32):
-                raise
-            time.sleep(0.15 * (attempt + 1))
-
-    raise PluginError(
-        f"Failed to remove plugin directory '{plugin_dir}'. "
-        "A file is likely locked by another process (or remains read-only)."
-    ) from last_error
+    try:
+        _rmtree_with_retries(plugin_dir)
+        return True
+    except PermissionError as e:
+        raise PluginError(
+            f"Failed to remove plugin directory '{plugin_dir}'. "
+            "A file is likely locked by another process (or remains read-only)."
+        ) from e

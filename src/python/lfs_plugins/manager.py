@@ -473,7 +473,17 @@ class PluginManager:
             self._raise_if_cancelled(should_cancel)
             plugin.state = PluginState.LOADING
             self._emit_stage(on_stage, "import", f"Importing {name}")
-            self._load_module(plugin)
+            try:
+                self._load_module(plugin)
+            except ImportError as import_err:
+                if not self._attempt_venv_import_repair(
+                    plugin, installer, import_err, progress_fn, should_cancel, on_stage
+                ):
+                    raise
+                self._raise_if_cancelled(should_cancel)
+                plugin.state = PluginState.LOADING
+                self._emit_stage(on_stage, "import", f"Importing {name}")
+                self._load_module(plugin)
             t_module = time.monotonic()
 
             self._raise_if_cancelled(should_cancel)
@@ -643,6 +653,113 @@ class PluginManager:
                 sys.path.remove(path)
         plugin.sys_paths = []
         plugin.module = None
+
+    @staticmethod
+    def _normalize_path_for_prefix(candidate: str) -> str:
+        # Strip Windows extended-length prefixes (\\?\ or \\?\UNC\) so paths
+        # returned via _lfs_path_io.native_path match standard Path strings.
+        if candidate.startswith("\\\\?\\UNC\\"):
+            candidate = "\\\\" + candidate[8:]
+        elif candidate.startswith("\\\\?\\"):
+            candidate = candidate[4:]
+        return os.path.normcase(os.path.abspath(candidate))
+
+    @classmethod
+    def _path_within_dir(cls, candidate: str, root_norm: str) -> bool:
+        if not candidate:
+            return False
+        try:
+            norm = cls._normalize_path_for_prefix(candidate)
+        except OSError:
+            return False
+        return norm == root_norm or norm.startswith(root_norm + os.sep)
+
+    def _traceback_originates_in_venv(self, exc: BaseException, venv_path: Path) -> bool:
+        root_norm = self._normalize_path_for_prefix(str(venv_path))
+        tb = exc.__traceback__
+        while tb is not None:
+            filename = tb.tb_frame.f_code.co_filename
+            if self._path_within_dir(filename, root_norm):
+                return True
+            tb = tb.tb_next
+        return False
+
+    def _evict_venv_modules(self, plugin: PluginInstance) -> int:
+        """Evict cached sys.modules loaded from this plugin's .venv before a repair retry."""
+        venv = plugin.venv_path
+        if not venv:
+            return 0
+        root_norm = self._normalize_path_for_prefix(str(venv))
+        to_remove: list[str] = []
+        for module_name, mod in list(sys.modules.items()):
+            if mod is None:
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if isinstance(mod_file, str) and self._path_within_dir(mod_file, root_norm):
+                to_remove.append(module_name)
+                continue
+            mod_path = getattr(mod, "__path__", None)
+            if mod_path is not None:
+                try:
+                    if any(
+                        isinstance(entry, str) and self._path_within_dir(entry, root_norm)
+                        for entry in mod_path
+                    ):
+                        to_remove.append(module_name)
+                        continue
+                except TypeError:
+                    pass
+            spec = getattr(mod, "__spec__", None)
+            if spec is not None:
+                origin = getattr(spec, "origin", None)
+                if isinstance(origin, str) and self._path_within_dir(origin, root_norm):
+                    to_remove.append(module_name)
+        for module_name in to_remove:
+            sys.modules.pop(module_name, None)
+        importlib.invalidate_caches()
+        return len(to_remove)
+
+    def _attempt_venv_import_repair(
+        self,
+        plugin: PluginInstance,
+        installer: PluginInstaller,
+        import_err: ImportError,
+        progress_fn: Callable[[str], None],
+        should_cancel: Optional[Callable[[], bool]],
+        on_stage: Optional[Callable[[str, str], None]],
+    ) -> bool:
+        """Detect a broken plugin .venv after an ImportError and run one reinstall repair."""
+        if not plugin.venv_path or not (plugin.info.path / "pyproject.toml").exists():
+            return False
+        if should_cancel is not None and should_cancel():
+            return False
+
+        venv_site = self._get_venv_site_packages(plugin)
+        corrupted = installer.find_corrupted_distributions(venv_site)
+        in_venv = self._traceback_originates_in_venv(import_err, plugin.venv_path)
+        if not corrupted and not in_venv:
+            return False
+
+        _log.warning(
+            "Plugin '%s' failed to import due to an apparently corrupted environment (%s; "
+            "corrupted distributions=%s); repairing dependencies and retrying once",
+            plugin.info.name,
+            import_err,
+            corrupted or "unknown",
+        )
+        self._rollback_failed_load(plugin)
+        self._evict_venv_modules(plugin)
+
+        self._raise_if_cancelled(should_cancel)
+        plugin.state = PluginState.INSTALLING
+        self._emit_stage(on_stage, "dependencies", f"Repairing dependencies for {plugin.info.name}")
+        installer.install_dependencies(
+            progress_fn,
+            should_cancel,
+            force_reinstall=not bool(corrupted),
+            reinstall_packages=corrupted or None,
+        )
+        return True
 
     def _get_venv_site_packages(self, plugin: PluginInstance) -> Optional[Path]:
         """Get site-packages path for plugin venv."""

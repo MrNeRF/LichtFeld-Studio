@@ -426,3 +426,147 @@ def test_windows_matching_config_uses_existing_fast_path(
     repair.assert_not_called()
     rmtree.assert_not_called()
     find_uv.assert_not_called()
+
+
+def test_interrupted_uv_sync_triggers_reinstall_on_next_load(venv_case, monkeypatch):
+    """A leftover .deps_syncing sentinel forces uv sync --reinstall and cleans up on success."""
+    installer, plugin_path, bundled_python = venv_case
+    venv_path, _venv_python = _fabricate_venv(
+        plugin_path, bundled_python, matching=True, config_matching=True
+    )
+    stamp = venv_path / PluginInstaller.DEPS_STAMP
+    stamp.touch()
+    installer.plugin.venv_path = venv_path
+    syncing_stamp = venv_path / PluginInstaller.SYNC_IN_PROGRESS_STAMP
+    syncing_stamp.touch()
+
+    fake_uv = plugin_path.parent / "bin" / "uv"
+    fake_uv.parent.mkdir(parents=True, exist_ok=True)
+    fake_uv.touch()
+    monkeypatch.setattr(installer, "_find_uv", lambda: fake_uv)
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run(cmd, env=None, on_output=None, should_cancel=None):
+        captured_cmds.append(list(cmd))
+        assert syncing_stamp.exists()
+        assert not stamp.exists()
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer_module, "_run_cancellable_process", fake_run)
+
+    assert installer._deps_already_installed() is False
+    assert installer.install_dependencies() is True
+    assert len(captured_cmds) == 1
+    assert "--reinstall" in captured_cmds[0]
+    assert stamp.exists()
+    assert not syncing_stamp.exists()
+
+
+def test_locked_venv_removal_raises_instead_of_half_recreating(windows_venv_case, monkeypatch):
+    """If .venv cannot be deleted during recreation, ensure_venv raises instead of running uv over it."""
+    from lfs_plugins.errors import PluginDependencyError
+
+    installer, plugin_path, bundled_python = windows_venv_case
+    venv_path, _venv_python, _ = _fabricate_windows_venv(
+        plugin_path, bundled_python, python_exists=False
+    )
+    monkeypatch.setattr(
+        installer_module.shutil,
+        "rmtree",
+        Mock(side_effect=PermissionError("locked .pyd")),
+    )
+    find_uv = Mock(side_effect=AssertionError("uv must not run on a half-deleted venv"))
+    monkeypatch.setattr(installer, "_find_uv", find_uv)
+
+    with pytest.raises(PluginDependencyError, match="Failed to remove existing plugin environment"):
+        installer.ensure_venv()
+    assert venv_path.exists()
+    find_uv.assert_not_called()
+
+
+def test_corrupted_venv_package_auto_repairs_and_retries_once(tmp_path, monkeypatch):
+    """Missing PIL/_version.py (circular-import ImportError) triggers --reinstall-package and loads."""
+    import sys
+    import lfs_plugins.manager as manager_module
+    from lfs_plugins.manager import PluginManager
+
+    plugins_dir = tmp_path / "plugins"
+    plugin_path = plugins_dir / "corrupt_pil_plugin"
+    plugin_path.mkdir(parents=True)
+    (plugin_path / "pyproject.toml").write_text(
+        '[project]\nname = "corrupt_pil_plugin"\nversion = "1.0.0"\n'
+        'description = "Corrupt PIL recovery test"\n'
+        'dependencies = ["pillow"]\n'
+        '[tool.lichtfeld]\nauto_start = false\nhot_reload = false\n'
+        'plugin_api = ">=1,<2"\nlichtfeld_version = ">=0.1.0"\nrequired_features = []\n',
+        encoding="utf-8",
+    )
+    (plugin_path / "__init__.py").write_text(
+        "import fake_corrupt_pil\nLOADED_VERSION = fake_corrupt_pil.__version__\n",
+        encoding="utf-8",
+    )
+
+    venv_path = plugin_path / ".venv"
+    site_packages = venv_path / "Lib" / "site-packages"
+    pkg_dir = site_packages / "fake_corrupt_pil"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text(
+        "from . import _version\n__version__ = _version.__version__\n",
+        encoding="utf-8",
+    )
+    dist_info = site_packages / "pillow-12.0.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: pillow\nVersion: 12.0.0\n", encoding="utf-8")
+    (dist_info / "RECORD").write_text(
+        "fake_corrupt_pil/__init__.py,,\n"
+        "fake_corrupt_pil/_version.py,,\n"
+        "pillow-12.0.0.dist-info/METADATA,,\n"
+        "pillow-12.0.0.dist-info/RECORD,,\n",
+        encoding="utf-8",
+    )
+    (venv_path / PluginInstaller.DEPS_STAMP).touch()
+
+    reinstall_calls: list[tuple[bool, list[str] | None]] = []
+
+    def fake_ensure_venv(self, on_progress=None, should_cancel=None):
+        self.plugin.venv_path = venv_path
+        return True
+
+    def fake_install_deps(
+        self,
+        on_progress=None,
+        should_cancel=None,
+        *,
+        force_reinstall=False,
+        reinstall_packages=None,
+    ):
+        reinstall_calls.append((force_reinstall, list(reinstall_packages) if reinstall_packages else None))
+        if force_reinstall or reinstall_packages:
+            (pkg_dir / "_version.py").write_text('__version__ = "12.0.0"\n', encoding="utf-8")
+        return True
+
+    monkeypatch.setattr(PluginInstaller, "ensure_venv", fake_ensure_venv)
+    monkeypatch.setattr(PluginInstaller, "install_dependencies", fake_install_deps)
+
+    mgr = PluginManager()
+    monkeypatch.setattr(mgr, "_plugins_dir", plugins_dir)
+    monkeypatch.setattr(mgr, "_plugins", {})
+    monkeypatch.setattr(mgr, "_on_plugin_loaded", [])
+    monkeypatch.setattr(mgr, "_on_plugin_unloaded", [])
+
+    try:
+        assert mgr.load("corrupt_pil_plugin") is True
+        plugin = mgr._plugins["corrupt_pil_plugin"]
+        assert plugin.module is not None
+        assert plugin.module.LOADED_VERSION == "12.0.0"
+        assert reinstall_calls == [(False, None), (False, ["pillow"])]
+    finally:
+        for mod_name in [m for m in list(sys.modules) if m == "fake_corrupt_pil" or m.startswith("fake_corrupt_pil.") or m.startswith("lfs_plugins.corrupt_pil_plugin")]:
+            sys.modules.pop(mod_name, None)
+        sp_str = str(site_packages)
+        while sp_str in sys.path:
+            sys.path.remove(sp_str)
+        pp_str = str(plugin_path)
+        while pp_str in sys.path:
+            sys.path.remove(pp_str)
