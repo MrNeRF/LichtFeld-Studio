@@ -272,15 +272,15 @@ namespace lfs::core::nn {
     [[nodiscard]] LFS_CORE_API Tensor residual_scale(const Tensor& x, const Tensor& hidden,
                                                      const Tensor& gamma);
 
-    // Edge-aware camera-space OpenCV unit normals [1, H, W, 3] (pointing toward the camera)
-    // from depth [1, H, W] (float32 CUDA) and optional validity mask [1, H, W] (float32 CUDA).
+    // Edge-aware camera-space OpenCV unit normals [B, H, W, 3] (pointing toward the camera)
+    // from depth [B, H, W] (float32 GPU) and optional validity mask [B, H, W] (float32 GPU).
     [[nodiscard]] LFS_CORE_API Tensor depth_to_normal(const Tensor& depth,
                                                       const Tensor* mask,
                                                       float fx, float fy, float cx, float cy,
                                                       float edge_rel_thresh = 0.06f);
 
     // Suppress mask values along 4-neighbor depth discontinuities (linear ramp 1 -> 0 over [rel_lo, rel_hi]).
-    // depth and mask are [1, H, W] float32 CUDA tensors.
+    // depth and mask are [B, H, W] float32 GPU tensors.
     [[nodiscard]] LFS_CORE_API Tensor suppress_depth_edges(const Tensor& depth,
                                                            const Tensor& mask,
                                                            float rel_lo = 0.06f,

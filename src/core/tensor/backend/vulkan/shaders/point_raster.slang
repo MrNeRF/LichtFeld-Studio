@@ -17,6 +17,8 @@ static const uint kCropBox = 1u, kCropEllipsoid = 2u, kCropInverse = 4u, kCropDe
 static const uint kEquirectangular = 16u, kOrthographic = 32u, kTransparent = 64u, kPreviewAdditive = 128u;
 static const uint kEmpty = 0xffffffffu;
 static const uint kSelectionColors = 57u;
+// As in point_cloud_raster.cu: at most this radius, and one pixel for disks under half a pixel.
+static const float kMaxPointRadius = 32.0f;
 
 // Mirror src/rendering/point_cloud_style.hpp.
 static const uint SELECTION_PREVIEW_COLOR_INDEX = 256u;
@@ -98,8 +100,9 @@ bool splatOf(Parameters p, uint i, out Splat splat) {
         if (depth <= 0.0f && !orthographic) return false;
     }
     const float voxel = max(p.voxelSize, 1e-5f);
-    splat.radius = orthographic ? max(1, int(ceil(voxel * float(p.height) / max(p.orthoScale, 1e-5f) * 0.5f)))
-                                : max(1, int(ceil(voxel * p.focalY / max(depth, 1e-4f))));
+    const float radius = orthographic ? voxel * float(p.height) / max(p.orthoScale, 1e-5f) * 0.5f
+                                      : voxel * p.focalY / max(depth, 1e-4f);
+    splat.radius = radius <= 0.5f ? 0 : int(min(ceil(radius), kMaxPointRadius));
     Ptr<float, Access.Read> colors = (Ptr<float, Access.Read>)p.colors;
     float3 color = clamp(float3(colors[i * 3], colors[i * 3 + 1], colors[i * 3 + 2]), 0.0f, 1.0f);
     if (desaturate) color += (dot(color, float3(0.299f, 0.587f, 0.114f)) - color) * 0.75f;
@@ -113,13 +116,15 @@ bool splatOf(Parameters p, uint i, out Splat splat) {
         const float blend = isPreview ? SELECTION_PREVIEW_BLEND : SELECTION_COMMITTED_BLEND;
         color += (float3(tint[0], tint[1], tint[2]) - color) * blend;
         const float scale = isPreview ? SELECTION_PREVIEW_SCALE : SELECTION_COMMITTED_SCALE;
-        splat.radius = int(ceil(max(splat.radius + 1.0f, splat.radius * scale)));
+        const float base = max(float(splat.radius), 1.0f);
+        splat.radius = int(min(ceil(max(base + 1.0f, base * scale)), kMaxPointRadius));
     }
     const uint3 bytes = uint3(clamp(color, 0.0f, 1.0f) * 255.0f + 0.5f);
     splat.color = bytes.x | (bytes.y << 8) | (bytes.z << 16);
     splat.depth = asuint(max(depth, 0.0f));
-    splat.x = int(round(pixel.x));
-    splat.y = int(round(pixel.y));
+    // Halves go up: rounding them to even would send neighboring points to one pixel.
+    splat.x = int(floor(pixel.x + 0.5f));
+    splat.y = int(floor(pixel.y + 0.5f));
     return true;
 }
 

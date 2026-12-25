@@ -275,8 +275,9 @@ namespace lfs::rendering::pcraster {
             }
 
             const std::uint64_t packed = packDepthColor(depth, r, g, b);
-            const int center_x = static_cast<int>(rintf(pixel_x));
-            const int center_y = static_cast<int>(rintf(pixel_y));
+            // Halves go up: rounding them to even would send neighboring points to one pixel.
+            const int center_x = static_cast<int>(floorf(pixel_x + 0.5f));
+            const int center_y = static_cast<int>(floorf(pixel_y + 0.5f));
 
             if (radius == 0) {
                 if (center_x >= 0 && center_x < params.width &&

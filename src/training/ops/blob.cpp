@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "lfs/training/ops/blob.hpp"
+#include "core/assert.hpp"
 #include "lfs/training/ops/registry.hpp"
 #include <stdexcept>
 namespace lfs::training::kernels::blob_seeding {
@@ -28,5 +29,26 @@ namespace lfs::training::kernels::blob_seeding {
     }
     core::Tensor sweep_peaks(const core::Tensor& peaks, const core::Tensor& views, const core::Tensor& neighbors, const core::Tensor& bitmaps) {
         return operations(peaks).sweep(peaks, views, neighbors, bitmaps);
+    }
+    std::vector<std::pair<int, int>> collect_void_seed_cells(const core::Tensor& seal, const core::Tensor& alpha,
+                                                             const core::Tensor& mask, const core::Tensor& roi,
+                                                             const VoidCellQuery& query) {
+        if (query.pitch <= 0 || query.width <= 2 * query.pitch || query.height <= 2 * query.pitch)
+            return {};
+        const auto pixels = static_cast<size_t>(query.width) * query.height;
+        const auto is_byte = [](const core::Tensor& tensor) {
+            return tensor.dtype() == core::DataType::UInt8 || tensor.dtype() == core::DataType::Bool;
+        };
+        LFS_ASSERT_MSG(seal.is_valid() && alpha.is_valid() && seal.numel() == pixels && alpha.numel() == pixels &&
+                           is_byte(seal) && alpha.dtype() == core::DataType::Float32 &&
+                           (!mask.is_valid() || mask.numel() == pixels) && (!roi.is_valid() || roi.numel() == pixels),
+                       "Void seeding needs a byte seal, a Float32 alpha and maps of the frame size");
+        const auto dense = [](const core::Tensor& map, const core::DataType dtype) {
+            return map.is_valid() ? map.to(dtype).contiguous() : core::Tensor{};
+        };
+        return operations(alpha).void_cells(
+            seal.contiguous(), alpha.contiguous(),
+            dense(mask, mask.is_valid() && is_byte(mask) ? mask.dtype() : core::DataType::Float32),
+            dense(roi, core::DataType::Float32), query);
     }
 } // namespace lfs::training::kernels::blob_seeding

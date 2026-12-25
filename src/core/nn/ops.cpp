@@ -1907,38 +1907,43 @@ namespace lfs::core::nn {
                            float cy, float edge_rel_thresh) {
         LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::GPU &&
                            depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
-                           depth.shape()[0] == 1,
-                       "depth_to_normal expects [1, H, W] float32 GPU depth");
+                           depth.shape()[0] >= 1,
+                       "depth_to_normal expects [B, H, W] float32 GPU depth");
         LFS_ASSERT_MSG(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f &&
                            std::isfinite(cx) && std::isfinite(cy),
                        "depth_to_normal requires finite positive intrinsics");
         const Tensor d_c = depth.contiguous();
+        const int b = static_cast<int>(d_c.shape()[0]);
         const int h = static_cast<int>(d_c.shape()[1]);
         const int w = static_cast<int>(d_c.shape()[2]);
         Tensor m_s;
         const Tensor* m_c = nullptr;
         if (mask != nullptr && mask->is_valid()) {
             LFS_ASSERT_MSG(mask->device() == Device::GPU && mask->dtype() == DataType::Float32 &&
-                               mask->ndim() == 3 && mask->shape()[0] == 1 &&
+                               mask->ndim() == 3 && mask->shape()[0] == static_cast<std::size_t>(b) &&
                                mask->shape()[1] == static_cast<std::size_t>(h) &&
                                mask->shape()[2] == static_cast<std::size_t>(w),
-                           "depth_to_normal mask must match [1, H, W] float32 GPU depth");
+                           "depth_to_normal mask must match [B, H, W] float32 GPU depth");
             m_s = mask->contiguous();
             m_c = &m_s;
         }
         auto out = empty_like_shape(
-            d_c, TensorShape{std::vector<std::size_t>{1, static_cast<std::size_t>(h),
+            d_c, TensorShape{std::vector<std::size_t>{static_cast<std::size_t>(b),
+                                                      static_cast<std::size_t>(h),
                                                       static_cast<std::size_t>(w), 3}});
         if (runs_portable(d_c)) {
             const Tensor depth_host = d_c.cpu();
             const Tensor mask_host = m_c ? m_c->cpu() : Tensor();
-            const dense_map::DepthView view{.depth = depth_host.ptr<float>(), .mask = m_c ? mask_host.ptr<float>() : nullptr, .height = h, .width = w, .inv_fx = 1.0f / fx, .inv_fy = 1.0f / fy, .cx = cx, .cy = cy};
             Tensor normals = Tensor::empty(out.shape(), Device::CPU, DataType::Float32);
             float* const target = normals.ptr<float>();
-            for_each_row(h, [&](const int y) {
+            const std::size_t plane = static_cast<std::size_t>(h) * w;
+            for_each_row(b * h, [&](const int row) {
+                const int y = row % h;
+                const std::size_t offset = static_cast<std::size_t>(row / h) * plane;
+                const dense_map::DepthView view{.depth = depth_host.ptr<float>() + offset, .mask = m_c ? mask_host.ptr<float>() + offset : nullptr, .height = h, .width = w, .inv_fx = 1.0f / fx, .inv_fy = 1.0f / fy, .cx = cx, .cy = cy};
                 for (int x = 0; x < w; ++x) {
                     const auto n = dense_map::normal_at(view, x, y, edge_rel_thresh);
-                    float* const pixel = target + (static_cast<std::size_t>(y) * w + x) * 3;
+                    float* const pixel = target + (static_cast<std::size_t>(row) * w + x) * 3;
                     pixel[0] = n.x;
                     pixel[1] = n.y;
                     pixel[2] = n.z;
@@ -1952,7 +1957,8 @@ namespace lfs::core::nn {
                 : prepare_inputs_for_stream({&d_c}, out.stream());
         out.set_stream(stream);
         kernels::depth_to_normal(d_c.ptr<float>(), m_c ? m_c->ptr<float>() : nullptr,
-                                 out.ptr<float>(), h, w, fx, fy, cx, cy, edge_rel_thresh, stream);
+                                 out.ptr<float>(), h, w, fx, fy, cx, cy, edge_rel_thresh, stream,
+                                 b);
         return out;
     }
 
@@ -1960,13 +1966,14 @@ namespace lfs::core::nn {
                                 float rel_hi) {
         LFS_ASSERT_MSG(depth.is_valid() && depth.device() == Device::GPU &&
                            depth.dtype() == DataType::Float32 && depth.ndim() == 3 &&
-                           depth.shape()[0] == 1,
-                       "suppress_depth_edges expects [1, H, W] float32 GPU depth");
+                           depth.shape()[0] >= 1,
+                       "suppress_depth_edges expects [B, H, W] float32 GPU depth");
         LFS_ASSERT_MSG(mask.is_valid() && mask.device() == Device::GPU &&
                            mask.dtype() == DataType::Float32 && mask.shape() == depth.shape(),
-                       "suppress_depth_edges mask must match [1, H, W] float32 GPU depth");
+                       "suppress_depth_edges mask must match [B, H, W] float32 GPU depth");
         const Tensor d_c = depth.contiguous();
         const Tensor m_c = mask.contiguous();
+        const int b = static_cast<int>(d_c.shape()[0]);
         const int h = static_cast<int>(d_c.shape()[1]);
         const int w = static_cast<int>(d_c.shape()[2]);
         auto out = empty_like_shape(d_c, d_c.shape());
@@ -1976,10 +1983,13 @@ namespace lfs::core::nn {
             const float* const masks = mask_host.ptr<float>();
             Tensor suppressed = Tensor::empty(out.shape(), Device::CPU, DataType::Float32);
             float* const target = suppressed.ptr<float>();
-            for_each_row(h, [&](const int y) {
+            const std::size_t plane = static_cast<std::size_t>(h) * w;
+            for_each_row(b * h, [&](const int row) {
+                const int y = row % h;
+                const std::size_t offset = static_cast<std::size_t>(row / h) * plane;
                 for (int x = 0; x < w; ++x)
-                    target[static_cast<std::size_t>(y) * w + x] =
-                        dense_map::suppressed_mask_at(depths, masks, h, w, x, y, rel_lo, rel_hi);
+                    target[static_cast<std::size_t>(row) * w + x] = dense_map::suppressed_mask_at(
+                        depths + offset, masks + offset, h, w, x, y, rel_lo, rel_hi);
             });
             return out.copy_from(suppressed);
         }
@@ -1987,7 +1997,7 @@ namespace lfs::core::nn {
         const cudaStream_t stream = prepare_inputs_for_stream({&d_c, &m_c}, out.stream());
         out.set_stream(stream);
         kernels::suppress_depth_edges(d_c.ptr<float>(), m_c.ptr<float>(), out.ptr<float>(), h, w,
-                                      rel_lo, rel_hi, stream);
+                                      rel_lo, rel_hi, stream, b);
         return out;
     }
 

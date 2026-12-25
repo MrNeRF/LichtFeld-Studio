@@ -260,7 +260,8 @@ TEST_F(CameraPriorCache, KeyIdentityAndDepthNormalReloadContract) {
     dcam->set_depth_path(d_alt);
     EXPECT_FLOAT_EQ(dcam->load_and_get_depth(-1, 5).cpu().to_vector().front(), 0.75f);
     fail_depth = true;
-    EXPECT_THROW(dcam->load_and_get_depth(4, 0), std::runtime_error);
+    // A failed load warns, returns nothing and is not cached.
+    EXPECT_FALSE(dcam->load_and_get_depth(4, 0).is_valid());
     fail_depth = false;
     EXPECT_EQ(dcam->load_and_get_depth(4, 0).shape(), (S{2, 3}));
     dcam->adopt_undistortion(u), dcam->prepare_undistortion();

@@ -151,6 +151,21 @@ namespace lfs {
         SmallFields& add(std::string_view key, std::string value);
         SmallFields& add(std::string_view key, std::string_view value);
 
+        // Forward platform-width integral types (such as unsigned long / size_t
+        // on LP64 Darwin where size_t is distinct from uint64_t) without
+        // ambiguity against bool/int64_t/uint64_t/double.
+        template <std::signed_integral T>
+            requires(!std::same_as<T, std::int64_t>)
+        SmallFields& add(const std::string_view key, const T value) {
+            return add(key, static_cast<std::int64_t>(value));
+        }
+
+        template <std::unsigned_integral T>
+            requires(!std::same_as<T, bool> && !std::same_as<T, std::uint64_t>)
+        SmallFields& add(const std::string_view key, const T value) {
+            return add(key, static_cast<std::uint64_t>(value));
+        }
+
         [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
         [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
         // True once one or more add() calls were dropped by the capacity bound.

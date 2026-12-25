@@ -15,6 +15,7 @@
 #include <memory>
 #include <random>
 #include <stop_token>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -294,4 +295,94 @@ TEST(BlobSeeding, ViewsSharingACentreDoNotSupportEachOther) {
     const std::vector<uint64_t> visible(3, ~uint64_t{0});
     const auto neighbors = lfs::training::select_sweep_neighbors(views, visible, 1, 2);
     EXPECT_EQ(neighbors, (std::vector<int>{2, -1, 2, -1, 0, 1}));
+}
+
+namespace {
+    using Cells = std::vector<std::pair<int, int>>;
+
+    // Reference search over host maps; the GPU search has to return the same pixels in the same order.
+    Cells expected_void_cells(const Tensor& seal, const Tensor& alpha, const Tensor& mask, const Tensor& roi,
+                              const lfs::training::kernels::blob_seeding::VoidCellQuery& q) {
+        const auto* s = seal.ptr<uint8_t>();
+        const auto kept = [&](const size_t i) {
+            if (!mask.is_valid())
+                return true;
+            if (mask.dtype() == DataType::Float32)
+                return q.mask_is_seg_ignore ? mask.ptr<float>()[i] > q.mask_keep_min : mask.ptr<float>()[i] >= 0.5f;
+            return mask.ptr<uint8_t>()[i] > (q.mask_is_seg_ignore ? 250 : 0);
+        };
+        Cells cells;
+        for (int y = q.pitch; y < q.height - q.pitch; y += q.pitch)
+            for (int x = q.pitch; x < q.width - q.pitch; x += q.pitch) {
+                const size_t i = static_cast<size_t>(y) * q.width + x;
+                const size_t up = static_cast<size_t>(q.pitch) * q.width;
+                if (s[i] == 255 && s[i - q.pitch] == 255 && s[i + q.pitch] == 255 && s[i - up] == 255 && s[i + up] == 255 &&
+                    alpha.ptr<float>()[i] < 0.25f && (!roi.is_valid() || roi.ptr<float>()[i] > 0.0f) && kept(i))
+                    cells.emplace_back(x, y);
+            }
+        return cells;
+    }
+} // namespace
+
+// Fails if the GPU search for unfilled sealed pixels picks other pixels, or another order, than a scan over host maps.
+TEST(BlobSeeding, VoidCellSearchMatchesHostScan) {
+    namespace bs = lfs::training::kernels::blob_seeding;
+    std::mt19937 rng(11);
+    // Sizes on both sides of a grid multiple, odd ones included, since bytes are packed into words on some backends.
+    for (const auto& [width, height, pitch] : {std::array{64, 64, 16}, std::array{161, 113, 16}, std::array{97, 66, 5},
+                                               std::array{33, 49, 16}, std::array{176, 80, 16}}) {
+        SCOPED_TRACE(testing::Message() << width << "x" << height << " pitch " << pitch);
+        const size_t n = static_cast<size_t>(width) * height;
+        const auto h = static_cast<size_t>(height), w = static_cast<size_t>(width);
+        auto seal = Tensor::empty({h, w}, Device::CPU, DataType::UInt8);
+        auto alpha = Tensor::empty({1, h, w}, Device::CPU);
+        auto byte_mask = Tensor::empty({h, w}, Device::CPU, DataType::UInt8);
+        auto bool_mask = Tensor::empty({h, w}, Device::CPU, DataType::Bool);
+        auto float_mask = Tensor::empty({h, w}, Device::CPU);
+        auto roi = Tensor::empty({h, w}, Device::CPU);
+        constexpr std::array<uint8_t, 4> bytes{0, 1, 251, 255};
+        constexpr std::array<float, 5> alphas{0.0f, 0.1f, 0.2499f, 0.25f, 0.9f};
+        constexpr std::array<float, 5> weights{0.0f, 0.4f, 0.5f, 0.98f, 1.0f};
+        for (size_t i = 0; i < n; ++i) {
+            seal.ptr<uint8_t>()[i] = rng() % 16 == 0 ? 254 : 255;
+            alpha.ptr<float>()[i] = alphas[rng() % alphas.size()];
+            byte_mask.ptr<uint8_t>()[i] = bytes[rng() % bytes.size()];
+            bool_mask.ptr<uint8_t>()[i] = rng() % 2;
+            float_mask.ptr<float>()[i] = weights[rng() % weights.size()];
+            roi.ptr<float>()[i] = rng() % 3 == 0 ? 0.0f : 0.5f;
+        }
+        size_t found = 0;
+        for (const auto& mask : {Tensor(), byte_mask, bool_mask, float_mask})
+            for (const auto& region : {Tensor(), roi})
+                for (const bool seg_ignore : {false, true}) {
+                    const bs::VoidCellQuery query{.width = width, .height = height, .pitch = pitch, .mask_is_seg_ignore = seg_ignore, .mask_keep_min = 0.975f};
+                    const auto expected = expected_void_cells(seal, alpha, mask, region, query);
+                    const auto on_gpu = [](const Tensor& map) { return map.is_valid() ? map.gpu() : Tensor(); };
+                    EXPECT_EQ(bs::collect_void_seed_cells(seal.gpu(), alpha.gpu(), on_gpu(mask), on_gpu(region), query), expected)
+                        << "mask " << (mask.is_valid() ? static_cast<int>(mask.dtype()) : -1) << " roi " << region.is_valid()
+                        << " seg_ignore " << seg_ignore;
+                    found += expected.size();
+                }
+        EXPECT_GT(found, 0u);
+    }
+}
+
+// Fails if a frame with fewer hits than asked for returns them, or a frame with exactly enough returns none.
+TEST(BlobSeeding, VoidCellSearchReturnsNothingBelowTheMinimum) {
+    namespace bs = lfs::training::kernels::blob_seeding;
+    constexpr size_t size = 96;
+    const auto seal = Tensor::full({size, size}, 255.0f, Device::CPU, DataType::UInt8).gpu();
+    const auto alpha = Tensor::zeros({size, size}, Device::GPU);
+    bs::VoidCellQuery query{.width = size, .height = size, .min_cells = 16};
+    const auto cells = bs::collect_void_seed_cells(seal, alpha, {}, {}, query);
+    ASSERT_EQ(cells.size(), 16u);
+    EXPECT_EQ(cells.front(), (std::pair{16, 16}));
+    EXPECT_EQ(cells[1], (std::pair{32, 16}));
+    EXPECT_EQ(cells.back(), (std::pair{64, 64}));
+    query.min_cells = 17;
+    EXPECT_TRUE(bs::collect_void_seed_cells(seal, alpha, {}, {}, query).empty());
+    query.width = query.height = 32;
+    EXPECT_TRUE(bs::collect_void_seed_cells(Tensor::full({32, 32}, 255.0f, Device::CPU, DataType::UInt8).gpu(),
+                                            Tensor::zeros({32, 32}, Device::GPU), {}, {}, query)
+                    .empty());
 }

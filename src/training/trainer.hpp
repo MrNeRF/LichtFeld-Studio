@@ -1545,7 +1545,7 @@ namespace lfs::training {
         // in-place writes behind in-flight reads — GPU-side only, no CPU stall.
         // Lock order: render_mutex_ → stream_sync_mutex_ (leaf; only CUDA
         // record/wait calls under it).
-        static constexpr size_t READER_DONE_RING = 4;
+        static constexpr size_t READER_DONE_RING = 8;
         std::unique_ptr<lfs::core::TensorFence> params_ready_event_;
         bool params_ready_recorded_ = false;
         std::uint64_t params_ready_revision_ = 0;

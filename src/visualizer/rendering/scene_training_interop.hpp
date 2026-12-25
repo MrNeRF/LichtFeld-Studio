@@ -23,6 +23,8 @@ namespace lfs::vis {
         // Never blocks. True when the renderer may enter the shared arena now; otherwise
         // the request keeps its place and the caller polls again.
         virtual bool pollOrReserveArenaForRender(bool /*explicit_edit*/, bool /*trainer_running*/) { return true; }
+        // True when renders during training use scratch of their own, so they need no turn on the arena.
+        virtual bool rendersWithPrivateScratch() const { return true; }
         virtual void harvestCompletedGpuTimings() {}
         virtual double passiveHandoffWaitMs() const { return 0.0; }
         virtual bool waitForArenaHandoff(std::chrono::milliseconds) { return true; }

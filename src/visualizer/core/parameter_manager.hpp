@@ -162,7 +162,8 @@ namespace lfs::vis {
             const std::filesystem::path& data_path,
             const std::filesystem::path& output_path) const;
 
-        [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks, bool preview = false);
+        [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks, bool preview = false,
+                                                   bool from_camera_masks = false);
         void syncCameraMaskAutoMode(bool has_camera_masks,
                                     bool any_dataset_file_mask,
                                     bool any_camera_has_alpha);

@@ -244,9 +244,9 @@ namespace lfs::core::nn::model_ops {
     }
 
     Tensor normalize_rgb(const Tensor& image, const Tensor& mean, const Tensor& stddev, const DataType dtype) {
-        LFS_ASSERT_MSG(image.is_valid() && image.ndim() == 4 && image.size(0) == 1 && image.size(1) == 3 &&
+        LFS_ASSERT_MSG(image.is_valid() && image.ndim() == 4 && image.size(0) >= 1 && image.size(1) == 3 &&
                            image.dtype() == DataType::Float32,
-                       "RGB normalization expects a Float32 [1, 3, H, W] image");
+                       "RGB normalization expects Float32 [B, 3, H, W] images");
         LFS_ASSERT_MSG(mean.numel() == 3 && stddev.numel() == 3 && mean.dtype() == DataType::Float32 &&
                            stddev.dtype() == DataType::Float32,
                        "RGB normalization expects three Float32 means and deviations");
@@ -257,7 +257,8 @@ namespace lfs::core::nn::model_ops {
         auto out = Tensor::empty(source.shape(), source.device(), dtype);
         const cudaStream_t stream = prepare({&source, &mean_c, &stddev_c}, {&out});
         kernels::normalize_rgb(source.ptr<float>(), mean_c.ptr<float>(), stddev_c.ptr<float>(), out.data_ptr(),
-                               static_cast<int>(source.size(2) * source.size(3)), dtype, stream);
+                               static_cast<int>(source.size(2) * source.size(3)), dtype, stream,
+                               static_cast<int>(source.size(0)));
         return out;
 #else
         return {};
@@ -284,22 +285,103 @@ namespace lfs::core::nn::model_ops {
 #endif
     }
 
-    Tensor layer_norm_welford(const Tensor& x, const Tensor& weight, const Tensor& bias, const float eps) {
+    Tensor layer_norm_welford(const Tensor& x, const Tensor& weight, const Tensor& bias, const float eps,
+                              const DataType dtype) {
         LFS_ASSERT_MSG(x.ndim() == 3 && x.size(2) % 4 == 0 && x.dtype() == DataType::Float32 &&
                            weight.dtype() == DataType::Float32 && bias.dtype() == DataType::Float32,
                        "Float32 transformer norm shape or dtype mismatch");
+        LFS_ASSERT_MSG(dtype == DataType::Float32 || dtype == DataType::Float16,
+                       "Float32 transformer norm stores Float32 or Float16");
         if (!runs_fused(x))
-            return layer_norm(x, weight, bias, eps);
+            return layer_norm(x, weight, bias, eps).to(dtype);
 #if LFS_HAS_CUDA
         const Tensor source = x.contiguous();
-        auto out = Tensor::empty(source.shape(), source.device(), source.dtype());
+        auto out = Tensor::empty(source.shape(), source.device(), dtype);
         const cudaStream_t stream = prepare({&source, &weight, &bias}, {&out});
-        kernels::layer_norm_fp32_welford(source.ptr<float>(), weight.ptr<float>(), bias.ptr<float>(), out.ptr<float>(),
-                                         static_cast<int>(source.size(0) * source.size(1)),
-                                         static_cast<int>(source.size(2)), eps, stream);
+        const int rows = static_cast<int>(source.size(0) * source.size(1)), cols = static_cast<int>(source.size(2));
+        if (dtype == DataType::Float16)
+            kernels::layer_norm_fp32_welford_to_fp16(source.ptr<float>(), weight.ptr<float>(), bias.ptr<float>(),
+                                                     out.data_ptr(), rows, cols, eps, stream);
+        else
+            kernels::layer_norm_fp32_welford(source.ptr<float>(), weight.ptr<float>(), bias.ptr<float>(),
+                                             out.ptr<float>(), rows, cols, eps, stream);
         return out;
 #else
         return {};
+#endif
+    }
+
+    Tensor add_scaled_residual(const Tensor& x, const Tensor& residual, const Tensor& gamma,
+                               const Tensor* const slot) {
+        LFS_ASSERT_MSG(x.is_valid() && x.dtype() == DataType::Float32 && x.numel() > 0 &&
+                           residual.numel() == x.numel() && gamma.dtype() == DataType::Float32 &&
+                           gamma.numel() == x.size(x.ndim() - 1),
+                       "Scaled residual expects a Float32 state, an equally large residual and one factor per channel");
+        if (!runs_fused(x) || residual.dtype() != DataType::Float16)
+            return x.add(residual.reshape(x.shape()).to(DataType::Float32).mul(gamma));
+#if LFS_HAS_CUDA
+        const Tensor source = x.contiguous(), addend = residual.contiguous(), factors = gamma.contiguous();
+        const bool fits = slot != nullptr && slot->is_valid() && slot->dtype() == DataType::Float32 &&
+                          slot->device() == source.device() && slot->shape() == source.shape() &&
+                          same_backend(*slot, source) && slot->is_contiguous();
+        Tensor out = fits ? *slot : Tensor::empty(source.shape(), source.device(), DataType::Float32);
+        const cudaStream_t stream = prepare({&source, &addend, &factors}, {&out});
+        const auto cols = source.size(source.ndim() - 1);
+        kernels::residual_add_scaled_fp16_to_fp32(source.ptr<float>(), addend.data_ptr(), factors.ptr<float>(),
+                                                  out.ptr<float>(), static_cast<int>(source.numel() / cols),
+                                                  static_cast<int>(cols), stream);
+        return out;
+#else
+        (void)slot;
+        return {};
+#endif
+    }
+
+    void embed_tokens(const Tensor& class_token, const Tensor& tokens, const Tensor& positions, Tensor& slot) {
+        LFS_ASSERT_MSG(tokens.is_valid() && tokens.ndim() == 3 && class_token.numel() == tokens.size(2) &&
+                           positions.numel() == (tokens.size(1) + 1) * tokens.size(2) &&
+                           class_token.dtype() == tokens.dtype() && positions.dtype() == tokens.dtype() &&
+                           same_backend(class_token, tokens) && same_backend(positions, tokens),
+                       "Token embedding expects matching class token, tokens and position embedding");
+        const auto batch = tokens.size(0), count = tokens.size(1), channels = tokens.size(2);
+        const TensorShape shape{batch, count + 1, channels};
+        if (!slot.is_valid() || slot.shape() != shape || slot.dtype() != tokens.dtype() ||
+            slot.device() != tokens.device() || !same_backend(slot, tokens))
+            slot = Tensor::empty_like(tokens, shape, tokens.dtype());
+        if (!runs_fused(tokens)) {
+            const Tensor added = positions.reshape(TensorShape{1, count + 1, channels});
+            slot.slice(1, 0, 1).copy_from(class_token.reshape(TensorShape{1, 1, channels})
+                                              .add(added.slice(1, 0, 1))
+                                              .expand(TensorShape{batch, 1, channels}));
+            slot.slice(1, 1, count + 1).copy_from(tokens.add(added.slice(1, 1, count + 1)));
+            return;
+        }
+#if LFS_HAS_CUDA
+        const Tensor cls = class_token.contiguous(), patches = tokens.contiguous(), added = positions.contiguous();
+        const cudaStream_t stream = prepare({&cls, &patches, &added}, {&slot});
+        kernels::concat_cls_add_pe(cls.data_ptr(), patches.data_ptr(), added.data_ptr(), slot.data_ptr(),
+                                   static_cast<int>(batch), static_cast<int>(count), static_cast<int>(channels),
+                                   tokens.dtype(), stream);
+#endif
+    }
+
+    void scale_items(Tensor& data, const std::vector<float>& factors) {
+        LFS_ASSERT_MSG(data.is_valid() && data.dtype() == DataType::Float32 && data.ndim() >= 1 &&
+                           data.size(0) == factors.size(),
+                       "Item scaling expects Float32 data with one factor per item");
+        std::vector<std::size_t> broadcast(data.ndim(), 1);
+        broadcast[0] = factors.size();
+        const Tensor scales =
+            Tensor::from_vector(factors, TensorShape(broadcast), Device::CPU).to(Device::GPU);
+        if (!runs_fused(data)) {
+            data = data.mul(scales);
+            return;
+        }
+#if LFS_HAS_CUDA
+        data = data.contiguous();
+        const cudaStream_t stream = prepare({&data, &scales}, {&data});
+        kernels::scale_batch_slices_f32(data.ptr<float>(), scales.ptr<float>(), static_cast<int>(data.size(0)),
+                                        static_cast<int>(data.numel() / data.size(0)), stream);
 #endif
     }
 

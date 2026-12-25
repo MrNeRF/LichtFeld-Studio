@@ -92,6 +92,8 @@ namespace lfs::vis {
         glm::vec3 last_navigation_translation_{0.0f};
         bool navigation_pose_valid_ = false;
         std::chrono::steady_clock::time_point camera_settle_deadline_{};
+        // Start of the last navigation render beside running training.
+        std::chrono::steady_clock::time_point last_private_nav_render_time_{};
         bool temporal_settle_pending_ = false;
         std::chrono::steady_clock::time_point temporal_settle_deadline_{};
         std::atomic<DirtyMask> training_refresh_dirty_{0};

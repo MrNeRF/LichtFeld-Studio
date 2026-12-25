@@ -453,18 +453,14 @@ namespace lfs::core::nn::models {
         return conv_transpose2d(x, ww, bb, p, &ws);
     }
 
-    Tensor Da3Metric::gemm_nn(const Tensor& x, std::string_view weight, std::string_view bias,
-                              Activation activation) {
-        return gemm(x, w(weight), false, true, &w(bias), activation);
-    }
-
-    Tensor Da3Metric::transformer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias) {
+    Tensor Da3Metric::transformer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,
+                                       const DataType dtype) {
         if (!config_.fp32_transformer_state)
             return layer_norm(x, weight, bias, config_.norm_eps);
         LFS_ASSERT_MSG(x.ndim() == 3 && x.shape()[2] % 4 == 0 && x.dtype() == DataType::Float32 &&
                            weight.dtype() == DataType::Float32 && bias.dtype() == DataType::Float32,
                        "DA3 FP32 transformer norm shape or dtype mismatch");
-        return model_ops::layer_norm_welford(x, weight, bias, config_.norm_eps);
+        return model_ops::layer_norm_welford(x, weight, bias, config_.norm_eps, dtype);
     }
 
     Tensor Da3Metric::res_conv_unit(const Tensor& x, std::string_view prefix) {
@@ -476,48 +472,74 @@ namespace lfs::core::nn::models {
         return x.add(y);
     }
 
-    Tensor Da3Metric::vit_block(const Tensor& x, int index) {
-        auto n1 = transformer_norm(x, w(block_name(index, "norm1.weight")),
-                                   w(block_name(index, "norm1.bias")));
-        auto qkv = gemm_nn(config_.fp32_transformer_state ? as_compute(std::move(n1), compute_) : n1,
-                           block_name(index, "attn.qkv.weight"),
-                           block_name(index, "attn.qkv.bias"));
-        auto split = split_qkv(qkv, config_.num_heads);
-        auto attn = merge_heads(attention(split[0], split[1], split[2], nullptr, 0.0f,
-                                          config_.fp32_transformer_state));
-        Tensor y;
+    void Da3Metric::ensure_block_weights() {
+        if (static_cast<int>(block_weights_.size()) == config_.num_blocks)
+            return;
+        block_weights_.resize(static_cast<std::size_t>(config_.num_blocks));
+        for (int i = 0; i < config_.num_blocks; ++i) {
+            auto& bw = block_weights_[static_cast<std::size_t>(i)];
+            bw.norm1_w = &w(block_name(i, "norm1.weight"));
+            bw.norm1_b = &w(block_name(i, "norm1.bias"));
+            bw.qkv_w = &w(block_name(i, "attn.qkv.weight"));
+            bw.qkv_b = &w(block_name(i, "attn.qkv.bias"));
+            bw.proj_w = &w(block_name(i, "attn.proj.weight"));
+            bw.proj_b = &w(block_name(i, "attn.proj.bias"));
+            bw.ls1_gamma = &w(block_name(i, "ls1.gamma"));
+            bw.norm2_w = &w(block_name(i, "norm2.weight"));
+            bw.norm2_b = &w(block_name(i, "norm2.bias"));
+            bw.fc1_w = &w(block_name(i, "mlp.fc1.weight"));
+            bw.fc1_b = &w(block_name(i, "mlp.fc1.bias"));
+            bw.fc2_w = &w(block_name(i, "mlp.fc2.weight"));
+            bw.fc2_b = &w(block_name(i, "mlp.fc2.bias"));
+            bw.ls2_gamma = &w(block_name(i, "ls2.gamma"));
+        }
+    }
+
+    Tensor Da3Metric::vit_block(const Tensor& x, int index, const Tensor* out_slot) {
+        ensure_block_weights();
+        const auto& bw = block_weights_[static_cast<std::size_t>(index)];
+        const std::size_t batch = x.shape()[0];
+        const std::size_t seq = x.shape()[1];
+        const std::size_t dim = x.shape()[2];
+        // The tokens of all items form the rows of one matrix product.
+        const auto flat = shape_of({batch * seq, dim});
+
+        const auto attend = [&](const Tensor& normed) {
+            const auto qkv = gemm(normed.reshape(flat), *bw.qkv_w, false, true, bw.qkv_b)
+                                 .reshape(shape_of({batch, seq, 3 * dim}));
+            const auto split = split_qkv(qkv, config_.num_heads);
+            return merge_heads(attention(split[0], split[1], split[2], nullptr, 0.0f,
+                                         config_.fp32_transformer_state))
+                .reshape(flat);
+        };
+
         if (config_.fp32_transformer_state) {
-            auto res = gemm_nn(attn, block_name(index, "attn.proj.weight"),
-                               block_name(index, "attn.proj.bias"));
-            res = res.to(DataType::Float32).mul(w(block_name(index, "ls1.gamma")));
-            y = x.add(res);
-        } else {
-            y = gemm(attn, w(block_name(index, "attn.proj.weight")), false, true,
-                     &w(block_name(index, "attn.proj.bias")), Activation::None, &x,
-                     &w(block_name(index, "ls1.gamma")));
+            const auto n1 = transformer_norm(x, *bw.norm1_w, *bw.norm1_b, compute_);
+            const auto proj = gemm(attend(n1), *bw.proj_w, false, true, bw.proj_b);
+            const auto y = model_ops::add_scaled_residual(x, proj, *bw.ls1_gamma);
+
+            const auto n2 = transformer_norm(y, *bw.norm2_w, *bw.norm2_b, compute_);
+            auto h = gemm(n2.reshape(flat), *bw.fc1_w, false, true, bw.fc1_b, Activation::GeluErf);
+            if (batch == 1)
+                h = h.reshape(shape_of({1, seq, h.shape()[1]}));
+            const auto res = model_ops::linear_split_k(h, *bw.fc2_w, *bw.fc2_b);
+            return model_ops::add_scaled_residual(y, res, *bw.ls2_gamma, out_slot);
         }
 
-        auto n2 = transformer_norm(y, w(block_name(index, "norm2.weight")),
-                                   w(block_name(index, "norm2.bias")));
-        auto h = gemm_nn(config_.fp32_transformer_state ? as_compute(std::move(n2), compute_) : n2,
-                         block_name(index, "mlp.fc1.weight"),
-                         block_name(index, "mlp.fc1.bias"), Activation::GeluErf);
-        if (config_.fp32_transformer_state) {
-            auto res = model_ops::linear_split_k(h, w(block_name(index, "mlp.fc2.weight")),
-                                                 w(block_name(index, "mlp.fc2.bias")));
-            res = res.to(DataType::Float32).mul(w(block_name(index, "ls2.gamma")));
-            return y.add(res);
-        }
-        return gemm(h, w(block_name(index, "mlp.fc2.weight")), false, true,
-                    &w(block_name(index, "mlp.fc2.bias")), Activation::None, &y,
-                    &w(block_name(index, "ls2.gamma")));
+        const auto x_2d = x.reshape(flat);
+        const auto y_2d = gemm(attend(transformer_norm(x, *bw.norm1_w, *bw.norm1_b, x.dtype())),
+                               *bw.proj_w, false, true, bw.proj_b, Activation::None, &x_2d, bw.ls1_gamma);
+        const auto n2 = transformer_norm(y_2d.reshape(x.shape()), *bw.norm2_w, *bw.norm2_b, x.dtype());
+        const auto h = gemm(n2.reshape(flat), *bw.fc1_w, false, true, bw.fc1_b, Activation::GeluErf);
+        return gemm(h, *bw.fc2_w, false, true, bw.fc2_b, Activation::None, &y_2d, bw.ls2_gamma)
+            .reshape(x.shape());
     }
 
     Tensor Da3Metric::interpolate_pos_embed(int batch, int token_h, int token_w, DataType dtype,
                                             cudaStream_t stream) {
+        (void)batch;
         if (position_cache_.is_valid() && position_cache_h_ == token_h &&
             position_cache_w_ == token_w &&
-            position_cache_.shape()[0] == static_cast<std::size_t>(batch) &&
             position_cache_.dtype() == dtype) {
             position_cache_.set_stream(stream);
             return position_cache_;
@@ -659,7 +681,7 @@ namespace lfs::core::nn::models {
             active_slot = next_slot;
         }
 
-        auto normed = transformer_norm(x, w("backbone.norm.weight"), w("backbone.norm.bias"));
+        auto normed = transformer_norm(x, w("backbone.norm.weight"), w("backbone.norm.bias"), x.dtype());
         auto cls_vec = normed.slice(1, 0, 1).squeeze(1).to(DataType::Float32);
         auto patch_mean = normed.slice(1, 1, normed.shape()[1]).mean(1).to(DataType::Float32);
         ActivationArena::bind(nullptr);
@@ -670,14 +692,21 @@ namespace lfs::core::nn::models {
 
     lfs::Result<Da3Outputs> Da3Metric::forward(const Tensor& image,
                                                const Da3ForwardOptions& options) {
-        if (!image.is_valid() || image.ndim() != 4 || image.shape()[0] != 1 || image.shape()[1] != 3)
-            return da3_error(lfs::ErrorCode::InvalidArgument, "DA3 image must be [1, 3, H, W]");
+        if (!image.is_valid() || image.ndim() != 4 || image.shape()[0] == 0 || image.shape()[1] != 3)
+            return da3_error(lfs::ErrorCode::InvalidArgument, "DA3 image must be [B, 3, H, W]");
         if (image.device() != Device::GPU)
             return da3_error(lfs::ErrorCode::InvalidArgument, "DA3 image must be on the GPU");
         if (!weights_.empty() && !model_ops::same_backend(image, weights_.begin()->second))
             return da3_error(lfs::ErrorCode::InvalidArgument,
                              "DA3 image and weights must be on the same GPU backend");
+        if (!options.batch_intrinsics.empty() &&
+            options.batch_intrinsics.size() != image.shape()[0]) {
+            return da3_error(lfs::ErrorCode::InvalidArgument,
+                             "DA3 batch_intrinsics length must match image batch size");
+        }
 
+        const std::size_t batch_sz = image.shape()[0];
+        const int batch = static_cast<int>(batch_sz);
         const int img_h = static_cast<int>(image.shape()[2]);
         const int img_w = static_cast<int>(image.shape()[3]);
         int token_h = 0, token_w = 0;
@@ -752,40 +781,45 @@ namespace lfs::core::nn::models {
             conv2d_workspace_bytes(normalized.shape(), pw.shape(), patch, normalized.dtype()),
             normalized);
         auto conv = conv2d(normalized, pw, &pb, patch, &pws);
-        auto tokens = conv.reshape(shape_of({1, static_cast<std::size_t>(config_.embed_dim),
-                                             static_cast<std::size_t>(token_h * token_w)}))
+        const int num_patches = token_h * token_w;
+        auto tokens = conv.reshape(shape_of({batch_sz, static_cast<std::size_t>(config_.embed_dim),
+                                             static_cast<std::size_t>(num_patches)}))
                           .permute({0, 2, 1})
                           .contiguous();
-        if (config_.fp32_transformer_state && tokens.dtype() != DataType::Float32)
-            tokens = tokens.to(DataType::Float32);
-        auto cls = config_.fp32_transformer_state ? w("backbone.cls_token")
+        const DataType vit_dtype = config_.fp32_transformer_state ? DataType::Float32 : compute_;
+        if (tokens.dtype() != vit_dtype)
+            tokens = tokens.to(vit_dtype);
+        auto cls = vit_dtype == DataType::Float32 ? w("backbone.cls_token")
                                                   : as_compute(w("backbone.cls_token"), compute_);
-        Tensor x = model_ops::concat_contiguous(cls, tokens, 1);
-        auto pe = interpolate_pos_embed(
-            1, token_h, token_w,
-            config_.fp32_transformer_state ? DataType::Float32 : compute_, fwd_stream);
-        x = x.add(pe);
+        auto pe = interpolate_pos_embed(1, token_h, token_w, vit_dtype, fwd_stream);
 
         // 3. DINOv2 ViT-L 24 blocks, capturing taps [4, 11, 17, 23].
         encoder_hold_.resize(config_.tap_indices.size());
+        const auto vit_shape = shape_of({batch_sz, static_cast<std::size_t>(num_patches + 1),
+                                         static_cast<std::size_t>(config_.embed_dim)});
         {
             ActivationArena::bind(nullptr);
-            model_ops::recapture(block_hold_[0], x);
-            x = block_hold_[0];
+            for (auto& slot : block_hold_) {
+                if (!slot.is_valid() || slot.dtype() != vit_dtype || slot.shape() != vit_shape)
+                    slot = Tensor::empty(vit_shape, device_, vit_dtype);
+                slot.set_stream(fwd_stream);
+            }
+            model_ops::embed_tokens(cls, tokens, pe, block_hold_[0]);
             ActivationArena::bind(&arena_);
             arena_.rewind(0);
         }
+        Tensor x = block_hold_[0];
         std::size_t tap_cursor = 0;
         int active_slot = 0;
         for (int i = 0; i < config_.num_blocks; ++i) {
-            auto next = vit_block(x, i);
+            const int next_slot = 1 - active_slot;
+            auto next = vit_block(x, i, &block_hold_[next_slot]);
             const bool keep = tap_cursor < config_.tap_indices.size() &&
                               config_.tap_indices[tap_cursor] == i;
-            const int next_slot = 1 - active_slot;
             ActivationArena::bind(nullptr);
             model_ops::recapture(block_hold_[next_slot], next);
             if (keep) {
-                model_ops::recapture(encoder_hold_[tap_cursor], next);
+                model_ops::recapture(encoder_hold_[tap_cursor], block_hold_[next_slot]);
                 ++tap_cursor;
             }
             x = block_hold_[next_slot];
@@ -802,20 +836,24 @@ namespace lfs::core::nn::models {
             const auto& ln_w = w("backbone.norm.weight");
             const auto& ln_b = w("backbone.norm.bias");
             for (int s = 0; s < 4; ++s) {
-                auto normed = transformer_norm(encoder_hold_[s], ln_w, ln_b);
-                if (s == 3) {
+                auto normed = transformer_norm(encoder_hold_[s], ln_w, ln_b, encoder_hold_[s].dtype());
+                if (s == 3 && options.compute_global_desc) {
                     auto cls_f32 = normed.slice(1, 0, 1).squeeze(1).to(DataType::Float32);
                     auto mean_f32 =
                         normed.slice(1, 1, normed.shape()[1]).mean(1).to(DataType::Float32);
                     ActivationArena::bind(nullptr);
-                    global_desc_hold = Tensor::cat({cls_f32, mean_f32}, 0).contiguous();
+                    if (batch == 1) {
+                        global_desc_hold = Tensor::cat({cls_f32, mean_f32}, 0).contiguous();
+                    } else {
+                        global_desc_hold = Tensor::cat({cls_f32.unsqueeze(1), mean_f32.unsqueeze(1)}, 1).contiguous();
+                    }
                     ActivationArena::bind(&arena_);
                 }
                 auto spatial =
                     normed.slice(1, 1, normed.shape()[1])
                         .permute({0, 2, 1})
                         .contiguous()
-                        .reshape(shape_of({1, static_cast<std::size_t>(config_.embed_dim),
+                        .reshape(shape_of({batch_sz, static_cast<std::size_t>(config_.embed_dim),
                                            static_cast<std::size_t>(token_h),
                                            static_cast<std::size_t>(token_w)}));
                 spatial = as_compute(std::move(spatial), compute_);
@@ -901,14 +939,50 @@ namespace lfs::core::nn::models {
                 d_enc = resize2d(d_enc, img_h, img_w, ResizeMode::Bilinear,
                                  CoordTransform::HalfPixel);
             }
-            if (options.intrinsics.valid()) {
+            const auto item_intrinsics = [&](const int b) -> Da3Intrinsics {
+                if (!options.batch_intrinsics.empty())
+                    return options.batch_intrinsics[static_cast<std::size_t>(b)];
+                return options.intrinsics;
+            };
+            const auto intrinsics_equal = [](const Da3Intrinsics& a, const Da3Intrinsics& b) {
+                return a.fx == b.fx && a.fy == b.fy && a.cx == b.cx && a.cy == b.cy;
+            };
+            bool uniform_intrinsics = true;
+            const Da3Intrinsics k0 = item_intrinsics(0);
+            for (int b = 1; b < batch; ++b) {
+                if (!intrinsics_equal(item_intrinsics(b), k0)) {
+                    uniform_intrinsics = false;
+                    break;
+                }
+            }
+
+            if (uniform_intrinsics) {
+                if (k0.valid()) {
+                    const double sx = static_cast<double>(enc_w) / static_cast<double>(img_w);
+                    const double sy = static_cast<double>(enc_h) / static_cast<double>(img_h);
+                    const double f_proc =
+                        0.5 * (static_cast<double>(k0.fx) * sx + static_cast<double>(k0.fy) * sy);
+                    metric_scale = static_cast<float>(f_proc / static_cast<double>(config_.canonical_focal));
+                    d_enc = d_enc.mul(metric_scale);
+                }
+            } else {
                 const double sx = static_cast<double>(enc_w) / static_cast<double>(img_w);
                 const double sy = static_cast<double>(enc_h) / static_cast<double>(img_h);
-                const double f_proc =
-                    0.5 * (static_cast<double>(options.intrinsics.fx) * sx +
-                           static_cast<double>(options.intrinsics.fy) * sy);
-                metric_scale = static_cast<float>(f_proc / static_cast<double>(config_.canonical_focal));
-                d_enc = d_enc.mul(metric_scale);
+                std::vector<float> scales(batch_sz, 1.0f);
+                bool any_scaled = false;
+                for (int b = 0; b < batch; ++b) {
+                    const auto kb = item_intrinsics(b);
+                    if (kb.valid()) {
+                        const double f_proc =
+                            0.5 * (static_cast<double>(kb.fx) * sx + static_cast<double>(kb.fy) * sy);
+                        scales[static_cast<std::size_t>(b)] =
+                            static_cast<float>(f_proc / static_cast<double>(config_.canonical_focal));
+                        any_scaled = true;
+                    }
+                }
+                metric_scale = scales[0];
+                if (any_scaled)
+                    model_ops::scale_items(d_enc, scales);
             }
 
             Tensor s_enc;
@@ -942,16 +1016,23 @@ namespace lfs::core::nn::models {
             if (options.compute_normal) {
                 const float default_f =
                     0.85f * std::hypot(static_cast<float>(img_w), static_cast<float>(img_h));
-                const float fx = options.intrinsics.valid() ? options.intrinsics.fx : default_f;
-                const float fy = options.intrinsics.valid() ? options.intrinsics.fy : default_f;
-                const float cx = (options.intrinsics.valid() && options.intrinsics.cx > 0.0f)
-                                     ? options.intrinsics.cx
-                                     : 0.5f * static_cast<float>(img_w);
-                const float cy = (options.intrinsics.valid() && options.intrinsics.cy > 0.0f)
-                                     ? options.intrinsics.cy
-                                     : 0.5f * static_cast<float>(img_h);
-                normal_out = depth_to_normal(depth_out, &mask_out, fx, fy, cx, cy,
-                                             options.normal_edge_rel_thresh);
+                const auto derive = [&](const Tensor& depth, const Tensor& mask, const Da3Intrinsics& k) {
+                    const float fx = k.valid() ? k.fx : default_f;
+                    const float fy = k.valid() ? k.fy : default_f;
+                    const float cx = (k.valid() && k.cx > 0.0f) ? k.cx : 0.5f * static_cast<float>(img_w);
+                    const float cy = (k.valid() && k.cy > 0.0f) ? k.cy : 0.5f * static_cast<float>(img_h);
+                    return depth_to_normal(depth, &mask, fx, fy, cx, cy, options.normal_edge_rel_thresh);
+                };
+                if (uniform_intrinsics) {
+                    normal_out = derive(depth_out, mask_out, k0);
+                } else {
+                    std::vector<Tensor> normals;
+                    normals.reserve(batch_sz);
+                    for (std::size_t b = 0; b < batch_sz; ++b)
+                        normals.push_back(derive(depth_out.slice(0, b, b + 1), mask_out.slice(0, b, b + 1),
+                                                 item_intrinsics(static_cast<int>(b))));
+                    normal_out = Tensor::cat(normals, 0);
+                }
             }
             if (options.suppress_depth_edges)
                 mask_out = suppress_depth_edges(depth_out, mask_out, 0.06f, 0.12f);

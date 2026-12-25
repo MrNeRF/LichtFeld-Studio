@@ -327,8 +327,14 @@ namespace {
             const size_t outliers = linear ? 0 : n / 50;
             for (size_t slot = 0; slot < 6; ++slot) {
                 const double quantum = slot == 5 && storage != ops::ShStorage::Float32 ? 3e-5 : 0;
-                expect_near(kNames[slot], slot == 5 ? sh_values(fused) : host(fused.values[slot]),
-                            slot == 5 ? sh_values(stored) : host(stored.values[slot]), 2e-5 + quantum, outliers);
+                const auto x = slot == 5 ? sh_values(fused) : host(fused.values[slot]);
+                const auto y = slot == 5 ? sh_values(stored) : host(stored.values[slot]);
+                // One splat sits right in front of the camera. A single rounding step in the first frame, which the
+                // unordered sums can cause, moves it by 5e-5 in the third.
+                const size_t near_camera = linear && slot == 0 ? 3 : 0;
+                expect_near(kNames[slot], x, y, 2e-5 + quantum, outliers + near_camera);
+                if (near_camera != 0)
+                    EXPECT_EQ(compare(x, y, 1e-4).above, 0u) << kNames[slot];
                 expect_near((std::string(kNames[slot]) + " moments").c_str(), decoded(fused, slot), decoded(stored, slot),
                             slot == 5 ? 0.3 : 2e-2, outliers + n / 500);
             }

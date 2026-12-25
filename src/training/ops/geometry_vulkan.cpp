@@ -216,7 +216,6 @@ namespace lfs::training {
             launch(context, p, 6, reads, outputs, p.blocks);
             launch(context, p, 7, {ref(partials)}, outputs, 1);
             launch(context, p, 8, reads, outputs, p.blocks);
-            launch(context, p, 9, {ref(partials)}, outputs, 1);
         }
 
         void depth_normal(In normal_map, In depth_map, In alpha, In pixel_weight, Out grad_normal, Out grad_depth,
@@ -253,7 +252,6 @@ namespace lfs::training {
             launch(context, p, 10, reads, outputs, p.blocks);
             launch(context, p, 11, {ref(partials)}, outputs, 1);
             launch(context, p, 12, reads, outputs, p.blocks);
-            launch(context, p, 13, {ref(partials)}, outputs, 1);
         }
 
         void consistency(In normal_map, In depth_map, In alpha, In pixel_weight, Out grad_normal, Out grad_depth,

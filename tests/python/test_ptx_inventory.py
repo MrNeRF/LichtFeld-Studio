@@ -400,7 +400,7 @@ class WindowsDelayLoadContractTest(unittest.TestCase):
 
     def test_inventory_is_generated_only_for_ptx_builds(self):
         source = (ROOT / "CMakeLists.txt").read_text()
-        self.assertRegex(source, r"if\(BUILD_CUDA_PTX_ONLY\)\s*\n\s*include\(cmake/PtxFatbinInventory.cmake\)")
+        self.assertRegex(source, r"if\(LFS_HAS_CUDA AND BUILD_CUDA_PTX_ONLY\)\s*\n\s*include\(cmake/PtxFatbinInventory.cmake\)")
         module = (ROOT / "cmake/PtxFatbinInventory.cmake").read_text()
         self.assertIn("generate_ptx_inventory.py", module)
         self.assertIn("install(CODE", module)

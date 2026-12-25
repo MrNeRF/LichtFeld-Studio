@@ -178,26 +178,31 @@ TEST(GpuJpegDecodeSelectionTest, PreparedCameraProjectRoundTripKeepsGpuDecodeSel
     const auto restored_high_res = high_res_node->camera;
     const auto restored_compact = compact_node->camera;
 
-    EXPECT_EQ(restored_high_res->camera_width(), 3860);
-    EXPECT_EQ(restored_high_res->camera_height(), 2413);
+    // The project stores the rectified state, so a prepared camera comes back prepared at its cropped size.
+    EXPECT_EQ(restored_high_res->camera_width(), high_res->camera_width());
+    EXPECT_EQ(restored_high_res->camera_height(), high_res->camera_height());
+    EXPECT_EQ(restored_high_res->undistort_params().src_width, 3860);
+    EXPECT_EQ(restored_high_res->undistort_params().src_height, 2413);
     EXPECT_EQ(restored_high_res->image_width(), 1600);
     EXPECT_EQ(restored_high_res->image_height(), 1001);
     EXPECT_TRUE(restored_high_res->has_distortion());
-    EXPECT_FALSE(restored_high_res->is_undistort_prepared());
+    EXPECT_TRUE(restored_high_res->is_undistort_prepared());
 
-    EXPECT_EQ(restored_compact->camera_width(), 1237);
-    EXPECT_EQ(restored_compact->camera_height(), 822);
+    EXPECT_EQ(restored_compact->camera_width(), compact->camera_width());
+    EXPECT_EQ(restored_compact->camera_height(), compact->camera_height());
+    EXPECT_EQ(restored_compact->undistort_params().src_width, 1237);
+    EXPECT_EQ(restored_compact->undistort_params().src_height, 822);
     EXPECT_EQ(restored_compact->image_width(), 1024);
     EXPECT_EQ(restored_compact->image_height(), 680);
     EXPECT_TRUE(restored_compact->has_distortion());
-    EXPECT_FALSE(restored_compact->is_undistort_prepared());
+    EXPECT_TRUE(restored_compact->is_undistort_prepared());
 
-    // Pre-preparation (e.g. decoder prewarm right after opening a project):
+    // Decoder prewarm right after opening a project:
     EXPECT_TRUE(dataset_wants_gpu_jpeg_decode({restored_high_res}, false, false, true, false));
     EXPECT_TRUE(dataset_wants_gpu_jpeg_decode({restored_high_res}, false, false, false, false));
     EXPECT_TRUE(dataset_wants_gpu_jpeg_decode({restored_compact}, false, false, true, false));
 
-    // Post-preparation (right before building the training dataloader):
+    // Preparing again, right before building the training dataloader, changes nothing:
     restored_high_res->prepare_undistortion();
     restored_compact->prepare_undistortion();
     ASSERT_TRUE(restored_high_res->is_undistort_prepared());

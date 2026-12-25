@@ -146,6 +146,23 @@ int bs_reflect(int i, int n) {
         bs_add(p.c, 2, countbits(bits & 0xaaaaaaaau));
         return;
     }
+    if (operation == 8) {
+        if (i >= p.count)
+            return;
+        int x = (int(i) % p.source_width + 1) * int(p.factor), y = (int(i) / p.source_width + 1) * int(p.factor);
+        int j = y * p.width + x, dx = int(p.factor), dy = int(p.factor) * p.width;
+        // The interior of the seal: the cell and its four neighbours on the grid.
+        bool found = bs_byte(p.a, j) == 255u && !(bs_read(p.b, j) >= 0.25f) && bs_byte(p.a, j - dx) == 255u &&
+                     bs_byte(p.a, j + dx) == 255u && bs_byte(p.a, j - dy) == 255u && bs_byte(p.a, j + dy) == 255u;
+        if (found && p.d != 0)
+            found = !(bs_read(p.d, j) <= 0.0f);
+        if (found && p.c != 0) {
+            float value = p.byte_input != 0 ? float(bs_byte(p.c, j)) : bs_read(p.c, j);
+            found = p.radius != 0 ? value > p.weights[0] : (p.byte_input != 0 ? value > 0.0f : value >= 0.5f);
+        }
+        bs_write_byte(p.e, int(i), found ? 1u : 0u);
+        return;
+    }
     if (operation == 7) {
         int peak = int(group) * 7, view_index = int(bs_read(p.a, peak + 2)), polarity = int(bs_read(p.a, peak + 3));
         SweepView v = bs_view(p.b, view_index);

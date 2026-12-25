@@ -220,12 +220,96 @@ namespace lfs::preprocessing {
             TensorShape({face_count}), Device::GPU);
         auto out_distance = Tensor::empty({pixels}, Device::GPU);
         auto out_normal = Tensor::empty({pixels, 3}, Device::GPU);
-        blend_lens_faces(distance, normal, weight, scales, static_cast<int>(face_count), static_cast<int>(pixels), out_distance, out_normal);
+        blend_lens_faces(distance, &normal, weight, &scales, static_cast<int>(face_count), static_cast<int>(pixels), &out_distance, &out_normal);
         return LensPriors{
             .width = grid.width,
             .height = grid.height,
             .distance = out_distance.to_vector(),
             .normal = out_normal.to_vector(),
+            .faces = static_cast<int>(face_count),
+        };
+    }
+
+    LensPriors estimate_lens_priors_gpu(const std::vector<float>& source_rgb,
+                                        const LensCamera& source,
+                                        const LensCamera& grid,
+                                        const std::vector<LensFace>& faces,
+                                        const bool need_depth,
+                                        const bool need_normals,
+                                        const LensFaceBatchGpuInference& infer_batch,
+                                        const int max_batch) {
+        assert(source_rgb.size() == static_cast<std::size_t>(source.width) * source.height * 3);
+        assert(!faces.empty());
+        const std::size_t face_count = faces.size();
+        const std::size_t pixels = static_cast<std::size_t>(grid.width) * grid.height;
+        const auto size = static_cast<std::size_t>(faces.front().size);
+        const auto chunk_cap = static_cast<std::size_t>(std::max(1, max_batch));
+
+        const auto lens = Tensor::from_vector(
+            source_rgb, TensorShape({static_cast<size_t>(source.height), static_cast<size_t>(source.width), 3}),
+            Device::GPU);
+        auto distance = Tensor::empty({face_count, pixels}, Device::GPU);
+        auto weight = Tensor::empty({face_count, pixels}, Device::GPU);
+        Tensor normal;
+        if (need_normals)
+            normal = Tensor::empty({face_count, pixels, 3}, Device::GPU);
+
+        for (std::size_t start = 0; start < face_count; start += chunk_cap) {
+            const std::size_t count = std::min(chunk_cap, face_count - start);
+            const std::vector<LensFace> chunk_faces(faces.begin() + static_cast<std::ptrdiff_t>(start),
+                                                    faces.begin() + static_cast<std::ptrdiff_t>(start + count));
+            const auto batch = Tensor::empty({count, 3, size, size}, Device::GPU);
+            for (std::size_t i = 0; i < count; ++i) {
+                auto planes = batch.slice(0, i, i + 1);
+                sample_lens_face_planar(lens, source, chunk_faces[i], planes);
+            }
+            const auto outputs = infer_batch(batch, chunk_faces);
+            const TensorShape face_shape({count, size, size});
+            if (outputs.depth.shape() != face_shape || outputs.mask.shape() != face_shape ||
+                (need_normals && outputs.normals.is_valid() &&
+                 outputs.normals.shape() != TensorShape({count, size, size, 3})))
+                throw std::runtime_error("Batched face estimate does not match the requested faces");
+            const auto depths = outputs.depth.contiguous();
+            const auto masks = outputs.mask.contiguous();
+            Tensor normals;
+            if (need_normals && outputs.normals.is_valid())
+                normals = outputs.normals.contiguous();
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t k = start + i;
+                Tensor face_normals, lens_normal;
+                if (normals.is_valid())
+                    face_normals = normals.slice(0, i, i + 1);
+                if (normal.is_valid())
+                    lens_normal = normal.slice(0, k, k + 1);
+                auto lens_distance = distance.slice(0, k, k + 1);
+                auto lens_weight = weight.slice(0, k, k + 1);
+                project_face_depth_to_lens(grid, chunk_faces[i], depths.slice(0, i, i + 1),
+                                           face_normals.is_valid() ? &face_normals : nullptr, masks.slice(0, i, i + 1),
+                                           lens_distance, lens_normal.is_valid() ? &lens_normal : nullptr, lens_weight);
+            }
+        }
+
+        // The scales only matter for the distance, and a single face has nothing to agree with.
+        Tensor scales, out_distance, out_normal;
+        if (need_depth) {
+            out_distance = Tensor::empty({pixels}, Device::GPU);
+            if (face_count > 1)
+                scales = Tensor::from_vector(
+                    align_face_scales(distance.to_vector(), weight.to_vector(), face_count, pixels),
+                    TensorShape({face_count}), Device::GPU);
+        }
+        if (need_normals)
+            out_normal = Tensor::empty({pixels, 3}, Device::GPU);
+        if (need_depth || need_normals)
+            blend_lens_faces(distance, need_normals ? &normal : nullptr, weight, scales.is_valid() ? &scales : nullptr,
+                             static_cast<int>(face_count), static_cast<int>(pixels),
+                             need_depth ? &out_distance : nullptr, need_normals ? &out_normal : nullptr);
+
+        return LensPriors{
+            .width = grid.width,
+            .height = grid.height,
+            .distance = need_depth ? out_distance.to_vector() : std::vector<float>{},
+            .normal = out_normal.is_valid() ? out_normal.to_vector() : std::vector<float>{},
             .faces = static_cast<int>(face_count),
         };
     }

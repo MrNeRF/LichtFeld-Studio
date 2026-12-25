@@ -69,6 +69,9 @@ namespace lfs::preprocessing {
     void sample_lens_face(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face, core::Tensor& face_rgb) {
         run("sampleFace", camera, face, {&lens_rgb, &face_rgb}, size_t(face.size) * face.size);
     }
+    void sample_lens_face_planar(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face, core::Tensor& face_planes) {
+        run("sampleFacePlanar", camera, face, {&lens_rgb, &face_planes}, size_t(face.size) * face.size);
+    }
     void sample_lens_face_u8(const core::Tensor& lens_rgb, const core::Tensor* valid_mask, const LensCamera& camera, const LensFace& face,
                              core::Tensor& face_rgb, core::Tensor* face_mask) {
         const auto pixels = size_t(face.size) * face.size;
@@ -85,8 +88,12 @@ namespace lfs::preprocessing {
                               core::Tensor& distance, core::Tensor& normal, core::Tensor& weight) {
         run("projectFace", camera, face, {&points, &normals, &mask, &distance, &normal, &weight}, size_t(camera.width) * camera.height);
     }
-    void blend_lens_faces(const core::Tensor& distance, const core::Tensor& normal, const core::Tensor& weight, const core::Tensor& scales, int faces, int pixels,
-                          core::Tensor& out_distance, core::Tensor& out_normal) {
-        run("blend", {}, {}, {&distance, &normal, &weight, &scales, &out_distance, &out_normal}, pixels, faces);
+    void project_face_depth_to_lens(const LensCamera& camera, const LensFace& face, const core::Tensor& face_depth, const core::Tensor* face_normals,
+                                    const core::Tensor& face_mask, core::Tensor& distance, core::Tensor* normal, core::Tensor& weight) {
+        run("projectFaceDepth", camera, face, {&face_depth, face_normals, &face_mask, &distance, normal, &weight}, size_t(camera.width) * camera.height);
+    }
+    void blend_lens_faces(const core::Tensor& distance, const core::Tensor* normal, const core::Tensor& weight, const core::Tensor* scales, int faces, int pixels,
+                          core::Tensor* out_distance, core::Tensor* out_normal) {
+        run("blend", {}, {}, {&distance, normal, &weight, scales, out_distance, out_normal}, pixels, faces);
     }
 } // namespace lfs::preprocessing

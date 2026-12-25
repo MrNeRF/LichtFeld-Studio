@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/rml_modal_overlay.hpp"
+#include "gui/rmlui/rml_theme.hpp"
 #include "gui/rmlui/rmlui_manager.hpp"
+#include "theme/theme.hpp"
 #include <RmlUi/Core.h>
 #include <chrono>
 #include <filesystem>
@@ -30,6 +32,12 @@ namespace lfs::vis::gui {
         Rml::Context* context = nullptr;
         Rml::ElementDocument* document = nullptr;
         const std::filesystem::path resources = std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui";
+        // The highlighted option takes the theme's primary color.
+        static Rml::Colourb themePrimary() {
+            const auto& color = theme().palette.primary;
+            return {static_cast<Rml::byte>(color.x * 255.0f), static_cast<Rml::byte>(color.y * 255.0f),
+                    static_cast<Rml::byte>(color.z * 255.0f), static_cast<Rml::byte>(color.w * 255.0f)};
+        }
         void SetUp() override {
             ASSERT_TRUE(Rml::Initialise());
             ASSERT_TRUE(Rml::LoadFontFace((resources / "assets/fonts/Inter-Regular.ttf").string()));
@@ -51,7 +59,9 @@ namespace lfs::vis::gui {
                 std::ifstream file(resources / "rmlui/resources" / name);
                 return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
             };
+            context->ActivateTheme(currentThemeId(), true);
             document = context->LoadDocumentFromMemory("<rml><head><style>" + css("components.rcss") + css("modal_overlay.rcss") +
+                                                       rml_theme::getComponentsThemeMedia() +
                                                        "</style></head><body id='body'><div id='backdrop'></div><div id='dialog' class='form-modal'><form id='form'><div id='content'>" + controls +
                                                        "</div><div id='buttons'></div></form></div></body></rml>");
             ASSERT_NE(document, nullptr);
@@ -152,7 +162,7 @@ namespace lfs::vis::gui {
         while (hovered && hovered->GetTagName() != "option")
             hovered = hovered->GetParentNode();
         ASSERT_NE(hovered, nullptr);
-        EXPECT_EQ(hovered->GetProperty<Rml::Colourb>("background-color"), Rml::Colourb(137, 180, 250, 255));
+        EXPECT_EQ(hovered->GetProperty<Rml::Colourb>("background-color"), themePrimary());
         const float before = popup->GetScrollTop();
         input.mouse_wheel = -1;
         send(input);

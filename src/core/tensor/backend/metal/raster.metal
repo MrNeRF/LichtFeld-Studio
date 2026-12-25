@@ -26,6 +26,8 @@ constant uint kRasterCropBox = 1u, kRasterCropEllipsoid = 2u, kRasterCropInverse
               kRasterPreviewAdditive = 128u;
 constant uint kRasterEmpty = 0xffffffffu;
 constant uint kRasterSelectionColors = 57u;
+// As in point_cloud_raster.cu: at most this radius, and one pixel for disks under half a pixel.
+constant float kRasterMaxPointRadius = 32.0f;
 
 // Mirror src/rendering/point_cloud_style.hpp.
 constant uint SELECTION_PREVIEW_COLOR_INDEX = 256u;
@@ -116,8 +118,9 @@ static bool raster_splat(constant PointRasterParams& p, uint i, thread RasterSpl
             return false;
     }
     const float voxel = max(p.voxel_size, 1e-5f);
-    splat.radius = orthographic ? max(1, int(ceil(voxel * float(p.height) / max(p.ortho_scale, 1e-5f) * 0.5f)))
-                                : max(1, int(ceil(voxel * p.focal_y / max(depth, 1e-4f))));
+    const float radius = orthographic ? voxel * float(p.height) / max(p.ortho_scale, 1e-5f) * 0.5f
+                                      : voxel * p.focal_y / max(depth, 1e-4f);
+    splat.radius = radius <= 0.5f ? 0 : int(min(ceil(radius), kRasterMaxPointRadius));
     float3 color = clamp(float3(p.colors[i * 3], p.colors[i * 3 + 1], p.colors[i * 3 + 2]), 0.0f, 1.0f);
     if (desaturate)
         color += (dot(color, float3(0.299f, 0.587f, 0.114f)) - color) * 0.75f;
@@ -131,13 +134,15 @@ static bool raster_splat(constant PointRasterParams& p, uint i, thread RasterSpl
         const float blend = is_preview ? SELECTION_PREVIEW_BLEND : SELECTION_COMMITTED_BLEND;
         color += (float3(tint[0], tint[1], tint[2]) - color) * blend;
         const float scale = is_preview ? SELECTION_PREVIEW_SCALE : SELECTION_COMMITTED_SCALE;
-        splat.radius = int(ceil(max(splat.radius + 1.0f, splat.radius * scale)));
+        const float base = max(float(splat.radius), 1.0f);
+        splat.radius = int(min(ceil(max(base + 1.0f, base * scale)), kRasterMaxPointRadius));
     }
     const uint3 bytes = uint3(clamp(color, 0.0f, 1.0f) * 255.0f + 0.5f);
     splat.color = bytes.x | (bytes.y << 8) | (bytes.z << 16);
     splat.depth = as_type<uint>(max(depth, 0.0f));
-    splat.x = int(rint(pixel_x));
-    splat.y = int(rint(pixel_y));
+    // Halves go up: rounding them to even would send neighboring points to one pixel.
+    splat.x = int(floor(pixel_x + 0.5f));
+    splat.y = int(floor(pixel_y + 0.5f));
     return true;
 }
 

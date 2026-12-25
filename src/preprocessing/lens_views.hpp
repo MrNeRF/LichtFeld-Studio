@@ -12,6 +12,10 @@ namespace lfs::preprocessing {
     void sample_lens_face(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face,
                           core::Tensor& face_rgb);
 
+    // The same as three planes [3, size, size], the layout networks take.
+    void sample_lens_face_planar(const core::Tensor& lens_rgb, const LensCamera& camera, const LensFace& face,
+                                 core::Tensor& face_planes);
+
     // The same for decoded 8-bit RGB and, optionally, its [height, width] validity mask: face_mask receives the
     // nearest mask value (255 without valid_mask) and 0 where the lens holds no ray. Either mask may be null.
     void sample_lens_face_u8(const core::Tensor& lens_rgb, const core::Tensor* valid_mask,
@@ -25,10 +29,17 @@ namespace lfs::preprocessing {
                               const core::Tensor& face_points, const core::Tensor& face_normals, const core::Tensor& face_mask,
                               core::Tensor& distance, core::Tensor& normal, core::Tensor& weight);
 
+    // The same projection from the face's Z depth [size, size]. Without `face_normals` the normal stays zero, and
+    // `normal` may be null.
+    void project_face_depth_to_lens(const LensCamera& camera, const LensFace& face,
+                                    const core::Tensor& face_depth, const core::Tensor* face_normals, const core::Tensor& face_mask,
+                                    core::Tensor& distance, core::Tensor* normal, core::Tensor& weight);
+
     // Weighted blend of `faces` planes ([faces, pixels] distance/weight, [faces, pixels, 3] normal) with one
-    // scale per face; pixels no face reaches get distance 0 and a zero normal.
-    void blend_lens_faces(const core::Tensor& distance, const core::Tensor& normal, const core::Tensor& weight,
-                          const core::Tensor& scales, int faces, int pixels,
-                          core::Tensor& out_distance, core::Tensor& out_normal);
+    // scale per face, or every face at its own scale without `scales`; pixels no face reaches get distance 0 and
+    // a zero normal. `out_distance` may be null, and `normal` with `out_normal`.
+    void blend_lens_faces(const core::Tensor& distance, const core::Tensor* normal, const core::Tensor& weight,
+                          const core::Tensor* scales, int faces, int pixels,
+                          core::Tensor* out_distance, core::Tensor* out_normal);
 
 } // namespace lfs::preprocessing

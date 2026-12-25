@@ -8,6 +8,7 @@
 #include "rendering/rasterizer/vulkan/src/gs_pipeline.h"
 #include "rendering/vksplat_viewport_renderer.hpp"
 #include "rendering/vulkan_wait.hpp"
+#include "vulkan_context_test_access.hpp"
 
 #include <gtest/gtest.h>
 
@@ -473,7 +474,10 @@ namespace lfs::vis {
             auto& output = renderer.ring_.slotAt({17}, cell);
             output.image = acquisition.image;
             output.color_pool_serial = acquisition.acquisition_serial;
+            // The frame being recorded may still sample the image, so the release keeps it.
+            VulkanContextTestAccess::setFrameActive(context, true);
             ASSERT_TRUE(renderer.releaseRenderTarget({17}));
+            VulkanContextTestAccess::setFrameActive(context, false);
             EXPECT_EQ(renderer.output_pool_.retiredCount(), 1u);
             bool producer_done = false;
             bool consumer_done = true;

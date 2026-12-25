@@ -229,7 +229,7 @@ namespace {
         const auto* bytes = static_cast<const uint8_t*>(cpu.data_ptr());
         const size_t lane_bytes = blocks * sizeof(double);
         EXPECT_EQ(cpu.bytes(), static_cast<size_t>(lfs::training::kernels::kNormalScratchStatCount) * lane_bytes);
-        for (const auto [stat_name, index] : {std::pair{"loss", size_t{0}}, std::pair{"cosine", size_t{2}}}) {
+        for (const auto [stat_name, index] : {std::pair{"weight", size_t{0}}, std::pair{"cosine", size_t{2}}}) {
             Field field{"geometry." + std::string(name) + ".partials." + stat_name, Kind::Float, kReduce, {}, {}};
             field.values.resize(blocks);
             for (size_t block = 0; block < blocks; ++block) {
@@ -2147,6 +2147,19 @@ namespace {
         out.snapshot.exact_bytes("blob.peaks", rows.data(), rows.size() * sizeof(rows.front()));
         const auto downsampled = table->downsample(image, 2, workspace);
         keep(out.snapshot, backend, "blob.downsample", downsampled, kReduce);
+        // Unfilled sealed pixels in row order, with a hole in the seal and part of the frame filled or masked.
+        auto seal = Tensor::full({64, 80}, 255.f, Device::CPU, DataType::UInt8);
+        auto alpha = Tensor::zeros({64, 80}, Device::CPU);
+        auto keep_mask = Tensor::ones({64, 80}, Device::CPU, DataType::UInt8);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 80; ++x) {
+                seal.ptr<uint8_t>()[y * 80 + x] = x == 40 && y >= 32 ? 0 : 255;
+                alpha.ptr<float>()[y * 80 + x] = x < 12 ? 0.5f : 0.1f;
+                keep_mask.ptr<uint8_t>()[y * 80 + x] = y != 24;
+            }
+        const auto cells = table->void_cells(seal.gpu(), alpha.gpu(), keep_mask.gpu(), {}, {.width = 80, .height = 64, .pitch = 8});
+        out.snapshot.exact_i("blob.void_cells.count", static_cast<int64_t>(cells.size()));
+        out.snapshot.exact_bytes("blob.void_cells", cells.data(), cells.size() * sizeof(cells.front()));
         return out;
     }
 

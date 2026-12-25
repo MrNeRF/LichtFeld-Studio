@@ -463,7 +463,7 @@ TEST_F(SceneGraphIdentityTest, DuplicateGroupSkipsTrainingDataOnceAndPreservesRe
     EXPECT_EQ(notices.messages.size(), 3u);
 }
 
-TEST_F(SceneGraphIdentityTest, DuplicateGroupPreservesSequencerWithoutTrainingCamerasOrNotice) {
+TEST_F(SceneGraphIdentityTest, DuplicateGroupPreservesKeyframesWithoutTrainingCamerasOrNotice) {
     auto& scene = scene_manager_->getScene();
     DuplicateNoticeConsumer notices;
     auto subscription = lfs::ErrorBus::instance().subscribe(notices);
@@ -473,12 +473,16 @@ TEST_F(SceneGraphIdentityTest, DuplicateGroupPreservesSequencerWithoutTrainingCa
     keyframe->time = 2.5f;
     keyframe->position = glm::vec3{1.f, 2.f, 3.f};
     const auto frame = scene.addKeyframe("frame", frames, std::move(keyframe));
-    const auto sequence = scene.addPlySequence("sequence", group, 0);
+    // A sequence without a playback clip has no frames to copy, so the whole copy is refused.
+    ASSERT_NE(scene.addPlySequence("sequence", group, 0), lfs::core::NULL_NODE);
+    EXPECT_TRUE(scene_manager_->duplicateNodeTree(group).empty());
+    EXPECT_EQ(scene.getNodes().size(), 4u);
+    scene.removeNode("sequence");
     const auto check_copy = [&] {
-        EXPECT_EQ(scene.getNodes().size(), 8u);
+        EXPECT_EQ(scene.getNodes().size(), 6u);
         EXPECT_TRUE(scene.getActiveCameras().empty());
         EXPECT_TRUE(scene.getAllCameras().empty());
-        for (const auto id : {frames, frame, sequence}) {
+        for (const auto id : {frames, frame}) {
             const auto* source = scene.getNodeById(id);
             const auto* copy = scene.getNode(source->name + "_copy");
             ASSERT_NE(copy, nullptr);
@@ -498,7 +502,7 @@ TEST_F(SceneGraphIdentityTest, DuplicateGroupPreservesSequencerWithoutTrainingCa
     ASSERT_EQ(scene_manager_->duplicateNodeTree(group), "group_copy");
     check_copy();
     ASSERT_TRUE(lfs::vis::op::undoHistory().undo().success);
-    EXPECT_EQ(scene.getNodes().size(), 4u);
+    EXPECT_EQ(scene.getNodes().size(), 3u);
     ASSERT_TRUE(lfs::vis::op::undoHistory().redo().success);
     check_copy();
 }

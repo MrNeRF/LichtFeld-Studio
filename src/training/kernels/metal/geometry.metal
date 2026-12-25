@@ -39,7 +39,7 @@ struct GeomParams {
     uint wrap_horizontal;
 };
 
-constant constexpr int kGeomMaxStats = 3;
+constant constexpr int kGeomMaxStats = 4;
 
 // Depth slots (depth_loss_slots).
 constant constexpr int kDepthValid = 0, kDepthModel = 1, kDepthScale = 2, kDepthShift = 3, kDepthFloor = 4,
@@ -350,11 +350,11 @@ kernel void geom_depth_finalize_loss(constant GeomParams& p [[buffer(0)]], GEOM_
 
 // ---- Normal, consistency and prior depth ----------------------------------
 
-// Stats (sum weight, count, sum weight*cos) to finals, shared by the three losses.
+// Stats (sum weight, count, sum weight*cos, sum weight*(1-cos)) to finals and loss, shared by the three losses.
 kernel void geom_normal_finalize_stats(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
     threadgroup float scratch[32];
     float sums[kGeomMaxStats];
-    geom_sum_blocks(p, sums, 3, GEOM_THREAD, scratch);
+    geom_sum_blocks(p, sums, 4, GEOM_THREAD, scratch);
     if (rank != 0)
         return;
     const float sum_alpha = sums[0], count = sums[1];
@@ -363,15 +363,9 @@ kernel void geom_normal_finalize_stats(constant GeomParams& p [[buffer(0)]], GEO
     p.finals[kNormalSumAlpha] = sum_alpha;
     p.finals[kNormalCount] = count;
     p.finals[kNormalMeanCos] = sum_alpha > 0.0f ? sums[2] / sum_alpha : 0.0f;
-    p.finals[kNormalInvNorm] = valid ? p.loss_weight / fmax(sum_alpha, 1.0f) : 0.0f;
-}
-
-kernel void geom_normal_finalize_loss(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[1];
-    geom_sum_blocks(p, sums, 1, GEOM_THREAD, scratch);
-    if (rank == 0)
-        p.loss[0] = p.finals[kNormalInvNorm] * sums[0];
+    const float inv_norm = valid ? p.loss_weight / fmax(sum_alpha, 1.0f) : 0.0f;
+    p.finals[kNormalInvNorm] = inv_norm;
+    p.loss[0] = inv_norm * sums[3];
 }
 
 struct NormalSample {
@@ -412,7 +406,7 @@ static NormalSample normal_sample(constant GeomParams& p, const uint i, const ui
 
 kernel void geom_normal_stats(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
     threadgroup float scratch[32];
-    float sums[3] = {0.0f, 0.0f, 0.0f};
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint pixels = uint(p.width) * uint(p.height);
     for (uint i = group * width + rank; i < pixels; i += groups * width) {
         const NormalSample s = normal_sample(p, i, pixels);
@@ -421,13 +415,12 @@ kernel void geom_normal_stats(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_
         sums[0] += s.alpha;
         sums[1] += 1.0f;
         sums[2] += s.alpha * s.cos;
+        sums[3] += s.alpha * (1.0f - s.cos);
     }
-    geom_store_block(p, sums, 3, GEOM_THREAD, scratch);
+    geom_store_block(p, sums, 4, GEOM_THREAD, scratch);
 }
 
 kernel void geom_normal_grad(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[1] = {0.0f};
     const float inv_norm = p.finals[kNormalInvNorm];
     const uint pixels = uint(p.width) * uint(p.height);
     for (uint i = group * width + rank; i < pixels; i += groups * width) {
@@ -438,7 +431,6 @@ kernel void geom_normal_grad(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_A
             p.grad_normal[2 * pixels + i] = 0.0f;
             continue;
         }
-        sums[0] += s.alpha * (1.0f - s.cos);
         // d(1 - cos)/dn = -(t_hat - cos * n_hat) / |n|
         const float scale = -inv_norm * s.alpha / s.render_norm;
         const float3 g = scale * (s.target_hat - s.cos * s.render_hat);
@@ -446,7 +438,6 @@ kernel void geom_normal_grad(constant GeomParams& p [[buffer(0)]], GEOM_THREAD_A
         p.grad_normal[pixels + i] = g.y;
         p.grad_normal[2 * pixels + i] = g.z;
     }
-    geom_store_block(p, sums, 1, GEOM_THREAD, scratch);
 }
 
 static float3 geom_ray(constant GeomParams& p, const int x, const int y) {
@@ -599,7 +590,7 @@ static bool depth_normal_sample(constant GeomParams& p, const uint i, const uint
 kernel void geom_depth_normal_stats(constant GeomParams& p [[buffer(0)]],
                                     GEOM_THREAD_ARGS) {
     threadgroup float scratch[32];
-    float sums[3] = {0.0f, 0.0f, 0.0f};
+    float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint pixels = uint(p.width) * uint(p.height);
     for (uint i = group * width + rank; i < pixels; i += groups * width) {
         DepthNormal s;
@@ -610,25 +601,25 @@ kernel void geom_depth_normal_stats(constant GeomParams& p [[buffer(0)]],
         sums[0] += aw;
         sums[1] += 1.0f;
         sums[2] += aw * cos;
+        sums[3] += aw * (1.0f - cos);
     }
-    geom_store_block(p, sums, 3, GEOM_THREAD, scratch);
+    geom_store_block(p, sums, 4, GEOM_THREAD, scratch);
 }
 
 // Adds into grad_normal (consistency) and scatters into grad_depth/grad_alpha.
 kernel void geom_depth_normal_grad(constant GeomParams& p [[buffer(0)]],
                                    GEOM_THREAD_ARGS) {
-    threadgroup float scratch[32];
-    float sums[1] = {0.0f};
     const float inv_norm = p.finals[kNormalInvNorm];
+    if (inv_norm == 0.0f)
+        return;
     const uint W = uint(p.width);
     const uint pixels = W * uint(p.height);
     for (uint i = group * width + rank; i < pixels; i += groups * width) {
         DepthNormal s;
         float3 hat;
         float render_norm = 0.0f, cos = 0.0f, aw = 0.0f;
-        if (inv_norm == 0.0f || !depth_normal_sample(p, i, p.prior, s, hat, render_norm, cos, aw))
+        if (!depth_normal_sample(p, i, p.prior, s, hat, render_norm, cos, aw))
             continue;
-        sums[0] += aw * (1.0f - cos);
         const float g_w = inv_norm * aw;
         if (p.prior == 0) {
             // d(1 - cos)/dn_render = -(n_d - cos * n_hat) / |n_render|
@@ -639,7 +630,6 @@ kernel void geom_depth_normal_grad(constant GeomParams& p [[buffer(0)]],
         }
         depth_normal_backward(p, s, hat, cos, g_w, int(i % W), int(i / W));
     }
-    geom_store_block(p, sums, 1, GEOM_THREAD, scratch);
 }
 
 // ---- Anchor samples ---------------------------------------------------------

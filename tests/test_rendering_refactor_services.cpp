@@ -1724,10 +1724,81 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(render_camera->intrinsics->center_y, 190.0f);
     }
 
-    TEST(SplitViewServiceTest, ActualSizePointCloudRenderMatchesFitCropAndPanPixels) {
-        if (!has_cuda_device()) {
-            GTEST_SKIP() << "CUDA device required";
+    class PointCloudPixelTest : public ::testing::TestWithParam<core::GpuBackend> {
+    protected:
+        void SetUp() override {
+            if (!core::gpu_backend_available(GetParam()))
+                GTEST_SKIP() << core::gpu_backend_name(GetParam()) << " device required";
+            scope.emplace(GetParam());
         }
+        std::optional<core::GpuBackendScope> scope;
+    };
+    INSTANTIATE_TEST_SUITE_P(Backends, PointCloudPixelTest,
+                             ::testing::Values(core::GpuBackend::CUDA, core::GpuBackend::Vulkan, core::GpuBackend::Metal),
+                             [](const auto& info) { return std::string(core::gpu_backend_name(info.param)); });
+
+    TEST_P(PointCloudPixelTest, DiskRadiusFollowsSizeUpToTheLimit) {
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+        // One point projected to the middle of pixel (80, 60) at depth 2 with a focal length of 100 pixels.
+        const lfs::core::PointCloud point(
+            Tensor::from_vector({0.0f, 0.0f, -2.0f}, {size_t{1}, size_t{3}}, Device::CPU),
+            Tensor::from_vector({1.0f, 1.0f, 1.0f}, {size_t{1}, size_t{3}}, Device::CPU));
+        auto engine = lfs::rendering::RenderingEngine::create();
+        ASSERT_TRUE(engine->initialize());
+        const std::array<std::pair<float, int>, 4> disks{{{0.001f, 0}, {0.011f, 1}, {0.05f, 3}, {10.0f, 32}}};
+        for (const auto& [voxel_size, radius] : disks) {
+            SCOPED_TRACE(voxel_size);
+            lfs::rendering::PointCloudRenderRequest request;
+            request.frame_view.size = {160, 120};
+            request.frame_view.intrinsics_override = lfs::rendering::CameraIntrinsics{
+                .focal_x = 100.0f,
+                .focal_y = 100.0f,
+                .center_x = 80.5f,
+                .center_y = 60.5f};
+            request.render.voxel_size = voxel_size;
+            auto rendered = engine->renderPointCloudImage(point, request);
+            ASSERT_TRUE(rendered) << rendered.error();
+            const auto pixels = rendered->image->cpu().contiguous().to_vector();
+            for (int y = 0; y < 120; ++y)
+                for (int x = 0; x < 160; ++x) {
+                    const int dx = x - 80, dy = y - 60;
+                    ASSERT_EQ(pixels[y * 160 + x] > 0.5f, dx * dx + dy * dy <= radius * radius) << x << "," << y;
+                }
+        }
+    }
+
+    TEST(PointCloudRasterCudaTest, PointsOnPixelEdgesKeepTheirSpacing) {
+        if (!has_cuda_device())
+            GTEST_SKIP() << "CUDA device required";
+        using lfs::core::Device;
+        using lfs::core::Tensor;
+        const core::GpuBackendScope scope(core::GpuBackend::CUDA);
+        // Powers of two, so the points project exactly onto the edges between pixels.
+        std::vector<float> positions;
+        for (int i = 0; i < 8; ++i)
+            positions.insert(positions.end(), {static_cast<float>(i) / 64.0f, 0.0f, -1.0f});
+        const lfs::core::PointCloud points(
+            Tensor::from_vector(positions, {size_t{8}, size_t{3}}, Device::CPU),
+            Tensor::ones({size_t{8}, size_t{3}}, Device::CPU));
+        auto engine = lfs::rendering::RenderingEngine::create();
+        ASSERT_TRUE(engine->initialize());
+        lfs::rendering::PointCloudRenderRequest request;
+        request.frame_view.size = {64, 64};
+        request.frame_view.intrinsics_override = lfs::rendering::CameraIntrinsics{
+            .focal_x = 64.0f,
+            .focal_y = 64.0f,
+            .center_x = 32.0f,
+            .center_y = 32.0f};
+        request.render.voxel_size = 0.001f;
+        auto rendered = engine->renderPointCloudImage(points, request);
+        ASSERT_TRUE(rendered) << rendered.error();
+        const auto pixels = rendered->image->cpu().contiguous().to_vector();
+        for (int x = 0; x < 64; ++x)
+            EXPECT_EQ(pixels[32 * 64 + x] > 0.5f, x >= 32 && x < 40) << x;
+    }
+
+    TEST_P(PointCloudPixelTest, ActualSizeRenderMatchesFitCropAndPanPixels) {
         using lfs::core::Device;
         using lfs::core::Tensor;
 
@@ -1737,7 +1808,8 @@ namespace lfs::vis {
                                  0.0f, 0.0f, 1.0f},
                                 {size_t{3}, size_t{3}}, Device::CPU),
             Tensor::from_vector({0.0f, 0.0f, 0.0f}, {size_t{3}}, Device::CPU),
-            500.0f, 600.0f, 320.0f, 240.0f,
+            // Off the pixel edges, where float noise would pick the pixel.
+            500.0f, 600.0f, 320.5f, 240.5f,
             Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE,
             "test.png", {}, {}, 640, 480, 8);
         lfs::core::PointCloud points(
@@ -6812,6 +6884,11 @@ namespace lfs::vis {
         metadata.valid = true;
         metadata.depth_panel_count = 1;
         metadata.depth_panels[0].depth = std::make_shared<core::Tensor>(std::move(depth));
+        metadata.depth_panels[0].pixel_geometry = {
+            .storage_size = {2, 2},
+            .full_raster_size = {2, 2},
+            .storage_origin = {0, 0},
+        };
         ViewportArtifactService artifacts;
         artifacts.updateFromImageOutput({}, metadata, {4, 4}, true);
 

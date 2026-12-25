@@ -1075,8 +1075,35 @@ namespace lfs::vis {
             return cached_frame_result();
         }
         view_state.camera_settle_pending_ = false;
+        const bool private_training_scratch =
+            is_training && !offscreen && scene_renderer_ &&
+            rendererTrainingInterop(*scene_renderer_).rendersWithPrivateScratch();
+        // Such renders run beside training instead of taking turns with it. Keep
+        // navigation near 60 Hz so that training gets the rest of the GPU.
+        if (private_training_scratch && scene_manager && scene_manager->getTrainerManager() &&
+            scene_manager->getTrainerManager()->isRunning() &&
+            (vulkanViewRenderState(view_state).external_viewport_image != VK_NULL_HANDLE || view_state.vulkan_viewport_image_)) {
+            constexpr DirtyMask kNavigationDirty = DirtyFlag::CAMERA | DirtyFlag::SPLATS | DirtyFlag::OVERLAY;
+            const DirtyMask navigation_dirty = view_state.dirty_mask_.load(std::memory_order_relaxed);
+            if ((navigation_dirty & DirtyFlag::CAMERA) != 0 && (navigation_dirty & ~kNavigationDirty) == 0 &&
+                view_state.last_private_nav_render_time_ != std::chrono::steady_clock::time_point{} &&
+                now - view_state.last_private_nav_render_time_ < kPrivateNavigationInterval) {
+                return cached_frame_result();
+            }
+        }
+        const DirtyMask arena_dirty =
+            view_state.dirty_mask_.load(std::memory_order_relaxed) | view_state.parked_arena_retry_;
         lfs::core::raster_arena_predict_viewer_frame(
-            is_training && (view_state.dirty_mask_.load(std::memory_order_relaxed) & DirtyFlag::CAMERA) != 0);
+            is_training && !private_training_scratch && (arena_dirty & DirtyFlag::CAMERA) != 0);
+        // A frame that lost a lock race keeps its turn on the shared arena, or comes back with the next frame.
+        const auto retry_contended_frame = [&](const DirtyMask retry_dirty) {
+            if (retry_dirty == 0)
+                return;
+            if (is_training && !offscreen && !private_training_scratch && scene_renderer_)
+                queueSharedScratchRetry(view_state, vksplatSharedScratchRetryDirty(retry_dirty));
+            else
+                view_state.dirty_mask_.fetch_or(retry_dirty, std::memory_order_relaxed);
+        };
 
         // Training previews never wait for a step-boundary read, including
         // discrete layout resizes. On contention, retain the previous matching
@@ -1285,7 +1312,7 @@ namespace lfs::vis {
         if (scene_renderer_ && !offscreen) {
             scene_renderer_->invalidateStochasticHistory(frame_dirty);
             scene_renderer_->setCameraNavigating(
-                is_training && (frame_dirty & DirtyFlag::CAMERA) != 0);
+                is_training && ((frame_dirty | view_state.parked_arena_retry_) & DirtyFlag::CAMERA) != 0);
         }
         const bool lod_results_ready = lod_controller_ && lod_controller_->hasReadyResults();
         const bool lod_transition_active = lod_controller_ && lod_controller_->transitionActive();
@@ -1370,7 +1397,7 @@ namespace lfs::vis {
                 retry_dirty &= ~training_refresh_dirty;
             }
             if (retry_dirty != 0) {
-                view_state.dirty_mask_.fetch_or(retry_dirty, std::memory_order_relaxed);
+                retry_contended_frame(retry_dirty);
             }
             LOG_PERF("renderVulkanFrame: {} lock contended (deferring preview)",
                      training_initializing ? "training initialization" : "step-boundary");
@@ -1492,7 +1519,8 @@ namespace lfs::vis {
             // paths so point-cloud mode never reserves training scratch.
             const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
             view_state.last_trainer_actively_running_ = trainer_actively_running;
-            if (!offscreen && !frame_settings.point_cloud_mode && has_visible_gaussian_model) {
+            if (!offscreen && !frame_settings.point_cloud_mode && has_visible_gaussian_model &&
+                !rendererTrainingInterop(*scene_renderer_).rendersWithPrivateScratch()) {
                 const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
                 if (!rendererTrainingInterop(*scene_renderer_).pollOrReserveArenaForRender(is_explicit_edit, trainer_actively_running)) {
                     const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
@@ -1529,7 +1557,7 @@ namespace lfs::vis {
                 live_trainer->getModelAccessMutex(), std::try_to_lock);
             if (!candidate.owns_lock()) {
                 if (frame_dirty != 0) {
-                    view_state.dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
+                    retry_contended_frame(frame_dirty);
                 }
                 LOG_PERF("renderVulkanFrame: model-access lock contended (non-blocking defer, has_cache={})",
                          has_cached_viewport_output);
@@ -1537,6 +1565,8 @@ namespace lfs::vis {
                 return has_cached_viewport_output ? cached_frame_result() : ViewportFrameResult{};
             }
             model_read_lock.emplace(std::move(candidate));
+            if (private_training_scratch && (frame_dirty & DirtyFlag::CAMERA) != 0)
+                view_state.last_private_nav_render_time_ = now;
         }
         std::optional<std::uint64_t> live_revision;
         if (live_trainer) {

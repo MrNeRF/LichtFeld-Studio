@@ -209,6 +209,14 @@ namespace lfs::core::image_codecs {
             }
         }
 
+        // Only for files the encoder opened itself; a borrowed handle belongs to its caller.
+        void remove_partial_regular_file(const std::filesystem::path& path) {
+            std::error_code ec;
+            if (lfs::core::native_fs::is_regular_file(path, ec) && !ec) {
+                lfs::core::native_fs::remove(path, ec);
+            }
+        }
+
         std::FILE* open_binary_file(const std::filesystem::path& path) {
             return open_file(path, "rb");
         }
@@ -3411,9 +3419,14 @@ namespace lfs::core::image_codecs {
     }
 
     namespace {
-        // Large 8-bit images: filter and deflate horizontal stripes on all cores. Each stripe ends
+        // Large images: filter and deflate horizontal stripes on all cores. Each stripe ends
         // on a byte-aligned sync flush, so the stripes concatenate into one zlib stream (as pigz does).
-        constexpr std::size_t kParallelPngMinPixels = std::size_t{1} << 20;
+        constexpr std::size_t kParallelPngMinBytes = std::size_t{2} << 20;
+
+        // row_bytes * height >= kParallelPngMinBytes without overflow.
+        bool writes_png_in_stripes(const std::size_t row_bytes, const int height) {
+            return row_bytes > (kParallelPngMinBytes - 1) / static_cast<std::size_t>(height);
+        }
 
         void append_u32(std::vector<std::uint8_t>& out, const std::uint32_t value) {
             out.push_back(static_cast<std::uint8_t>(value >> 24));
@@ -3522,6 +3535,23 @@ namespace lfs::core::image_codecs {
             std::memcpy(out + 1, candidates[best].data(), row_bytes);
         }
 
+        void filter_png_row_sub(const std::uint8_t* row, const std::size_t row_bytes,
+                                const std::size_t bpp, std::uint8_t* out) {
+            out[0] = 1;
+            std::size_t i = 0;
+            for (; i < bpp && i < row_bytes; ++i)
+                out[1 + i] = row[i];
+            for (; i < row_bytes; ++i)
+                out[1 + i] = static_cast<std::uint8_t>(row[i] - row[i - bpp]);
+        }
+
+        void swap_u16_row_to_be(const std::uint8_t* src, std::uint8_t* dst, const std::size_t row_bytes) {
+            for (std::size_t i = 0; i < row_bytes; i += 2) {
+                dst[i] = src[i + 1];
+                dst[i + 1] = src[i];
+            }
+        }
+
         struct PngStripe {
             std::vector<std::uint8_t> deflated;
             uLong adler = 1;
@@ -3530,22 +3560,61 @@ namespace lfs::core::image_codecs {
             std::exception_ptr exception;
         };
 
-        void encode_png_stripe(const std::uint8_t* pixels, const int width, const int channels, const int y_begin,
-                               const int y_end, const bool last, const int level, const std::size_t row_stride, PngStripe& stripe) {
-            const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
+        void encode_png_stripe(const std::uint8_t* pixels, const int width, const int channels,
+                               const int bit_depth, const int y_begin, const int y_end,
+                               const bool last, const int level, const std::size_t row_stride, PngStripe& stripe) {
+            const auto bytes_per_sample = static_cast<std::size_t>(bit_depth / 8);
+            const auto bpp = static_cast<std::size_t>(channels) * bytes_per_sample;
+            const auto row_bytes = static_cast<std::size_t>(width) * bpp;
             const auto rows = static_cast<std::size_t>(y_end - y_begin);
             if (row_bytes == std::numeric_limits<std::size_t>::max() ||
                 rows > std::numeric_limits<uInt>::max() / (row_bytes + 1))
                 return;
+            const bool swap_16 = (bit_depth == 16) && (std::endian::native == std::endian::little);
+            const bool fast_filter = (level <= 2);
+
             std::vector<std::uint8_t> filtered(rows * (row_bytes + 1));
             std::array<std::vector<std::uint8_t>, 5> candidates;
-            for (auto& candidate : candidates)
-                candidate.resize(row_bytes);
+            if (!fast_filter) {
+                for (auto& candidate : candidates)
+                    candidate.resize(row_bytes);
+            }
+            std::vector<std::uint8_t> cur_be;
+            std::vector<std::uint8_t> prev_be;
+            if (swap_16) {
+                cur_be.resize(row_bytes);
+                if (!fast_filter) {
+                    prev_be.resize(row_bytes);
+                    if (y_begin > 0) {
+                        swap_u16_row_to_be(pixels + static_cast<std::size_t>(y_begin - 1) * row_stride,
+                                           prev_be.data(), row_bytes);
+                    }
+                }
+            }
+
             for (int y = y_begin; y < y_end; ++y) {
-                const auto* row = pixels + static_cast<std::size_t>(y) * row_stride;
-                const auto* prev = y > 0 ? row - row_stride : nullptr;
-                filter_png_row(row, prev, row_bytes, static_cast<std::size_t>(channels),
-                               filtered.data() + static_cast<std::size_t>(y - y_begin) * (row_bytes + 1), candidates);
+                const auto* raw_row = pixels + static_cast<std::size_t>(y) * row_stride;
+                const auto* row = raw_row;
+                if (swap_16) {
+                    swap_u16_row_to_be(raw_row, cur_be.data(), row_bytes);
+                    row = cur_be.data();
+                }
+                auto* dst = filtered.data() + static_cast<std::size_t>(y - y_begin) * (row_bytes + 1);
+                if (level == 0) {
+                    dst[0] = 0;
+                    std::memcpy(dst + 1, row, row_bytes);
+                } else if (fast_filter) {
+                    filter_png_row_sub(row, row_bytes, bpp, dst);
+                } else {
+                    const std::uint8_t* prev = nullptr;
+                    if (y > 0) {
+                        prev = swap_16 ? prev_be.data() : (raw_row - row_stride);
+                    }
+                    filter_png_row(row, prev, row_bytes, bpp, dst, candidates);
+                    if (swap_16) {
+                        cur_be.swap(prev_be);
+                    }
+                }
             }
 
             z_stream stream{};
@@ -3576,20 +3645,20 @@ namespace lfs::core::image_codecs {
             stripe.ok = done;
         }
 
-        // Only for files this encoder opened itself; a borrowed handle belongs to its caller.
-        void remove_partial_png(const std::filesystem::path& path) {
-            std::error_code ec;
-            lfs::core::native_fs::remove(path, ec);
-        }
-
         bool write_png_parallel(const std::filesystem::path& path, const std::uint8_t* pixels, const int width,
-                                const int height, const int channels, const int compression_level,
-                                const std::optional<std::string>& comment, std::string& error, FILE* borrowed,
-                                std::size_t row_stride, EncodedMemory* memory = nullptr, std::span<const std::string_view> xmp = {}) {
-            const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
+                                const int height, const int channels, const int bit_depth,
+                                const int compression_level, const std::optional<std::string>& comment,
+                                std::string& error, FILE* borrowed, const std::size_t row_stride,
+                                EncodedMemory* memory = nullptr, std::span<const std::string_view> xmp = {}) {
+            const auto row_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels) *
+                                   static_cast<std::size_t>(bit_depth / 8);
             const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
-            // About 8 MiB of pixels per stripe keeps every core busy without hurting the ratio.
-            const int stripe_rows = std::max(16, static_cast<int>((std::size_t{8} << 20) / std::max<std::size_t>(row_bytes, 1)));
+            // About 4-8 MiB of pixels per stripe keeps every core busy without hurting the ratio.
+            const std::size_t total_bytes = row_bytes * static_cast<std::size_t>(height);
+            const std::size_t target_stripe_bytes =
+                std::clamp<std::size_t>(total_bytes / std::max<std::size_t>(threads, 1),
+                                        std::size_t{512} << 10, std::size_t{8} << 20);
+            const int stripe_rows = std::max(16, static_cast<int>(target_stripe_bytes / std::max<std::size_t>(row_bytes, 1)));
             const int stripe_count = 1 + (height - 1) / stripe_rows;
             const int level = std::clamp(compression_level, 0, 9);
 
@@ -3601,8 +3670,8 @@ namespace lfs::core::image_codecs {
                     const int y_end = y_begin + std::min(height - y_begin, stripe_rows);
                     auto& stripe = stripes[static_cast<std::size_t>(s)];
                     try {
-                        encode_png_stripe(pixels, width, channels, y_begin, y_end, s == stripe_count - 1, level,
-                                          row_stride, stripe);
+                        encode_png_stripe(pixels, width, channels, bit_depth, y_begin, y_end,
+                                          s == stripe_count - 1, level, row_stride, stripe);
                     } catch (...) {
                         // LFS-CENSUS-OK(empty-catch): forward the worker exception
                         // after every worker has joined, never terminate a thread.
@@ -3644,7 +3713,7 @@ namespace lfs::core::image_codecs {
             const std::uint8_t color_type = channels == 1 ? 0 : channels == 2 ? 4
                                                             : channels == 3   ? 2
                                                                               : 6;
-            ihdr.insert(ihdr.end(), {8, color_type, 0, 0, 0});
+            ihdr.insert(ihdr.end(), {static_cast<std::uint8_t>(bit_depth), color_type, 0, 0, 0});
             PngOutput output{file, memory};
             bool ok = output.write(signature.data(), signature.size()) &&
                       write_png_chunk(output, "IHDR", ihdr.data(), ihdr.size());
@@ -3673,7 +3742,7 @@ namespace lfs::core::image_codecs {
             const bool closed = memory || (borrowed ? !std::ferror(borrowed) : std::fclose(owned.release()) == 0);
             if (!ok || !closed) {
                 if (!memory && !borrowed)
-                    remove_partial_png(path);
+                    remove_partial_regular_file(path);
                 error = "Could not write PNG output " + path_to_utf8(path);
             }
             return ok && closed;
@@ -3810,9 +3879,9 @@ namespace lfs::core::image_codecs {
             return false;
         }
         const auto row_bytes = static_cast<std::size_t>(width) * channels * (bit_depth / 8);
-        if (bit_depth == 8 && static_cast<std::size_t>(width) * height >= kParallelPngMinPixels)
+        if (writes_png_in_stripes(row_bytes, height))
             return write_png_parallel(path, static_cast<const std::uint8_t*>(data), width, height, channels,
-                                      compression_level, comment, error, borrowed, row_bytes, nullptr, xmp);
+                                      bit_depth, compression_level, comment, error, borrowed, row_bytes, nullptr, xmp);
         // Preserve the file writer's preflight: failure to create the codec
         // must not open/truncate the destination.
         PngEncodeState state;
@@ -3831,7 +3900,7 @@ namespace lfs::core::image_codecs {
                                                channels, bit_depth, row_bytes, compression_level, comment, xmp);
         const bool closed = borrowed ? !std::ferror(borrowed) : std::fclose(owned.release()) == 0;
         if (!borrowed && (!encoded || !closed))
-            remove_partial_png(path);
+            remove_partial_regular_file(path);
         if (!encoded)
             error = "PNG encode failed";
         else if (!closed)
@@ -3867,9 +3936,10 @@ namespace lfs::core::image_codecs {
             bool encoded;
             bool allocation_failed = false;
             std::string error;
-            if (bit_depth == 8 && static_cast<std::size_t>(width) * height >= kParallelPngMinPixels) {
-                encoded = write_png_parallel({}, data.data(), width, height, channels, options.compression_level,
-                                             options.comment, error, nullptr, row_stride, &memory);
+            if (writes_png_in_stripes(row_bytes, height)) {
+                encoded = write_png_parallel({}, data.data(), width, height, channels, bit_depth,
+                                             options.compression_level, options.comment, error, nullptr, row_stride,
+                                             &memory);
             } else {
                 PngEncodeState state;
                 state.output.memory = &memory;

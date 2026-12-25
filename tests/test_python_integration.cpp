@@ -1727,26 +1727,20 @@ result_values = [float(raised), float(has_msg)]
     EXPECT_FLOAT_EQ(result.values[0], 1.0F);
     EXPECT_FLOAT_EQ(result.values[1], 1.0F);
 
-    // Viewer-thread calls remain nonblocking and dispatch via cmd::StartTraining.
-    std::atomic<int> start_cmd_count{0};
-    const auto cmd_handler = lfs::core::events::cmd::StartTraining::when(
-        [&](const auto&) { start_cmd_count.fetch_add(1, std::memory_order_acq_rel); });
-    struct CmdUnsub {
-        lfs::event::HandlerId id;
-        ~CmdUnsub() {
-            lfs::event::EventBridge::instance().unsubscribe(
-                typeid(lfs::core::events::cmd::StartTraining), id);
-        }
-    } cmd_guard{cmd_handler};
+    // A call on the viewer thread starts directly, without posted work, and reports the rejection too.
     viewer.on_viewer_thread = true;
     const auto viewer_thread_result = runPythonTensorSnippet(R"PY(
 import lichtfeld as lf
-lf.start_training()
+has_msg = False
+try:
+    lf.start_training()
+except RuntimeError as exc:
+    has_msg = "no training images" in str(exc).lower()
 result_shape = (1,)
-result_values = [1.0]
+result_values = [float(has_msg)]
 )PY");
     EXPECT_EQ(viewer.post_work_calls, 1);
-    EXPECT_EQ(start_cmd_count.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(viewer.start_training_calls, 2);
     ASSERT_EQ(viewer_thread_result.values.size(), 1u);
     EXPECT_FLOAT_EQ(viewer_thread_result.values[0], 1.0F);
 }

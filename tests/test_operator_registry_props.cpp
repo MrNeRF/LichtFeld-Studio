@@ -773,8 +773,8 @@ TEST_F(OperatorRegistryPropsTest, EditorContextDisablesTransformToolsForMixedLoc
 
 TEST_F(OperatorRegistryPropsTest, EditorContextDisablesTransformToolsForMixedUnsupportedSelection) {
     add_node("editable");
-    ASSERT_NE(scene_manager_->getScene().addPlySequence("sequence"), lfs::core::NULL_NODE);
-    scene_manager_->selectNodes({"editable", "sequence"});
+    ASSERT_NE(scene_manager_->getScene().addKeyframeGroup("keyframes"), lfs::core::NULL_NODE);
+    scene_manager_->selectNodes({"editable", "keyframes"});
 
     lfs::vis::EditorContext editor;
     editor.update(scene_manager_.get(), nullptr);

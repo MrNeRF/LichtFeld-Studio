@@ -2801,12 +2801,14 @@ TEST_F(DepthAnchorSetupTest, FingerprintStillTracksMetadataAndPose) {
     EXPECT_NE(computeAnchorFingerprint(means, {cam}), original);
 }
 
-TEST_F(DepthAnchorSetupTest, DamagedDepthPropagatesDecodeError) {
+TEST_F(DepthAnchorSetupTest, DamagedDepthLeavesItsCameraWithoutAnchor) {
     const auto path = directory / "view.tiff";
     std::ofstream(path) << "not an image\n";
     auto cam = camera(path);
-    // The caller must receive the decoder error after the fit workers have joined.
-    EXPECT_THROW((void)computeRawDepthAnchors(*geometry(), means, {cam}, -1, 0), std::exception);
+    // An unreadable depth map is a warning, not a failed run.
+    RawDepthAnchorMap anchors;
+    EXPECT_NO_THROW(anchors = computeRawDepthAnchors(*geometry(), means, {cam}, -1, 0));
+    EXPECT_TRUE(anchors.empty());
 }
 
 TEST_F(DepthAnchorSetupTest, ProgressFailurePropagatesWithIdleWorkers) {

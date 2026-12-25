@@ -1026,7 +1026,8 @@ namespace lfs::vis {
         return params;
     }
 
-    bool ParameterManager::applyDatasetMaskDefault(const bool dataset_has_masks, const bool preview) {
+    bool ParameterManager::applyDatasetMaskDefault(const bool dataset_has_masks, const bool preview,
+                                                   const bool from_camera_masks) {
         if (const auto result = ensureLoaded(); !result) {
             LOG_ERROR("Failed to load params: {}", result.error());
             return false;
@@ -1049,7 +1050,7 @@ namespace lfs::vis {
         if (preview)
             return true;
         active = std::move(proposed);
-        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
+        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = from_camera_masks;
         markDirty();
         LOG_INFO("Dataset masks detected; default mask mode changed to ignore");
         return true;

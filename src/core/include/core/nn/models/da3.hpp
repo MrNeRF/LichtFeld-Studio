@@ -61,18 +61,21 @@ namespace lfs::core::nn::models {
         int exact_enc_h = 0;         // Optional exact encoder height (multiple of patch_size)
         int exact_enc_w = 0;         // Optional exact encoder width (multiple of patch_size)
         Da3Intrinsics intrinsics{};  // Optional intrinsics for metric scaling & normal derivation
-        bool compute_normal = true;  // Compute edge-aware OpenCV camera-space unit normals on GPU
+        // Optional per-batch-item intrinsics (length B). Overrides `intrinsics` when non-empty.
+        std::vector<Da3Intrinsics> batch_intrinsics{};
+        bool compute_normal = true;      // Compute edge-aware OpenCV camera-space unit normals on GPU
+        bool compute_global_desc = true; // Compute final-layer CLS + mean patch global descriptor
         float normal_edge_rel_thresh = 0.06f;
         bool suppress_depth_edges = false; // Optional 4-neighbor depth-discontinuity mask attenuation
     };
 
     struct Da3Outputs {
-        Tensor depth;                           // [1, H, W] float32: metric depth (meters) if intrinsics.valid(), else canonical depth (f=300)
-        Tensor mask;                            // [1, H, W] float32 in [0, 1]: non-sky validity mask
-        Tensor sky;                             // [1, H, W] float32 >= 0: raw sky head response (< 0.3 is non-sky)
-        Tensor normal;                          // [1, H, W, 3] float32: camera-space OpenCV unit normals (if compute_normal)
-        Tensor global_desc;                     // [2, embed_dim] float32: row 0 = final CLS token, row 1 = mean patch token
-        float canonical_to_metric_scale = 1.0f; // Applied factor (f_proc / 300.0 if intrinsics.valid(), else 1.0)
+        Tensor depth;                           // [B, H, W] float32: metric depth (meters) if intrinsics.valid(), else canonical depth (f=300)
+        Tensor mask;                            // [B, H, W] float32 in [0, 1]: non-sky validity mask
+        Tensor sky;                             // [B, H, W] float32 >= 0: raw sky head response (< 0.3 is non-sky)
+        Tensor normal;                          // [B, H, W, 3] float32: camera-space OpenCV unit normals (if compute_normal)
+        Tensor global_desc;                     // [2, embed_dim] float32 ([B, 2, embed_dim] for B > 1): row 0 = final CLS token, row 1 = mean patch token
+        float canonical_to_metric_scale = 1.0f; // Applied factor of the first item (f_proc / 300.0 if intrinsics.valid(), else 1.0)
         int enc_h = 0;
         int enc_w = 0;
     };
@@ -92,7 +95,7 @@ namespace lfs::core::nn::models {
         static lfs::Result<Da3Metric> load(const WeightFile& file, Device device,
                                            std::optional<DataType> compute = std::nullopt);
 
-        // `image` is [1, 3, H, W] RGB in [0, 1] on the backend of the weights.
+        // `image` is [B, 3, H, W] (B >= 1) RGB in [0, 1] on the backend of the weights.
         lfs::Result<Da3Outputs> forward(const Tensor& image,
                                         const Da3ForwardOptions& options = {});
 
@@ -114,6 +117,24 @@ namespace lfs::core::nn::models {
                                int& token_w);
 
     private:
+        struct BlockWeights {
+            const Tensor* norm1_w = nullptr;
+            const Tensor* norm1_b = nullptr;
+            const Tensor* qkv_w = nullptr;
+            const Tensor* qkv_b = nullptr;
+            const Tensor* proj_w = nullptr;
+            const Tensor* proj_b = nullptr;
+            const Tensor* ls1_gamma = nullptr;
+            const Tensor* norm2_w = nullptr;
+            const Tensor* norm2_b = nullptr;
+            const Tensor* fc1_w = nullptr;
+            const Tensor* fc1_b = nullptr;
+            const Tensor* fc2_w = nullptr;
+            const Tensor* fc2_b = nullptr;
+            const Tensor* ls2_gamma = nullptr;
+        };
+
+        void ensure_block_weights();
         const Tensor& w(std::string_view name) const;
         Tensor conv1x1(const Tensor& x, std::string_view weight, std::string_view bias,
                        Activation activation = Activation::None);
@@ -121,11 +142,9 @@ namespace lfs::core::nn::models {
                        Activation activation = Activation::None, int stride = 1);
         Tensor conv_transpose(const Tensor& x, std::string_view weight, std::string_view bias,
                               int stride);
-        Tensor gemm_nn(const Tensor& x, std::string_view weight, std::string_view bias,
-                       Activation activation = Activation::None);
-        Tensor transformer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias);
+        Tensor transformer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, DataType dtype);
         Tensor res_conv_unit(const Tensor& x, std::string_view prefix);
-        Tensor vit_block(const Tensor& x, int index);
+        Tensor vit_block(const Tensor& x, int index, const Tensor* out_slot = nullptr);
         Tensor interpolate_pos_embed(int batch, int token_h, int token_w, DataType dtype,
                                      cudaStream_t stream);
         Tensor ensure_workspace(std::size_t bytes, const Tensor& like);
@@ -133,6 +152,7 @@ namespace lfs::core::nn::models {
         Da3Config config_;
         std::unordered_map<std::string, Tensor> weights_;
         std::unordered_map<std::string, Tensor> weight_taps_;
+        std::vector<BlockWeights> block_weights_;
         Tensor workspace_;
         Tensor position_cache_;
         int position_cache_h_ = 0;

@@ -24,6 +24,7 @@ namespace lfs::vis {
             void cancelArenaHandoff() override { renderer_.cancelArenaHandoff(); }
             bool pollArenaHandoff() override { return renderer_.pollArenaHandoff(); }
             bool pollOrReserveArenaForRender(bool explicit_edit, bool trainer_running) override { return renderer_.pollOrReserveArenaForRender(explicit_edit, trainer_running); }
+            bool rendersWithPrivateScratch() const override { return renderer_.preferPrivateScratchDuringTraining(); }
             void harvestCompletedGpuTimings() override { renderer_.harvestCompletedGpuTimings(); }
             double passiveHandoffWaitMs() const override { return renderer_.passiveHandoffWaitMs(); }
             std::shared_ptr<void> scopedSharedScratchGroup() override {

@@ -128,7 +128,6 @@ namespace lfs::training {
             run("geom_normal_stats", params.num_blocks);
             run("geom_normal_finalize_stats", 1);
             run("geom_normal_grad", params.num_blocks);
-            run("geom_normal_finalize_loss", 1);
         }
 
         // Consistency (prior = false) compares the depth normal with the rendered
@@ -161,7 +160,6 @@ namespace lfs::training {
             run("geom_depth_normal_stats", params.num_blocks);
             run("geom_normal_finalize_stats", 1);
             run("geom_depth_normal_grad", params.num_blocks);
-            run("geom_normal_finalize_loss", 1);
         }
 
         void consistency(In normal, In depth, In alpha, In pixel_weight, Out grad_normal, Out grad_depth,

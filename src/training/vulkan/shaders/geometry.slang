@@ -407,13 +407,13 @@ result:
                     sums[0] += real(s.weight);
                     sums[1] += 1.0;
                     sums[2] += real(s.weight) * real(s.cos);
+                    sums[3] += real(s.weight) * (1.0 - real(s.cos));
                 }
             }
-            writeStats(p, lane, groupId.x, sums, 3, kNormalSlots);
+            writeStats(p, lane, groupId.x, sums, 4, kNormalSlots);
             return;
         }
         if (operation == 8) {
-            real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
             float invNorm = finalValue(p, 4);
             for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
                 NormalSample s = normalSample(p, i, pixels);
@@ -423,14 +423,12 @@ result:
                     wr(p.gradNormal, 2 * pixels + i, 0);
                     continue;
                 }
-                vals[0] += real(s.weight) * (1.0 - real(s.cos));
                 float scale = -invNorm * s.weight / s.norm;
                 float3 g = scale * (s.tHat - s.cos * s.nHat);
                 wr(p.gradNormal, i, g.x);
                 wr(p.gradNormal, pixels + i, g.y);
                 wr(p.gradNormal, 2 * pixels + i, g.z);
             }
-            writeStats(p, lane, groupId.x, vals, 1, kNormalSlots);
             return;
         }
         if (operation == 10) {
@@ -450,17 +448,17 @@ result:
                     sums[0] += real(aw);
                     sums[1] += 1.0;
                     sums[2] += real(aw) * real(cosine);
+                    sums[3] += real(aw) * (1.0 - real(cosine));
                 }
             }
-            writeStats(p, lane, groupId.x, sums, 3, kNormalSlots);
+            writeStats(p, lane, groupId.x, sums, 4, kNormalSlots);
             return;
         }
         if (operation == 12) {
-            real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
             float invNorm = finalValue(p, 4);
+            if (invNorm == 0)
+                return;
             for (uint i = groupId.x * 256 + lane; i < pixels; i += p.blocks * 256) {
-                if (invNorm == 0)
-                    continue;
                 uint x = i % p.width, y = i / p.width;
                 DepthNormal s = depthNormal(p, int(x), int(y));
                 if (!s.active)
@@ -474,7 +472,6 @@ result:
                 float aw = s.alpha * pixelWeight(p, i);
                 if (aw == 0)
                     continue;
-                vals[0] += real(aw) * (1.0 - real(cosine));
                 float gw = invNorm * aw;
                 if (p.prior == 0) {
                     float3 g = (-gw / norm) * (s.nd - cosine * hat);
@@ -484,17 +481,14 @@ result:
                 }
                 scatterDepthNormal(p, s, hat, cosine, gw, int(x), int(y));
             }
-            writeStats(p, lane, groupId.x, vals, 1, kNormalSlots);
             return;
         }
     }
-    if (operation == 1 || operation == 3 || operation == 5 || operation == 7 || operation == 9 || operation == 11 || operation == 13) {
+    if (operation == 1 || operation == 3 || operation == 5 || operation == 7 || operation == 11) {
         real vals[kMaxStats] = {0, 0, 0, 0, 0, 0, 0};
-        uint n = (operation == 1) ? 6 : (operation == 3)                  ? 3
-                                    : (operation == 5)                    ? 2
-                                    : (operation == 7 || operation == 11) ? 3
-                                    : (operation == 9 || operation == 13) ? 1
-                                                                          : 0;
+        uint n = (operation == 1) ? 6 : (operation == 3) ? 3
+                                    : (operation == 5)   ? 2
+                                                         : 4;
         uint slots = (operation <= 5) ? kDepthSlots : kNormalSlots;
         reduceStats(p, lane, vals, n, slots);
         if (lane != 0)
@@ -547,11 +541,10 @@ result:
             writeFinal(p, 1, sa);
             writeFinal(p, 2, count);
             writeFinal(p, 3, sa > 0 ? float(vals[2] / vals[0]) : 0);
-            writeFinal(p, 4, valid ? float(real(p.lossWeight) / max(vals[0], 1.0)) : 0);
-            return;
-        }
-        if (operation == 9 || operation == 13) {
-            wr(p.loss, 0, finalValue(p, 4) * float(vals[0]));
+            float invNorm = valid ? float(real(p.lossWeight) / max(vals[0], 1.0)) : 0;
+            writeFinal(p, 4, invNorm);
+            // Summed on its own: weight minus weighted cosine would cancel in fp32.
+            wr(p.loss, 0, invNorm * float(vals[3]));
             return;
         }
     }

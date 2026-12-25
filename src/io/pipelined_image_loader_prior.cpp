@@ -2,9 +2,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/image_io.hpp"
+#include "core/logger.hpp"
 #include "core/stb_file.hpp"
 #include "pipelined_image_loader_detail.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <format>
@@ -14,6 +17,17 @@
 #include <tuple>
 
 namespace lfs::io::loader_detail {
+
+    namespace {
+        // Formats whose 8-bit normal maps libjpeg-turbo and libpng decode faster than stb.
+        [[nodiscard]] bool is_jpeg_or_png(const std::filesystem::path& path) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            return ext == ".jpg" || ext == ".jpeg" || ext == ".png";
+        }
+    } // namespace
 
     PriorSamples load_prior_samples(const std::filesystem::path& path, const int channels) {
         using Type = PriorSamples::Type;
@@ -26,6 +40,22 @@ namespace lfs::io::loader_detail {
         const bool sixteen_bit = file->get() && stbi_is_16_bit_from_file(file->get());
 
         PriorSamples result;
+        if (channels == 3 && file->get() && !sixteen_bit && is_jpeg_or_png(path)) {
+            try {
+                int count = 0;
+                unsigned char* samples = nullptr;
+                std::tie(samples, result.width, result.height, count) = lfs::core::load_image(path, 1, 0);
+                result.type = Type::UInt8;
+                result.data.reset(samples, lfs::core::free_image);
+                if (result.data && result.width > 0 && result.height > 0 && count == channels)
+                    return result;
+            } catch (const std::exception& e) {
+                LOG_DEBUG("[PipelinedImageLoader] Fast normal decode failed for {}, falling back to stb: {}",
+                          lfs::core::path_to_utf8(path), e.what());
+            }
+            result = {};
+        }
+
         int source_channels = 0;
         if (file->get()) {
             std::rewind(file->get());

@@ -241,6 +241,11 @@ namespace {
             return params;
         }
 
+        // The upper half of a generation names the target, the lower half counts its uploads.
+        static std::uint32_t uploadsInTarget(const lfs::vis::VulkanViewportPassParams& params) {
+            return static_cast<std::uint32_t>(params.external_scene_image_generation);
+        }
+
         bool owns_video = false;
         SDL_Window* window = nullptr;
         std::unique_ptr<lfs::vis::VulkanGraphicsContext> graphics;
@@ -256,7 +261,7 @@ TEST_F(ViewportInteropQueuedUpload, NewContentBindsBeforeFrameRecording) {
     EXPECT_NE(queued.external_scene_image, VK_NULL_HANDLE);
     EXPECT_NE(queued.external_scene_image_view, VK_NULL_HANDLE);
     EXPECT_EQ(queued.external_scene_image_layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    EXPECT_EQ(queued.external_scene_image_generation, 1u);
+    EXPECT_EQ(uploadsInTarget(queued), 1u);
 }
 
 TEST_F(ViewportInteropQueuedUpload, NullCommandBufferDiscardsUnrecordedBinding) {
@@ -283,7 +288,7 @@ TEST_F(ViewportInteropQueuedUpload, ExportSyncDiscardsUnrecordedBinding) {
     EXPECT_EQ(bind(true).external_scene_image, VK_NULL_HANDLE);
     queue(8);
     EXPECT_NE(bind().external_scene_image, VK_NULL_HANDLE);
-    EXPECT_EQ(bind().external_scene_image_generation, 1u);
+    EXPECT_EQ(uploadsInTarget(bind()), 1u);
 }
 
 TEST_F(ViewportInteropQueuedUpload, RecordedGenerationMatchesPredictionAndExportCache) {
@@ -323,5 +328,5 @@ TEST_F(ViewportInteropQueuedUpload, RejectedFrameRollsBackBindingBeforeExport) {
     EXPECT_EQ(bind(true).external_scene_image, VK_NULL_HANDLE);
     queue(7);
     EXPECT_NE(bind().external_scene_image, VK_NULL_HANDLE);
-    EXPECT_EQ(bind().external_scene_image_generation, 2u);
+    EXPECT_EQ(uploadsInTarget(bind()), 2u);
 }

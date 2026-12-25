@@ -899,7 +899,14 @@ namespace lfs::vis {
                 }) ||
                 (manager && !manager->applyDatasetMaskDefault(true, /*preview=*/true)))
                 return false;
-            params.optimization.mask_mode = core::param::MaskMode::Ignore;
+            // The caller's settings can differ from the manager's; keep a combination that only trains without masks.
+            auto proposed = params.optimization;
+            proposed.mask_mode = core::param::MaskMode::Ignore;
+            if (const auto error = proposed.validate(); !error.empty()) {
+                LOG_DEBUG("Dataset mask default blocked by parameter validation: {}", error);
+                return false;
+            }
+            params.optimization = std::move(proposed);
             return true;
         }
 
@@ -4798,6 +4805,13 @@ namespace lfs::vis {
             if (trainable && dataset_params.temporal_training)
                 dataset_params.apply_temporal_defaults();
             const bool default_mask = prepareDatasetMaskDefault(*stage.scene, dataset_params, services().paramsOrNull());
+            bool default_mask_from_camera_masks = false;
+            if (default_mask && !dataset_params.dataset.camera_masks.empty()) {
+                const auto image_masks = findImageMasks(*stage.scene);
+                default_mask_from_camera_masks =
+                    !image_masks.file &&
+                    !(image_masks.alpha && dataset_params.optimization.use_alpha_as_mask);
+            }
             if (const auto error = dataset_params.validate(); !error.empty())
                 return std::unexpected(error);
             if (trainable) {
@@ -4809,12 +4823,7 @@ namespace lfs::vis {
                 if (*trainer) {
                     stage.trainer.emplace(std::move(*trainer));
                     stage.trainer->default_mask = default_mask;
-                    if (default_mask && !dataset_params.dataset.camera_masks.empty()) {
-                        const auto image_masks = findImageMasks(*stage.scene);
-                        stage.trainer->default_mask_from_camera_masks =
-                            !image_masks.file &&
-                            !(image_masks.alpha && dataset_params.optimization.use_alpha_as_mask);
-                    }
+                    stage.trainer->default_mask_from_camera_masks = default_mask_from_camera_masks;
                     stage.trainer->reset = reset;
                 }
             }
@@ -4823,10 +4832,14 @@ namespace lfs::vis {
             stage.backup = std::move(captured_backup);
             stage.params = dataset_params;
             const state::SceneLoaded loaded{.scene = nullptr, .path = path, .type = state::SceneLoaded::Type::Dataset, .num_gaussians = stage.scene->getTrainingModelGaussianCount(), .checkpoint_iteration = 0};
+            const bool installs_trainer = stage.trainer.has_value();
             if (!replaceScene(false, false, &stage))
                 return std::unexpected("Dataset replacement refused while the scene or trainer is busy");
             if (storage_adopted)
                 *storage_adopted = true;
+            // Installing a trainer sets the default; a dataset without one still has to keep it.
+            if (auto* const manager = services().paramsOrNull(); manager && default_mask && !installs_trainer)
+                static_cast<void>(manager->applyDatasetMaskDefault(true, /*preview=*/false, default_mask_from_camera_masks));
             params.optimization.mask_mode = dataset_params.optimization.mask_mode;
             publication.reset();
             try {

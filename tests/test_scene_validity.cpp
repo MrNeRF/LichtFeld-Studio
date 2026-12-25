@@ -2999,10 +2999,15 @@ namespace lfs::python {
         const auto applied = scene_manager.applyLoadedDataset(
             {}, params, make_masked_dataset_load_result(false));
         ASSERT_TRUE(applied) << applied.error();
+        // The automatic schedule scales to the image count here, so the settings do change.
         EXPECT_EQ(params.optimization.mask_mode, MaskMode::None);
         EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
-        EXPECT_FALSE(parameters.isDirty());
         const auto* const trainer = trainer_manager.getTrainer();
+        if (core::default_gpu_backend() != core::GpuBackend::CUDA) {
+            // Only CUDA trains color variance; elsewhere the dataset opens without a trainer.
+            EXPECT_EQ(trainer, nullptr);
+            return;
+        }
         ASSERT_NE(trainer, nullptr);
         const auto trained = trainer->getParams().optimization;
         EXPECT_EQ(trained.mask_mode, MaskMode::None);

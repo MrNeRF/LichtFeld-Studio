@@ -79,7 +79,8 @@ namespace lfs::core {
     };
 
     // Splat Float32 [N,3] points with Float32 [N,3] colors in [0,1] as
-    // depth-tested disks whose pixel radius follows voxel_size and depth, into
+    // depth-tested disks whose pixel radius follows voxel_size and depth (one
+    // pixel below half a pixel of radius, at most 32), into
     // a Float32 [3 or 4 with transparent_background, H, W] image and a
     // [1, H, W] depth, which is far_plane where nothing lands. Of the points
     // at a pixel's nearest depth, the one with the smallest 8-bit color wins.

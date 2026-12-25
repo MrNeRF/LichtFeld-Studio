@@ -5,6 +5,8 @@
 #include "lfs/training/ops/blob.hpp"
 #include <algorithm>
 #include <cmath>
+#include <utility>
+#include <vector>
 namespace lfs::training::blob_detail {
     struct Parameters {
         uint64_t a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
@@ -140,8 +142,41 @@ namespace lfs::training::blob_detail {
                 Backend::launch(7, p, {&peaks, &views, &neighbors, &bitmaps}, {&output}, n * 256);
             return output;
         }
+        static std::vector<std::pair<int, int>> void_cells(const Tensor& seal, const Tensor& alpha, const Tensor& mask,
+                                                           const Tensor& roi, const kernels::blob_seeding::VoidCellQuery& query) {
+            const int columns = (query.width - query.pitch - 1) / query.pitch, rows = (query.height - query.pitch - 1) / query.pitch;
+            const auto cells = static_cast<size_t>(columns) * rows;
+            auto flags = Tensor::empty({cells}, core::Device::GPU, core::DataType::UInt8);
+            const auto address = [](const Tensor& map) { return map.is_valid() ? Backend::address(map) : 0; };
+            Parameters p;
+            p.a = Backend::address(seal);
+            p.b = Backend::address(alpha);
+            p.c = address(mask);
+            p.d = address(roi);
+            p.e = Backend::address(flags);
+            p.width = query.width;
+            p.height = query.height;
+            p.source_width = columns;
+            p.count = static_cast<uint32_t>(cells);
+            p.factor = static_cast<uint32_t>(query.pitch);
+            p.byte_input = mask.is_valid() && mask.dtype() != core::DataType::Float32;
+            // With ignored pixels a byte mask keeps those above 250, a float mask those above mask_keep_min.
+            p.radius = query.mask_is_seg_ignore;
+            p.weights[0] = p.byte_input ? 250.0f : query.mask_keep_min;
+            Backend::launch(8, p, {&seal, &alpha, &mask, &roi}, {&flags}, cells);
+            const auto host = flags.cpu();
+            const auto* found = host.template ptr<uint8_t>();
+            std::vector<std::pair<int, int>> result;
+            for (int row = 0; row < rows; ++row)
+                for (int column = 0; column < columns; ++column)
+                    if (found[static_cast<size_t>(row) * columns + column])
+                        result.emplace_back((column + 1) * query.pitch, (row + 1) * query.pitch);
+            if (result.size() < static_cast<size_t>(std::max(query.min_cells, 0)))
+                result.clear();
+            return result;
+        }
         static const gpu_ops::BlobOps& table() {
-            static const gpu_ops::BlobOps result{detect, downsample, sweep};
+            static const gpu_ops::BlobOps result{detect, downsample, sweep, void_cells};
             return result;
         }
     };

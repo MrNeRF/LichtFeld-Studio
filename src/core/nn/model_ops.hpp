@@ -13,6 +13,7 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 // Building blocks of the model runners. CUDA tensors take the fused kernels of nn_kernels.hpp; tensors of the
 // other backends take the same computation composed from neural-network and tensor ops.
@@ -51,14 +52,24 @@ namespace lfs::core::nn::model_ops {
     // backend or device has none.
     [[nodiscard]] Tensor conv3x3_weight_taps(const Tensor& weight);
 
-    // (image - mean) / stddev of Float32 [1, 3, H, W] with three-element statistics.
+    // (image - mean) / stddev of Float32 [B, 3, H, W] with three-element statistics.
     [[nodiscard]] Tensor normalize_rgb(const Tensor& image, const Tensor& mean, const Tensor& stddev, DataType dtype);
     // Bicubic resampling of NCHW at (i + 0.5) * inverse_scale - 0.5.
     [[nodiscard]] Tensor resize_bicubic_scaled(const Tensor& input, int height, int width, float inverse_scale_h,
                                                float inverse_scale_w);
 
-    // Float32 layer norm of [1, N, C] with the running statistics of PyTorch's CUDA kernel.
-    [[nodiscard]] Tensor layer_norm_welford(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps);
+    // Float32 layer norm of [B, N, C] with the running statistics of PyTorch's CUDA kernel, stored as `dtype`.
+    [[nodiscard]] Tensor layer_norm_welford(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps,
+                                            DataType dtype = DataType::Float32);
+    // x + residual * gamma in Float32, with the shape of `x` and gamma along the last dimension. The fused kernel
+    // writes into `slot` when that already matches the result; the return value holds the result either way.
+    [[nodiscard]] Tensor add_scaled_residual(const Tensor& x, const Tensor& residual, const Tensor& gamma,
+                                             const Tensor* slot = nullptr);
+    // Puts the [1, 1, C] class token in front of [B, N, C] tokens and adds the [1, 1 + N, C] position embedding.
+    // Writes into `slot`, which is allocated when it does not match the result.
+    void embed_tokens(const Tensor& class_token, const Tensor& tokens, const Tensor& positions, Tensor& slot);
+    // Multiplies every item of Float32 [B, ...] by its own factor.
+    void scale_items(Tensor& data, const std::vector<float>& factors);
     // x @ weight^T + bias, summed in two halves in Float16 as PyTorch's autocast schedule does.
     [[nodiscard]] Tensor linear_split_k(const Tensor& x, const Tensor& weight, const Tensor& bias);
 

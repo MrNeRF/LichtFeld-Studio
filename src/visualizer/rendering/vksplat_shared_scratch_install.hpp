@@ -23,6 +23,8 @@ namespace lfs::vis {
     // camera rests, so training stalls once per rest instead of once per frame.
     inline constexpr double kInteractiveViewerBudgetMs = 500.0;
     inline constexpr std::chrono::milliseconds kCameraSettle{150};
+    // Shortest time between navigation renders that run beside training.
+    inline constexpr std::chrono::milliseconds kPrivateNavigationInterval{15};
 
     // While the camera moves during training, training runs one step after every
     // viewer frame: frames keep a steady cadence and training keeps progressing.

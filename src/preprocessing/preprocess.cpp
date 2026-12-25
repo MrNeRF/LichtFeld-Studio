@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -189,7 +190,7 @@ namespace {
 
     struct HeadMaps {
         SpatialMap mask;
-        VectorMap points;
+        SpatialMap depth;
         VectorMap normals;
     };
 
@@ -499,20 +500,34 @@ namespace {
         Image out;
         out.width = width;
         out.height = height;
-        out.rgb_hwc.resize(static_cast<std::size_t>(out.width) * out.height * 3);
-        for (size_t pixel = 0, count = static_cast<size_t>(width) * height; pixel < count; ++pixel) {
-            const size_t source = pixel * channels;
-            const size_t destination = pixel * 3;
-            out.rgb_hwc[destination + 0] = pixels[source];
-            out.rgb_hwc[destination + 1] = channels > 1 ? pixels[source + 1] : pixels[source];
-            out.rgb_hwc[destination + 2] = channels > 2 ? pixels[source + 2] : pixels[source];
+        const size_t count = static_cast<size_t>(width) * height;
+        out.rgb_hwc.resize(count * 3);
+        if (channels == 3) {
+            std::memcpy(out.rgb_hwc.data(), pixels, count * 3 * sizeof(float));
+        } else {
+            for (size_t pixel = 0; pixel < count; ++pixel) {
+                const size_t source = pixel * channels;
+                const size_t destination = pixel * 3;
+                out.rgb_hwc[destination + 0] = pixels[source];
+                out.rgb_hwc[destination + 1] = channels > 1 ? pixels[source + 1] : pixels[source];
+                out.rgb_hwc[destination + 2] = channels > 2 ? pixels[source + 2] : pixels[source];
+            }
         }
-        const float max_channel = *std::max_element(out.rgb_hwc.begin(), out.rgb_hwc.end());
-        const float scale = max_channel > 255.5f ? 1.0f / 65535.0f
-                            : max_channel > 1.5f ? 1.0f / 255.0f
-                                                 : 1.0f;
-        for (float& channel : out.rgb_hwc)
-            channel = std::clamp(channel * scale, 0.0f, 1.0f);
+        float min_channel = 0.0f;
+        float max_channel = 0.0f;
+        for (const float v : out.rgb_hwc) {
+            if (v > max_channel)
+                max_channel = v;
+            if (v < min_channel)
+                min_channel = v;
+        }
+        if (min_channel < 0.0f || max_channel > 1.0f) {
+            const float scale = max_channel > 255.5f ? 1.0f / 65535.0f
+                                : max_channel > 1.5f ? 1.0f / 255.0f
+                                                     : 1.0f;
+            for (float& channel : out.rgb_hwc)
+                channel = std::clamp(channel * scale, 0.0f, 1.0f);
+        }
         lfs::core::free_image_float(pixels);
         return out;
     }
@@ -558,21 +573,6 @@ namespace {
         return resized;
     }
 
-    std::vector<float> hwc_to_nchw(const Image& image) {
-        std::vector<float> chw(static_cast<std::size_t>(3) * image.width * image.height);
-        const std::size_t plane = static_cast<std::size_t>(image.width) * image.height;
-        for (int y = 0; y < image.height; ++y) {
-            for (int x = 0; x < image.width; ++x) {
-                const std::size_t src = (static_cast<std::size_t>(y) * image.width + x) * 3;
-                const std::size_t dst = static_cast<std::size_t>(y) * image.width + x;
-                chw[dst] = image.rgb_hwc[src + 0];
-                chw[plane + dst] = image.rgb_hwc[src + 1];
-                chw[2 * plane + dst] = image.rgb_hwc[src + 2];
-            }
-        }
-        return chw;
-    }
-
     std::vector<fs::path> collect_images(const fs::path& images_dir, bool recursive) {
         if (!fs::is_directory(images_dir))
             throw std::runtime_error("Images directory does not exist: " + path_to_string(images_dir));
@@ -603,11 +603,12 @@ namespace {
     fs::path output_path_for(const fs::path& dataset_root,
                              std::string_view folder,
                              const fs::path& image_path,
-                             const fs::path& images_dir) {
+                             const fs::path& images_dir,
+                             std::string_view extension = ".png") {
         fs::path rel = lfs::io::sidecar_relative_path_normalized(image_path, dataset_root, images_dir);
         if (rel.empty())
             rel = image_path.filename();
-        rel.replace_extension(".png");
+        rel.replace_extension(extension);
         return dataset_root / std::string(folder) / rel;
     }
 
@@ -634,53 +635,23 @@ namespace {
             throw std::runtime_error("Failed to commit image output: " + committed.error().message);
     }
 
-    VectorMap tensor_to_vector3(const lfs::core::Tensor& tensor, int fallback_width,
-                                int fallback_height) {
-        auto cpu = tensor.to(lfs::core::DataType::Float32)
-                       .to(lfs::core::Device::CPU)
-                       .contiguous();
-        const auto shape = cpu.shape();
-        int width = fallback_width;
-        int height = fallback_height;
-        if (shape.rank() == 4 && shape[3] == 3) {
-            height = static_cast<int>(shape[1]);
-            width = static_cast<int>(shape[2]);
-        } else if (shape.rank() == 3 && shape[2] == 3) {
-            height = static_cast<int>(shape[0]);
-            width = static_cast<int>(shape[1]);
-        }
-        auto values = cpu.to_vector();
-        const std::size_t pixels = static_cast<std::size_t>(width) * height;
-        if (values.size() < pixels * 3)
-            throw std::runtime_error("Native normal/points tensor is smaller than expected");
-        values.resize(pixels * 3);
-        return VectorMap{.width = width, .height = height, .xyz_hwc = std::move(values)};
-    }
+    void write_jpeg_444(const fs::path& path,
+                        int width,
+                        int height,
+                        int channels,
+                        const std::vector<uint8_t>& data,
+                        int quality = 95) {
+        if (channels != 1 && channels != 3)
+            throw std::runtime_error("Internal error: invalid JPEG channel count");
+        if (data.size() != static_cast<std::size_t>(width) * height * channels)
+            throw std::runtime_error("Internal error: image buffer has wrong size");
 
-    SpatialMap tensor_to_mask(const lfs::core::Tensor& tensor, int fallback_width,
-                              int fallback_height) {
-        auto cpu = tensor.to(lfs::core::DataType::Float32)
-                       .to(lfs::core::Device::CPU)
-                       .contiguous();
-        const auto shape = cpu.shape();
-        int width = fallback_width;
-        int height = fallback_height;
-        if (shape.rank() == 3) {
-            height = static_cast<int>(shape[shape.rank() - 2]);
-            width = static_cast<int>(shape[shape.rank() - 1]);
-        } else if (shape.rank() == 2) {
-            height = static_cast<int>(shape[0]);
-            width = static_cast<int>(shape[1]);
-        } else if (shape.rank() == 4) {
-            height = static_cast<int>(shape[2]);
-            width = static_cast<int>(shape[3]);
-        }
-        auto values = cpu.to_vector();
-        const std::size_t expected = static_cast<std::size_t>(width) * height;
-        if (values.size() < expected)
-            throw std::runtime_error("Native mask tensor is smaller than expected");
-        values.resize(expected);
-        return SpatialMap{.width = width, .height = height, .values = std::move(values)};
+        fs::create_directories(path.parent_path());
+        lfs::io::ScopedAtomicOutputFile atomic_output(path);
+        if (!lfs::core::save_jpeg(atomic_output.temp_path(), data.data(), width, height, channels, quality, true))
+            throw std::runtime_error("Failed to write JPEG output: " + path_to_string(path));
+        if (auto committed = atomic_output.commit(); !committed)
+            throw std::runtime_error("Failed to commit JPEG output: " + committed.error().message);
     }
 
     class NativeDa3Session {
@@ -697,89 +668,137 @@ namespace {
                      lfs::core::gpu_backend_name(lfs::core::default_gpu_backend()));
         }
 
-        HeadMaps run(const Image& image, int64_t num_tokens,
-                     const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
-            auto chw = hwc_to_nchw(image);
-            const auto shape = lfs::core::TensorShape(std::vector<std::size_t>{
-                1, 3, static_cast<std::size_t>(image.height),
-                static_cast<std::size_t>(image.width)});
-            if (!input_.is_valid() || input_.dtype() != lfs::core::DataType::Float32 ||
-                input_.ndim() != 4 || input_.shape()[2] != static_cast<std::size_t>(image.height) ||
-                input_.shape()[3] != static_cast<std::size_t>(image.width)) {
-                input_ = lfs::core::Tensor::empty(shape, lfs::core::Device::GPU,
-                                                  lfs::core::DataType::Float32);
-            }
-            input_.copy_from(lfs::core::Tensor::from_vector(chw, shape, lfs::core::Device::CPU));
+        lfs::preprocessing::LensFaceBatchGpu run_batch_gpu(
+            const lfs::core::Tensor& faces_nchw,
+            int64_t num_tokens,
+            const std::vector<lfs::core::nn::models::Da3Intrinsics>& batch_intrinsics,
+            const bool compute_normal) {
             lfs::core::nn::models::Da3ForwardOptions opts;
             opts.num_tokens = num_tokens;
-            opts.intrinsics = intrinsics;
-            opts.compute_normal = true;
-            auto result = model_.forward(input_, opts);
+            opts.batch_intrinsics = batch_intrinsics;
+            opts.compute_normal = compute_normal;
+            opts.compute_global_desc = false;
+            auto result = model_.forward(faces_nchw, opts);
+            if (!result)
+                throw std::runtime_error("Native DA3METRIC-LARGE batched forward failed: " +
+                                         std::string(result.error().detail()));
+            return lfs::preprocessing::LensFaceBatchGpu{
+                .depth = std::move(result->depth),
+                .normals = std::move(result->normal),
+                .mask = std::move(result->mask),
+            };
+        }
+
+        std::vector<HeadMaps> run_pinhole_batch(
+            const std::vector<const Image*>& images,
+            int64_t num_tokens,
+            const std::vector<lfs::core::nn::models::Da3Intrinsics>& batch_intrinsics,
+            const bool compute_normal) {
+            if (images.empty())
+                return {};
+            const std::size_t batch = images.size();
+            const int width = images.front()->width;
+            const int height = images.front()->height;
+            const std::size_t pixels = static_cast<std::size_t>(width) * height;
+            const std::size_t img_elems = pixels * 3;
+            host_hwc_.resize(batch * img_elems);
+            for (std::size_t b = 0; b < batch; ++b) {
+                std::memcpy(host_hwc_.data() + b * img_elems,
+                            images[b]->rgb_hwc.data(),
+                            img_elems * sizeof(float));
+            }
+            const auto hwc_shape = lfs::core::TensorShape(std::vector<std::size_t>{
+                batch, static_cast<std::size_t>(height), static_cast<std::size_t>(width), 3});
+            if (!hwc_input_.is_valid() || hwc_input_.dtype() != lfs::core::DataType::Float32 ||
+                hwc_input_.shape() != hwc_shape) {
+                hwc_input_ = lfs::core::Tensor::empty(hwc_shape, lfs::core::Device::GPU,
+                                                      lfs::core::DataType::Float32);
+            }
+            hwc_input_.copy_from(lfs::core::Tensor::from_blob(
+                host_hwc_.data(), hwc_shape, lfs::core::Device::CPU, lfs::core::DataType::Float32));
+            auto nchw = hwc_input_.permute({0, 3, 1, 2}).contiguous();
+
+            lfs::core::nn::models::Da3ForwardOptions opts;
+            opts.num_tokens = num_tokens;
+            opts.batch_intrinsics = batch_intrinsics;
+            opts.compute_normal = compute_normal;
+            opts.compute_global_desc = false;
+            auto result = model_.forward(nchw, opts);
             if (!result)
                 throw std::runtime_error("Native DA3METRIC-LARGE forward failed: " +
                                          std::string(result.error().detail()));
 
-            auto depth_map = tensor_to_mask(result->depth, image.width, image.height);
-            auto mask_map = tensor_to_mask(result->mask, image.width, image.height);
-            auto normals_map = tensor_to_vector3(result->normal, image.width, image.height);
-
-            const float default_f =
-                0.85f * std::hypot(static_cast<float>(image.width), static_cast<float>(image.height));
-            const float fx = intrinsics.valid() ? intrinsics.fx : default_f;
-            const float fy = intrinsics.valid() ? intrinsics.fy : default_f;
-            const float cx = (intrinsics.valid() && intrinsics.cx > 0.0f)
-                                 ? intrinsics.cx
-                                 : 0.5f * static_cast<float>(image.width);
-            const float cy = (intrinsics.valid() && intrinsics.cy > 0.0f)
-                                 ? intrinsics.cy
-                                 : 0.5f * static_cast<float>(image.height);
-            const float inv_fx = 1.0f / fx;
-            const float inv_fy = 1.0f / fy;
-
-            VectorMap points_map;
-            points_map.width = image.width;
-            points_map.height = image.height;
-            points_map.xyz_hwc.resize(static_cast<std::size_t>(image.width) * image.height * 3);
-            for (int y = 0; y < image.height; ++y) {
-                const float ny = (static_cast<float>(y) + 0.5f - cy) * inv_fy;
-                for (int x = 0; x < image.width; ++x) {
-                    const std::size_t idx = static_cast<std::size_t>(y) * image.width + x;
-                    const float z = depth_map.values[idx];
-                    const float nx = (static_cast<float>(x) + 0.5f - cx) * inv_fx;
-                    points_map.xyz_hwc[idx * 3 + 0] = nx * z;
-                    points_map.xyz_hwc[idx * 3 + 1] = ny * z;
-                    points_map.xyz_hwc[idx * 3 + 2] = z;
-                }
+            auto depth_all = result->depth.to(lfs::core::DataType::Float32)
+                                 .to(lfs::core::Device::CPU)
+                                 .contiguous()
+                                 .to_vector();
+            auto mask_all = result->mask.to(lfs::core::DataType::Float32)
+                                .to(lfs::core::Device::CPU)
+                                .contiguous()
+                                .to_vector();
+            std::vector<float> normal_all;
+            if (compute_normal && result->normal.is_valid()) {
+                normal_all = result->normal.to(lfs::core::DataType::Float32)
+                                 .to(lfs::core::Device::CPU)
+                                 .contiguous()
+                                 .to_vector();
             }
 
-            return HeadMaps{
-                .mask = std::move(mask_map),
-                .points = std::move(points_map),
-                .normals = std::move(normals_map),
-            };
+            std::vector<HeadMaps> out;
+            out.reserve(batch);
+            for (std::size_t b = 0; b < batch; ++b) {
+                const auto d_begin = depth_all.begin() + static_cast<std::ptrdiff_t>(b * pixels);
+                const auto m_begin = mask_all.begin() + static_cast<std::ptrdiff_t>(b * pixels);
+                HeadMaps item{
+                    .mask = {.width = width, .height = height, .values = std::vector<float>(m_begin, m_begin + static_cast<std::ptrdiff_t>(pixels))},
+                    .depth = {.width = width, .height = height, .values = std::vector<float>(d_begin, d_begin + static_cast<std::ptrdiff_t>(pixels))},
+                    .normals = {.width = width, .height = height, .xyz_hwc = {}},
+                };
+                if (compute_normal && normal_all.size() >= (b + 1) * pixels * 3) {
+                    const auto n_begin = normal_all.begin() + static_cast<std::ptrdiff_t>(b * pixels * 3);
+                    item.normals.xyz_hwc.assign(n_begin, n_begin + static_cast<std::ptrdiff_t>(pixels * 3));
+                }
+                out.push_back(std::move(item));
+            }
+            return out;
         }
 
     private:
         lfs::core::nn::models::Da3Metric model_;
-        lfs::core::Tensor input_;
+        lfs::core::Tensor hwc_input_;
+        std::vector<float> host_hwc_;
     };
+
+    std::pair<int, int> native_output_size(const int orig_w, const int orig_h, const int max_side_out) {
+        if (orig_w <= 0 || orig_h <= 0 || max_side_out <= 0)
+            return {orig_w, orig_h};
+        const int longest = std::max(orig_w, orig_h);
+        if (longest <= max_side_out)
+            return {orig_w, orig_h};
+        const double scale = static_cast<double>(max_side_out) / static_cast<double>(longest);
+        const int out_w = std::max(1, static_cast<int>(std::lround(orig_w * scale)));
+        const int out_h = std::max(1, static_cast<int>(std::lround(orig_h * scale)));
+        if (lfs::io::sidecar_dimensions_match_contract(out_w, out_h, orig_w, orig_h))
+            return {out_w, out_h};
+        return {orig_w, orig_h};
+    }
 
     template <typename PixelT>
     std::vector<PixelT> build_depth_png(const SpatialMap& mask,
-                                        const VectorMap& points,
+                                        const SpatialMap& depth,
                                         int out_width,
                                         int out_height) {
         constexpr long kMaxValue = static_cast<long>(std::numeric_limits<PixelT>::max());
-        if (mask.width != points.width || mask.height != points.height)
-            throw std::runtime_error("Mask and point outputs have different spatial sizes");
+        if (mask.width != depth.width || mask.height != depth.height)
+            throw std::runtime_error("Mask and depth outputs have different spatial sizes");
 
-        const std::size_t pixels = static_cast<std::size_t>(points.width) * points.height;
+        const std::size_t pixels = static_cast<std::size_t>(depth.width) * depth.height;
         float min_z = std::numeric_limits<float>::infinity();
         float max_z = -std::numeric_limits<float>::infinity();
 
         for (std::size_t i = 0; i < pixels; ++i) {
             const float valid = mask.values[i];
-            const float z = points.xyz_hwc[i * 3 + 2];
+            const float z = depth.values[i];
             if (std::isfinite(valid) && valid >= 0.5f && std::isfinite(z) && z > 0.0f) {
                 min_z = std::min(min_z, z);
                 max_z = std::max(max_z, z);
@@ -791,7 +810,7 @@ namespace {
             const float denom = std::max(max_z - min_z, 1e-6f);
             for (std::size_t i = 0; i < pixels; ++i) {
                 const float valid = mask.values[i];
-                const float z = points.xyz_hwc[i * 3 + 2];
+                const float z = depth.values[i];
                 if (std::isfinite(valid) && valid >= 0.5f && std::isfinite(z) && z > 0.0f) {
                     const float normalized = 0.02f + 0.98f * ((z - min_z) / denom);
                     low[i] = static_cast<PixelT>(std::clamp(std::lround(normalized * kMaxValue), 1l, kMaxValue));
@@ -799,13 +818,16 @@ namespace {
             }
         }
 
+        if (out_width == depth.width && out_height == depth.height)
+            return low;
+
         std::vector<PixelT> out(static_cast<std::size_t>(out_width) * out_height);
         for (int y = 0; y < out_height; ++y) {
-            const int sy = std::min(points.height - 1, static_cast<int>((static_cast<int64_t>(y) * points.height) / out_height));
+            const int sy = std::min(depth.height - 1, static_cast<int>((static_cast<int64_t>(y) * depth.height) / out_height));
             for (int x = 0; x < out_width; ++x) {
-                const int sx = std::min(points.width - 1, static_cast<int>((static_cast<int64_t>(x) * points.width) / out_width));
+                const int sx = std::min(depth.width - 1, static_cast<int>((static_cast<int64_t>(x) * depth.width) / out_width));
                 out[static_cast<std::size_t>(y) * out_width + x] =
-                    low[static_cast<std::size_t>(sy) * points.width + sx];
+                    low[static_cast<std::size_t>(sy) * depth.width + sx];
             }
         }
         return out;
@@ -835,6 +857,9 @@ namespace {
                 }
             }
         }
+
+        if (out_width == normals.width && out_height == normals.height)
+            return low;
 
         std::vector<PixelT> out(static_cast<std::size_t>(out_width) * out_height * 3);
         for (int y = 0; y < out_height; ++y) {
@@ -1055,25 +1080,36 @@ namespace {
         };
     }
 
-    // Ray distances go into the z of the point map, which build_depth_png writes.
+    // Ray distances go directly into depth, which build_depth_png writes.
     HeadMaps lens_head_maps(const lfs::preprocessing::LensPriors& priors) {
         const std::size_t pixels = static_cast<std::size_t>(priors.width) * priors.height;
         HeadMaps maps{
             .mask = {.width = priors.width, .height = priors.height, .values = std::vector<float>(pixels, 0.0f)},
-            .points = {.width = priors.width, .height = priors.height, .xyz_hwc = std::vector<float>(pixels * 3, 0.0f)},
+            .depth = {.width = priors.width, .height = priors.height, .values = priors.distance},
             .normals = {.width = priors.width, .height = priors.height, .xyz_hwc = priors.normal},
         };
-        for (std::size_t p = 0; p < pixels; ++p) {
-            if (priors.distance[p] > 0.0f) {
-                maps.mask.values[p] = 1.0f;
-                maps.points.xyz_hwc[p * 3 + 2] = priors.distance[p];
+        if (priors.distance.size() == pixels) {
+            for (std::size_t p = 0; p < pixels; ++p) {
+                if (priors.distance[p] > 0.0f) {
+                    maps.mask.values[p] = 1.0f;
+                }
+            }
+        } else if (priors.normal.size() == pixels * 3) {
+            for (std::size_t p = 0; p < pixels; ++p) {
+                const float nx = priors.normal[3 * p + 0];
+                const float ny = priors.normal[3 * p + 1];
+                const float nz = priors.normal[3 * p + 2];
+                if (nx * nx + ny * ny + nz * nz > 1e-6f) {
+                    maps.mask.values[p] = 1.0f;
+                }
             }
         }
         return maps;
     }
 
-    constexpr std::ptrdiff_t kMaxPendingWrites = 4;
-    constexpr std::size_t kPrefetchDepth = 3;
+    constexpr std::ptrdiff_t kMaxPendingWrites = 12;
+    constexpr std::size_t kPrefetchDepth = 8;
+    constexpr std::size_t kPinholeBatchSize = 4;
 
     class PreprocessProgressBar {
     public:
@@ -1161,11 +1197,6 @@ namespace {
         if (!progress)
             std::cout << "Weights: " << path_to_string(model_path) << "\n";
 
-        const auto run_inference = [&](const Image& image, int64_t num_tokens,
-                                       const lfs::core::nn::models::Da3Intrinsics& intrinsics = {}) {
-            return native_session.run(image, num_tokens, intrinsics);
-        };
-
         const auto cal_sources = load_lens_sources(params);
         const auto& lenses = cal_sources.lenses;
         const auto& pinholes = cal_sources.pinholes;
@@ -1175,50 +1206,82 @@ namespace {
         if (!pinholes.empty())
             LOG_INFO("Depth/normal estimation: using calibrated pinhole intrinsics for {} images",
                      pinholes.size());
-        const auto estimate = [&](const PreprocessJob& job, const LoadedImage& loaded) -> HeadMaps {
-            const auto key = lens_key(job.image_path);
-            const auto lens = lenses.find(key);
-            if (lens == lenses.end()) {
-                lfs::core::nn::models::Da3Intrinsics intrinsics{};
-                if (const auto pin = pinholes.find(key); pin != pinholes.end() &&
-                                                         loaded.original.width > 0 && loaded.original.height > 0 &&
-                                                         pin->second.width > 0 && pin->second.height > 0) {
-                    const double img_aspect =
-                        static_cast<double>(loaded.original.width) / static_cast<double>(loaded.original.height);
-                    const double cal_aspect =
-                        static_cast<double>(pin->second.width) / static_cast<double>(pin->second.height);
-                    if (std::abs(img_aspect - cal_aspect) <= 0.01 * cal_aspect) {
-                        const auto scaled = lens_at(pin->second, loaded.inference.width, loaded.inference.height);
-                        intrinsics = {scaled.fx, scaled.fy, scaled.cx, scaled.cy};
-                    }
-                }
-                return run_inference(loaded.inference, params.num_tokens, intrinsics);
+
+        const int face_size = round_to_patch_multiple(params.max_side);
+        std::unordered_map<std::string, std::vector<lfs::preprocessing::LensFace>> face_plan_cache;
+        const auto cached_faces_for = [&](const lfs::preprocessing::LensCamera& src) -> const std::vector<lfs::preprocessing::LensFace>& {
+            const std::string cache_key = std::format(
+                "{}:{:.4f}:{:.4f}:{:.4f}:{:.4f}:{}x{}:{}:{:.6f}:{:.6f}:{:.6f}:{:.6f}",
+                src.projection.model, src.fx, src.fy, src.cx, src.cy, src.width, src.height,
+                face_size, src.projection.radial[0], src.projection.radial[1],
+                src.projection.radial[2], src.projection.radial[3]);
+            auto [it, inserted] = face_plan_cache.try_emplace(cache_key);
+            if (inserted) {
+                it->second = lfs::preprocessing::plan_lens_faces(src, face_size);
             }
+            return it->second;
+        };
+
+        const auto pinhole_intrinsics_for =
+            [&](const std::string& key, const LoadedImage& loaded) -> lfs::core::nn::models::Da3Intrinsics {
+            if (const auto pin = pinholes.find(key); pin != pinholes.end() &&
+                                                     loaded.original.width > 0 && loaded.original.height > 0 &&
+                                                     pin->second.width > 0 && pin->second.height > 0) {
+                const double img_aspect =
+                    static_cast<double>(loaded.original.width) / static_cast<double>(loaded.original.height);
+                const double cal_aspect =
+                    static_cast<double>(pin->second.width) / static_cast<double>(pin->second.height);
+                if (std::abs(img_aspect - cal_aspect) <= 0.01 * cal_aspect) {
+                    const auto scaled = lens_at(pin->second, loaded.inference.width, loaded.inference.height);
+                    return {scaled.fx, scaled.fy, scaled.cx, scaled.cy};
+                }
+            }
+            return {};
+        };
+
+        const auto estimate_lens = [&](const PreprocessJob& job, const LoadedImage& loaded,
+                                       const LensSource& lens_src) -> HeadMaps {
             const Image& original = loaded.original;
+            const auto src_cam = lens_at(lens_src, original.width, original.height);
             const double grid_scale =
                 std::min(1.0, static_cast<double>(kLensGridSide) / std::max(original.width, original.height));
-            const auto priors = lfs::preprocessing::estimate_lens_priors(
-                original.rgb_hwc, lens_at(lens->second, original.width, original.height),
-                lens_at(lens->second, std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
-                        std::max(1, static_cast<int>(std::lround(original.height * grid_scale)))),
-                round_to_patch_multiple(params.max_side),
-                [&](const std::vector<float>& face_rgb, const lfs::preprocessing::LensFace& face) {
-                    const float half = 0.5f * static_cast<float>(face.size);
-                    const lfs::core::nn::models::Da3Intrinsics face_k{face.focal, face.focal, half, half};
-                    auto maps = run_inference(Image{.width = face.size, .height = face.size, .rgb_hwc = face_rgb},
-                                              params.num_tokens, face_k);
-                    return lfs::preprocessing::LensFaceOutputs{
-                        .points = std::move(maps.points.xyz_hwc),
-                        .normals = std::move(maps.normals.xyz_hwc),
-                        .mask = std::move(maps.mask.values),
-                    };
+            const auto grid_cam = lens_at(
+                lens_src,
+                std::max(1, static_cast<int>(std::lround(original.width * grid_scale))),
+                std::max(1, static_cast<int>(std::lround(original.height * grid_scale))));
+            const auto& faces = cached_faces_for(src_cam);
+            const auto priors = lfs::preprocessing::estimate_lens_priors_gpu(
+                original.rgb_hwc, src_cam, grid_cam, faces,
+                job.write_depth, job.write_normals,
+                [&](const lfs::core::Tensor& faces_nchw,
+                    const std::vector<lfs::preprocessing::LensFace>& chunk_faces) {
+                    std::vector<lfs::core::nn::models::Da3Intrinsics> face_ks;
+                    face_ks.reserve(chunk_faces.size());
+                    for (const auto& face : chunk_faces) {
+                        const float half = 0.5f * static_cast<float>(face.size);
+                        face_ks.push_back({face.focal, face.focal, half, half});
+                    }
+                    return native_session.run_batch_gpu(
+                        faces_nchw, params.num_tokens, face_ks, job.write_normals);
                 });
             return lens_head_maps(priors);
         };
 
-        const auto load_job = [&params](const PreprocessJob& job) {
+        std::vector<std::string> job_keys;
+        job_keys.reserve(plan.jobs.size());
+        std::vector<bool> job_is_lens;
+        job_is_lens.reserve(plan.jobs.size());
+        for (const auto& job : plan.jobs) {
+            auto key = lens_key(job.image_path);
+            job_is_lens.push_back(lenses.contains(key));
+            job_keys.push_back(std::move(key));
+        }
+
+        const auto load_job = [&params](const PreprocessJob& job, const bool is_lens) {
             LoadedImage loaded{.original = load_image_rgb(job.image_path)};
-            loaded.inference = resize_for_inference(loaded.original, params.max_side);
+            if (!is_lens) {
+                loaded.inference = resize_for_inference(loaded.original, params.max_side);
+            }
             return loaded;
         };
 
@@ -1233,70 +1296,154 @@ namespace {
         std::size_t next_load = 0;
         const auto top_up_loads = [&] {
             while (next_load < plan.jobs.size() && pending_loads.size() < kPrefetchDepth) {
-                pending_loads.push_back(std::async(std::launch::async, load_job, std::cref(plan.jobs[next_load])));
+                pending_loads.push_back(std::async(std::launch::async, load_job,
+                                                   std::cref(plan.jobs[next_load]),
+                                                   job_is_lens[next_load]));
                 ++next_load;
             }
         };
         top_up_loads();
 
-        for (std::size_t i = 0; i < plan.jobs.size(); ++i) {
-            const PreprocessJob& job = plan.jobs[i];
-            if (!bar && !progress) {
-                std::cout << "[" << (i + 1) << "/" << plan.jobs.size() << "] "
-                          << path_to_string(job.image_path) << "\n";
-            }
-
-            const LoadedImage loaded = pending_loads.front().get();
-            pending_loads.pop_front();
-            top_up_loads();
-
-            const auto inference_start = std::chrono::steady_clock::now();
-            auto outputs = std::make_shared<const HeadMaps>(estimate(job, loaded));
-            const double inference_ms =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inference_start).count();
+        const auto enqueue_write = [&](const std::size_t idx,
+                                       const LoadedImage& loaded,
+                                       std::shared_ptr<const HeadMaps> outputs,
+                                       const double inference_ms) {
+            const PreprocessJob& job = plan.jobs[idx];
             const std::string image_filename = path_to_string(job.image_path.filename());
             if (bar)
-                bar->report(i + 1, image_filename, inference_ms);
+                bar->report(idx + 1, image_filename, inference_ms);
             else if (!progress)
                 std::cout << "  inference " << inference_ms << " ms\n";
             if (progress)
-                progress(i + 1, plan.jobs.size(), image_filename);
+                progress(idx + 1, plan.jobs.size(), image_filename);
 
             while (!writes.empty() && writes.front().wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
                 writes.front().get();
                 writes.pop_front();
             }
 
+            const int head_max_side = std::max(outputs->mask.width, outputs->mask.height);
+            const auto [out_w, out_h] = native_output_size(loaded.original.width, loaded.original.height, head_max_side);
             write_slots.acquire();
             writes.push_back(std::async(
                 std::launch::async,
-                [&job, &params, &write_slots, outputs,
-                 width = loaded.original.width, height = loaded.original.height] {
+                [&job, &params, &write_slots, outputs = std::move(outputs), out_w, out_h] {
                     struct SlotRelease {
                         std::counting_semaphore<kMaxPendingWrites>& slots;
                         ~SlotRelease() { slots.release(); }
                     } release{write_slots};
 
-                    if (params.bit_depth == 16) {
-                        if (job.write_depth) {
-                            const auto depth = build_depth_png<uint16_t>(outputs->mask, outputs->points, width, height);
-                            write_png(job.depth_path, width, height, 1, depth, params.png_compression);
+                    if (job.write_depth) {
+                        if (params.bit_depth == 16) {
+                            const auto depth = build_depth_png<uint16_t>(outputs->mask, outputs->depth, out_w, out_h);
+                            write_png(job.depth_path, out_w, out_h, 1, depth, params.png_compression);
+                        } else {
+                            const auto depth = build_depth_png<uint8_t>(outputs->mask, outputs->depth, out_w, out_h);
+                            write_png(job.depth_path, out_w, out_h, 1, depth, params.png_compression);
                         }
-                        if (job.write_normals) {
-                            const auto normals = build_normals_png<uint16_t>(outputs->mask, outputs->normals, width, height);
-                            write_png(job.normals_path, width, height, 3, normals, params.png_compression);
-                        }
-                    } else {
-                        if (job.write_depth) {
-                            const auto depth = build_depth_png<uint8_t>(outputs->mask, outputs->points, width, height);
-                            write_png(job.depth_path, width, height, 1, depth, params.png_compression);
-                        }
-                        if (job.write_normals) {
-                            const auto normals = build_normals_png<uint8_t>(outputs->mask, outputs->normals, width, height);
-                            write_png(job.normals_path, width, height, 3, normals, params.png_compression);
+                    }
+                    if (job.write_normals) {
+                        const auto normals = build_normals_png<uint8_t>(outputs->mask, outputs->normals, out_w, out_h);
+                        write_jpeg_444(job.normals_path, out_w, out_h, 3, normals, 95);
+                        if (params.overwrite) {
+                            auto legacy_png = job.normals_path;
+                            legacy_png.replace_extension(".png");
+                            std::error_code legacy_ec;
+                            if (legacy_png != job.normals_path &&
+                                fs::is_regular_file(legacy_png, legacy_ec) && !legacy_ec) {
+                                fs::remove(legacy_png, legacy_ec);
+                            }
                         }
                     }
                 }));
+        };
+
+        std::optional<LoadedImage> buffered_loaded;
+        std::size_t buffered_index = 0;
+        const auto pop_loaded = [&](const std::size_t idx) -> LoadedImage {
+            if (buffered_loaded.has_value() && buffered_index == idx) {
+                LoadedImage out = std::move(*buffered_loaded);
+                buffered_loaded.reset();
+                return out;
+            }
+            LoadedImage out = pending_loads.front().get();
+            pending_loads.pop_front();
+            top_up_loads();
+            return out;
+        };
+
+        std::size_t i = 0;
+        while (i < plan.jobs.size()) {
+            if (job_is_lens[i]) {
+                const PreprocessJob& job = plan.jobs[i];
+                if (!bar && !progress) {
+                    std::cout << "[" << (i + 1) << "/" << plan.jobs.size() << "] "
+                              << path_to_string(job.image_path) << "\n";
+                }
+                const LoadedImage loaded = pop_loaded(i);
+                const auto inference_start = std::chrono::steady_clock::now();
+                auto outputs = std::make_shared<const HeadMaps>(
+                    estimate_lens(job, loaded, lenses.at(job_keys[i])));
+                const double inference_ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inference_start).count();
+                enqueue_write(i, loaded, std::move(outputs), inference_ms);
+                ++i;
+                continue;
+            }
+
+            // Batch consecutive pinhole jobs that share the same inference size and normal requirement.
+            std::vector<std::size_t> batch_indices;
+            std::vector<LoadedImage> batch_loaded;
+            batch_indices.reserve(kPinholeBatchSize);
+            batch_loaded.reserve(kPinholeBatchSize);
+            const bool batch_normals = plan.jobs[i].write_normals;
+            int batch_w = 0;
+            int batch_h = 0;
+            while (i < plan.jobs.size() && !job_is_lens[i] &&
+                   batch_indices.size() < kPinholeBatchSize &&
+                   plan.jobs[i].write_normals == batch_normals) {
+                LoadedImage candidate = pop_loaded(i);
+                if (batch_indices.empty()) {
+                    batch_w = candidate.inference.width;
+                    batch_h = candidate.inference.height;
+                } else if (candidate.inference.width != batch_w || candidate.inference.height != batch_h) {
+                    buffered_loaded = std::move(candidate);
+                    buffered_index = i;
+                    break;
+                }
+                batch_indices.push_back(i);
+                batch_loaded.push_back(std::move(candidate));
+                ++i;
+            }
+
+            if (!bar && !progress) {
+                for (const std::size_t idx : batch_indices) {
+                    std::cout << "[" << (idx + 1) << "/" << plan.jobs.size() << "] "
+                              << path_to_string(plan.jobs[idx].image_path) << "\n";
+                }
+            }
+
+            std::vector<const Image*> batch_imgs;
+            std::vector<lfs::core::nn::models::Da3Intrinsics> batch_ks;
+            batch_imgs.reserve(batch_indices.size());
+            batch_ks.reserve(batch_indices.size());
+            for (std::size_t b = 0; b < batch_indices.size(); ++b) {
+                batch_imgs.push_back(&batch_loaded[b].inference);
+                batch_ks.push_back(pinhole_intrinsics_for(job_keys[batch_indices[b]], batch_loaded[b]));
+            }
+
+            const auto inference_start = std::chrono::steady_clock::now();
+            auto batch_outputs = native_session.run_pinhole_batch(
+                batch_imgs, params.num_tokens, batch_ks, batch_normals);
+            const double per_img_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - inference_start).count() /
+                static_cast<double>(batch_indices.size());
+
+            for (std::size_t b = 0; b < batch_indices.size(); ++b) {
+                enqueue_write(batch_indices[b], batch_loaded[b],
+                              std::make_shared<const HeadMaps>(std::move(batch_outputs[b])),
+                              per_img_ms);
+            }
         }
 
         for (auto& write : writes)
@@ -1535,11 +1682,15 @@ namespace lfs::preprocessing {
         for (const auto& image_path : plan.images) {
             PreprocessJob job{
                 .image_path = image_path,
-                .depth_path = output_path_for(plan.dataset_root, params.depth_folder, image_path, plan.images_dir),
-                .normals_path = output_path_for(plan.dataset_root, params.normals_folder, image_path, plan.images_dir),
+                .depth_path = output_path_for(plan.dataset_root, params.depth_folder, image_path, plan.images_dir, ".png"),
+                .normals_path = output_path_for(plan.dataset_root, params.normals_folder, image_path, plan.images_dir, ".jpg"),
             };
             job.write_depth = should_write_output(needs_depth(params.mode), params.overwrite, job.depth_path);
-            job.write_normals = should_write_output(needs_normals(params.mode), params.overwrite, job.normals_path);
+            auto legacy_normals_png = job.normals_path;
+            legacy_normals_png.replace_extension(".png");
+            std::error_code legacy_ec;
+            job.write_normals = should_write_output(needs_normals(params.mode), params.overwrite, job.normals_path) &&
+                                (params.overwrite || !fs::is_regular_file(legacy_normals_png, legacy_ec));
             if (job.write_depth || job.write_normals)
                 plan.jobs.push_back(std::move(job));
         }

@@ -176,6 +176,13 @@ namespace lfs::vis {
         // whether the arena can be claimed immediately.
         [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
                                                        bool trainer_actively_running = true);
+        // True when renders during live training use private viewer scratch, so
+        // orbiting never stalls behind the training rasterizer arena: always when
+        // training has no arena to share, else while free VRAM leaves ample room.
+        [[nodiscard]] LFS_VIS_API bool preferPrivateScratchDuringTraining(std::size_t required_bytes = 0) const;
+        void setForceSharedScratchForTesting(bool force) noexcept {
+            force_shared_scratch_for_testing_ = force;
+        }
         // Smoothed time a passive training preview waits for the arena, during
         // which training starts no new step.
         [[nodiscard]] double passiveHandoffWaitMs() const noexcept { return passive_handoff_wait_ms_; }
@@ -515,8 +522,7 @@ namespace lfs::vis {
         [[nodiscard]] lfs::Status waitForRingSlot(
             std::size_t ring_slot,
             std::string_view reason);
-        // Training renders rotate through two cells instead of three to save memory.
-        [[nodiscard]] std::size_t acquireRingSlot(RenderTargetId target = {}, bool training = false);
+        [[nodiscard]] std::size_t acquireRingSlot(RenderTargetId target = {});
 
         static constexpr std::size_t kInputRegionCount = 7;
         static constexpr std::size_t kOverlayRegionCount = 7;
@@ -952,7 +958,16 @@ namespace lfs::vis {
         bool passive_handoff_wait_recorded_ = false;
         void resetPassiveHandoffWait() noexcept;
         void recordPassiveHandoffPoll(bool ready, std::chrono::steady_clock::time_point now) noexcept;
+        // Training on CUDA and this renderer take turns on one scratch allocation.
+        [[nodiscard]] bool sharesTrainingArena() const;
         bool camera_navigating_ = false;
+        std::atomic<bool> camera_navigating_atomic_{false};
+        bool last_render_used_shared_scratch_ = false;
+        bool force_shared_scratch_for_testing_ = false;
+        std::size_t last_viewer_scratch_bytes_ = 0;
+        mutable std::chrono::steady_clock::time_point last_private_scratch_vram_check_{};
+        mutable std::size_t last_private_scratch_free_bytes_ = 0;
+        mutable bool last_private_scratch_vram_valid_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;
 

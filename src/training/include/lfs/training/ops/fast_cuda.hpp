@@ -16,8 +16,11 @@ namespace lfs::training {
         std::uint64_t frame_id = 0;
         cudaStream_t completion_stream = nullptr;
         const unsigned* primitive_work_indices = nullptr;
-        // Per-instance primitive indices in depth-sorted tile order.
+        // Per-instance primitive indices in depth-sorted tile order, or rows of `visible_indices`
+        // when `sorted_indices_are_work_indices` is set.
         const unsigned* sorted_primitive_indices = nullptr;
+        const unsigned* visible_indices = nullptr;
+        bool sorted_indices_are_work_indices = false;
         std::size_t visible_sort_scratch_size = 0;
         unsigned tile_sort_key_bytes = 0;
         // Per-instance blend region masks and their tile positions from the forward blend.

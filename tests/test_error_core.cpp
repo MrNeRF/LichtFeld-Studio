@@ -186,6 +186,32 @@ TEST(ErrorCore, FieldCapDropsTheSeventeenthFieldAndSetsOverflowed) {
     EXPECT_EQ(fields.entries().back().key, std::format("field{}", kMaxFieldsPerFrame - 1));
 }
 
+TEST(ErrorCore, SmallFieldsAcceptsPlatformWidthIntegralTypesUnambiguously) {
+    SmallFields fields;
+    fields.add("flag", true)
+        .add("i", -7)
+        .add("l", static_cast<long>(-11))
+        .add("ll", static_cast<long long>(-13))
+        .add("ptrdiff", static_cast<std::ptrdiff_t>(-17))
+        .add("u", 19u)
+        .add("ul", static_cast<unsigned long>(23))
+        .add("ull", static_cast<unsigned long long>(29))
+        .add("size", static_cast<std::size_t>(31))
+        .add("dbl", 3.5);
+
+    ASSERT_EQ(fields.size(), 10u);
+    EXPECT_EQ(std::get<bool>(fields.entries()[0].value), true);
+    EXPECT_EQ(std::get<std::int64_t>(fields.entries()[1].value), -7);
+    EXPECT_EQ(std::get<std::int64_t>(fields.entries()[2].value), -11);
+    EXPECT_EQ(std::get<std::int64_t>(fields.entries()[3].value), -13);
+    EXPECT_EQ(std::get<std::int64_t>(fields.entries()[4].value), -17);
+    EXPECT_EQ(std::get<std::uint64_t>(fields.entries()[5].value), 19u);
+    EXPECT_EQ(std::get<std::uint64_t>(fields.entries()[6].value), 23u);
+    EXPECT_EQ(std::get<std::uint64_t>(fields.entries()[7].value), 29u);
+    EXPECT_EQ(std::get<std::uint64_t>(fields.entries()[8].value), 31u);
+    EXPECT_DOUBLE_EQ(std::get<double>(fields.entries()[9].value), 3.5);
+}
+
 TEST(ErrorCore, ImmortalSeedIsANoOpTargetForContextAndSuppressed) {
     Error seed = make_immortal_error_for_testing();
     EXPECT_TRUE(seed.is_immortal());

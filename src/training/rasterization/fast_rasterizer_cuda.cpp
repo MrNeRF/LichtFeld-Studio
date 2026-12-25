@@ -1561,6 +1561,8 @@ namespace lfs::training {
         view.tile_sort_key_bytes = frame.forward_ctx.tile_sort_key_bytes;
         view.contributor_masks = frame.forward_ctx.contributor_masks;
         view.contributor_positions = frame.forward_ctx.contributor_positions;
+        view.visible_indices = frame.forward_ctx.visible_indices;
+        view.sorted_indices_are_work_indices = frame.forward_ctx.sorted_indices_are_work_indices;
         view.primitive_touched = frame.forward_ctx.primitive_touched;
         view.depth_planes = static_cast<const float3*>(frame.forward_ctx.depth_planes);
         // forward_capture_view throws only outside these bounds; the scalar snapshot stays valid without it.

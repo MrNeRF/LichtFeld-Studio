@@ -1972,7 +1972,7 @@ namespace lfs::io {
             if (cur != end) {
                 throw_colmap_error(lfs::ErrorCode::DataLoss,
                                    "points3D.bin: trailing bytes",
-                                   lfs::SmallFields{}.add("points_read", kept));
+                                   lfs::SmallFields{}.add("points_read", static_cast<std::uint64_t>(kept)));
             }
             if (kept == 0) {
                 return {};

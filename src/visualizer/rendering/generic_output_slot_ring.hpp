@@ -41,8 +41,8 @@ namespace lfs::vis {
             std::uint64_t generation = 0;
         };
         using Table = std::unordered_map<RenderTargetId, Column, RenderTargetIdHash>;
-        // Rotates through the first `cells` cells of the target.
-        [[nodiscard]] std::size_t acquire(RenderTargetId target, std::size_t cells = kFrameRingSize);
+        // Rotates through the cells of the target.
+        [[nodiscard]] std::size_t acquire(RenderTargetId target);
         [[nodiscard]] std::size_t acquireTransient(const TimelineCompleteFn& complete);
         [[nodiscard]] lfs::Status waitUntilReusable(std::size_t cell, std::string_view reason,
                                                     const TimelineCompleteFn& complete,
@@ -79,7 +79,7 @@ namespace lfs::vis {
     };
 
     template <typename Payload>
-    std::size_t BasicOutputSlotRing<Payload>::acquire(RenderTargetId target, const std::size_t cells) {
+    std::size_t BasicOutputSlotRing<Payload>::acquire(RenderTargetId target) {
         if (!target.valid() || released(target))
             throw std::invalid_argument("Invalid or released render target");
         auto [it, inserted] = slots_.try_emplace(target);
@@ -90,8 +90,8 @@ namespace lfs::vis {
             completions_.resize(column.base + kFrameRingSize);
             graphics_consumers_.resize(completions_.size());
         }
-        const auto index = column.cursor % cells;
-        column.cursor = (index + 1) % cells;
+        const auto index = column.cursor;
+        column.cursor = (index + 1) % kFrameRingSize;
         return column.base + index;
     }
     template <typename Payload>

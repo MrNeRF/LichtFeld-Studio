@@ -187,9 +187,18 @@ TEST_P(PipelinedNormalDecode, PreservesSamplesTransformsAndCache) {
         int w, h, c;
         auto* decoded = stbi_load(normal_path.string().c_str(), &w, &h, &c, 3);
         ASSERT_NE(decoded, nullptr);
-        for (size_t i = 0; i < encoded.size(); ++i)
-            encoded[i] = decoded[i] / 255.0f;
+        // The loader decodes through load_image. Its rounding may differ from stb's, but by no more than a few steps.
+        auto [samples8, width8, height8, channels8] = load_image(normal_path, 1, 0);
+        ASSERT_NE(samples8, nullptr);
+        ASSERT_EQ((std::array{width8, height8, channels8}), (std::array{normal_width, normal_height, 3}));
+        int decoder_gap = 0;
+        for (size_t i = 0; i < encoded.size(); ++i) {
+            encoded[i] = samples8[i] / 255.0f;
+            decoder_gap = std::max(decoder_gap, std::abs(int(samples8[i]) - int(decoded[i])));
+        }
+        free_image(samples8);
         stbi_image_free(decoded);
+        EXPECT_LE(decoder_gap, 3);
     } else {
         write_tiff(normal_path, bits, floating, samples);
     }

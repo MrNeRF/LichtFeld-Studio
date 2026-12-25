@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/cuda/driver_entry.hpp"
 #include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/splat_data.hpp"
@@ -237,11 +238,11 @@ namespace {
 TEST_F(GsplatMacroBinsTest, ReleasingUnusedCacheDoesNotBindCudaContext) {
     std::thread worker([] {
         CUcontext context = nullptr;
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(LFS_CUDA_DRIVER(cuCtxGetCurrent)(&context), CUDA_SUCCESS);
         ASSERT_EQ(context, nullptr);
         gsplat_lfs::Workspace unused;
         EXPECT_TRUE(unused.release());
-        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(LFS_CUDA_DRIVER(cuCtxGetCurrent)(&context), CUDA_SUCCESS);
         EXPECT_EQ(context, nullptr);
     });
     worker.join();

@@ -9,6 +9,8 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace lfs::training::kernels::blob_seeding {
 
@@ -69,6 +71,25 @@ namespace lfs::training::kernels::blob_seeding {
                                   const lfs::core::Tensor& neighbors,
                                   const lfs::core::Tensor& bitmaps);
 
+    // Where to look for sealed foreground that renders empty: every `pitch` pixels of a width x height frame.
+    struct VoidCellQuery {
+        int width = 0;
+        int height = 0;
+        int pitch = 16;
+        bool mask_is_seg_ignore = false; // the mask marks ignored pixels beside the segmented ones
+        float mask_keep_min = 0.0f;      // smallest float mask value of a kept pixel, with mask_is_seg_ignore
+        int min_cells = 1;
+    };
+
+    // Pixels (x, y) in row order whose alpha is below 0.25 although `seal` is 255 there and at the four
+    // neighbours one pitch away. `mask` and `roi` narrow the choice and may be invalid. The search runs on the
+    // GPU, so no full-frame map has to be read back; fewer than min_cells hits return an empty list.
+    std::vector<std::pair<int, int>> collect_void_seed_cells(const lfs::core::Tensor& seal,
+                                                             const lfs::core::Tensor& alpha,
+                                                             const lfs::core::Tensor& mask,
+                                                             const lfs::core::Tensor& roi,
+                                                             const VoidCellQuery& query);
+
 } // namespace lfs::training::kernels::blob_seeding
 
 namespace lfs::gpu_ops {
@@ -76,6 +97,9 @@ namespace lfs::gpu_ops {
         training::kernels::blob_seeding::ViewPeaks (*detect)(In, int, training::kernels::blob_seeding::DetectionWorkspace&);
         Tensor (*downsample)(In, int, training::kernels::blob_seeding::DetectionWorkspace&);
         Tensor (*sweep)(In, In, In, In);
+        // seal is UInt8, alpha and roi are Float32, mask is UInt8 or Float32; all contiguous.
+        std::vector<std::pair<int, int>> (*void_cells)(In seal, In alpha, In mask, In roi,
+                                                       const training::kernels::blob_seeding::VoidCellQuery&);
         // detect for a photograph seen through a lens. Null: only undistorted photographs are supported.
         training::kernels::blob_seeding::ViewPeaks (*detect_lens)(In, int, training::kernels::blob_seeding::DetectionWorkspace&,
                                                                   const core::UndistortParams&) = nullptr;
