@@ -58,6 +58,13 @@ namespace lfs::slam {
         uint64_t size_bytes = 0;
         std::vector<int> stream_indices;
         RecordingPreviewInfo preview;
+        double creation_epoch_s = -1.0;
+        int take_group_index = -1;
+        std::string take_start_label;
+        int eis_status = -1;
+        bool has_attitude = false;
+        bool has_gps = false;
+        std::string tracking_calibration_kind;
     };
 
     struct CaptureOdometryData {

@@ -165,6 +165,7 @@ class SlamHandoffMixin:
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
             "operator_mask": operator_mask_in_slam,
+            "ignore_sky": bool(getattr(self, "slam_ignore_sky", True)),
             "capture_source": self.source,
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
@@ -233,6 +234,8 @@ class SlamHandoffMixin:
             self.publisher.set_color_mode(self.color_mode)
             self.publisher.set_cutaway_mode(self.cutaway_mode)
             self.publisher.set_visual_options(dict(self.visual_opts))
+            if hasattr(self.publisher, "set_camera_color_mode"):
+                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
         except Exception:
             pass
 
@@ -537,6 +540,8 @@ class SlamHandoffMixin:
             return
         ids_arg = None if selected_ids is None else [int(x) for x in selected_ids]
         try:
+            if hasattr(self.publisher, "set_camera_color_mode"):
+                self.publisher.set_camera_color_mode(getattr(self, "camera_color_mode", "default"))
             sync_fn(self.session, ids_arg)
         except Exception:
             return
@@ -619,8 +624,10 @@ class SlamHandoffMixin:
                     and not self.calibration_info.get("cameras") and not self._excluded_clips
                     and self.capture_range.is_default(self.duration)):
                 # Auto-ordering can change the indices relative to the original clip list.
-                covered = {sample.get("source_video_index") for sample in self.samples}
-                if all(idx is not None and 0 <= idx < len(paths) for idx in covered):
+                raw_indices = [sample.get("source_video_index") for sample in self.samples]
+                if all(isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(paths)
+                       for idx in raw_indices):
+                    covered = set(raw_indices)
                     state["clips_without_keyframes"] = [
                         path for i, path in enumerate(paths) if i not in covered
                     ]

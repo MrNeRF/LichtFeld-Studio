@@ -1062,7 +1062,7 @@ class SlamPanel(Panel):
                 sift_pipeline_overlap=self._sift_pipeline_overlap,
                 tracker_cpu_affinity=self._tracker_cpu_affinity,
                 final_drain_budget_seconds=30.0,
-                final_sparse_ba_budget_seconds=30.0,
+                final_sparse_ba_budget_seconds=85.0,
                 rig_display_interval_s=float(self._live_dense_sample_interval),
             )
             self._settings_expanded = False

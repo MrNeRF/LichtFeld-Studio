@@ -315,6 +315,10 @@ namespace lfs::slam::engine {
         }
         void setNeuralPlaceCallback(NeuralPlaceFn fn) { neural_place_fn_ = std::move(fn); }
         void setNeuralPlaceImageCallback(NeuralPlaceImageFn fn) { neural_place_image_fn_ = std::move(fn); }
+        void setFinalGlobalBaBudgetSeconds(const double budget_seconds) noexcept {
+            config_.final_global_ba_budget_seconds =
+                (std::isfinite(budget_seconds) && budget_seconds > 0.0) ? budget_seconds : 0.0;
+        }
 
         // Lock-free query for frontend workers to defer non-keyframe cross-lens stereo matching.
         [[nodiscard]] bool isTrackingConfidently() const noexcept {
@@ -345,6 +349,9 @@ namespace lfs::slam::engine {
         [[nodiscard]] SlamMap& map() { return map_; }
         [[nodiscard]] const SlamMap& map() const { return map_; }
         [[nodiscard]] const FrameData& currentFrame() const { return curr_frame_; }
+        [[nodiscard]] std::optional<Eigen::Matrix3d> predictCurrentRotation(
+            double timestamp, uint32_t clip_id, const FrameMotion& motion) const;
+        [[nodiscard]] uint64_t mapWarpEpoch() const;
         [[nodiscard]] LiveMatchSnapshot liveMatches() const;
         [[nodiscard]] std::vector<LoopReceipt> loopReceipts() const;
 

@@ -21,6 +21,7 @@
 #include "rig_depth_schedule.hpp"
 #include "rig_session.hpp"
 #include "sift_matcher.hpp"
+#include "sky_mask_tracker.hpp"
 #include "submap_merge.hpp"
 #include "tensor_sift.hpp"
 #include "tersus_mvp_s1.hpp"
@@ -206,6 +207,10 @@ namespace lfs::slam {
         std::condition_variable_any condition;
         std::jthread worker;
         std::atomic<bool> paused{false};
+        std::atomic<int> followed_submap_index{-1};
+        std::atomic<uint64_t> follow_change_seq{0};
+        std::mutex follow_handler_mutex;
+        std::function<void(int)> completed_follow_handler;
         std::shared_ptr<const Snapshot> latest = std::make_shared<Snapshot>();
         std::shared_ptr<const Snapshot> depth_result;
         std::vector<FrameTiming> timings;
@@ -354,7 +359,7 @@ namespace lfs::slam {
             if (!depth_failure.empty())
                 snapshot.depth_error = depth_failure;
         }
-        void publish(Snapshot& snapshot, FrameTiming* timing = nullptr) {
+        std::function<void()> publishNoNotify(Snapshot& snapshot, FrameTiming* timing = nullptr) {
             const auto began = Clock::now();
             std::unique_lock lock(mutex);
             snapshot.gravity_leveling = last_options.gravity_leveling;
@@ -386,10 +391,14 @@ namespace lfs::slam {
             }
             auto previous = std::move(latest);
             latest = std::move(next);
+            auto notify = on_update;
             lock.unlock();
             previous.reset();
-            if (on_update)
-                on_update();
+            return notify;
+        }
+        void publish(Snapshot& snapshot, FrameTiming* timing = nullptr) {
+            if (auto notify = publishNoNotify(snapshot, timing))
+                notify();
         }
         void recordTiming(FrameTiming timing) {
             const auto began = Clock::now();
@@ -1603,6 +1612,15 @@ namespace lfs::slam {
             ecfg.enable_soft_rig_refinement = !panorama;
             engine::SlamEngine eng(cam_model, ecfg, stop);
             TensorSift sift;
+            SkyMaskTracker rig_sky_tracker(
+                SkyMaskConfig{
+                    .enabled = options.ignore_sky,
+                    .cache_only = true,
+                    .expected_lens_count = std::max<size_t>(1, n_cams),
+                    .weights = options.depth_weights,
+                },
+                stop);
+            uint64_t rig_sky_warp_epoch = 0;
 
             const double step_s = 1.0 / std::max(1.0, options.target_fps);
             double next_t = std::max(0.0, options.start_timestamp);
@@ -2285,6 +2303,16 @@ namespace lfs::slam {
 
                 double sharp_sum = 0.0;
                 int sharp_count = 0;
+                const uint64_t rig_pre_warp = eng.mapWarpEpoch();
+                if (rig_pre_warp != rig_sky_warp_epoch) {
+                    rig_sky_tracker.invalidateAllReferences();
+                    rig_sky_warp_epoch = rig_pre_warp;
+                }
+                const auto& rig_prev_curr = eng.currentFrame();
+                const bool rig_sky_initialized = (state.keyframes >= 2) || rig_prev_curr.pose_valid;
+                const std::optional<Eigen::Matrix3d> rig_R_est =
+                    eng.predictCurrentRotation(fd.timestamp, fd.clip_id, fd.motion);
+                std::vector<uint8_t> rig_sky_probed_before(n_cams, uint8_t{0});
                 for (unsigned s = 0; s < n_cams; ++s) {
                     if (!cam_model.usesSensor(s) || !batch_imgs[s])
                         continue;
@@ -2330,7 +2358,29 @@ namespace lfs::slam {
                     const Eigen::Vector3d origin_rig = cam_model.sensorOriginInRig(s);
                     const Eigen::Matrix3d R_rs = cam_model.R_sr(s).transpose();
                     const Eigen::Matrix3d R_sub_inv = fd.sensor_subframe_R[s].transpose();
+                    const std::optional<Eigen::Matrix3d> R_sensor_est =
+                        rig_R_est
+                            ? std::optional<Eigen::Matrix3d>(fd.sensor_subframe_R[s] * cam_model.R_sr(s) * (*rig_R_est))
+                            : std::nullopt;
+                    if (rig_sky_tracker.enabled() &&
+                        rig_sky_tracker.shouldProbe(s, rig_sky_initialized, /*is_new_keyframe=*/false,
+                                                    fd.timestamp, pair_idx, R_sensor_est)) {
+                        const core::Tensor& probe_rgb = has_rgb ? cpu_rgb : vf.rgb;
+                        if (probe_rgb.is_valid()) {
+                            rig_sky_probed_before[s] = rig_sky_tracker.probeFrame(
+                                                           s, probe_rgb, cal.width, cal.height, vf.display_rotation,
+                                                           fd.timestamp, pair_idx, R_sensor_est)
+                                                           ? uint8_t{1}
+                                                           : uint8_t{0};
+                        }
+                    }
 
+                    struct RigCand {
+                        size_t raw_idx = 0;
+                        Eigen::Vector3d bearing = Eigen::Vector3d::UnitZ();
+                    };
+                    std::vector<RigCand> candidates;
+                    candidates.reserve(kps.size());
                     for (size_t i = 0; i < kps.size(); ++i) {
                         if (mptr && cal.width > 0 && cal.height > 0) {
                             const int mx = std::clamp(
@@ -2348,11 +2398,32 @@ namespace lfs::slam {
                         const auto b = cam_model.unprojectSensor(s, {kps[i].pt.x, kps[i].pt.y});
                         if (!b)
                             continue;
+                        candidates.push_back({i, *b});
+                    }
+                    std::vector<uint8_t> sky_keep;
+                    if (rig_sky_tracker.hasActiveSkyMask(s) && !candidates.empty()) {
+                        std::vector<Eigen::Vector3d> bearings;
+                        bearings.reserve(candidates.size());
+                        for (const auto& c : candidates)
+                            bearings.push_back(c.bearing);
+                        const auto sky_res = rig_sky_tracker.filterBearings(
+                            s, bearings, R_sensor_est, cam_model, s);
+                        if (sky_res.rejected_count > 0 && !sky_res.fallback_triggered) {
+                            rig_sky_tracker.recordRejections(sky_res.rejected_count);
+                            sky_keep = sky_res.keep;
+                        }
+                    }
+
+                    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                        if (!sky_keep.empty() && !sky_keep[ci])
+                            continue;
+                        const size_t i = candidates[ci].raw_idx;
+                        const Eigen::Vector3d& b = candidates[ci].bearing;
                         engine::Observation obs;
                         obs.pixel = {kps[i].pt.x, kps[i].pt.y};
-                        obs.bearing_sensor = *b;
+                        obs.bearing_sensor = b;
                         obs.rig_origin = origin_rig;
-                        obs.rig_dir = (R_rs * (R_sub_inv * (*b))).normalized();
+                        obs.rig_dir = (R_rs * (R_sub_inv * b)).normalized();
                         obs.sigma_px = 1.0f + 0.15f * float(std::clamp(kps[i].octave, 0, 8));
                         obs.angle_deg = kps[i].angle;
                         obs.octave = kps[i].octave;
@@ -2374,6 +2445,8 @@ namespace lfs::slam {
                     }
                     fd.grids[s].build(fd.observations, s, cal.width, cal.height);
                 }
+                state.sky_masked_keypoints = rig_sky_tracker.totalRejectedKeypoints();
+                state.sky_fraction = rig_sky_tracker.lastSkyFraction();
                 if (sharp_count > 0)
                     fd.sharpness = float(sharp_sum / double(sharp_count));
 
@@ -2471,6 +2544,40 @@ namespace lfs::slam {
                     }
                 }
                 const auto tm = eng.processFrame(fd);
+                if (rig_sky_tracker.enabled()) {
+                    const uint64_t post_warp = eng.mapWarpEpoch();
+                    const bool warped = (post_warp != rig_sky_warp_epoch);
+                    rig_sky_warp_epoch = post_warp;
+                    if (tm.status == engine::TrackingStatus::Lost) {
+                        rig_sky_tracker.invalidateAllReferences();
+                    } else if (tm.pose_valid) {
+                        if (tm.inserted_keyframe)
+                            rig_sky_tracker.notifyKeyframeInserted();
+                        for (unsigned s = 0; s < n_cams; ++s) {
+                            if (!cam_model.usesSensor(s) || !batch_imgs[s])
+                                continue;
+                            if (warped && !rig_sky_probed_before[s])
+                                rig_sky_tracker.invalidateReference(s);
+                            const Eigen::Matrix3d exact_R =
+                                fd.sensor_subframe_R[s] * cam_model.R_sr(s) * tm.pose_cw.R;
+                            if (tm.inserted_keyframe && !rig_sky_probed_before[s] &&
+                                rig_sky_tracker.shouldProbe(s, true, /*is_new_keyframe=*/true,
+                                                            fd.timestamp, pair_idx, exact_R)) {
+                                const core::Tensor& probe_rgb =
+                                    frames[s].preview_rgb.is_valid() ? frames[s].preview_rgb : frames[s].rgb;
+                                if (probe_rgb.is_valid()) {
+                                    const Calibration& cal = scaled_rig.sensors[s].calibration;
+                                    (void)rig_sky_tracker.probeFrame(
+                                        s, probe_rgb, cal.width, cal.height, frames[s].display_rotation,
+                                        fd.timestamp, pair_idx, exact_R);
+                                }
+                            } else if (rig_sky_probed_before[s]) {
+                                rig_sky_tracker.updateReferenceRotation(s, exact_R);
+                            }
+                        }
+                    }
+                    state.sky_fraction = rig_sky_tracker.lastSkyFraction();
+                }
                 rig_motion.observe(fd.motion, tm.pose_cw.R,
                                    tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
                 state.orientation_status = rig_motion.status();
@@ -2602,6 +2709,7 @@ namespace lfs::slam {
                 state.final_ba_final_cost = ba_stats.final_cost;
                 state.final_ba_status = ba_stats.applied ? "applied" : "skipped";
             }
+            rig_sky_tracker.release();
             if (!videos.empty()) {
                 VideoCounterTotals totals;
                 bool hw_active = true;
@@ -2755,6 +2863,39 @@ namespace lfs::slam {
             state.state = "Opening";
             state.message = "Opening video and camera metadata";
             publish(state);
+            bool parallel_submap_entered = false;
+            bool parallel_merged_finalized = false;
+            auto clear_parallel_state_fields = [&](const bool clear_geometry) {
+                state.parallel_submap_active = false;
+                state.followed_submap_index = -1;
+                state.requested_submap_index = -1;
+                state.followed_submap_label.clear();
+                state.preview = {};
+                state.preview_right = {};
+                state.preview_ref = {};
+                state.preview_ref_right = {};
+                state.has_preview_source_frame_left = false;
+                state.has_preview_source_frame_right = false;
+                ++state.preview_revision_left;
+                ++state.preview_ref_revision_left;
+                if (clear_geometry) {
+                    state.submap_workers.clear();
+                    state.points = {};
+                    state.colors = {};
+                    state.point_normals = {};
+                    state.point_track_lengths = {};
+                    state.point_parallax_deg = {};
+                    state.map_points = 0;
+                    state.cameras.clear();
+                    state.trajectory.clear();
+                    state.trajectory_history.reset();
+                    state.keyframes = 0;
+                    state.display_rotation = 0;
+                    ++state.map_version;
+                    ++state.map_warp_epoch;
+                    ++state.bulk_revision;
+                }
+            };
             auto finish_run = [&]() {
                 releaseSiftMatcherGpuCache();
                 releaseLearnedDepthRefineGpuCache();
@@ -2769,6 +2910,10 @@ namespace lfs::slam {
                     state.preview_right = {};
                     state.preview_ref = {};
                     state.preview_ref_right = {};
+                }
+                if (parallel_submap_entered) {
+                    clear_parallel_state_fields(/*clear_geometry=*/!parallel_merged_finalized);
+                    parallel_submap_entered = false;
                 }
                 {
                     std::lock_guard lock(mutex);
@@ -2957,6 +3102,25 @@ namespace lfs::slam {
                     state.capture_masks = options.capture_masks;
                     state.source_clocks = clip_clocks;
                 }
+                state.clip_take_group_indices.clear();
+                state.clip_take_labels.clear();
+                if (refreshed_metadata.report.contains("clips") && refreshed_metadata.report.at("clips").is_array()) {
+                    const auto& cjson = refreshed_metadata.report.at("clips");
+                    state.clip_take_group_indices.reserve(cjson.size());
+                    state.clip_take_labels.reserve(cjson.size());
+                    for (const auto& cj : cjson) {
+                        const int gidx = cj.value("take_group_index", -1);
+                        state.clip_take_group_indices.push_back(gidx);
+                        const std::string slabel = cj.value("take_start_label", std::string{});
+                        if (gidx >= 0) {
+                            state.clip_take_labels.push_back(
+                                slabel.empty() ? std::format("Group {}", gidx + 1)
+                                               : std::format("Group {} · {}", gidx + 1, slabel));
+                        } else {
+                            state.clip_take_labels.emplace_back();
+                        }
+                    }
+                }
                 const bool has_valid_clip_timeline = clip_paths.size() > 1 && total_duration > 0.0;
 
                 // Parallel submap tracking across 2..4 workers sharing SlamGpuService for offline
@@ -2969,30 +3133,169 @@ namespace lfs::slam {
                     if (clip_paths.size() >= 2) {
                         chunks.reserve(clip_paths.size());
                         for (size_t i = 0; i < clip_paths.size(); ++i) {
-                            chunks.push_back(VideoChunkPlan{
-                                i, i, clip_paths[i], 0.0, 0.0, probed_offsets[i], 0.0, 0.0});
+                            VideoChunkPlan plan{
+                                i, i, clip_paths[i], 0.0, 0.0, probed_offsets[i], 0.0, 0.0};
+                            plan.clip_label = core::path_to_utf8(clip_paths[i].filename());
+                            if (i < state.clip_take_group_indices.size())
+                                plan.take_group_index = state.clip_take_group_indices[i];
+                            if (i < state.clip_take_labels.size())
+                                plan.take_label = state.clip_take_labels[i];
+                            chunks.push_back(std::move(plan));
                         }
                     } else {
                         chunks = planOverlappingChunks(clip_paths.front(), total_duration, requested_parallel_workers, 3.0);
+                        for (size_t i = 0; i < chunks.size(); ++i) {
+                            chunks[i].clip_label = std::format("Segment {}", i + 1);
+                        }
                     }
                     for (auto& chunk : chunks)
                         chunk.clock = clip_clocks[chunk.clip_index];
+                    parallel_submap_entered = true;
                     state.duration = total_duration;
                     state.phase = SlamPhase::Tracking;
                     state.state = "Tracking";
+                    state.parallel_submap_active = true;
+                    state.followed_submap_index = -1;
+                    state.requested_submap_index = followed_submap_index.load(std::memory_order_relaxed);
                     state.message = std::format("Tracking {} submaps across {} workers",
                                                 chunks.size(), std::min<size_t>(size_t(requested_parallel_workers), chunks.size()));
                     state.startup_progress = 1.0;
                     publish(state);
 
+                    std::mutex parallel_state_mutex;
+                    int last_preview_chunk = -2;
+                    ParallelSubmapLiveCallbacks live_cb;
+                    live_cb.preview_enabled = options.render_live_preview;
+                    live_cb.get_followed_submap = [this]() {
+                        return followed_submap_index.load(std::memory_order_relaxed);
+                    };
+                    live_cb.get_follow_change_seq = [this]() {
+                        return follow_change_seq.load(std::memory_order_relaxed);
+                    };
+                    live_cb.set_completed_follow_handler = [this](std::function<void(int)> handler) {
+                        std::lock_guard lock(follow_handler_mutex);
+                        completed_follow_handler = std::move(handler);
+                    };
+                    if (options.render_live_preview) {
+                        live_cb.on_live_preview = [&](const int chunk_idx, const int requested_chunk,
+                                                      const std::string& follow_label,
+                                                      const Snapshot& worker_snap) {
+                            std::function<void()> notify;
+                            {
+                                std::lock_guard lock(parallel_state_mutex);
+                                const bool switched = (chunk_idx != last_preview_chunk);
+                                last_preview_chunk = chunk_idx;
+                                state.parallel_submap_active = true;
+                                state.followed_submap_index = chunk_idx;
+                                state.requested_submap_index = requested_chunk;
+                                state.followed_submap_label = follow_label;
+                                state.active_video_index = worker_snap.active_video_index;
+                                state.image_width = worker_snap.image_width;
+                                state.image_height = worker_snap.image_height;
+                                state.fx = worker_snap.fx;
+                                state.fy = worker_snap.fy;
+                                state.cx = worker_snap.cx;
+                                state.cy = worker_snap.cy;
+                                state.fisheye = worker_snap.fisheye;
+                                state.radial_distortion = worker_snap.radial_distortion;
+                                state.tangential_distortion = worker_snap.tangential_distortion;
+                                state.centered_principal_point = worker_snap.centered_principal_point;
+                                state.lens_count = 1;
+                                state.display_rotation = worker_snap.display_rotation;
+                                state.points = worker_snap.points;
+                                state.colors = worker_snap.colors;
+                                state.point_normals = worker_snap.point_normals;
+                                state.point_track_lengths = worker_snap.point_track_lengths;
+                                state.point_parallax_deg = worker_snap.point_parallax_deg;
+                                state.map_points = worker_snap.map_points;
+                                state.cameras = worker_snap.cameras;
+                                state.trajectory = worker_snap.trajectory;
+                                state.trajectory_history.reset();
+                                state.keyframes = worker_snap.keyframes;
+                                state.features = worker_snap.features;
+                                state.inliers = worker_snap.inliers;
+                                state.rmse = worker_snap.rmse;
+                                state.reprojection_median_px = worker_snap.reprojection_median_px;
+                                state.image_rmse = worker_snap.image_rmse;
+                                state.sky_masked_keypoints = worker_snap.sky_masked_keypoints;
+                                state.sky_fraction = worker_snap.sky_fraction;
+                                state.lens_features = worker_snap.lens_features;
+                                state.lens_inliers = worker_snap.lens_inliers;
+                                state.preview_source_frame_left = worker_snap.preview_source_frame_left;
+                                state.has_preview_source_frame_left = worker_snap.has_preview_source_frame_left;
+                                state.preview_source_lens_left = worker_snap.preview_source_lens_left;
+                                if (worker_snap.preview.is_valid()) {
+                                    state.preview = worker_snap.preview;
+                                    ++state.preview_revision_left;
+                                }
+                                if (worker_snap.preview_ref.is_valid()) {
+                                    state.preview_ref = worker_snap.preview_ref;
+                                    ++state.preview_ref_revision_left;
+                                }
+                                state.map_version = state.map_version + 1;
+                                if (switched)
+                                    ++state.map_warp_epoch;
+                                ++state.bulk_revision;
+                                notify = publishNoNotify(state);
+                            }
+                            if (notify)
+                                notify();
+                        };
+                    }
+                    live_cb.on_status = [&](const std::vector<SubmapWorkerStatus>& worker_statuses,
+                                            const int displayed_chunk,
+                                            const int requested_chunk,
+                                            const std::string& displayed_label,
+                                            const double overall_progress,
+                                            const std::string& msg) {
+                        std::function<void()> notify;
+                        {
+                            std::lock_guard lock(parallel_state_mutex);
+                            state.parallel_submap_active = true;
+                            state.submap_workers = worker_statuses;
+                            state.followed_submap_index = displayed_chunk;
+                            state.requested_submap_index = requested_chunk;
+                            state.followed_submap_label = displayed_label;
+                            if (!msg.empty())
+                                state.message = msg;
+                            state.timestamp = total_duration * std::clamp(overall_progress, 0.0, 1.0);
+                            size_t sum_frames = 0;
+                            for (const auto& ws : worker_statuses)
+                                sum_frames += ws.frames_processed;
+                            state.frames = sum_frames;
+                            notify = publishNoNotify(state);
+                        }
+                        if (notify)
+                            notify();
+                    };
+                    live_cb.on_merge_report = [&](const SubmapMergeReport& rep) {
+                        std::lock_guard lock(parallel_state_mutex);
+                        state.submap_merge_summary.valid = true;
+                        state.submap_merge_summary.submaps_total = rep.submaps_total;
+                        state.submap_merge_summary.submaps_merged = rep.submaps_merged;
+                        state.submap_merge_summary.submaps_disconnected = rep.submaps_disconnected;
+                        state.submap_merge_summary.submaps_empty = rep.submaps_empty;
+                        state.submap_merge_summary.submaps_failed = rep.submaps_failed;
+                        state.submap_merge_summary.submaps_cancelled = rep.submaps_cancelled;
+                        state.submap_merge_summary.disconnected_clip_names = rep.disconnected_chunk_labels;
+                        state.submap_merge_summary.empty_clip_names = rep.empty_chunk_labels;
+                        state.submap_merge_summary.failed_clip_names = rep.failed_chunk_labels;
+                    };
+
                     const auto par = runParallelSubmapTracking(
                         chunks, options, requested_parallel_workers, stop,
                         [&](const size_t done, const size_t total, const std::string& msg) {
-                            state.message = msg;
-                            state.timestamp = total_duration * (double(done) / double(std::max<size_t>(1, total)));
-                            publish(state);
+                            std::function<void()> notify;
+                            {
+                                std::lock_guard lock(parallel_state_mutex);
+                                state.message = msg;
+                                state.timestamp = total_duration * (double(done) / double(std::max<size_t>(1, total)));
+                                notify = publishNoNotify(state);
+                            }
+                            if (notify)
+                                notify();
                         },
-                        state.resolved_video_colors);
+                        state.resolved_video_colors, &live_cb);
                     if (par.merge_report.submaps_disconnected > 0) {
                         LOG_WARN("Parallel submap merge left {} disconnected submap(s) without visual seam overlap",
                                  par.merge_report.submaps_disconnected);
@@ -3001,6 +3304,7 @@ namespace lfs::slam {
                     if (parallel_has_map || stop.stop_requested()) {
                         state.source_color_matrix = options.color_matrix;
                         populateSnapshotFromMergedMap(par, state);
+                        parallel_merged_finalized = parallel_has_map;
                         publish(state);
 
                         const bool needs_upright = !state.gravity_alignment.available && !par.merged_camera.isRig();
@@ -3025,8 +3329,7 @@ namespace lfs::slam {
                             if (visual.available)
                                 state.gravity_alignment = visual;
                         }
-                        state.preview = {};
-                        state.preview_right = {};
+                        clear_parallel_state_fields(/*clear_geometry=*/!parallel_has_map);
                         state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
                         state.message = stop.stop_requested()
                                             ? "Tracking stopped"
@@ -3036,6 +3339,9 @@ namespace lfs::slam {
                         finish_run();
                         return;
                     }
+                    clear_parallel_state_fields(/*clear_geometry=*/true);
+                    parallel_submap_entered = false;
+                    publish(state);
                     LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");
                 }
 
@@ -3818,12 +4124,20 @@ namespace lfs::slam {
                 if (!state.frames && !stop.stop_requested())
                     state.message = "Video contains no decoded frames";
             } catch (const std::exception& error) {
+                if (parallel_submap_entered) {
+                    clear_parallel_state_fields(/*clear_geometry=*/!parallel_merged_finalized);
+                    parallel_submap_entered = false;
+                }
                 if (!stop.stop_requested()) {
                     LOG_ERROR("SLAM tracking session failed: {}", error.what());
                     state.preview = {};
                     state.preview_right = {};
                     state.preview_ref = {};
                     state.preview_ref_right = {};
+                    state.has_preview_source_frame_left = false;
+                    state.has_preview_source_frame_right = false;
+                    ++state.preview_revision_left;
+                    ++state.preview_ref_revision_left;
                     state.phase = SlamPhase::Error;
                     state.state = "Error";
                     state.error = error.what();
@@ -3987,8 +4301,8 @@ namespace lfs::slam {
             throw std::invalid_argument("Unknown color matrix");
         io::video::validateVideoColorOptions(options.color);
         if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0 ||
-            options.final_sparse_ba_budget_seconds > 120)
-            throw std::invalid_argument("Final sparse BA budget must be 0-120 seconds");
+            options.final_sparse_ba_budget_seconds > 600)
+            throw std::invalid_argument("Final sparse BA budget must be 0-600 seconds");
         if (!std::isfinite(options.sparse_publish_interval) || options.sparse_publish_interval < 0)
             throw std::invalid_argument("Sparse publish interval must be finite and nonnegative");
         if (options.parallel_submap_workers < 0 || options.parallel_submap_workers > 4)
@@ -4038,6 +4352,8 @@ namespace lfs::slam {
             impl_->consumed_surface_ns = 0;
             impl_->source_epoch_ns = 0;
             impl_->paused = false;
+            impl_->followed_submap_index.store(-1, std::memory_order_relaxed);
+            impl_->follow_change_seq.store(0, std::memory_order_relaxed);
             impl_->pause_started_ns = 0;
             impl_->source_pause_total_ns = 0;
             impl_->on_update = options.on_update;
@@ -4084,6 +4400,21 @@ namespace lfs::slam {
         impl_->condition.notify_all();
         if (on_update)
             on_update();
+    }
+    void Session::setFollowedSubmap(const int chunk_index) {
+        const int normalized = chunk_index < 0 ? -1 : chunk_index;
+        impl_->followed_submap_index.store(normalized, std::memory_order_relaxed);
+        impl_->follow_change_seq.fetch_add(1, std::memory_order_relaxed);
+        std::function<void(int)> handler;
+        {
+            std::lock_guard lock(impl_->follow_handler_mutex);
+            handler = impl_->completed_follow_handler;
+        }
+        if (handler)
+            handler(normalized);
+    }
+    int Session::followedSubmap() const noexcept {
+        return impl_->followed_submap_index.load(std::memory_order_relaxed);
     }
     void Session::stop() {
         if (impl_->worker.joinable()) {

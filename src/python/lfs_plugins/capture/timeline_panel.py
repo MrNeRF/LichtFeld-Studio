@@ -2530,9 +2530,14 @@ class CaptureTimelinePanel(Panel):
     @classmethod
     def _match_badge(cls, lens: int) -> str:
         s = controller_mod.get()
+        snap = getattr(s, "snap", None) or {}
+        follow_label = ""
+        if lens == 0 and snap.get("parallel_submap_active"):
+            follow_label = str(snap.get("followed_submap_label") or "").strip()
+        base = f"LENS {lens + 1} · {follow_label}" if follow_label else f"LENS {lens + 1}"
         if getattr(s, "hold_ref", False):
-            return f"LENS {lens + 1} · REF"
-        return f"LENS {lens + 1}"
+            return f"{base} · REF"
+        return base
 
     @classmethod
     def _lens_inlier_text(cls, lens: int) -> tuple[str, str, bool]:
@@ -2557,6 +2562,14 @@ class CaptureTimelinePanel(Panel):
             return cls._tr("capture.phase_done", "Ready for dataset selection & training")
         step = s.slam_step_index()
         if step == 0:
+            snap = getattr(s, "snap", None) or {}
+            if snap.get("parallel_submap_active"):
+                follow_label = str(snap.get("followed_submap_label") or "").strip()
+                if follow_label:
+                    return cls._tr(
+                        "capture.following_submap_local",
+                        "Following: {label} (local frame)",
+                    ).format(label=follow_label)
             if getattr(s, "fit_unit", "cm") == "cm":
                 return cls._tr("capture.phase_tracking_lidar", "Estimating pose from LiDAR + IMU")
             return cls._tr("capture.phase_tracking_visual", "Tracking visual features & camera poses")

@@ -60,11 +60,14 @@ class CaptureRailPanel(Panel):
         self._handle = None
         self._doc = None
         self._clip_drag = None
+        self._clip_render_order: list[int] = []
         self._clip_focus_path = None
         self._clip_color_focus_path = None
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
+        self._submap_workers_sig = None
+        self._color_legend_sig = None
         self._camera_masks_sig = None
         self._interval_sig = None
         self._interval_focus = None
@@ -168,6 +171,7 @@ class CaptureRailPanel(Panel):
         b("has_capture", lambda: bool(st().capture_path))
         b("has_multi_video", lambda: len(st().clips) > 1)
         b("clips_label", lambda: lf.ui.tr("capture.videos_count").format(count=len(st().clips)))
+        b("mixed_calib_warning", lambda: st().mixed_calibration_warning())
         b("has_recent", lambda: bool(self._recent_rows))
         b("recent_open", lambda: self._recent_rows is not None)
         b("recent_expanded", lambda: "true" if self._recent_rows is not None else "false")
@@ -282,6 +286,22 @@ class CaptureRailPanel(Panel):
         b("slam_no_dense", lambda: bool(getattr(st(), "slam_no_dense", False)))
         b("slam_no_dense_label", lambda: _tr("capture.slam_fast_sparse", "Fast sparse mode"))
         b("slam_no_dense_hint", lambda: _tr("capture.slam_fast_sparse_hint", "Skip dense depth reconstruction during SLAM for faster tracking"))
+        b("show_slam_ignore_sky", lambda: st().slam_phase in ("ready", "stopped") and st().source_kind not in ("lidar_rig_mcap", "tersus_mcap"))
+        b("slam_ignore_sky", lambda: bool(getattr(st(), "slam_ignore_sky", True)))
+        b("slam_ignore_sky_label", lambda: _tr("capture.slam_ignore_sky", "Ignore sky during tracking"))
+        b("slam_ignore_sky_hint", lambda: _tr("capture.slam_ignore_sky_hint", "Ignore sky and clouds strictly during SLAM tracking to prevent drift; keeps sky intact for 3DGS training"))
+        b("has_exec_mode", lambda: st().slam_execution_mode() is not None)
+        b("exec_mode_parallel", lambda: (st().slam_execution_mode() or {}).get("mode") == "parallel")
+        b("exec_mode_text", self._exec_mode_text)
+        b("exec_mode_hint", self._exec_mode_hint)
+        b("show_submap_workers", lambda: bool((st().snap or {}).get("submap_workers")))
+        b("show_followed_submap", lambda: bool(
+            (st().snap or {}).get("parallel_submap_active")
+            and str((st().snap or {}).get("followed_submap_label") or "")
+        ))
+        b("followed_submap_text", self._followed_submap_text)
+        b("show_sky_audit", lambda: int((st().snap or {}).get("sky_masked_keypoints", 0) or 0) > 0)
+        b("sky_audit_text", self._sky_audit_text)
         b("slam_started", lambda: st().slam_phase not in ("ready", "stopped"))
         b("slam_running", lambda: st().slam_in_progress())
         b("can_pause_slam", lambda: st().can_pause_slam())
@@ -346,12 +366,21 @@ class CaptureRailPanel(Panel):
         b("missing_clip_paths", lambda: "\n".join(st().snap.get("clips_without_keyframes", ())))
         b("result_masks", self._result_masks)
         b("result_range", self._result_range)
+        b("has_merge_summary", lambda: bool(((st().snap or {}).get("submap_merge_summary") or {}).get("valid")))
+        b("merge_summary_line", self._merge_summary_line)
+        b("merge_disconnected_text", self._merge_disconnected_text)
+        b("merge_ba_budget_warning", self._merge_ba_budget_warning)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
         b("fs_spatial", lambda: bool(st().frame_sel_spatial))
         b("fs_overlap_only", lambda: bool(
             st().frame_sel_spatial and st().frame_sel_overlap_only and st().frame_sel_max_frames == 0))
         b("step5_show_cameras", lambda: st().step5_cameras_visible())
         b("step5_show_cameras_label", lambda: _tr("capture.show_cameras", "Show cameras"))
+        b("show_camera_color_toggle", lambda: st().step5_cameras_visible() and len(st().clips) > 1)
+        b("camera_color_active", lambda: getattr(st(), "camera_color_mode", "default") != "default")
+        b("camera_color_label", self._camera_color_label)
+        b("camera_color_hint", lambda: _tr("capture.color_by_clip_hint", "Color camera frustums and trajectories by source clip or simultaneous take group"))
+        b("has_camera_color_legend", lambda: bool(st().camera_color_legend_items()))
         model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
                    lambda v: st().set_frame_sel_min_sharpness_pct(float(v)))
         b("fs_min_sharp_text", lambda: f"{int(round(st().frame_sel_min_sharpness_pct))} %")
@@ -461,7 +490,9 @@ class CaptureRailPanel(Panel):
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
             "toggle_fs_overlap_only": lambda: st().toggle_frame_sel_overlap_only(),
             "toggle_slam_no_dense": lambda: st().toggle_slam_no_dense(),
+            "toggle_slam_ignore_sky": lambda: st().toggle_slam_ignore_sky(),
             "toggle_step5_cameras": lambda: st().toggle_step5_cameras(),
+            "cycle_camera_color_mode": lambda: st().cycle_camera_color_mode(),
             "train": lambda: st().train(choose_destination=True),
             "export_dataset": lambda: st().export_dataset(),
             "open_training_tab": lambda: st().open_training_tab(),
@@ -480,6 +511,8 @@ class CaptureRailPanel(Panel):
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
+        self._submap_workers_sig = None
+        self._color_legend_sig = None
         self._camera_masks_sig = None
         self._interval_sig = None
         self._interval_focus = None
@@ -552,6 +585,8 @@ class CaptureRailPanel(Panel):
                 self._build_camera_masks(doc, cam_masks_el, s, locked)
                 self._camera_masks_sig = msig
         self._update_range_intervals(doc, s)
+        self._update_submap_workers(doc, s)
+        self._update_camera_color_legend(doc, s)
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
             el = doc.get_element_by_id("cs-device-thumb")
@@ -649,7 +684,59 @@ class CaptureRailPanel(Panel):
         active = s.active_clip_index()
         remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
         choose_colors = not reviewing and len(clips) > 1 and s.input_color_available()
-        for i, c in enumerate(clips):
+        show_take_groups = (
+            not reviewing
+            and len(clips) > 1
+            and any(int(c.get("take_group_index", -1)) >= 0 for c in clips)
+        )
+        group_counts: dict[int, int] = {}
+        render_order: list[int] = list(range(len(clips)))
+        if show_take_groups:
+            group_buckets: dict[int, list[int]] = {}
+            group_order: list[int] = []
+            ungrouped_indices: list[int] = []
+            for idx, c in enumerate(clips):
+                gi = int(c.get("take_group_index", -1))
+                if gi >= 0:
+                    if gi not in group_buckets:
+                        group_buckets[gi] = []
+                        group_order.append(gi)
+                    group_buckets[gi].append(idx)
+                else:
+                    ungrouped_indices.append(idx)
+            for gi, members in group_buckets.items():
+                group_counts[gi] = len(members)
+            render_order = []
+            for gi in group_order:
+                render_order.extend(group_buckets[gi])
+            render_order.extend(ungrouped_indices)
+        if not reviewing:
+            self._clip_render_order = list(render_order)
+        last_take_group: int | None = None
+        for vis_pos, i in enumerate(render_order):
+            c = clips[i]
+            if show_take_groups:
+                gi = int(c.get("take_group_index", -1))
+                if gi != last_take_group:
+                    last_take_group = gi
+                    if gi >= 0:
+                        tlabel = str(c.get("take_start_label") or "")
+                        cnt = group_counts.get(gi, 1)
+                        if tlabel:
+                            g_title = _tr("capture.take_group_header", "Group {index} · {time} ({count} clips)").format(
+                                index=gi + 1, time=tlabel, count=cnt,
+                            )
+                        else:
+                            g_title = _tr("capture.take_group_header_notime", "Group {index} ({count} clips)").format(
+                                index=gi + 1, count=cnt,
+                            )
+                    else:
+                        g_title = _tr("capture.take_group_ungrouped", "Ungrouped")
+                    html.append(
+                        f'<div class="cs-take-group-head">'
+                        f'<span class="cs-take-group-title">{html_lib.escape(g_title)}</span>'
+                        f'</div>'
+                    )
             path = str(c.get("path", ""))
             title = html_lib.escape(path, quote=True)
             name = html_lib.escape(str(c.get("display_name") or PurePath(path).name))
@@ -685,11 +772,19 @@ class CaptureRailPanel(Panel):
                     '<img src="../icon/scene/grip.png"/></span>') if reorder else ""
             badge, color_select = (self._clip_color_control(s, i, f"{prefix}-color-{i}") if choose_colors
                                    else ("", ""))
+            calib_badge = ""
+            if not reviewing:
+                c_style, c_label, c_tip = s.clip_calib_badge(i)
+                if c_label:
+                    calib_badge = (
+                        f'<span class="cs-pill cs-clip-pill {c_style}"'
+                        f' title="{html_lib.escape(c_tip, quote=True)}">{html_lib.escape(c_label)}</span>'
+                    )
             row = (
                 f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
-                f'{grip}<span class="cs-clip-idx" id="{prefix}-idx-{i}">{i + 1}</span>'
+                f'{grip}<span class="cs-clip-idx" id="{prefix}-idx-{i}">{vis_pos + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
-                f'<div class="cs-clip-facts"><span class="cs-clip-meta">{meta}</span>{badge}</div>{color_select}</div>'
+                f'<div class="cs-clip-facts"><span class="cs-clip-meta">{meta}</span>{badge}{calib_badge}</div>{color_select}</div>'
                 f'{rm_btn}</div>'
             )
             html.append(f'<div class="cs-clip-slot" id="{prefix}-slot-{i}">{row}</div>' if reorder else row)
@@ -740,6 +835,302 @@ class CaptureRailPanel(Panel):
                         else:
                             controller_mod.get().remove_video(idx)
                     rm.add_event_listener("click", _on_rm)
+
+    def _update_submap_workers(self, doc, s) -> None:
+        el = doc.get_element_by_id("cs-submap-workers")
+        snap = s.snap or {}
+        workers = snap.get("submap_workers") or []
+        if el is None or not workers or s.stage != 4:
+            if el is not None and self._submap_workers_sig is not None:
+                el.set_inner_rml("")
+            self._submap_workers_sig = None
+            return
+        followed_idx = int(snap.get("followed_submap_index", -1))
+        requested_idx = int(snap.get("requested_submap_index", -1))
+        parallel_active = bool(snap.get("parallel_submap_active", False))
+        sig = (
+            followed_idx,
+            requested_idx,
+            parallel_active,
+            s.slam_phase,
+            tuple(
+                (
+                    int(w.get("chunk_index", w.get("clip_index", i))),
+                    int(w.get("clip_index", 0)),
+                    str(w.get("state", "queued")),
+                    int(round(float(w.get("progress", 0.0)) * 100)),
+                    int(w.get("keyframes", 0)),
+                    round(float(w.get("median_reproj_px", 0.0)), 2),
+                    int(w.get("rot_priors", 0)),
+                    int(w.get("orphan_submaps", 0)),
+                    bool(w.get("empty_warning", False)),
+                    bool(w.get("high_reproj_warning", False)),
+                    str(w.get("warning_text", "")),
+                )
+                for i, w in enumerate(workers)
+            ),
+        )
+        if sig == self._submap_workers_sig:
+            return
+        self._submap_workers_sig = sig
+
+        show_groups = any(int(w.get("take_group_index", -1)) >= 0 for w in workers)
+        worker_order: list[int] = list(range(len(workers)))
+        if show_groups:
+            w_buckets: dict[int, list[int]] = {}
+            w_group_order: list[int] = []
+            w_ungrouped: list[int] = []
+            for idx, w in enumerate(workers):
+                gi = int(w.get("take_group_index", -1))
+                if gi >= 0:
+                    if gi not in w_buckets:
+                        w_buckets[gi] = []
+                        w_group_order.append(gi)
+                    w_buckets[gi].append(idx)
+                else:
+                    w_ungrouped.append(idx)
+            worker_order = []
+            for gi in w_group_order:
+                worker_order.extend(w_buckets[gi])
+            worker_order.extend(w_ungrouped)
+        last_group: int | None = None
+        rows_html: list[str] = []
+        click_hint = html_lib.escape(
+            _tr("capture.submap_click_follow_hint", "Click any clip to view its live 3D map and camera preview"),
+            quote=True,
+        )
+        done_count = 0
+        any_merging = False
+        for i in worker_order:
+            w = workers[i]
+            gi = int(w.get("take_group_index", -1))
+            if show_groups and gi != last_group:
+                last_group = gi
+                if gi >= 0:
+                    tlabel = str(
+                        w.get("take_label")
+                        or _tr("capture.take_group_short", "Group {index}").format(index=gi + 1)
+                    )
+                else:
+                    tlabel = _tr("capture.take_group_ungrouped", "Ungrouped")
+                rows_html.append(
+                    f'<div class="cs-take-group-head">'
+                    f'<span class="cs-take-group-title">{html_lib.escape(tlabel)}</span>'
+                    f'</div>'
+                )
+            chunk_idx = int(w.get("chunk_index", w.get("clip_index", i)))
+            label = html_lib.escape(str(w.get("clip_label") or f"#{chunk_idx + 1}"))
+            state = str(w.get("state") or "queued")
+            prog_pct = max(0, min(100, int(round(float(w.get("progress", 0.0) or 0.0) * 100))))
+            kfs = int(w.get("keyframes", 0) or 0)
+            reproj = float(w.get("median_reproj_px", 0.0) or 0.0)
+            has_att = bool(w.get("has_attitude", False))
+            rot_priors = int(w.get("rot_priors", 0) or 0)
+            orphans = int(w.get("orphan_submaps", 0) or 0)
+            empty_warn = bool(w.get("empty_warning", False))
+            high_reproj_warn = bool(w.get("high_reproj_warning", False))
+            if empty_warn:
+                warn = _tr("capture.submap_warn_empty", "0 keyframes")
+            elif orphans > 0:
+                warn = _tr("capture.submap_warn_orphans", "{count} orphan submap(s)").format(count=orphans)
+            elif high_reproj_warn or reproj > 2.5:
+                warn = _tr("capture.submap_warn_high_reproj", "High reproj ({px} px)").format(px=f"{reproj:.2f}")
+            else:
+                warn = str(w.get("warning_text") or "")
+            if state in ("done", "merging"):
+                done_count += 1
+            if state == "merging":
+                any_merging = True
+
+            if state == "queued":
+                detail = _tr("capture.submap_state_queued", "Queued")
+            elif state == "tracking":
+                detail = _tr("capture.submap_state_tracking", "Tracking {pct}% · {kf} KFs").format(
+                    pct=prog_pct, kf=kfs,
+                )
+            elif state == "done":
+                parts = [_tr("capture.submap_state_done", "Done · {kf} KFs").format(kf=kfs)]
+                if reproj > 0.0:
+                    parts.append(f"{reproj:.2f} px")
+                if has_att or rot_priors > 0:
+                    parts.append(_tr("capture.submap_gyro_ok", "Gyro ✓"))
+                detail = " · ".join(parts)
+            elif state == "merging":
+                detail = _tr("capture.submap_state_merging", "Merging · {kf} KFs").format(kf=kfs)
+            elif state == "cancelled":
+                detail = _tr("capture.submap_state_cancelled", "Cancelled")
+            else:
+                detail = _tr("capture.submap_state_failed", "Failed")
+
+            is_followed = parallel_active and chunk_idx == followed_idx
+            warn_html = (
+                f'<span class="cs-pill cs-clip-pill pill-warn" title="{html_lib.escape(warn, quote=True)}">'
+                f'{html_lib.escape(warn)}</span>'
+                if warn
+                else ""
+            )
+            rows_html.append(
+                f'<div class="cs-submap-row{" is-followed" if is_followed else ""}"'
+                f' id="cs-submap-row-{i}" title="{click_hint}">'
+                f'<span class="cs-submap-dot state-{html_lib.escape(state)}"></span>'
+                f'<div class="cs-submap-text">'
+                f'<span class="cs-submap-name">{label}</span>'
+                f'<div class="cs-submap-meta-row">'
+                f'<span class="cs-submap-detail">{html_lib.escape(detail)}</span>{warn_html}'
+                f'</div></div></div>'
+            )
+
+        if s.slam_phase == "done":
+            merge_line = _tr("capture.submap_merge_done", "Merge & Global BA — Done")
+            merge_cls = "state-done"
+        elif any_merging:
+            merge_line = _tr("capture.submap_merge_running", "Merge & Global BA — Running…")
+            merge_cls = "state-merging"
+        else:
+            merge_line = _tr("capture.submap_merge_waiting", "Merge & Global BA — Waiting ({done}/{total} done)").format(
+                done=done_count, total=len(workers),
+            )
+            merge_cls = "state-queued"
+        rows_html.append(
+            f'<div class="cs-submap-footer">'
+            f'<span class="cs-submap-dot {merge_cls}"></span>'
+            f'<span class="cs-submap-detail">{html_lib.escape(merge_line)}</span>'
+            f'</div>'
+        )
+        el.set_inner_rml("".join(rows_html))
+        for i in worker_order:
+            w = workers[i]
+            row = doc.get_element_by_id(f"cs-submap-row-{i}")
+            if row is not None:
+                chunk_idx = int(w.get("chunk_index", w.get("clip_index", i)))
+                row.add_event_listener(
+                    "click", lambda _e, cid=chunk_idx: controller_mod.get().set_followed_submap(cid),
+                )
+
+    def _update_camera_color_legend(self, doc, s) -> None:
+        el = doc.get_element_by_id("cs-camera-color-legend")
+        items = s.camera_color_legend_items() if s.stage == 5 else []
+        if el is None or not items:
+            if el is not None and self._color_legend_sig is not None:
+                el.set_inner_rml("")
+            self._color_legend_sig = None
+            return
+        sig = tuple(items)
+        if sig == self._color_legend_sig:
+            return
+        self._color_legend_sig = sig
+        chips = [
+            f'<span class="cs-legend-item" title="{html_lib.escape(label, quote=True)}">'
+            f'<span class="cs-legend-swatch" style="background-color: {hex_col};"></span>'
+            f'<span class="cs-legend-label">{html_lib.escape(label)}</span>'
+            f'</span>'
+            for hex_col, label in items
+        ]
+        el.set_inner_rml("".join(chips))
+
+    @staticmethod
+    def _exec_mode_text() -> str:
+        info = controller_mod.get().slam_execution_mode()
+        if not info:
+            return ""
+        if info["mode"] == "parallel":
+            return _tr(
+                "capture.slam_mode_parallel",
+                "Parallel submaps ({clips} clips · up to {workers} workers)",
+            ).format(clips=info["clips"], workers=info["workers"])
+        return _tr("capture.slam_mode_sequential", "Sequential (clip-by-clip)")
+
+    @staticmethod
+    def _exec_mode_hint() -> str:
+        info = controller_mod.get().slam_execution_mode()
+        if info and info.get("reason_non_default_range"):
+            return _tr(
+                "capture.slam_mode_seq_range_hint",
+                "Reset Range to full default to enable parallel submap merging.",
+            )
+        return ""
+
+    @staticmethod
+    def _followed_submap_text() -> str:
+        snap = controller_mod.get().snap or {}
+        label = str(snap.get("followed_submap_label") or "")
+        if not label:
+            return ""
+        return _tr("capture.following_submap_local", "Following: {label} (local frame)").format(label=label)
+
+    @staticmethod
+    def _sky_audit_text() -> str:
+        snap = controller_mod.get().snap or {}
+        rej = int(snap.get("sky_masked_keypoints", 0) or 0)
+        frac = float(snap.get("sky_fraction", 0.0) or 0.0)
+        return _tr("capture.sky_filter_audit", "Sky filter: {count} sky keypoints ignored ({pct}% sky)").format(
+            count=f"{rej:,}", pct=int(round(max(0.0, min(1.0, frac)) * 100.0)),
+        )
+
+    @staticmethod
+    def _merge_summary_line() -> str:
+        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+        if not ms.get("valid"):
+            return ""
+        return _tr(
+            "capture.merge_summary_line",
+            "Merged {merged}/{total} submaps · {landmarks} fused landmarks",
+        ).format(
+            merged=int(ms.get("submaps_merged", 0) or 0),
+            total=int(ms.get("submaps_total", 0) or 0),
+            landmarks=f"{int(ms.get('fused_landmarks', 0) or 0):,}",
+        )
+
+    @staticmethod
+    def _merge_disconnected_text() -> str:
+        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+        if not ms.get("valid"):
+            return ""
+        parts: list[str] = []
+        disc_names = [str(n) for n in (ms.get("disconnected_clip_names") or ()) if n]
+        if disc_names:
+            parts.append(
+                _tr("capture.merge_disconnected_clips", "Unmerged clips (no visual overlap): {clips}").format(
+                    clips=", ".join(disc_names),
+                )
+            )
+        empty_names = [str(n) for n in (ms.get("empty_clip_names") or ()) if n]
+        if empty_names:
+            parts.append(
+                _tr("capture.merge_empty_clips", "Clips with 0 keyframes: {clips}").format(
+                    clips=", ".join(empty_names),
+                )
+            )
+        failed_names = [str(n) for n in (ms.get("failed_clip_names") or ()) if n]
+        if failed_names:
+            parts.append(
+                _tr("capture.merge_failed_clips", "Failed clips: {clips}").format(
+                    clips=", ".join(failed_names),
+                )
+            )
+        cancelled = int(ms.get("submaps_cancelled", 0) or 0)
+        if cancelled > 0:
+            parts.append(_tr("capture.merge_cancelled_count", "{count} cancelled").format(count=cancelled))
+        return " · ".join(parts)
+
+    @staticmethod
+    def _merge_ba_budget_warning() -> str:
+        ms = ((controller_mod.get().snap or {}).get("submap_merge_summary") or {})
+        if not ms.get("valid") or not ms.get("global_ba_budget_exhausted"):
+            return ""
+        return _tr(
+            "capture.merge_ba_budget_warning",
+            "Global refinement hit its time limit — try lowering SLAM FPS for very long captures.",
+        )
+
+    @staticmethod
+    def _camera_color_label() -> str:
+        mode = getattr(controller_mod.get(), "camera_color_mode", "default")
+        if mode == "clip":
+            return _tr("capture.color_by_clip_on", "Color: By clip")
+        if mode == "group":
+            return _tr("capture.color_by_group_on", "Color: By group")
+        return _tr("capture.color_by_clip_off", "Color by clip")
 
     @staticmethod
     def _build_camera_masks(doc, container, s, locked: bool) -> None:
@@ -823,16 +1214,49 @@ class CaptureRailPanel(Panel):
     def _clear_clip_focus_style(event):
         event.current_target().set_class("has-restored-focus", False)
 
+    def _visual_clip_order(self, count: int) -> list[int]:
+        order = self._clip_render_order
+        if len(order) == count and sorted(order) == list(range(count)):
+            return list(order)
+        return list(range(count))
+
     def _reorder_clip_with_key(self, event, index):
         key = int(event.get_parameter("key_identifier", "0"))
         if key not in (KI_UP, KI_DOWN):
             return
         event.stop_propagation()
         s = controller_mod.get()
-        target = index + (-1 if key == KI_UP else 1)
-        if s.can_reorder_videos() and 0 <= index < len(s.clips) and 0 <= target < len(s.clips):
-            moved_path = s.clips[index]["path"]
-            s.move_video(index, target, on_commit=lambda p=moved_path: setattr(self, "_clip_focus_path", p))
+        count = len(s.clips)
+        if not (s.can_reorder_videos() and 0 <= index < count):
+            return
+        order = self._visual_clip_order(count)
+        vis_pos = order.index(index)
+        step = -1 if key == KI_UP else 1
+        target_vis = vis_pos + step
+        if not 0 <= target_vis < count:
+            return
+        moved_path = s.clips[index]["path"]
+        commit_cb = lambda p=moved_path: setattr(self, "_clip_focus_path", p)
+        if order == list(range(count)):
+            s.move_video(index, target_vis, on_commit=commit_cb)
+            return
+        # When clips are visually grouped by take, stepping across a group boundary jumps past
+        # the neighboring group's span so keyboard movement always produces an immediate visible move.
+        src_group = int(s.clips[index].get("take_group_index", -1))
+        nbr_group = int(s.clips[order[target_vis]].get("take_group_index", -1))
+        if src_group != nbr_group:
+            if step < 0:
+                while target_vis > 0 and int(s.clips[order[target_vis - 1]].get("take_group_index", -1)) == nbr_group:
+                    target_vis -= 1
+            else:
+                while target_vis + 1 < count and int(s.clips[order[target_vis + 1]].get("take_group_index", -1)) == nbr_group:
+                    target_vis += 1
+        new_order = list(order)
+        new_order.insert(target_vis, new_order.pop(vis_pos))
+        if hasattr(s, "reorder_videos"):
+            s.reorder_videos(new_order, on_commit=commit_cb)
+        else:
+            s.move_video(index, order[target_vis], on_commit=commit_cb)
 
     def _start_clip_drag(self, event, index):
         s = controller_mod.get()
@@ -844,20 +1268,21 @@ class CaptureRailPanel(Panel):
         row = doc.get_element_by_id(f"cs-clip-{index}")
         if slots is None or row is None:
             return
+        order = self._visual_clip_order(count)
         grab_offset = float(event.get_parameter("mouse_y", "0")) - row.absolute_top
-        self._clip_drag = (s.source, count, index, index, grab_offset)
+        self._clip_drag = (s.source, count, index, index, grab_offset, order)
         slots.set_class("is-reordering", True)
         row.set_class("is-dragged", True)
 
     def _move_clip_drag(self, event):
         if self._clip_drag is None:
             return
-        _, count, index, _, grab_offset = self._clip_drag
+        _, count, index, _, grab_offset, order = self._clip_drag
         doc = self._doc
         row = doc.get_element_by_id(f"cs-clip-{index}")
         slot = doc.get_element_by_id(f"cs-clip-slot-{index}")
-        first = doc.get_element_by_id("cs-clip-slot-0")
-        last = doc.get_element_by_id(f"cs-clip-slot-{count - 1}")
+        first = doc.get_element_by_id(f"cs-clip-slot-{order[0]}")
+        last = doc.get_element_by_id(f"cs-clip-slot-{order[-1]}")
         if row is None or slot is None or first is None or last is None:
             self._end_clip_drag(event)
             return
@@ -868,11 +1293,11 @@ class CaptureRailPanel(Panel):
     def _preview_clip_drop(self, target):
         if self._clip_drag is None:
             return
-        source, count, index, previous, grab_offset = self._clip_drag
+        source, count, index, previous, grab_offset, order = self._clip_drag
         if source is not controller_mod.get().source or not 0 <= target < count or previous == target:
             return
         doc = self._doc
-        # Keep the hit targets in their original slots while moving the cards.
+        # Keep the hit targets in their original slots while moving the cards in visual order.
         slots, rows, badges = [
             [doc.get_element_by_id(f"cs-clip-{prefix}{i}") for i in range(count)]
             for prefix in ("slot-", "", "idx-")
@@ -880,14 +1305,17 @@ class CaptureRailPanel(Panel):
         if any(el is None for elements in (slots, rows, badges) for el in elements):
             self._end_clip_drag(None)
             return
-        self._clip_drag = (source, count, index, target, grab_offset)
-        order = list(range(count))
-        order.insert(target, order.pop(index))
-        for position, clip in enumerate(order):
+        self._clip_drag = (source, count, index, target, grab_offset, order)
+        src_vis = order.index(index)
+        dst_vis = order.index(target)
+        preview_order = list(order)
+        preview_order.insert(dst_vis, preview_order.pop(src_vis))
+        for vis_pos, clip in enumerate(preview_order):
             if clip != index:
-                offset = slots[position].absolute_top - slots[clip].absolute_top
+                slot_clip = order[vis_pos]
+                offset = slots[slot_clip].absolute_top - slots[clip].absolute_top
                 rows[clip].set_property("top", f"{offset:g}px")
-            badges[clip].set_inner_rml(str(position + 1))
+            badges[clip].set_inner_rml(str(vis_pos + 1))
 
     def _end_clip_drag(self, _event):
         drag, self._clip_drag = self._clip_drag, None
@@ -897,14 +1325,15 @@ class CaptureRailPanel(Panel):
         slots = doc.get_element_by_id("cs-clip-slots")
         if slots is not None:
             slots.set_class("is-reordering", False)
-        for i in range(drag[1]):
-            row = doc.get_element_by_id(f"cs-clip-{i}")
+        order = drag[5] if len(drag) > 5 else list(range(drag[1]))
+        for vis_pos, clip in enumerate(order):
+            row = doc.get_element_by_id(f"cs-clip-{clip}")
             if row is not None:
                 row.remove_property("top")
                 row.set_class("is-dragged", False)
-            badge = doc.get_element_by_id(f"cs-clip-idx-{i}")
+            badge = doc.get_element_by_id(f"cs-clip-idx-{clip}")
             if badge is not None:
-                badge.set_inner_rml(str(i + 1))
+                badge.set_inner_rml(str(vis_pos + 1))
 
     def _drop_clip(self, event):
         drag = self._clip_drag
@@ -914,7 +1343,21 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         if drag[0] is s.source:
             event.stop_propagation()
-            s.move_video(drag[2], drag[3])
+            count, src_idx, target_idx = drag[1], drag[2], drag[3]
+            order = drag[5] if len(drag) > 5 else list(range(count))
+            if src_idx == target_idx:
+                return
+            if order == list(range(count)):
+                s.move_video(src_idx, target_idx)
+                return
+            src_vis = order.index(src_idx)
+            dst_vis = order.index(target_idx)
+            new_order = list(order)
+            new_order.insert(dst_vis, new_order.pop(src_vis))
+            if hasattr(s, "reorder_videos"):
+                s.reorder_videos(new_order)
+            else:
+                s.move_video(src_idx, target_idx)
 
     def _toggle_recent(self):
         s = controller_mod.get()
@@ -1361,6 +1804,10 @@ class CaptureRailPanel(Panel):
 
     @staticmethod
     def _missing_clips() -> str:
+        # Avoid duplicate coverage warnings when the structured parallel merge summary already
+        # explains disconnected, empty, failed, or cancelled clips.
+        if CaptureRailPanel._merge_disconnected_text():
+            return ""
         missing = controller_mod.get().snap.get("clips_without_keyframes")
         if not missing:
             return ""

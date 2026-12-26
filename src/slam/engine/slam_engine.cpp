@@ -1576,6 +1576,69 @@ namespace lfs::slam::engine {
             loop_thread_.join();
     }
 
+    std::optional<Eigen::Matrix3d> SlamEngine::predictCurrentRotation(
+        const double timestamp, const uint32_t clip_id, const FrameMotion& motion) const {
+        if (status_ != TrackingStatus::Tracking || !has_prev_frame_)
+            return std::nullopt;
+        SE3 prev_pose_cw = prev_frame_.pose_cw;
+        uint64_t cur_warp_epoch = 0;
+        LiveViState live_vi;
+        {
+            std::lock_guard lock(map_.mutex);
+            cur_warp_epoch = map_.warp_epoch;
+            live_vi = live_vi_state_;
+            if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == prev_frame_.frame_id) {
+                const SE3 resolved = map_.resolvePose(map_.trajectory.back());
+                if (resolved.finite())
+                    prev_pose_cw = resolved;
+            }
+        }
+        if (!prev_pose_cw.finite())
+            return std::nullopt;
+
+        if (motion.rotation_enabled && prev_frame_.motion.rotation_enabled) {
+            const bool use_vi = live_vi.valid && live_vi.clip_id == clip_id &&
+                                motion.source && motion.source == live_vi.imu_src;
+            const Eigen::Vector3d bg = use_vi ? live_vi.gyro_bias : Eigen::Vector3d::Zero();
+            const double shift = use_vi ? live_vi.timeshift_s : 0.0;
+            auto interval = integrateRelativeRotation(prev_frame_.motion, motion, bg, 2.5, shift);
+            if (interval) {
+                if (use_vi) {
+                    const Eigen::Matrix3d R_delta =
+                        live_vi.R_rig_imu * live_vi.imu_src->rig_from_imu.transpose();
+                    interval->current_from_previous =
+                        R_delta * interval->current_from_previous * R_delta.transpose();
+                }
+                const Eigen::Matrix3d R_pred = interval->current_from_previous * prev_pose_cw.R;
+                if (R_pred.allFinite())
+                    return R_pred;
+            }
+        }
+
+        if (has_velocity_ && cur_warp_epoch == velocity_epoch_) {
+            const double raw_dt = timestamp - prev_frame_.timestamp;
+            const double dt_pred = (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 2.5)
+                                       ? raw_dt
+                                       : (last_velocity_dt_ * double(coasted_frames_ + 1));
+            Eigen::Matrix<double, 6, 1> xi_step = velocity_twist_ * dt_pred;
+            if (coasted_frames_ > 0) {
+                const double rot_ang = xi_step.head<3>().norm();
+                constexpr double kMaxCoastRotRad = 1.2;
+                if (rot_ang > kMaxCoastRotRad)
+                    xi_step.head<3>() *= (kMaxCoastRotRad / rot_ang);
+            }
+            const SE3 pred = expSE3(xi_step) * prev_pose_cw;
+            if (pred.finite())
+                return pred.R;
+        }
+        return prev_pose_cw.R;
+    }
+
+    uint64_t SlamEngine::mapWarpEpoch() const {
+        std::lock_guard lock(map_.mutex);
+        return map_.warp_epoch;
+    }
+
     LiveMatchSnapshot SlamEngine::liveMatches() const {
         std::lock_guard lock(match_mutex_);
         return live_matches_;

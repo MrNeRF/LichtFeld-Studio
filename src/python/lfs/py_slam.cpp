@@ -349,7 +349,8 @@ namespace lfs::python {
                    std::shared_ptr<slam::CaptureSource> capture_source,
                    const bool operator_mask,
                    const std::optional<bool> convert_hdr_to_sdr,
-                   const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
+                   const std::string& color_transform, const ClipColorTransforms& clip_color_transforms,
+                   const bool ignore_sky) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -440,6 +441,7 @@ namespace lfs::python {
                     options.auto_order_clips = auto_order_clips;
                     options.auto_dynamic_mask = auto_dynamic_mask;
                     options.operator_mask = operator_mask;
+                    options.ignore_sky = ignore_sky;
                     if (capture_range)
                         options.range = *capture_range;
                     options.assume_equirectangular = assume_equirectangular;
@@ -497,7 +499,7 @@ namespace lfs::python {
                 nb::arg("sift_pipeline_overlap") = true,
                 nb::arg("tracker_cpu_affinity") = false,
                 nb::arg("save_camera_images") = false,
-                nb::arg("final_sparse_ba_budget_seconds") = 30.0,
+                nb::arg("final_sparse_ba_budget_seconds") = 85.0,
                 nb::arg("rig_display_interval_s") = 0.5,
                 nb::arg("gravity_leveling") = true,
                 nb::arg("depth_calibration") = "scale",
@@ -520,7 +522,8 @@ namespace lfs::python {
                 nb::arg("operator_mask") = true,
                 nb::kw_only(),
                 nb::arg("convert_hdr_to_sdr") = nb::none(),
-                nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+                nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{},
+                nb::arg("ignore_sky") = true)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -542,6 +545,8 @@ namespace lfs::python {
             })
             .def("pause", &slam::Session::pause, nb::arg("paused"))
             .def("stop", &slam::Session::stop, nb::call_guard<nb::gil_scoped_release>())
+            .def("set_followed_submap", &slam::Session::setFollowedSubmap, nb::arg("clip_index") = -1, "Select which submap worker (-1 = auto) streams live 3D map and preview during parallel tracking.")
+            .def_prop_ro("followed_submap", &slam::Session::followedSubmap)
             .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames, const float default_export_fps, const float target_export_fps, const bool use_tracked_trajectory) {
                     slam::DatasetFrameSelectionOptions opts;
                     opts.enabled = true;
@@ -783,6 +788,84 @@ namespace lfs::python {
                     result["map_points"] = s->map_points;
                     result["masked_keypoints_rejected"] = s->masked_keypoints_rejected;
                     result["masked_keypoints_in_mask"] = s->masked_keypoints_in_mask;
+                    result["sky_masked_keypoints"] = s->sky_masked_keypoints;
+                    result["sky_fraction"] = s->sky_fraction;
+                    result["parallel_submap_active"] = s->parallel_submap_active;
+                    result["followed_submap_index"] = s->followed_submap_index;
+                    result["requested_submap_index"] = s->requested_submap_index;
+                    result["followed_submap_label"] = s->followed_submap_label;
+                    {
+                        nb::list workers;
+                        for (const auto& w : s->submap_workers) {
+                            nb::dict wd;
+                            wd["clip_index"] = w.clip_index;
+                            wd["chunk_index"] = w.chunk_index;
+                            wd["clip_label"] = w.clip_label;
+                            wd["take_group_index"] = w.take_group_index;
+                            wd["take_label"] = w.take_label;
+                            const char* state_str = "queued";
+                            switch (w.state) {
+                            case slam::SubmapWorkerState::Queued: state_str = "queued"; break;
+                            case slam::SubmapWorkerState::Tracking: state_str = "tracking"; break;
+                            case slam::SubmapWorkerState::Done: state_str = "done"; break;
+                            case slam::SubmapWorkerState::Merging: state_str = "merging"; break;
+                            case slam::SubmapWorkerState::Failed: state_str = "failed"; break;
+                            case slam::SubmapWorkerState::Cancelled: state_str = "cancelled"; break;
+                            }
+                            wd["state"] = state_str;
+                            wd["progress"] = w.progress;
+                            wd["frames_processed"] = w.frames_processed;
+                            wd["keyframes"] = w.keyframes;
+                            wd["median_reproj_px"] = w.median_reproj_px;
+                            wd["rot_priors"] = w.rot_priors;
+                            wd["orphan_submaps"] = w.orphan_submaps;
+                            wd["has_attitude"] = w.has_attitude;
+                            wd["empty_warning"] = w.empty_warning;
+                            wd["high_reproj_warning"] = w.high_reproj_warning;
+                            wd["warning_text"] = w.warning_text;
+                            workers.append(std::move(wd));
+                        }
+                        result["submap_workers"] = std::move(workers);
+                    }
+                    {
+                        nb::dict ms;
+                        const auto& sum = s->submap_merge_summary;
+                        ms["valid"] = sum.valid;
+                        ms["submaps_total"] = sum.submaps_total;
+                        ms["submaps_merged"] = sum.submaps_merged;
+                        ms["submaps_disconnected"] = sum.submaps_disconnected;
+                        ms["submaps_empty"] = sum.submaps_empty;
+                        ms["submaps_failed"] = sum.submaps_failed;
+                        ms["submaps_cancelled"] = sum.submaps_cancelled;
+                        ms["seam_matches"] = sum.seam_matches;
+                        ms["fused_landmarks"] = sum.fused_landmarks;
+                        ms["global_ba_applied"] = sum.global_ba_applied;
+                        ms["global_ba_budget_exhausted"] = sum.global_ba_budget_exhausted;
+                        ms["merge_seconds"] = sum.merge_seconds;
+                        nb::list disc;
+                        for (const auto& name : sum.disconnected_clip_names)
+                            disc.append(name);
+                        ms["disconnected_clip_names"] = std::move(disc);
+                        nb::list empty_names;
+                        for (const auto& name : sum.empty_clip_names)
+                            empty_names.append(name);
+                        ms["empty_clip_names"] = std::move(empty_names);
+                        nb::list failed_names;
+                        for (const auto& name : sum.failed_clip_names)
+                            failed_names.append(name);
+                        ms["failed_clip_names"] = std::move(failed_names);
+                        result["submap_merge_summary"] = std::move(ms);
+                    }
+                    {
+                        nb::list groups;
+                        for (const int gi : s->clip_take_group_indices)
+                            groups.append(gi);
+                        result["clip_take_group_indices"] = std::move(groups);
+                        nb::list glabels;
+                        for (const auto& gl : s->clip_take_labels)
+                            glabels.append(gl);
+                        result["clip_take_labels"] = std::move(glabels);
+                    }
                     result["orientation_status"] = s->orientation_status;
                     result["orientation_samples"] = s->orientation_samples;
                     result["orientation_predictions"] = s->orientation_predictions;

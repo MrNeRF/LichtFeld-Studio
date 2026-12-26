@@ -96,6 +96,12 @@ namespace lfs::vis {
         std::string root_uuid;
     };
 
+    enum class SlamCameraColorMode : uint8_t {
+        Default = 0,
+        ByClip = 1,
+        ByGroup = 2,
+    };
+
     LFS_VIS_API std::array<std::array<float, 3>, 2> slamPointBounds(const core::Tensor& points);
 
     // GUI-thread publisher bridging immutable SLAM worker snapshots into the visualizer Scene.
@@ -144,6 +150,9 @@ namespace lfs::vis {
 
         [[nodiscard]] SlamVisualOptions visualOptions() const;
         void setVisualOptions(const SlamVisualOptions& options);
+
+        [[nodiscard]] SlamCameraColorMode cameraColorMode() const;
+        void setCameraColorMode(SlamCameraColorMode mode);
 
         [[nodiscard]] std::vector<SlamPresentationReceipt> presentationReceipts() const;
         [[nodiscard]] SlamRenderCacheStats renderCacheStats() const;

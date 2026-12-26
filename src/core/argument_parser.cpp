@@ -837,6 +837,8 @@ namespace {
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
             ::args::ValueFlag<double> slam_fps(mode_group, "fps", "SLAM processing frame rate in Hz (1..60, default 30)", {"slam-fps"});
             ::args::Flag slam_no_dense(mode_group, "slam-no-dense", "Skip learned dense depth during headless --slam (sparse tracking and trajectory only)", {"slam-no-dense"});
+            ::args::Flag slam_sky_mask(mode_group, "slam-sky-mask", "Ignore sky keypoints during SLAM tracking (default: enabled when depth weights are present; exported 3DGS masks stay unchanged)", {"slam-sky-mask"});
+            ::args::Flag slam_no_sky_mask(mode_group, "slam-no-sky-mask", "Disable automatic SLAM-internal sky keypoint filtering during --slam", {"slam-no-sky-mask"});
             ::args::Flag slam_deterministic(mode_group, "slam-deterministic", "Run SLAM mapping and loop closure synchronously on the tracking thread for deterministic reference runs", {"slam-deterministic"});
             ::args::ValueFlag<std::string> slam_packed_fisheye(mode_group, "layout", "Treat input video as packed dual circular fisheye ('side-by-side' or 'top-bottom') during --slam", {"slam-packed-fisheye"});
             ::args::Flag slam_reverse_packed_lenses(mode_group, "slam-reverse-packed-lenses", "Swap front/back lens order for --slam-packed-fisheye", {"slam-reverse-packed-lenses"});
@@ -1409,6 +1411,14 @@ namespace {
                 }
                 if (slam_no_dense) {
                     params.slam_no_dense = true;
+                }
+                if (slam_sky_mask && slam_no_sky_mask) {
+                    return std::unexpected("ERROR: --slam-sky-mask and --slam-no-sky-mask cannot be used together");
+                }
+                if (slam_no_sky_mask) {
+                    params.slam_ignore_sky = false;
+                } else if (slam_sky_mask) {
+                    params.slam_ignore_sky = true;
                 }
                 if (slam_deterministic) {
                     params.slam_deterministic = true;

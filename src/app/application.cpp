@@ -1292,10 +1292,12 @@ namespace lfs::app {
             slam_options.deterministic_ordered_mapping = params.slam_deterministic;
             slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
-            LOG_INFO("SLAM execution policy: mapping={}, pacing=offline, depth_admission={}, klt={}",
+            slam_options.ignore_sky = params.slam_ignore_sky;
+            LOG_INFO("SLAM execution policy: mapping={}, pacing=offline, depth_admission={}, klt={}, ignore_sky={}",
                      slam_options.deterministic_ordered_mapping ? "ordered" : "async",
                      slam_options.no_dense ? "disabled" : "final_map",
-                     slam_options.deterministic_ordered_mapping ? "off" : "adaptive");
+                     slam_options.deterministic_ordered_mapping ? "off" : "adaptive",
+                     slam_options.ignore_sky ? "on" : "off");
             slam_options.render_live_preview = false;
             if (slam_options.no_dense) {
                 slam_options.bulk_publish_interval = 2.0;
@@ -1454,6 +1456,10 @@ namespace lfs::app {
                 LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
                          final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
                          final_snap->image_rmse, final_snap->message);
+            }
+            if (final_snap->sky_masked_keypoints > 0) {
+                LOG_INFO("SLAM sky filter: {} sky keypoints ignored ({:.1f}% sky in last probe)",
+                         final_snap->sky_masked_keypoints, 100.0f * final_snap->sky_fraction);
             }
             if (will_export_colmap) {
                 LOG_INFO("Exported COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));

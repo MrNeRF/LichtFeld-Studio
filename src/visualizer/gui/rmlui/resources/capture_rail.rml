@@ -58,6 +58,9 @@
           <span class="cs-facts">{{facts}}</span>
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
+          <div class="cs-warn-banner" data-if="mixed_calib_warning != ''">
+            <span class="cs-warn-banner-text">{{mixed_calib_warning}}</span>
+          </div>
           <div data-if="input_color_available &amp;&amp; !loading">
             <div class="cs-color-head">
               <label for="cs-input-color" class="cs-section-label">{{input_color_label}}</label>
@@ -221,9 +224,10 @@
       </div>
       <div class="cs-card-body" data-if="open4">
         <span class="cs-engine" data-if="!slam_started">{{engine_text}}</span>
-        <span class="cs-pill cs-slam-mode pill-neutral" data-if="submap_workers &gt; 1">{{parallel_mode}}</span>
-        <span class="cs-pill cs-slam-mode pill-neutral" data-if="submap_workers == 1">@tr:capture.slam_sequential</span>
-        <span class="cs-note" data-if="submap_workers == 1">@tr:capture.slam_parallel_hint</span>
+        <div class="cs-exec-mode" data-if="!slam_started &amp;&amp; has_exec_mode">
+          <span class="cs-pill cs-slam-mode" data-class-pill-ok="exec_mode_parallel" data-class-pill-warn="!exec_mode_parallel">{{exec_mode_text}}</span>
+          <span class="cs-note" data-if="exec_mode_hint != ''">{{exec_mode_hint}}</span>
+        </div>
         <div class="cs-steps" data-if="slam_started">
           <div class="cs-step" data-class-step-done="step0_done" data-class-step-on="step0_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_tracking</span><span class="cs-spacer"></span><span class="cs-step-v">{{step0_v}}</span></div>
           <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step0_on"></progress>
@@ -233,13 +237,18 @@
           <div class="cs-step" data-class-step-done="step3_done" data-class-step-on="step3_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_colorize</span><span class="cs-spacer"></span><span class="cs-step-v">{{step3_v}}</span></div>
           <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step3_has_progress"></progress>
         </div>
+        <span class="cs-pill pill-neutral cs-follow-pill" data-if="slam_started &amp;&amp; show_followed_submap">{{followed_submap_text}}</span>
+        <div id="cs-submap-workers" class="cs-submap-workers" data-if="slam_started &amp;&amp; show_submap_workers"></div>
         <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
         <span class="cs-missing-clips" data-if="missing_clips != ''" data-attr-title="missing_clip_paths">{{missing_clips}}</span>
+        <span class="cs-warn-banner-text" data-if="slam_started &amp;&amp; merge_ba_budget_warning != ''">{{merge_ba_budget_warning}}</span>
         <span class="cs-readout" data-if="show_slam_init_hint">@tr:capture.slam_sharp_init_hint</span>
         <span class="cs-readout" data-if="slam_started &amp;&amp; imu_badge_text != ''">{{imu_badge_text}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
-        <div class="cs-chips" data-if="show_slam_no_dense">
-          <span id="cs-slam-no-dense" class="cs-chip" data-class-is-on="slam_no_dense" data-event-click="toggle_slam_no_dense" data-attr-title="slam_no_dense_hint">{{slam_no_dense_label}}</span>
+        <span class="cs-readout" data-if="show_sky_audit">{{sky_audit_text}}</span>
+        <div class="cs-chips" data-if="show_slam_no_dense || show_slam_ignore_sky">
+          <span id="cs-slam-no-dense" class="cs-chip" data-if="show_slam_no_dense" data-class-is-on="slam_no_dense" data-event-click="toggle_slam_no_dense" data-attr-title="slam_no_dense_hint">{{slam_no_dense_label}}</span>
+          <span id="cs-slam-ignore-sky" class="cs-chip" data-if="show_slam_ignore_sky" data-class-is-on="slam_ignore_sky" data-event-click="toggle_slam_ignore_sky" data-attr-title="slam_ignore_sky_hint">{{slam_ignore_sky_label}}</span>
         </div>
         <div class="cs-stage-slider" data-if="show_slam_fps" data-attr-title="slam_fps_hint">
           <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
@@ -306,6 +315,11 @@
         <span class="cs-missing-clips" data-if="missing_clips != ''" data-attr-title="missing_clip_paths">{{missing_clips}}</span>
         <span class="cs-result-dim">{{result_masks}}</span>
         <span class="cs-result-dim">{{result_range}}</span>
+        <div class="cs-merge-summary" data-if="has_merge_summary">
+          <span class="cs-result-dim">{{merge_summary_line}}</span>
+          <span class="cs-warn-banner-text" data-if="merge_disconnected_text != ''">{{merge_disconnected_text}}</span>
+          <span class="cs-warn-banner-text" data-if="merge_ba_budget_warning != ''">{{merge_ba_budget_warning}}</span>
+        </div>
         <div class="cs-visuals" data-if="can_train">
           <span class="cs-section-label">@tr:capture.dataset_frames_label</span>
           <div class="cs-chips">
@@ -313,7 +327,9 @@
             <span id="cs-fs-spatial" class="cs-chip" data-class-is-on="fs_spatial" data-event-click="toggle_fs_spatial">@tr:capture.fs_spatial</span>
             <span id="cs-fs-overlap-only" class="cs-chip" data-if="fs_spatial" data-class-is-on="fs_overlap_only" data-event-click="toggle_fs_overlap_only">@tr:capture.fs_overlap_only</span>
             <span id="cs-step5-cameras" class="cs-chip" data-class-is-on="step5_show_cameras" data-event-click="toggle_step5_cameras">{{step5_show_cameras_label}}</span>
+            <span id="cs-step5-camera-color" class="cs-chip" data-if="show_camera_color_toggle" data-class-is-on="camera_color_active" data-event-click="cycle_camera_color_mode" data-attr-title="camera_color_hint">{{camera_color_label}}</span>
           </div>
+          <div id="cs-camera-color-legend" class="cs-color-legend" data-if="has_camera_color_legend"></div>
           <div class="cs-stage-slider" data-if="fs_sharp_only">
             <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-min-sharp">@tr:capture.fs_min_sharpness</label><span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span></div>
             <input type="range" id="cs-fs-min-sharp" class="cs-alpha" min="0" max="100" step="1" data-value="fs_min_sharp_pct"/>

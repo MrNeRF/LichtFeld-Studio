@@ -14,6 +14,7 @@
 #include "recording_metadata.hpp"
 #include "rig_observation_provenance.hpp"
 #include "sift_matcher.hpp"
+#include "sky_mask_tracker.hpp"
 #include "sparse_point_buffer.hpp"
 #include "tensor_sift.hpp"
 #include "video.hpp"
@@ -341,6 +342,8 @@ namespace lfs::slam {
         // Optional DINOv2-ViT-L (DA3METRIC-LARGE encoder) neural place recognition state.
         std::filesystem::path neural_place_weights;
         SlamGpuService::DepthModelLease neural_place_lease;
+        SkyMaskTracker sky_tracker;
+        uint64_t last_sky_warp_epoch = 0;
 
         static std::optional<rig::RigFrontendOptions> selectInitialRigBody(
             const std::vector<rig::RigFrontendOptions>& bodies, const uint8_t initial_body) {
@@ -370,7 +373,14 @@ namespace lfs::slam {
               active_rig_body_index(
                   !rig_bodies.empty()
                       ? static_cast<uint8_t>(std::min<size_t>(initial_body, rig_bodies.size() - 1))
-                      : uint8_t(0)) {
+                      : uint8_t(0)),
+              sky_tracker(SkyMaskConfig{
+                              .enabled = options.ignore_sky,
+                              .cache_only = true,
+                              .expected_lens_count = rig_bodies.empty() ? size_t(1) : size_t(2),
+                              .weights = options.depth_weights,
+                          },
+                          stop) {
             if (rig_bodies.empty()) {
                 extractor = std::make_unique<TensorSift>();
             }
@@ -1391,6 +1401,7 @@ namespace lfs::slam {
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
         p.seedGpmfGravity(rig_metadata, time_offset);
         p.resetKltClipState();
+        p.sky_tracker.resetForClip();
         return mono_idx;
     }
 
@@ -1660,6 +1671,46 @@ namespace lfs::slam {
                 curr_pyr_built = true;
                 if (p.klt_curr_pyr.width == p.klt_prev_pyr.width &&
                     p.klt_curr_pyr.height == p.klt_prev_pyr.height) {
+                    const uint64_t cur_warp = p.engine->mapWarpEpoch();
+                    if (cur_warp != p.last_sky_warp_epoch) {
+                        p.sky_tracker.invalidateAllReferences();
+                        p.last_sky_warp_epoch = cur_warp;
+                    }
+                    // Filter predicted KLT seeds BEFORE GPU launch so sky seeds are never tracked
+                    // and commitKltFrame() evaluates inlier ratio against the surviving non-sky seed count.
+                    size_t klt_sky_rejected = 0;
+                    if (p.sky_tracker.hasActiveSkyMask(0) && !seed.points.empty()) {
+                        std::vector<Eigen::Vector3d> seed_bearings;
+                        std::vector<size_t> seed_indices;
+                        seed_bearings.reserve(seed.points.size());
+                        seed_indices.reserve(seed.points.size());
+                        for (size_t si = 0; si < seed.points.size(); ++si) {
+                            if (const auto b = p.camera.unprojectSensor(cam_idx, seed.points[si].init_pixel)) {
+                                seed_bearings.push_back(*b);
+                                seed_indices.push_back(si);
+                            }
+                        }
+                        if (!seed_bearings.empty()) {
+                            const auto sky_res = p.sky_tracker.filterBearings(
+                                0, seed_bearings, seed.predicted_pose.R, p.camera, cam_idx);
+                            if (sky_res.rejected_count > 0 && !sky_res.fallback_triggered) {
+                                std::vector<uint8_t> keep_seed(seed.points.size(), 1);
+                                for (size_t bi = 0; bi < seed_indices.size(); ++bi)
+                                    keep_seed[seed_indices[bi]] = sky_res.keep[bi];
+                                std::vector<engine::SlamEngine::KltSeedPoint> kept_seeds;
+                                kept_seeds.reserve(seed.points.size() - sky_res.rejected_count);
+                                for (size_t si = 0; si < seed.points.size(); ++si) {
+                                    if (keep_seed[si])
+                                        kept_seeds.push_back(seed.points[si]);
+                                }
+                                if (kept_seeds.size() >= 24) {
+                                    seed.points = std::move(kept_seeds);
+                                    klt_sky_rejected = sky_res.rejected_count;
+                                }
+                            }
+                        }
+                    }
+
                     std::vector<cuda::KltPointInput> klt_in;
                     klt_in.reserve(seed.points.size());
                     for (const auto& sp : seed.points) {
@@ -1743,6 +1794,10 @@ namespace lfs::slam {
 
                         ++state.frames;
                         ++state.tracked_frames;
+                        if (klt_sky_rejected > 0)
+                            p.sky_tracker.recordRejections(klt_sky_rejected);
+                        state.sky_masked_keypoints = p.sky_tracker.totalRejectedKeypoints();
+                        state.sky_fraction = p.sky_tracker.lastSkyFraction();
                         state.features = seed.points.size();
                         state.inliers = metrics.inliers;
                         state.rmse = metrics.rmse_px;
@@ -1875,6 +1930,34 @@ namespace lfs::slam {
             fdata.sharpness = computeOpticalSharpness(tptr, tw, th);
         }
 
+        const uint64_t pre_warp_epoch = p.engine->mapWarpEpoch();
+        if (pre_warp_epoch != p.last_sky_warp_epoch) {
+            p.sky_tracker.invalidateAllReferences();
+            p.last_sky_warp_epoch = pre_warp_epoch;
+        }
+        const auto& prev_curr = p.engine->currentFrame();
+        const bool sky_initialized = (state.keyframes >= 2) || prev_curr.pose_valid;
+        const std::optional<Eigen::Matrix3d> sky_R_est =
+            p.engine->predictCurrentRotation(frame.timestamp, frame.source_video_index, fdata.motion);
+        bool sky_probed_before = false;
+        if (p.sky_tracker.enabled() &&
+            p.sky_tracker.shouldProbe(0, sky_initialized, /*is_new_keyframe=*/false,
+                                      frame.timestamp, state.frames, sky_R_est)) {
+            const core::Tensor& probe_rgb = have_thumb ? thumb : frame.rgb;
+            if (probe_rgb.is_valid()) {
+                sky_probed_before = p.sky_tracker.probeFrame(
+                    0, probe_rgb, active_cal.width, active_cal.height,
+                    frame.display_rotation, frame.timestamp, state.frames, sky_R_est);
+            }
+        }
+
+        struct CandidateFeature {
+            size_t raw_idx = 0;
+            Eigen::Vector2d px = Eigen::Vector2d::Zero();
+            Eigen::Vector3d bearing = Eigen::Vector3d::UnitZ();
+        };
+        std::vector<CandidateFeature> candidates;
+        candidates.reserve(keypoints.size());
         for (size_t i = 0; i < keypoints.size(); ++i) {
             const auto& kp = keypoints[i];
             const Eigen::Vector2d px(kp.pt.x, kp.pt.y);
@@ -1883,11 +1966,36 @@ namespace lfs::slam {
             const auto b = p.camera.unprojectSensor(cam_idx, px);
             if (!b)
                 continue;
+            candidates.push_back({i, px, *b});
+        }
+        std::vector<uint8_t> sky_keep;
+        if (p.sky_tracker.hasActiveSkyMask(0) && !candidates.empty()) {
+            std::vector<Eigen::Vector3d> cand_bearings;
+            cand_bearings.reserve(candidates.size());
+            for (const auto& c : candidates)
+                cand_bearings.push_back(c.bearing);
+            const auto sky_res = p.sky_tracker.filterBearings(
+                0, cand_bearings, sky_R_est, p.camera, cam_idx);
+            if (sky_res.rejected_count > 0 && !sky_res.fallback_triggered) {
+                p.sky_tracker.recordRejections(sky_res.rejected_count);
+                sky_keep = sky_res.keep;
+            }
+        }
+        state.sky_masked_keypoints = p.sky_tracker.totalRejectedKeypoints();
+        state.sky_fraction = p.sky_tracker.lastSkyFraction();
+
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            if (!sky_keep.empty() && !sky_keep[ci])
+                continue;
+            const size_t i = candidates[ci].raw_idx;
+            const auto& kp = keypoints[i];
+            const Eigen::Vector2d& px = candidates[ci].px;
+            const Eigen::Vector3d& b = candidates[ci].bearing;
             engine::Observation obs;
             obs.pixel = px;
-            obs.bearing_sensor = *b;
+            obs.bearing_sensor = b;
             obs.rig_origin = Eigen::Vector3d::Zero();
-            obs.rig_dir = *b;
+            obs.rig_dir = b;
             obs.octave = kp.octave;
             obs.sigma_px = sigmaForOctave(kp.octave);
             obs.angle_deg = kp.angle;
@@ -1918,6 +2026,36 @@ namespace lfs::slam {
         }
 
         const auto metrics = p.engine->processFrame(fdata);
+        if (p.sky_tracker.enabled()) {
+            const uint64_t post_warp_epoch = p.engine->mapWarpEpoch();
+            const bool warped = (post_warp_epoch != p.last_sky_warp_epoch);
+            p.last_sky_warp_epoch = post_warp_epoch;
+            if (metrics.status == engine::TrackingStatus::Lost) {
+                p.sky_tracker.invalidateReference(0);
+            } else if (metrics.pose_valid) {
+                const std::optional<Eigen::Matrix3d> exact_R(metrics.pose_cw.R);
+                if (warped && !sky_probed_before)
+                    p.sky_tracker.invalidateReference(0);
+                if (metrics.inserted_keyframe) {
+                    p.sky_tracker.notifyKeyframeInserted();
+                    if (!sky_probed_before &&
+                        p.sky_tracker.shouldProbe(0, true, /*is_new_keyframe=*/true,
+                                                  frame.timestamp, state.frames, exact_R)) {
+                        const core::Tensor& probe_rgb = have_thumb ? thumb : frame.rgb;
+                        if (probe_rgb.is_valid()) {
+                            (void)p.sky_tracker.probeFrame(
+                                0, probe_rgb, active_cal.width, active_cal.height,
+                                frame.display_rotation, frame.timestamp, state.frames, exact_R);
+                        }
+                    } else if (sky_probed_before) {
+                        p.sky_tracker.updateReferenceRotation(0, *exact_R);
+                    }
+                } else if (sky_probed_before) {
+                    p.sky_tracker.updateReferenceRotation(0, *exact_R);
+                }
+            }
+            state.sky_fraction = p.sky_tracker.lastSkyFraction();
+        }
         ++p.sift_frames_total;
         if (!entered_cooldown_this_frame && p.klt_cooldown_remaining > 0)
             --p.klt_cooldown_remaining;
@@ -2087,7 +2225,8 @@ namespace lfs::slam {
     }
 
     rig::RigTrackingState Tracker::process(const rig::RigFrontendFrame& frame, Snapshot& state,
-                                           const rig::CrossLensSiftMatches* cross_lens_matches) {
+                                           const rig::CrossLensSiftMatches* cross_lens_matches,
+                                           const std::array<core::Tensor, 2>* lens_rgb) {
         auto& p = *impl_;
         const auto began = std::chrono::steady_clock::now();
         rig::RigTrackingState out;
@@ -2103,6 +2242,17 @@ namespace lfs::slam {
         fdata.timestamp = frame.timestamp;
         fdata.motion = p.motion.frame(frame.timestamp);
         fdata.ensureGridCount(p.camera.sensorCount());
+
+        const uint64_t pre_warp_epoch = p.engine->mapWarpEpoch();
+        if (pre_warp_epoch != p.last_sky_warp_epoch) {
+            p.sky_tracker.invalidateAllReferences();
+            p.last_sky_warp_epoch = pre_warp_epoch;
+        }
+        const auto& prev_curr = p.engine->currentFrame();
+        const bool sky_initialized = (state.keyframes >= 2) || prev_curr.pose_valid;
+        const std::optional<Eigen::Matrix3d> rig_R_est =
+            p.engine->predictCurrentRotation(frame.timestamp, fdata.clip_id, fdata.motion);
+        std::array<bool, 2> sky_probed_before{false, false};
 
         size_t valid_total = 0;
         for (unsigned lens = 0; lens < 2; ++lens) {
@@ -2123,11 +2273,47 @@ namespace lfs::slam {
             if (!p.camera.usesSensor(s))
                 continue;
             const auto& lens = frame.lenses[lens_idx];
+            const std::optional<Eigen::Matrix3d> R_sensor_est =
+                rig_R_est ? std::optional<Eigen::Matrix3d>(p.camera.R_sr(s) * (*rig_R_est)) : std::nullopt;
+            if (p.sky_tracker.enabled() && lens_rgb && (*lens_rgb)[lens_idx].is_valid() &&
+                p.sky_tracker.shouldProbe(lens_idx, sky_initialized, /*is_new_keyframe=*/false,
+                                          frame.timestamp, frame.pair_index, R_sensor_est)) {
+                sky_probed_before[lens_idx] = p.sky_tracker.probeFrame(
+                    lens_idx, (*lens_rgb)[lens_idx], p.camera.width(s), p.camera.height(s),
+                    0, frame.timestamp, frame.pair_index, R_sensor_est);
+            }
+
+            std::vector<uint8_t> sky_keep;
+            std::vector<size_t> valid_obs_indices;
+            if (p.sky_tracker.hasActiveSkyMask(lens_idx)) {
+                std::vector<Eigen::Vector3d> bearings;
+                bearings.reserve(lens.observations.size());
+                valid_obs_indices.reserve(lens.observations.size());
+                for (size_t i = 0; i < lens.observations.size(); ++i) {
+                    if (!lens.observations[i].calibration_valid)
+                        continue;
+                    bearings.push_back(lens.observations[i].sensor_bearing);
+                    valid_obs_indices.push_back(i);
+                }
+                if (!bearings.empty()) {
+                    const auto sky_res = p.sky_tracker.filterBearings(
+                        lens_idx, bearings, R_sensor_est, p.camera, s);
+                    if (sky_res.rejected_count > 0 && !sky_res.fallback_triggered) {
+                        p.sky_tracker.recordRejections(sky_res.rejected_count);
+                        sky_keep.assign(lens.observations.size(), 1);
+                        for (size_t bi = 0; bi < valid_obs_indices.size(); ++bi)
+                            sky_keep[valid_obs_indices[bi]] = sky_res.keep[bi];
+                    }
+                }
+            }
+
             const auto desc_bytes = lens.descriptors.uint8Bytes();
             raw_to_obs[lens_idx].assign(lens.observations.size(), -1);
             for (size_t i = 0; i < lens.observations.size(); ++i) {
                 const auto& src = lens.observations[i];
                 if (!src.calibration_valid)
+                    continue;
+                if (!sky_keep.empty() && !sky_keep[i])
                     continue;
                 const int32_t new_idx = int32_t(fdata.observations.size());
                 raw_to_obs[lens_idx][i] = new_idx;
@@ -2151,6 +2337,9 @@ namespace lfs::slam {
             }
             fdata.grids[s].build(fdata.observations, s, p.camera.width(s), p.camera.height(s));
         }
+        fdata.descriptors.resize(desc_write * kRootSiftDim);
+        state.sky_masked_keypoints = p.sky_tracker.totalRejectedKeypoints();
+        state.sky_fraction = p.sky_tracker.lastSkyFraction();
 
         // Attach cross-lens stereo partner indices when available.
         if (cross_lens_matches && p.camera.usesSensor(s_base) && p.camera.usesSensor(s_base + 1u)) {
@@ -2167,6 +2356,36 @@ namespace lfs::slam {
         }
 
         const auto metrics = p.engine->processFrame(fdata);
+        if (p.sky_tracker.enabled()) {
+            const uint64_t post_warp_epoch = p.engine->mapWarpEpoch();
+            const bool warped = (post_warp_epoch != p.last_sky_warp_epoch);
+            p.last_sky_warp_epoch = post_warp_epoch;
+            if (metrics.status == engine::TrackingStatus::Lost) {
+                p.sky_tracker.invalidateAllReferences();
+            } else if (metrics.pose_valid) {
+                if (metrics.inserted_keyframe)
+                    p.sky_tracker.notifyKeyframeInserted();
+                for (unsigned lens_idx = 0; lens_idx < 2; ++lens_idx) {
+                    const unsigned s = s_base + lens_idx;
+                    if (!p.camera.usesSensor(s))
+                        continue;
+                    if (warped && !sky_probed_before[lens_idx])
+                        p.sky_tracker.invalidateReference(lens_idx);
+                    const std::optional<Eigen::Matrix3d> exact_R(p.camera.R_sr(s) * metrics.pose_cw.R);
+                    if (metrics.inserted_keyframe && !sky_probed_before[lens_idx] &&
+                        lens_rgb && (*lens_rgb)[lens_idx].is_valid() &&
+                        p.sky_tracker.shouldProbe(lens_idx, true, /*is_new_keyframe=*/true,
+                                                  frame.timestamp, frame.pair_index, exact_R)) {
+                        (void)p.sky_tracker.probeFrame(
+                            lens_idx, (*lens_rgb)[lens_idx], p.camera.width(s), p.camera.height(s),
+                            0, frame.timestamp, frame.pair_index, exact_R);
+                    } else if (sky_probed_before[lens_idx]) {
+                        p.sky_tracker.updateReferenceRotation(lens_idx, *exact_R);
+                    }
+                }
+            }
+            state.sky_fraction = p.sky_tracker.lastSkyFraction();
+        }
         p.motion.observe(fdata.motion, metrics.pose_cw.R,
                          metrics.pose_valid && metrics.status == engine::TrackingStatus::Tracking);
 
@@ -2739,6 +2958,7 @@ namespace lfs::slam {
             publish();
         });
         p.neural_place_lease = {};
+        p.sky_tracker.release();
         p.drainHrLuma();
         p.clearPendingInitHrLuma();
         bool has_highres_sources = false;

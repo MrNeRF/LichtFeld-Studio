@@ -10,6 +10,7 @@
 #include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
 #include "rig_video.hpp"
+#include "submap_merge.hpp"
 #include "tersus_mvp_s1.hpp"
 #include "vi_mcap.hpp"
 #include <core/event_bridge/localization_manager.hpp>
@@ -92,6 +93,165 @@ namespace lfs::slam {
             std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
             bool interrupted() const { return stop.stop_requested() || std::chrono::steady_clock::now() >= deadline; }
         };
+
+        std::optional<double> parseIso8601EpochSeconds(const std::string_view text) {
+            if (text.size() < 19)
+                return std::nullopt;
+            auto parse_digits = [&](const size_t pos, const size_t len) -> int {
+                if (pos + len > text.size())
+                    return -1;
+                int v = 0;
+                for (size_t i = 0; i < len; ++i) {
+                    const char ch = text[pos + i];
+                    if (ch < '0' || ch > '9')
+                        return -1;
+                    v = v * 10 + (ch - '0');
+                }
+                return v;
+            };
+            const int year = parse_digits(0, 4);
+            const int month = parse_digits(5, 2);
+            const int day = parse_digits(8, 2);
+            const int hour = parse_digits(11, 2);
+            const int minute = parse_digits(14, 2);
+            const int second = parse_digits(17, 2);
+            if (year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 ||
+                hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60)
+                return std::nullopt;
+            if (text[4] != '-' || text[7] != '-' || (text[10] != 'T' && text[10] != ' ') ||
+                text[13] != ':' || text[16] != ':')
+                return std::nullopt;
+
+            size_t pos = 19;
+            double frac = 0.0;
+            if (pos < text.size() && text[pos] == '.') {
+                ++pos;
+                double scale = 0.1;
+                while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+                    frac += (text[pos] - '0') * scale;
+                    scale *= 0.1;
+                    ++pos;
+                }
+            }
+            int tz_offset_sec = 0;
+            if (pos < text.size() && (text[pos] == '+' || text[pos] == '-')) {
+                const int sign = text[pos] == '+' ? 1 : -1;
+                ++pos;
+                const int tzh = parse_digits(pos, 2);
+                int tzm = 0;
+                if (pos + 2 < text.size() && text[pos + 2] == ':')
+                    tzm = parse_digits(pos + 3, 2);
+                else if (pos + 4 <= text.size())
+                    tzm = parse_digits(pos + 2, 2);
+                if (tzh >= 0 && tzh <= 23 && tzm >= 0 && tzm <= 59)
+                    tz_offset_sec = sign * (tzh * 3600 + tzm * 60);
+            }
+
+            // Howard Hinnant's civil-from-days inverse (UTC epoch days since 1970-01-01).
+            int y = year - (month <= 2 ? 1 : 0);
+            const int era = (y >= 0 ? y : y - 399) / 400;
+            const unsigned yoe = static_cast<unsigned>(y - era * 400);
+            const unsigned doy = (153u * static_cast<unsigned>(month + (month > 2 ? -3 : 9)) + 2u) / 5u +
+                                 static_cast<unsigned>(day) - 1u;
+            const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+            const int64_t days = static_cast<int64_t>(era) * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+            const double epoch = static_cast<double>(days) * 86400.0 +
+                                 static_cast<double>(hour * 3600 + minute * 60 + second - tz_offset_sec) + frac;
+            return (std::isfinite(epoch) && epoch > 0.0) ? std::optional<double>(epoch) : std::nullopt;
+        }
+
+        std::optional<double> extractContainerCreationEpoch(const AVFormatContext* raw) {
+            if (!raw)
+                return std::nullopt;
+            if (raw->metadata) {
+                if (const AVDictionaryEntry* e = av_dict_get(raw->metadata, "creation_time", nullptr, 0);
+                    e && e->value && e->value[0] != '\0') {
+                    if (const auto parsed = parseIso8601EpochSeconds(e->value))
+                        return parsed;
+                }
+            }
+            for (unsigned i = 0; i < raw->nb_streams; ++i) {
+                const auto* st = raw->streams[i];
+                if (!st || !st->metadata || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+                    continue;
+                if (const AVDictionaryEntry* e = av_dict_get(st->metadata, "creation_time", nullptr, 0);
+                    e && e->value && e->value[0] != '\0') {
+                    if (const auto parsed = parseIso8601EpochSeconds(e->value))
+                        return parsed;
+                }
+            }
+            return std::nullopt;
+        }
+
+        void annotateClipHealthReport(RecordingMetadata& result) {
+            auto& report = result.report;
+            int eis_status = -1;
+            bool has_attitude = false;
+            bool has_gps = report.value("has_gps", false);
+
+            if (report.contains("metadata_streams") && report["metadata_streams"].is_array()) {
+                for (const auto& ms : report["metadata_streams"]) {
+                    if (!ms.is_object())
+                        continue;
+                    if (ms.contains("eis_status") && ms["eis_status"].is_number_integer()) {
+                        const int st = ms["eis_status"].get<int>();
+                        eis_status = (eis_status < 0) ? st : std::max(eis_status, st);
+                    }
+                    if (ms.value("has_attitude", false))
+                        has_attitude = true;
+                }
+            }
+            if (report.contains("stabilization_off") && report["stabilization_off"].is_boolean()) {
+                if (eis_status < 0)
+                    eis_status = report["stabilization_off"].get<bool>() ? 0 : 1;
+            }
+            if (report.value("has_gyroscope", false))
+                has_attitude = true;
+            if (result.insta360) {
+                if (result.insta360->has_imu_record || !result.insta360->imu.samples.empty())
+                    has_attitude = true;
+                if (result.insta360->gps.usable_fix_present)
+                    has_gps = true;
+                if (!report.contains("creation_epoch_s") && result.insta360->maker &&
+                    result.insta360->maker->creation_time_raw && *result.insta360->maker->creation_time_raw > 0) {
+                    report["creation_epoch_s"] = static_cast<double>(*result.insta360->maker->creation_time_raw);
+                }
+            }
+            for (const auto& om : result.dji_osmo) {
+                if (om.has_camera_attitude)
+                    has_attitude = true;
+            }
+
+            std::string calib_kind = "unknown";
+            const size_t track_count =
+                (report.contains("video_tracks") && report["video_tracks"].is_array())
+                    ? report["video_tracks"].size()
+                    : 0;
+            const bool has_embedded_dual_cal =
+                result.tracking_calibration.has_value() ||
+                report.value("has_per_lens_calibration", false) ||
+                report.value("calibration_profiles", size_t(0)) > 0 ||
+                result.packed_fisheye.has_value();
+            if (track_count == 2 && has_embedded_dual_cal) {
+                calib_kind = "dual_fisheye";
+            } else if (result.tracking_calibration) {
+                const auto& cal = *result.tracking_calibration;
+                const bool is_auto = cal.source.find("Automatic pinhole") != std::string::npos;
+                if (is_auto)
+                    calib_kind = "auto_pinhole";
+                else if (cal.model == Calibration::Model::Fisheye)
+                    calib_kind = "embedded_fisheye";
+                else
+                    calib_kind = "embedded_pinhole";
+            } else if (report.value("calibration_profiles", size_t(0)) > 0) {
+                calib_kind = "embedded_fisheye";
+            }
+
+            report["eis_status"] = eis_status;
+            report["has_attitude"] = has_attitude;
+            report["has_gps"] = has_gps;
+            report["tracking_calibration_kind"] = calib_kind;
+        }
     } // namespace
 
     static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
@@ -229,6 +389,8 @@ namespace lfs::slam {
         result.source = video;
         auto& report = result.report;
         report = {{"requested_vendor", cameraVendorName(vendor)}, {"vendor", "unknown"}, {"product", ""}, {"video_tracks", json::array()}, {"auxiliary_video_tracks", json::array()}, {"calibration_profiles", 0}, {"tracking_calibration_ready", false}, {"rig_extrinsics_validated", false}, {"status", "No supported embedded calibration found. Choose a calibration JSON."}};
+        if (const auto creation_epoch = extractContainerCreationEpoch(raw))
+            report["creation_epoch_s"] = *creation_epoch;
         std::set<int> dji_tracks;
         bool has_gpmd_track = false;
         std::string spherical_projection;
@@ -375,6 +537,7 @@ namespace lfs::slam {
                 }
             }
             report["status"] = "Insta360 lens profiles and sensor metadata loaded. Inter-lens calibration still needs validation before shared-rig tracking.";
+            annotateClipHealthReport(result);
             appendRecordingLensReport(result);
             return result;
         }
@@ -469,6 +632,7 @@ namespace lfs::slam {
                     report["status"] = est.source;
                 }
             }
+            annotateClipHealthReport(result);
             appendRecordingLensReport(result);
             return result;
         }
@@ -618,6 +782,7 @@ namespace lfs::slam {
             }
         }
         report["scanned_packet_bytes"] = scanned_bytes;
+        annotateClipHealthReport(result);
         appendRecordingLensReport(result);
         return result;
     }
@@ -953,7 +1118,13 @@ namespace lfs::slam {
                                   {"stream_indices", std::move(clip_streams)},
                                   {"track_count", track_count},
                                   {"vendor", clip.report.value("vendor", std::string("unknown"))},
-                                  {"product", clip.report.value("product", std::string())}});
+                                  {"product", clip.report.value("product", std::string())},
+                                  {"creation_epoch_s", clip.report.value("creation_epoch_s", 0.0)},
+                                  {"eis_status", clip.report.value("eis_status", -1)},
+                                  {"has_attitude", clip.report.value("has_attitude", false)},
+                                  {"has_gps", clip.report.value("has_gps", false)},
+                                  {"tracking_calibration_kind",
+                                   clip.report.value("tracking_calibration_kind", std::string("unknown"))}});
             per_clip.push_back(std::move(clip));
         }
 
@@ -974,6 +1145,44 @@ namespace lfs::slam {
             return result;
         }
 
+        std::vector<TakeGroupClipInput> group_inputs;
+        group_inputs.reserve(clips_json.size());
+        for (size_t ci = 0; ci < clips_json.size(); ++ci) {
+            const auto& cj = clips_json[ci];
+            group_inputs.push_back({
+                cj.value("creation_epoch_s", 0.0),
+                cj.value("duration_seconds", 0.0),
+                cj.value("filename", std::string{}),
+            });
+        }
+        const auto take_grouping = computeSimultaneousTakeGroups(group_inputs);
+        json take_groups_json = json::array();
+        if (take_grouping.has_simultaneous_groups) {
+            for (size_t ci = 0; ci < clips_json.size(); ++ci) {
+                const int gidx =
+                    ci < take_grouping.clip_group_index.size() ? take_grouping.clip_group_index[ci] : -1;
+                clips_json[ci]["take_group_index"] = gidx;
+                if (gidx >= 0 && static_cast<size_t>(gidx) < take_grouping.groups.size())
+                    clips_json[ci]["take_start_label"] = take_grouping.groups[static_cast<size_t>(gidx)].start_label;
+                else
+                    clips_json[ci]["take_start_label"] = "";
+            }
+            for (const auto& grp : take_grouping.groups) {
+                take_groups_json.push_back({
+                    {"group_index", grp.group_index},
+                    {"start_epoch_s", grp.start_epoch_s},
+                    {"end_epoch_s", grp.end_epoch_s},
+                    {"start_label", grp.start_label},
+                    {"clip_indices", grp.clip_indices},
+                });
+            }
+        } else {
+            for (size_t ci = 0; ci < clips_json.size(); ++ci) {
+                clips_json[ci]["take_group_index"] = -1;
+                clips_json[ci]["take_start_label"] = "";
+            }
+        }
+
         std::vector<RecordingPreviewInfo> clip_previews;
         clip_previews.reserve(per_clip.size());
         for (const auto& clip : per_clip)
@@ -990,6 +1199,8 @@ namespace lfs::slam {
         report["video_count"] = valid_paths.size();
         report["video_paths"] = std::move(video_paths_json);
         report["clips"] = std::move(clips_json);
+        if (!take_groups_json.empty())
+            report["take_groups"] = std::move(take_groups_json);
         if (!skipped_clips_json.empty())
             report["skipped_clips"] = std::move(skipped_clips_json);
         report["duration_seconds"] = total_duration;

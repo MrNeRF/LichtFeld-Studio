@@ -2599,6 +2599,16 @@ if(TARGET lfs_slam)
     add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)
     set_tests_properties(slam_gravity_tests PROPERTIES LABELS "slam;fast;cpu" TIMEOUT 60)
 
+    add_executable(slam_sky_mask_tests test_slam_sky_mask.cpp)
+    target_include_directories(slam_sky_mask_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/slam/include
+        ${PROJECT_SOURCE_DIR}/src/slam)
+    target_link_libraries(slam_sky_mask_tests PRIVATE lfs_slam lfs_core GTest::gtest_main)
+    target_compile_features(slam_sky_mask_tests PRIVATE cxx_std_23)
+    add_test(NAME slam_sky_mask_tests COMMAND $<TARGET_FILE:slam_sky_mask_tests> --gtest_color=no)
+    set_tests_properties(slam_sky_mask_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;fast;cpu" TIMEOUT 60)
+
     add_executable(slam_native_engine_tests test_slam_native_engine.cpp)
     target_include_directories(slam_native_engine_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)
     target_link_libraries(slam_native_engine_tests PRIVATE lfs_slam lfs_video lfs_preprocessing GTest::gtest_main CUDA::cudart)

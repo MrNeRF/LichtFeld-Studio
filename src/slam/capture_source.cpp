@@ -378,6 +378,23 @@ namespace lfs::slam {
                 clip.height = tl.height;
                 clip.stream_indices = tl.stream_indices;
                 clip.preview = ci < meta.clip_previews.size() ? std::move(meta.clip_previews[ci]) : recordingPreviewInfo(meta);
+                const nlohmann::json* clip_meta_json = nullptr;
+                if (report.contains("clips") && report.at("clips").is_array() && ci < report.at("clips").size() &&
+                    report.at("clips")[ci].is_object()) {
+                    clip_meta_json = &report.at("clips")[ci];
+                } else if (active_video_paths.size() == 1 && report.is_object()) {
+                    clip_meta_json = &report;
+                }
+                if (clip_meta_json) {
+                    clip.creation_epoch_s = clip_meta_json->value("creation_epoch_s", 0.0);
+                    clip.take_group_index = clip_meta_json->value("take_group_index", -1);
+                    clip.take_start_label = clip_meta_json->value("take_start_label", std::string{});
+                    clip.eis_status = clip_meta_json->value("eis_status", -1);
+                    clip.has_attitude = clip_meta_json->value("has_attitude", false);
+                    clip.has_gps = clip_meta_json->value("has_gps", false);
+                    clip.tracking_calibration_kind =
+                        clip_meta_json->value("tracking_calibration_kind", std::string{});
+                }
 
                 std::error_code sz_ec;
                 const auto fsz = lfs::core::native_fs::file_size(active_video_paths[ci], sz_ec);

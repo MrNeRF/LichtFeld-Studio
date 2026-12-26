@@ -1546,3 +1546,37 @@ TEST(SlamScenePublisherTest, SetTransientToggleAfterPublishNotifiesDocumentChang
     EXPECT_EQ(document_changes, 2);
     EXPECT_TRUE(root->transient);
 }
+
+TEST(SlamScenePublisherTest, MergeTransitionRemovesObsoleteLiveCameraNode) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    const auto pts = lfs::core::Tensor::from_vector(
+        std::vector<float>{0.f, 0.f, 2.f, 1.f, 0.f, 2.f, 0.f, 1.f, 2.f, 1.f, 1.f, 2.f},
+        {4, 3}, lfs::core::Device::CPU);
+
+    // 1. Live followed parallel submap snapshot carries a live camera (UINT32_MAX).
+    auto live_snap = makeSnapshot(1, 1, pts, 4);
+    live_snap->running = true;
+    live_snap->parallel_submap_active = true;
+    lfs::slam::CameraSample live_cam;
+    live_cam.id = UINT32_MAX;
+    live_cam.lens_index = 0;
+    live_cam.center = glm::dvec3(0.25, 0.0, 0.0);
+    live_snap->cameras.push_back(live_cam);
+    ASSERT_NO_THROW(publisher.publishSnapshot(live_snap, scene, false));
+    ASSERT_NE(scene.getNode("Live camera lens 1"), nullptr);
+
+    // 2. Merged unified snapshot removes the live camera sample -> obsolete live camera node MUST be removed.
+    auto merged_snap = makeSnapshot(2, 2, pts, 4);
+    merged_snap->running = false;
+    merged_snap->parallel_submap_active = false;
+    merged_snap->map_warp_epoch = 2;
+    lfs::slam::CameraSample kf_cam;
+    kf_cam.id = 1;
+    kf_cam.is_slam_keyframe = true;
+    kf_cam.center = glm::dvec3(0.0, 0.0, 0.0);
+    merged_snap->cameras.push_back(kf_cam);
+    ASSERT_NO_THROW(publisher.publishSnapshot(merged_snap, scene, false));
+    EXPECT_EQ(scene.getNode("Live camera lens 1"), nullptr);
+}
