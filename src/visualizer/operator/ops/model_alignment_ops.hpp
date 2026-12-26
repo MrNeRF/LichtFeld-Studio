@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
+#include "core/scene.hpp"
 #include "point_pick_operator.hpp"
 #include "rendering/rendering_types.hpp"
 #include <array>
@@ -127,15 +128,23 @@ namespace lfs::vis::op {
             std::vector<Pair> pairs;
             std::optional<size_t> target_slot;
         } pair_edit_;
+        // Identity and content revision of both models, reference first.
+        using ModelContent = std::array<core::Scene::CollisionSourceIdentity, 2>;
+        [[nodiscard]] std::optional<ModelContent> modelContent(const core::Scene& scene) const;
         struct AutoFit {
             glm::mat4 transform;
             std::string summary;
+            ModelContent content; // The models this fit was found for.
         };
         struct AutoJob;
         std::optional<AutoFit> auto_fit_;
         std::shared_ptr<AutoJob> auto_job_;
-        std::jthread auto_thread_;
-        void finishAutoAlign(const std::shared_ptr<AutoJob>& job);
+        // Stopped searches that may still be winding down. The viewer thread never waits for them while a
+        // session is open; the destructor joins what is left.
+        std::vector<std::shared_ptr<AutoJob>> retired_jobs_;
+        void finishAutoAlign(const std::shared_ptr<AutoJob>& job, const core::Scene& scene);
+        // Drops a fit that was found for other model content than the scene holds now.
+        bool dropStaleAutoFit(OperatorContext& ctx);
         void showAutoFit(AutoFit fit);
         void stopAutoAlign();
         void dropAutoAlign();

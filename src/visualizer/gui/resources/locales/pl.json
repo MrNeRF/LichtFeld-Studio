@@ -3553,6 +3553,8 @@
     "auto_found": "Wyrównano automatycznie",
     "auto_fit": "Skala x{0:.4g} | Wspólna powierzchnia {1}% | Błąd RMS {2:.4g} jednostek sceny",
     "auto_failed": "Brak wiarygodnego dopasowania. Wskaż trzy pary, a potem ponownie użyj automatycznego wyrównania, aby je dopracować.",
+    "auto_training": "Najpierw wstrzymaj trening. Automatyczne wyrównanie wymaga modelu, który się nie zmienia.",
+    "auto_changed": "Model zmienił się od rozpoczęcia wyszukiwania. Ponownie użyj automatycznego wyrównania.",
     "auto_help": "Możesz też wybrać Wyrównaj automatycznie na pasku narzędzi.",
     "pair_progress_unmatched": "{0} pełnych par (minimum 3) · {1} punktów bez pary",
     "pair_choose": "Wybierz parę punktów",

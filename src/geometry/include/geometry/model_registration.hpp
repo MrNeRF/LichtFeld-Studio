@@ -25,16 +25,27 @@ namespace lfs::geometry {
         float opacity = 1.0f;
     };
 
+    // Moves splats by any affine map, including nonuniform scale, shear and reflection. False when the map
+    // is singular or not finite, or once a stop is requested; the splats are then in no defined state.
+    [[nodiscard]] bool transformSplats(std::vector<RegistrationSplat>& splats, const glm::mat4& transform,
+                                       const std::stop_token& stop = {});
+
     struct RegistrationCloud {
         std::vector<glm::vec3> points;
         std::vector<glm::vec3> colors; // Empty, or one entry per point.
+        // Optional. Flat opaque splats that sharpen the final pose to the size of the splats themselves.
+        std::vector<RegistrationSplat> details;
     };
 
+    inline constexpr std::size_t DEFAULT_SAMPLE_COUNT = 300'000;
+
     // Spreads samples over the disks of opaque Gaussians in proportion to their area, so that a wall
-    // made of a few large Gaussians weighs as much as the same wall made of many small ones.
+    // made of a few large Gaussians weighs as much as the same wall made of many small ones. Splats with
+    // values that are not finite are skipped. Returns an empty cloud once a stop is requested.
     [[nodiscard]] RegistrationCloud sampleRegistrationCloud(std::span<const RegistrationSplat> splats,
-                                                            std::size_t sample_count = 300'000,
-                                                            std::uint32_t seed = 1);
+                                                            std::size_t sample_count = DEFAULT_SAMPLE_COUNT,
+                                                            std::uint32_t seed = 1,
+                                                            std::stop_token stop = {});
 
     enum class RegistrationError : std::uint8_t {
         TooFewPoints,
@@ -58,7 +69,9 @@ namespace lfs::geometry {
         double rms = 0.0;        // Residual over the shared surface, in reference units.
         double similarity = 0.0; // Shared surface over the union of both models, 0..1.
         double runner_up = 0.0;  // Similarity of the best clearly different pose.
-        // Enough shared surface, and clearly more than any other pose. Do not apply the rest unseen.
+        // How firmly the shared surface holds the pose, 0 when it can slide, turn or grow freely.
+        double observability = 0.0;
+        // Enough shared surface that determines the pose, and clearly more than any other pose. Do not apply the rest unseen.
         bool reliable = false;
     };
 

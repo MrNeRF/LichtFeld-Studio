@@ -12,11 +12,14 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <numbers>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -51,6 +54,12 @@ namespace lfs::geometry {
         constexpr double MIN_SIMILARITY = 0.07;
         constexpr double MIN_OVERLAP = 0.20;
         constexpr double MIN_LEAD = 1.35;
+        // Smallest eigenvalue of the normalized point-to-plane system. Planes, tubes and corridors stay
+        // below 0.0005, captures of a real interior from 0.006 up even when they share little.
+        constexpr double MIN_OBSERVABILITY = 0.005;
+        // Largest last update of the final pose, in match radii. Photos of an open rubble field needed over 50
+        // steps, and were several percent off in scale while still moving by 0.06 per step.
+        constexpr double MAX_LAST_STEP = 0.01;
 
         struct Similarity {
             float scale = 1.0f;
@@ -60,28 +69,54 @@ namespace lfs::geometry {
             Vec3 operator()(const Vec3& p) const { return scale * (rotation * p) + translation; }
         };
 
+        // Unwinds a stopped search from any depth. Never leaves this file.
+        struct Stopped {};
+        void throwIfStopped(const std::stop_token& stop) {
+            if (stop.stop_requested())
+                throw Stopped{};
+        }
+
+        // Rethrows the first exception of any worker on the calling thread, and stops between grains.
         template <typename F>
-        void parallelFor(const std::size_t count, F&& body) {
+        void parallelFor(const std::size_t count, const std::stop_token& stop, F&& body) {
+            throwIfStopped(stop);
             const std::size_t workers = std::min<std::size_t>(
                 std::max(1u, std::thread::hardware_concurrency()), std::max<std::size_t>(1, count / 64));
-            if (workers <= 1) {
-                for (std::size_t i = 0; i < count; ++i)
-                    body(i);
-                return;
-            }
+            const std::size_t grain = std::max<std::size_t>(1, std::min<std::size_t>(256, count / (workers * 8)));
             std::atomic<std::size_t> next{0};
-            const std::size_t grain = std::max<std::size_t>(1, count / (workers * 8));
-            const auto run = [&] {
-                for (std::size_t begin = next.fetch_add(grain); begin < count; begin = next.fetch_add(grain)) {
-                    for (std::size_t i = begin; i < std::min(count, begin + grain); ++i)
-                        body(i);
+            std::atomic<bool> failed{false};
+            std::exception_ptr failure;
+            std::mutex failure_mutex;
+            const auto run = [&]() noexcept {
+                try {
+                    for (std::size_t begin = next.fetch_add(grain); begin < count; begin = next.fetch_add(grain)) {
+                        if (failed.load(std::memory_order_relaxed) || stop.stop_requested())
+                            return;
+                        for (std::size_t i = begin; i < std::min(count, begin + grain); ++i)
+                            body(i);
+                    }
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): kept, and rethrown on the calling thread below.
+                    const std::lock_guard lock(failure_mutex);
+                    if (!failure)
+                        failure = std::current_exception();
+                    failed.store(true, std::memory_order_relaxed);
                 }
             };
-            std::vector<std::jthread> threads;
-            threads.reserve(workers - 1);
-            for (std::size_t i = 1; i < workers; ++i)
-                threads.emplace_back(run);
-            run();
+            {
+                std::vector<std::jthread> threads;
+                threads.reserve(workers - 1);
+                try {
+                    for (std::size_t i = 1; i < workers; ++i)
+                        threads.emplace_back(run);
+                } catch (const std::system_error&) {
+                    // LFS-CENSUS-OK(empty-catch): out of threads, the ones that started share the work.
+                }
+                run();
+            }
+            if (failure)
+                std::rethrow_exception(failure);
+            throwIfStopped(stop);
         }
 
         class PointTree {
@@ -109,6 +144,15 @@ namespace lfs::geometry {
                 if (!tree_.findNeighbors(result, p.data()) || result.size() == 0)
                     return std::nullopt;
                 return index;
+            }
+
+            // Up to N closest points within the radius, nearest first. Returns how many there are.
+            template <std::size_t N>
+            std::size_t nearest(const Vec3& p, const float radius, std::array<std::uint32_t, N>& indices, std::array<float, N>& squared) const {
+                nanoflann::RKNNResultSet<float, std::uint32_t> result(N, radius * radius);
+                result.init(indices.data(), squared.data());
+                tree_.findNeighbors(result, p.data());
+                return result.size();
             }
 
         private:
@@ -144,7 +188,7 @@ namespace lfs::geometry {
             return cell(p.x()) | cell(p.y()) << 21 | cell(p.z()) << 42;
         }
 
-        Samples voxelAverage(const Samples& in, const float voxel) {
+        Samples voxelAverage(const Samples& in, const float voxel, const std::stop_token& stop) {
             struct Cell {
                 Vec3 point = Vec3::Zero();
                 Vec3 color = Vec3::Zero();
@@ -154,6 +198,8 @@ namespace lfs::geometry {
             index.reserve(in.points.size() / 4);
             std::vector<Cell> cells;
             for (std::size_t i = 0; i < in.points.size(); ++i) {
+                if (i % 16'384 == 0)
+                    throwIfStopped(stop);
                 const auto [it, added] = index.try_emplace(voxelKey(in.points[i], 1.0f / voxel), static_cast<std::uint32_t>(cells.size()));
                 if (added)
                     cells.emplace_back();
@@ -173,11 +219,11 @@ namespace lfs::geometry {
         }
 
         // Normals from local PCA. Patches without a surface around them are dropped: they are floaters.
-        Surface buildSurface(const Samples& samples, const float voxel) {
-            const Samples cells = voxelAverage(samples, voxel);
+        Surface buildSurface(const Samples& samples, const float voxel, const std::stop_token& stop) {
+            const Samples cells = voxelAverage(samples, voxel, stop);
             const PointTree tree(cells.points);
             std::vector<Vec3> normals(cells.points.size(), Vec3::Zero());
-            parallelFor(cells.points.size(), [&](const std::size_t i) {
+            parallelFor(cells.points.size(), stop, [&](const std::size_t i) {
                 thread_local std::vector<nanoflann::ResultItem<std::uint32_t, float>> near;
                 tree.within(cells.points[i], NORMAL_RADIUS * voxel, near);
                 if (near.size() < 7)
@@ -212,10 +258,11 @@ namespace lfs::geometry {
         }
 
         // Voxel size that leaves about this many occupied cells.
-        float voxelForCount(const Samples& samples, const float extent, const std::size_t count) {
+        float voxelForCount(const Samples& samples, const float extent, const std::size_t count, const std::stop_token& stop) {
             float low = extent * 1e-4f;
             float high = extent;
             for (int i = 0; i < 14; ++i) {
+                throwIfStopped(stop);
                 const float mid = std::sqrt(low * high);
                 std::vector<std::uint64_t> keys(samples.points.size());
                 std::ranges::transform(samples.points, keys.begin(), [&](const Vec3& p) { return voxelKey(p, 1.0f / mid); });
@@ -244,7 +291,7 @@ namespace lfs::geometry {
             std::vector<Descriptor> descriptors;
         };
 
-        Features describe(const Surface& surface) {
+        Features describe(const Surface& surface, const std::stop_token& stop) {
             const std::size_t count = surface.points.size();
             const float radius = FEATURE_RADIUS * surface.voxel;
             const PointTree tree(surface.points);
@@ -254,7 +301,7 @@ namespace lfs::geometry {
 
             // Splats carry no inside or outside. Point each normal away from the bulk of its
             // neighborhood, a choice that rotation, scale and density leave alone.
-            parallelFor(count, [&](const std::size_t i) {
+            parallelFor(count, stop, [&](const std::size_t i) {
                 tree.within(surface.points[i], radius, near[i]);
                 Vec3 mean = Vec3::Zero();
                 for (const auto& n : near[i])
@@ -263,7 +310,7 @@ namespace lfs::geometry {
                 if ((mean - surface.points[i]).dot(normals[i]) > 0.0f)
                     normals[i] = -normals[i];
             });
-            parallelFor(count, [&](const std::size_t i) {
+            parallelFor(count, stop, [&](const std::size_t i) {
                 Descriptor h = Descriptor::Zero();
                 const Vec3& u = normals[i];
                 float total = 0.0f;
@@ -297,7 +344,7 @@ namespace lfs::geometry {
             });
 
             std::vector<Descriptor> full(count);
-            parallelFor(count, [&](const std::size_t i) {
+            parallelFor(count, stop, [&](const std::size_t i) {
                 Descriptor sum = Descriptor::Zero();
                 float weights = 0.0f;
                 for (const auto& n : near[i]) {
@@ -342,18 +389,18 @@ namespace lfs::geometry {
         };
 
         // Mutual nearest descriptors, most distinctive first.
-        std::vector<Match> matchFeatures(const Features& moving, const Features& reference) {
+        std::vector<Match> matchFeatures(const Features& moving, const Features& reference, const std::stop_token& stop) {
             struct Best {
                 std::uint32_t index = 0;
                 float first = -2.0f;
                 float second = -2.0f;
             };
-            const auto search = [](const std::vector<Descriptor>& from, const std::vector<Descriptor>& to) {
+            const auto search = [&stop](const std::vector<Descriptor>& from, const std::vector<Descriptor>& to) {
                 Eigen::Matrix<float, Eigen::Dynamic, 3 * BINS, Eigen::RowMajor> table(static_cast<Eigen::Index>(to.size()), 3 * BINS);
                 for (std::size_t i = 0; i < to.size(); ++i)
                     table.row(static_cast<Eigen::Index>(i)) = to[i].transpose();
                 std::vector<Best> best(from.size());
-                parallelFor(from.size(), [&](const std::size_t i) {
+                parallelFor(from.size(), stop, [&](const std::size_t i) {
                     const Eigen::VectorXf scores = table * from[i];
                     for (Eigen::Index j = 0; j < scores.size(); ++j) {
                         if (scores[j] > best[i].first) {
@@ -413,7 +460,7 @@ namespace lfs::geometry {
         bool sameAnswer(const Similarity& a, const Similarity& b) { return posesWithin(a, b, 15.0f, 0.15f, 0.1f); }
 
         std::vector<Hypothesis> cliqueHypotheses(const Surface& moving, const Surface& reference,
-                                                 const std::vector<Match>& matches) {
+                                                 const std::vector<Match>& matches, const std::stop_token& stop) {
             const std::size_t n = matches.size();
             if (n < 4)
                 return {};
@@ -422,7 +469,7 @@ namespace lfs::geometry {
             const std::size_t words = (n + 63) / 64;
             std::vector<std::uint64_t> graph(n * words, 0);
             std::vector<float> log_scale(n * n, 0.0f);
-            parallelFor(n, [&](const std::size_t i) {
+            parallelFor(n, stop, [&](const std::size_t i) {
                 const auto& a = matches[i];
                 for (std::size_t j = 0; j < n; ++j) {
                     const auto& b = matches[j];
@@ -461,7 +508,7 @@ namespace lfs::geometry {
                 std::uint32_t a, b, support;
             };
             std::vector<std::array<Edge, 3>> strongest(n);
-            parallelFor(n, [&](const std::size_t i) {
+            parallelFor(n, stop, [&](const std::size_t i) {
                 strongest[i].fill({0, 0, 0});
                 for (std::size_t j = i + 1; j < n; ++j) {
                     if (!connected(i, j))
@@ -487,7 +534,7 @@ namespace lfs::geometry {
 
             const float tolerance = 2.5f * reference.voxel;
             std::vector<std::array<Hypothesis, CLIQUES_PER_PIVOT>> found(pivots.size());
-            parallelFor(pivots.size(), [&](const std::size_t p) {
+            parallelFor(pivots.size(), stop, [&](const std::size_t p) {
                 const auto [a, b, support] = pivots[p];
                 const float edge_scale = log_scale[a * n + b];
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> thirds;
@@ -610,19 +657,25 @@ namespace lfs::geometry {
                     .overlap = shared / std::min(moving_area, reference_area)};
         }
 
+        struct Refinement {
+            Similarity pose;
+            bool valid = false;     // False when too little matched to say anything about the pose.
+            double last_step = 0.0; // Largest component of the last update, relative to the match radius.
+        };
+
         // Symmetric point-to-plane ICP over rotation, translation and scale. Matches run both ways, so the
         // scale is not biased towards whichever model is denser.
-        Similarity refine(Similarity pose, const Surface& moving, const Surface& reference, const PointTree& moving_tree,
+        Refinement refine(Similarity pose, const Surface& moving, const Surface& reference, const PointTree& moving_tree,
                           const PointTree& reference_tree, const float radius_from, const float radius_to,
-                          const int iterations, const std::size_t stride = 1, double* rms = nullptr) {
+                          const int iterations, const std::stop_token& stop, const std::size_t stride = 1) {
             using Vec7 = Eigen::Matrix<double, 7, 1>;
             using Mat7 = Eigen::Matrix<double, 7, 7>;
             struct Sum {
                 Mat7 a = Mat7::Zero();
                 Vec7 b = Vec7::Zero();
-                double error = 0.0;
                 double weight = 0.0;
             };
+            double last_step = 0.0;
             constexpr std::size_t CHUNKS = 32;
             for (int iteration = 0; iteration < iterations; ++iteration) {
                 // The radius tightens over the first half, the rest settles at the final radius.
@@ -649,16 +702,14 @@ namespace lfs::geometry {
                         const double residual = delta.cast<double>().dot(direction);
                         sum.a.noalias() += weight * jacobian * jacobian.transpose();
                         sum.b.noalias() -= weight * residual * jacobian;
-                        return residual;
                     };
-                    const double residual = row(normal.cast<double>(), robust);
+                    row(normal.cast<double>(), robust);
                     // A faint pull between points holds directions that flat scenes leave free.
                     for (int axis = 0; axis < 3; ++axis)
                         row(Eigen::Vector3d::Unit(axis), 0.02 * robust);
-                    sum.error += robust * residual * residual;
                     sum.weight += robust;
                 };
-                parallelFor(CHUNKS, [&](const std::size_t chunk) {
+                parallelFor(CHUNKS, stop, [&](const std::size_t chunk) {
                     for (std::size_t i = chunk * stride; i < moving.points.size(); i += CHUNKS * stride) {
                         if (const auto j = reference_tree.nearest(pose(moving.points[i]), radius))
                             add(sums[chunk], static_cast<std::uint32_t>(i), *j);
@@ -673,17 +724,14 @@ namespace lfs::geometry {
                 for (const auto& sum : sums) {
                     total.a += sum.a;
                     total.b += sum.b;
-                    total.error += sum.error;
                     total.weight += sum.weight;
                 }
-                if (total.weight < 10.0)
-                    break;
-                if (rms)
-                    *rms = std::sqrt(total.error / total.weight);
+                if (!(total.weight >= 10.0))
+                    return {pose, false, 0.0};
                 total.a.diagonal() *= 1.0 + 1e-6;
                 const Vec7 step = total.a.ldlt().solve(total.b);
                 if (!step.allFinite())
-                    break;
+                    return {pose, false, 0.0};
                 const Eigen::Vector3d turn = step.head<3>();
                 const double angle = std::min(turn.norm(), 0.2);
                 Mat3 rotation = Mat3::Identity();
@@ -693,10 +741,290 @@ namespace lfs::geometry {
                 pose.translation = growth * (rotation * (pose.translation - pivot)) + pivot + step.segment<3>(3).cast<float>();
                 pose.rotation = Eigen::Quaternionf(rotation * pose.rotation).normalized().toRotationMatrix();
                 pose.scale *= growth;
-                if (t >= 1.0f && step.cwiseAbs().maxCoeff() < 1e-3 * radius)
+                last_step = step.cwiseAbs().maxCoeff() / radius;
+                if ((t >= 1.0f || radius_from == radius_to) && last_step < 1e-3)
                     break;
             }
-            return pose;
+            return {pose, true, last_step};
+        }
+
+        struct Evidence {
+            double rms = 0.0;
+            // How firmly the surfaces hold the least certain direction of the pose, 0 when nothing does.
+            double observability = 0.0;
+        };
+
+        // Residual of a final pose, and whether the shared surface determines it at all. Two planes agree
+        // perfectly wherever they slide, so agreement alone cannot tell. The point-to-plane system without
+        // the pull between points has a small eigenvalue for each direction that leaves the residual alone.
+        std::optional<Evidence> assess(const Similarity& pose, const Surface& moving, const Surface& reference,
+                                       const PointTree& moving_tree, const PointTree& reference_tree, const float radius,
+                                       const std::stop_token& stop) {
+            struct Contact {
+                Eigen::Vector3d point, normal;
+                double weight, residual;
+            };
+            constexpr std::size_t CHUNKS = 32;
+            std::array<std::vector<Contact>, CHUNKS> contacts;
+            const float welsch = radius / 3.0f;
+            const Mat3 inverse_rotation = pose.rotation.transpose();
+            const auto add = [&](std::vector<Contact>& out, const std::uint32_t m, const std::uint32_t r) {
+                const Vec3 p = pose(moving.points[m]);
+                const Vec3 normal = pose.rotation * moving.normals[m];
+                const float cosine = normal.dot(reference.normals[r]);
+                if (std::abs(cosine) < 0.7f)
+                    return;
+                const Vec3 mean = ((cosine < 0.0f ? Vec3(-normal) : normal) + reference.normals[r]).normalized();
+                const Vec3 delta = p - reference.points[r];
+                out.push_back({p.cast<double>(), mean.cast<double>(),
+                               std::exp(-0.5 * static_cast<double>(delta.squaredNorm() / (welsch * welsch))),
+                               static_cast<double>(delta.dot(mean))});
+            };
+            parallelFor(CHUNKS, stop, [&](const std::size_t chunk) {
+                for (std::size_t i = chunk; i < moving.points.size(); i += CHUNKS) {
+                    if (const auto j = reference_tree.nearest(pose(moving.points[i]), radius))
+                        add(contacts[chunk], static_cast<std::uint32_t>(i), *j);
+                }
+                for (std::size_t i = chunk; i < reference.points.size(); i += CHUNKS) {
+                    const Vec3 local = inverse_rotation * (reference.points[i] - pose.translation) / pose.scale;
+                    if (const auto j = moving_tree.nearest(local, radius / pose.scale))
+                        add(contacts[chunk], *j, static_cast<std::uint32_t>(i));
+                }
+            });
+            double weight = 0.0, error = 0.0;
+            Eigen::Vector3d center = Eigen::Vector3d::Zero();
+            for (const auto& list : contacts) {
+                for (const auto& c : list) {
+                    weight += c.weight;
+                    error += c.weight * c.residual * c.residual;
+                    center += c.weight * c.point;
+                }
+            }
+            if (!(weight >= 10.0))
+                return std::nullopt;
+            center /= weight;
+            double spread = 0.0;
+            for (const auto& list : contacts) {
+                for (const auto& c : list)
+                    spread += c.weight * (c.point - center).squaredNorm();
+            }
+            spread = std::sqrt(spread / weight);
+            if (!(spread > 0.0))
+                return std::nullopt;
+            // Arms in units of the contact spread make turns, moves and growth comparable.
+            Eigen::Matrix<double, 7, 7> system = Eigen::Matrix<double, 7, 7>::Zero();
+            for (const auto& list : contacts) {
+                for (const auto& c : list) {
+                    const Eigen::Vector3d arm = (c.point - center) / spread;
+                    Eigen::Matrix<double, 7, 1> row;
+                    row << arm.cross(c.normal), c.normal, arm.dot(c.normal);
+                    system.noalias() += c.weight / weight * row * row.transpose();
+                }
+            }
+            const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> solver(system, Eigen::EigenvaluesOnly);
+            const double smallest = solver.eigenvalues()[0];
+            if (solver.info() != Eigen::Success || !std::isfinite(smallest) || !std::isfinite(error))
+                return std::nullopt;
+            return Evidence{.rms = std::sqrt(error / weight), .observability = std::max(0.0, smallest)};
+        }
+
+        // ---------------------------------------------------------------- sharpening
+
+        constexpr std::size_t MAX_DETAILS = 120'000;
+        constexpr std::size_t MIN_DETAILS = 2'000;
+
+        struct Details {
+            std::vector<Vec3> points, normals, colors;
+            std::vector<float> sizes; // Geometric mean of the two long axes.
+        };
+
+        // Every stride-th splat, with the color of the patch it stands for.
+        Details thinned(const Details& in, const std::size_t stride, const std::stop_token& stop) {
+            const PointTree tree(in.points);
+            const std::size_t count = in.points.size() / stride;
+            Details out{.points = std::vector<Vec3>(count), .normals = std::vector<Vec3>(count), .colors = std::vector<Vec3>(count), .sizes = std::vector<float>(count)};
+            const float growth = std::sqrt(static_cast<float>(stride));
+            parallelFor(count, stop, [&](const std::size_t i) {
+                const std::size_t from = i * stride;
+                std::array<std::uint32_t, 16> near{};
+                std::array<float, 16> squared{};
+                const auto found = std::min(stride, tree.nearest(in.points[from], std::numeric_limits<float>::max(), near, squared));
+                Vec3 color = Vec3::Zero();
+                for (std::size_t k = 0; k < found; ++k)
+                    color += in.colors[near[k]];
+                out.points[i] = in.points[from];
+                out.normals[i] = in.normals[from];
+                out.colors[i] = color / static_cast<float>(found);
+                out.sizes[i] = growth * in.sizes[from];
+            });
+            return out;
+        }
+
+        // Aligns splat to splat. Even voxels blur what lies close to the cameras, where splats are far smaller
+        // than the scene. Here each contact is searched and weighted in units of its own two splats, so the
+        // fine ones decide. Colors choose among the neighbors and keep contacts from sliding along a surface.
+        // Gain and offset per channel are fitted on the way, because captures differ in exposure.
+        Refinement sharpen(Similarity pose, const Details& moving, const Details& reference, const int iterations, const std::stop_token& stop) {
+            using Vec7 = Eigen::Matrix<double, 7, 1>;
+            using Mat7 = Eigen::Matrix<double, 7, 7>;
+            constexpr std::size_t CHUNKS = 256; // Runs of splats that lie together, see normalizeDetails().
+            constexpr std::size_t NEIGHBORS = 8;
+            constexpr float REACH_FROM = 6.0f, REACH_TO = 2.0f; // In splat sizes.
+            struct Sum {
+                Mat7 a = Mat7::Zero();
+                Vec7 b = Vec7::Zero();
+                double contacts = 0.0, weight = 0.0;
+                Eigen::Vector3d mean_m = Eigen::Vector3d::Zero(), mean_r = Eigen::Vector3d::Zero();
+                Eigen::Vector3d square_m = Eigen::Vector3d::Zero(), square_r = Eigen::Vector3d::Zero();
+                void operator+=(const Sum& o) {
+                    a += o.a;
+                    b += o.b;
+                    contacts += o.contacts;
+                    weight += o.weight;
+                    mean_m += o.mean_m;
+                    mean_r += o.mean_r;
+                    square_m += o.square_m;
+                    square_r += o.square_r;
+                }
+            };
+            const auto quantile = [](std::vector<float> values, const double fraction) {
+                const auto nth = values.begin() + static_cast<std::ptrdiff_t>(fraction * static_cast<double>(values.size() - 1));
+                std::ranges::nth_element(values, nth);
+                return *nth;
+            };
+            const PointTree moving_tree(moving.points), reference_tree(reference.points);
+            const float floor_m = quantile(moving.sizes, 0.05), floor_r = quantile(reference.sizes, 0.05);
+            // Contacts with the few larger splats count for little and would widen every search.
+            const float large_m = quantile(moving.sizes, 0.9), large_r = quantile(reference.sizes, 0.9);
+            const float typical = quantile(reference.sizes, 0.5);
+            Vec3 gain = Vec3::Ones(), offset = Vec3::Zero();
+            float color_spread = 0.0f; // Unknown until the first pass, which matches by distance alone.
+            double last_step = std::numeric_limits<double>::max();
+            for (int iteration = 0; iteration < iterations; ++iteration) {
+                const float t = std::min(1.0f, 2.0f * static_cast<float>(iteration) / static_cast<float>(iterations));
+                const float reach = REACH_FROM * std::pow(REACH_TO / REACH_FROM, t);
+                const Mat3 inverse_rotation = pose.rotation.transpose();
+                const Vec3 pivot = pose(moving.points.front());
+                const float smallest = pose.scale * floor_m + floor_r;
+                const auto color_distance = [&](const std::uint32_t m, const std::uint32_t r) {
+                    if (color_spread <= 0.0f)
+                        return 0.0f;
+                    return (gain.cwiseProduct(moving.colors[m]) + offset - reference.colors[r]).squaredNorm() / (color_spread * color_spread);
+                };
+                const auto size = [&](const std::uint32_t m, const std::uint32_t r) {
+                    return std::max(pose.scale * moving.sizes[m] + reference.sizes[r], smallest);
+                };
+                const auto add = [&](Sum& sum, const std::uint32_t m, const std::uint32_t r) {
+                    const Vec3 p = pose(moving.points[m]);
+                    const Vec3 delta = p - reference.points[r];
+                    const float unit = size(m, r);
+                    const float distance = delta.squaredNorm() / (unit * unit * reach * reach);
+                    Vec3 normal = pose.rotation * moving.normals[m];
+                    const float cosine = normal.dot(reference.normals[r]);
+                    if (distance > 1.0f || std::abs(cosine) < 0.7f)
+                        return;
+                    normal = ((cosine < 0.0f ? Vec3(-normal) : normal) + reference.normals[r]).normalized();
+                    const double close = std::exp(-4.5 * distance);
+                    sum.contacts += 1.0;
+                    const Eigen::Vector3d cm = moving.colors[m].cast<double>(), cr = reference.colors[r].cast<double>();
+                    sum.weight += close;
+                    sum.mean_m += close * cm;
+                    sum.mean_r += close * cr;
+                    sum.square_m += close * cm.cwiseAbs2();
+                    sum.square_r += close * cr.cwiseAbs2();
+                    // Relative to the smallest splats, which keeps the numbers near one.
+                    const double weight = close * std::exp(-0.5 * color_distance(m, r)) * std::pow(smallest / unit, 2.0);
+                    const Eigen::Vector3d arm = (p - pivot).cast<double>();
+                    const auto row = [&](const Eigen::Vector3d& direction, const double w) {
+                        Vec7 jacobian;
+                        jacobian << arm.cross(direction), direction, arm.dot(direction);
+                        sum.a.noalias() += w * jacobian * jacobian.transpose();
+                        sum.b.noalias() -= w * delta.cast<double>().dot(direction) * jacobian;
+                    };
+                    row(normal.cast<double>(), weight);
+                    for (int axis = 0; axis < 3; ++axis)
+                        row(Eigen::Vector3d::Unit(axis), 0.1 * weight);
+                };
+                std::array<Sum, CHUNKS> sums;
+                parallelFor(CHUNKS, stop, [&](const std::size_t chunk) {
+                    std::array<std::uint32_t, NEIGHBORS> near{};
+                    std::array<float, NEIGHBORS> squared{};
+                    const auto pick = [&](const std::size_t found, const float to_reference, const auto& pair) {
+                        std::optional<std::uint32_t> best;
+                        float lowest = std::numeric_limits<float>::max();
+                        for (std::size_t k = 0; k < found; ++k) {
+                            const auto [m, r] = pair(near[k]);
+                            const float unit = size(m, r) * reach;
+                            const float cost = squared[k] * to_reference * to_reference / (unit * unit) + color_distance(m, r);
+                            if (cost < lowest) {
+                                lowest = cost;
+                                best = near[k];
+                            }
+                        }
+                        return best;
+                    };
+                    // Every other splat asks, over all splats of the other side.
+                    for (std::size_t i = moving.points.size() * chunk / CHUNKS; i < moving.points.size() * (chunk + 1) / CHUNKS; i += 2) {
+                        const auto m = static_cast<std::uint32_t>(i);
+                        const float radius = reach * std::max(pose.scale * moving.sizes[i] + large_r, smallest);
+                        const auto found = reference_tree.nearest(pose(moving.points[i]), radius, near, squared);
+                        if (const auto r = pick(found, 1.0f, [m](const std::uint32_t other) { return std::pair(m, other); }))
+                            add(sums[chunk], m, *r);
+                    }
+                    for (std::size_t i = reference.points.size() * chunk / CHUNKS; i < reference.points.size() * (chunk + 1) / CHUNKS; i += 2) {
+                        const auto r = static_cast<std::uint32_t>(i);
+                        const Vec3 local = inverse_rotation * (reference.points[i] - pose.translation) / pose.scale;
+                        const float radius = reach * std::max(pose.scale * large_m + reference.sizes[i], smallest);
+                        const auto found = moving_tree.nearest(local, radius / pose.scale, near, squared);
+                        if (const auto m = pick(found, pose.scale, [r](const std::uint32_t other) { return std::pair(other, r); }))
+                            add(sums[chunk], *m, r);
+                    }
+                });
+                Sum total;
+                for (const auto& sum : sums)
+                    total += sum;
+                if (!(total.contacts >= 300.0) || !(total.weight > 0.0))
+                    return {pose, false, 0.0};
+                const Eigen::Array3d mean_m = total.mean_m / total.weight, mean_r = total.mean_r / total.weight;
+                const Eigen::Array3d spread_m = (total.square_m.array() / total.weight - mean_m.square()).max(0.0).sqrt();
+                const Eigen::Array3d spread_r = (total.square_r.array() / total.weight - mean_r.square()).max(0.0).sqrt();
+                const Eigen::Array3d ratio = (spread_m > 0.01).select(spread_r / spread_m.max(1e-6), 1.0).max(0.2).min(5.0);
+                const bool first = color_spread <= 0.0f;
+                gain = ratio.cast<float>().matrix();
+                offset = (mean_r - ratio * mean_m).cast<float>().matrix();
+                color_spread = std::max(0.02f, 0.5f * static_cast<float>(spread_r.matrix().norm()));
+                if (first)
+                    continue; // Learned the exposure. The pose moves once colors take part.
+
+                total.a.diagonal() *= 1.0 + 1e-9;
+                const Vec7 step = total.a.ldlt().solve(total.b);
+                if (!step.allFinite())
+                    return {pose, false, 0.0};
+                const Eigen::Vector3d turn = step.head<3>();
+                const double angle = std::min(turn.norm(), 0.05);
+                Mat3 rotation = Mat3::Identity();
+                if (angle > 1e-12)
+                    rotation = Eigen::AngleAxisd(angle, turn.normalized()).toRotationMatrix().cast<float>();
+                const float growth = static_cast<float>(std::exp(std::clamp(step[6], -0.02, 0.02)));
+                pose.translation = growth * (rotation * (pose.translation - pivot)) + pivot + step.segment<3>(3).cast<float>();
+                pose.rotation = Eigen::Quaternionf(rotation * pose.rotation).normalized().toRotationMatrix();
+                pose.scale *= growth;
+                last_step = step.cwiseAbs().maxCoeff() / typical;
+                if (t >= 1.0f && last_step < 5e-3)
+                    break;
+            }
+            return {pose, true, last_step};
+        }
+
+        // From coarse to fine. What the surfaces leave can be tens of the smallest splats, and matching those at
+        // once would lock on to the wrong neighbors.
+        Refinement sharpen(Similarity pose, const Details& moving, const Details& reference, const std::stop_token& stop) {
+            for (const std::size_t stride : {16, 4}) {
+                const auto coarse = sharpen(pose, thinned(moving, stride, stop), thinned(reference, stride, stop), 40, stop);
+                if (coarse.valid)
+                    pose = coarse.pose;
+            }
+            return sharpen(pose, moving, reference, 60, stop);
         }
 
         // ---------------------------------------------------------------- input
@@ -755,6 +1083,49 @@ namespace lfs::geometry {
             return out.samples.points.size() < MIN_POINTS ? std::nullopt : std::optional(std::move(out));
         }
 
+        // Interleaved bits of a point in the unit ball.
+        std::uint64_t mortonCode(const Vec3& p) {
+            std::uint64_t code = 0;
+            for (int axis = 0; axis < 3; ++axis) {
+                const auto cell = static_cast<std::uint32_t>(std::clamp((p[axis] + 1.0f) * 1023.0f, 0.0f, 2047.0f));
+                for (int bit = 0; bit < 11; ++bit)
+                    code |= static_cast<std::uint64_t>(cell >> bit & 1u) << (3 * bit + axis);
+            }
+            return code;
+        }
+
+        // The splats of a cloud in its normalized frame. Empty when there are too few to sharpen with.
+        std::optional<Details> normalizeDetails(const RegistrationCloud& cloud, const Normalized& frame) {
+            Details out;
+            // Neighbors in space next to each other in memory make the searches several times faster.
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> order;
+            order.reserve(cloud.details.size());
+            for (std::size_t i = 0; i < cloud.details.size(); ++i) {
+                const auto& at = cloud.details[i].position;
+                const Eigen::Vector3d p = (Eigen::Vector3d(at.x, at.y, at.z) - frame.center) / frame.extent;
+                if (p.allFinite() && p.norm() <= 1.0)
+                    order.emplace_back(mortonCode(p.cast<float>()), static_cast<std::uint32_t>(i));
+            }
+            std::ranges::sort(order);
+            for (const auto& [code, index] : order) {
+                const auto& splat = cloud.details[index];
+                const Eigen::Vector3d p = (Eigen::Vector3d(splat.position.x, splat.position.y, splat.position.z) - frame.center) / frame.extent;
+                std::array<float, 3> scale{splat.scale.x, splat.scale.y, splat.scale.z};
+                const auto axis = static_cast<int>(std::ranges::min_element(scale) - scale.begin());
+                glm::vec3 local(0.0f);
+                local[axis] = 1.0f;
+                const glm::vec3 normal = glm::normalize(splat.rotation) * local;
+                const float size = std::sqrt(scale[static_cast<std::size_t>((axis + 1) % 3)] * scale[static_cast<std::size_t>((axis + 2) % 3)]);
+                if (!(size > 0.0f) || !std::isfinite(size) || !std::isfinite(normal.x + normal.y + normal.z))
+                    continue;
+                out.points.push_back(p.cast<float>());
+                out.normals.emplace_back(normal.x, normal.y, normal.z);
+                out.colors.emplace_back(splat.color.x, splat.color.y, splat.color.z);
+                out.sizes.push_back(static_cast<float>(size / frame.extent));
+            }
+            return out.points.size() < MIN_DETAILS ? std::nullopt : std::optional(std::move(out));
+        }
+
         std::optional<Similarity> toNormalized(const glm::dmat4& transform, const Normalized& moving, const Normalized& reference) {
             Eigen::Matrix3d linear;
             for (int c = 0; c < 3; ++c) {
@@ -788,13 +1159,18 @@ namespace lfs::geometry {
     } // namespace
 
     RegistrationCloud sampleRegistrationCloud(const std::span<const RegistrationSplat> splats,
-                                              const std::size_t sample_count, const std::uint32_t seed) {
+                                              const std::size_t sample_count, const std::uint32_t seed, const std::stop_token stop) {
         std::vector<std::size_t> valid;
         std::vector<float> largest;
         for (std::size_t i = 0; i < splats.size(); ++i) {
+            if (i % 65'536 == 0 && stop.stop_requested())
+                return {};
             const auto& s = splats[i];
-            if (s.opacity < 0.1f || !std::isfinite(s.position.x + s.position.y + s.position.z) ||
-                !std::isfinite(s.scale.x + s.scale.y + s.scale.z))
+            // Written so that NaN fails every test. One bad value would poison the area table.
+            const float turn = glm::dot(s.rotation, s.rotation);
+            if (!(s.opacity >= 0.1f && s.opacity <= 1.0f) || !std::isfinite(s.position.x + s.position.y + s.position.z) ||
+                !(std::min({s.scale.x, s.scale.y, s.scale.z}) >= 0.0f) || !std::isfinite(s.scale.x + s.scale.y + s.scale.z) ||
+                !(turn > 1e-12f) || !std::isfinite(turn) || !std::isfinite(s.color.x + s.color.y + s.color.z))
                 continue;
             valid.push_back(i);
             largest.push_back(std::max({s.scale.x, s.scale.y, s.scale.z}));
@@ -840,184 +1216,295 @@ namespace lfs::geometry {
             const double target = (static_cast<double>(i) + jitter(random)) / static_cast<double>(sample_count) * area;
             while (index + 1 < cumulative.size() && cumulative[index] < target)
                 ++index;
+            if (i % 16'384 == 0 && stop.stop_requested())
+                return {};
             const auto& s = splats[kept[index]];
             const glm::vec3 local(gaussian(random), gaussian(random), gaussian(random));
-            out.points.push_back(s.position + s.rotation * (glm::clamp(local, -1.5f, 1.5f) * s.scale));
+            out.points.push_back(s.position + glm::normalize(s.rotation) * (glm::clamp(local, -1.5f, 1.5f) * s.scale));
             out.colors.push_back(s.color);
         }
+        std::erase_if(kept, [&](const std::size_t i) {
+            const auto& s = splats[i];
+            const float smallest = std::min({s.scale.x, s.scale.y, s.scale.z});
+            const float middle = s.scale.x + s.scale.y + s.scale.z - std::max({s.scale.x, s.scale.y, s.scale.z}) - smallest;
+            return s.opacity < 0.5f || smallest > 0.35f * middle;
+        });
+        std::ranges::shuffle(kept, random);
+        kept.resize(std::min(kept.size(), MAX_DETAILS));
+        out.details.reserve(kept.size());
+        for (const auto i : kept)
+            out.details.push_back(splats[i]);
         return out;
     }
 
-    std::expected<RegistrationResult, RegistrationError> registerModels(
-        const RegistrationCloud& moving_cloud, const RegistrationCloud& reference_cloud, const RegistrationOptions& options) {
-        const auto report = [&](const float fraction) {
-            if (options.progress)
-                options.progress(fraction);
-            return !options.stop.stop_requested();
-        };
-        if (!report(0.0f))
-            return std::unexpected(RegistrationError::Cancelled);
-        const auto moving = normalize(moving_cloud);
-        const auto reference = normalize(reference_cloud);
-        if (!moving || !reference)
-            return std::unexpected(RegistrationError::TooFewPoints);
+    bool transformSplats(std::vector<RegistrationSplat>& splats, const glm::mat4& transform, const std::stop_token& stop) {
+        const glm::mat3 linear(transform);
+        const glm::vec3 offset(transform[3]);
+        const float determinant = glm::determinant(linear);
+        const float size = std::max({glm::length(linear[0]), glm::length(linear[1]), glm::length(linear[2])});
+        if (!std::isfinite(determinant) || !std::isfinite(size) || !std::isfinite(offset.x + offset.y + offset.z) ||
+            !(std::abs(determinant) > 1e-9f * size * size * size))
+            return false;
+        // An ellipsoid has no handedness, so a mirrored similarity turns it like its negative does.
+        const float scale = std::cbrt(determinant);
+        const glm::mat3 turn = linear / scale;
+        const glm::mat3 gram = glm::transpose(turn) * turn;
+        bool uniform = true;
+        for (int c = 0; c < 3; ++c) {
+            for (int r = 0; r < 3; ++r)
+                uniform &= std::abs(gram[c][r] - (c == r ? 1.0f : 0.0f)) < 1e-4f;
+        }
+        const glm::quat rotation = uniform ? glm::normalize(glm::quat_cast(turn)) : glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        try {
+            parallelFor(splats.size(), stop, [&](const std::size_t i) {
+                auto& splat = splats[i];
+                splat.position = linear * splat.position + offset;
+                if (uniform) {
+                    splat.rotation = rotation * splat.rotation;
+                    splat.scale *= std::abs(scale);
+                    return;
+                }
+                const float length = glm::dot(splat.rotation, splat.rotation);
+                glm::mat3 axes = linear * glm::mat3_cast(splat.rotation / std::sqrt(length));
+                Eigen::Matrix3d shape;
+                for (int c = 0; c < 3; ++c) {
+                    for (int r = 0; r < 3; ++r)
+                        shape(r, c) = static_cast<double>(axes[c][r]) * splat.scale[c];
+                }
+                if (!(length > 1e-12f) || !shape.allFinite()) {
+                    splat.opacity = 0.0f; // Skipped by the sampler.
+                    return;
+                }
+                const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(shape * shape.transpose());
+                Eigen::Matrix3d basis = solver.eigenvectors();
+                if (basis.determinant() < 0.0)
+                    basis.col(0) = -basis.col(0);
+                const Eigen::Quaternionf q = Eigen::Quaterniond(basis).normalized().cast<float>();
+                const Eigen::Vector3f sizes = solver.eigenvalues().cwiseMax(0.0).cwiseSqrt().cast<float>();
+                splat.rotation = glm::quat(q.w(), q.x(), q.y(), q.z());
+                splat.scale = {sizes.x(), sizes.y(), sizes.z()};
+            });
+        } catch (const Stopped&) {
+            // LFS-CENSUS-OK(empty-catch): the caller asked for this.
+            return false;
+        }
+        return true;
+    }
 
-        const auto surface = buildSurface(reference->samples, voxelForCount(reference->samples, 1.0f, REFERENCE_PATCHES));
-        if (surface.points.size() < MIN_POINTS)
-            return std::unexpected(RegistrationError::TooFewPoints);
-        const PointTree surface_tree(surface.points);
-
-        // Ladder of moving surfaces. Matching patch size against patch size recovers the scale.
-        std::vector<Surface> ladder;
-        const float finest = voxelForCount(moving->samples, 1.0f, std::min(MAX_LADDER_PATCHES, moving->samples.points.size() / 3));
-        for (float voxel = finest;; voxel *= std::numbers::sqrt2_v<float>) {
-            auto level = buildSurface(moving->samples, voxel);
-            const auto size = level.points.size();
-            if (size >= MIN_POINTS)
-                ladder.push_back(std::move(level));
-            if (size < MIN_LADDER_PATCHES || voxel > 1.0f)
-                break;
-            if (options.stop.stop_requested())
+    namespace {
+        std::expected<RegistrationResult, RegistrationError> search(
+            const RegistrationCloud& moving_cloud, const RegistrationCloud& reference_cloud, const RegistrationOptions& options) {
+            const auto report = [&](const float fraction) {
+                if (options.progress)
+                    options.progress(fraction);
+                return !options.stop.stop_requested();
+            };
+            if (!report(0.0f))
                 return std::unexpected(RegistrationError::Cancelled);
-        }
-        if (ladder.empty())
-            return std::unexpected(RegistrationError::TooFewPoints);
-        if (!report(0.15f))
-            return std::unexpected(RegistrationError::Cancelled);
+            const auto moving = normalize(moving_cloud);
+            const auto reference = normalize(reference_cloud);
+            if (!moving || !reference)
+                return std::unexpected(RegistrationError::TooFewPoints);
 
-        std::vector<Hypothesis> hypotheses;
-        for (const auto& guess : options.initial_guesses) {
-            if (const auto pose = toNormalized(guess, *moving, *reference))
-                hypotheses.push_back({*pose, 0.0});
-        }
-        const std::size_t guesses = hypotheses.size();
-        if (options.global_search) {
-            const auto reference_features = describe(surface);
-            for (std::size_t i = 0; i < ladder.size(); ++i) {
-                const auto matches = matchFeatures(describe(ladder[i]), reference_features);
-                const auto found = cliqueHypotheses(ladder[i], surface, matches);
-                hypotheses.insert(hypotheses.end(), found.begin(), found.end());
-                if (!report(0.15f + 0.55f * static_cast<float>(i + 1) / static_cast<float>(ladder.size())))
+            const auto surface = buildSurface(reference->samples, voxelForCount(reference->samples, 1.0f, REFERENCE_PATCHES, options.stop), options.stop);
+            if (surface.points.size() < MIN_POINTS)
+                return std::unexpected(RegistrationError::TooFewPoints);
+            const PointTree surface_tree(surface.points);
+
+            // Ladder of moving surfaces. Matching patch size against patch size recovers the scale.
+            std::vector<Surface> ladder;
+            const float finest = voxelForCount(moving->samples, 1.0f, std::min(MAX_LADDER_PATCHES, moving->samples.points.size() / 3), options.stop);
+            for (float voxel = finest;; voxel *= std::numbers::sqrt2_v<float>) {
+                auto level = buildSurface(moving->samples, voxel, options.stop);
+                const auto size = level.points.size();
+                if (size >= MIN_POINTS)
+                    ladder.push_back(std::move(level));
+                if (size < MIN_LADDER_PATCHES || voxel > 1.0f)
+                    break;
+                if (options.stop.stop_requested())
                     return std::unexpected(RegistrationError::Cancelled);
             }
-        }
-        if (hypotheses.empty())
-            return std::unexpected(RegistrationError::NoMatch);
+            if (ladder.empty())
+                return std::unexpected(RegistrationError::TooFewPoints);
+            if (!report(0.15f))
+                return std::unexpected(RegistrationError::Cancelled);
 
-        parallelFor(hypotheses.size(), [&](const std::size_t i) {
-            hypotheses[i].score = measureAgreement(hypotheses[i].pose, ladder, surface, surface_tree).similarity;
-        });
-        // Guesses from the user are always refined, whatever they score before that.
-        std::ranges::sort(hypotheses.begin() + static_cast<std::ptrdiff_t>(guesses), hypotheses.end(), std::greater{}, &Hypothesis::score);
-        std::vector<Hypothesis> candidates;
-        for (std::size_t i = 0; i < hypotheses.size() && candidates.size() < guesses + REFINED_HYPOTHESES; ++i) {
-            if (i < guesses || std::ranges::none_of(candidates, [&](const Hypothesis& c) { return sameCandidate(c.pose, hypotheses[i].pose); }))
-                candidates.push_back(hypotheses[i]);
-        }
-
-        const auto levelFor = [&](const float voxel) -> const Surface& {
-            return *std::ranges::min_element(ladder, {}, [&](const Surface& s) { return std::abs(std::log(s.voxel / voxel)); });
-        };
-        const auto settle = [&](Hypothesis& candidate, const float radius, const int iterations, const std::size_t stride) {
-            const auto& level = levelFor(surface.voxel / candidate.pose.scale);
-            const PointTree level_tree(level.points);
-            candidate.pose = refine(candidate.pose, level, surface, level_tree, surface_tree,
-                                    radius * surface.voxel, 1.5f * surface.voxel, iterations, stride);
-            candidate.score = measureAgreement(candidate.pose, ladder, surface, surface_tree).similarity;
-        };
-        const auto distinct = [&](const std::size_t limit, const auto& same, std::vector<Hypothesis> kept = {}) {
-            const std::size_t total = kept.size() + limit;
-            std::ranges::sort(candidates, std::greater{}, &Hypothesis::score);
-            for (const auto& c : candidates) {
-                if (kept.size() < total && c.score > 0.0 &&
-                    std::ranges::none_of(kept, [&](const Hypothesis& k) { return same(k.pose, c.pose); }))
-                    kept.push_back(c);
+            std::vector<Hypothesis> hypotheses;
+            for (const auto& guess : options.initial_guesses) {
+                if (const auto pose = toNormalized(guess, *moving, *reference))
+                    hypotheses.push_back({*pose, 0.0});
             }
-            return kept;
-        };
-        // A guess on its own is close. Reaching further would let it slide along walls and floors.
-        const float basin = options.global_search ? 6.0f : 3.0f;
-        // A short pass over half of the patches sorts the candidates, the leaders get the rest.
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            settle(candidates[i], basin, 12, 2);
-            if (!report(0.7f + 0.1f * static_cast<float>(i + 1) / static_cast<float>(candidates.size())))
+            const std::size_t guesses = hypotheses.size();
+            if (options.global_search) {
+                const auto reference_features = describe(surface, options.stop);
+                for (std::size_t i = 0; i < ladder.size(); ++i) {
+                    const auto matches = matchFeatures(describe(ladder[i], options.stop), reference_features, options.stop);
+                    const auto found = cliqueHypotheses(ladder[i], surface, matches, options.stop);
+                    hypotheses.insert(hypotheses.end(), found.begin(), found.end());
+                    if (!report(0.15f + 0.55f * static_cast<float>(i + 1) / static_cast<float>(ladder.size())))
+                        return std::unexpected(RegistrationError::Cancelled);
+                }
+            }
+            if (hypotheses.empty())
+                return std::unexpected(RegistrationError::NoMatch);
+
+            parallelFor(hypotheses.size(), options.stop, [&](const std::size_t i) {
+                hypotheses[i].score = measureAgreement(hypotheses[i].pose, ladder, surface, surface_tree).similarity;
+            });
+            // Guesses from the user are always refined, whatever they score before that.
+            std::ranges::sort(hypotheses.begin() + static_cast<std::ptrdiff_t>(guesses), hypotheses.end(), std::greater{}, &Hypothesis::score);
+            std::vector<Hypothesis> candidates;
+            for (std::size_t i = 0; i < hypotheses.size() && candidates.size() < guesses + REFINED_HYPOTHESES; ++i) {
+                if (i < guesses || std::ranges::none_of(candidates, [&](const Hypothesis& c) { return sameCandidate(c.pose, hypotheses[i].pose); }))
+                    candidates.push_back(hypotheses[i]);
+            }
+
+            const auto levelFor = [&](const float voxel) -> const Surface& {
+                return *std::ranges::min_element(ladder, {}, [&](const Surface& s) { return std::abs(std::log(s.voxel / voxel)); });
+            };
+            const auto settle = [&](Hypothesis& candidate, const float radius, const int iterations, const std::size_t stride) {
+                const auto& level = levelFor(surface.voxel / candidate.pose.scale);
+                const PointTree level_tree(level.points);
+                const auto refined = refine(candidate.pose, level, surface, level_tree, surface_tree,
+                                            radius * surface.voxel, 1.5f * surface.voxel, iterations, options.stop, stride);
+                candidate.pose = refined.pose;
+                candidate.score = refined.valid ? measureAgreement(candidate.pose, ladder, surface, surface_tree).similarity : 0.0;
+            };
+            const auto distinct = [&](const std::size_t limit, const auto& same, std::vector<Hypothesis> kept = {}) {
+                const std::size_t total = kept.size() + limit;
+                std::ranges::sort(candidates, std::greater{}, &Hypothesis::score);
+                for (const auto& c : candidates) {
+                    if (kept.size() < total && c.score > 0.0 &&
+                        std::ranges::none_of(kept, [&](const Hypothesis& k) { return same(k.pose, c.pose); }))
+                        kept.push_back(c);
+                }
+                return kept;
+            };
+            // A guess on its own is close. Reaching further would let it slide along walls and floors.
+            const float basin = options.global_search ? 6.0f : 3.0f;
+            // A short pass over half of the patches sorts the candidates, the leaders get the rest.
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                settle(candidates[i], basin, 12, 2);
+                if (!report(0.7f + 0.1f * static_cast<float>(i + 1) / static_cast<float>(candidates.size())))
+                    return std::unexpected(RegistrationError::Cancelled);
+            }
+            // Rivals with another answer stay in even when variations of one pose fill the lead. Without them
+            // an ambiguous scene would look settled.
+            candidates = distinct(RIVALS, sameAnswer, distinct(LEADERS, sameCandidate));
+            for (auto& candidate : candidates) {
+                settle(candidate, basin, 30, 1);
+                if (options.stop.stop_requested())
+                    return std::unexpected(RegistrationError::Cancelled);
+            }
+            candidates = distinct(FINALISTS, sameAnswer);
+            if (candidates.empty())
+                return std::unexpected(RegistrationError::NoMatch);
+            if (!report(0.85f))
                 return std::unexpected(RegistrationError::Cancelled);
-        }
-        // Rivals with another answer stay in even when variations of one pose fill the lead. Without them
-        // an ambiguous scene would look settled.
-        candidates = distinct(RIVALS, sameAnswer, distinct(LEADERS, sameCandidate));
-        for (auto& candidate : candidates) {
-            settle(candidate, basin, 30, 1);
-            if (options.stop.stop_requested())
+
+            // Polish the leading distinct poses on finer patches and judge them there. The right pose keeps
+            // its agreement at that size, while a chance fit loses it.
+            const float fine_voxel = std::max(surface.voxel * 0.45f, voxelForCount(reference->samples, 1.0f, reference->samples.points.size() / 5, options.stop));
+            const auto fine_reference = buildSurface(reference->samples, fine_voxel, options.stop);
+            if (fine_reference.points.size() < MIN_POINTS)
+                return std::unexpected(RegistrationError::TooFewPoints);
+            const PointTree reference_tree(fine_reference.points);
+            struct Final {
+                Similarity pose;
+                Agreement agreement;
+            };
+            std::vector<Final> finals;
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                std::vector<Surface> fine_moving;
+                fine_moving.push_back(buildSurface(moving->samples, fine_voxel / candidates[i].pose.scale, options.stop));
+                if (fine_moving.front().points.size() >= MIN_POINTS) {
+                    const PointTree moving_tree(fine_moving.front().points);
+                    const auto refined = refine(candidates[i].pose, fine_moving.front(), fine_reference, moving_tree, reference_tree,
+                                                3.0f * surface.voxel, 1.5f * fine_voxel, 16, options.stop, 2);
+                    if (refined.valid)
+                        finals.push_back({refined.pose, measureAgreement(refined.pose, fine_moving, fine_reference, reference_tree)});
+                }
+                if (!report(0.85f + 0.1f * static_cast<float>(i + 1) / static_cast<float>(candidates.size())))
+                    return std::unexpected(RegistrationError::Cancelled);
+            }
+            if (finals.empty())
+                return std::unexpected(RegistrationError::NoMatch);
+            std::ranges::sort(finals, std::greater{}, [](const Final& f) { return f.agreement.similarity; });
+            auto best = finals.front();
+            RegistrationResult result;
+            for (const auto& other : finals) {
+                if (!sameAnswer(best.pose, other.pose)) {
+                    result.runner_up = other.agreement.similarity;
+                    break;
+                }
+            }
+            // The surviving pose runs to convergence on a quarter of the patches, then settles on the closest
+            // matches only, which ignore what one capture lacks.
+            // Everything reported below is measured again on the pose that this leaves.
+            const std::vector<Surface> fine_moving{buildSurface(moving->samples, fine_voxel / best.pose.scale, options.stop)};
+            if (fine_moving.front().points.size() < MIN_POINTS)
+                return std::unexpected(RegistrationError::NoMatch);
+            const PointTree moving_tree(fine_moving.front().points);
+            const auto settled = refine(best.pose, fine_moving.front(), fine_reference, moving_tree, reference_tree,
+                                        1.5f * fine_voxel, 1.5f * fine_voxel, 200, options.stop, 4);
+            if (!settled.valid)
+                return std::unexpected(RegistrationError::NoMatch);
+            const auto polished = refine(settled.pose, fine_moving.front(), fine_reference, moving_tree, reference_tree,
+                                         1.5f * fine_voxel, POLISH_RADIUS * fine_voxel, 100, options.stop);
+            if (!polished.valid)
+                return std::unexpected(RegistrationError::NoMatch);
+            // The rivals did not get this treatment, so the lead is judged on what all of them had.
+            const double contest = best.agreement.similarity;
+            best = {polished.pose, measureAgreement(polished.pose, fine_moving, fine_reference, reference_tree)};
+            if (!report(0.96f))
                 return std::unexpected(RegistrationError::Cancelled);
+            // The splats themselves have the last word, as long as they only sharpen what the surfaces found.
+            const auto moving_details = normalizeDetails(moving_cloud, *moving);
+            const auto reference_details = normalizeDetails(reference_cloud, *reference);
+            bool converged = polished.last_step <= MAX_LAST_STEP;
+            if (moving_details && reference_details) {
+                const auto sharp = sharpen(best.pose, *moving_details, *reference_details, options.stop);
+                if (sharp.valid && sharp.last_step < 0.1 && posesWithin(sharp.pose, best.pose, 2.0f, 0.04f, 0.03f)) {
+                    const auto agreement = measureAgreement(sharp.pose, fine_moving, fine_reference, reference_tree);
+                    if (agreement.similarity >= 0.9 * best.agreement.similarity) {
+                        best = {sharp.pose, agreement};
+                        converged = true;
+                    }
+                }
+            }
+            const auto evidence = assess(best.pose, fine_moving.front(), fine_reference, moving_tree, reference_tree,
+                                         POLISH_RADIUS * fine_voxel, options.stop);
+            if (!evidence)
+                return std::unexpected(RegistrationError::NoMatch);
+            if (!report(1.0f))
+                return std::unexpected(RegistrationError::Cancelled);
+            result.transform = fromNormalized(best.pose, *moving, *reference);
+            result.scale = glm::length(glm::dvec3(result.transform[0]));
+            result.similarity = best.agreement.similarity;
+            result.overlap = std::min(1.0, best.agreement.overlap);
+            result.rms = evidence->rms * reference->extent;
+            result.observability = evidence->observability;
+            // Without a search the caller vouches for the place, so less shared surface is enough.
+            // It also has to end near the guess, or something else pulled it away.
+            const bool near_guess = options.global_search || std::ranges::any_of(options.initial_guesses, [&](const glm::dmat4& guess) {
+                                        const auto start = toNormalized(guess, *moving, *reference);
+                                        return start && posesWithin(best.pose, *start, 8.0f, 0.1f, 0.08f);
+                                    });
+            const double strictness = options.global_search ? 1.0 : 0.5;
+            result.reliable = near_guess && converged && result.observability >= MIN_OBSERVABILITY &&
+                              result.similarity >= strictness * MIN_SIMILARITY && result.overlap >= strictness * MIN_OVERLAP &&
+                              (!options.global_search || std::min(contest, result.similarity) >= MIN_LEAD * result.runner_up);
+            return result;
         }
-        candidates = distinct(FINALISTS, sameAnswer);
-        if (candidates.empty())
-            return std::unexpected(RegistrationError::NoMatch);
-        if (!report(0.85f))
+    } // namespace
+
+    std::expected<RegistrationResult, RegistrationError> registerModels(
+        const RegistrationCloud& moving, const RegistrationCloud& reference, const RegistrationOptions& options) {
+        try {
+            return search(moving, reference, options);
+        } catch (const Stopped&) {
+            // LFS-CENSUS-OK(empty-catch): the caller asked for this.
             return std::unexpected(RegistrationError::Cancelled);
-
-        // Polish the leading distinct poses on finer patches and judge them there. The right pose keeps
-        // its agreement at that size, while a chance fit loses it.
-        const float fine_voxel = std::max(surface.voxel * 0.45f, voxelForCount(reference->samples, 1.0f, reference->samples.points.size() / 5));
-        const auto fine_reference = buildSurface(reference->samples, fine_voxel);
-        if (fine_reference.points.size() < MIN_POINTS)
-            return std::unexpected(RegistrationError::TooFewPoints);
-        const PointTree reference_tree(fine_reference.points);
-        struct Final {
-            Similarity pose;
-            Agreement agreement;
-            double rms = 0.0;
-        };
-        std::vector<Final> finals;
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            std::vector<Surface> fine_moving;
-            fine_moving.push_back(buildSurface(moving->samples, fine_voxel / candidates[i].pose.scale));
-            if (fine_moving.front().points.size() >= MIN_POINTS) {
-                const PointTree moving_tree(fine_moving.front().points);
-                Final entry{.pose = candidates[i].pose};
-                entry.pose = refine(entry.pose, fine_moving.front(), fine_reference, moving_tree, reference_tree,
-                                    3.0f * surface.voxel, 1.5f * fine_voxel, 16, 2);
-                entry.agreement = measureAgreement(entry.pose, fine_moving, fine_reference, reference_tree);
-                finals.push_back(entry);
-            }
-            if (!report(0.85f + 0.1f * static_cast<float>(i + 1) / static_cast<float>(candidates.size())))
-                return std::unexpected(RegistrationError::Cancelled);
         }
-        if (finals.empty())
-            return std::unexpected(RegistrationError::NoMatch);
-        std::ranges::sort(finals, std::greater{}, [](const Final& f) { return f.agreement.similarity; });
-        auto best = finals.front();
-        RegistrationResult result;
-        for (const auto& other : finals) {
-            if (!sameAnswer(best.pose, other.pose)) {
-                result.runner_up = other.agreement.similarity;
-                break;
-            }
-        }
-        // The surviving pose settles on the closest matches only, which ignore what one capture lacks.
-        const auto fine_moving = buildSurface(moving->samples, fine_voxel / best.pose.scale);
-        if (fine_moving.points.size() >= MIN_POINTS) {
-            const PointTree moving_tree(fine_moving.points);
-            best.pose = refine(best.pose, fine_moving, fine_reference, moving_tree, reference_tree,
-                               1.5f * fine_voxel, POLISH_RADIUS * fine_voxel, 20, 1, &best.rms);
-        }
-        if (!report(1.0f))
-            return std::unexpected(RegistrationError::Cancelled);
-        result.transform = fromNormalized(best.pose, *moving, *reference);
-        result.scale = glm::length(glm::dvec3(result.transform[0]));
-        result.similarity = best.agreement.similarity;
-        result.overlap = std::min(1.0, best.agreement.overlap);
-        result.rms = best.rms * reference->extent;
-        // Without a search the caller vouches for the place, so less shared surface is enough.
-        // It also has to end near the guess, or something else pulled it away.
-        const bool near_guess = options.global_search || std::ranges::any_of(options.initial_guesses, [&](const glm::dmat4& guess) {
-                                    const auto start = toNormalized(guess, *moving, *reference);
-                                    return start && posesWithin(best.pose, *start, 8.0f, 0.1f, 0.08f);
-                                });
-        const double strictness = options.global_search ? 1.0 : 0.5;
-        result.reliable = near_guess && result.similarity >= strictness * MIN_SIMILARITY && result.overlap >= strictness * MIN_OVERLAP &&
-                          (!options.global_search || result.similarity >= MIN_LEAD * result.runner_up);
-        return result;
     }
 } // namespace lfs::geometry

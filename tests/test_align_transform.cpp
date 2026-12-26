@@ -19,7 +19,9 @@
 #include "visualizer/scene_coordinate_utils.hpp"
 
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <cmath>
+#include <functional>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <limits>
@@ -30,6 +32,8 @@
 #include "licht_test_support.hpp"
 #include "tools/align_tool.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/trainer.hpp"
+#include "training/training_manager.hpp"
 #include "visualizer/visualizer_impl.hpp"
 #include <cstdlib>
 
@@ -967,7 +971,21 @@ namespace lfs::vis::op {
             operation.syncPickedPointsToServices();
         }
 
-        void showAutoFit(const glm::mat4& transform) { operation_.showAutoFit({transform, "auto"}); }
+        void showAutoFit(const glm::mat4& transform) { operation_.showAutoFit({transform, "auto", *operation_.modelContent(manager_->getScene())}); }
+        bool autoRunning() const { return operation_.auto_job_ != nullptr; }
+        std::string status() const {
+            const auto* message = operation_.pointState().getStatusMessage();
+            return message ? *message : std::string{};
+        }
+        void startAutoAlign() { action(PointPickState::UiAction::AutoAlign); }
+        // Runs posted work until the search has delivered its result.
+        void awaitAutoAlign(VisualizerImpl& viewer) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (autoRunning() && std::chrono::steady_clock::now() < deadline) {
+                (void)viewer.pumpPostedWorkForProjectWrite();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
 
         std::array<core::Uuid, 2> pairTargets() const { return operation_.session()->nodes; }
 
@@ -1335,6 +1353,115 @@ namespace lfs::vis::op {
         EXPECT_FALSE(operation_.hasAutoFit());
         EXPECT_FALSE(previewEnabled());
         EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
+    TEST_F(ModelAlignmentTest, ApplyWaitsForARunningSearch) {
+        ViewerOptions options;
+        options.show_startup_overlay = false;
+        VisualizerImpl viewer(options);
+        services().set(manager_.get());
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_);
+        ASSERT_FALSE(HasFatalFailure());
+        services().set(viewer.getGuiManager());
+        const auto original = manager_->getNodeTransform("mobile");
+        ASSERT_TRUE(operation_.state().can_apply);
+
+        // The result needs the viewer thread, so the search cannot end before the pump runs.
+        startAutoAlign();
+        ASSERT_TRUE(operation_.state().auto_running);
+        EXPECT_FALSE(operation_.state().can_apply);
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::RUNNING_MODAL);
+        EXPECT_EQ(bound(input::Action::APPLY_ALIGNMENT), OperatorResult::RUNNING_MODAL);
+        EXPECT_TRUE(autoRunning());
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), original);
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+
+        startAutoAlign(); // The same button stops it, and the pairs can be applied again.
+        EXPECT_FALSE(autoRunning());
+        EXPECT_TRUE(operation_.state().can_apply);
+
+        // One splat each is too little to register.
+        startAutoAlign();
+        awaitAutoAlign(viewer);
+        EXPECT_FALSE(autoRunning());
+        EXPECT_EQ(status(), LOC("align.auto_failed"));
+        EXPECT_FALSE(previewEnabled());
+    }
+
+    TEST_F(ModelAlignmentTest, EditedOrReplacedModelsDropTheAutomaticFit) {
+        ViewerOptions options;
+        options.show_startup_overlay = false;
+        VisualizerImpl viewer(options);
+        services().set(manager_.get());
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        services().set(viewer.getGuiManager());
+        auto& scene = manager_->getScene();
+        const auto original = manager_->getNodeTransform("mobile");
+        const std::array<std::function<void()>, 3> edits{
+            [&] { scene.notifyMutation(core::Scene::MutationType::MODEL_CHANGED); },
+            [&] { scene.getMutableNode("mobile")->model->soft_delete(core::Tensor::zeros_bool({1}, core::Device::CPU)); },
+            [&] {
+                auto replacement = std::make_unique<core::SplatData>(std::move(*scene.getMutableNode("mobile")->model));
+                scene.replaceNodeModel("mobile", std::move(replacement));
+            },
+        };
+        for (size_t i = 0; i < edits.size(); ++i) {
+            SCOPED_TRACE(i);
+            showAutoFit(glm::scale(glm::mat4(1.0f), glm::vec3(3.0f)));
+            edits[i]();
+            EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::RUNNING_MODAL);
+            EXPECT_FALSE(operation_.hasAutoFit());
+            EXPECT_FALSE(previewEnabled());
+            EXPECT_EQ(status(), LOC("align.auto_changed"));
+            EXPECT_EQ(manager_->getNodeTransform("mobile"), original);
+
+            startAutoAlign();
+            ASSERT_TRUE(autoRunning());
+            edits[i]();
+            awaitAutoAlign(viewer);
+            EXPECT_FALSE(autoRunning());
+            EXPECT_EQ(status(), LOC("align.auto_changed"));
+        }
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
+    TEST_F(ModelAlignmentTest, AutomaticAlignmentRefusesALiveTrainingModel) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        TrainerManager trainers;
+        auto& scene = manager_->getScene();
+        trainers.setScene(&scene);
+        services().set(&trainers);
+        auto& machine = const_cast<TrainingStateMachine&>(trainers.getStateMachine());
+        for (const auto state : {TrainingState::Ready, TrainingState::Starting, TrainingState::Running})
+            ASSERT_TRUE(machine.transitionTo(state));
+        startAutoAlign();
+        EXPECT_NE(status(), LOC("align.auto_training")); // Another model is training.
+        scene.setTrainingModelNode("reference");
+        startAutoAlign();
+        EXPECT_FALSE(autoRunning());
+        EXPECT_EQ(status(), LOC("align.auto_training"));
+        services().set(static_cast<TrainerManager*>(nullptr));
+        ASSERT_TRUE(machine.transitionTo(TrainingState::Stopping));
+        ASSERT_TRUE(machine.transitionToFinished(FinishReason::UserStopped));
+        scene.setTrainingModelNode("");
+    }
+
+    TEST_F(ModelAlignmentTest, AutomaticAlignmentReportsDegeneratePairsInsteadOfSearching) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        for (const float x : {0.0f, 1.0f, 2.0f}) {
+            addPairPoint({2.0f * x, 0, 0});
+            addPairPoint({x, 0, 0});
+        }
+        startAutoAlign();
+        EXPECT_FALSE(autoRunning());
+        EXPECT_EQ(status(), LOC("align.pair_degenerate"));
     }
 
     TEST_F(ModelAlignmentTest, MovedReferenceInvalidatesPairsBeforeApply) {

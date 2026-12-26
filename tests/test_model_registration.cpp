@@ -4,10 +4,13 @@
 
 #include "geometry/model_registration.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <limits>
 #include <random>
+#include <thread>
 
 namespace {
     using namespace lfs::geometry;
@@ -114,6 +117,61 @@ TEST(ModelRegistration, RejectsDifferentPlaces) {
     EXPECT_TRUE(!result || !result->reliable) << result->similarity << ' ' << result->overlap << ' ' << result->runner_up;
 }
 
+// Surfaces that slide along themselves agree perfectly wherever they end up. Identity is among the
+// guesses, as in the align tool, so a pose always comes out and only the evidence can reject it.
+TEST(ModelRegistration, RejectsSurfacesThatDoNotDetermineThePose) {
+    const auto cloud = [](const bool corridor, const float shift, const unsigned seed) {
+        std::mt19937 random(seed);
+        std::uniform_real_distribution<float> along(-100.0f, 100.0f), across(-10.0f, 10.0f);
+        std::normal_distribution<float> noise(0.0f, 0.05f);
+        RegistrationCloud out;
+        for (int i = 0; i < 60'000; ++i) {
+            if (!corridor) {
+                out.points.emplace_back(along(random) + shift, 0.0f, along(random));
+                continue;
+            }
+            const float side = i & 1 ? 10.0f : -10.0f;
+            const float a = across(random);
+            out.points.emplace_back((i & 2 ? glm::vec3(side, a, along(random) + shift) : glm::vec3(a, side, along(random) + shift)) +
+                                    glm::vec3(noise(random), noise(random), noise(random)));
+        }
+        return out;
+    };
+    RegistrationOptions options;
+    options.initial_guesses.emplace_back(1.0);
+    for (const bool search : {true, false}) {
+        options.global_search = search;
+        for (const float shift : {50.0f, 100.0f, 180.0f}) {
+            SCOPED_TRACE(shift);
+            const auto plane = registerModels(cloud(false, shift, 1), cloud(false, 0.0f, 1), options);
+            EXPECT_TRUE(!plane || !plane->reliable) << plane->similarity << ' ' << plane->observability;
+        }
+        const auto corridor = registerModels(cloud(true, 40.0f, 1), cloud(true, 0.0f, 2), options);
+        EXPECT_TRUE(!corridor || !corridor->reliable) << corridor->similarity << ' ' << corridor->observability;
+    }
+}
+
+TEST(ModelRegistration, ReportsEvidenceForTheReturnedPose) {
+    const auto room = makeRoom(3);
+    const auto pose = similarity(0.5, 30.0, {0, 0, 1}, {3, 0, 0});
+    const auto moving = capture(room, 61, 0.0f, 12.0f, pose, SAMPLES, 1.0f);
+    const auto reference = capture(room, 62, 0.0f, 12.0f, glm::dmat4(1.0), SAMPLES, 1.0f);
+    const auto result = registerModels(moving, reference);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->reliable);
+    EXPECT_GT(result->rms, 0.001); // The captures carry 0.008 of noise.
+    EXPECT_LT(result->rms, 0.03);
+    EXPECT_GT(result->observability, 0.02);
+
+    // A pose that was still moving when it was returned would move on from here.
+    RegistrationOptions again;
+    again.global_search = false;
+    again.initial_guesses.push_back(result->transform);
+    const auto repeated = registerModels(moving, reference, again);
+    ASSERT_TRUE(repeated);
+    EXPECT_LT(cornerError(repeated->transform * glm::inverse(result->transform), glm::dmat4(1.0)), 0.02);
+}
+
 TEST(ModelRegistration, RefinesAGuessWithoutSearching) {
     const auto room = makeRoom(3);
     const auto pose = similarity(2.5, 200.0, {0.1, 0.3, 1.0}, {-4.0, 0.0, 1.0});
@@ -143,6 +201,123 @@ TEST(ModelRegistration, ReportsTooFewPointsAndCancellation) {
     const auto cancelled = registerModels(cloud, cloud, options);
     ASSERT_FALSE(cancelled);
     EXPECT_EQ(cancelled.error(), RegistrationError::Cancelled);
+}
+
+// Two captures as splats, small ones on one side of the room as if the camera stood there. The details have
+// to bring the pose below the size of the voxels that the search works with, despite another exposure.
+TEST(ModelRegistration, SharpensThePoseWithTheSplatsThemselves) {
+    const auto room = makeRoom(3);
+    const auto scan = [&](const unsigned seed, const glm::dmat4& pose, const float exposure) {
+        std::mt19937 random(seed);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+        std::normal_distribution<float> noise(0.0f, 0.001f);
+        std::vector<double> areas;
+        for (const auto& box : room) {
+            const auto s = box.high - box.low;
+            for (const double area : {s.y * s.z, s.x * s.z, s.x * s.y})
+                areas.insert(areas.end(), 2, area);
+        }
+        std::discrete_distribution<std::size_t> face(areas.begin(), areas.end());
+        std::vector<RegistrationSplat> splats(150'000);
+        for (auto& splat : splats) {
+            const auto f = face(random);
+            const auto& box = room[f / 6];
+            const int axis = static_cast<int>(f % 6 / 2);
+            glm::vec3 t(unit(random), unit(random), unit(random));
+            t[axis] = static_cast<float>(f % 2);
+            const glm::vec3 p = box.low + t * (box.high - box.low);
+            const float size = 0.006f + 0.004f * p.x;
+            splat.position = p + glm::vec3(noise(random), noise(random), noise(random));
+            splat.scale = glm::vec3(size);
+            splat.scale[axis] = 0.05f * size;
+            const float pattern = 0.5f + 0.25f * (std::sin(9.0f * p.x + 4.0f * p.z) + std::sin(11.0f * p.y - 5.0f * p.z));
+            splat.color = exposure * glm::mix(box.color, glm::vec3(pattern), 0.7f);
+        }
+        EXPECT_TRUE(transformSplats(splats, glm::mat4(pose)));
+        return sampleRegistrationCloud(splats, SAMPLES, seed);
+    };
+    const auto pose = similarity(1.6, 65.0, {0.2, 0.3, 1.0}, {2.0, -1.0, 0.5});
+    auto moving = scan(81, pose, 0.7f);
+    auto reference = scan(82, glm::dmat4(1.0), 1.0f);
+    ASSERT_GT(moving.details.size(), 50'000u);
+    const auto sharp = registerModels(moving, reference);
+    ASSERT_TRUE(sharp);
+    EXPECT_TRUE(sharp->reliable);
+    moving.details.clear();
+    reference.details.clear();
+    const auto coarse = registerModels(moving, reference);
+    ASSERT_TRUE(coarse);
+    const double sharp_error = cornerError(sharp->transform, pose);
+    const double coarse_error = cornerError(coarse->transform, pose);
+    EXPECT_LT(sharp_error, 0.004) << "without details " << coarse_error;
+    EXPECT_LT(sharp_error, coarse_error);
+}
+
+TEST(ModelRegistration, StopsFromAnotherThread) {
+    const auto cloud = capture(makeRoom(3), 71, 0.0f, 12.0f, glm::dmat4(1.0), SAMPLES, 1.0f);
+    std::stop_source stop;
+    RegistrationOptions options;
+    options.stop = stop.get_token();
+    const std::jthread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        stop.request_stop();
+    });
+    const auto result = registerModels(cloud, cloud, options);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), RegistrationError::Cancelled);
+    EXPECT_TRUE(sampleRegistrationCloud(std::vector<RegistrationSplat>(10, {.scale = glm::vec3(1.0f)}), 100, 1, stop.get_token()).points.empty());
+}
+
+TEST(ModelRegistration, TransformsSplatsByAnyInvertibleMap) {
+    const RegistrationSplat splat{.position = {1, 2, 3}, .rotation = glm::normalize(glm::quat(0.9f, 0.1f, -0.3f, 0.2f)), .scale = {0.5f, 0.2f, 0.01f}};
+    const auto shape = [](const RegistrationSplat& s) {
+        const auto axes = glm::mat3_cast(s.rotation) * glm::mat3(glm::scale(glm::mat4(1.0f), s.scale));
+        return axes * glm::transpose(axes);
+    };
+    const auto turn = glm::rotate(glm::translate(glm::mat4(1.0f), {4.0f, 5.0f, 6.0f}), 0.7f, glm::normalize(glm::vec3(1, 2, 3)));
+    for (const glm::vec3 scale : {glm::vec3(2.0f), glm::vec3(-2.0f, 2.0f, 2.0f), glm::vec3(3.0f, 0.5f, 1.0f), glm::vec3(3.0f, 0.5f, -1.0f)}) {
+        const auto map = glm::scale(turn, scale);
+        std::vector splats(100, splat);
+        ASSERT_TRUE(transformSplats(splats, map));
+        const glm::mat3 linear(map);
+        const auto expected = linear * shape(splat) * glm::transpose(linear);
+        const auto actual = shape(splats[99]);
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_NEAR(splats[99].position[c], glm::vec3(map * glm::vec4(splat.position, 1.0f))[c], 1e-4f);
+            for (int row = 0; row < 3; ++row)
+                EXPECT_NEAR(actual[c][row], expected[c][row], 1e-4f);
+        }
+    }
+    std::vector splats(100, splat);
+    EXPECT_FALSE(transformSplats(splats, glm::scale(turn, {1.0f, 0.0f, 1.0f})));
+    EXPECT_FALSE(transformSplats(splats, glm::mat4(std::numeric_limits<float>::quiet_NaN())));
+}
+
+TEST(ModelRegistration, SkipsBrokenSplats) {
+    constexpr float NAN_VALUE = std::numeric_limits<float>::quiet_NaN();
+    std::vector<RegistrationSplat> splats;
+    for (int i = 0; i < 1000; ++i)
+        splats.push_back({.position = {static_cast<float>(i % 40), static_cast<float>(i / 40), 0.0f}, .scale = {0.4f, 0.4f, 0.001f}});
+    const RegistrationSplat good{.position = {500.0f, 0.0f, 0.0f}, .scale = {0.4f, 0.4f, 0.001f}};
+    for (const auto breaks : {+[](RegistrationSplat& s) { s.opacity = NAN_VALUE; },
+                              +[](RegistrationSplat& s) { s.rotation = glm::quat(0.0f, 0.0f, 0.0f, 0.0f); },
+                              +[](RegistrationSplat& s) { s.rotation.x = NAN_VALUE; },
+                              +[](RegistrationSplat& s) { s.scale.y = NAN_VALUE; },
+                              +[](RegistrationSplat& s) { s.position.z = NAN_VALUE; },
+                              +[](RegistrationSplat& s) { s.color.x = NAN_VALUE; }}) {
+        auto broken = good;
+        breaks(broken);
+        splats.insert(splats.begin(), broken);
+    }
+    const auto cloud = sampleRegistrationCloud(splats, 10'000);
+    ASSERT_EQ(cloud.points.size(), 10'000u);
+    double mean = 0.0;
+    for (const auto& p : cloud.points) {
+        ASSERT_TRUE(std::isfinite(p.x + p.y + p.z));
+        ASSERT_LT(p.x, 100.0f);
+        mean += p.x / 10'000.0;
+    }
+    EXPECT_NEAR(mean, 19.5, 0.5); // Spread over all good splats instead of stuck on the first one.
 }
 
 TEST(ModelRegistration, SamplesSurfaceAreaInsteadOfSplatCount) {

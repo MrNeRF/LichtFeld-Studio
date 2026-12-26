@@ -3553,6 +3553,8 @@
     "auto_found": "Aligné automatiquement",
     "auto_fit": "Échelle x{0:.4g} | Surface commune {1} % | Erreur RMS {2:.4g} unités de scène",
     "auto_failed": "Aucune correspondance fiable. Placez trois paires, puis relancez l’alignement automatique pour les affiner.",
+    "auto_training": "Mettez d’abord l’entraînement en pause. L’alignement automatique a besoin d’un modèle qui ne change pas.",
+    "auto_changed": "Un modèle a changé depuis le début de la recherche. Relancez l’alignement automatique.",
     "auto_help": "Ou choisissez Aligner automatiquement dans la barre d’outils.",
     "pair_progress_unmatched": "{0} complètes (3 minimum) · {1} sans correspondance",
     "pair_choose": "Choisir une paire de points",

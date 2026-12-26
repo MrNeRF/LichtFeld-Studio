@@ -3566,6 +3566,8 @@
     "auto_found": "Allineato automaticamente",
     "auto_fit": "Scala x{0:.4g} | Superficie comune {1}% | Errore RMS {2:.4g} unità di scena",
     "auto_failed": "Nessuna corrispondenza affidabile. Inserisci tre coppie, poi riavvia l’allineamento automatico per perfezionarle.",
+    "auto_training": "Metti prima in pausa l’addestramento. L’allineamento automatico richiede un modello che non cambi.",
+    "auto_changed": "Un modello è cambiato dall’inizio della ricerca. Riavvia l’allineamento automatico.",
     "auto_help": "Oppure scegli Allinea automaticamente nella barra degli strumenti.",
     "pair_progress_unmatched": "{0} complete (minimo 3) · {1} da abbinare",
     "pair_choose": "Scegli una coppia di punti",
