@@ -18657,11 +18657,14 @@ TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
         return mergeSubmaps(merged_map, merged_cam, submaps, mopts);
     };
 
-    // 0.30 s enabled budget: Pass 1 (0.105 s) and Pass 2 (0.195 s) slices both fall below the
-    // 0.2 s solver minimum and are skipped for budget -> must report ba_budget_exhausted = true.
-    const auto rep_tiny = run_with_budget(0.30);
-    EXPECT_EQ(rep_tiny.submaps_merged, 2u);
-    EXPECT_TRUE(rep_tiny.ba_budget_exhausted);
+    // Positive enabled budgets <= 0.25 s and 0.30 s: Pass 1 and Pass 2 slices fall below the
+    // 0.2 s solver minimum (or enrichment <= 0.25 s threshold) and are skipped for budget ->
+    // must report ba_budget_exhausted = true.
+    for (const double tiny_budget : {0.20, 0.25, 0.30}) {
+        const auto rep_tiny = run_with_budget(tiny_budget);
+        EXPECT_EQ(rep_tiny.submaps_merged, 2u) << "budget=" << tiny_budget;
+        EXPECT_TRUE(rep_tiny.ba_budget_exhausted) << "budget=" << tiny_budget;
+    }
 
     // 0.0 s disabled budget: BA is intentionally off -> must NOT report ba_budget_exhausted.
     const auto rep_disabled = run_with_budget(0.0);

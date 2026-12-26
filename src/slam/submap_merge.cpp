@@ -3349,7 +3349,7 @@ namespace lfs::slam {
                                      [&](unsigned a, unsigned b) { return kf_counts[a] > kf_counts[b]; });
                 }
                 std::unordered_set<unsigned> rejected_intr_cams;
-                const bool ba_budget_enabled = total_budget > 0.25;
+                const bool ba_budget_enabled = total_budget > 0.0;
 
                 struct BaFallbackResult {
                     engine::BaStats stats;
