@@ -3359,6 +3359,9 @@ namespace lfs::slam {
                         }
                         clear_parallel_state_fields(/*clear_geometry=*/!parallel_has_map);
                         state.phase = stop.stop_requested() ? SlamPhase::Stopped : SlamPhase::Finished;
+                        // Worker progress reserves the end of the parallel timeline for merging.
+                        if (state.phase == SlamPhase::Finished)
+                            state.timestamp = total_duration;
                         state.message = stop.stop_requested()
                                             ? "Tracking stopped"
                                             : std::format("Merged {} submaps ({} fused landmarks)",
