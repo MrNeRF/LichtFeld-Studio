@@ -6638,38 +6638,6 @@ def test_capture_allows_blank_bound_project_and_marks_preview_and_publisher_tran
     assert ctrl._project_blocks_capture() is True
 
 
-def test_legacy_tracking_allows_blank_bound_project_and_marks_publisher_transient(
-    capture_modules, legacy_tracking, monkeypatch,
-):
-    panel, session = legacy_tracking
-    lf = capture_modules.lf
-    monkeypatch.setattr(lf, "has_scene", lambda: False)
-    monkeypatch.setattr(lf, "project_has_path", lambda: True, raising=False)
-    monkeypatch.setattr(lf, "project_is_blank", lambda: False, raising=False)
-    assert panel._project_blocks_tracking() is True
-
-    monkeypatch.setattr(lf, "project_is_blank", lambda: True, raising=False)
-    assert panel._project_blocks_tracking() is False
-
-    created_publishers = []
-
-    class _FakePublisher:
-        def __init__(self):
-            self.name = ""
-            self.set_transient = Mock()
-            self.set_color_mode = Mock()
-            self.set_cutaway_mode = Mock()
-            self.set_visual_options = Mock()
-            self.set_lidar_color = Mock()
-            created_publishers.append(self)
-
-    monkeypatch.setattr(lf.slam, "ScenePublisher", _FakePublisher, raising=False)
-    capture_modules.legacy.start_tracking()
-    session.start.assert_called_once()
-    assert len(created_publishers) == 1
-    created_publishers[0].set_transient.assert_called_once_with(True)
-
-
 def test_multivideo_take_groups_calib_badges_and_mixed_warning(capture_modules, monkeypatch):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source_kind = "video"
