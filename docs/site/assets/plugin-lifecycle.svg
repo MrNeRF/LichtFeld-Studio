@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="580" viewBox="0 0 1200 580" role="img" aria-labelledby="title desc">
+  <title id="title">LichtFeld Studio v0.5.5 Plugin Lifecycle</title>
+  <desc id="desc">Plugins defined by pyproject.toml and __init__.py are discovered by PluginManager with isolated per-plugin .venv dependencies, register Panels, Operators, Menus, Tools, Properties, Signals, and Capabilities in on_load(), and support hot reload and CLI plugin check validation.</desc>
+  <defs>
+    <marker id="head-blue" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#1457ff"/>
+    </marker>
+    <marker id="head-green" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#059669"/>
+    </marker>
+    <marker id="head-warm" markerWidth="10" markerHeight="10" refX="7.5" refY="4.5" orient="auto">
+      <path d="M0.5,0.5 L8.5,4.5 L0.5,8.5 Z" fill="#c2410c"/>
+    </marker>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfefe"/>
+      <stop offset="1" stop-color="#f5f8fd"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="580" fill="url(#bg)"/>
+
+  <!-- Heading -->
+  <text x="56" y="56" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="30" font-weight="700">Plugin lifecycle &amp; v1 runtime contract</text>
+  <text x="56" y="86" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="16">Version-checked manifests, isolated per-plugin dependencies, registration hooks, and live hot reload.</text>
+
+  <!-- Stage labels -->
+  <text x="56" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">1 · PACKAGE</text>
+  <text x="334" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">2 · RESOLVE &amp; ISOLATE</text>
+  <text x="614" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">3 · REGISTER (on_load)</text>
+  <text x="928" y="130" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5" font-weight="700" letter-spacing="1.5">4 · ITERATE &amp; SHIP</text>
+
+  <!-- Stage 1: Package -->
+  <rect x="56" y="146" width="236" height="328" rx="16" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="76" y="178" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" font-weight="700">~/.lichtfeld/plugins/</text>
+
+  <rect x="74" y="196" width="200" height="148" rx="10" fill="#ffffff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="90" y="222" fill="#1457ff" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">pyproject.toml</text>
+  <text x="90" y="246" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">[tool.lichtfeld]</text>
+  <text x="90" y="266" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">plugin_api = "&gt;=1,&lt;2"</text>
+  <text x="90" y="286" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">lichtfeld_version =</text>
+  <text x="98" y="302" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">"&gt;=0.5.5"</text>
+  <text x="90" y="324" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">hot_reload = true</text>
+
+  <rect x="74" y="358" width="200" height="96" rx="10" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <text x="90" y="384" fill="#101828" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700">__init__.py</text>
+  <text x="90" y="408" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">def on_load(): ...</text>
+  <text x="90" y="428" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">def on_unload(): ...</text>
+  <text x="90" y="446" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11">panels/ · operators/ · ui/</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="292" y1="310" x2="324" y2="310" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 2: Resolve & Isolate -->
+  <rect x="334" y="146" width="238" height="328" rx="16" fill="#ffffff" stroke="#cfd8e3" stroke-width="1.5"/>
+  <text x="354" y="182" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="18" font-weight="700">PluginManager</text>
+
+  <rect x="352" y="202" width="202" height="114" rx="10" fill="#f4f7ff" stroke="#d9e2fa" stroke-width="1.5"/>
+  <text x="368" y="228" fill="#1457ff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Compatibility check</text>
+  <text x="368" y="250" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Validates host version,</text>
+  <text x="368" y="268" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">plugin_api range &amp;</text>
+  <text x="368" y="286" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">required_features</text>
+  <text x="368" y="306" fill="#667085" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">lf.plugins.FEATURES</text>
+
+  <rect x="352" y="332" width="202" height="122" rx="10" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <text x="368" y="358" fill="#047857" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Plugin-local .venv</text>
+  <text x="368" y="380" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">Installs project</text>
+  <text x="368" y="398" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">dependencies without</text>
+  <text x="368" y="416" fill="#475467" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12">polluting host Python</text>
+  <text x="368" y="440" fill="#047857" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11">project.dependencies</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="572" y1="310" x2="604" y2="310" stroke="#1457ff" stroke-width="2.4" marker-end="url(#head-blue)"/>
+
+  <!-- Stage 3: Registration -->
+  <rect x="614" y="146" width="272" height="328" rx="16" fill="#101828"/>
+  <text x="638" y="182" fill="#ffffff" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17.5" font-weight="700">on_load() Registration</text>
+  <text x="638" y="204" fill="#9db1d4" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12">lf.register_class(cls)</text>
+
+  <rect x="636" y="222" width="228" height="72" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="652" y="248" fill="#93c5fd" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">UI &amp; Commands</text>
+  <text x="652" y="270" fill="#cbd5e1" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">Panel · Menu · UI Hooks</text>
+  <text x="652" y="286" fill="#cbd5e1" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">Operator · lf.undo</text>
+
+  <rect x="636" y="306" width="228" height="72" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="652" y="332" fill="#6ee7b7" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Tools &amp; State</text>
+  <text x="652" y="354" fill="#cbd5e1" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">ToolDef · PropertyGroup</text>
+  <text x="652" y="370" fill="#cbd5e1" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">Signal · Capability</text>
+
+  <rect x="636" y="390" width="228" height="66" rx="10" fill="#1b2538" stroke="#2d3c59" stroke-width="1.2"/>
+  <text x="652" y="416" fill="#fdba74" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="13.5" font-weight="800">Training Control</text>
+  <text x="652" y="438" fill="#cbd5e1" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">ControlSession hooks</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="886" y1="224" x2="918" y2="224" stroke="#c2410c" stroke-width="2.4" marker-end="url(#head-warm)"/>
+  <line x1="886" y1="398" x2="918" y2="398" stroke="#059669" stroke-width="2.4" marker-end="url(#head-green)"/>
+
+  <!-- Stage 4: Iterate & Ship -->
+  <rect x="928" y="146" width="216" height="156" rx="16" fill="#fff7ef" stroke="#f5d3b3" stroke-width="1.5"/>
+  <rect x="946" y="164" width="128" height="24" rx="12" fill="#c2410c"/>
+  <text x="1010" y="180" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">CLI &amp; REGISTRY</text>
+  <text x="946" y="216" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Verify &amp; Publish</text>
+  <text x="946" y="240" fill="#c2410c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">plugin create | list</text>
+  <text x="946" y="260" fill="#c2410c" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">plugin check &lt;name&gt;</text>
+  <text x="946" y="284" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">Plugin Marketplace JSON</text>
+
+  <rect x="928" y="318" width="216" height="156" rx="16" fill="#f0fdf6" stroke="#bce5cd" stroke-width="1.5"/>
+  <rect x="946" y="336" width="110" height="24" rx="12" fill="#047857"/>
+  <text x="1001" y="352" text-anchor="middle" fill="#ffffff" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="10.5" font-weight="800">HOT RELOAD</text>
+  <text x="946" y="388" fill="#101828" font-family="'Space Grotesk', 'Manrope', 'Segoe UI', sans-serif" font-size="17" font-weight="700">Live File Watch</text>
+  <text x="946" y="410" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">on_unload() → reload</text>
+  <text x="946" y="428" fill="#475467" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="11.5">→ on_load()</text>
+  <text x="946" y="454" fill="#667085" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="11.5">+ debugpy IDE attach</text>
+
+  <!-- Hot reload feedback curve cleanly below cards back to on_load() -->
+  <path d="M1036,474 C1036,522 750,524 750,484" fill="none" stroke="#059669" stroke-width="1.8" stroke-dasharray="3 6" stroke-linecap="round" marker-end="url(#head-green)"/>
+  <text x="896" y="514" text-anchor="middle" fill="#047857" stroke="#f6f9fd" stroke-width="6" paint-order="stroke" stroke-linejoin="round" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12" font-weight="700">save file → clean unregister &amp; reload</text>
+
+  <!-- Footer note -->
+  <text x="56" y="556" fill="#8494a8" font-family="'Manrope', 'Segoe UI', sans-serif" font-size="12.5">Always pair every lf.register_class(cls) in on_load() with lf.unregister_class(cls) in reversed order inside on_unload().</text>
+</svg>

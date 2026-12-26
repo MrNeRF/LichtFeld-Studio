@@ -24,6 +24,8 @@ Related references: [Python Scripting & CUDA Tensors](/docs/python/scripting-and
 | **4. Operators & Capabilities** | Add reusable typed actions and cross-plugin APIs | `Operator`, `PropertyGroup`, `CapabilityRegistry` |
 | **5. Tools, Hooks & Publishing** | Register toolbar tools, training hooks, and publish to the Marketplace | `ToolDef`, `ControlSession`, `pyproject.toml` v1 |
 
+![LichtFeld Studio v0.5.5 plugin lifecycle from pyproject.toml discovery and isolated .venv through on_load() registration, hot reload, and plugin check](./assets/plugin-lifecycle.svg)
+
 ## Quick Start & Scaffolding
 
 ### Plugin Directory Layout

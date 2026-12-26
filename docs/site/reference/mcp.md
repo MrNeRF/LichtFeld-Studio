@@ -12,6 +12,8 @@ LichtFeld Studio `0.5.5` embeds a native **Model Context Protocol (MCP)** server
 
 ## Transport & Security Model
 
+![LichtFeld Studio 0.5.5 MCP architecture connecting clients over stdio bridge or localhost HTTP to 167 tools and 33 resources](../assets/mcp-architecture.svg)
+
 - **Default endpoint:** `http://127.0.0.1:45677/mcp` (starts automatically with the GUI; unavailable in `--headless` mode).
 - **Per-launch port isolation:** Start a second GUI instance with `--mcp-port=45678` (does not modify the saved preference).
 - **Wire naming rule:** Internal dotted names such as `scene.load_dataset` are normalized on the MCP wire by replacing `.` with `_` (`scene_load_dataset`). Both `tools/list` and `tools/call` use the underscored name.

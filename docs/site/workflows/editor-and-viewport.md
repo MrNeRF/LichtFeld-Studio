@@ -22,11 +22,23 @@ Activate **Select** (`1`) to isolate Gaussians with eight selection modes:
 - **Symlog Depth Box (Depth Filter)**: Constrains selection (and optional dimming/hiding outside the depth box) to a 3D near/far slice in the active camera's frame (`0` to `1000` scene units in perspective; negative near distances supported in orthographic views). Both sliders share a smooth **symlog curve** anchored to scene scale so millimeter edits near the camera and long-range sweeps share fine precision. In split-view mode, the panel you select in owns the depth filter independently.
 - **Crop filter & node scope**: Toggle **Crop Filter** to intersect selections with the active crop box/ellipsoid, or restrict selections to the currently selected scene nodes.
 
+![Brush selection tool highlighting targeted Gaussians with live brush radius preview](../assets/editor-brush-selection.webp)
+
+![Polygon selection tool with editable vertices and live modifier shortcuts](../assets/editor-polygon-selection.webp)
+
+![Ring selection isolating oversized transparent floaters by outer Gaussian ring](../assets/editor-ring-selection.webp)
+
+![Depth box frustum constraining selection to a specific depth slice](../assets/editor-depth-box.webp)
+
 ### Polygon Crop, Transform, Mirror & Alignment
 
 - **Crop Box, ROI & Polygon Crop**: Use the **Crop** and **ROI** tools on point clouds and splats to isolate regions non-destructively (or delete/crop inside or outside a drawn polygon selection).
 - **Transform & Mirror (`2`–`5`)**: Translate (`2`), Rotate (`3`), Scale (`4`), and **Mirror** (`5`) selected splats in place across the X (YZ plane), Y (XZ plane), or Z (XY plane) axis around the selection centroid—transforming positions, quaternion rotations, and spherical-harmonics coefficients consistently.
 - **3-Point Alignment (`6`)**: Pick three surface points directly on a splat to align the scene cleanly to the world axes and ground plane (forces the reference grid on during picking and supports undo).
+
+![Multi-splat composition with interactive transform gizmo across multiple scene nodes](../assets/editor-multi-transform.webp)
+
+![Three-point ground alignment snapping the scene up-axis with live edge measurements](../assets/editor-align-ground.webp)
 
 ### Real-World Metric Scaling (Measured Distance & AprilTags)
 
@@ -42,7 +54,11 @@ Open the docked **Histogram** panel to inspect distributions of Gaussian attribu
 - **Metrics**: `Opacity`, `Position X/Y/Z`, `Scale X/Y/Z`, `Scale Max`, `Volume`, `Anisotropy` (`max/min` scale—high values pinpoint spiky needle floaters), `Effective Rank` (`erank`: `1` = line-like, `2` = sheet-like, `3` = sphere-like), and `Distance` from the splat center.
 - **1D & 2D Filtering**: Zoom/brush ranges directly on the histogram (or compare two metrics in 2D) to select and delete transparent dust, distant sky floaters, or oversized blobs cleanly with full Undo support.
 
+![Bottom-docked Gaussian Analysis Histogram inspecting opacity distribution and range of interest](../assets/editor-histogram.webp)
+
 ### Split-View, Ground-Truth Compare, Splat Simplify & LOD
+
+![Interactive split-view comparison inspecting alignment between two splat models](../assets/editor-split-compare.webp)
 
 - **Split-View & GT Compare**: Compare two models, rendering modes, or a trained model directly against its original dataset camera photos (using per-camera `GTRenderCamera` framing, optional GT loss heatmap overlay, and synced or independent camera controls).
 - **Splat Simplify**: Open the **Splat Simplify** panel to decimate a static splat to a target Gaussian count (`simplify_target`), controlling `simplify_lod_base` and `simplify_opacity_prune_threshold` with live progress reporting.

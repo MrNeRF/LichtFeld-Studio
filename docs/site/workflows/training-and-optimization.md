@@ -20,6 +20,8 @@ Verify your training pipeline end-to-end with a 5-iteration headless MRNF pass o
 
 ## Optimization Strategies: `mrnf`, `mcmc`, and `igs+`
 
+![Live MRNF 3DGS training showing camera count, real-time loss curve, iteration progress, and Gaussian budget](../assets/training-mrnf-live.jpg)
+
 Choose the optimization strategy with `--strategy mrnf|mcmc|igs+` (or `"strategy"` in a `--config` JSON file):
 
 | Strategy | Default Budget & Refinement | Key Characteristics | Best For |
@@ -142,6 +144,8 @@ LichtFeld-Studio --headless \
 - **Color Variance Loss (`--color-variance-weight`, `--color-variance-warmup-iters`)**: SteadySplats color-variance regularizer that makes overlapping splats agree on color, dramatically reducing noise in [stochastic viewport rendering](/docs/workflows/editor-and-viewport/#stochastic-rendering) (try `--color-variance-weight 1 --color-variance-warmup-iters 15000`; requires FastGS without `--gut`, `--enable-mip`, masks, or `--enable-sparsity`).
 
 ### Region of Interest (`--cropbox*`) & Tiled Training
+
+![Interactive 3D bounding crop box and transform gizmo isolating a training region of interest](../assets/roi-crop-box.webp)
 
 Train a focused region—or tile a massive scene into independent runs—using `--cropbox`, `--cropbox-rotation`, `--cropbox-loss-weight`, `--cropbox-lr-scale`, `--cropbox-growth-inside`, and `--crop`:
 

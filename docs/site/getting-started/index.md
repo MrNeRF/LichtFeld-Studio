@@ -14,6 +14,8 @@ summary: System requirements, release installs, source builds, and a 5-minute ex
 
 ## What Is Included in v0.5.5
 
+![LichtFeld Studio 0.5.5 workspace showing the top toolbar, left tool rail, right Scene and Rendering docks, and an interactive 3D crop box](../assets/editor-workspace.webp)
+
 - **Capture & GPU SLAM**: Reconstruct camera trajectories and dense metric geometry directly from raw video (`.mp4`, `.mov`, `.m4v`, `.qt`), 360° equirectangular or packed dual-fisheye footage (`.insv`, `.osv`), rigid multi-camera rigs, and VI-MCAP / LiDAR captures such as the Tersus MVP-S1. See [Capture & GPU SLAM](/docs/workflows/capture-and-slam/).
 - **LibTorch-Free CUDA Training**: Train with **MRNF** (default), **MCMC**, or **IGS+**, using either the **SfM** or **LiDAR** training profile, optional 3DGUT lens distortion, learned skyspheres, DA3 depth/normal supervision, ROI crop boxes, and POPSpa sparsification. See [Training & Optimization](/docs/workflows/training-and-optimization/).
 - **Temporal 4DGS**: Train synchronized multiview sequences (`--temporal`), play back `.asog`, `.trigsbin`, temporal `.ply`, and numbered PLY sequences, and sample animated splats into frame sequences. See [Temporal 4DGS](/docs/workflows/temporal-4dgs/).

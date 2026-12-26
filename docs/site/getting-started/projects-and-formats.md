@@ -74,7 +74,11 @@ LichtFeld-Studio licht scene.licht --remove-checkpoints 7000,15000
 
 To keep every saved checkpoint during a training run instead of replacing the previous one, pass `--keep-all-checkpoints` (see [Training & Optimization](/docs/workflows/training-and-optimization/)).
 
+![Published SOG scene in LichtFeld Gallery (Botanical Garden, America House — Simon Bethke, CC BY-SA 4.0)](../assets/gallery-presentation.webp)
+
 ## Complete v0.5.5 Import & Export Format Guide
+
+![Export dialog listing all 10 supported v0.5.5 formats, SH degree, model selector, and provenance metadata toggle](../assets/export-dialog.webp)
 
 ### Static & LOD Gaussian Splat Formats
 

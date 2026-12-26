@@ -12,13 +12,7 @@ summary: Raw video to 3DGS via native CUDA SLAM, 360°/rig calibration, VI-MCAP/
 
 LichtFeld Studio v0.5.5 includes a native C++/CUDA SLAM pipeline that takes raw camera recordings directly to calibrated poses, metric geometry, unified masks, and ready-to-train 3DGS scenes—without waiting on external SfM tools.
 
-```mermaid
-flowchart LR
-  A["Capture Input\nVideo · 360° · Rig · VI-MCAP/LiDAR"] --> B["Color & Calibration\nHDR→SDR · 10-bit 3D LUT · Intrinsics"]
-  B --> C["GPU SLAM Tracking\nPopSift · BA · Loop Closure · LIO"]
-  C --> D["Dense Geometry & Masks\nDA3 Depth · TSDF · SAM 2.1"]
-  D --> E["Zero-Copy 3DGS Handoff\nor COLMAP Export"]
-```
+![LichtFeld Studio 0.5.5 GPU SLAM pipeline from raw video, 360°, multi-camera rigs, and VI-MCAP/LiDAR through LUT/SAM 2.1 preprocessing to zero-copy 3DGS or COLMAP](../assets/slam-pipeline.svg)
 
 ## Supported Capture Inputs
 

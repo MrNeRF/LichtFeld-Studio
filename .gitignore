@@ -65,6 +65,7 @@ tests/data/nn/*
 !tests/data/nn/lpips_crop_a.png
 !tests/data/nn/lpips_crop_b.png
 !tests/data/nn/semantic_people.png
+!docs/site/assets/**
 *.sqlite
 test.py
 *.nsys-rep

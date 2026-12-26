@@ -52,6 +52,8 @@ For full VS Code and Pyright configuration, see [IDE Setup & Debugging](/docs/gu
 
 `lf.Tensor` stores n-dimensional arrays on `"cuda"` or `"cpu"` with familiar creation helpers (`zeros`, `ones`, `full`, `arange`, `linspace`, `rand`, `randn`, `cat`, `stack`, `where`), element-wise operators, reductions, and zero-copy buffer bridges:
 
+![Python interop boundary: nanobind moves objects across Python and C++ while DLPack shares CUDA tensor buffers with zero copy](../assets/python-dlpack-architecture.svg)
+
 - **NumPy bridge**: `lf.Tensor.from_numpy(arr)` and `tensor.numpy()` copy cleanly across host and device (long transfers in `.cpu()`, `.cuda()`, `.sync()`, and `.numpy()` release the GIL).
 - **DLPack bridge**: `lf.Tensor.from_dlpack(obj)` and `tensor.__dlpack__()` interoperate directly with NumPy on CPU and PyTorch on CUDA without extra copies.
 - **Colormaps and matrices**: `lf.mat4(rows)` constructs 4x4 transform matrices; `lf.colormap(values, name="jet")` maps scalar `[N]` tensors to `[N, 3]` RGB colors (`"jet"` is the built-in colormap in `v0.5.5`).

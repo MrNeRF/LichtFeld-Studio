@@ -13,6 +13,8 @@ LichtFeld Studio v0.5.5 renders its workspace chrome, docked sidebars, floating 
 
 Keep document structure, static layout, theme palette values, and runtime behavior strictly separated:
 
+![Four-layer RmlUI architecture connecting .rml templates, .rcss layout, .theme.rcss tokens, and Python PanelStateBinding](../assets/rmlui-layers.svg)
+
 | Layer | File / Owner | Owns | Must NOT own |
 | --- | --- | --- | --- |
 | **Structure** | `.rml` | Semantic DOM hierarchy, stable IDs, shared classes, `data-model` / `data-value` / `data-event-*` bindings | Palette hex literals, layout math, business logic |
@@ -47,6 +49,10 @@ Choose the smallest surface that matches your interaction scope before authoring
 | **Context menu** | `Menu` class or `ui.begin_context_menu()` | Global context menu | Command lists attached to an item or click |
 
 Panels registered in `MAIN_PANEL_TAB` appear in the right sidebar's vertical category strip alongside Rendering and Training (`Ctrl+Tab` / `Ctrl+Shift+Tab` cycle categories). For `BOTTOM_DOCK` panels, use `lf.ui.set_bottom_dock_active_tab(panel_id)` to select a tab without changing collapse state, `lf.ui.activate_bottom_dock_tab(panel_id)` to select and expand the dock, and `lf.ui.is_bottom_dock_collapsed()` to inspect visibility.
+
+![Right-docked tabbed panels and viewport overlay chrome in LichtFeld Studio 0.5.5](../assets/editor-workspace.webp)
+
+![Undockable bottom-docked retained RmlUI panel showing live Gaussian histogram controls](../assets/editor-histogram.webp)
 
 ## Real `.rml`, `.rcss`, and Hybrid Panel Example
 

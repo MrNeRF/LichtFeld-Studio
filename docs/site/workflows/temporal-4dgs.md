@@ -12,6 +12,8 @@ summary: Synchronized multiview 4DGS training, capture manifests, .asog/.trigsbi
 
 LichtFeld Studio v0.5.5 supports end-to-end **4D Gaussian Splatting (4DGS)** across three distinct representations, each with its own playback and editing semantics:
 
+![Temporal 4DGS workflow from synchronized multi-view capture and sequence.json through --temporal training to .asog, .trigsbin, and Blender playback](../assets/temporal-4dgs-pipeline.svg)
+
 | Input | Scene Representation | Playback Behavior |
 | --- | --- | --- |
 | **Temporal Capture Dataset** (`sequence.json` or `frame_timestamps.json`) | Calibrated multiview cameras grouped by physical camera with per-observation `capture_seconds` | Previews synchronized camera observations and trains a continuous animated 4DGS model (`--temporal`) |
