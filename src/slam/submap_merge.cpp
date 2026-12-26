@@ -2133,6 +2133,33 @@ namespace lfs::slam {
         return std::format("{:02d}:{:02d}", hh, mm);
     }
 
+    // DJI timestamps in original filenames are local civil time. Only trust a zone
+    // when every clip in this stream independently agrees with its MP4 clock.
+    static std::optional<double> recordingZone(const std::vector<TakeGroupClipInput>& clips,
+                                               const std::vector<size_t>& ids) {
+        std::optional<double> zone;
+        for (const size_t i : ids) {
+            const std::string_view name = clips[i].label;
+            if (!name.starts_with("DJI_") || name.size() <= 18 || name[18] != '_' ||
+                name.substr(4, 14).find_first_not_of("0123456789") != std::string_view::npos)
+                return std::nullopt;
+            const auto iso = std::format("{}-{}-{}T{}:{}:{}", name.substr(4, 4), name.substr(8, 2),
+                                         name.substr(10, 2), name.substr(12, 2), name.substr(14, 2), name.substr(16, 2));
+            const double local = parseIso8601EpochSeconds(iso.c_str());
+            // Reject invalid civil dates or times that the container parser normalizes.
+            const std::chrono::sys_seconds time{std::chrono::seconds{static_cast<int64_t>(local)}};
+            if (local <= 0 || std::format("{:%Y%m%d%H%M%S}", time) != name.substr(4, 14))
+                return std::nullopt;
+            const double offset = local - clips[i].start_epoch_s;
+            const double rounded = std::round(offset / 3600.0) * 3600.0;
+            if (rounded < -12 * 3600 || rounded > 14 * 3600 ||
+                std::abs(offset - rounded) > 2.0 || (zone && *zone != rounded))
+                return std::nullopt;
+            zone = rounded;
+        }
+        return zone;
+    }
+
     std::vector<double> takeClockShifts(const std::vector<TakeGroupClipInput>& clips,
                                         const std::vector<std::string>& sources) {
         std::vector<double> shifts(clips.size(), 0.0);
@@ -2185,13 +2212,43 @@ namespace lfs::slam {
                     longest = std::max(longest, a.duration_s);
                 }
             }
-            if (deltas.size() < 3 || longest - shortest < 1.0)
-                return std::vector<double>(clips.size(), 0.0);
-            std::sort(deltas.begin(), deltas.end());
-            if (deltas.back() - deltas.front() > 0.5)
-                return std::vector<double>(clips.size(), 0.0);
+            if (deltas.empty() && streams.size() == 2 && reference.size() == ids.size() && ids.size() >= 2) {
+                // A timezone discrepancy can put the entire shoot outside the search radius.
+                // Require a complete sequence of long, distinct takes in the same order.
+                const auto a_zone = recordingZone(clips, reference);
+                const auto b_zone = recordingZone(clips, ids);
+                if (!a_zone || !b_zone || *a_zone == *b_zone)
+                    return shifts;
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const auto& a = clips[reference[k]];
+                    const auto& b = clips[ids[k]];
+                    const double delta = a.start_epoch_s - b.start_epoch_s;
+                    if (std::min(a.duration_s, b.duration_s) <= 2 * radius ||
+                        std::abs(a.duration_s - b.duration_s) > 2.0 ||
+                        std::abs(delta + *a_zone - *b_zone) > 15 * 60)
+                        return shifts;
+                    for (size_t j = 0; j < ids.size(); ++j) {
+                        const auto& other = clips[ids[j]];
+                        if ((j != k && std::abs(a.duration_s - other.duration_s) <= 2.0) ||
+                            (a.start_epoch_s < other.start_epoch_s + other.duration_s &&
+                             other.start_epoch_s < a.start_epoch_s + a.duration_s))
+                            return shifts;
+                    }
+                    deltas.push_back(delta);
+                }
+                std::sort(deltas.begin(), deltas.end());
+                if (deltas.back() - deltas.front() > 10.0)
+                    return shifts;
+            } else {
+                if (deltas.size() < 3 || longest - shortest < 1.0)
+                    return std::vector<double>(clips.size(), 0.0);
+                std::sort(deltas.begin(), deltas.end());
+                if (deltas.back() - deltas.front() > 0.5)
+                    return std::vector<double>(clips.size(), 0.0);
+            }
+            const double median = (deltas[(deltas.size() - 1) / 2] + deltas[deltas.size() / 2]) * 0.5;
             for (const size_t j : ids)
-                shifts[j] = deltas[deltas.size() / 2];
+                shifts[j] = median;
         }
         return shifts;
     }

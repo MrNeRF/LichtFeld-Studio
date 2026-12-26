@@ -421,6 +421,39 @@ namespace lfs::slam {
             EXPECT_EQ(seq_res.clip_group_index, (std::vector<int>{-1, -1, -1}));
         }
 
+        TEST(SlamSkyMaskTest, TakeClockOffsetsRequireIndependentZoneEvidenceForDistantClocks) {
+            constexpr double t = 1789969433.0;
+            std::vector<TakeGroupClipInput> clips = {
+                {t, 432.6, "DJI_20260921134352_0009_D.MP4"},
+                {t + 449, 538.9, "DJI_20260921135121_0010_D.MP4"},
+                {t + 25860, 434.2, "DJI_20260921135453_0113_D.MP4"},
+                {t + 26319, 539.3, "DJI_20260921140232_0114_D.MP4"}};
+            const std::vector<std::string> sources = {"a", "a", "b", "b"};
+            const auto shifts = takeClockShifts(clips, sources);
+            ASSERT_EQ(shifts, (std::vector<double>{0, 0, -25865, -25865}));
+            EXPECT_EQ(takeClockShifts(clips, {"z", "z", "b", "b"}),
+                      (std::vector<double>{25865, 25865, 0, 0}));
+            auto aligned = clips;
+            for (size_t i = 0; i < clips.size(); ++i)
+                aligned[i].start_epoch_s += shifts[i];
+            EXPECT_FALSE(computeSimultaneousTakeGroups(clips).has_simultaneous_groups);
+            EXPECT_EQ(computeSimultaneousTakeGroups(aligned).clip_group_index, (std::vector<int>{0, 1, 0, 1}));
+
+            const std::vector<double> none(4, 0);
+            clips[3].label = "DJI_20260921140192_0114_D.MP4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "renamed.mp4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "DJI_20260921150232_0114_D.MP4";
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].label = "DJI_20260921140233_0114_D.MP4";
+            clips[3].start_epoch_s += 1;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+            clips[3].start_epoch_s -= 1;
+            clips[3].duration_s = clips[1].duration_s = 433;
+            EXPECT_EQ(takeClockShifts(clips, sources), none);
+        }
+
         TEST(SlamSkyMaskTest, TakeClockOffsetsRequireConsistentDistinctAnchors) {
             std::vector<TakeGroupClipInput> clips = {
                 {120, 65, "b"},
