@@ -175,6 +175,18 @@ namespace lfs::slam {
         const SubmapMergeOptions& options = {},
         std::stop_token stop = {});
 
+    struct SubmapTrackingCounts {
+        size_t tracked = 0;
+        size_t lost = 0;
+
+        void record(const engine::TrackingStatus status) {
+            if (status == engine::TrackingStatus::Tracking)
+                ++tracked;
+            else if (status == engine::TrackingStatus::Lost)
+                ++lost;
+        }
+    };
+
     struct ParallelSubmapResult {
         std::unique_ptr<engine::SlamMap> merged_map;
         engine::CameraModel merged_camera;
@@ -192,6 +204,11 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
         std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
+
+        void addChunkCounts(const size_t frames, const SubmapTrackingCounts& counts) {
+            total_frames_processed += frames;
+            total_lost_frames += counts.lost;
+        }
     };
 
     // Serializes asynchronous parallel-submap preview and status callbacks under the

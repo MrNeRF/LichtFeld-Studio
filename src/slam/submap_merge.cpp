@@ -3514,8 +3514,6 @@ namespace lfs::slam {
         std::atomic<size_t> next_chunk{0};
         std::mutex progress_mutex;
         size_t completed_chunks = 0;
-        std::atomic<size_t> total_frames{0};
-        std::atomic<size_t> total_lost{0};
         std::atomic<size_t> total_sky_rejected{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -4079,8 +4077,7 @@ namespace lfs::slam {
                     double next_t = chunk.local_start_s;
                     const double step_s = 1.0 / std::max(1.0, options.target_fps);
                     size_t local_frames = 0;
-                    size_t local_tracked = 0;
-                    size_t local_lost = 0;
+                    SubmapTrackingCounts counts;
                     size_t local_keyframes = 0;
                     size_t local_rot_priors = 0;
                     bool local_has_attitude = false;
@@ -4334,10 +4331,7 @@ namespace lfs::slam {
                         clip_motion.observe(
                             fd.motion, tm.pose_cw.R,
                             tm.pose_valid && tm.status == engine::TrackingStatus::Tracking);
-                        if (tm.status == engine::TrackingStatus::Tracking)
-                            ++local_tracked;
-                        else if (tm.status == engine::TrackingStatus::Lost)
-                            ++local_lost;
+                        counts.record(tm.status);
                         if (tm.pose_valid) {
                             has_last_valid_pose = true;
                             last_valid_pose_cw = tm.pose_cw;
@@ -4432,7 +4426,7 @@ namespace lfs::slam {
                                     const auto fmeta = makeLivePreviewFrameMeta(fd, kps.size(), source_frame, true);
                                     auto live_snap = buildWorkerLiveSnapshot(
                                         eng, chunk, thumb_rgb, fmeta, tm, local_ref_thumbs, options,
-                                        local_frames, local_tracked,
+                                        local_frames, counts.tracked,
                                         total_sky_rejected.load(std::memory_order_relaxed),
                                         sky_tracker.lastSkyFraction(), exact_kfs, orphans,
                                         chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
@@ -4475,8 +4469,10 @@ namespace lfs::slam {
                             }
                         }
                     }
-                    total_frames.fetch_add(local_frames, std::memory_order_relaxed);
-                    total_lost.fetch_add(local_lost, std::memory_order_relaxed);
+                    {
+                        std::lock_guard lock(diag_mutex);
+                        out.addChunkCounts(local_frames, counts);
+                    }
 
                     // Polish each submap (loop closure, bounded Global BA, GPS metric alignment)
                     // before moving map data out into multi-video submap merge.
@@ -4504,7 +4500,7 @@ namespace lfs::slam {
                     if (live_preview_enabled && local_frames > 0 && eng.map().numKeyframes() > 0) {
                         completed_snap = buildWorkerLiveSnapshot(
                             eng, chunk, last_thumb_rgb, last_preview_meta, last_tm, local_ref_thumbs, options,
-                            local_frames, local_tracked,
+                            local_frames, counts.tracked,
                             total_sky_rejected.load(std::memory_order_relaxed),
                             sky_tracker.lastSkyFraction(), final_kfs, final_orphans,
                             chunk_dur_est, has_last_valid_pose, last_valid_pose_cw);
@@ -4754,8 +4750,6 @@ namespace lfs::slam {
             std::rethrow_exception(first_error);
         }
 
-        out.total_frames_processed = total_frames.load(std::memory_order_relaxed);
-        out.total_lost_frames = total_lost.load(std::memory_order_relaxed);
         out.total_sky_masked_keypoints = total_sky_rejected.load(std::memory_order_relaxed);
         out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
