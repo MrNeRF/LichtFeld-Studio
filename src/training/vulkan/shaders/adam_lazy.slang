@@ -21,12 +21,10 @@ struct LazyPush {
 AdamGroup adamGroup(uint slot) { return parameters.groups[slot]; }
 
 bool nonzero(float x) { return asuint(x) != 0; }
-// Clears a stored gradient once it is read.
-float take(Ptr<float, Access.ReadWrite> at) {
-    const float g = at[0];
-    if (nonzero(g))
+// Clears a stored gradient once every read of it has completed.
+void clearIfNonZero(Ptr<float, Access.ReadWrite> at) {
+    if (nonzero(at[0]))
         at[0] = 0;
-    return g;
 }
 void stepRows(LazyPush p, uint block, uint row, bool valid, uint lane) {
     float gradient[kMomentSlots][4];
@@ -35,10 +33,10 @@ void stepRows(LazyPush p, uint block, uint row, bool valid, uint lane) {
         [unroll] for (uint i = 0; i < 4; ++i) {
             gradient[slot][i] = 0;
             if (valid && ((p.slots >> slot) & 1) != 0 && i < slotWidth(slot))
-                gradient[slot][i] = take(elementAt<float>(p.gradients[slot], uint64_t(row) * slotWidth(slot) + i));
+                gradient[slot][i] = elementAt<float>(p.gradients[slot], uint64_t(row) * slotWidth(slot) + i)[0];
             bits |= asuint(gradient[slot][i]);
         }
-    if (!groupAny(bits != 0))
+    if (!groupAny(bits != 0, lane))
         return;
     prepareRows(p.slots, block, row, valid, lane);
     if (bits != 0) {
@@ -56,6 +54,15 @@ void stepRows(LazyPush p, uint block, uint row, bool valid, uint lane) {
             storeLazyTag(p.rowTags, p.rowTagCount, row, p.rowStep);
     }
     finishRows(p.slots, block, row, valid, lane);
+    // Clear gradients only after every read and contribution is complete so SPIRV-Cross
+    // on MoltenVK cannot forward PhysicalStorageBuffer loads past the store.
+    if (bits != 0) {
+        [unroll] for (uint slot = 0; slot < kRestSlot; ++slot)
+            [unroll] for (uint i = 0; i < 4; ++i) {
+                if (((p.slots >> slot) & 1) != 0 && i < slotWidth(slot))
+                    clearIfNonZero(elementAt<float>(p.gradients[slot], uint64_t(row) * slotWidth(slot) + i));
+            }
+    }
 }
 void settleRows(LazyPush p, uint block, uint row) {
     const uint missed = lazyFlushSteps(p.rowTags, p.rowTagCount, row, p.rowStep);
@@ -88,7 +95,7 @@ void stepSh<G : IShGradient>(LazyPush p, ShLayout sh, uint block, uint row, bool
 }
 void settleSh(LazyPush p, ShLayout sh, uint block, uint row, bool valid, uint lane) {
     const uint missed = valid ? lazyFlushSteps(p.shTags, p.shTagCount, row, p.shStep) : 0;
-    if (!groupAny(missed != 0))
+    if (!groupAny(missed != 0, lane))
         return;
     prepareSh(sh, block, row, valid, lane);
     if (missed != 0) {
@@ -169,12 +176,12 @@ result:
             if (valid)
                 for (uint a = 0; a < sh.active(); ++a)
                     bits |= asuint(source.load(a));
-            if (!groupAny(bits != 0))
+            if (!groupAny(bits != 0, lane))
                 continue;
             stepSh(p, sh, block, row, valid, lane, bits != 0, source);
             if (bits != 0)
                 for (uint a = 0; a < sh.active(); ++a)
-                    take(((Ptr<float, Access.ReadWrite>)source.address) + shRowIndex(1, a));
+                    clearIfNonZero(((Ptr<float, Access.ReadWrite>)source.address) + shRowIndex(1, a));
         } else if (lazyOperation == kStepShColour) {
             float3 colour = float3(0);
             if (valid) {
@@ -182,7 +189,7 @@ result:
                 colour = float3(at[0], at[1], at[2]);
             }
             const bool active = any(colour != 0);
-            if (!groupAny(active))
+            if (!groupAny(active, lane))
                 continue;
             ColourShGradient source = colourShGradient(colour, float3(0));
             if (active)

@@ -165,7 +165,7 @@ result:
         const bool valid = row < b.forward.count;
         const uint work = valid ? workOf(b.forward, row) : kInvisible;
         const bool used = blended(b.forward, work), mine = valid && used == (kStage == kUsedRows);
-        if (kStage == kUsedRows && !groupAny(mine))
+        if (kStage == kUsedRows && !groupAny(mine, lane))
             continue;
         prepareRows(f.stepSlots, block, row, valid, lane);
         if (mine) {

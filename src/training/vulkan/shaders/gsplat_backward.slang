@@ -47,7 +47,8 @@ void atomicAdd(Ptr<float, Access.ReadWrite> output, float value) {
     InterlockedAdd(output[0], value, previous);
 #else
     Ptr<uint, Access.ReadWrite> word = (Ptr<uint, Access.ReadWrite>)uint64_t(output);
-    uint observed = word[0];
+    uint observed;
+    InterlockedOr(word[0], 0u, observed);
     for (;;) {
         uint assumed = observed;
         InterlockedCompareExchange(word[0], assumed, asuint(asfloat(assumed) + value), observed);
@@ -289,6 +290,8 @@ void raster(GsplatRasterParams p, GsplatCamera camera, const uint tile, const ui
     int tileLast = -1;
     for (uint other = 0; other < waves; ++other)
         tileLast = max(tileLast, waveLasts[other]);
+    // Synchronize before returning on empty tiles so the next grid-stride tile cannot overwrite waveLasts early.
+    GroupMemoryBarrierWithGroupSync();
     // No pixel of the tile blended a later pair.
     const int begin = p.offsets[tile], end = min(p.offsets[tile + 1], tileLast + 1);
     for (int batchEnd = end - 1; batchEnd >= begin; batchEnd -= int(kBatch)) {

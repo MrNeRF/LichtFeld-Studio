@@ -174,6 +174,8 @@ result:
             }
             GroupMemoryBarrierWithGroupSync();
         }
+        // Synchronize after early exit (allDone != 0) so the next grid-stride tile cannot overwrite finished/quadrantSplats early.
+        GroupMemoryBarrierWithGroupSync();
         writePixel(p, left, at, empty);
         writePixel(p, right, at + uint2(1, 0), empty);
     }

@@ -238,7 +238,7 @@ void lazyShBlock(Fused f, BackPush b, uint block, uint lane) {
     const bool valid = row < p.count;
     const uint work = valid ? workOf(p, row) : kInvisible;
     const bool contributed = valid && blended(p, work);
-    if (!groupAny(contributed))
+    if (!groupAny(contributed, lane))
         return;
     const ShLayout sh = {p.shFormat, p.rest, p.activeBases};
     prepareSh(sh, block, row, valid, lane);
