@@ -2852,7 +2852,8 @@ namespace lfs::slam {
             lfs::core::native_fs::create_directories(options.camera_image_directory);
         }
         std::atomic<size_t> next_chunk{0};
-        std::atomic<size_t> completed_chunks{0};
+        std::mutex progress_mutex;
+        size_t completed_chunks = 0;
         std::atomic<size_t> total_frames{0};
         std::mutex err_mutex;
         std::mutex diag_mutex;
@@ -3295,8 +3296,10 @@ namespace lfs::slam {
                         out.decoder_fallback = out.decoder_fallback || diag.cpu_fallback;
                     }
 
-                    const size_t done = completed_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (on_progress) {
+                        // The callback updates a shared session snapshot. Publish completions in order.
+                        std::lock_guard lock(progress_mutex);
+                        const size_t done = ++completed_chunks;
                         on_progress(done, chunks.size(),
                                     std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(), local_frames));
                     }
