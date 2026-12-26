@@ -1,0 +1,42 @@
+{
+  "cameras": [
+    {
+      "name": "cam_front",
+      "video_stream_index": 0,
+      "active": true,
+      "projection_model": "OPENCV_FISHEYE",
+      "width": 1920,
+      "height": 1920,
+      "fx": 582.4,
+      "fy": 582.4,
+      "cx": 960.0,
+      "cy": 960.0,
+      "distortion_coefficients_k1_k2_k3_k4": [-0.0124, 0.0031, -0.0012, 0.0002],
+      "R_sr": [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0]
+      ],
+      "t_sr": [0.0, 0.0, 0.0]
+    },
+    {
+      "name": "cam_rear",
+      "video_stream_index": 1,
+      "active": true,
+      "projection_model": "OPENCV_FISHEYE",
+      "width": 1920,
+      "height": 1920,
+      "fx": 581.9,
+      "fy": 581.9,
+      "cx": 958.5,
+      "cy": 961.2,
+      "distortion_coefficients_k1_k2_k3_k4": [-0.0119, 0.0029, -0.0011, 0.0002],
+      "R_sr": [
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, -1.0]
+      ],
+      "t_sr": [0.0, 0.0, -0.036]
+    }
+  ]
+}

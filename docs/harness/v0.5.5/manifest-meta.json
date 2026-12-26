@@ -1,0 +1,53 @@
+{
+  "version": "0.5.5",
+  "tag": "v0.5.5",
+  "commit": "b496983141dc5beb77ebf3143259c94273f949df",
+  "commit_short": "b496983141",
+  "source_repo": "MrNeRF/LichtFeld-Studio",
+  "plugin_api_version": "1.0",
+  "supported_plugin_features": [
+    "capabilities.v1",
+    "menus.v1",
+    "operators.v1",
+    "panels.v1",
+    "settings.v1",
+    "signals.v1"
+  ],
+  "excluded_post_055": {
+    "cli_flags": [
+      "--schedule",
+      "--training-schedule"
+    ],
+    "cli_patterns": [
+      "multi-path -v/--view (passing multiple space-separated paths or repeating -v)"
+    ],
+    "python_symbols": [
+      "training_schedule",
+      "apply_training_schedule"
+    ],
+    "config_keys": [
+      "training_schedule",
+      "fast_schedule"
+    ],
+    "eval_metrics": [
+      "mean_alpha",
+      "mean_transmittance",
+      "frac_alpha_lt_99",
+      "frac_alpha_lt_90",
+      "splat_mean_opacity",
+      "splat_frac_gt_90",
+      "splat_frac_gt_99",
+      "splat_frac_lt_30",
+      "light_through"
+    ]
+  },
+  "counts": {
+    "cli_top_level_flags": 187,
+    "cli_subcommands": 10,
+    "mcp_tools": 167,
+    "mcp_resources": 33,
+    "optimization_config_keys": 152,
+    "lichtfeld_stub_files": 32,
+    "lfs_plugins_stub_files": 152
+  }
+}

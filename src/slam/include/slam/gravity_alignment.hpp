@@ -422,6 +422,80 @@ namespace lfs::slam {
         return estimateVisualGravity(centers, downs, surface_normals, normal_count);
     }
 
+    // When pitch varies widely, a stabilized camera can still keep its display
+    // horizontal axis level across many headings. Fit a plane through the origin.
+    template <typename Poses>
+    inline GravityAlignment estimateGravityFromLevelHorizons(
+        const Poses& poses, int display_rotation, const GravityAlignment& current = {}) {
+        if (current.available && current.source != GravitySource::VisualNormals)
+            return {};
+        if (poses.size() < 10)
+            return {};
+        const auto display_axes = [display_rotation](const auto& pose) {
+            const int degrees = pose.source_display_rotation >= 0 ? pose.source_display_rotation : display_rotation;
+            const auto down = DisplayOrientation(degrees).displayDownInCamera();
+            return std::array{pose.rotation * glm::dvec3(down.y, -down.x, 0.0), pose.rotation * down};
+        };
+        double scatter[3][3]{};
+        glm::dvec3 down_sum(0.0), right_sum(0.0);
+        for (const auto& pose : poses) {
+            const auto [r, d] = display_axes(pose);
+            if (!gravityDirectionValid(r) || !gravityDirectionValid(d))
+                return {};
+            down_sum += d;
+            right_sum += r;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    scatter[i][j] += r[i] * r[j];
+        }
+
+        double values[3]{}, axes[3][3]{};
+        detail::symmetricEigen3x3(scatter, values, axes);
+        // Reject narrow heading coverage, substantial roll and ambiguous nadir views.
+        const double count = static_cast<double>(poses.size());
+        // Two distinct headings always fit a plane, even with bank. Subtract the
+        // mean's squared length to lower-bound the second centered eigenvalue.
+        const double spread = values[1] / count - glm::dot(right_sum, right_sum) / (count * count);
+        // A banked partial pan can mimic a tilted horizon. Require the RMS
+        // out-of-plane component to be below 10% of the supported spread.
+        if (spread < 0.1 || values[0] >= 0.01 * spread * count)
+            return {};
+        glm::dvec3 vertical(axes[0][0], axes[1][0], axes[2][0]);
+        if (glm::dot(vertical, down_sum) < 0)
+            vertical = -vertical;
+        if (glm::dot(vertical, down_sum) < 0.4 * count)
+            return {};
+
+        // Dense normals can select a wall instead of the floor. Keep the surface
+        // estimate unless it is nearly orthogonal and inverts many cameras.
+        if (current.available && std::abs(glm::dot(vertical, current.down_map)) > 0.17364818) // sin(10 degrees)
+            return {};
+        size_t inverted = 0;
+        std::vector<double> errors;
+        errors.reserve(poses.size());
+        for (const auto& pose : poses) {
+            const auto [r, d] = display_axes(pose);
+            if (glm::dot(vertical, d) < -0.1)
+                return {};
+            if (current.available && glm::dot(current.down_map, d) < 0.0)
+                ++inverted;
+            const double tilt = glm::dot(vertical, r);
+            errors.push_back(glm::degrees(std::asin(std::min(1.0, std::abs(tilt)))));
+        }
+        if (current.available && inverted * 3 < poses.size())
+            return {};
+        GravityAlignment result;
+        result.down_map = vertical;
+        result.rotation = gravityShortestArc(vertical);
+        result.samples = errors.size();
+        result.median_degrees = gravityQuantile(errors, 0.5);
+        result.p95_degrees = gravityQuantile(std::move(errors), 0.95);
+        result.available = true;
+        result.source = GravitySource::VisualTrajectory;
+        result.status = "Visual upright estimate from camera orientation";
+        return result;
+    }
+
     // Builds a right-handed map -> COLMAP-ENU (+X East, +Y Down / -Y Up, +Z North)
     // world alignment from a verified SO(3) R_map_from_enu matrix whose columns are
     // East, North, and Up unit vectors expressed in raw map coordinates.

@@ -1,0 +1,76 @@
+{
+  "workflow": "train-and-export",
+  "description": "Load a COLMAP dataset, launch MRNF training, wait for progress via normalized runtime jobs, inspect state, and export PLY + SPZ.",
+  "steps": [
+    {
+      "action": "read_resource",
+      "uri": "lichtfeld://runtime/catalog"
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_load_dataset",
+      "arguments": {
+        "path": "docs/snippets/fixtures/mini-dataset",
+        "images_folder": "images",
+        "max_iterations": 7000,
+        "strategy": "mrnf"
+      }
+    },
+    {
+      "action": "read_resource",
+      "uri": "lichtfeld://scene/state"
+    },
+    {
+      "action": "call_tool",
+      "tool": "training_start",
+      "arguments": {}
+    },
+    {
+      "action": "call_tool",
+      "tool": "runtime_job_wait",
+      "arguments": {
+        "job_id": "training.main",
+        "until": "changed",
+        "timeout_ms": 5000
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "runtime_events_tail",
+      "arguments": {
+        "types": [
+          "training.progress",
+          "training.completed",
+          "training.stopped"
+        ],
+        "max_events": 20
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "training_get_state",
+      "arguments": {}
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_export_ply",
+      "arguments": {
+        "path": "/tmp/trained_scene.ply",
+        "sh_degree": 3
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_export_spz",
+      "arguments": {
+        "path": "/tmp/trained_scene.spz",
+        "sh_degree": 3
+      }
+    },
+    {
+      "action": "call_tool",
+      "tool": "scene_export_status",
+      "arguments": {}
+    }
+  ]
+}

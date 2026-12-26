@@ -12,9 +12,20 @@
 
 namespace lfs::slam::engine {
 
+    enum class InitStatus : uint8_t {
+        None = 0,
+        WaitingForFeatures,
+        RefPromotedSharper,
+        WaitingForMotion,
+        WaitingForSharperCommit,
+        Initialized,
+    };
+
     struct InitResult {
         bool initialized = false;
         bool metric_scale = false;
+        InitStatus status = InitStatus::None;
+        uint32_t sharp_promotions = 0;
         FrameData ref_frame;
         SE3 curr_pose_cw; // relative to ref_frame at Identity
         struct InitialPoint {
@@ -48,6 +59,8 @@ namespace lfs::slam::engine {
         FrameData ref_frame_;
         size_t frames_since_ref_ = 0;
         size_t low_parallax_wait_frames_ = 0;
+        size_t sharp_commit_wait_frames_ = 0;
+        uint32_t ref_sharp_promotions_ = 0;
     };
 
 } // namespace lfs::slam::engine

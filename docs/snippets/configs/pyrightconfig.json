@@ -1,0 +1,13 @@
+{
+  "include": ["."],
+  "extraPaths": [
+    "~/.lichtfeld/typings",
+    "docs/harness/v0.5.5/stubs"
+  ],
+  "stubPath": "docs/harness/v0.5.5/stubs",
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic",
+  "reportMissingModuleSource": "none",
+  "venvPath": ".",
+  "venv": ".venv"
+}

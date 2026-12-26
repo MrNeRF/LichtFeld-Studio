@@ -68,6 +68,8 @@ tests/data/nn/*
 !tests/media/test_mcp_media.py
 !docs/plugins/examples/**/*.py
 !docs/docs/development/node-graph/examples/*.py
+!docs/harness/scripts/*.py
+!docs/snippets/**/*.py
 !tools/*.py
 !tools/nn_export/export_lpips_weights.py
 !tools/nn_export/export_llmdet_weights.py
@@ -80,6 +82,7 @@ tests/data/nn/*
 !tests/data/nn/lpips_crop_a.png
 !tests/data/nn/lpips_crop_b.png
 !tests/data/nn/semantic_people.png
+!docs/site/assets/**
 *.sqlite
 test.py
 *.nsys-rep

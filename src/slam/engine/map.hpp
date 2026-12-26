@@ -10,6 +10,7 @@
 
 #include <Eigen/Core>
 #include <array>
+#include <core/tensor.hpp>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -107,6 +108,9 @@ namespace lfs::slam::engine {
         // Optional per-sensor sub-frame gyro rotation R_cam_s(t_frame_s)_from_cam_s(t_ref_local_s)
         // for asynchronous multi-camera rigs whose nearest frames differ by up to half a frame period.
         std::vector<Eigen::Matrix3d> sensor_subframe_R;
+        // Immutable RGB thumbnail/frame captured at tracking admission for optional async neural priors.
+        // Stored as shared_ptr<const Tensor> to preserve nothrow move/swap of FrameData and Initializer.
+        std::shared_ptr<const core::Tensor> neural_rgb;
 
         [[nodiscard]] const uint8_t* descRow(size_t i) const {
             return descriptors.data() + i * kRootSiftDim;

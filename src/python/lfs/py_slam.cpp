@@ -128,6 +128,7 @@ namespace lfs::python {
                 item["pose_revision"] = sample.pose_revision;
                 item["timestamp_s"] = sample.timestamp;
                 item["lens"] = sample.lens_index;
+                item["source_video_index"] = sample.source_video_index;
                 if (sample.image_path.empty())
                     item["image_path"] = nb::none();
                 else

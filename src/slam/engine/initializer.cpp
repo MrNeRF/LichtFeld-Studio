@@ -93,19 +93,27 @@ namespace lfs::slam::engine {
         ref_frame_ = {};
         frames_since_ref_ = 0;
         low_parallax_wait_frames_ = 0;
+        sharp_commit_wait_frames_ = 0;
+        ref_sharp_promotions_ = 0;
     }
 
     InitResult Initializer::tryInitialize(const FrameData& curr_frame) {
         InitResult result;
         const size_t min_obs = camera_.isRig() ? 120 : 100;
-        if (curr_frame.observations.size() < min_obs)
+        if (curr_frame.observations.size() < min_obs) {
+            result.status = InitStatus::WaitingForFeatures;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
+        }
 
         if (!has_ref_) {
             ref_frame_ = curr_frame;
             has_ref_ = true;
             frames_since_ref_ = 0;
             low_parallax_wait_frames_ = 0;
+            sharp_commit_wait_frames_ = 0;
+            ref_sharp_promotions_ = 0;
+            result.status = InitStatus::WaitingForMotion;
             return result;
         }
         ++frames_since_ref_;
@@ -125,6 +133,10 @@ namespace lfs::slam::engine {
             ref_frame_ = curr_frame;
             frames_since_ref_ = 0;
             low_parallax_wait_frames_ = 0;
+            sharp_commit_wait_frames_ = 0;
+            ref_sharp_promotions_ = 0;
+            result.raw_matches.clear();
+            result.status = InitStatus::WaitingForMotion;
             return result;
         }
 
@@ -135,8 +147,29 @@ namespace lfs::slam::engine {
         const double match_ratio = double(matches.size()) / double(min_frame_obs);
         const bool wide_baseline_step = (!camera_.isRig() && match_ratio < 0.45) ||
                                         (curr_frame.timestamp - ref_frame_.timestamp >= 0.20);
-        if (frames_since_ref_ < min_init_frames && !wide_baseline_step)
+        const bool sharper_ref_ready =
+            ref_frame_.sharpness > 0.0f && curr_frame.sharpness > 0.0f &&
+            matches.size() >= min_matches && match_ratio >= 0.45 &&
+            curr_frame.sharpness > 1.20f * ref_frame_.sharpness &&
+            curr_frame.observations.size() >= size_t(0.85 * double(ref_frame_.observations.size()));
+        auto promote_sharper_ref = [&]() -> InitResult {
+            ref_frame_ = curr_frame;
+            frames_since_ref_ = 0;
+            low_parallax_wait_frames_ = 0;
+            sharp_commit_wait_frames_ = 0;
+            ++ref_sharp_promotions_;
+            result.raw_matches.clear();
+            result.status = InitStatus::RefPromotedSharper;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
+        };
+        if (frames_since_ref_ < min_init_frames && !wide_baseline_step) {
+            if (sharper_ref_ready)
+                return promote_sharper_ref();
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
+            return result;
+        }
 
         // Collect unit rig-frame bearings for all matches.
         const size_t n = matches.size();
@@ -292,11 +325,18 @@ namespace lfs::slam::engine {
         }
 
         if (best_E_inliers < 35 && h_candidates.empty()) {
+            if (sharper_ref_ready)
+                return promote_sharper_ref();
             if (frames_since_ref_ > 60) {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
                 low_parallax_wait_frames_ = 0;
+                sharp_commit_wait_frames_ = 0;
+                ref_sharp_promotions_ = 0;
+                result.raw_matches.clear();
             }
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
         }
 
@@ -436,6 +476,8 @@ namespace lfs::slam::engine {
         const double min_p90_parallax = camera_.isRig() ? 3.5 : (mono_can_wait ? 6.0 : 3.0);
         if (!best_cand.valid || best_cand.points.size() < min_tri ||
             (best_cand.median_parallax_deg < min_med_parallax && best_cand.p90_parallax_deg < min_p90_parallax)) {
+            if (!passed_floor && sharper_ref_ready)
+                return promote_sharper_ref();
             if (mono_can_wait && passed_floor) {
                 ++low_parallax_wait_frames_;
             }
@@ -443,7 +485,24 @@ namespace lfs::slam::engine {
                 ref_frame_ = curr_frame;
                 frames_since_ref_ = 0;
                 low_parallax_wait_frames_ = 0;
+                sharp_commit_wait_frames_ = 0;
+                ref_sharp_promotions_ = 0;
+                result.raw_matches.clear();
             }
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
+            return result;
+        }
+
+        // Sharpness guard on KF 2 commit: defer up to 2 frames if the committing frame has a
+        // sharp blur dip relative to the locked reference while abundant overlap remains.
+        if (sharp_commit_wait_frames_ < 2 &&
+            ref_frame_.sharpness > 0.0f && curr_frame.sharpness > 0.0f &&
+            curr_frame.sharpness < 0.70f * ref_frame_.sharpness &&
+            best_cand.points.size() >= 140) {
+            ++sharp_commit_wait_frames_;
+            result.status = InitStatus::WaitingForSharperCommit;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
         }
 
@@ -899,6 +958,8 @@ namespace lfs::slam::engine {
                                            ba_poses, refined_points, refined_parallaxes,
                                            stereo_over_ba_ratios, stereo_over_temporal_ratios);
         if (!ba_ok && !use_metric_stereo) {
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
         }
 
@@ -925,21 +986,29 @@ namespace lfs::slam::engine {
                 if (!run_two_view_ba(fallback_pose, fallback_pts, false,
                                      ba_poses, refined_points, refined_parallaxes,
                                      stereo_over_ba_ratios, stereo_over_temporal_ratios)) {
+                    result.status = InitStatus::WaitingForMotion;
+                    result.sharp_promotions = ref_sharp_promotions_;
                     return result;
                 }
             }
         }
 
-        if (refined_points.size() < 45)
+        if (refined_points.size() < 45) {
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
+        }
         const double post_med_parallax = quantile(refined_parallaxes, 0.5);
         const double post_p90_parallax = quantile(refined_parallaxes, 0.9);
         const double req_med_parallax =
             (frames_since_ref_ < min_init_frames) ? 3.0 : (camera_.isRig() ? 1.5 : 1.1);
         const double req_p90_parallax =
             (frames_since_ref_ < min_init_frames) ? 5.5 : (camera_.isRig() ? 3.0 : 2.4);
-        if (post_med_parallax < req_med_parallax && post_p90_parallax < req_p90_parallax)
+        if (post_med_parallax < req_med_parallax && post_p90_parallax < req_p90_parallax) {
+            result.status = InitStatus::WaitingForMotion;
+            result.sharp_promotions = ref_sharp_promotions_;
             return result;
+        }
 
         if (wide_rig_metric_eligible) {
             LOG_INFO("Wide-baseline rig init stereo check: metric={} corrs={} ransac={} strict={} metric_pts={} st/ba={:.4f} (n={})",
@@ -952,6 +1021,8 @@ namespace lfs::slam::engine {
         }
 
         result.initialized = true;
+        result.status = InitStatus::Initialized;
+        result.sharp_promotions = ref_sharp_promotions_;
         result.metric_scale = use_metric_stereo;
         result.ref_frame = ref_frame_;
         result.curr_pose_cw = ba_poses[1].pose_cw;

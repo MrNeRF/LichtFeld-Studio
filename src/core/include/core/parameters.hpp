@@ -781,6 +781,7 @@ namespace lfs::core {
             bool slam_only = false;
             double slam_fps = 30.0;
             bool slam_no_dense = false;
+            bool slam_deterministic = false;
             std::string slam_packed_fisheye;
             bool slam_reverse_packed_lenses = false;
             bool slam_equirectangular = false;

@@ -1,0 +1,24 @@
+{
+  "frames": [
+    {
+      "frame": 0,
+      "seconds": 0.0,
+      "dataset": "frame_0000"
+    },
+    {
+      "frame": 1,
+      "seconds": 0.041667,
+      "dataset": "frame_0001"
+    },
+    {
+      "frame": 2,
+      "seconds": 0.083333,
+      "dataset": "frame_0002"
+    },
+    {
+      "frame": 3,
+      "seconds": 0.125,
+      "dataset": "frame_0003"
+    }
+  ]
+}

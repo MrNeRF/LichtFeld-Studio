@@ -78,6 +78,8 @@ namespace lfs::slam::engine {
 
     struct TrackingMetrics {
         TrackingStatus status = TrackingStatus::Initializing;
+        InitStatus init_status = InitStatus::None;
+        uint32_t init_sharp_promotions = 0;
         bool pose_valid = false;
         bool inserted_keyframe = false;
         bool relocalized = false;
@@ -176,6 +178,7 @@ namespace lfs::slam::engine {
             Eigen::Vector3d position = Eigen::Vector3d::Zero();
             Eigen::Vector2d prev_pixel = Eigen::Vector2d::Zero();
             Eigen::Vector2d init_pixel = Eigen::Vector2d::Zero();
+            float init_theta = 0.0f;
             float sigma_px = 1.0f;
             int octave = 0;
             std::array<float, 3> color{0.7f, 0.7f, 0.7f};
@@ -183,6 +186,7 @@ namespace lfs::slam::engine {
         };
 
         struct KltSeedContext {
+            SE3 prev_pose_cw;
             SE3 predicted_pose;
             std::optional<RotationPrior> rot_prior;
             std::optional<PositionPrior> pos_prior;
@@ -193,7 +197,9 @@ namespace lfs::slam::engine {
             double gps_median_err_m = 0.0;
             uint64_t start_warp_epoch = 0;
             bool imu_prior_used = false;
+            bool use_coarse_level = false;
             size_t seed_budget = 384;
+            float max_fb_err_px = 0.50f;
             std::vector<KltSeedPoint> points;
         };
 
@@ -285,8 +291,10 @@ namespace lfs::slam::engine {
         void updateCameraModel(const CameraModel& camera);
 
         // Optional neural global place descriptor + metric depth prior callback (DA3METRIC-LARGE).
-        // Invoked on the tracking thread only when creating a keyframe (`need_depth=true`)
-        // or relocalizing while lost (`need_depth=false`).
+        // Must be registered during initialization before processing frames and MUST be thread-safe:
+        // it may be invoked concurrently from the tracking thread (during initialization / bootstrap /
+        // relocalization) and from the asynchronous mapping worker thread. Exceptions thrown by the
+        // callback are treated as non-fatal warnings so optional neural priors never disrupt SLAM.
         struct NeuralPriorOutput {
             PlaceDatabase::NeuralSignature place_desc{};
             bool has_place = false;
@@ -297,12 +305,38 @@ namespace lfs::slam::engine {
             std::vector<float> depth_m; // [depth_h * depth_w] metric depth in meters (0 = invalid/edge).
         };
         using NeuralPlaceFn = std::function<bool(uint64_t frame_id, bool need_depth, NeuralPriorOutput& out)>;
+        using NeuralPlaceImageFn = std::function<bool(uint64_t frame_id, const core::Tensor& rgb,
+                                                      uint8_t mono_camera_index, bool need_depth,
+                                                      NeuralPriorOutput& out)>;
         [[nodiscard]] bool needsInitializerImage(uint64_t id) const {
             return (status_ == TrackingStatus::Initializing && initializer_.hasReference() &&
                     initializer_.referenceFrame().frame_id == id) ||
                    (submap_initializer_.hasReference() && submap_initializer_.referenceFrame().frame_id == id);
         }
         void setNeuralPlaceCallback(NeuralPlaceFn fn) { neural_place_fn_ = std::move(fn); }
+        void setNeuralPlaceImageCallback(NeuralPlaceImageFn fn) { neural_place_image_fn_ = std::move(fn); }
+
+        // Lock-free query for frontend workers to defer non-keyframe cross-lens stereo matching.
+        [[nodiscard]] bool isTrackingConfidently() const noexcept {
+            return tracking_confident_.load(std::memory_order_acquire);
+        }
+
+        // True when direct wide-baseline stereo depth constrains metric scale on every keyframe,
+        // preventing genuine scale drift so loops between trusted metric components stay rigid SE(3).
+        [[nodiscard]] bool isRigidScaleLockedMetricMap() const noexcept {
+            return camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
+                   (early_stereo_scale_confirmed_.load(std::memory_order_acquire) ||
+                    early_vi_rescaled_.load(std::memory_order_acquire));
+        }
+
+        // Centralized trusted metric-map classification across online, relocalization, and deferred loop paths.
+        [[nodiscard]] bool isMetricMap() const noexcept {
+            return early_vi_rescaled_.load(std::memory_order_acquire) ||
+                   isRigidScaleLockedMetricMap();
+        }
+
+        // Drain pending async mapping jobs cooperatively before tearing down external callbacks.
+        void drainMapping(const std::function<void()>& on_progress = {});
 
         // Stop background threads immediately.
         void stopWorkers();
@@ -366,22 +400,48 @@ namespace lfs::slam::engine {
                            bool wide_gps_search = false);
         bool relocalize(FrameData& frame, TrackingMetrics& metrics, bool* matched_recent = nullptr,
                         uint32_t* matched_kf_id = nullptr);
-        bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot) const;
+        bool stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, bool imu_rot,
+                             const SE3* prev_pose_override = nullptr) const;
         void runEarlyMonoIntrinsicsCalibration();
         bool runEarlyViMetricRescale();
         bool runEarlyStereoMetricRescale();
+        void initEligibleStereoPairs();
+        void populateStereoPartners(std::vector<Observation>& observations,
+                                    const std::vector<uint8_t>& descriptors,
+                                    const std::vector<Eigen::Matrix3d>& sensor_subframe_R) const;
         void triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync = nullptr);
         bool shouldInsertKeyframe(const FrameData& frame, size_t inliers, size_t klt_seed_count = 0,
                                   size_t frames_since_kf_override = 0) const;
-        void insertKeyframe(FrameData& frame);
+        bool insertKeyframe(FrameData& frame, std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
                               const std::vector<std::pair<int, int>>* init_matches = nullptr);
 
         // Background workers
+        struct MapJob {
+            uint32_t kf_id = 0;
+            bool pre_triangulated = false;
+            uint64_t pre_triangulated_warp_epoch = 0;
+            bool neural_attempted = false;
+            std::shared_ptr<const core::Tensor> neural_rgb;
+            uint8_t mono_camera_index = 0;
+        };
         void mappingLoop();
-        void processKeyframeMapping(uint32_t kf_id);
-        void triangulateWithNeighbors(uint32_t kf_id);
-        void seedMonocularDepthLandmarks(uint32_t kf_id);
+        void processKeyframeMapping(uint32_t kf_id, bool skip_triangulation = false,
+                                    uint64_t pre_tri_warp_epoch = 0, bool neural_attempted = false,
+                                    const core::Tensor* neural_rgb = nullptr,
+                                    uint8_t mono_camera_index = 0);
+        bool invokeNeuralPlaceSafe(uint64_t frame_id, const core::Tensor* rgb,
+                                   uint8_t mono_camera_index, bool need_depth,
+                                   NeuralPriorOutput& out) const noexcept;
+        void recordWorkerException(std::exception_ptr ep, std::string_view worker_name) noexcept;
+        void rethrowWorkerErrorIfAny();
+        [[nodiscard]] bool isKeyframeInTrustedMetricComponentLocked(const Keyframe& kf) const;
+        [[nodiscard]] bool areEndpointsTrustedMetricLocked(uint32_t kf_a_id, uint32_t kf_b_id) const;
+        [[nodiscard]] bool areEndpointsRigidScaleLockedLocked(uint32_t kf_a_id, uint32_t kf_b_id) const;
+        bool triangulateWithNeighbors(uint32_t kf_id,
+                                      std::optional<uint64_t> expected_warp_epoch = std::nullopt);
+        void seedMonocularDepthLandmarks(uint32_t kf_id,
+                                         std::optional<uint64_t> expected_warp_epoch = std::nullopt);
         void applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const;
         void fuseWithNeighbors(uint32_t kf_id);
         void runLocalBA(uint32_t kf_id);
@@ -471,6 +531,7 @@ namespace lfs::slam::engine {
         bool probation_from_clip_reloc_ = false;
         double last_kf_time_ = -1.0;
         size_t frames_since_kf_ = 0;
+        size_t kf_post_sift_inliers_ = 0;
         uint32_t last_tracked_ref_kf_ = 0;
         size_t consecutive_lost_frames_ = 0;
         std::deque<double> recent_steps_;
@@ -503,7 +564,7 @@ namespace lfs::slam::engine {
         // Async mapping queue.
         std::mutex map_queue_mutex_;
         std::condition_variable map_queue_cv_;
-        std::deque<uint32_t> map_queue_;
+        std::deque<MapJob> map_queue_;
         bool mapper_stop_ = false;
         bool mapper_pause_req_ = false;
         bool mapper_paused_ = false;
@@ -535,10 +596,27 @@ namespace lfs::slam::engine {
         std::atomic<size_t> loop_checks_{0};
         std::atomic<size_t> loop_candidates_{0};
         std::atomic<size_t> loop_closures_{0};
+        std::atomic<bool> tracking_confident_{false};
+        std::atomic<bool> has_any_gps_telemetry_{false};
         size_t last_live_gps_ba_kfs_ = 0;
+        size_t last_live_gps_ba_attempted_kfs_ = 0;
         size_t last_gps_dt_search_kfs_ = 0;
         size_t last_local_gps_fit_kfs_ = 0;
         uint64_t last_local_gps_fit_warp_epoch_ = UINT64_MAX;
+
+        // Shared background worker exception boundary (prevents std::terminate from jthread workers).
+        std::mutex worker_error_mutex_;
+        std::exception_ptr worker_error_;
+        std::atomic<bool> worker_failed_{false};
+        std::function<void()> mapper_fault_hook_;
+        std::function<void()> loop_fault_hook_;
+
+        struct StereoPairSpec {
+            unsigned s1 = 0;
+            unsigned s2 = 0;
+            double baseline = 0.0;
+        };
+        std::vector<StereoPairSpec> eligible_stereo_pairs_;
 
         // Cached GPS/gimbal alignment anchors (guarded by map_.mutex) for live tracking & recovery.
         struct CachedGpsAnchor {
@@ -579,7 +657,9 @@ namespace lfs::slam::engine {
         int early_mono_calib_passes_ = 0;
         double early_mono_initial_fx_ = 0.0;
         std::unordered_set<uint32_t> atlas_submap_roots_;
+        std::unordered_set<uint32_t> unscaled_submap_roots_;
         NeuralPlaceFn neural_place_fn_;
+        NeuralPlaceImageFn neural_place_image_fn_;
         std::atomic<bool> mono_metric_scale_initialized_{false};
         std::atomic<bool> early_vi_rescaled_{false};
         size_t next_early_vi_kf_attempt_ = 25;

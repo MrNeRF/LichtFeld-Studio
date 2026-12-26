@@ -1,0 +1,316 @@
+from __future__ import annotations
+import uuid
+import time
+import threading
+import copy
+from _lfs_path_io import Path
+import lichtfeld as lf
+from .gallery_messages import tr, localize_message
+from .gallery_actions import gallery_actions
+from .gallery_transfer_ui import TransferEstimate, processing_detail, transfer_bytes_label, transfer_metrics, transfer_phase, transfer_rows
+from .gallery_sync import get_gallery_sync, friendly_error, file_stamp
+from .gallery_sync_steps import LocalUpdateSteps, DownloadOpenSteps, PublishSteps
+from .gallery_sync_facts import asset_sync_state as _asset_sync_state, conflict_groups as _conflict_groups, stored_local_scene, combine_camera_tracks
+from .gallery_view import capture_view, restore_view
+from .portal_gallery import domain_tokens, UNSUPPORTED_PORTAL
+from . import gallery_preparation
+from .portal_security import redact, safe_filename, checked_portal_url
+from .gallery_logging import failure as log_failure, safe_url, stage as log_stage
+
+class GalleryController:
+
+    @property
+    def service(self):
+        ...
+
+    @service.setter
+    def service(self, value):
+        ...
+
+    def __init__(self):
+        ...
+
+    def _select_step_message(self, machine):
+        ...
+
+    @property
+    def _message(self):
+        ...
+
+    @_message.setter
+    def _message(self, value):
+        ...
+
+    def _set_publish_operation(self, project, title):
+        ...
+
+    def _active_import_steps(self):
+        ...
+
+    def _active_preparation_steps(self):
+        ...
+
+    def _account_changed(self, _state):
+        ...
+
+    def preferences(self):
+        ...
+
+    @property
+    def upload_format(self):
+        ...
+
+    @upload_format.setter
+    def upload_format(self, value):
+        ...
+
+    def update_all(self, assets):
+        ...
+
+    def _advance_update_all(self):
+        ...
+
+    def _record_batch_failure(self, entry, message):
+        ...
+
+    def command(self, name, job_id=None):
+        ...
+
+    def publish_asset(self, asset, details, upload_format, *, update=False, publish_as_new=False):
+        ...
+
+    def publish_unlinked_scene(self, asset, details, upload_format):
+        ...
+
+    def _publish_closed_asset(self, asset, details, upload_format, *, update, publish_as_new, handoff=None):
+        ...
+
+    def replace_published_asset(self, asset, scene, upload_format):
+        ...
+
+    def resolve_asset(self, asset, details, *, apply_only=False):
+        ...
+
+    def _begin_settings_apply(self, asset, scene, metadata, *, publish=False, replace_content=False, use_gallery_environment=False, preserve_local_content=False):
+        ...
+
+    def _finish_settings_apply(self):
+        ...
+
+    def _fail_settings_apply(self, error):
+        ...
+
+    def _resolve_pending_uploads(self, project_id, scene_id, identity, continuation):
+        ...
+
+    def confirm_action(self, key, title, continuation):
+        ...
+
+    def _show_confirmation(self, *, metadata_only=False):
+        ...
+
+    @staticmethod
+    def safe_filename(title):
+        ...
+
+    def _open_job_scene(self, job_id):
+        ...
+
+    def open_portal(self, scene, action='open'):
+        ...
+
+    def _copy_share_link(self, scene):
+        ...
+
+    def pull_asset(self, asset, scene, destination=None, *, open_after=False):
+        ...
+
+    def _finish_pulls(self):
+        ...
+
+    def subscribe(self, callback):
+        ...
+
+    def snapshot(self):
+        ...
+
+    def undo_records(self, state=None):
+        ...
+
+    def _account_linking(self):
+        ...
+
+    def undo_pull(self, job_id=None):
+        ...
+
+    def _finish_undo_pull(self):
+        ...
+
+    def _record_undo_failure(self, pending, message, backup_missing=False):
+        ...
+
+    def phase(self):
+        ...
+
+    def refresh(self, *, force=False):
+        ...
+
+    def _schedule_poll(self):
+        ...
+
+    def _poll(self):
+        ...
+
+    def _work_pending(self):
+        ...
+
+    def _poll_body(self):
+        ...
+
+    def _transfer_speed_and_eta(self, jobs, stage):
+        ...
+
+    def _publish_runtime_state(self, snapshot):
+        ...
+
+    def _dispatch(self, name, args):
+        ...
+
+    def _panel_busy(self):
+        ...
+
+    def _metadata_busy(self):
+        ...
+
+    def _check_identity(self):
+        ...
+
+    def _clearable_jobs(self):
+        ...
+
+    def _acquire_native_use(self, job_id):
+        ...
+
+    def _release_native_use(self):
+        ...
+
+    def _refresh_model(self):
+        ...
+
+    def _advance_phases(self):
+        ...
+
+    def _discard_update_preview(self):
+        ...
+
+    def _action_show_recovery_folder(self):
+        ...
+
+    @staticmethod
+    def _details(details):
+        ...
+
+    def _project_identity(self):
+        ...
+
+    def _save_current_project(self, continuation, *, expected_project=None):
+        ...
+
+    def _finish_current_project_save(self):
+        ...
+
+    def _cancel_current_project_save(self):
+        ...
+
+    def _review_publish(self, scene, details, upload_format, publish_as_new, *, update=False, expected_commit=None):
+        ...
+
+    def _publish(self, metadata, *, expected_project=None, environment_source=None, upload_format='studio', update=False, save_project=True, expected_commit=None):
+        ...
+
+    def _patch_saved_update(self, metadata, project_id, path, *, update, expected_commit=None):
+        ...
+
+    def _publish_saved(self, metadata, project_id, path, identity, environment_source=None, upload_format='studio', *, update=False, expected_commit=None):
+        ...
+
+    @staticmethod
+    def _pin_publish_preview(metadata, path, commit):
+        ...
+
+    def _owns_export(self, state):
+        ...
+
+    def _cancel_own_export(self):
+        ...
+
+    def _remove_preparation(self, export):
+        ...
+
+    def _finish_export(self):
+        ...
+
+    def _action_resume(self, job_id):
+        ...
+
+    def _action_pause(self):
+        ...
+
+    def _import_download(self, job):
+        ...
+
+    def _register_download(self, job, identity):
+        ...
+
+    def _finish_register_download(self, job):
+        ...
+
+    def _open_download(self, job, identity):
+        ...
+
+    def _finish_import(self):
+        ...
+
+    @staticmethod
+    def _mark_viewing_copy(index, project):
+        ...
+
+    def _link_saved_download(self, job_id, path, expected_project_id, *, local_fields=None):
+        ...
+
+    def _action_update_local(self, job_id):
+        ...
+
+    def _staged_nodes(self, path):
+        ...
+
+    @staticmethod
+    def _visible_splats():
+        ...
+
+    def _begin_local_update(self, job, project):
+        ...
+
+    def _finish_local_update(self, job):
+        ...
+
+    def _prepare_update_backup(self, job):
+        ...
+
+    def _recover_failed_update(self, update, exc):
+        ...
+
+    def _finish_update_save(self, job):
+        ...
+
+    def _apply_local_update(self, scene, incoming, job, update):
+        ...
+
+def get_gallery_controller():
+    ...
+
+def conflict_groups(asset, link, local, remote, *, apply_only=False, saved_stamp='', closed=False):
+    ...
+
+def asset_sync_state(project=None, link=None, scene=None, jobs=(), *, checked=False, phase='idle', storage_issue=False, cached_projection=None, established=True):
+    ...

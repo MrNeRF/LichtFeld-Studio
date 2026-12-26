@@ -1256,6 +1256,7 @@ namespace lfs::slam::engine {
         }
 
         current_clip_id_ = clip_id;
+        tracking_confident_.store(false, std::memory_order_release);
         has_prev_frame_ = false;
         has_velocity_ = false;
         coasted_frames_ = 0;
@@ -1290,6 +1291,7 @@ namespace lfs::slam::engine {
 
     SlamEngine::SlamEngine(const CameraModel& camera, EngineConfig config, std::stop_token stop)
         : camera_(camera), config_(config), stop_(stop), initializer_(camera), submap_initializer_(camera) {
+        initEligibleStereoPairs();
         if (!config_.deterministic_ordered_mapping) {
             mapper_thread_ = std::jthread([this] { mappingLoop(); });
             if (config_.enable_loop_closure)
@@ -1299,6 +1301,260 @@ namespace lfs::slam::engine {
 
     SlamEngine::~SlamEngine() {
         stopWorkers();
+    }
+
+    void SlamEngine::initEligibleStereoPairs() {
+        eligible_stereo_pairs_.clear();
+        if (!camera_.isRig() || camera_.maxPairwiseBaseline() < 0.05)
+            return;
+        const unsigned n_sensors = camera_.sensorCount();
+        constexpr std::array<double, 5> kTestDepths = {0.5, 1.5, 5.0, 20.0, 100.0};
+        auto pair_has_fov_overlap = [&](const unsigned sa, const unsigned sb) -> bool {
+            const auto check_dir = [&](const unsigned src, const unsigned dst) -> bool {
+                const int sw = camera_.width(src);
+                const int sh = camera_.height(src);
+                if (sw <= 0 || sh <= 0)
+                    return false;
+                const Eigen::Vector3d orig = camera_.sensorOriginInRig(src);
+                const Eigen::Matrix3d R_rs = camera_.R_sr(src).transpose();
+                for (int gy = 0; gy < 5; ++gy) {
+                    const double v = (double(gy) + 0.5) * double(sh) / 5.0;
+                    for (int gx = 0; gx < 7; ++gx) {
+                        const double u = (double(gx) + 0.5) * double(sw) / 7.0;
+                        const auto b = camera_.unprojectSensor(src, {u, v});
+                        if (!b)
+                            continue;
+                        const Eigen::Vector3d dir = (R_rs * (*b)).normalized();
+                        for (const double d : kTestDepths) {
+                            Eigen::Vector2d uv_dst;
+                            if (camera_.projectRig(dst, orig + d * dir, uv_dst, true))
+                                return true;
+                        }
+                    }
+                }
+                return false;
+            };
+            return check_dir(sa, sb) || check_dir(sb, sa);
+        };
+        for (unsigned s1 = 0; s1 < n_sensors; ++s1) {
+            if (!camera_.usesSensor(s1))
+                continue;
+            for (unsigned s2 = s1 + 1; s2 < n_sensors; ++s2) {
+                if (!camera_.usesSensor(s2))
+                    continue;
+                const double b = camera_.baseline(s1, s2);
+                if (b < 0.05)
+                    continue;
+                if (pair_has_fov_overlap(s1, s2))
+                    eligible_stereo_pairs_.push_back({s1, s2, b});
+            }
+        }
+        std::stable_sort(eligible_stereo_pairs_.begin(), eligible_stereo_pairs_.end(),
+                         [](const StereoPairSpec& a, const StereoPairSpec& b) {
+                             return a.baseline > b.baseline;
+                         });
+    }
+
+    void SlamEngine::populateStereoPartners(std::vector<Observation>& observations,
+                                            const std::vector<uint8_t>& descriptors,
+                                            const std::vector<Eigen::Matrix3d>& sensor_subframe_R) const {
+        if (eligible_stereo_pairs_.empty() || observations.empty() ||
+            descriptors.size() < observations.size() * kRootSiftDim)
+            return;
+        for (const auto& obs : observations) {
+            if (obs.stereo_partner >= 0)
+                return;
+        }
+        const unsigned n_sensors = camera_.sensorCount();
+        std::vector<std::vector<uint32_t>> sensor_obs_indices(n_sensors);
+        std::vector<std::vector<uint8_t>> sensor_descs(n_sensors);
+        for (size_t i = 0; i < observations.size(); ++i) {
+            const unsigned s = observations[i].sensor;
+            if (s >= n_sensors)
+                continue;
+            sensor_obs_indices[s].push_back(uint32_t(i));
+            const uint8_t* row = descriptors.data() + i * kRootSiftDim;
+            sensor_descs[s].insert(sensor_descs[s].end(), row, row + kRootSiftDim);
+        }
+
+        std::vector<DescriptorBatchItem> stereo_items;
+        std::vector<DescriptorBatchPair> stereo_pairs;
+        std::vector<std::pair<unsigned, unsigned>> stereo_sensors;
+        std::vector<int> sensor_item_idx(n_sensors, -1);
+        for (const auto& pc : eligible_stereo_pairs_) {
+            if (pc.s1 >= n_sensors || pc.s2 >= n_sensors)
+                continue;
+            if (sensor_obs_indices[pc.s1].empty() || sensor_obs_indices[pc.s2].empty())
+                continue;
+            if (sensor_item_idx[pc.s1] < 0) {
+                sensor_item_idx[pc.s1] = int(stereo_items.size());
+                stereo_items.push_back({sensor_descs[pc.s1], uint32_t(sensor_obs_indices[pc.s1].size())});
+            }
+            if (sensor_item_idx[pc.s2] < 0) {
+                sensor_item_idx[pc.s2] = int(stereo_items.size());
+                stereo_items.push_back({sensor_descs[pc.s2], uint32_t(sensor_obs_indices[pc.s2].size())});
+            }
+            stereo_pairs.push_back({uint32_t(sensor_item_idx[pc.s1]), uint32_t(sensor_item_idx[pc.s2])});
+            stereo_sensors.emplace_back(pc.s1, pc.s2);
+        }
+        if (stereo_pairs.empty())
+            return;
+
+        SiftMatchConfig scfg;
+        scfg.max_ratio = 0.80f;
+        scfg.max_distance = 0.72f;
+        scfg.cross_check = true;
+        scfg.min_num_matches = 4;
+        const auto stereo_matches = matchSiftGpuBatch(stereo_items, stereo_pairs, scfg);
+        const SE3 id_pose;
+        for (size_t p = 0; p < stereo_matches.size(); ++p) {
+            const auto [s1, s2] = stereo_sensors[p];
+            const bool has_sub1 = s1 < sensor_subframe_R.size() && sensor_subframe_R[s1].allFinite();
+            const bool has_sub2 = s2 < sensor_subframe_R.size() && sensor_subframe_R[s2].allFinite();
+            for (const auto& [m1, m2] : stereo_matches[p]) {
+                const uint32_t o1_idx = sensor_obs_indices[s1][size_t(m1)];
+                const uint32_t o2_idx = sensor_obs_indices[s2][size_t(m2)];
+                auto& o1 = observations[o1_idx];
+                auto& o2 = observations[o2_idx];
+                if (o1.stereo_partner >= 0 || o2.stereo_partner >= 0)
+                    continue;
+                const auto tri = triangulateRigObservations(
+                    id_pose, o1.rig_origin, o1.rig_dir,
+                    id_pose, o2.rig_origin, o2.rig_dir);
+                if (!tri.valid)
+                    continue;
+                Eigen::Vector3d p_s1 = camera_.R_sr(s1) * tri.position + camera_.t_sr(s1);
+                Eigen::Vector3d p_s2 = camera_.R_sr(s2) * tri.position + camera_.t_sr(s2);
+                if (has_sub1)
+                    p_s1 = sensor_subframe_R[s1] * p_s1;
+                if (has_sub2)
+                    p_s2 = sensor_subframe_R[s2] * p_s2;
+                Eigen::Vector2d uv1, uv2;
+                if (!camera_.projectSensor(s1, p_s1, uv1, true) ||
+                    !camera_.projectSensor(s2, p_s2, uv2, true))
+                    continue;
+                if ((uv1 - o1.pixel).squaredNorm() <= 6.25 &&
+                    (uv2 - o2.pixel).squaredNorm() <= 6.25) {
+                    o1.stereo_partner = int32_t(o2_idx);
+                    o2.stereo_partner = int32_t(o1_idx);
+                }
+            }
+        }
+    }
+
+    bool SlamEngine::invokeNeuralPlaceSafe(const uint64_t frame_id,
+                                           const core::Tensor* rgb,
+                                           const uint8_t mono_camera_index,
+                                           const bool need_depth,
+                                           NeuralPriorOutput& out) const noexcept {
+        if (!neural_place_image_fn_ && !neural_place_fn_)
+            return false;
+        try {
+            if (neural_place_image_fn_) {
+                if (!rgb || !rgb->is_valid())
+                    return false;
+                return neural_place_image_fn_(frame_id, *rgb, mono_camera_index, need_depth, out);
+            }
+            return neural_place_fn_(frame_id, need_depth, out);
+        } catch (const std::exception& e) {
+            LOG_WARN("Optional neural place prior failed on frame {}: {}", frame_id, e.what());
+            return false;
+        } catch (...) {
+            LOG_WARN("Optional neural place prior failed with unknown exception on frame {}", frame_id);
+            return false;
+        }
+    }
+
+    void SlamEngine::recordWorkerException(std::exception_ptr ep, const std::string_view worker_name) noexcept {
+        try {
+            if (ep) {
+                try {
+                    std::rethrow_exception(ep);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("SLAM {} worker failed with exception: {}", worker_name, e.what());
+                } catch (...) {
+                    LOG_ERROR("SLAM {} worker failed with unknown exception", worker_name);
+                }
+            }
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): noexcept error logging guard
+        }
+        {
+            std::lock_guard lock(worker_error_mutex_);
+            if (!worker_error_)
+                worker_error_ = std::move(ep);
+        }
+        worker_failed_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(map_queue_mutex_);
+            mapper_stop_ = true;
+            mapper_busy_ = false;
+            mapper_pause_req_ = false;
+            mapper_paused_ = true;
+        }
+        map_queue_cv_.notify_all();
+        {
+            std::lock_guard lock(loop_queue_mutex_);
+            loop_stop_ = true;
+            loop_busy_ = false;
+            loop_pause_req_ = false;
+            loop_paused_ = true;
+        }
+        loop_queue_cv_.notify_all();
+    }
+
+    void SlamEngine::rethrowWorkerErrorIfAny() {
+        if (!worker_failed_.load(std::memory_order_acquire))
+            return;
+        std::exception_ptr ep;
+        {
+            std::lock_guard lock(worker_error_mutex_);
+            ep = worker_error_;
+        }
+        if (ep)
+            std::rethrow_exception(ep);
+    }
+
+    bool SlamEngine::isKeyframeInTrustedMetricComponentLocked(const Keyframe& kf) const {
+        if (!isMetricMap())
+            return false;
+        const uint32_t root = (kf.spanning_root != 0) ? kf.spanning_root : kf.id;
+        return !unscaled_submap_roots_.contains(root);
+    }
+
+    bool SlamEngine::areEndpointsTrustedMetricLocked(const uint32_t kf_a_id, const uint32_t kf_b_id) const {
+        if (!isMetricMap())
+            return false;
+        const auto ka = map_.getKeyframe(kf_a_id);
+        const auto kb = map_.getKeyframe(kf_b_id);
+        if (!ka || !kb)
+            return false;
+        return isKeyframeInTrustedMetricComponentLocked(*ka) &&
+               isKeyframeInTrustedMetricComponentLocked(*kb);
+    }
+
+    bool SlamEngine::areEndpointsRigidScaleLockedLocked(const uint32_t kf_a_id, const uint32_t kf_b_id) const {
+        if (!isRigidScaleLockedMetricMap())
+            return false;
+        return areEndpointsTrustedMetricLocked(kf_a_id, kf_b_id);
+    }
+
+    void SlamEngine::drainMapping(const std::function<void()>& on_progress) {
+        if (config_.deterministic_ordered_mapping)
+            return;
+        for (;;) {
+            bool done = false;
+            {
+                std::unique_lock lock(map_queue_mutex_);
+                done = map_queue_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                    return (map_queue_.empty() && !mapper_busy_) || mapper_stop_;
+                });
+            }
+            if (done)
+                break;
+            if (on_progress)
+                on_progress();
+        }
     }
 
     void SlamEngine::stopWorkers() {
@@ -1460,13 +1716,23 @@ namespace lfs::slam::engine {
     }
 
     TrackingMetrics SlamEngine::processFrame(FrameData& frame) {
+        rethrowWorkerErrorIfAny();
+        if (frame.motion.position_enu.has_value() ||
+            (frame.motion.gps_track && !frame.motion.gps_track->samples.empty())) {
+            has_any_gps_telemetry_.store(true, std::memory_order_release);
+        }
         TrackingMetrics metrics;
         metrics.features = frame.observations.size();
         frame.landmark_ids.assign(frame.observations.size(), 0);
         frame.pose_valid = false;
 
         if (status_ == TrackingStatus::Initializing) {
+            tracking_confident_.store(false, std::memory_order_release);
+            if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10)
+                populateStereoPartners(frame.observations, frame.descriptors, frame.sensor_subframe_R);
             const auto init = initializer_.tryInitialize(frame);
+            metrics.init_status = init.status;
+            metrics.init_sharp_promotions = init.sharp_promotions;
             if (!init.initialized) {
                 metrics.status = TrackingStatus::Initializing;
                 buildLiveMatches(frame, 0, &init.raw_matches);
@@ -1498,9 +1764,10 @@ namespace lfs::slam::engine {
             kf1->motion = init.ref_frame.motion;
             kf1->sensor_subframe_R = init.ref_frame.sensor_subframe_R;
             kf1->place_sig = map_.place_db.computeSignature(kf1->descriptors, kf1->observations.size());
-            if (neural_place_fn_) {
+            if (neural_place_image_fn_ || neural_place_fn_) {
                 NeuralPriorOutput prio;
-                if (neural_place_fn_(kf1->frame_id, /*need_depth=*/!camera_.isRig(), prio))
+                if (invokeNeuralPlaceSafe(kf1->frame_id, init.ref_frame.neural_rgb.get(), kf1->mono_camera_index,
+                                          /*need_depth=*/!camera_.isRig(), prio))
                     applyNeuralPriorToKeyframe(*kf1, prio);
             }
             kf1->spanning_parent = 0;
@@ -1529,9 +1796,10 @@ namespace lfs::slam::engine {
             kf2->motion = frame.motion;
             kf2->sensor_subframe_R = frame.sensor_subframe_R;
             kf2->place_sig = map_.place_db.computeSignature(kf2->descriptors, kf2->observations.size());
-            if (neural_place_fn_) {
+            if (neural_place_image_fn_ || neural_place_fn_) {
                 NeuralPriorOutput prio;
-                if (neural_place_fn_(kf2->frame_id, /*need_depth=*/!camera_.isRig(), prio))
+                if (invokeNeuralPlaceSafe(kf2->frame_id, frame.neural_rgb.get(), kf2->mono_camera_index,
+                                          /*need_depth=*/!camera_.isRig(), prio))
                     applyNeuralPriorToKeyframe(*kf2, prio);
             }
             kf2->spanning_parent = 1;
@@ -1687,6 +1955,7 @@ namespace lfs::slam::engine {
             prev_frame_ = frame;
             has_prev_frame_ = true;
             curr_frame_ = frame;
+            tracking_confident_.store(true, std::memory_order_release);
 
             metrics.status = TrackingStatus::Tracking;
             metrics.pose_valid = true;
@@ -1986,9 +2255,10 @@ namespace lfs::slam::engine {
                     if (reloc_probation_ == 0)
                         probation_from_clip_reloc_ = false;
                 } else if (rot_prior && coasted_frames_ < 2 && has_prev_frame_) {
-                    // Allow up to 2 blurred/whip-pan coasted frames during IMU-guided probation
-                    // before rolling back a valid relocalization.
+                    // Allow up to 2 weak/blurred coasted frames during IMU-assisted relocalization
+                    // probation, keeping trajectory provisional until a sharp frame confirms.
                     ++coasted_frames_;
+                    tracking_confident_.store(false, std::memory_order_release);
                     metrics.status = TrackingStatus::Tracking;
                     metrics.pose_valid = false;
                     curr_frame_ = frame;
@@ -2174,14 +2444,22 @@ namespace lfs::slam::engine {
                     std::lock_guard lock(map_.mutex);
                     kf_count = map_.numKeyframes();
                 }
+                if (clip_started_empty_map_ && !clip_reloc_active_ && consecutive_lost_frames_ >= 15 &&
+                    !config_.deterministic_ordered_mapping) {
+                    drainMapping();
+                    std::lock_guard lock(map_.mutex);
+                    kf_count = map_.numKeyframes();
+                }
                 if (clip_started_empty_map_ && !clip_reloc_active_ && kf_count <= 14 && consecutive_lost_frames_ >= 15) {
                     pauseWorkers();
                     {
                         std::lock_guard lock(map_.mutex);
                         map_.clear();
                         atlas_submap_roots_.clear();
+                        unscaled_submap_roots_.clear();
                     }
                     resumeWorkers();
+                    tracking_confident_.store(false, std::memory_order_release);
                     initializer_.reset();
                     submap_initializer_.reset();
                     mono_metric_scale_initialized_.store(false, std::memory_order_release);
@@ -2201,6 +2479,8 @@ namespace lfs::slam::engine {
                 // map intact for PlaceDB loop merging while initializing a new submap component
                 // so tracking never stays permanently dead for the rest of the sequence.
                 if (!clip_reloc_active_ && kf_count > 14 && consecutive_lost_frames_ >= 16) {
+                    if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10)
+                        populateStereoPartners(frame.observations, frame.descriptors, frame.sensor_subframe_R);
                     const auto sub_init = submap_initializer_.tryInitialize(frame);
                     if (sub_init.initialized) {
                         SE3 T_root_cw{};
@@ -2241,9 +2521,11 @@ namespace lfs::slam::engine {
                         kf1->landmark_ids.assign(kf1->observations.size(), 0);
                         kf1->motion = sub_init.ref_frame.motion;
                         kf1->place_sig = map_.place_db.computeSignature(kf1->descriptors, kf1->observations.size());
-                        if (neural_place_fn_) {
+                        if (neural_place_image_fn_ || neural_place_fn_) {
                             NeuralPriorOutput prio;
-                            if (neural_place_fn_(kf1->frame_id, /*need_depth=*/!camera_.isRig(), prio))
+                            if (invokeNeuralPlaceSafe(kf1->frame_id, sub_init.ref_frame.neural_rgb.get(),
+                                                      kf1->mono_camera_index,
+                                                      /*need_depth=*/!camera_.isRig(), prio))
                                 applyNeuralPriorToKeyframe(*kf1, prio);
                         }
                         kf1->spanning_parent = 0;
@@ -2270,9 +2552,10 @@ namespace lfs::slam::engine {
                         kf2->landmark_ids.assign(kf2->observations.size(), 0);
                         kf2->motion = frame.motion;
                         kf2->place_sig = map_.place_db.computeSignature(kf2->descriptors, kf2->observations.size());
-                        if (neural_place_fn_) {
+                        if (neural_place_image_fn_ || neural_place_fn_) {
                             NeuralPriorOutput prio;
-                            if (neural_place_fn_(kf2->frame_id, /*need_depth=*/!camera_.isRig(), prio))
+                            if (invokeNeuralPlaceSafe(kf2->frame_id, frame.neural_rgb.get(), kf2->mono_camera_index,
+                                                      /*need_depth=*/!camera_.isRig(), prio))
                                 applyNeuralPriorToKeyframe(*kf2, prio);
                         }
                         if (!sub_init.metric_scale && !camera_.isRig() &&
@@ -2353,6 +2636,8 @@ namespace lfs::slam::engine {
                             map_.recordTrackedPose(added2->frame_id, added2->timestamp, added2->id, added2->pose_cw, false,
                                                    added2->clip_id, added2->mono_camera_index, &meta2);
                             atlas_submap_roots_.insert(new_kf1_id);
+                            if (!sub_init.metric_scale)
+                                unscaled_submap_roots_.insert(new_kf1_id);
                             map_.bumpGeometryVersion();
                         }
 
@@ -2592,8 +2877,7 @@ namespace lfs::slam::engine {
             }
 
             ++frames_since_kf_;
-            if (shouldInsertKeyframe(frame, metrics.inliers)) {
-                insertKeyframe(frame);
+            if (shouldInsertKeyframe(frame, metrics.inliers) && insertKeyframe(frame, start_warp_epoch)) {
                 metrics.inserted_keyframe = true;
                 if (!early_mono_calibrated_ && !camera_.isRig() && camera_.monoCameraCount() == 1) {
                     const bool auto_est = camera_.monoCalibration().isAutoEstimated();
@@ -2705,21 +2989,39 @@ namespace lfs::slam::engine {
 
             prev_frame_ = frame;
             has_prev_frame_ = true;
+            if (metrics.inserted_keyframe) {
+                kf_post_sift_inliers_ = 0;
+            } else if (frames_since_kf_ == 1) {
+                kf_post_sift_inliers_ = metrics.inliers;
+            }
             if (!metrics.relocalized && reloc_probation_ == 0)
                 last_confirmed_ = ConfirmedPose{frame.pose_cw, frame.motion, frame.timestamp, frame.frame_id};
             metrics.status = TrackingStatus::Tracking;
             metrics.pose_valid = true;
             metrics.pose_cw = frame.pose_cw;
             metrics.ref_keyframe_id = frame.ref_keyframe_id;
+            tracking_confident_.store(status_ == TrackingStatus::Tracking && reloc_probation_ == 0 &&
+                                          coasted_frames_ == 0,
+                                      std::memory_order_release);
         } else {
             metrics.status = TrackingStatus::Lost;
             metrics.pose_valid = false;
             has_prev_frame_ = false;
+            kf_post_sift_inliers_ = 0;
+            tracking_confident_.store(false, std::memory_order_release);
         }
 
         curr_frame_ = frame;
         return metrics;
     }
+
+    namespace {
+        double kltAreaScale(const CameraModel& camera, const unsigned sensor) {
+            const double w = double(std::max(1, camera.width(sensor)));
+            const double h = double(std::max(1, camera.height(sensor)));
+            return std::clamp(std::sqrt((w * h) / (1280.0 * 720.0)), 0.5, 1.0);
+        }
+    } // namespace
 
     bool SlamEngine::hasKltTrackingSupport(const uint32_t clip_id, const uint8_t mono_camera_index) const {
         if (camera_.isRig() || status_ != TrackingStatus::Tracking || !has_prev_frame_ ||
@@ -2728,12 +3030,15 @@ namespace lfs::slam::engine {
             prev_frame_.observations.size() != prev_frame_.landmark_ids.size()) {
             return false;
         }
+        const unsigned sensor = camera_.primarySensor(mono_camera_index);
+        const double area_s = kltAreaScale(camera_, sensor);
+        const size_t min_seed = static_cast<size_t>(std::clamp(std::lround(80.0 * area_s), 40L, 80L));
         size_t valid_lms = 0;
         for (const uint32_t lm_id : prev_frame_.landmark_ids) {
             if (lm_id != 0)
                 ++valid_lms;
         }
-        return valid_lms >= 80;
+        return valid_lms >= min_seed;
     }
 
     bool SlamEngine::canUseKltNonKeyframe(const uint32_t clip_id, const uint8_t mono_camera_index) const {
@@ -2763,6 +3068,7 @@ namespace lfs::slam::engine {
         };
         std::vector<PrevCand> cands;
         cands.reserve(prev_frame_.observations.size());
+        SE3 prev_pose_cw = prev_frame_.pose_cw;
         {
             std::lock_guard lock(map_.mutex);
             out.start_warp_epoch = map_.warp_epoch;
@@ -2774,7 +3080,7 @@ namespace lfs::slam::engine {
             if (!map_.trajectory.empty() && map_.trajectory.back().frame_id == prev_frame_.frame_id) {
                 const SE3 resolved = map_.resolvePose(map_.trajectory.back());
                 if (resolved.finite())
-                    prev_frame_.pose_cw = resolved;
+                    prev_pose_cw = resolved;
             }
             std::unordered_set<uint32_t> seen;
             seen.reserve(prev_frame_.observations.size());
@@ -2788,18 +3094,25 @@ namespace lfs::slam::engine {
                 }
             }
         }
-        if (cands.size() < 80)
+        const unsigned sensor = camera_.primarySensor(mono_camera_index);
+        const double area_s = kltAreaScale(camera_, sensor);
+        const size_t min_seed = static_cast<size_t>(std::clamp(std::lround(80.0 * area_s), 40L, 80L));
+        const size_t min_proj = static_cast<size_t>(std::clamp(std::lround(70.0 * area_s), 35L, 70L));
+        // Keep tight 0.50 px FB consistency at >=720p while allowing slightly more subpixel
+        // tolerance (0.55 px) on noisy/low-res sensors so valid subpixel tracks survive.
+        out.max_fb_err_px = (area_s < 0.85) ? 0.55f : 0.50f;
+        if (cands.size() < min_seed)
             return false;
 
         // Predict pose using the exact same constant-velocity + IMU rotation + GPS guard as processFrame.
-        SE3 predicted_pose = prev_frame_.pose_cw;
+        SE3 predicted_pose = prev_pose_cw;
         if (has_velocity_) {
             const double raw_dt = timestamp - prev_frame_.timestamp;
             const double dt_pred =
                 (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 2.5) ? raw_dt : last_velocity_dt_;
             const Eigen::Matrix<double, 6, 1> xi_step = velocity_twist_ * dt_pred;
             if (xi_step.allFinite())
-                predicted_pose = expSE3(xi_step) * prev_frame_.pose_cw;
+                predicted_pose = expSE3(xi_step) * prev_pose_cw;
         }
         if (motion.rotation_enabled && prev_frame_.motion.rotation_enabled) {
             const bool use_vi = live_vi.valid && live_vi.clip_id == clip_id &&
@@ -2813,7 +3126,7 @@ namespace lfs::slam::engine {
                     R_delta * interval->current_from_previous * R_delta.transpose();
             }
             if (interval) {
-                const Eigen::Matrix3d R_prior = interval->current_from_previous * prev_frame_.pose_cw.R;
+                const Eigen::Matrix3d R_prior = interval->current_from_previous * prev_pose_cw.R;
                 const Eigen::Vector3d C_pred = predicted_pose.center();
                 predicted_pose.R = R_prior;
                 predicted_pose.t = -(R_prior * C_pred);
@@ -2842,7 +3155,7 @@ namespace lfs::slam::engine {
                     if (const auto prev_enu = framePositionEnu(
                             prev_frame_.motion, gps_anchor.timeOffsetFor(prev_frame_.clip_id, prev_frame_.motion))) {
                         const Eigen::Vector3d prev_gps = gps_anchor.mapCenter(*prev_enu);
-                        const Eigen::Vector3d c_step = prev_frame_.pose_cw.center() + (gc - prev_gps);
+                        const Eigen::Vector3d c_step = prev_pose_cw.center() + (gc - prev_gps);
                         if ((c_step - gc).norm() / std::max(1e-8, gps_anchor.scale) < pred_gate_m + 0.5)
                             c_guided = c_step;
                     }
@@ -2850,11 +3163,11 @@ namespace lfs::slam::engine {
                 }
             }
         }
+        out.prev_pose_cw = prev_pose_cw;
         out.predicted_pose = predicted_pose;
 
         // Project valid candidates into the predicted frame, preferring crisp fine-scale landmarks
         // (octave <= 1) that track cleanly under L0 SE(2) KLT patches, then uniformly subsampling.
-        const unsigned sensor = camera_.primarySensor(mono_camera_index);
         std::vector<KltSeedPoint> fine_projected;
         std::vector<KltSeedPoint> coarse_projected;
         fine_projected.reserve(cands.size());
@@ -2863,7 +3176,7 @@ namespace lfs::slam::engine {
             Eigen::Vector2d uv;
             if (!camera_.projectRig(sensor, predicted_pose * c.pos, uv, true, 6.0))
                 continue;
-            KltSeedPoint sp{c.lm_id, c.pos, c.prev_px, uv, c.sigma_px, c.octave, c.color, c.desc};
+            KltSeedPoint sp{c.lm_id, c.pos, c.prev_px, uv, 0.0f, c.sigma_px, c.octave, c.color, c.desc};
             if (c.octave <= 1)
                 fine_projected.push_back(std::move(sp));
             else
@@ -2871,7 +3184,7 @@ namespace lfs::slam::engine {
         }
         std::vector<KltSeedPoint> projected;
         const size_t total_proj = fine_projected.size() + coarse_projected.size();
-        if (total_proj < 70)
+        if (total_proj < min_proj)
             return false;
         if (max_points > 0 && fine_projected.size() >= max_points) {
             projected.reserve(max_points);
@@ -2895,6 +3208,43 @@ namespace lfs::slam::engine {
                 }
             }
         }
+        // Seed local in-plane patch rotation only when predicted rotation warrants it (>1.5 deg),
+        // and engage the 4th coarse pyramid level only under rapid rotation or large pixel motion.
+        const double pred_rot_deg =
+            Eigen::AngleAxisd(predicted_pose.R * prev_pose_cw.R.transpose()).angle() * kRadToDeg;
+        double max_disp_px = 0.0;
+        for (const auto& sp : projected) {
+            const double disp = (sp.init_pixel - sp.prev_pixel).norm();
+            if (std::isfinite(disp) && disp > max_disp_px)
+                max_disp_px = disp;
+        }
+        out.use_coarse_level = (pred_rot_deg > 2.5 || max_disp_px > 24.0);
+        if (pred_rot_deg > 1.5) {
+            const Eigen::Vector3d prev_right_world =
+                prev_pose_cw.R.transpose() * (camera_.R_sr(sensor).transpose() * Eigen::Vector3d::UnitX());
+            for (auto& sp : projected) {
+                const Eigen::Vector3d p_prev = prev_pose_cw * sp.position;
+                const double d_prev_norm = p_prev.norm();
+                if (!(d_prev_norm > 1e-3))
+                    continue;
+                const Eigen::Vector3d pos_off = sp.position + (0.01 * d_prev_norm) * prev_right_world;
+                Eigen::Vector2d uv_prev0, uv_prev1, uv_curr1;
+                if (!camera_.projectRig(sensor, p_prev, uv_prev0, false) ||
+                    !camera_.projectRig(sensor, prev_pose_cw * pos_off, uv_prev1, false) ||
+                    !camera_.projectRig(sensor, predicted_pose * pos_off, uv_curr1, false)) {
+                    continue;
+                }
+                const Eigen::Vector2d d_prev = uv_prev1 - uv_prev0;
+                const Eigen::Vector2d d_curr = uv_curr1 - sp.init_pixel;
+                if (d_prev.squaredNorm() > 1e-4 && d_curr.squaredNorm() > 1e-4) {
+                    const double cross = d_prev.x() * d_curr.y() - d_prev.y() * d_curr.x();
+                    const double dot = d_prev.x() * d_curr.x() + d_prev.y() * d_curr.y();
+                    const double theta = std::atan2(cross, dot);
+                    if (std::isfinite(theta))
+                        sp.init_theta = std::clamp(static_cast<float>(theta), -0.6f, 0.6f);
+                }
+            }
+        }
         out.seed_budget = max_points > 0 ? max_points : projected.size();
         out.points = std::move(projected);
         return true;
@@ -2906,6 +3256,7 @@ namespace lfs::slam::engine {
                                     TrackingMetrics& metrics,
                                     const bool prev_was_klt,
                                     KltCommitStatus* status_out) {
+        rethrowWorkerErrorIfAny();
         auto reject = [&](KltCommitStatus st) {
             if (status_out)
                 *status_out = st;
@@ -2914,10 +3265,13 @@ namespace lfs::slam::engine {
         metrics = {};
         metrics.features = seed.points.size();
         metrics.imu_prior_used = seed.imu_prior_used;
-        if (tracked.size() < 65)
+        const unsigned sensor = camera_.primarySensor(frame.mono_camera_index);
+        const double area_s = kltAreaScale(camera_, sensor);
+        const size_t min_tracked = static_cast<size_t>(std::clamp(std::lround(65.0 * area_s), 32L, 65L));
+        const double max_rmse_px = std::clamp(1.85 * std::sqrt(area_s), 1.65, 1.85);
+        if (tracked.size() < min_tracked)
             return reject(KltCommitStatus::LowTracked);
 
-        const unsigned sensor = camera_.primarySensor(frame.mono_camera_index);
         std::vector<PoseOnlyObs> pose_obs;
         pose_obs.reserve(tracked.size());
         std::vector<size_t> valid_tracked_indices;
@@ -2931,7 +3285,7 @@ namespace lfs::slam::engine {
             pose_obs.push_back({sp.position, t.pixel, static_cast<uint8_t>(sensor), iv, false});
             valid_tracked_indices.push_back(i);
         }
-        if (pose_obs.size() < 65)
+        if (pose_obs.size() < min_tracked)
             return reject(KltCommitStatus::LowTracked);
 
         const auto t_opt = Clock::now();
@@ -2941,10 +3295,10 @@ namespace lfs::slam::engine {
 
         const double min_ratio = prev_was_klt ? 0.50 : 0.30;
         const size_t min_ratio_inliers =
-            std::max<size_t>(65u, static_cast<size_t>(min_ratio * double(seed.points.size())));
-        if (opt.inliers < min_ratio_inliers || !(opt.rmse_px < 1.85) || !opt.pose_cw.finite())
+            std::max<size_t>(min_tracked, static_cast<size_t>(min_ratio * double(seed.points.size())));
+        if (opt.inliers < min_ratio_inliers || !(opt.rmse_px < max_rmse_px) || !opt.pose_cw.finite())
             return reject(KltCommitStatus::PoseRejected);
-        if (!stepIsPlausible(opt.pose_cw, seed.predicted_pose, seed.rot_prior.has_value()))
+        if (!stepIsPlausible(opt.pose_cw, seed.predicted_pose, seed.rot_prior.has_value(), &seed.prev_pose_cw))
             return reject(KltCommitStatus::PoseRejected);
         if (seed.gps_center) {
             const double vis_err_m =
@@ -2997,8 +3351,12 @@ namespace lfs::slam::engine {
 
         // If a keyframe should be inserted here, decline the KLT shortcut BEFORE mutating any map
         // or velocity state so the caller runs full PopSIFT and inserts a full SIFT keyframe.
-        // Evaluate with prospective frames_since_kf_ + 1 to match processFrame()'s increment-then-check cadence.
-        if (shouldInsertKeyframe(frame, accepted_inliers, /*klt_seed_count=*/seed.seed_budget,
+        // Evaluate with prospective frames_since_kf_ + 1 to match processFrame()'s increment-then-check cadence,
+        // and anchor overlap against the non-decaying post-KF SIFT baseline (captured only at
+        // frames_since_kf_ == 1, never overwritten on streak-15 refreshes) capped by seed_budget.
+        const size_t klt_ref_cap =
+            kf_post_sift_inliers_ > 0 ? std::min(seed.seed_budget, kf_post_sift_inliers_) : seed.seed_budget;
+        if (shouldInsertKeyframe(frame, accepted_inliers, /*klt_seed_count=*/klt_ref_cap,
                                  /*frames_since_kf_override=*/frames_since_kf_ + 1))
             return reject(KltCommitStatus::KeyframeDue);
 
@@ -3101,17 +3459,19 @@ namespace lfs::slam::engine {
             prev_median_depth_ = medianOf(std::move(tracked_depths));
         last_tracked_ref_kf_ = best_ref;
 
-        // Update constant-velocity twist model & recent step history.
+        // Update constant-velocity twist model & recent step history using the same resolved
+        // previous pose (`seed.prev_pose_cw`) that generated the prediction.
+        const SE3& resolved_prev_pose = seed.prev_pose_cw.finite() ? seed.prev_pose_cw : prev_frame_.pose_cw;
         const double raw_dt = frame.timestamp - prev_frame_.timestamp;
         const double dt_step =
             (std::isfinite(raw_dt) && raw_dt > 1e-4 && raw_dt < 5.0) ? raw_dt : last_velocity_dt_;
-        const Eigen::Matrix<double, 6, 1> twist = logSE3(frame.pose_cw * prev_frame_.pose_cw.inverse()) / dt_step;
+        const Eigen::Matrix<double, 6, 1> twist = logSE3(frame.pose_cw * resolved_prev_pose.inverse()) / dt_step;
         has_velocity_ = twist.allFinite();
         if (has_velocity_) {
             velocity_twist_ = twist;
             last_velocity_dt_ = std::clamp(dt_step, 1e-3, 1.0);
         }
-        const double step = (frame.pose_cw.center() - prev_frame_.pose_cw.center()).norm();
+        const double step = (frame.pose_cw.center() - resolved_prev_pose.center()).norm();
         if (std::isfinite(step)) {
             recent_steps_.push_back(step);
             if (recent_steps_.size() > 30)
@@ -3126,6 +3486,7 @@ namespace lfs::slam::engine {
         prev_frame_ = frame;
         has_prev_frame_ = true;
         last_confirmed_ = ConfirmedPose{frame.pose_cw, frame.motion, frame.timestamp, frame.frame_id};
+        tracking_confident_.store(true, std::memory_order_release);
         metrics.status = TrackingStatus::Tracking;
         metrics.pose_valid = true;
         metrics.inserted_keyframe = false;
@@ -4180,7 +4541,8 @@ namespace lfs::slam::engine {
         return true;
     }
 
-    bool SlamEngine::stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, const bool imu_rot) const {
+    bool SlamEngine::stepIsPlausible(const SE3& pose_cw, const SE3& predicted_cw, const bool imu_rot,
+                                     const SE3* prev_pose_override) const {
         if (recent_steps_.size() < 8 || !(prev_median_depth_ > 0.0))
             return true;
         std::vector<double> s(recent_steps_.begin(), recent_steps_.end());
@@ -4193,8 +4555,10 @@ namespace lfs::slam::engine {
         if (!std::isfinite(dev) || !std::isfinite(rot) || dev > max_dev || rot > (imu_rot ? 15.0 : 75.0))
             return false;
         if (has_prev_frame_ && has_velocity_) {
-            const Eigen::Vector3d step = pose_cw.center() - prev_frame_.pose_cw.center();
-            const Eigen::Vector3d pred_step = predicted_cw.center() - prev_frame_.pose_cw.center();
+            const SE3& prev_pose =
+                (prev_pose_override && prev_pose_override->finite()) ? *prev_pose_override : prev_frame_.pose_cw;
+            const Eigen::Vector3d step = pose_cw.center() - prev_pose.center();
+            const Eigen::Vector3d pred_step = predicted_cw.center() - prev_pose.center();
             const double sn = step.norm();
             const double pn = pred_step.norm();
             if (pn > 1.5 * s[k] && sn > 1.5 * s[k] && step.dot(pred_step) < -0.5 * sn * pn)
@@ -4209,9 +4573,11 @@ namespace lfs::slam::engine {
         const auto query_sig = map_.place_db.computeSignature(frame.descriptors, frame.observations.size());
         PlaceDatabase::NeuralSignature query_neural{};
         bool has_query_neural = false;
-        if (neural_place_fn_) {
+        if (neural_place_image_fn_ || neural_place_fn_) {
             NeuralPriorOutput prio;
-            if (neural_place_fn_(frame.frame_id, /*need_depth=*/false, prio) && prio.has_place) {
+            if (invokeNeuralPlaceSafe(frame.frame_id, frame.neural_rgb.get(), frame.mono_camera_index,
+                                      /*need_depth=*/false, prio) &&
+                prio.has_place) {
                 query_neural = prio.place_desc;
                 has_query_neural = true;
             }
@@ -4578,7 +4944,16 @@ namespace lfs::slam::engine {
         // Bounded map reuse on revisits: when tracking is already strongly locked onto an
         // existing earlier keyframe in the map from virtually the same viewpoint, reuse the
         // existing map instead of growing keyframes linearly with revisit duration.
-        if (!dense_vi_rig && inliers >= 110 && eff_frames_since_kf >= 3 && last_kf_id_ > 12) {
+        const double area_s = kltAreaScale(camera_, camera_.primarySensor(frame.mono_camera_index));
+        const size_t reuse_min_inliers =
+            (klt_seed_count > 0 && area_s < 1.0)
+                ? static_cast<size_t>(std::clamp(std::lround(110.0 * area_s), 55L, 110L))
+                : 110u;
+        const size_t reuse_min_votes =
+            (klt_seed_count > 0 && area_s < 1.0)
+                ? static_cast<size_t>(std::clamp(std::lround(70.0 * area_s), 35L, 70L))
+                : 70u;
+        if (!dense_vi_rig && inliers >= reuse_min_inliers && eff_frames_since_kf >= 3 && last_kf_id_ > 12) {
             std::lock_guard lock(map_.mutex);
             std::unordered_map<uint32_t, uint32_t> cov_votes;
             for (const uint32_t lm_id : frame.landmark_ids) {
@@ -4592,7 +4967,7 @@ namespace lfs::slam::engine {
                 }
             }
             for (const auto& [kid, v] : cov_votes) {
-                if (v < 70)
+                if (v < reuse_min_votes)
                     continue;
                 const auto ekf = map_.getKeyframe(kid);
                 if (!ekf || ekf->erased || ekf->clip_id != frame.clip_id ||
@@ -4608,9 +4983,8 @@ namespace lfs::slam::engine {
 
         // On low-fps / subsampled sequences, thin support, or rapid turns, admit a keyframe
         // as soon as real geometric motion occurs instead of flooding zero-motion KFs.
-        // In KLT mode, compare surviving inliers against the fixed KLT seed budget (never the
-        // decaying per-frame seed count) so low-overlap keyframes trigger faithfully even when
-        // depth-seeded landmarks on last_kf exceed the KLT budget.
+        // In KLT mode, compare surviving inliers against the non-decaying post-KF SIFT baseline
+        // capped by the KLT seed budget so low-overlap keyframes trigger faithfully.
         const size_t effective_ref =
             klt_seed_count > 0 ? std::min(ref_landmarks, klt_seed_count) : ref_landmarks;
         const double rapid_drop_ratio = klt_seed_count > 0 ? 0.38 : 0.45;
@@ -4632,12 +5006,64 @@ namespace lfs::slam::engine {
         const bool moved_enough = trans > 0.16 * median_depth;
         const bool rotated_enough = rot_deg > 18.0 && (trans > 0.02 * median_depth || dt >= 0.45);
         const bool time_coverage = dt >= 1.25 && (trans > 0.04 * median_depth || rot_deg > 10.0);
-        const bool low_count = inliers < 75 && trans > 0.025 * median_depth;
+        const size_t low_count_thr =
+            klt_seed_count > 0 ? static_cast<size_t>(std::clamp(std::lround(75.0 * area_s), 40L, 75L)) : 75u;
+        const bool low_count = inliers < low_count_thr && trans > 0.025 * median_depth;
 
         return low_overlap || moved_enough || rotated_enough || time_coverage || low_count;
     }
 
-    void SlamEngine::insertKeyframe(FrameData& frame) {
+    bool SlamEngine::insertKeyframe(FrameData& frame, const std::optional<uint64_t> expected_warp_epoch) {
+        if (frame.motion.position_enu.has_value() ||
+            (frame.motion.gps_track && !frame.motion.gps_track->samples.empty())) {
+            has_any_gps_telemetry_.store(true, std::memory_order_release);
+        }
+        // On multi-camera rigs in offline non-load-shedding async runs, ensure the prior
+        // keyframe's async Local BA, landmark fusion, and culling have committed before
+        // admitting the next keyframe, then propagate any reference-keyframe BA update to
+        // frame.pose_cw and drop culled landmark IDs. Non-keyframe frames still overlap
+        // asynchronously with mapping and loop closure, while tight-turn rig keyframes never
+        // stack on unrefined poses or bloat KF counts. Monocular runs stay non-blocking on
+        // KF admission so Local BA scale shifts never desynchronize tracked monocular poses.
+        if (camera_.isRig() && !config_.deterministic_ordered_mapping && !config_.allow_load_shedding) {
+            SE3 ref_pose_before;
+            bool have_ref_before = false;
+            if (frame.ref_keyframe_id != 0) {
+                std::lock_guard lock(map_.mutex);
+                if (const auto rkf = map_.getKeyframe(frame.ref_keyframe_id)) {
+                    ref_pose_before = rkf->pose_cw;
+                    have_ref_before = true;
+                }
+            }
+            std::stop_callback wake_on_stop(stop_, [&] {
+                std::lock_guard lock(map_queue_mutex_);
+                map_queue_cv_.notify_all();
+            });
+            {
+                std::unique_lock lock(map_queue_mutex_);
+                map_queue_cv_.wait(lock, [&] {
+                    return mapper_stop_ || stop_.stop_requested() ||
+                           worker_failed_.load(std::memory_order_acquire) ||
+                           (map_queue_.empty() && !mapper_busy_);
+                });
+            }
+            rethrowWorkerErrorIfAny();
+            if (have_ref_before) {
+                std::lock_guard lock(map_.mutex);
+                if (!expected_warp_epoch || map_.warp_epoch == *expected_warp_epoch) {
+                    if (const auto rkf = map_.getKeyframe(frame.ref_keyframe_id)) {
+                        const SE3 T_rel = frame.pose_cw * ref_pose_before.inverse();
+                        const SE3 T_updated = T_rel * rkf->pose_cw;
+                        if (T_updated.finite())
+                            frame.pose_cw = T_updated;
+                    }
+                    for (uint32_t& lm_id : frame.landmark_ids) {
+                        if (lm_id != 0 && !map_.getLandmark(lm_id))
+                            lm_id = 0;
+                    }
+                }
+            }
+        }
         auto kf = std::make_shared<Keyframe>();
         kf->frame_id = frame.frame_id;
         kf->clip_id = frame.clip_id;
@@ -4660,16 +5086,33 @@ namespace lfs::slam::engine {
         kf->landmark_ids.assign(kf->observations.size(), 0);
         kf->motion = frame.motion;
         kf->sensor_subframe_R = frame.sensor_subframe_R;
+        if (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10) {
+            // Compute lazy cross-lens stereo partners only on keyframes when frontend skipped them.
+            populateStereoPartners(kf->observations, kf->descriptors, kf->sensor_subframe_R);
+        }
         kf->place_sig = map_.place_db.computeSignature(kf->descriptors, kf->observations.size());
-        if (neural_place_fn_) {
+        const bool has_neural_cb = static_cast<bool>(neural_place_image_fn_ || neural_place_fn_);
+        bool need_sync_neural = config_.deterministic_ordered_mapping;
+        if (!need_sync_neural && has_neural_cb) {
+            std::lock_guard lock(map_.mutex);
+            need_sync_neural = (map_.next_kf_id <= 10);
+        }
+        const bool neural_attempted = (has_neural_cb && need_sync_neural);
+        if (neural_attempted) {
             NeuralPriorOutput prio;
-            if (neural_place_fn_(kf->frame_id, /*need_depth=*/!camera_.isRig(), prio))
+            if (invokeNeuralPlaceSafe(kf->frame_id, frame.neural_rgb.get(), kf->mono_camera_index,
+                                      /*need_depth=*/!camera_.isRig(), prio))
                 applyNeuralPriorToKeyframe(*kf, prio);
         }
 
         uint32_t new_kf_id = 0;
         {
             std::lock_guard lock(map_.mutex);
+            if (expected_warp_epoch && map_.warp_epoch != *expected_warp_epoch) {
+                LOG_INFO("Keyframe insertion deferred at frame {} (map warp_epoch {} -> {})",
+                         frame.frame_id, *expected_warp_epoch, map_.warp_epoch);
+                return false;
+            }
             if (const auto previous = map_.getKeyframe(last_kf_id_); previous && previous->clip_id == kf->clip_id)
                 kf->map_units_per_meter = previous->map_units_per_meter;
             auto added = map_.addKeyframe(kf);
@@ -4707,7 +5150,9 @@ namespace lfs::slam::engine {
         }
 
         if (config_.deterministic_ordered_mapping) {
-            processKeyframeMapping(new_kf_id);
+            processKeyframeMapping(new_kf_id, /*skip_triangulation=*/false, /*pre_tri_warp_epoch=*/0,
+                                   /*neural_attempted=*/neural_attempted,
+                                   frame.neural_rgb.get(), frame.mono_camera_index);
             if (bridge_to_run.pre_kf_id != 0)
                 checkRelocBridge(bridge_to_run);
             if (config_.enable_loop_closure)
@@ -4727,14 +5172,23 @@ namespace lfs::slam::engine {
                 rot_from_prev_deg =
                     Eigen::AngleAxisd(frame.pose_cw.R * prev_frame_.pose_cw.R.transpose()).angle() * kRadToDeg;
             }
-            // When tracking support is thin or rotating rapidly (doorway entry, fast turn, or subsampled
-            // sequence), triangulate new landmarks synchronously (~5-12ms on GPU) so the very next frame tracks them.
-            if (new_kf_id > 10 && (frame_inliers < 90 || rot_from_prev_deg > 18.0)) {
-                triangulateWithNeighbors(new_kf_id);
-                seedMonocularDepthLandmarks(new_kf_id);
+            // On multi-camera rigs or when tracking support is thin / rotating rapidly,
+            // triangulate new landmarks synchronously (~2-8 ms on GPU) so the very next frame
+            // tracks them and async Local BA never causes keyframe bloat.
+            bool sync_triangulated = false;
+            uint64_t sync_tri_warp = 0;
+            if (new_kf_id > 10 && (camera_.isRig() || frame_inliers < 90 || rot_from_prev_deg > 18.0)) {
+                {
+                    std::lock_guard lock(map_.mutex);
+                    sync_tri_warp = map_.warp_epoch;
+                }
+                sync_triangulated = triangulateWithNeighbors(new_kf_id, sync_tri_warp);
+                seedMonocularDepthLandmarks(new_kf_id, sync_tri_warp);
                 std::lock_guard lock(map_.mutex);
-                if (const auto mapped_kf = map_.getKeyframe(new_kf_id))
-                    frame.landmark_ids = mapped_kf->landmark_ids;
+                if (map_.warp_epoch == sync_tri_warp) {
+                    if (const auto mapped_kf = map_.getKeyframe(new_kf_id))
+                        frame.landmark_ids = mapped_kf->landmark_ids;
+                }
             }
             {
                 std::stop_callback wake_on_stop(stop_, [&] {
@@ -4744,11 +5198,17 @@ namespace lfs::slam::engine {
                 const size_t max_queued_kfs = config_.allow_load_shedding ? 4u : 1u;
                 std::unique_lock lock(map_queue_mutex_);
                 map_queue_cv_.wait(lock, [&] {
-                    return mapper_stop_ || stop_.stop_requested() || map_queue_.size() < max_queued_kfs;
+                    return mapper_stop_ || stop_.stop_requested() ||
+                           worker_failed_.load(std::memory_order_acquire) ||
+                           map_queue_.size() < max_queued_kfs;
                 });
-                if (bridge_to_run.pre_kf_id != 0)
-                    pending_mapped_bridges_[new_kf_id] = bridge_to_run;
-                map_queue_.push_back(new_kf_id);
+                if (!mapper_stop_ && !stop_.stop_requested() &&
+                    !worker_failed_.load(std::memory_order_acquire)) {
+                    if (bridge_to_run.pre_kf_id != 0)
+                        pending_mapped_bridges_[new_kf_id] = bridge_to_run;
+                    map_queue_.push_back(MapJob{new_kf_id, sync_triangulated, sync_tri_warp, neural_attempted,
+                                                frame.neural_rgb, frame.mono_camera_index});
+                }
             }
             map_queue_cv_.notify_all();
             // Bootstrap the first 10 keyframes synchronously (~5 ms each) so early triangulation
@@ -4761,9 +5221,12 @@ namespace lfs::slam::engine {
                 {
                     std::unique_lock lock(map_queue_mutex_);
                     map_queue_cv_.wait(lock, [&] {
-                        return mapper_stop_ || stop_.stop_requested() || (map_queue_.empty() && !mapper_busy_);
+                        return mapper_stop_ || stop_.stop_requested() ||
+                               worker_failed_.load(std::memory_order_acquire) ||
+                               (map_queue_.empty() && !mapper_busy_);
                     });
                 }
+                rethrowWorkerErrorIfAny();
                 std::lock_guard lock(map_.mutex);
                 if (const auto mapped_kf = map_.getKeyframe(new_kf_id)) {
                     frame.pose_cw = mapped_kf->pose_cw;
@@ -4771,65 +5234,112 @@ namespace lfs::slam::engine {
                 }
             }
         }
+        return true;
     }
 
     void SlamEngine::mappingLoop() {
-        for (;;) {
-            uint32_t kf_id = 0;
-            {
-                std::unique_lock lock(map_queue_mutex_);
-                mapper_busy_ = false;
-                map_queue_cv_.notify_all();
-                if (mapper_pause_req_) {
-                    mapper_paused_ = true;
-                    map_queue_cv_.notify_all();
-                    map_queue_cv_.wait(lock, [&] { return !mapper_pause_req_ || mapper_stop_; });
-                    mapper_paused_ = false;
-                }
-                if (mapper_stop_)
-                    break;
-                map_queue_cv_.wait(lock, [&] {
-                    return mapper_stop_ || mapper_pause_req_ || !map_queue_.empty();
-                });
-                if (mapper_stop_)
-                    break;
-                if (mapper_pause_req_ || map_queue_.empty())
-                    continue;
-                kf_id = map_queue_.front();
-                map_queue_.pop_front();
-                mapper_busy_ = true;
-            }
-
-            if (!stop_.stop_requested()) {
-                processKeyframeMapping(kf_id);
-                RelocBridgeJob mapped_bridge;
+        try {
+            for (;;) {
+                MapJob job;
                 {
-                    std::lock_guard lock(map_queue_mutex_);
-                    if (auto it = pending_mapped_bridges_.find(kf_id); it != pending_mapped_bridges_.end()) {
-                        mapped_bridge = it->second;
-                        pending_mapped_bridges_.erase(it);
+                    std::unique_lock lock(map_queue_mutex_);
+                    mapper_busy_ = false;
+                    map_queue_cv_.notify_all();
+                    if (mapper_pause_req_) {
+                        mapper_paused_ = true;
+                        map_queue_cv_.notify_all();
+                        map_queue_cv_.wait(lock, [&] { return !mapper_pause_req_ || mapper_stop_; });
+                        mapper_paused_ = false;
+                    }
+                    if (mapper_stop_)
+                        break;
+                    map_queue_cv_.wait(lock, [&] {
+                        return mapper_stop_ || mapper_pause_req_ || !map_queue_.empty();
+                    });
+                    if (mapper_stop_)
+                        break;
+                    if (mapper_pause_req_ || map_queue_.empty())
+                        continue;
+                    job = std::move(map_queue_.front());
+                    map_queue_.pop_front();
+                    mapper_busy_ = true;
+                }
+
+                if (!stop_.stop_requested()) {
+                    if (mapper_fault_hook_)
+                        mapper_fault_hook_();
+                    processKeyframeMapping(job.kf_id, job.pre_triangulated, job.pre_triangulated_warp_epoch,
+                                           job.neural_attempted, job.neural_rgb.get(), job.mono_camera_index);
+                    RelocBridgeJob mapped_bridge;
+                    {
+                        std::lock_guard lock(map_queue_mutex_);
+                        if (auto it = pending_mapped_bridges_.find(job.kf_id); it != pending_mapped_bridges_.end()) {
+                            mapped_bridge = it->second;
+                            pending_mapped_bridges_.erase(it);
+                        }
+                    }
+                    if (config_.enable_loop_closure && !stop_.stop_requested() &&
+                        !worker_failed_.load(std::memory_order_acquire)) {
+                        {
+                            std::lock_guard lock(loop_queue_mutex_);
+                            if (!loop_stop_) {
+                                if (mapped_bridge.pre_kf_id != 0)
+                                    reloc_bridge_queue_.push_back(mapped_bridge);
+                                loop_queue_.push_back(job.kf_id);
+                            }
+                        }
+                        loop_queue_cv_.notify_all();
                     }
                 }
-                if (config_.enable_loop_closure && !stop_.stop_requested()) {
-                    {
-                        std::lock_guard lock(loop_queue_mutex_);
-                        if (mapped_bridge.pre_kf_id != 0)
-                            reloc_bridge_queue_.push_back(mapped_bridge);
-                        loop_queue_.push_back(kf_id);
+            }
+            std::lock_guard lock(map_queue_mutex_);
+            mapper_busy_ = false;
+            mapper_paused_ = true;
+            map_queue_cv_.notify_all();
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): worker exception boundary captures error and wakes all waiters cleanly
+            recordWorkerException(std::current_exception(), "mapper");
+        }
+    }
+
+    void SlamEngine::processKeyframeMapping(const uint32_t kf_id, const bool skip_triangulation,
+                                            const uint64_t pre_tri_warp_epoch,
+                                            const bool neural_attempted,
+                                            const core::Tensor* neural_rgb,
+                                            const uint8_t mono_camera_index) {
+        if (!neural_attempted && (neural_place_image_fn_ || neural_place_fn_) && !stop_.stop_requested()) {
+            uint64_t fid = 0;
+            uint8_t cam_idx = mono_camera_index;
+            bool need_neural = false;
+            {
+                std::lock_guard lock(map_.mutex);
+                if (const auto kf = map_.getKeyframe(kf_id); kf && !kf->erased) {
+                    need_neural = !kf->has_neural_place_sig && !kf->has_mono_depth;
+                    fid = kf->frame_id;
+                    cam_idx = kf->mono_camera_index;
+                }
+            }
+            if (need_neural) {
+                NeuralPriorOutput prio;
+                if (invokeNeuralPlaceSafe(fid, neural_rgb, cam_idx, /*need_depth=*/!camera_.isRig(), prio)) {
+                    std::lock_guard lock(map_.mutex);
+                    if (const auto kf = map_.getKeyframe(kf_id); kf && !kf->erased) {
+                        applyNeuralPriorToKeyframe(*kf, prio);
+                        if (kf->has_neural_place_sig)
+                            map_.place_db.addNeural(kf->id, kf->neural_place_sig);
                     }
-                    loop_queue_cv_.notify_all();
                 }
             }
         }
-        std::lock_guard lock(map_queue_mutex_);
-        mapper_busy_ = false;
-        mapper_paused_ = true;
-        map_queue_cv_.notify_all();
-    }
 
-    void SlamEngine::processKeyframeMapping(const uint32_t kf_id) {
-        triangulateWithNeighbors(kf_id);
-        seedMonocularDepthLandmarks(kf_id);
+        uint64_t snap_warp = 0;
+        {
+            std::lock_guard lock(map_.mutex);
+            snap_warp = map_.warp_epoch;
+        }
+        if (!(skip_triangulation && snap_warp == pre_tri_warp_epoch))
+            (void)triangulateWithNeighbors(kf_id, snap_warp);
+        seedMonocularDepthLandmarks(kf_id, snap_warp);
         fuseWithNeighbors(kf_id);
 
         // Shed Local BA only under realtime causal load-shedding when queue backs up.
@@ -4847,7 +5357,8 @@ namespace lfs::slam::engine {
         }
     }
 
-    void SlamEngine::triangulateWithNeighbors(const uint32_t kf_id) {
+    bool SlamEngine::triangulateWithNeighbors(const uint32_t kf_id,
+                                              const std::optional<uint64_t> expected_warp_epoch) {
         struct KfSnap {
             uint32_t id = 0;
             SE3 pose_cw;
@@ -4857,12 +5368,16 @@ namespace lfs::slam::engine {
         };
         KfSnap cur;
         std::vector<KfSnap> neighbors;
+        uint64_t snap_warp = 0;
 
         {
             std::lock_guard lock(map_.mutex);
+            snap_warp = map_.warp_epoch;
+            if (expected_warp_epoch && snap_warp != *expected_warp_epoch)
+                return false;
             const auto kf = map_.getKeyframe(kf_id);
             if (!kf)
-                return;
+                return true;
             cur = {kf->id, kf->pose_cw, kf->observations, kf->descriptors, kf->landmark_ids};
             auto nb_ids = kf->topCovisibles(6);
             // Also include immediate previous KF and multi-stride recent temporal KFs (up to 12 KFs back)
@@ -4901,7 +5416,7 @@ namespace lfs::slam::engine {
             }
         }
         if (neighbors.empty() || cur.obs.empty())
-            return;
+            return true;
 
         // Gather unmatched observations of `cur` and each neighbor -> ONE batched GPU call!
         // On overlapping multi-camera rigs, match each sensor s against the same sensor s
@@ -4940,7 +5455,7 @@ namespace lfs::slam::engine {
                 ++total_cur_unm;
             }
             if (total_cur_unm < min_unmatched)
-                return;
+                return true;
 
             std::vector<DescriptorBatchItem> items;
             std::vector<int> cur_item_idx(n_sensors, -1);
@@ -5079,7 +5594,7 @@ namespace lfs::slam::engine {
                 }
             }
             if (cur_unmatched.size() < min_unmatched)
-                return;
+                return true;
 
             std::vector<std::vector<uint32_t>> nb_unmatched(neighbors.size());
             std::vector<std::vector<uint8_t>> nb_descs(neighbors.size());
@@ -5113,7 +5628,7 @@ namespace lfs::slam::engine {
                 pair_nb.push_back(n);
             }
             if (pairs.empty())
-                return;
+                return true;
 
             SiftMatchConfig cfg;
             cfg.max_ratio = thin_kf ? 0.82f : 0.78f;
@@ -5193,16 +5708,18 @@ namespace lfs::slam::engine {
         }
 
         if (best_by_cur.empty())
-            return;
+            return true;
         std::vector<NewTriangulated> created;
         created.reserve(best_by_cur.size());
         for (auto& [_, best_entry] : best_by_cur)
             created.push_back(std::move(best_entry.second));
 
         std::lock_guard lock(map_.mutex);
+        if (map_.warp_epoch != snap_warp)
+            return false;
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf)
-            return;
+            return true;
         std::unordered_set<uint32_t> touched_kfs = {kf_id};
         for (const auto& item : created) {
             const auto nb = map_.getKeyframe(item.nb_kf_id);
@@ -5221,6 +5738,7 @@ namespace lfs::slam::engine {
         for (const uint32_t id : touched_kfs)
             map_.updateCovisibility(id);
         map_.bumpGeometryVersion();
+        return true;
     }
 
     void SlamEngine::applyNeuralPriorToKeyframe(Keyframe& kf, const NeuralPriorOutput& prior) const {
@@ -5308,10 +5826,13 @@ namespace lfs::slam::engine {
         return seeds;
     }
 
-    void SlamEngine::seedMonocularDepthLandmarks(const uint32_t kf_id) {
+    void SlamEngine::seedMonocularDepthLandmarks(const uint32_t kf_id,
+                                                 const std::optional<uint64_t> expected_warp_epoch) {
         if (camera_.isRig() || !mono_metric_scale_initialized_.load(std::memory_order_acquire))
             return;
         std::lock_guard lock(map_.mutex);
+        if (expected_warp_epoch && map_.warp_epoch != *expected_warp_epoch)
+            return;
         const auto kf = map_.getKeyframe(kf_id);
         if (!kf || kf->erased || !kf->has_mono_depth ||
             kf->obs_mono_depth.size() != kf->observations.size())
@@ -5775,6 +6296,8 @@ namespace lfs::slam::engine {
                 const GimbalWorldFit gimbal_fit = fitGimbalWorldRotation(all_kfs);
                 if (gimbal_fit.valid && gimbal_fit.median_err_deg < 8.0) {
                     live_gimbal_anchor_ = {true, gimbal_fit.R_map_from_enu, gimbal_fit.median_err_deg};
+                } else {
+                    live_gimbal_anchor_ = {};
                 }
                 last_local_gps_fit_kfs_ = kf_seq;
                 last_local_gps_fit_warp_epoch_ = map_.warp_epoch;
@@ -5900,6 +6423,8 @@ namespace lfs::slam::engine {
     }
 
     void SlamEngine::runLiveGpsGlobalBA() {
+        if (!has_any_gps_telemetry_.load(std::memory_order_acquire))
+            return;
         std::vector<std::shared_ptr<Keyframe>> ordered_kfs;
         std::vector<BaPose> ba_poses;
         std::vector<BaPoint> ba_points;
@@ -5915,8 +6440,10 @@ namespace lfs::slam::engine {
             const size_t n_kfs = map_.numKeyframes();
             const size_t kf_seq = size_t(map_.next_kf_id);
             const size_t gps_ba_interval = std::max<size_t>(35, n_kfs / 10);
-            if (n_kfs < 20 || (kf_seq >= last_live_gps_ba_kfs_ && kf_seq < last_live_gps_ba_kfs_ + gps_ba_interval))
+            const size_t last_check_kfs = std::max(last_live_gps_ba_kfs_, last_live_gps_ba_attempted_kfs_);
+            if (n_kfs < 20 || (kf_seq >= last_check_kfs && kf_seq < last_check_kfs + gps_ba_interval))
                 return;
+            last_live_gps_ba_attempted_kfs_ = kf_seq;
             ordered_kfs.reserve(n_kfs);
             for (const uint32_t id : map_.keyframe_order) {
                 if (auto kf = map_.getKeyframe(id); kf && !kf->erased)
@@ -5992,6 +6519,8 @@ namespace lfs::slam::engine {
             gimbal_fit = fitGimbalWorldRotation(ordered_kfs);
             if (gimbal_fit.valid && gimbal_fit.median_err_deg < 8.0) {
                 live_gimbal_anchor_ = {true, gimbal_fit.R_map_from_enu, gimbal_fit.median_err_deg};
+            } else {
+                live_gimbal_anchor_ = {};
             }
             last_local_gps_fit_kfs_ = kf_seq;
             last_local_gps_fit_warp_epoch_ = map_.warp_epoch;
@@ -6060,6 +6589,9 @@ namespace lfs::slam::engine {
             }
         }
         map_.advanceWarpEpoch();
+        live_gimbal_anchor_ = {};
+        last_local_gps_fit_kfs_ = 0;
+        last_local_gps_fit_warp_epoch_ = UINT64_MAX;
         map_.bumpGeometryVersion();
     }
 
@@ -6910,6 +7442,12 @@ namespace lfs::slam::engine {
             live_vi_state_.gyro_bias = bg;
             live_vi_state_.accel_bias = ba;
             live_vi_state_.gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
+            for (const auto& vkf : vi_kfs_ptrs) {
+                if (vkf) {
+                    const uint32_t root = (vkf->spanning_root != 0) ? vkf->spanning_root : vkf->id;
+                    unscaled_submap_roots_.erase(root);
+                }
+            }
         }
         early_vi_rescaled_ = true;
         LOG_INFO("Early online VI metric scale initialized at {} KFs ({:.1f}s, {:.1f}m): s={:.5f} m/unit, "
@@ -7415,49 +7953,56 @@ namespace lfs::slam::engine {
     }
 
     void SlamEngine::loopLoop() {
-        for (;;) {
-            uint32_t kf_id = 0;
-            RelocBridgeJob bridge;
-            bool run_bridge = false;
-            {
-                std::unique_lock lock(loop_queue_mutex_);
-                loop_busy_ = false;
-                loop_paused_ = loop_pause_req_;
-                loop_queue_cv_.notify_all();
-                loop_queue_cv_.wait(lock, [&] {
+        try {
+            for (;;) {
+                uint32_t kf_id = 0;
+                RelocBridgeJob bridge;
+                bool run_bridge = false;
+                {
+                    std::unique_lock lock(loop_queue_mutex_);
+                    loop_busy_ = false;
+                    loop_paused_ = loop_pause_req_;
+                    loop_queue_cv_.notify_all();
+                    loop_queue_cv_.wait(lock, [&] {
+                        if (loop_stop_)
+                            return true;
+                        if (loop_pause_req_) {
+                            loop_paused_ = true;
+                            loop_queue_cv_.notify_all();
+                            return false;
+                        }
+                        loop_paused_ = false;
+                        return !reloc_bridge_queue_.empty() || !loop_queue_.empty();
+                    });
                     if (loop_stop_)
-                        return true;
-                    if (loop_pause_req_) {
-                        loop_paused_ = true;
-                        loop_queue_cv_.notify_all();
-                        return false;
+                        break;
+                    if (!reloc_bridge_queue_.empty()) {
+                        bridge = reloc_bridge_queue_.front();
+                        reloc_bridge_queue_.pop_front();
+                        run_bridge = true;
+                    } else {
+                        kf_id = loop_queue_.front();
+                        loop_queue_.pop_front();
                     }
-                    loop_paused_ = false;
-                    return !reloc_bridge_queue_.empty() || !loop_queue_.empty();
-                });
-                if (loop_stop_)
-                    break;
-                if (!reloc_bridge_queue_.empty()) {
-                    bridge = reloc_bridge_queue_.front();
-                    reloc_bridge_queue_.pop_front();
-                    run_bridge = true;
-                } else {
-                    kf_id = loop_queue_.front();
-                    loop_queue_.pop_front();
+                    loop_busy_ = true;
                 }
-                loop_busy_ = true;
+                if (!stop_.stop_requested()) {
+                    if (loop_fault_hook_)
+                        loop_fault_hook_();
+                    if (run_bridge)
+                        checkRelocBridge(bridge);
+                    else
+                        checkLoopClosure(kf_id);
+                }
             }
-            if (!stop_.stop_requested()) {
-                if (run_bridge)
-                    checkRelocBridge(bridge);
-                else
-                    checkLoopClosure(kf_id);
-            }
+            std::lock_guard lock(loop_queue_mutex_);
+            loop_busy_ = false;
+            loop_paused_ = true;
+            loop_queue_cv_.notify_all();
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): worker exception boundary captures error and wakes all waiters cleanly
+            recordWorkerException(std::current_exception(), "loop");
         }
-        std::lock_guard lock(loop_queue_mutex_);
-        loop_busy_ = false;
-        loop_paused_ = true;
-        loop_queue_cv_.notify_all();
     }
 
     void SlamEngine::checkRelocBridge(const RelocBridgeJob& job) {
@@ -7471,6 +8016,8 @@ namespace lfs::slam::engine {
         struct BridgeCand {
             uint32_t kf_id = 0;
             SE3 pose_cw;
+            bool metric_endpoints = false;
+            bool rigid_scale_locked = false;
             std::vector<Observation> obs;
             std::vector<uint8_t> descs;
             std::vector<uint32_t> lm_ids;
@@ -7515,6 +8062,8 @@ namespace lfs::slam::engine {
                 BridgeCand lc;
                 lc.kf_id = ckf->id;
                 lc.pose_cw = ckf->pose_cw;
+                lc.metric_endpoints = areEndpointsTrustedMetricLocked(job.post_kf_id, ckf->id);
+                lc.rigid_scale_locked = areEndpointsRigidScaleLockedLocked(job.post_kf_id, ckf->id);
                 lc.obs = ckf->observations;
                 lc.descs = ckf->descriptors;
                 lc.lm_ids = ckf->landmark_ids;
@@ -7577,18 +8126,32 @@ namespace lfs::slam::engine {
                                     cur_obs[ci].pixel, lc.obs[li].pixel,
                                     cur_obs[ci].sensor, lc.obs[li].sensor});
             }
-            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, false, 4.5, 600,
+            bool bridge_fix_scale = lc.rigid_scale_locked;
+            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, bridge_fix_scale, 4.5, 600,
                                           0x42524447ULL ^ job.post_kf_id ^ lc.kf_id);
-            if (!ransac.success || ransac.inlier_count < 20)
+            if (!ransac.success || ransac.inlier_count < 20) {
+                if (bridge_fix_scale && sim3_obs.size() >= 24) {
+                    const auto diag = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, false, 4.5, 150,
+                                                      0x42524447ULL ^ job.post_kf_id ^ lc.kf_id);
+                    if (diag.success && diag.inlier_count >= 20 &&
+                        std::abs(std::log(std::max(1e-6, diag.S_a_from_b.s))) > std::log(1.06)) {
+                        LOG_WARN("Relocalization bridge quarantined on scale-locked metric component "
+                                 "(free-scale s={:.3f}, inliers={} failed rigid SE(3) verification): kf {} <-> kf {}",
+                                 diag.S_a_from_b.s, diag.inlier_count, job.post_kf_id, lc.kf_id);
+                    }
+                }
                 continue;
+            }
+            if (!bridge_fix_scale && lc.metric_endpoints &&
+                std::abs(std::log(std::max(1e-6, ransac.S_a_from_b.s))) <= std::log(1.06)) {
+                auto rigid_ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, true, 4.5, 300,
+                                                    0x42524447ULL ^ job.post_kf_id ^ lc.kf_id);
+                if (rigid_ransac.success && rigid_ransac.inlier_count >= 20) {
+                    ransac = std::move(rigid_ransac);
+                    bridge_fix_scale = true;
+                }
+            }
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
-            const bool metric_map = early_vi_rescaled_.load() ||
-                                    (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
-                                     early_stereo_scale_confirmed_.load());
-            const bool bridge_fix_scale =
-                metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
-            if (bridge_fix_scale)
-                S_cur_from_cand.s = 1.0;
             const size_t opt_inliers = optimizeSim3Bidirectional(
                 camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, bridge_fix_scale, 3.5, 15);
             if (opt_inliers < 24 || !std::isfinite(S_cur_from_cand.s) ||
@@ -7709,6 +8272,8 @@ namespace lfs::slam::engine {
             uint32_t kf_id = 0;
             SE3 pose_cw;
             double timestamp = 0.0;
+            bool metric_endpoints = false;
+            bool rigid_scale_locked = false;
             std::vector<Observation> obs;
             std::vector<uint8_t> descs;
             std::vector<uint32_t> lm_ids;
@@ -7818,6 +8383,8 @@ namespace lfs::slam::engine {
                 lc.kf_id = ckf->id;
                 lc.pose_cw = ckf->pose_cw;
                 lc.timestamp = ckf->timestamp;
+                lc.metric_endpoints = areEndpointsTrustedMetricLocked(kf_id, ckf->id);
+                lc.rigid_scale_locked = areEndpointsRigidScaleLockedLocked(kf_id, ckf->id);
                 lc.obs = ckf->observations;
                 lc.descs = ckf->descriptors;
                 lc.lm_ids = ckf->landmark_ids;
@@ -7893,23 +8460,39 @@ namespace lfs::slam::engine {
                 });
             }
 
-            const bool fix_scale = false; // Detect both rigid and scale-drifted loops first via Sim(3) RANSAC.
-            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, fix_scale, 4.5, 600,
+            // On wide-baseline stereo scale-locked metric components, verify & refine strictly under
+            // rigid SE(3) (s = 1.0) and quarantine non-unit-scale loops. On concentric / monocular
+            // VI-rescaled maps where scale can genuinely drift over long corridors, run free-scale
+            // Sim(3) RANSAC and re-estimate rigidly under s = 1.0 whenever scale is near unity.
+            const bool metric_map = lc.metric_endpoints;
+            bool opt_fix_scale = lc.rigid_scale_locked;
+            auto ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, opt_fix_scale, 4.5, 600,
                                           0x4C4F4F50ULL ^ kf_id ^ lc.kf_id);
             const size_t min_ransac_inliers = camera_.isRig() ? 20 : 16;
-            if (!ransac.success || ransac.inlier_count < min_ransac_inliers)
+            if (!ransac.success || ransac.inlier_count < min_ransac_inliers) {
+                if (opt_fix_scale && sim3_obs.size() >= min_ransac_inliers) {
+                    const auto diag = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, false, 4.5, 150,
+                                                      0x4C4F4F50ULL ^ kf_id ^ lc.kf_id);
+                    if (diag.success && diag.inlier_count >= min_ransac_inliers &&
+                        std::abs(std::log(std::max(1e-6, diag.S_a_from_b.s))) > std::log(1.06)) {
+                        LOG_WARN("Loop quarantined on scale-locked metric component "
+                                 "(free-scale s={:.3f}, inliers={} failed rigid SE(3) verification): kf {} <-> kf {}",
+                                 diag.S_a_from_b.s, diag.inlier_count, kf_id, lc.kf_id);
+                    }
+                }
                 continue;
+            }
+            if (!opt_fix_scale && metric_map &&
+                std::abs(std::log(std::max(1e-6, ransac.S_a_from_b.s))) <= std::log(1.06)) {
+                auto rigid_ransac = solveSim3Ransac(camera_, cur_pose_cw, lc.pose_cw, sim3_obs, true, 4.5, 300,
+                                                    0x4C4F4F50ULL ^ kf_id ^ lc.kf_id);
+                if (rigid_ransac.success && rigid_ransac.inlier_count >= min_ransac_inliers) {
+                    ransac = std::move(rigid_ransac);
+                    opt_fix_scale = true;
+                }
+            }
 
             Sim3 S_cur_from_cand = ransac.S_a_from_b;
-            // On already-metric maps (VI-rescaled or scale-confirmed wide-baseline rig), lock SE(3)
-            // when measured scale is near 1.0 so Sim(3) scale noise is never injected into metric poses.
-            const bool metric_map = early_vi_rescaled_.load() ||
-                                    (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
-                                     early_stereo_scale_confirmed_.load());
-            const bool opt_fix_scale =
-                metric_map && std::abs(std::log(std::max(1e-6, S_cur_from_cand.s))) < std::log(1.06);
-            if (opt_fix_scale)
-                S_cur_from_cand.s = 1.0;
             const size_t opt_inliers = optimizeSim3Bidirectional(
                 camera_, cur_pose_cw, lc.pose_cw, S_cur_from_cand, sim3_obs, ransac.inliers, opt_fix_scale, 3.5, 15);
             if (!std::isfinite(S_cur_from_cand.s) || S_cur_from_cand.s <= 0.0)
@@ -8217,9 +8800,9 @@ namespace lfs::slam::engine {
         uint64_t snapshot_epoch = 0;
         bool epoch_stale = false;
         bool have_endpoints = false;
-        const bool metric_map = early_vi_rescaled_ || (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10);
-        const bool fix_scale_pg =
-            metric_map && std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) < std::log(1.06);
+        bool metric_endpoints = false;
+        bool metric_scale_rejected = false;
+        bool fix_scale_pg = false;
 
         {
             std::lock_guard lock(map_.mutex);
@@ -8233,8 +8816,17 @@ namespace lfs::slam::engine {
                     have_endpoints = true;
                     cur_time = curr_kf->timestamp;
                     cand_time = cand_kf->timestamp;
+                    metric_endpoints = areEndpointsTrustedMetricLocked(curr_kf_id, cand_kf_id);
+                    const bool rigid_endpoints = areEndpointsRigidScaleLockedLocked(curr_kf_id, cand_kf_id);
+                    const bool near_unit_scale =
+                        std::abs(std::log(std::max(1e-6, S_curr_from_cand.s))) <= std::log(1.06);
+                    if (rigid_endpoints && !near_unit_scale) {
+                        metric_scale_rejected = true;
+                    } else {
+                        fix_scale_pg = rigid_endpoints || (metric_endpoints && near_unit_scale);
+                    }
 
-                    if (correct_poses) {
+                    if (correct_poses && !metric_scale_rejected) {
                         nodes.reserve(map_.keyframes.size());
                         old_cw.reserve(map_.keyframes.size());
 
@@ -8285,7 +8877,7 @@ namespace lfs::slam::engine {
                                         const double parent_w = std::clamp(double(shared) / 50.0, 0.35, 6.0);
                                         const bool seam_edge = isSpanningSeamEdge(*k, *parent);
                                         const double span_scale_w =
-                                            seam_edge ? 0.25 : (metric_map ? 4.0 : 1.0);
+                                            seam_edge ? 0.25 : (fix_scale_pg ? 4.0 : 1.0);
                                         add_pg_edge(k->id, parent->id, Si * Sp.inverse(), parent_w, span_scale_w);
                                     }
                                 }
@@ -8319,10 +8911,13 @@ namespace lfs::slam::engine {
             }
         }
 
-        if (epoch_stale || !have_endpoints) {
+        if (epoch_stale || !have_endpoints || metric_scale_rejected) {
             if (epoch_stale) {
                 LOG_INFO("Loop closure skipped (stale warp_epoch across rescale/warp): kf {} <-> kf {}",
                          curr_kf_id, cand_kf_id);
+            } else if (metric_scale_rejected) {
+                LOG_WARN("Loop closure rejected on trusted metric component (non-unit scale s={:.3f}): kf {} <-> kf {}",
+                         S_curr_from_cand.s, curr_kf_id, cand_kf_id);
             }
             resumeMapper();
             return;
@@ -8359,7 +8954,7 @@ namespace lfs::slam::engine {
                     };
                     if (!verifyPoseGraphSanity(map_, nodes, old_cw, kf_to_node, max_node_log_s,
                                                loop_constraints, "Loop pose graph",
-                                               /*relax_low_cov_scale=*/!metric_map)) {
+                                               /*relax_low_cov_scale=*/!fix_scale_pg)) {
                         LOG_WARN("Loop pose graph rejected by sanity gate: kf {} <-> kf {} (s={:.3f})",
                                  curr_kf_id, cand_kf_id, S_curr_from_cand.s);
                         nodes.clear();
@@ -8440,6 +9035,20 @@ namespace lfs::slam::engine {
                             return kf_scale.contains(id) ? 1.0 / kf_scale.at(id) : 1.0;
                         });
                         map_.advanceWarpEpoch();
+                        if (!metric_endpoints && isMetricMap()) {
+                            const bool curr_metric = isKeyframeInTrustedMetricComponentLocked(*curr_kf);
+                            const bool cand_metric = isKeyframeInTrustedMetricComponentLocked(*cand_kf);
+                            if (curr_metric != cand_metric) {
+                                const auto& aligned_kf = curr_metric ? *cand_kf : *curr_kf;
+                                const uint32_t aligned_root =
+                                    (aligned_kf.spanning_root != 0) ? aligned_kf.spanning_root : aligned_kf.id;
+                                unscaled_submap_roots_.erase(aligned_root);
+                            }
+                        }
+                        live_gps_anchor_ = {};
+                        live_gimbal_anchor_ = {};
+                        last_local_gps_fit_kfs_ = 0;
+                        last_local_gps_fit_warp_epoch_ = UINT64_MAX;
                         ready_to_fuse = true;
                     }
                 }
@@ -8640,8 +9249,33 @@ namespace lfs::slam::engine {
                 valid_seeds.erase(valid_seeds.begin() + std::ptrdiff_t(i));
             }
 
-            const bool free_scale_map =
-                !early_vi_rescaled_.load() && (!camera_.isRig() || camera_.maxPairwiseBaseline() < 0.10);
+            // Reject any non-unit-scale deferred loop between scale-locked wide-baseline metric
+            // endpoints and lock the deferred pose-graph solve to rigid SE(3) whenever the map is
+            // scale-locked metric (or metric with all deferred seeds already near unit scale).
+            bool all_seeds_near_unit = true;
+            for (size_t i = valid_seeds.size(); i-- > 0;) {
+                auto& seed = valid_seeds[i];
+                const bool near_unit =
+                    std::abs(std::log(std::max(1e-6, seed.S_curr_from_cand.s))) <= std::log(1.06);
+                if (areEndpointsRigidScaleLockedLocked(seed.curr_kf_id, seed.cand_kf_id)) {
+                    if (!near_unit) {
+                        LOG_WARN("Dropping deferred scale-locked metric loop seed kf {} <-> kf {} (non-unit scale s={:.3f})",
+                                 seed.curr_kf_id, seed.cand_kf_id, seed.S_curr_from_cand.s);
+                        valid_seeds.erase(valid_seeds.begin() + std::ptrdiff_t(i));
+                        continue;
+                    }
+                    seed.S_curr_from_cand.s = 1.0;
+                } else if (!near_unit) {
+                    all_seeds_near_unit = false;
+                }
+            }
+            if (valid_seeds.empty())
+                return 0;
+
+            const bool all_rigid_metric_graph =
+                (isRigidScaleLockedMetricMap() && unscaled_submap_roots_.empty()) ||
+                (isMetricMap() && unscaled_submap_roots_.empty() && all_seeds_near_unit);
+            const bool free_scale_map = !all_rigid_metric_graph;
             double translation_scale = 1.0;
             // Odometry links found to have lost their scale: child keyframe -> keyframes beyond the link.
             std::unordered_map<uint32_t, std::unordered_set<uint32_t>> broken_links;
@@ -8736,8 +9370,9 @@ namespace lfs::slam::engine {
                 }
 
                 anchorDisconnectedPoseGraphComponents(out_nodes, pg_edges);
+                const bool fix_scale_pg = all_rigid_metric_graph;
                 const int pg_iters = (local_max_log_s > std::log(2.5)) ? 80 : ((local_max_log_s > std::log(1.25)) ? 65 : 50);
-                if (!optimizePoseGraphSim3(out_nodes, pg_edges, false, pg_iters))
+                if (!optimizePoseGraphSim3(out_nodes, pg_edges, fix_scale_pg, pg_iters))
                     return false;
                 out_pg_ok = true;
                 translation_scale = poseGraphTranslationScale(pg_edges);
@@ -9029,6 +9664,7 @@ namespace lfs::slam::engine {
         {
             std::lock_guard lock(map_.mutex);
             camera_ = camera;
+            initEligibleStereoPairs();
             submap_initializer_ = Initializer(camera_);
             for (const uint32_t id : map_.keyframe_order) {
                 auto kf = map_.getKeyframe(id);
@@ -9566,9 +10202,8 @@ namespace lfs::slam::engine {
                 const bool is_seam_cand = ci < base_seam_count;
                 const bool large_disagreement = rot_diff_deg > 2.5 || center_diff > 0.08 * median_depth;
                 const bool severe_disagreement = rot_diff_deg > 8.5 || center_diff > 0.25 * median_depth;
-                const bool metric_map = early_vi_rescaled_.load() ||
-                                        (camera_.isRig() && camera_.maxPairwiseBaseline() >= 0.10 &&
-                                         early_stereo_scale_confirmed_.load());
+                const bool metric_endpoints = areEndpointsTrustedMetricLocked(kfb->id, kfa->id);
+                const bool rigid_endpoints = areEndpointsRigidScaleLockedLocked(kfb->id, kfa->id);
                 // On 360-degree rigs, repetitive symmetric architecture often yields high-inlier
                 // matches confined to a single narrow 3D viewing cone (rbar > 0.88) with a large
                 // rotational/translational warp. dS is expressed in kfb's frame (so dS.t includes
@@ -9665,16 +10300,22 @@ namespace lfs::slam::engine {
                     Sim3 S_b_from_a;
                     size_t seed_inliers = 0;
                     if (sim3_obs.size() >= 18) {
+                        bool opt_fix_scale = rigid_endpoints;
                         auto ransac = solveSim3Ransac(
-                            camera_, kfb->pose_cw, kfa->pose_cw, sim3_obs, false, 4.5, 260,
+                            camera_, kfb->pose_cw, kfa->pose_cw, sim3_obs, opt_fix_scale, 4.5, 260,
                             0x454E5243ULL ^ (uint64_t(kfb->id) << 16) ^ uint64_t(kfa->id));
                         if (ransac.success && ransac.inlier_count >= 16) {
+                            if (!opt_fix_scale && metric_endpoints &&
+                                std::abs(std::log(std::max(1e-6, ransac.S_a_from_b.s))) <= std::log(1.06)) {
+                                auto rigid_ransac = solveSim3Ransac(
+                                    camera_, kfb->pose_cw, kfa->pose_cw, sim3_obs, true, 4.5, 180,
+                                    0x454E5243ULL ^ (uint64_t(kfb->id) << 16) ^ uint64_t(kfa->id));
+                                if (rigid_ransac.success && rigid_ransac.inlier_count >= 16) {
+                                    ransac = std::move(rigid_ransac);
+                                    opt_fix_scale = true;
+                                }
+                            }
                             S_b_from_a = ransac.S_a_from_b;
-                            const bool opt_fix_scale =
-                                metric_map &&
-                                std::abs(std::log(std::max(1e-6, S_b_from_a.s))) < std::log(1.06);
-                            if (opt_fix_scale)
-                                S_b_from_a.s = 1.0;
                             seed_inliers = optimizeSim3Bidirectional(
                                 camera_, kfb->pose_cw, kfa->pose_cw, S_b_from_a, sim3_obs, ransac.inliers,
                                 opt_fix_scale, 3.5, 15);
@@ -9738,6 +10379,16 @@ namespace lfs::slam::engine {
                                 LOG_INFO("Deferred loop seed rejected by scale/inliers: kf {} <-> kf {} (inliers={}, s={:.3f})",
                                          kfb->id, kfa->id, seed_inliers, S_b_from_a.s);
                             }
+                        } else if (opt_fix_scale && sim3_obs.size() >= 24) {
+                            const auto diag = solveSim3Ransac(
+                                camera_, kfb->pose_cw, kfa->pose_cw, sim3_obs, false, 4.5, 150,
+                                0x454E5243ULL ^ (uint64_t(kfb->id) << 16) ^ uint64_t(kfa->id));
+                            if (diag.success && diag.inlier_count >= 16 &&
+                                std::abs(std::log(std::max(1e-6, diag.S_a_from_b.s))) > std::log(1.06)) {
+                                LOG_WARN("Deferred metric loop quarantined (free-scale s={:.3f}, inliers={} "
+                                         "failed rigid SE(3) verification): kf {} <-> kf {}",
+                                         diag.S_a_from_b.s, diag.inlier_count, kfb->id, kfa->id);
+                            }
                         }
                     }
                     if (!seed_ok && !narrow_cone_rejected && cnt >= 26 && spread >= 145.0 * enrich_res_scale) {
@@ -9800,10 +10451,18 @@ namespace lfs::slam::engine {
                         const size_t req_extreme_mode = std::min<size_t>(10, std::max<size_t>(5, (scale_total * 55) / 100));
                         const bool mode_ok =
                             !extreme_pnp_s || (mode_cnt >= req_extreme_mode && mode_cnt * 100 >= scale_total * 45);
+                        const bool metric_pnp_scale_ok =
+                            !rigid_endpoints ||
+                            (std::isfinite(s_est) && s_est > 0.0 &&
+                             std::abs(std::log(s_est)) <= std::log(1.15));
                         if (std::isfinite(s_est) && s_est >= min_pnp_s && s_est <= max_pnp_s &&
-                            mode_ok && scale_plausible_for_chain(s_est)) {
+                            mode_ok && metric_pnp_scale_ok && scale_plausible_for_chain(s_est)) {
+                            const bool pnp_use_rigid =
+                                rigid_endpoints ||
+                                (metric_endpoints && std::abs(std::log(s_est)) <= std::log(1.06));
                             const SE3 T_ba = pnp.pose_cw * kfa->pose_cw.inverse();
-                            const Sim3 raw_S{s_est, T_ba.R, s_est * T_ba.t};
+                            const Sim3 raw_S = pnp_use_rigid ? Sim3{1.0, T_ba.R, T_ba.t}
+                                                             : Sim3{s_est, T_ba.R, s_est * T_ba.t};
                             // Optionally refine the raw 3-point P3P + median-depth Sim(3) seed jointly
                             // against bidirectional pixel reprojections so mild scale/pose bias does not
                             // cause true loops to fail rev_errs. Kept only if it passes the full
@@ -9842,11 +10501,7 @@ namespace lfs::slam::engine {
                                 if (pnp_sim3_obs.size() >= 8) {
                                     std::vector<uint8_t> pnp_sim3_inl(pnp_sim3_obs.size(), 1);
                                     Sim3 refined_S = raw_S;
-                                    const bool pnp_fix_scale =
-                                        metric_map &&
-                                        std::abs(std::log(std::max(1e-6, s_est))) < std::log(1.06);
-                                    if (pnp_fix_scale)
-                                        refined_S.s = 1.0;
+                                    const bool pnp_fix_scale = pnp_use_rigid;
                                     const size_t ref_inl = optimizeSim3Bidirectional(
                                         camera_, kfb->pose_cw, kfa->pose_cw, refined_S, pnp_sim3_obs, pnp_sim3_inl,
                                         pnp_fix_scale, 4.5, 12);
@@ -10220,6 +10875,9 @@ namespace lfs::slam::engine {
         for (const uint32_t id : moved)
             map_.updateCovisibility(id);
         map_.advanceWarpEpoch();
+        live_gimbal_anchor_ = {};
+        last_local_gps_fit_kfs_ = 0;
+        last_local_gps_fit_warp_epoch_ = UINT64_MAX;
         map_.bumpGeometryVersion();
         LOG_INFO("Re-anchored {} keyframes that lost their map scale (kf {}..{}) from earlier passes ({} without a match, {} stale landmarks dropped)",
                  anchored, plan.anchors.front().kf_id, plan.anchors.back().kf_id, plan.stranded.size(), stale.size());
@@ -14108,19 +14766,7 @@ namespace lfs::slam::engine {
         };
         // Drain mapping & loop queues cooperatively while allowing UI progress updates.
         if (!config_.deterministic_ordered_mapping) {
-            for (;;) {
-                bool done = false;
-                {
-                    std::unique_lock lock(map_queue_mutex_);
-                    done = map_queue_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
-                        return (map_queue_.empty() && !mapper_busy_) || mapper_stop_;
-                    });
-                }
-                if (done)
-                    break;
-                if (on_progress)
-                    on_progress();
-            }
+            drainMapping(on_progress);
             if (config_.enable_loop_closure) {
                 for (;;) {
                     bool done = false;
@@ -14138,6 +14784,7 @@ namespace lfs::slam::engine {
             }
         }
         stopWorkers();
+        rethrowWorkerErrorIfAny();
 
         BaStats stats;
         if (!(config_.final_global_ba_budget_seconds > 0.0) || stop_.stop_requested()) {

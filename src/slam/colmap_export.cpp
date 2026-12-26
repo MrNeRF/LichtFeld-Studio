@@ -1487,20 +1487,27 @@ namespace lfs::slam {
         float estimateSampleFovRad(const Snapshot& state, const CameraSample& sample) {
             if (sample.colmap_model_id == static_cast<int>(core::CameraModelType::EQUIRECTANGULAR))
                 return std::numbers::pi_v<float>;
-            if (state.lens_count >= 2 && !sample.depth_rectified && state.fisheye)
-                return std::numbers::pi_v<float>;
+            // Never return pi (full-sphere omnidirectional) for individual fisheye lenses;
+            // omnidirectional 360 rigs are detected explicitly from multi-lens viewing directions.
+            if (std::isfinite(sample.theta_max_rad) && sample.theta_max_rad > 0.1)
+                return static_cast<float>(std::clamp(2.0 * sample.theta_max_rad, 0.45, 2.95));
             const int w = sample.image_width > 0 ? sample.image_width
                                                  : (sample.colmap_width > 0 ? sample.colmap_width : state.image_width);
             double fx = sample.fx > 0.0 ? sample.fx : state.fx;
             if (fx <= 0.0 && !sample.colmap_params.empty() && sample.colmap_params[0] > 0.0)
                 fx = sample.colmap_params[0];
+            const bool is_fisheye_lens =
+                !sample.depth_rectified &&
+                (sample.colmap_model_id == 5 || sample.colmap_model_id == 10 || state.fisheye);
             if (w > 0 && fx > 0.0) {
-                const double fov = 2.0 * std::atan(0.5 * double(w) / fx);
+                const double fov = is_fisheye_lens ? (double(w) / fx) : (2.0 * std::atan(0.5 * double(w) / fx));
                 if (std::isfinite(fov))
-                    return static_cast<float>(std::clamp(fov, 0.45, 2.4));
+                    return static_cast<float>(std::clamp(fov, 0.45, is_fisheye_lens ? 2.95 : 2.4));
             }
+            if (is_fisheye_lens)
+                return 2.35f;
             if (state.lens_count >= 2 && !sample.depth_rectified)
-                return 2.2f;
+                return 2.0f;
             return 1.1f;
         }
 
@@ -2276,8 +2283,11 @@ namespace lfs::slam {
                         ++wide_lens_count;
                     }
                 }
+                // Full-sphere 360 coverage requires either >= 2 wide-FOV opposing lenses (e.g.
+                // back-to-back dual-fisheye) or >= 6 surround faces (e.g. cubemap rig); forward-facing
+                // stereo fisheye or 2-lens narrow rigs are never classified as omnidirectional.
                 const bool supports_360_coverage =
-                    state.fisheye || lens_fwds.size() >= 4 || wide_lens_count >= 2;
+                    wide_lens_count >= 2 || lens_fwds.size() >= 6;
                 bool omnidirectional_rig = false;
                 if (supports_360_coverage) {
                     for (size_t a = 0; a < lens_fwds.size() && !omnidirectional_rig; ++a) {

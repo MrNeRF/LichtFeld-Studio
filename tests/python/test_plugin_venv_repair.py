@@ -16,7 +16,7 @@ from lfs_plugins.plugin import PluginInfo, PluginInstance
 
 @pytest.fixture
 def venv_case(tmp_path, monkeypatch):
-    """Create an installer with a fake bundled CPython 3.12 runtime."""
+    """Create an installer with a fake POSIX bundled CPython 3.12 runtime."""
     plugin_path = tmp_path / "plugin"
     plugin_path.mkdir()
     (plugin_path / "pyproject.toml").write_text(
@@ -34,6 +34,7 @@ def venv_case(tmp_path, monkeypatch):
     installer = PluginInstaller(plugin)
     monkeypatch.setattr(installer, "_get_embedded_python", lambda: bundled_python)
     monkeypatch.setattr(installer, "_current_python_version", lambda: (3, 12))
+    monkeypatch.setattr(installer_module, "_is_windows", lambda: False)
     return installer, plugin_path, bundled_python
 
 
@@ -240,7 +241,7 @@ def test_minor_mismatch_recreates_without_repair(venv_case, monkeypatch):
 
     repair.assert_not_called()
     rmtree.assert_called_once()
-    assert Path(rmtree.call_args.args[0]) == venv_path
+    assert rmtree.call_args.args[0] == installer_module.native_path(venv_path, force_extended=True)
     run.assert_called_once()
 
 
@@ -258,7 +259,7 @@ def test_regular_file_interpreter_falls_back_to_recreate(venv_case, monkeypatch,
 
     assert "is not a symlink" in caplog.text
     rmtree.assert_called_once()
-    assert Path(rmtree.call_args.args[0]) == venv_path
+    assert rmtree.call_args.args[0] == installer_module.native_path(venv_path, force_extended=True)
     run.assert_called_once()
 
 
@@ -285,7 +286,7 @@ def test_invalid_venv_version_falls_back_to_recreate(
 
     assert "Failed to repair plugin venv interpreter" in caplog.text
     rmtree.assert_called_once()
-    assert Path(rmtree.call_args.args[0]) == venv_path
+    assert rmtree.call_args.args[0] == installer_module.native_path(venv_path, force_extended=True)
     run.assert_called_once()
 
 
@@ -309,7 +310,7 @@ def test_repair_failure_falls_back_to_recreate(venv_case, monkeypatch, caplog):
 
     assert "read-only pyvenv.cfg" in caplog.text
     rmtree.assert_called_once()
-    assert Path(rmtree.call_args.args[0]) == venv_path
+    assert rmtree.call_args.args[0] == installer_module.native_path(venv_path, force_extended=True)
     run.assert_called_once()
 
 
@@ -393,7 +394,7 @@ def test_windows_missing_launcher_recreates(windows_venv_case, monkeypatch):
 
     repair.assert_called_once_with(venv_path, bundled_python)
     rmtree.assert_called_once()
-    assert Path(rmtree.call_args.args[0]) == venv_path
+    assert rmtree.call_args.args[0] == installer_module.native_path(venv_path, force_extended=True)
     run.assert_called_once()
 
 

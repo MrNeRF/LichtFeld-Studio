@@ -1,0 +1,13 @@
+import logging
+
+def get_gpu_memory() -> int:
+    ...
+
+def log_gpu_memory(label: str=''):
+    ...
+
+def cleanup_torch_model(model):
+    ...
+
+def refresh_scene_sidecars(scene=None) -> int:
+    ...

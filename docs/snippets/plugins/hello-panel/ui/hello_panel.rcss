@@ -1,0 +1,41 @@
+body.hello-panel {
+    font-family: Inter;
+    font-weight: 400;
+    margin: 0;
+    padding: 0;
+}
+
+.hello-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10dp;
+    padding: 12dp;
+}
+
+.hello-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8dp;
+    padding: 10dp;
+}
+
+.hello-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 2dp;
+}
+
+.hello-summary__title {
+    font-size: 13dp;
+    font-weight: 600;
+}
+
+.hello-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6dp;
+}
+
+#im-root {
+    width: 100%;
+}

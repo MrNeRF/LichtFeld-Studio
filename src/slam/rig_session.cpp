@@ -2829,24 +2829,46 @@ namespace lfs::slam {
         ++p.prepared_pairs;
         return true;
     }
+    namespace {
+        template <typename BodyT>
+        void extractRigFeaturesAndStereo(const BodyT& body,
+                                         const RigVideoFrame& src_frame,
+                                         const std::stop_token& stop,
+                                         const bool defer_stereo_while_tracking,
+                                         PreparedRigFrame& prepared,
+                                         FrameTiming& timing,
+                                         const bool on_decode_worker) {
+            timing.feature_started_ns = now_ns();
+            prepared.features = body.frontend->extract(src_frame, stop);
+            // Cross-lens stereo matching is only physically meaningful when the two lenses
+            // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
+            // While confidently tracking, skip frontend stereo matching on non-keyframes;
+            // SlamEngine computes exact stereo matches lazily inside insertKeyframe().
+            const Eigen::Vector3d origin0 = -body.cameras.cameras[0].R_sr.transpose() * body.cameras.cameras[0].t_sr;
+            const Eigen::Vector3d origin1 = -body.cameras.cameras[1].R_sr.transpose() * body.cameras.cameras[1].t_sr;
+            if (!defer_stereo_while_tracking && body.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
+                const auto match_begin = Clock::now();
+                prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
+                timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
+                prepared.cross_lens_matches_ready = true;
+            } else {
+                prepared.cross_lens_matches = {};
+                prepared.cross_lens_matches_ready = false;
+                timing.cross_lens_match_ms = 0;
+            }
+            timing.features_ready_ns = now_ns();
+            timing.feature_on_decode_worker = on_decode_worker;
+            prepared.features_prepared = true;
+        }
+    } // namespace
+
     void RigTrackingPipeline::extractFeatures(PreparedRigFrame& prepared) {
         auto& p = *impl_;
         const auto& body = p.bodies[prepared.rig_body_index];
-        prepared.timing.feature_started_ns = now_ns();
-        prepared.features = body.frontend->extract(prepared.frame, p.stop);
-        // Cross-lens stereo matching is only physically meaningful when the two lenses
-        // have a non-zero calibrated baseline; concentric rigs reject all stereo pairs.
-        const Eigen::Vector3d origin0 = -body.cameras.cameras[0].R_sr.transpose() * body.cameras.cameras[0].t_sr;
-        const Eigen::Vector3d origin1 = -body.cameras.cameras[1].R_sr.transpose() * body.cameras.cameras[1].t_sr;
-        if (body.cameras.single_lens < 0 && (origin0 - origin1).norm() >= 0.10) {
-            const auto match_begin = Clock::now();
-            prepared.cross_lens_matches = matchRigCrossLensSift(prepared.features);
-            prepared.timing.cross_lens_match_ms = elapsed(match_begin) * 1000;
-            prepared.cross_lens_matches_ready = true;
-        }
-        prepared.timing.features_ready_ns = now_ns();
-        prepared.timing.feature_on_decode_worker = true;
-        prepared.features_prepared = true;
+        const bool defer_stereo =
+            !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
+        extractRigFeaturesAndStereo(body, prepared.frame, p.stop, defer_stereo,
+                                    prepared, prepared.timing, /*on_decode_worker=*/true);
     }
     bool RigTrackingPipeline::prepareNext(PreparedRigFrame& prepared) {
         if (!decodeNext(prepared))
@@ -2917,9 +2939,10 @@ namespace lfs::slam {
         }
         const auto processing_begin = Clock::now();
         if (!prepared.features_prepared) {
-            timing.feature_started_ns = now_ns();
-            prepared.features = body.frontend->extract(p.frame, p.stop);
-            timing.features_ready_ns = now_ns();
+            const bool defer_stereo =
+                !prepared.starts_new_clip && p.tracker && p.tracker->isTrackingConfidently();
+            extractRigFeaturesAndStereo(body, p.frame, p.stop, defer_stereo,
+                                        prepared, timing, /*on_decode_worker=*/false);
         }
         const auto& features = prepared.features;
         const auto tracking_begin = Clock::now();

@@ -124,6 +124,7 @@ body { width: 100%; height: 100%; }
 
 /* Train */
 .cs-result { display: block; font-size: 11.5dp; }
+.cs-missing-clips { display: block; font-size: 11.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-result-dim { display: block; font-size: 10.5dp; }
 .cs-error { display: flex; align-items: flex-start; gap: 6dp; font-size: 10.5dp; padding: 6dp 8dp; border-width: 1dp; }
 .cs-error-message { flex: 1; min-width: 0; }
