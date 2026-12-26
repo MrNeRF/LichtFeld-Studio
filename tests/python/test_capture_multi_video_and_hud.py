@@ -5657,13 +5657,42 @@ def test_slam_execution_mode_and_ignore_sky_toggle(capture_modules, monkeypatch)
     ]
     ctrl.video_paths = ["c1.mp4", "c2.mp4", "c3.mp4"]
     ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: True)
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
 
+    # 1. Missing/non-callable/non-int/raising _capture_submap_workers falls back cleanly.
+    for bad_resolver in (None, "not-callable", Mock(return_value=True), Mock(return_value=Mock()),
+                         Mock(return_value=0), Mock(side_effect=TypeError("stub range"))):
+        monkeypatch.setattr(lf.slam, "_capture_submap_workers", bad_resolver, raising=False)
+        mode = ctrl.slam_execution_mode()
+        assert mode == {"mode": "parallel", "clips": 3, "workers": 3, "reason_non_default_range": False}
+
+    # 2. Valid C++ _capture_submap_workers binding is honored directly and surfaced via unified pill.
+    resolve_ok = Mock(return_value=2)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_ok, raising=False)
     mode = ctrl.slam_execution_mode()
-    assert mode == {"mode": "parallel", "clips": 3, "workers": 3, "reason_non_default_range": False}
+    assert mode == {"mode": "parallel", "clips": 3, "workers": 2, "reason_non_default_range": False}
+    resolve_ok.assert_called_once_with(3, 90.0, ctrl.capture_range)
+    assert "3" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert "2" in capture_modules.rail.CaptureRailPanel._exec_mode_text()
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() == ""
 
-    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: False)
+    resolve_seq = Mock(return_value=1)
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", resolve_seq, raising=False)
     seq_mode = ctrl.slam_execution_mode()
     assert seq_mode == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_text() != ""
+    assert capture_modules.rail.CaptureRailPanel._exec_mode_hint() != ""
+
+    # Fallback sequential path when binding is absent and range is non-default.
+    monkeypatch.setattr(lf.slam, "_capture_submap_workers", None, raising=False)
+    ctrl.capture_range = SimpleNamespace(clip_density=[], is_time_kept=lambda _: True, is_default=lambda _dur=0.0: False)
+    seq_fallback = ctrl.slam_execution_mode()
+    assert seq_fallback == {"mode": "sequential", "clips": 3, "workers": 1, "reason_non_default_range": True}
+
+    # Spherical panorama metadata disables parallel submap indicator.
+    ctrl.metadata = {"spherical_projection": "equirectangular"}
+    assert ctrl.slam_execution_mode() is None
+    ctrl.metadata = {}
 
     # Ignore sky defaults to True and is passed cleanly to Session.start().
     assert ctrl.slam_ignore_sky is True

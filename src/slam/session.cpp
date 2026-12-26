@@ -3165,6 +3165,7 @@ namespace lfs::slam {
 
                     std::mutex parallel_state_mutex;
                     int last_preview_chunk = -2;
+                    ParallelPreviewPublishGuard preview_guard;
                     ParallelSubmapLiveCallbacks live_cb;
                     live_cb.preview_enabled = options.render_live_preview;
                     live_cb.get_followed_submap = [this]() {
@@ -3180,10 +3181,14 @@ namespace lfs::slam {
                     if (options.render_live_preview) {
                         live_cb.on_live_preview = [&](const int chunk_idx, const int requested_chunk,
                                                       const std::string& follow_label,
-                                                      const Snapshot& worker_snap) {
+                                                      const Snapshot& worker_snap,
+                                                      const uint64_t follow_gen,
+                                                      const uint64_t preview_seq) {
                             std::function<void()> notify;
                             {
                                 std::lock_guard lock(parallel_state_mutex);
+                                if (!preview_guard.acceptPreview(follow_gen, preview_seq))
+                                    return;
                                 const bool switched = (chunk_idx != last_preview_chunk);
                                 last_preview_chunk = chunk_idx;
                                 state.parallel_submap_active = true;
@@ -3248,15 +3253,23 @@ namespace lfs::slam {
                                             const int requested_chunk,
                                             const std::string& displayed_label,
                                             const double overall_progress,
-                                            const std::string& msg) {
+                                            const std::string& msg,
+                                            const uint64_t follow_gen,
+                                            const uint64_t status_seq) {
                         std::function<void()> notify;
                         {
                             std::lock_guard lock(parallel_state_mutex);
+                            if (!preview_guard.acceptStatus(follow_gen, status_seq))
+                                return;
                             state.parallel_submap_active = true;
                             state.submap_workers = worker_statuses;
-                            state.followed_submap_index = displayed_chunk;
-                            state.requested_submap_index = requested_chunk;
-                            state.followed_submap_label = displayed_label;
+                            if (follow_gen >= preview_guard.max_follow_generation) {
+                                state.requested_submap_index = requested_chunk;
+                                if (!options.render_live_preview) {
+                                    state.followed_submap_index = displayed_chunk;
+                                    state.followed_submap_label = displayed_label;
+                                }
+                            }
                             if (!msg.empty())
                                 state.message = msg;
                             state.timestamp = total_duration * std::clamp(overall_progress, 0.0, 1.0);

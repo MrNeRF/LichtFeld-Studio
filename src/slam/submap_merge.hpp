@@ -193,6 +193,32 @@ namespace lfs::slam {
         std::unordered_map<uint64_t, std::filesystem::path> keyframe_image_paths;
     };
 
+    // Serializes asynchronous parallel-submap preview and status callbacks under the
+    // session publication lock so a stale worker frame can never overwrite a newer
+    // follow selection or completed-submap pin.
+    struct ParallelPreviewPublishGuard {
+        uint64_t max_follow_generation = 0;
+        uint64_t last_preview_seq = 0;
+        uint64_t last_status_seq = 0;
+
+        [[nodiscard]] bool acceptPreview(const uint64_t follow_generation, const uint64_t preview_seq) noexcept {
+            if (follow_generation < max_follow_generation || preview_seq <= last_preview_seq)
+                return false;
+            max_follow_generation = follow_generation;
+            last_preview_seq = preview_seq;
+            return true;
+        }
+
+        [[nodiscard]] bool acceptStatus(const uint64_t follow_generation, const uint64_t status_seq) noexcept {
+            if (follow_generation > max_follow_generation)
+                max_follow_generation = follow_generation;
+            if (status_seq <= last_status_seq)
+                return false;
+            last_status_seq = status_seq;
+            return true;
+        }
+    };
+
     struct ParallelSubmapLiveCallbacks {
         bool preview_enabled = true;
         std::function<int()> get_followed_submap;
@@ -203,12 +229,16 @@ namespace lfs::slam {
                            int requested_chunk_index,
                            const std::string& displayed_label,
                            double overall_progress,
-                           const std::string& message)>
+                           const std::string& message,
+                           uint64_t follow_generation,
+                           uint64_t status_seq)>
             on_status;
         std::function<void(int chunk_index,
                            int requested_chunk_index,
                            const std::string& chunk_label,
-                           const Snapshot& live_snapshot)>
+                           const Snapshot& live_snapshot,
+                           uint64_t follow_generation,
+                           uint64_t preview_seq)>
             on_live_preview;
         std::function<void(const SubmapMergeReport& report)> on_merge_report;
     };

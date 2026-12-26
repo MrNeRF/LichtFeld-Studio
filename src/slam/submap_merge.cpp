@@ -3492,10 +3492,12 @@ namespace lfs::slam {
             int displayed_chunk = -1;
             bool pinned_completed_click = false;
             uint64_t follow_generation = 0;
+            uint64_t preview_publish_seq = 0;
+            uint64_t status_publish_seq = 0;
             std::function<void(const std::vector<SubmapWorkerStatus>&, int, int, const std::string&, double,
-                               const std::string&)>
+                               const std::string&, uint64_t, uint64_t)>
                 on_status;
-            std::function<void(int, int, const std::string&, const Snapshot&)> on_live_preview;
+            std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> on_live_preview;
 
             struct DispatchGuard {
                 std::shared_ptr<ParallelFollowState> state;
@@ -3545,6 +3547,7 @@ namespace lfs::slam {
                         if (statuses[i].state == SubmapWorkerState::Tracking) {
                             requested_chunk = -1;
                             auto_followed_chunk = int(i);
+                            ++follow_generation;
                             return auto_followed_chunk;
                         }
                     }
@@ -3556,7 +3559,10 @@ namespace lfs::slam {
                 }
                 for (size_t i = 0; i < statuses.size(); ++i) {
                     if (statuses[i].state == SubmapWorkerState::Tracking) {
-                        auto_followed_chunk = int(i);
+                        if (auto_followed_chunk != int(i)) {
+                            auto_followed_chunk = int(i);
+                            ++follow_generation;
+                        }
                         return auto_followed_chunk;
                     }
                 }
@@ -3565,7 +3571,10 @@ namespace lfs::slam {
                 for (size_t i = statuses.size(); i-- > 0;) {
                     if (statuses[i].state == SubmapWorkerState::Done ||
                         statuses[i].state == SubmapWorkerState::Merging) {
-                        auto_followed_chunk = int(i);
+                        if (auto_followed_chunk != int(i)) {
+                            auto_followed_chunk = int(i);
+                            ++follow_generation;
+                        }
                         return auto_followed_chunk;
                     }
                 }
@@ -3657,8 +3666,10 @@ namespace lfs::slam {
             int requested_idx = -1;
             std::string displayed_label;
             double prog = 0.0;
+            uint64_t st_gen = 0;
+            uint64_t st_seq = 0;
             std::function<void(const std::vector<SubmapWorkerStatus>&, int, int, const std::string&, double,
-                               const std::string&)>
+                               const std::string&, uint64_t, uint64_t)>
                 cb;
             ParallelFollowState::DispatchGuard guard{follow_state, false};
             {
@@ -3673,9 +3684,11 @@ namespace lfs::slam {
                 displayed_label = follow_state->formatLabelLocked(displayed_idx);
                 prog = follow_state->computeOverallProgressLocked();
                 copy = follow_state->statuses;
+                st_gen = follow_state->follow_generation;
+                st_seq = ++follow_state->status_publish_seq;
                 cb = follow_state->on_status;
             }
-            cb(copy, displayed_idx, requested_idx, displayed_label, prog, msg);
+            cb(copy, displayed_idx, requested_idx, displayed_label, prog, msg, st_gen, st_seq);
         };
 
         if (live && live->set_completed_follow_handler) {
@@ -3690,9 +3703,12 @@ namespace lfs::slam {
                 int effective_req = -1;
                 std::string displayed_label;
                 double prog = 0.0;
-                std::function<void(int, int, const std::string&, const Snapshot&)> preview_cb;
+                uint64_t pub_gen = 0;
+                uint64_t pub_preview_seq = 0;
+                uint64_t pub_status_seq = 0;
+                std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> preview_cb;
                 std::function<void(const std::vector<SubmapWorkerStatus>&, int, int, const std::string&, double,
-                                   const std::string&)>
+                                   const std::string&, uint64_t, uint64_t)>
                     status_cb;
                 ParallelFollowState::DispatchGuard guard{fs, false};
                 {
@@ -3724,13 +3740,18 @@ namespace lfs::slam {
                     displayed_label = fs->formatLabelLocked(displayed_idx);
                     prog = fs->computeOverallProgressLocked();
                     copy = fs->statuses;
+                    pub_gen = fs->follow_generation;
                     preview_cb = fs->on_live_preview;
                     status_cb = fs->on_status;
+                    if (cached && preview_cb)
+                        pub_preview_seq = ++fs->preview_publish_seq;
+                    if (status_cb)
+                        pub_status_seq = ++fs->status_publish_seq;
                 }
                 if (cached && preview_cb)
-                    preview_cb(displayed_idx, effective_req, displayed_label, *cached);
+                    preview_cb(displayed_idx, effective_req, displayed_label, *cached, pub_gen, pub_preview_seq);
                 if (status_cb)
-                    status_cb(copy, displayed_idx, effective_req, displayed_label, prog, {});
+                    status_cb(copy, displayed_idx, effective_req, displayed_label, prog, {}, pub_gen, pub_status_seq);
             });
         }
         struct ClearFollowHandlerGuard {
@@ -4354,7 +4375,9 @@ namespace lfs::slam {
                                     bool still_followed = false;
                                     int req_idx = -1;
                                     std::string disp_label;
-                                    std::function<void(int, int, const std::string&, const Snapshot&)> preview_cb;
+                                    uint64_t pub_gen = 0;
+                                    uint64_t pub_seq = 0;
+                                    std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> preview_cb;
                                     ParallelFollowState::DispatchGuard guard{follow_state, false};
                                     {
                                         std::lock_guard lock(follow_state->mutex);
@@ -4363,8 +4386,8 @@ namespace lfs::slam {
                                             st.keyframes = exact_kfs;
                                             st.orphan_submaps = orphans;
                                             st.high_reproj_warning = (med_reproj > 2.5);
-                                            // Re-verify follow generation immediately before publication so an
-                                            // in-flight worker can never overwrite a newer UI selection.
+                                            // Re-verify follow generation immediately before publication and stamp a
+                                            // monotonic sequence so an in-flight worker can never overwrite a newer UI selection.
                                             if (follow_state->follow_generation == expected_gen &&
                                                 follow_state->resolveTargetChunkLocked() == int(idx) &&
                                                 follow_state->on_live_preview) {
@@ -4374,12 +4397,14 @@ namespace lfs::slam {
                                                 still_followed = true;
                                                 req_idx = follow_state->requested_chunk;
                                                 disp_label = follow_state->formatLabelLocked(int(idx));
+                                                pub_gen = follow_state->follow_generation;
+                                                pub_seq = ++follow_state->preview_publish_seq;
                                                 preview_cb = follow_state->on_live_preview;
                                             }
                                         }
                                     }
                                     if (still_followed && preview_cb)
-                                        preview_cb(int(idx), req_idx, disp_label, live_snap);
+                                        preview_cb(int(idx), req_idx, disp_label, live_snap, pub_gen, pub_seq);
                                 }
                                 emit_status_snapshot(
                                     std::format("Tracking {} submaps across {} workers", chunks.size(), workers));
@@ -4463,9 +4488,12 @@ namespace lfs::slam {
                         std::string disp_label;
                         double overall_prog = 0.0;
                         size_t done = 0;
-                        std::function<void(int, int, const std::string&, const Snapshot&)> preview_cb;
+                        uint64_t pub_gen = 0;
+                        uint64_t pub_preview_seq = 0;
+                        uint64_t pub_status_seq = 0;
+                        std::function<void(int, int, const std::string&, const Snapshot&, uint64_t, uint64_t)> preview_cb;
                         std::function<void(const std::vector<SubmapWorkerStatus>&, int, int, const std::string&, double,
-                                           const std::string&)>
+                                           const std::string&, uint64_t, uint64_t)>
                             status_cb;
                         ParallelFollowState::DispatchGuard guard{follow_state, false};
                         {
@@ -4510,7 +4538,10 @@ namespace lfs::slam {
                                 if (next_active >= 0) {
                                     if (follow_state->requested_chunk == int(idx))
                                         follow_state->requested_chunk = -1;
-                                    follow_state->auto_followed_chunk = next_active;
+                                    if (follow_state->auto_followed_chunk != next_active) {
+                                        follow_state->auto_followed_chunk = next_active;
+                                        ++follow_state->follow_generation;
+                                    }
                                 } else if (!follow_state->closed &&
                                            follow_state->completed_previews[idx].has_value() &&
                                            follow_state->on_live_preview) {
@@ -4524,12 +4555,17 @@ namespace lfs::slam {
                             }
                             if (!follow_state->closed) {
                                 (void)follow_state->resolveTargetChunkLocked();
+                                pub_gen = follow_state->follow_generation;
+                                if (to_publish && preview_cb)
+                                    pub_preview_seq = ++follow_state->preview_publish_seq;
                                 disp_idx = follow_state->displayed_chunk;
                                 req_idx = follow_state->requested_chunk;
                                 disp_label = follow_state->formatLabelLocked(disp_idx);
                                 overall_prog = follow_state->computeOverallProgressLocked();
                                 status_copy = follow_state->statuses;
                                 status_cb = follow_state->on_status;
+                                if (status_cb)
+                                    pub_status_seq = ++follow_state->status_publish_seq;
                                 if ((to_publish && preview_cb) || status_cb) {
                                     ++follow_state->active_dispatches;
                                     guard.active = true;
@@ -4537,13 +4573,14 @@ namespace lfs::slam {
                             }
                         }
                         if (to_publish && preview_cb)
-                            preview_cb(pub_chunk, req_idx, pub_label, *to_publish);
+                            preview_cb(pub_chunk, req_idx, pub_label, *to_publish, pub_gen, pub_preview_seq);
                         if (status_cb) {
                             status_cb(status_copy, disp_idx, req_idx, disp_label, overall_prog,
                                       cancelled
                                           ? std::format("Cancelled submap {}/{}", done, chunks.size())
                                           : std::format("Tracked submap {}/{} ({} frames)", done, chunks.size(),
-                                                        local_frames));
+                                                        local_frames),
+                                      pub_gen, pub_status_seq);
                         }
                     } else if (on_progress) {
                         // Serialize completion progress callbacks in strictly monotonic completion order.

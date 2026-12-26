@@ -2828,37 +2828,49 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return ""
 
     def slam_execution_mode(self) -> dict[str, Any] | None:
+        n_clips = max(len(self.clips), len(self.video_paths))
         if (
             self.source_kind != "video"
-            or len(self.clips) < 2
-            or self.lens_count > 1
+            or n_clips < 2
+            or self.lens_count != 1
             or bool(self.calibration_info.get("cameras"))
+            or bool((self.metadata or {}).get("spherical_projection"))
         ):
             return None
-        is_default_range = not bool(self._excluded_clips)
-        if is_default_range:
-            rng = getattr(self, "capture_range", None)
-            if rng is not None and hasattr(rng, "is_default"):
-                try:
-                    is_default_range = bool(rng.is_default(float(self.duration or 0.0)))
-                except Exception:
+        workers: int | None = None
+        resolve_workers = getattr(getattr(lf, "slam", None), "_capture_submap_workers", None)
+        if callable(resolve_workers):
+            try:
+                raw = resolve_workers(n_clips, self.duration, self.capture_range)
+                if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                    workers = raw
+            except Exception:
+                workers = None
+        if workers is None:
+            is_default_range = not bool(self._excluded_clips)
+            if is_default_range:
+                rng = getattr(self, "capture_range", None)
+                if rng is not None and hasattr(rng, "is_default"):
+                    try:
+                        is_default_range = bool(rng.is_default(float(self.duration or 0.0)))
+                    except Exception:
+                        is_default_range = not (
+                            self.excluded
+                            or self.range_in > 0.0
+                            or (self.duration > 0.0 and self.range_out < self.duration - 1e-3)
+                        )
+                else:
                     is_default_range = not (
                         self.excluded
                         or self.range_in > 0.0
                         or (self.duration > 0.0 and self.range_out < self.duration - 1e-3)
                     )
-            else:
-                is_default_range = not (
-                    self.excluded
-                    or self.range_in > 0.0
-                    or (self.duration > 0.0 and self.range_out < self.duration - 1e-3)
-                )
-        n_clips = len(self.clips)
-        if is_default_range:
+            workers = min(4, n_clips) if is_default_range else 1
+        if workers >= 2:
             return {
                 "mode": "parallel",
                 "clips": n_clips,
-                "workers": min(4, n_clips),
+                "workers": workers,
                 "reason_non_default_range": False,
             }
         return {

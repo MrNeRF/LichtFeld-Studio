@@ -568,5 +568,27 @@ namespace lfs::slam {
             EXPECT_DOUBLE_EQ(computeAdaptiveMergedBaBudgetSeconds(5000, 85.0), 300.0);
         }
 
+        TEST(SlamSkyMaskTest, ParallelPreviewPublishGuardRejectsStaleGenerationAndOutOfOrderSeq) {
+            ParallelPreviewPublishGuard guard;
+
+            // Active worker publishes under generation 1.
+            EXPECT_TRUE(guard.acceptPreview(/*follow_generation=*/1, /*preview_seq=*/1));
+            EXPECT_TRUE(guard.acceptStatus(/*follow_generation=*/1, /*status_seq=*/1));
+
+            // User clicks a completed submap (generation 2, preview_seq 3) before an in-flight
+            // worker preview (generation 1, preview_seq 2) acquires the session publication lock.
+            EXPECT_TRUE(guard.acceptPreview(/*follow_generation=*/2, /*preview_seq=*/3));
+            EXPECT_FALSE(guard.acceptPreview(/*follow_generation=*/1, /*preview_seq=*/2));
+            EXPECT_FALSE(guard.acceptPreview(/*follow_generation=*/1, /*preview_seq=*/4));
+            EXPECT_FALSE(guard.acceptPreview(/*follow_generation=*/2, /*preview_seq=*/3));
+
+            // User clicks a queued/tracking submap (generation 3 status arrives first; no cached preview).
+            EXPECT_TRUE(guard.acceptStatus(/*follow_generation=*/3, /*status_seq=*/5));
+            EXPECT_FALSE(guard.acceptStatus(/*follow_generation=*/2, /*status_seq=*/4));
+            EXPECT_FALSE(guard.acceptPreview(/*follow_generation=*/2, /*preview_seq=*/6));
+            // Newly followed tracking worker publishes under generation 3 -> accepted!
+            EXPECT_TRUE(guard.acceptPreview(/*follow_generation=*/3, /*preview_seq=*/7));
+        }
+
     } // namespace
 } // namespace lfs::slam

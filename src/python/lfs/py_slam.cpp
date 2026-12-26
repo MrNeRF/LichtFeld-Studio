@@ -545,7 +545,7 @@ namespace lfs::python {
             })
             .def("pause", &slam::Session::pause, nb::arg("paused"))
             .def("stop", &slam::Session::stop, nb::call_guard<nb::gil_scoped_release>())
-            .def("set_followed_submap", &slam::Session::setFollowedSubmap, nb::arg("clip_index") = -1, "Select which submap worker (-1 = auto) streams live 3D map and preview during parallel tracking.")
+            .def("set_followed_submap", &slam::Session::setFollowedSubmap, nb::arg("chunk_index") = -1, "Select which submap worker (-1 = auto) streams live 3D map and preview during parallel tracking.")
             .def_prop_ro("followed_submap", &slam::Session::followedSubmap)
             .def("propose_keyframes", [](const slam::Session& session, const bool sharp_only, const float min_sharpness_ratio, const bool spatial_select, const float max_overlap_pct, const size_t target_max_frames, const float default_export_fps, const float target_export_fps, const bool use_tracked_trajectory) {
                     slam::DatasetFrameSelectionOptions opts;

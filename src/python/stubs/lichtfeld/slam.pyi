@@ -47,7 +47,10 @@ class Session:
 
     def stop(self) -> None: ...
 
-    def set_followed_submap(self, chunk_index: int = -1) -> None: ...
+    def set_followed_submap(self, chunk_index: int = -1) -> None:
+        """
+        Select which submap worker (-1 = auto) streams live 3D map and preview during parallel tracking.
+        """
 
     @property
     def followed_submap(self) -> int: ...
