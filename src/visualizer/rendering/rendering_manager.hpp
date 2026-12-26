@@ -330,7 +330,7 @@ namespace lfs::vis {
         [[nodiscard]] std::expected<lfs::core::Tensor, std::string> renderExportImage(
             SceneManager* scene_manager, const ExportImageRequest& request);
 
-        // BW2A fallback, inside the same exporting draw as renderExportImage.
+        // Direct GPU transparent RGBA export fallback, inside the same exporting draw as renderExportImage.
         [[nodiscard]] Result<core::Tensor> renderTransparentExportFallback(
             SceneManager* scene_manager, const ExportImageRequest& request);
 
@@ -807,6 +807,10 @@ namespace lfs::vis {
         std::shared_ptr<lfs::core::Tensor> captureViewportImage();
         [[nodiscard]] static std::shared_ptr<lfs::core::Tensor> composeSplitViewCpu(
             const VulkanSplitViewParams& params, const glm::ivec2& output_size);
+        [[nodiscard]] static std::shared_ptr<lfs::core::Tensor> unpremultiplyRgbaToStraight(
+            const std::shared_ptr<lfs::core::Tensor>& premul_rgba);
+        [[nodiscard]] static std::shared_ptr<lfs::core::Tensor> premultiplyRgba(
+            const std::shared_ptr<lfs::core::Tensor>& straight_rgba);
 
         // Where the 3D viewport sat inside the window framebuffer on the last frame,
         // top-left origin. Lets callers crop a full-window readback down to the viewport

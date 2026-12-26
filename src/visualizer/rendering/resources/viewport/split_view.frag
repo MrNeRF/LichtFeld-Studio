@@ -64,16 +64,41 @@ vec4 sample_panel(sampler2D tex, vec2 uv, float start, float end, float normaliz
     }
 
     const float strength = 0.18;
+    float c_a = center.a;
+    if (c_a <= 1e-4) {
+        return vec4(0.0);
+    }
     vec2 texel = 1.0 / vec2(textureSize(tex, 0));
-    vec3 left = texture(tex, clamp(st - vec2(texel.x, 0.0), vec2(0.0), uv_clamp_max)).rgb;
-    vec3 right = texture(tex, clamp(st + vec2(texel.x, 0.0), vec2(0.0), uv_clamp_max)).rgb;
-    vec3 up = texture(tex, clamp(st - vec2(0.0, texel.y), vec2(0.0), uv_clamp_max)).rgb;
-    vec3 down = texture(tex, clamp(st + vec2(0.0, texel.y), vec2(0.0), uv_clamp_max)).rgb;
-    vec3 sharpened = center.rgb * (1.0 + 4.0 * strength) -
-                     (left + right + up + down) * strength;
-    vec3 neighborhood_min = min(center.rgb, min(min(left, right), min(up, down)));
-    vec3 neighborhood_max = max(center.rgb, max(max(left, right), max(up, down)));
-    return vec4(clamp(sharpened, neighborhood_min, neighborhood_max), center.a);
+    vec4 left = texture(tex, clamp(st - vec2(texel.x, 0.0), vec2(0.0), uv_clamp_max));
+    vec4 right = texture(tex, clamp(st + vec2(texel.x, 0.0), vec2(0.0), uv_clamp_max));
+    vec4 up = texture(tex, clamp(st - vec2(0.0, texel.y), vec2(0.0), uv_clamp_max));
+    vec4 down = texture(tex, clamp(st + vec2(0.0, texel.y), vec2(0.0), uv_clamp_max));
+
+    vec3 c_rgb = center.rgb / c_a;
+    float wl = left.a;
+    float wr = right.a;
+    float wu = up.a;
+    float wd = down.a;
+    vec3 cl = wl > 1e-4 ? left.rgb / wl : c_rgb;
+    vec3 cr = wr > 1e-4 ? right.rgb / wr : c_rgb;
+    vec3 cu = wu > 1e-4 ? up.rgb / wu : c_rgb;
+    vec3 cd = wd > 1e-4 ? down.rgb / wd : c_rgb;
+
+    float w_sum = wl + wr + wu + wd;
+    float min_a = min(c_a, min(min(wl, wr), min(wu, wd)));
+    float eff_strength = strength * smoothstep(0.0, 1.0, min_a);
+    vec3 avg = w_sum > 1e-4 ? (cl * wl + cr * wr + cu * wu + cd * wd) / w_sum : c_rgb;
+    vec3 sharpened = c_rgb + (c_rgb - avg) * (4.0 * eff_strength);
+
+    vec3 neighborhood_min = c_rgb;
+    vec3 neighborhood_max = c_rgb;
+    if (wl > 1e-4) { neighborhood_min = min(neighborhood_min, cl); neighborhood_max = max(neighborhood_max, cl); }
+    if (wr > 1e-4) { neighborhood_min = min(neighborhood_min, cr); neighborhood_max = max(neighborhood_max, cr); }
+    if (wu > 1e-4) { neighborhood_min = min(neighborhood_min, cu); neighborhood_max = max(neighborhood_max, cu); }
+    if (wd > 1e-4) { neighborhood_min = min(neighborhood_min, cd); neighborhood_max = max(neighborhood_max, cd); }
+
+    vec3 final_rgb = clamp(sharpened, neighborhood_min, neighborhood_max);
+    return vec4(final_rgb * c_a, c_a);
 }
 
 void main() {

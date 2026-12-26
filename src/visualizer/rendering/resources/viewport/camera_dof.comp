@@ -91,18 +91,19 @@ void setup(ivec2 p) {
                 continue;
             float weight = TENT[x / scale] * TENT[y / scale];
             total += weight;
-            vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+            vec4 light = read_scene_premul_linear(pixel);
             float signed_r = signed_radius(pixel);
             float r = abs(signed_r);
             float share = weight * pyramid_share(r);
             if (signed_r < 0.0) {
                 near += share * light;
-                radius.x += share * r;
-                if (r > focus_eps)
+                radius.x += (share * light.a) * r;
+                if (r > focus_eps && light.a > 1e-4)
                     radius.zw = max(radius.zw, vec2(r, -r));
             } else if (rect && share > 0.0) {
                 far += share * light;
-                closest_far = min(closest_far, r);
+                if (light.a > 1e-4)
+                    closest_far = min(closest_far, r);
             }
             if (!rect && x >= scale && x < 3 * scale && y >= scale && y < 3 * scale) {
                 box_total += 1.0;
@@ -110,7 +111,7 @@ void setup(ivec2 p) {
                     float w_far = far_band_share(0, last_far, r);
                     if (w_far > 0.0) {
                         far += w_far * light;
-                        radius.y += w_far * r;
+                        radius.y += (w_far * light.a) * r;
                     }
                 }
             }
@@ -161,9 +162,9 @@ void far_bin() {
                 float w = far_band_share(1, last_far, sr);
                 if (w <= 0.0)
                     continue;
-                vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+                vec4 light = read_scene_premul_linear(pixel);
                 far += w * light;
-                far_r += w * sr;
+                far_r += (w * light.a) * sr;
             }
         }
         float inv_box = box_total > 0.0 ? 1.0 / box_total : 0.0;
@@ -193,9 +194,9 @@ void far_bin() {
             float w = far_band_share(level, last_far, sr);
             if (w <= 0.0)
                 continue;
-            vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, pixel, 0).rgb), 1.0);
+            vec4 light = read_scene_premul_linear(pixel);
             far += w * light;
-            far_r += w * sr;
+            far_r += (w * light.a) * sr;
         }
     }
     uint tid = gl_LocalInvocationIndex;

@@ -100,6 +100,22 @@ vec3 linear_to_srgb(vec3 c) {
     return linear_to_srgb_exact(c);
 }
 
+// Reads scene_color as premultiplied linear radiance + coverage alpha.
+// For opaque viewports (alpha == 1.0) this equals vec4(srgb_to_linear(c.rgb), 1.0).
+// For transparent premultiplied viewports (alpha < 1.0) it unpremultiplies display RGB
+// before exact sRGB->linear decoding and re-multiplies by coverage so radiance, coverage,
+// and blur radius filter consistently through every DoF pyramid and resolve stage.
+vec4 read_scene_premul_linear(ivec2 pixel) {
+    vec4 c = texelFetch(scene_color, pixel, 0);
+    float a = clamp(c.a, 0.0, 1.0);
+    if (a <= 1e-4)
+        return vec4(0.0);
+    if ((pc.flags & 4u) != 0u)
+        return vec4(max(c.rgb, vec3(0.0)), a);
+    vec3 straight = a < 0.9999 ? clamp(c.rgb / a, vec3(0.0), vec3(1.0)) : c.rgb;
+    return vec4(srgb_to_linear_exact(straight) * a, a);
+}
+
 const float TINY = 6.103515625e-5; // Smallest normal half float. Less counts as empty.
 
 float square(float x) {

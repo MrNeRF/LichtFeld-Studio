@@ -201,6 +201,88 @@ namespace lfs::vis {
         std::filesystem::remove(path);
     }
 
+    TEST(EnvironmentCompositingTest, PremultipliedFloatHwcSplitCaptureAppliesAlphaExactlyOnce) {
+        // Regression for P1.16: readOutputImageRgba() returns premultiplied Float32 HWC.
+        // A 50%-opaque pure red pixel (straight=(1,0,0), a=0.50 -> premul=(0.50,0,0,0.50))
+        // composited over black must produce red == 0.50 (NOT double-multiplied 0.25).
+        constexpr int width = 8;
+        constexpr int height = 8;
+        std::vector<float> premul_hwc(static_cast<size_t>(height) * width * 4, 0.0f);
+        for (int i = 0; i < width * height; ++i) {
+            premul_hwc[i * 4 + 0] = 0.50f;
+            premul_hwc[i * 4 + 1] = 0.00f;
+            premul_hwc[i * 4 + 2] = 0.00f;
+            premul_hwc[i * 4 + 3] = 0.50f;
+        }
+        auto premul_tensor = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::from_vector(premul_hwc, {size_t{height}, size_t{width}, size_t{4}}, lfs::core::Device::CPU));
+        auto straight = RenderingManager::unpremultiplyRgbaToStraight(premul_tensor);
+        ASSERT_TRUE(straight && straight->is_valid());
+        const float* sp = straight->ptr<float>();
+        EXPECT_NEAR(sp[0], 1.00f, 1e-5f);
+        EXPECT_NEAR(sp[1], 0.00f, 1e-5f);
+        EXPECT_NEAR(sp[2], 0.00f, 1e-5f);
+        EXPECT_NEAR(sp[3], 0.50f, 1e-5f);
+
+        // Round-trip back to premultiplied restores exact (0.50, 0, 0, 0.50).
+        auto repremul = RenderingManager::premultiplyRgba(straight);
+        ASSERT_TRUE(repremul && repremul->is_valid());
+        EXPECT_NEAR(repremul->ptr<float>()[0], 0.50f, 1e-5f);
+        EXPECT_NEAR(repremul->ptr<float>()[3], 0.50f, 1e-5f);
+
+        // Composite over solid black skybox snapshot -> red output must equal 0.50, not 0.25!
+        auto black_sky = std::make_shared<lfs::core::SkyboxSHSnapshot>();
+        black_sky->degree = 0;
+        constexpr float inv_c0 = 1.0f / 0.28209479177387814f;
+        black_sky->coeffs[0] = -0.5f * inv_c0;
+        black_sky->coeffs[1] = -0.5f * inv_c0;
+        black_sky->coeffs[2] = -0.5f * inv_c0;
+
+        VulkanSplitViewParams params;
+        params.content_rect = {0, 0, width, height};
+        params.left.image = params.right.image = straight;
+        params.left.end_position = params.right.start_position = 0.5f;
+        for (auto* panel : {&params.left, &params.right}) {
+            panel->environment.enabled = true;
+            panel->environment.skybox_sh = black_sky;
+            panel->environment.viewport_size = {width, height};
+            panel->environment.intrinsics = {32, 32, 4, 4};
+        }
+        const auto capture = RenderingManager::composeSplitViewCpu(params, {width, height});
+        ASSERT_TRUE(capture && capture->is_valid());
+        const float* out = capture->ptr<float>();
+        EXPECT_NEAR(out[0], 0.50f, 1e-4f);
+        EXPECT_NEAR(out[1], 0.00f, 1e-4f);
+        EXPECT_NEAR(out[2], 0.00f, 1e-4f);
+    }
+
+    TEST(EnvironmentCompositingTest, TransparentExportFallbackFailsClosedWhenDirectRgbaUnavailable) {
+        SceneManager scene_manager;
+        auto& scene = scene_manager.getScene();
+        auto splat = std::make_unique<lfs::core::SplatData>();
+        splat->means() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+        splat->sh0() = lfs::core::Tensor::zeros({1, 1, 3}, lfs::core::Device::CUDA);
+        splat->scaling_raw() = lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA);
+        splat->rotation_raw() =
+            lfs::core::Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, lfs::core::Device::CUDA);
+        splat->opacity_raw() = lfs::core::Tensor::zeros({1, 1}, lfs::core::Device::CUDA);
+        scene.addSplat("model", std::move(splat));
+        scene_manager.changeContentType(SceneManager::ContentType::SplatFiles);
+
+        RenderingManager mgr;
+        RenderingManager::ExportImageRequest req{
+            .rotation = glm::mat3(1.0f),
+            .translation = glm::vec3(0.0f, 0.0f, 3.0f),
+            .focal_length_mm = 35.0f,
+            .width = 16,
+            .height = 16,
+            .mode = ExportPostProcessMode::Transparent};
+        const auto res = mgr.renderTransparentExportFallback(&scene_manager, req);
+        ASSERT_FALSE(res.has_value());
+        EXPECT_EQ(res.error().code(), lfs::ErrorCode::FailedPrecondition);
+        EXPECT_NE(res.error().user_message().find("direct RGBA render failed"), std::string::npos);
+    }
+
     TEST(EnvironmentCompositingTest, SkyboxModeRequiresLearnedSnapshotAndCompositesDisplaySrgb) {
         RenderSettings settings;
         settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
