@@ -132,15 +132,19 @@ these fields:
 | 16 | `u64` | Head sequence |
 | 32 | 32 bytes | Project and file ids, equal to those in the superblock |
 | 96 | `u64` | End of the committed data |
-| 112 | `u64` | Preview offset, or 0 when the project has no preview |
-| 120 | `u32` | Preview size in bytes, at most 16 MiB |
-| 124 | `u32` | Preview format, 1 for PNG |
+| 112 | `u64` | Preview offset, at least 65600, or 0 when the project has no preview |
+| 120 | `u32` | Preview size in bytes, 1 to 16 MiB, or 0 without a preview |
+| 124 | `u32` | Preview format, 1 for PNG, or 0 without a preview |
 | 4092 | `u32` | CRC32c of the 4092 bytes before it |
 
 Use the valid head with the highest sequence. A head is not valid when its CRC or
 ids do not match, when its committed data ends past the end of the file, or when
-its preview is not aligned to 64 bytes or ends past the committed data. The
-preview range holds a complete PNG file.
+its preview fields are out of range. A preview must be aligned to 64 bytes, start
+after the reserved 65536 bytes and one 64-byte chunk header, and end inside the
+committed data. If the newest head is not valid, use the other one.
+
+The preview range holds a complete PNG file. The container does not check the
+image, so check its header and dimensions before decoding it.
 
 [`lichtfeld-thumbnailer`](../resources/linux/lichtfeld-thumbnailer) is a small
 reader that follows these rules.

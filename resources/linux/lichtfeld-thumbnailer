@@ -8,8 +8,11 @@ superblock, the two head slots, and the PNG range that the newest valid head
 points to. See "Preview locator" in docs/licht_format.md.
 """
 
+import os
 import struct
 import sys
+import tempfile
+import zlib
 
 SUPERBLOCK_MAGIC = b"\x89LFS\r\n\x1a\n"
 SUPERBLOCK_BYTES = 256
@@ -17,9 +20,16 @@ HEAD_MAGIC = b"LFSHEAD\0"
 HEAD_SLOT_OFFSETS = (4096, 8192)
 HEAD_SLOT_BYTES = 4096
 CHUNK_ALIGNMENT = 64
+MIN_PREVIEW_OFFSET = 65536 + 64  # The reserved region and one chunk header
 MAX_PREVIEW_BYTES = 16 * 1024 * 1024
 PREVIEW_FORMAT_PNG = 1
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+PNG_IHDR = b"\0\0\0\x0dIHDR"
+PNG_IEND = b"\0\0\0\0IEND\xaeB`\x82"
+PNG_BIT_DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+# The same limits as publication_preview() in lfs_plugins/gallery_preparation.py
+MAX_PNG_SIDE = 32768
+MAX_PNG_PIXELS = 32 * 1024 * 1024
 
 
 def crc32c(data):
@@ -55,14 +65,43 @@ def read_head(stream, slot, file_ids, file_size):
     offset, size, preview_format = struct.unpack_from("<QII", head, 112)
     if committed_end > file_size:
         return None
-    if offset != 0 and (
+    if offset == 0:
+        if size != 0 or preview_format != 0:
+            return None
+    elif (
         preview_format != PREVIEW_FORMAT_PNG
+        or offset < MIN_PREVIEW_OFFSET
         or offset % CHUNK_ALIGNMENT != 0
         or not 1 <= size <= MAX_PREVIEW_BYTES
         or offset + size > committed_end
     ):
         return None
     return sequence, offset, size
+
+
+def check_png(data):
+    """Raise ValueError unless data is a whole PNG file of a reasonable size."""
+    if not data.startswith(PNG_MAGIC + PNG_IHDR) or not data.endswith(PNG_IEND):
+        raise ValueError("the preview is not a complete PNG image")
+    # IHDR: 4-byte length, 4-byte type, 13 bytes of data, CRC32 of the type and data
+    if len(data) < 33 or struct.unpack_from(">I", data, 29)[0] != zlib.crc32(data[12:29]):
+        raise ValueError("the preview has a damaged PNG header")
+    width, height, depth, color, compression, filtering, interlace = struct.unpack_from(
+        ">IIBBBBB", data, 16
+    )
+    if (
+        depth not in PNG_BIT_DEPTHS.get(color, ())
+        or compression != 0
+        or filtering != 0
+        or interlace > 1
+    ):
+        raise ValueError("the preview has an invalid PNG header")
+    if (
+        not 1 <= width <= MAX_PNG_SIDE
+        or not 1 <= height <= MAX_PNG_SIDE
+        or width * height > MAX_PNG_PIXELS
+    ):
+        raise ValueError(f"the preview has unsupported dimensions: {width}x{height}")
 
 
 def read_preview(path):
@@ -82,9 +121,23 @@ def read_preview(path):
         if offset == 0:
             raise ValueError("the project has no preview")
         preview = read_at(stream, offset, size)
-    if not preview.startswith(PNG_MAGIC):
-        raise ValueError("the preview is not a PNG image")
+    check_png(preview)
     return preview
+
+
+def write_output(path, data, source):
+    """Write data to path in one step, without following links or touching the project."""
+    if os.path.lexists(path):
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise ValueError(f"the output is not a regular file: {path}")
+        if os.path.samefile(path, source):
+            raise ValueError("the output is the project itself")
+    folder = os.path.dirname(path) or "."
+    with tempfile.TemporaryDirectory(prefix=".lichtfeld-", dir=folder) as directory:
+        temporary = os.path.join(directory, "preview.png")
+        with open(temporary, "wb") as output:
+            output.write(data)
+        os.replace(temporary, path)
 
 
 def main(argv):
@@ -92,9 +145,7 @@ def main(argv):
         print("usage: lichtfeld-thumbnailer INPUT.licht OUTPUT.png", file=sys.stderr)
         return 2
     try:
-        preview = read_preview(argv[1])
-        with open(argv[2], "wb") as output:
-            output.write(preview)
+        write_output(argv[2], read_preview(argv[1]), argv[1])
     except (OSError, ValueError) as error:
         print(f"lichtfeld-thumbnailer: {argv[1]}: {error}", file=sys.stderr)
         return 1

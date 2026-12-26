@@ -246,6 +246,10 @@ sudo install -D -m 644 dist/share/mime/packages/lichtfeld-studio.xml -t /usr/loc
 sudo update-mime-database /usr/local/share/mime
 ```
 
+A system install, such as `cmake --install build --prefix /usr/local`, already puts
+these files in place but does not update the database. Run only the last command
+after it, with the `share/mime` folder of your prefix.
+
 Then restart the file manager. Use `/usr/local` rather than `~/.local`, because
 GNOME runs thumbnailers in a sandbox that cannot see the home directory.
 
