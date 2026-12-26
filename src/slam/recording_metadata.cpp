@@ -3,10 +3,7 @@
 #include "recording_metadata.hpp"
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
-#include "io/video/log_detection.hpp"
 #include "io/video/split_insv.hpp"
-#include "io/video/stream_display_rotation.hpp"
-#include "io/video/video_metadata.hpp"
 #include "recording_calibration.hpp"
 #include "rig_video.hpp"
 #include "tersus_mvp_s1.hpp"
@@ -16,12 +13,8 @@
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
-
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavutil/spherical.h>
-#include <libavutil/stereo3d.h>
-}
+#include <media/container_demux.hpp>
+#include <media/hdr_tonemap.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -88,12 +81,6 @@ namespace lfs::slam {
             const auto& model = metadata.maker->camera_type;
             return model == "Insta360 ONE X2" || model == "Insta360 X3";
         }
-
-        struct ReadBudget {
-            std::stop_token stop;
-            std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            bool interrupted() const { return stop.stop_requested() || std::chrono::steady_clock::now() >= deadline; }
-        };
     } // namespace
 
     static RecordingMetadata readRecordingMetadataImpl(const std::filesystem::path& requested_video,
@@ -189,102 +176,31 @@ namespace lfs::slam {
         }
         if (!lfs::core::native_fs::is_regular_file(video))
             throw std::invalid_argument("Choose an existing video file or image-sequence directory");
-        ReadBudget budget{stop};
-        if (budget.interrupted())
-            throw std::runtime_error("Camera metadata inspection cancelled");
-        AVFormatContext* raw = avformat_alloc_context();
-        if (!raw)
-            throw std::bad_alloc();
-        raw->interrupt_callback = {[](void* opaque) { return int(static_cast<ReadBudget*>(opaque)->interrupted()); }, &budget};
-        const int open_err = avformat_open_input(&raw, core::path_to_utf8(video).c_str(), nullptr, nullptr);
-        if (open_err < 0) {
-            avformat_free_context(raw);
-            char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
-            av_strerror(open_err, err_buf, sizeof(err_buf));
-            throw std::runtime_error(std::string("Cannot open video container (") + err_buf +
-                                     "): file may be corrupt, truncated, or unsupported");
-        }
-        const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
-        std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
-        {
-            bool needs_color_probe = false;
-            for (unsigned i = 0; i < raw->nb_streams; ++i) {
-                const auto* stream = raw->streams[i];
-                if (!stream || !stream->codecpar || stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-                    (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 || stream->attached_pic.size > 0)
-                    continue;
-                io::video::VideoMetadata header_color;
-                io::video::readVideoHdrMetadata(stream->codecpar, header_color);
-                if (!header_color.is_hdr && stream->codecpar->color_trc == AVCOL_TRC_UNSPECIFIED) {
-                    needs_color_probe = true;
-                    break;
-                }
-            }
-            if (needs_color_probe && !budget.interrupted()) {
-                // Container headers omitted transfer characteristics (e.g. bitstream-only PQ/HLG VUI).
-                // Probe stream info so bitstream HDR is not misclassified as SDR.
-                (void)avformat_find_stream_info(raw, nullptr);
-            }
-        }
-        const std::string log_profile = io::video::detectLogProfile(raw, video);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        const auto probe = media::inspectRecordingContainer(video, deadline, stop);
+        const std::string& log_profile = probe.log_profile;
         RecordingMetadata result;
         result.source = video;
         auto& report = result.report;
         report = {{"requested_vendor", cameraVendorName(vendor)}, {"vendor", "unknown"}, {"product", ""}, {"video_tracks", json::array()}, {"auxiliary_video_tracks", json::array()}, {"calibration_profiles", 0}, {"tracking_calibration_ready", false}, {"rig_extrinsics_validated", false}, {"status", "No supported embedded calibration found. Choose a calibration JSON."}};
-        std::set<int> dji_tracks;
-        bool has_gpmd_track = false;
-        std::string spherical_projection;
-        bool spherical_stereo = false;
-        bool spherical_cropped = false;
-        for (unsigned i = 0; i < raw->nb_streams; ++i) {
-            const auto* stream = raw->streams[i];
-            if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-                const bool camera_image = stream->codecpar->width > 0 && stream->codecpar->height > 0 &&
-                                          !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
-                if (camera_image && spherical_projection.empty()) {
-                    const auto* stereo = av_packet_side_data_get(
-                        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-                        AV_PKT_DATA_STEREO3D);
-                    spherical_stereo = stereo && stereo->size >= sizeof(AVStereo3D) &&
-                                       reinterpret_cast<const AVStereo3D*>(stereo->data)->type != AV_STEREO3D_2D;
-                    const AVPacketSideData* sd = av_packet_side_data_get(
-                        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-                        AV_PKT_DATA_SPHERICAL);
-                    if (sd && sd->size >= sizeof(AVSphericalMapping)) {
-                        const auto* sm = reinterpret_cast<const AVSphericalMapping*>(sd->data);
-                        if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR) {
-                            spherical_projection = "equirectangular";
-                            spherical_cropped = sm->bound_left || sm->bound_top || sm->bound_right || sm->bound_bottom;
-                        } else if (sm->projection == AV_SPHERICAL_EQUIRECTANGULAR_TILE) {
-                            spherical_projection = "equirectangular_tile";
-                        } else if (sm->projection == AV_SPHERICAL_CUBEMAP) {
-                            spherical_projection = "cubemap";
-                        }
-                    }
-                }
-                const double duration = stream->duration != AV_NOPTS_VALUE
-                                            ? stream->duration * av_q2d(stream->time_base)
-                                        : raw->duration != AV_NOPTS_VALUE ? double(raw->duration) / AV_TIME_BASE
-                                                                          : 0.0;
-                io::video::VideoMetadata color;
-                io::video::readVideoHdrMetadata(stream->codecpar, color);
-                const bool color_known = color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED;
-                // Record UNKNOWN for untagged camera tracks so mixed containers never look uniform
-                // and downstream decoders can still probe them independently.
-                if (camera_image) {
-                    result.stream_hdr_formats[io::video::VideoColorStreamKey::make(video, int(i))] = {
-                        color_known ? color.hdr_format : io::HdrFormat::UNKNOWN, log_profile};
-                }
-                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_to_sdr_supported", io::isHdrTonemapSupported(color.hdr_format)}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color_known}, {"log_profile", camera_image ? log_profile : std::string{}}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
-                if (camera_image && stream->start_time != AV_NOPTS_VALUE)
-                    report["video_tracks"].back()["start_pts"] = stream->start_time;
-                if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
-                    report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].back()["display_rotation"] = rotation;
+        const std::set<int> dji_tracks(probe.dji_tracks.begin(), probe.dji_tracks.end());
+        const bool has_gpmd_track = probe.has_gpmd_track;
+        const std::string& spherical_projection = probe.spherical_projection;
+        const bool spherical_stereo = probe.spherical_stereo;
+        const bool spherical_cropped = probe.spherical_cropped;
+        for (const auto& stream : probe.video_streams) {
+            // Record UNKNOWN for untagged camera tracks so mixed containers never look uniform
+            // and downstream decoders can still probe them independently.
+            if (stream.camera_image) {
+                result.stream_hdr_formats[io::video::VideoColorStreamKey::make(video, stream.stream_index)] = {
+                    stream.color_known ? stream.hdr_format : io::HdrFormat::UNKNOWN, log_profile};
             }
-            if (stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
-                dji_tracks.insert(int(i));
-            if (stream->codecpar->codec_tag == MKTAG('g', 'p', 'm', 'd'))
-                has_gpmd_track = true;
+            auto& bucket = report[stream.camera_image ? "video_tracks" : "auxiliary_video_tracks"];
+            bucket.push_back({{"stream_index", stream.stream_index}, {"hdr", stream.is_hdr}, {"hdr_to_sdr_supported", io::isHdrTonemapSupported(stream.hdr_format)}, {"hdr_type", io::hdrFormatLabel(stream.hdr_format)}, {"color_known", stream.color_known}, {"log_profile", stream.camera_image ? log_profile : std::string{}}, {"width", stream.width}, {"height", stream.height}, {"time_base", {stream.time_base_num, stream.time_base_den}}, {"average_frame_rate", {stream.avg_frame_rate_num, stream.avg_frame_rate_den}}, {"duration_seconds", stream.duration_seconds}});
+            if (stream.camera_image && stream.start_pts)
+                bucket.back()["start_pts"] = *stream.start_pts;
+            if (stream.display_rotation != 0)
+                bucket.back()["display_rotation"] = stream.display_rotation;
         }
         auto extension = video.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -438,25 +354,15 @@ namespace lfs::slam {
         result.detected_vendor = CameraVendor::DJI;
         report["vendor"] = "dji";
         report["metadata_streams"] = json::array();
-        const auto free_packet = [](AVPacket* packet) { av_packet_free(&packet); };
-        std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
-        if (!packet)
-            throw std::bad_alloc();
         std::set<int> inspected;
         uint64_t scanned_bytes = 0;
-        for (unsigned count = 0; count < 4096 && scanned_bytes <= 64ull * 1024 * 1024; ++count) {
-            if (budget.interrupted())
-                throw std::runtime_error("Camera metadata inspection cancelled or exceeded its read budget");
-            if (av_read_frame(raw, packet.get()) < 0)
-                break;
-            if (packet->size < 0)
-                throw std::runtime_error("Invalid recording packet size");
-            scanned_bytes += uint64_t(packet->size);
-            const int stream = packet->stream_index;
-            if (dji_tracks.contains(stream) && !inspected.contains(stream)) {
-                if (packet->size > 16 * 1024 * 1024)
-                    throw std::runtime_error("DJI metadata packet is too large");
-                const std::string_view bytes(reinterpret_cast<const char*>(packet->data), size_t(packet->size));
+        media::scanContainerTrackPackets(
+            video, probe.dji_tracks, 4096, 64ull * 1024 * 1024, 16u * 1024 * 1024,
+            "DJI metadata packet is too large", deadline, stop, scanned_bytes,
+            [&](const int stream, const std::span<const uint8_t> raw_bytes) -> bool {
+                if (inspected.contains(stream))
+                    return false;
+                const std::string_view bytes(reinterpret_cast<const char*>(raw_bytes.data()), raw_bytes.size());
                 const auto header = dji::field(dji::field(bytes, 1).bytes, 1).bytes;
                 const auto schema = dji::field(header, 1).bytes;
                 if (!schema.empty()) {
@@ -563,11 +469,8 @@ namespace lfs::slam {
                     }
                     inspected.insert(stream);
                 }
-            }
-            av_packet_unref(packet.get());
-            if (inspected == dji_tracks)
-                break;
-        }
+                return inspected == dji_tracks;
+            });
         if (inspected != dji_tracks)
             throw std::runtime_error("DJI calibration headers were unavailable within the bounded metadata prefix");
         if (!result.gpmf || result.gpmf->gps.size() < 2) {
@@ -924,47 +827,22 @@ namespace lfs::slam {
             const auto fail = [] {
                 return std::runtime_error(LOC("capture.err_panorama_timeline"));
             };
-            auto* raw = avformat_alloc_context();
-            if (!raw)
-                throw std::bad_alloc();
-            raw->interrupt_callback = {[](void* opaque) {
-                                           return int(static_cast<std::stop_token*>(opaque)->stop_requested());
-                                       },
-                                       &stop};
-            if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
+            std::vector<media::ContainerTrackPts> tracks;
+            const std::array<int, 1> requested{video_stream};
+            if (!media::readContainerVideoTrackPts(path, requested, {}, stop, tracks) || tracks.size() != 1)
                 throw fail();
-            const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
-            const std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
-            const auto free_packet = [](AVPacket* packet) { av_packet_free(&packet); };
-            const std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
-            if (!packet)
-                throw std::bad_alloc();
-            if (video_stream < 0 || static_cast<unsigned>(video_stream) >= raw->nb_streams)
-                throw fail();
-            for (unsigned i = 0; i < raw->nb_streams; ++i) {
-                if (i != static_cast<unsigned>(video_stream))
-                    raw->streams[i]->discard = AVDISCARD_ALL;
-            }
-            const auto* stream = raw->streams[video_stream];
-            if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || stream->time_base.num <= 0 ||
-                stream->time_base.den <= 0)
-                throw fail();
-            const double time_base = av_q2d(stream->time_base);
-            const double start_time = stream->start_time == AV_NOPTS_VALUE ? 0.0 : stream->start_time * time_base;
+            const auto& track = tracks[0];
+            const double time_base = double(track.time_base_num) / double(track.time_base_den);
+            const double start_time = track.start_pts ? double(*track.start_pts) * time_base : 0.0;
 
             std::vector<double> times;
-            int result = AVERROR_EOF;
-            while (!stop.stop_requested() && (result = av_read_frame(raw, packet.get())) >= 0) {
-                if (packet->stream_index == video_stream && !(packet->flags & AV_PKT_FLAG_DISCARD)) {
-                    if (packet->pts == AV_NOPTS_VALUE)
-                        throw fail();
-                    const double time = packet->pts * time_base - start_time;
-                    if (time >= -1e-6)
-                        times.push_back(std::max(0.0, time));
-                }
-                av_packet_unref(packet.get());
+            times.reserve(track.pts.size());
+            for (const int64_t pts : track.pts) {
+                const double time = double(pts) * time_base - start_time;
+                if (time >= -1e-6)
+                    times.push_back(std::max(0.0, time));
             }
-            if (stop.stop_requested() || result != AVERROR_EOF || times.empty())
+            if (times.empty())
                 throw fail();
             // The demuxer emits packets in decode order, including reordered B frames.
             std::ranges::sort(times);

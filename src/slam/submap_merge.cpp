@@ -41,9 +41,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-extern "C" {
-#include <libavformat/avformat.h>
-}
+#include <media/container_demux.hpp>
 
 namespace lfs::slam {
     namespace {
@@ -72,27 +70,8 @@ namespace lfs::slam {
         }
 
         double probeContainerCreationEpoch(const std::filesystem::path& path) {
-            AVFormatContext* fmt = nullptr;
-            const std::string utf8 = core::path_to_utf8(path);
-            if (avformat_open_input(&fmt, utf8.c_str(), nullptr, nullptr) != 0 || !fmt)
-                return -1.0;
-            double epoch = -1.0;
-            if (const AVDictionaryEntry* tag = av_dict_get(fmt->metadata, "creation_time", nullptr, 0)) {
-                epoch = parseIso8601EpochSeconds(tag->value);
-            }
-            if (epoch < 0.0) {
-                for (unsigned i = 0; i < fmt->nb_streams; ++i) {
-                    if (!fmt->streams[i] || !fmt->streams[i]->metadata)
-                        continue;
-                    if (const AVDictionaryEntry* tag = av_dict_get(fmt->streams[i]->metadata, "creation_time", nullptr, 0)) {
-                        epoch = parseIso8601EpochSeconds(tag->value);
-                        if (epoch >= 0.0)
-                            break;
-                    }
-                }
-            }
-            avformat_close_input(&fmt);
-            return epoch;
+            const auto tag = media::probeContainerCreationTime(path);
+            return tag ? parseIso8601EpochSeconds(tag->c_str()) : -1.0;
         }
 
         CameraSample makeCameraSampleFromSE3(const engine::SE3& pose_cw, const double timestamp, const uint32_t id) {

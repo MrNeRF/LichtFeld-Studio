@@ -3,12 +3,7 @@
 #include "gpmf_metadata.hpp"
 #include <core/logger.hpp>
 #include <core/path_utils.hpp>
-
-extern "C" {
-#include <libavformat/avformat.h>
-#include <libavutil/avutil.h>
-#include <libavutil/display.h>
-}
+#include <media/container_demux.hpp>
 
 #include <Eigen/SVD>
 #include <algorithm>
@@ -27,26 +22,6 @@ namespace lfs::slam {
         constexpr size_t kMaxPacketBytes = 16u * 1024u * 1024u;
         constexpr int kMaxKlvDepth = 8;
         constexpr double kRadToDeg = 180.0 / std::numbers::pi;
-
-        bool isGpmd(const AVStream* stream) {
-            return stream && stream->codecpar && stream->codecpar->codec_type == AVMEDIA_TYPE_DATA &&
-                   stream->codecpar->codec_tag == MKTAG('g', 'p', 'm', 'd');
-        }
-
-        int streamDisplayRotationDegrees(const AVStream* stream) {
-            if (!stream || !stream->codecpar)
-                return 0;
-            const AVPacketSideData* sd = av_packet_side_data_get(
-                stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-                AV_PKT_DATA_DISPLAYMATRIX);
-            if (!sd || sd->size < int(9 * sizeof(int32_t)))
-                return 0;
-            const double rot = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
-            if (!std::isfinite(rot))
-                return 0;
-            const int deg = ((int(std::lround(rot / 90.0)) * 90) % 360 + 360) % 360;
-            return deg;
-        }
 
         uint16_t readU16Be(const uint8_t* p) {
             return static_cast<uint16_t>((uint16_t(p[0]) << 8) | uint16_t(p[1]));
@@ -452,113 +427,32 @@ namespace lfs::slam {
     }
 
     std::optional<GpmfMetadata> readGpmfMetadata(const std::filesystem::path& path, const std::stop_token stop) {
-        if (stop.stop_requested())
-            return std::nullopt;
-        AVFormatContext* raw = nullptr;
-        const std::string utf8 = core::path_to_utf8(path);
-        if (avformat_open_input(&raw, utf8.c_str(), nullptr, nullptr) < 0)
-            return std::nullopt;
-        const auto close = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
-        std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
-
-        int video_idx = -1;
-        int data_idx = -1;
-        auto scan_streams = [&] {
-            video_idx = -1;
-            data_idx = -1;
-            int64_t max_px = 0;
-            for (unsigned i = 0; i < context->nb_streams; ++i) {
-                const AVStream* s = context->streams[i];
-                if (!s || !s->codecpar)
-                    continue;
-                if (s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
-                    !(s->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
-                    const int64_t px = int64_t(s->codecpar->width) * s->codecpar->height;
-                    if (px > max_px) {
-                        max_px = px;
-                        video_idx = int(i);
-                    }
-                }
-                if (isGpmd(s) && data_idx < 0)
-                    data_idx = int(i);
-            }
-        };
-        scan_streams();
-        if (data_idx < 0)
-            return std::nullopt;
-
-        if (video_idx < 0 || av_guess_frame_rate(context.get(), context->streams[video_idx], nullptr).num <= 0) {
-            if (avformat_find_stream_info(context.get(), nullptr) < 0)
-                return std::nullopt;
-            scan_streams();
-        }
-        if (video_idx < 0 || data_idx < 0)
+        auto container = media::readContainerGpmfStream(path, kMaxPackets, kMaxPacketBytes, stop);
+        if (!container)
             return std::nullopt;
 
         GpmfMetadata result;
         result.recognized = true;
-        const AVStream* video = context->streams[video_idx];
-        result.display_rotation_degrees = streamDisplayRotationDegrees(video);
-        const AVRational rate = av_guess_frame_rate(context.get(), const_cast<AVStream*>(video), nullptr);
-        if (rate.num > 0 && rate.den > 0)
-            result.video_fps = av_q2d(rate);
-        if (video->duration != AV_NOPTS_VALUE && video->duration > 0)
-            result.duration_seconds = double(video->duration) * av_q2d(video->time_base);
-        else if (context->duration != AV_NOPTS_VALUE && context->duration > 0)
-            result.duration_seconds = double(context->duration) / double(AV_TIME_BASE);
-
-        AVStream* data = context->streams[data_idx];
-        const double data_tb = av_q2d(data->time_base);
-        const int indexed = avformat_index_get_entries_count(data);
-        if (indexed > int(kMaxPackets)) {
+        result.display_rotation_degrees = container->display_rotation_degrees;
+        result.video_fps = container->video_fps;
+        result.duration_seconds = container->duration_seconds;
+        if (container->exceeded_packet_limit) {
             result.warning = "GPMF metadata stream exceeds bounded packet limit";
             return result;
         }
 
         std::vector<ParsedPacket> packets;
-        std::vector<uint8_t> buffer;
-        if (indexed > 0 && context->pb) {
-            packets.reserve(size_t(indexed));
-            for (int i = 0; i < indexed && !stop.stop_requested(); ++i) {
-                const AVIndexEntry* entry = avformat_index_get_entry(data, i);
-                if (!entry || entry->pos < 0 || entry->size <= 0 || size_t(entry->size) > kMaxPacketBytes)
-                    continue;
-                buffer.resize(size_t(entry->size));
-                if (avio_seek(context->pb, entry->pos, SEEK_SET) < 0)
-                    break;
-                if (avio_read(context->pb, buffer.data(), entry->size) != entry->size)
-                    break;
-                ParsedPacket pkt;
-                pkt.pts_s = double(entry->timestamp) * data_tb;
-                if (i + 1 < indexed) {
-                    if (const AVIndexEntry* next = avformat_index_get_entry(data, i + 1);
-                        next && next->timestamp > entry->timestamp)
-                        pkt.duration_s = double(next->timestamp - entry->timestamp) * data_tb;
-                }
-                walkKlv(buffer, pkt, 0);
-                if (result.device_name.empty() && !pkt.device_name.empty())
-                    result.device_name = pkt.device_name;
-                packets.push_back(std::move(pkt));
-            }
-        } else {
-            AVPacket* avpkt = av_packet_alloc();
-            if (!avpkt)
-                return std::nullopt;
-            const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
-            std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(avpkt, free_pkt);
-            while (!stop.stop_requested() && av_read_frame(context.get(), avpkt) >= 0) {
-                if (avpkt->stream_index == data_idx && avpkt->size > 0 &&
-                    size_t(avpkt->size) <= kMaxPacketBytes && packets.size() < kMaxPackets) {
-                    ParsedPacket pkt;
-                    pkt.pts_s = avpkt->pts != AV_NOPTS_VALUE ? double(avpkt->pts) * data_tb : 0.0;
-                    pkt.duration_s = avpkt->duration > 0 ? double(avpkt->duration) * data_tb : 0.0;
-                    walkKlv(std::span<const uint8_t>(avpkt->data, size_t(avpkt->size)), pkt, 0);
-                    if (result.device_name.empty() && !pkt.device_name.empty())
-                        result.device_name = pkt.device_name;
-                    packets.push_back(std::move(pkt));
-                }
-                av_packet_unref(avpkt);
-            }
+        packets.reserve(container->packets.size());
+        for (const auto& raw_pkt : container->packets) {
+            if (stop.stop_requested())
+                break;
+            ParsedPacket pkt;
+            pkt.pts_s = raw_pkt.pts_s;
+            pkt.duration_s = raw_pkt.duration_s;
+            walkKlv(raw_pkt.bytes, pkt, 0);
+            if (result.device_name.empty() && !pkt.device_name.empty())
+                result.device_name = pkt.device_name;
+            packets.push_back(std::move(pkt));
         }
         if (packets.empty()) {
             result.warning = "GPMF metadata track contains no readable packets";

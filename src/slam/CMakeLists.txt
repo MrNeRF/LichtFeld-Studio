@@ -51,21 +51,15 @@ add_library(lfs_slam_core STATIC
 target_include_directories(lfs_slam_core
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src)
-target_include_directories(lfs_slam_core SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
 target_compile_features(lfs_slam_core PUBLIC cxx_std_23)
 set_target_properties(lfs_slam_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(lfs_slam_core
     PUBLIC lfs_core lfs_io lfs_media lfs_preprocessing glm::glm Eigen3::Eigen
     PRIVATE
         lfs_video
-        ${FFMPEG_LIBRARIES}
         nlohmann_json::nlohmann_json
         spdlog::spdlog
         TBB::tbb)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(lfs_slam_core INTERFACE
-        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
-endif()
 
 # lfs_slam names the complete library in either build.
 if(NOT LFS_HAS_CUDA)
