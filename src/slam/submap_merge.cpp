@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <format>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numbers>
 #include <numeric>
@@ -2132,6 +2133,69 @@ namespace lfs::slam {
         return std::format("{:02d}:{:02d}", hh, mm);
     }
 
+    std::vector<double> takeClockShifts(const std::vector<TakeGroupClipInput>& clips,
+                                        const std::vector<std::string>& sources) {
+        std::vector<double> shifts(clips.size(), 0.0);
+        if (sources.size() != clips.size())
+            return shifts;
+        std::map<std::string, std::vector<size_t>> streams;
+        for (size_t i = 0; i < clips.size(); ++i) {
+            const auto& c = clips[i];
+            if (sources[i].empty() || !std::isfinite(c.start_epoch_s) || c.start_epoch_s <= 0 ||
+                !std::isfinite(c.duration_s) || c.duration_s <= 0)
+                return shifts;
+            streams[sources[i]].push_back(i);
+        }
+        if (streams.size() < 2)
+            return shifts;
+
+        for (auto& [source, ids] : streams) {
+            std::sort(ids.begin(), ids.end(), [&](size_t i, size_t j) {
+                return clips[i].start_epoch_s < clips[j].start_epoch_s;
+            });
+            for (size_t k = 1; k < ids.size(); ++k) {
+                const auto& prev = clips[ids[k - 1]];
+                if (prev.start_epoch_s + prev.duration_s > clips[ids[k]].start_epoch_s)
+                    return shifts; // Multiple cameras or duplicates in a single stream.
+            }
+        }
+
+        // Stable reference independent of selection order. Anchors longer than twice the
+        // search radius cannot have two candidates in a non-overlapping stream.
+        constexpr double radius = 30.0;
+        const auto& reference = streams.begin()->second;
+        for (const auto& [source, ids] : streams) {
+            if (source == streams.begin()->first)
+                continue;
+            std::vector<double> deltas;
+            double shortest = std::numeric_limits<double>::infinity();
+            double longest = 0.0;
+            for (const size_t i : reference) {
+                const auto& a = clips[i];
+                if (a.duration_s <= 2 * radius)
+                    continue;
+                for (const size_t j : ids) {
+                    const auto& b = clips[j];
+                    const double delta = a.start_epoch_s - b.start_epoch_s;
+                    if (b.duration_s <= 2 * radius || std::abs(delta) > radius ||
+                        std::abs(a.duration_s - b.duration_s) > 0.25)
+                        continue;
+                    deltas.push_back(delta);
+                    shortest = std::min(shortest, a.duration_s);
+                    longest = std::max(longest, a.duration_s);
+                }
+            }
+            if (deltas.size() < 3 || longest - shortest < 1.0)
+                return std::vector<double>(clips.size(), 0.0);
+            std::sort(deltas.begin(), deltas.end());
+            if (deltas.back() - deltas.front() > 0.5)
+                return std::vector<double>(clips.size(), 0.0);
+            for (const size_t j : ids)
+                shifts[j] = deltas[deltas.size() / 2];
+        }
+        return shifts;
+    }
+
     // A short clip contained in a much longer take can overlap its entire duration.
     static bool comparableTakeDurations(const double a, const double b) {
         return std::min(a, b) >= 0.5 * std::max(a, b);
@@ -2290,14 +2354,16 @@ namespace lfs::slam {
                     const double b1 = b0 + clips[j].duration_s;
                     const double overlap = std::min(a1, b1) - std::max(a0, b0);
                     const double min_dur = std::min(clips[i].duration_s, clips[j].duration_s);
+                    const double shift = clips[j].take_clock_shift_s - clips[i].take_clock_shift_s;
+                    const double take_overlap = std::min(a1, b1 + shift) - std::max(a0, b0 + shift);
+                    if (take_overlap >= std::min(2.0, 0.25 * min_dur) &&
+                        comparableTakeDurations(clips[i].duration_s, clips[j].duration_s)) {
+                        edge.simultaneous = true;
+                        sim_adj[i].push_back(j);
+                        sim_adj[j].push_back(i);
+                    }
                     if (overlap > 0.0) {
                         edge.temporal_overlap_s = overlap;
-                        const double sim_thresh = std::min(2.0, 0.25 * min_dur);
-                        if (overlap >= sim_thresh && comparableTakeDurations(clips[i].duration_s, clips[j].duration_s)) {
-                            edge.simultaneous = true;
-                            sim_adj[i].push_back(j);
-                            sim_adj[j].push_back(i);
-                        }
                         temporal_score = 1.0;
                     } else {
                         const double gap_s = -overlap;

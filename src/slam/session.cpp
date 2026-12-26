@@ -3042,8 +3042,13 @@ namespace lfs::slam {
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
                     state.message = std::format("Pre-scanning {} clips for overlap and camera grouping", clip_paths.size());
                     publish(state);
-                    const auto prescan_inputs =
+                    auto prescan_inputs =
                         buildClipPreScanInputs(clip_paths, options, stop, 3, state.resolved_video_colors);
+                    if (const auto clips = metadata.report.find("clips");
+                        clips != metadata.report.end() && clips->is_array() && clips->size() == prescan_inputs.size()) {
+                        for (size_t i = 0; i < prescan_inputs.size(); ++i)
+                            prescan_inputs[i].take_clock_shift_s = clips->at(i).value("take_clock_shift_s", 0.0);
+                    }
                     const auto prescan = preScanClips(prescan_inputs);
                     if (prescan.ordered_indices.size() == clip_paths.size()) {
                         std::vector<std::filesystem::path> reordered;
