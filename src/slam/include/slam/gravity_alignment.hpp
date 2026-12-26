@@ -426,28 +426,34 @@ namespace lfs::slam {
     // horizontal axis level across many headings. Fit a plane through the origin.
     template <typename Poses>
     inline GravityAlignment estimateGravityFromLevelHorizons(const Poses& poses, int display_rotation) {
-        const auto down = DisplayOrientation(display_rotation).displayDownInCamera();
-        const glm::dvec3 right(down.y, -down.x, 0.0);
+        if (poses.size() < 10)
+            return {};
+        const auto display_axes = [display_rotation](const auto& pose) {
+            const int degrees = pose.source_display_rotation >= 0 ? pose.source_display_rotation : display_rotation;
+            const auto down = DisplayOrientation(degrees).displayDownInCamera();
+            return std::array{pose.rotation * glm::dvec3(down.y, -down.x, 0.0), pose.rotation * down};
+        };
         double scatter[3][3]{};
-        glm::dvec3 down_sum(0.0);
+        glm::dvec3 down_sum(0.0), right_sum(0.0);
         for (const auto& pose : poses) {
-            const auto r = pose.rotation * right;
-            const auto d = pose.rotation * down;
+            const auto [r, d] = display_axes(pose);
             if (!gravityDirectionValid(r) || !gravityDirectionValid(d))
                 return {};
             down_sum += d;
+            right_sum += r;
             for (int i = 0; i < 3; ++i)
                 for (int j = 0; j < 3; ++j)
                     scatter[i][j] += r[i] * r[j];
         }
-        if (poses.size() < 10)
-            return {};
 
         double values[3]{}, axes[3][3]{};
         detail::symmetricEigen3x3(scatter, values, axes);
         // Reject narrow heading coverage, substantial roll and ambiguous nadir views.
         const double count = static_cast<double>(poses.size());
-        if (values[1] < 0.1 * count || values[0] > 0.005 * count)
+        // Two distinct headings always fit a plane, even with bank. Subtract the
+        // mean's squared length to lower-bound the second centered eigenvalue.
+        const double spread = values[1] / count - glm::dot(right_sum, right_sum) / (count * count);
+        if (spread < 0.1 || values[0] > 0.005 * count)
             return {};
         glm::dvec3 vertical(axes[0][0], axes[1][0], axes[2][0]);
         if (glm::dot(vertical, down_sum) < 0)
@@ -458,9 +464,10 @@ namespace lfs::slam {
         std::vector<double> errors;
         errors.reserve(poses.size());
         for (const auto& pose : poses) {
-            if (glm::dot(vertical, pose.rotation * down) < -0.1)
+            const auto [r, d] = display_axes(pose);
+            if (glm::dot(vertical, d) < -0.1)
                 return {};
-            const double tilt = glm::dot(vertical, pose.rotation * right);
+            const double tilt = glm::dot(vertical, r);
             errors.push_back(glm::degrees(std::asin(std::min(1.0, std::abs(tilt)))));
         }
         GravityAlignment result;

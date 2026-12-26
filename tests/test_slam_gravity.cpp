@@ -193,16 +193,20 @@ TEST(Gravity, LevelHorizonsRecoverVerticalAcrossChangingPitchAndDisplayRotation)
     struct Pose {
         glm::dvec3 center{0.0};
         glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
     };
     const auto tilt = glm::angleAxis(0.9, glm::dvec3(1, 0, 0));
     const auto expected = tilt * glm::dvec3(0, 1, 0);
     for (const int degrees : {0, 90, 180, 270}) {
-        const auto display = glm::angleAxis(glm::radians(double(degrees)), glm::dvec3(0, 0, 1));
         std::vector<Pose> poses;
         for (int i = 0; i < 72; ++i) {
             const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
             const auto pitch = glm::angleAxis(0.9 + 0.3 * std::sin(i), glm::dvec3(1, 0, 0));
-            poses.push_back({{}, glm::mat3_cast(tilt * yaw * pitch * display)});
+            // The second clip overrides the session rotation with a quarter turn.
+            const int override_degrees = i < 36 ? -1 : (degrees + 90) % 360;
+            const int rotation = i < 36 ? degrees : override_degrees;
+            const auto display = glm::angleAxis(glm::radians(double(rotation)), glm::dvec3(0, 0, 1));
+            poses.push_back({{}, glm::mat3_cast(tilt * yaw * pitch * display), override_degrees});
         }
         ASSERT_FALSE(estimateVisualGravityFromPoses(poses, nullptr, 0, degrees).available);
         const auto g = estimateGravityFromLevelHorizons(poses, degrees);
@@ -217,6 +221,7 @@ TEST(Gravity, LevelHorizonsRecoverVerticalAcrossChangingPitchAndDisplayRotation)
 TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
     struct Pose {
         glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
     };
     std::vector<Pose> poses(72);
     EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
@@ -228,6 +233,23 @@ TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
         }
         EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
     }
+}
+
+TEST(Gravity, TwoBankedHeadingsCannotEstablishLevelHorizons) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    std::vector<Pose> poses;
+    for (double heading : {-65.0, 65.0}) {
+        const auto yaw = glm::angleAxis(glm::radians(heading), glm::dvec3(0, 1, 0));
+        const auto pitch = glm::angleAxis(glm::radians(60.0), glm::dvec3(1, 0, 0));
+        const auto bank = glm::angleAxis(glm::radians(15.0), glm::dvec3(0, 0, 1));
+        poses.resize(poses.size() + 30, Pose{{}, glm::mat3_cast(yaw * pitch * bank)});
+    }
+    ASSERT_FALSE(estimateVisualGravityFromPoses(poses).available);
+    EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
 }
 
 TEST(Gravity, ActionCamera5ProStabilizedQ9IngestsAttitudeAndGravity) {
