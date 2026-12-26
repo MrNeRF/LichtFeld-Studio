@@ -4530,6 +4530,7 @@
     "pick_file": "Open file…",
     "pick_files": "파일 열기…",
     "add_videos": "비디오 추가…",
+    "clips_without_keyframes": "SLAM 키프레임이 없는 클립 {clips}",
     "videos_count": "비디오 {count}개",
     "recent_captures": "최근 캡처",
     "no_recent": "최근 캡처 없음",

@@ -51,7 +51,7 @@
 .cs-v { color: @{text}; }
 .cs-v-accent { color: @{primary}; }
 .cs-suggest { border-color: @{warning}; border-radius: @{radius.control}dp; background-color: @{alpha(warning,0.08)}; }
-.cs-suggest-icon, .cs-suggest-text { color: @{warning}; }
+.cs-suggest-icon, .cs-suggest-text, .cs-missing-clips { color: @{warning}; }
 .cs-seg { border-color: @{border}; border-radius: @{radius.control}dp; }
 .cs-seg-item { color: @{text_dim}; }
 .cs-seg-item:hover { background-color: @{alpha(surface_bright,0.6)}; }

@@ -4530,6 +4530,7 @@
     "pick_file": "Open file…",
     "pick_files": "打开文件…",
     "add_videos": "添加视频…",
+    "clips_without_keyframes": "以下片段没有 SLAM 关键帧：{clips}",
     "videos_count": "{count} 个视频",
     "recent_captures": "最近的采集记录",
     "no_recent": "没有最近的采集记录",
