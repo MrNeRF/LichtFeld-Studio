@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "point_cloud_renderer.hpp"
+#include "rendering/render_constants.hpp"
 #include "splat_contract_test_utils.hpp"
 
 #include <array>
@@ -93,7 +94,7 @@ namespace {
         EXPECT_NEAR(channel(19, 19, 0), 26, 1);
         EXPECT_NEAR(channel(19, 19, 1), 51, 1);
         EXPECT_EQ(channel(19, 19, 3), 0);
-        EXPECT_FLOAT_EQ(linear(19, 19), -1.0f);
+        EXPECT_FLOAT_EQ(linear(19, 19), EMPTY_VIEW_DEPTH);
         // Group one blends 75% red over the source blue.
         EXPECT_NEAR(channel(44, 16, 0), 191, 1);
         EXPECT_NEAR(channel(44, 16, 1), 0, 1);
@@ -104,7 +105,7 @@ namespace {
         EXPECT_NEAR(channel(16, 44, 1), 51, 1);
         EXPECT_NEAR(channel(16, 44, 2), 77, 1);
         EXPECT_EQ(channel(16, 44, 3), 0);
-        EXPECT_FLOAT_EQ(linear(16, 44), -1.0f);
+        EXPECT_FLOAT_EQ(linear(16, 44), EMPTY_VIEW_DEPTH);
     }
 
     TEST_P(SplatPointRendererContracts, QueuedFramesKeepTheirOwnCameraAndCropParameters) {
@@ -139,10 +140,10 @@ namespace {
             const auto pixel = size_t(16) * width + x;
             const bool cropped = frame % 3 == 2;
             EXPECT_EQ(rgba.ptr<uint8_t>()[pixel * 4 + 1], cropped ? 0 : 255);
-            EXPECT_FLOAT_EQ(depth.ptr<float>()[pixel], cropped ? -1.0f : 2.0f);
+            EXPECT_FLOAT_EQ(depth.ptr<float>()[pixel], cropped ? EMPTY_VIEW_DEPTH : 2.0f);
             const auto other = size_t(16) * width + (32 - x);
             EXPECT_EQ(rgba.ptr<uint8_t>()[other * 4 + 1], 0);
-            EXPECT_FLOAT_EQ(depth.ptr<float>()[other], -1.0f);
+            EXPECT_FLOAT_EQ(depth.ptr<float>()[other], EMPTY_VIEW_DEPTH);
         }
     }
 
@@ -175,7 +176,7 @@ namespace {
                                 !visible ? 0.f : outside ? 255.f * (.25f + .75f * .299f)
                                                          : 255.f,
                                 1.f);
-                    EXPECT_FLOAT_EQ(depth.ptr<float>()[pixels[i]], visible ? (i == 3 ? 4.f : 2.f) : -1.f);
+                    EXPECT_FLOAT_EQ(depth.ptr<float>()[pixels[i]], visible ? (i == 3 ? 4.f : 2.f) : EMPTY_VIEW_DEPTH);
                 }
             }
         }

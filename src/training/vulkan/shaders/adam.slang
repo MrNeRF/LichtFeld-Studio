@@ -28,12 +28,10 @@ struct Params {
 // Bits of entryCount.
 static const uint kMeanStep = 1, kScreenShare = 2, kClearGradient = 4;
 
-float takeGradient(Params p, uint64_t cell) {
+void clearGradientIfNonZero(Params p, uint64_t cell) {
     Ptr<float, Access.ReadWrite> at = elementAt<float>(p.gradient, cell);
-    const float g = at[0];
-    if ((p.entryCount & kClearGradient) != 0 && asuint(g) != 0)
+    if (asuint(at[0]) != 0)
         at[0] = 0;
-    return g;
 }
 // Where a row's SH-rest gradient comes from: the stored buffer, or the colour's gradient and the viewing direction.
 struct ShGradient {
@@ -57,10 +55,10 @@ ShGradient shGradient(Params p, uint row, bool valid) {
     }
     return s;
 }
-float shGradientAt(Params p, ShGradient s, uint64_t cell, uint a, bool take) {
+float shGradientAt(Params p, ShGradient s, uint64_t cell, uint a) {
     if (p.colour != 0)
         return a / 3 + 1 < p.activeBases ? s.basis[min(a / 3 + 1, 15u)] * s.colour[a % 3] : 0;
-    return take ? takeGradient(p, cell) : elementAt<float>(p.gradient, cell)[0];
+    return elementAt<float>(p.gradient, cell)[0];
 }
 
 groupshared float red[4][256];
@@ -207,7 +205,7 @@ void run(Params p, uint block, uint groups, uint lane) {
             uint64_t cell = uint64_t(row) * attrs + a;
             float2 mv = decodeMV(loadUS(p, cell, oldmm));
             m[a]=mv.x; v[a]=mv.y;
-            float g=takeGradient(p, cell);
+            float g=elementAt<float>(p.gradient, cell)[0];
             float h=0.0f;
             if (p.screenShare != 0 && row < p.primitives && (p.entryCount & kScreenShare) != 0)
                 h = hinge(p,row,mv.y);
@@ -226,7 +224,16 @@ void run(Params p, uint block, uint groups, uint lane) {
             newMomentBounds=nb; ((Ptr<float4, Access.ReadWrite>)p.bounds)[block]=nb;
         }
         GroupMemoryBarrierWithGroupSync();
-        if(valid) for(uint a=0;a<attrs;++a) storeUS(p,uint64_t(row)*attrs+a,float2(usU[a],usS[a]),newMomentBounds);
+        if (valid) {
+            for (uint a = 0; a < attrs; ++a)
+                storeUS(p, uint64_t(row) * attrs + a, float2(usU[a], usS[a]), newMomentBounds);
+            // Clear gradients only after every read of p.gradient is complete so SPIRV-Cross
+            // on MoltenVK cannot forward the PhysicalStorageBuffer load past the store.
+            if ((p.entryCount & kClearGradient) != 0) {
+                for (uint a = 0; a < attrs; ++a)
+                    clearGradientIfNonZero(p, uint64_t(row) * attrs + a);
+            }
+        }
         return;
     }
     if (p.operation == 3) {
@@ -275,7 +282,7 @@ void run(Params p, uint block, uint groups, uint lane) {
         uint64_t slot=slot0+k*32; uint64_t cell=slot*4+c;
         float2 mv=decodeMV(loadUS(p,cell,oldmm));
         float value=loadShValue(p,row,slot,k,c,oldvb);
-        float g=k<activeSlots?shGradientAt(p,source,cell,k*4+c,false):0.0f;
+        float g=k<activeSlots?shGradientAt(p,source,cell,k*4+c):0.0f;
         float m=mv.x,v=mv.y;
         if(apply) {
             m=fma(p.beta1,mv.x,(1.0f-p.beta1)*g);
@@ -296,7 +303,7 @@ void run(Params p, uint block, uint groups, uint lane) {
     GroupMemoryBarrierWithGroupSync();
     if(valid) for(uint k=0;k<slots;++k) for(uint c=0;c<4;++c){
         uint64_t slot=slot0+k*32;uint64_t cell=slot*4+c;float2 mv=decodeMV(loadUS(p,cell,oldmm));
-        float value=loadShValue(p,row,slot,k,c,oldvb);float g=k<activeSlots?shGradientAt(p,source,cell,k*4+c,true):0.0f;
+        float value=loadShValue(p,row,slot,k,c,oldvb);float g=k<activeSlots?shGradientAt(p,source,cell,k*4+c):0.0f;
         if (apply) {
             mv.x = fma(p.beta1, mv.x, (1 - p.beta1) * g);
             mv.y = fma(p.beta2, mv.y, roundedMul(roundedMul(1 - p.beta2, g), g));
@@ -306,6 +313,11 @@ void run(Params p, uint block, uint groups, uint lane) {
         storeUS(p,cell,encodeUS(mv.x,mv.y),newMomentBounds);
         if(p.valueBounds!=0&&p.valueCells>k*4+c) storeShValue(p,row,slot,k,c,value,newValueBounds);
         else if(p.valueBounds==0) storeShValue(p,row,slot,k,c,value,float2(0));
+    }
+    if (valid && p.colour == 0 && (p.entryCount & kClearGradient) != 0) {
+        for (uint k = 0; k < activeSlots; ++k)
+            for (uint c = 0; c < 4; ++c)
+                clearGradientIfNonZero(p, (slot0 + k * 32) * 4 + c);
     }
 }
 

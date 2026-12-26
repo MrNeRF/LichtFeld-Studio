@@ -56,6 +56,8 @@ namespace {
         r.loss += c.exposure_mean * smooth_l1(mean, 0.1f);
         for (auto& g : r.exposure)
             g += c.exposure_mean * smooth_l1_grad(mean, 0.1f) / kFrames;
+        const float vig_magnitude = PPISP::kVignettingMagnitudeRatio * c.vig_non_pos;
+        const float vig_mag_scale = vig_magnitude / static_cast<float>(kCameras * 3 * 3);
         for (int cam = 0; cam < kCameras; ++cam) {
             for (int ch = 0; ch < 3; ++ch) {
                 const int b = cam * 15 + ch * 5;
@@ -63,10 +65,13 @@ namespace {
                 r.vignetting[b] += c.vig_center * 2.0f / (kCameras * 3) * v[b];
                 r.vignetting[b + 1] += c.vig_center * 2.0f / (kCameras * 3) * v[b + 1];
                 for (int a = 0; a < 3; ++a) {
-                    if (v[b + 2 + a] > 0.0f) {
-                        r.loss += c.vig_non_pos * v[b + 2 + a] / (kCameras * 9);
+                    const float alpha = v[b + 2 + a];
+                    if (alpha > 0.0f) {
+                        r.loss += c.vig_non_pos * alpha / (kCameras * 9);
                         r.vignetting[b + 2 + a] += c.vig_non_pos / (kCameras * 9);
                     }
+                    r.loss += vig_mag_scale * alpha * alpha;
+                    r.vignetting[b + 2 + a] += 2.0f * vig_mag_scale * alpha;
                 }
             }
             for (int p = 0; p < 5; ++p) {
@@ -161,6 +166,16 @@ namespace {
             pinv[(2 * b + 1) * 8 + 2 * b + 1] = blocks[b][3];
         }
         const Reference expected = reference(config, e, v, col, crf, pinv);
+
+        // Before vignetting_start_step(), vignetting regularization is gated off.
+        ppisp.zero_grad();
+        (void)ppisp.reg_forward_and_backward();
+        expect_close(host(ppisp.vignetting_grad()), std::vector<float>(kCameras * 15, 0.0f),
+                     "vignetting grad before start step");
+
+        // Advance past vignetting_start_step() so all four regularizer terms are active.
+        for (int64_t step = 0; step < ppisp.vignetting_start_step(); ++step)
+            ppisp.scheduler_step();
 
         ppisp.zero_grad();
         const auto loss = host(ppisp.reg_forward_and_backward());

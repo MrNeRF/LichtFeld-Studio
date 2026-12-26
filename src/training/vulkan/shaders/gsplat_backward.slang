@@ -1,6 +1,18 @@
 // SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gsplat_common.slangh"
+// Backward raster and chain-rule accumulation, one module per GSPLAT_BACKWARD_PASS
+// so every compiled shader binds a single uniform block at (0, 0) (required by MoltenVK/SPIRV-Cross):
+//   0 raster:     backward tile raster / POP scoring (GsplatRasterParams)
+//   1 accumulate: visible-splat chain rule / flatten (GsplatAccumulateParams)
+#ifndef GSPLAT_BACKWARD_PASS
+#define GSPLAT_BACKWARD_PASS 0
+#endif
+// Low bits: the stage. kGeometry: the frame has a depth or normal gradient.
+[SpecializationConstant] const uint variant = 0;
+static const uint kRaster = 0, kAccumulate = 1, kPop = 2, kFlatten = 3, kStageMask = 15, kGeometry = 16;
+
+#if GSPLAT_BACKWARD_PASS == 0
 #include "lane_exchange.slangh"
 // Backward raster of one 16x16 tile per workgroup, with the lanes of the forward raster, then the chain rule from the
 // sums of each visible splat into its parameters.
@@ -25,29 +37,7 @@ struct GsplatRasterParams {
     uint count, width, height, tilesX, tilesY;
     uint expectedDepth, columns;
 };
-struct GsplatAccumulateParams {
-    uint64_t camera;
-    Ptr<float, Access.ReadWrite> means, scales, quats, opacities;
-    uint64_t mip;
-    uint64_t visible;
-    Ptr<float, Access.ReadWrite> rows;
-    Ptr<int, Access.ReadWrite> radii;
-    Ptr<float, Access.ReadWrite> means2d;
-    Ptr<float, Access.ReadWrite> means_grad, scaling_grad, rotation_grad, opacity_grad, sh0_grad;
-    uint64_t sh_rest_grad;                     // swizzled float, or null
-    Ptr<float, Access.ReadWrite> colour_grad;  // [N, 3] or null
-    Ptr<float, Access.ReadWrite> grad_norms;   // densification row 0, or null
-    Ptr<float, Access.ReadWrite> shares;       // [N] or null
-    uint count, shown, columns;
-    uint degree, layout_rest;
-    uint width, height;
-    float flatten_weight;
-};
 [[vk::binding(0, 0)]] ConstantBuffer<GsplatRasterParams, Std430DataLayout> rasterParameters;
-[[vk::binding(0, 0)]] ConstantBuffer<GsplatAccumulateParams, Std430DataLayout> accumulateParameters;
-// Low bits: the stage. kGeometry: the frame has a depth or normal gradient.
-[SpecializationConstant] const uint variant = 0;
-static const uint kRaster = 0, kAccumulate = 1, kPop = 2, kFlatten = 3, kStageMask = 15, kGeometry = 16;
 
 void atomicAdd(Ptr<float, Access.ReadWrite> output, float value) {
     if (value == 0)
@@ -349,6 +339,27 @@ void raster(GsplatRasterParams p, GsplatCamera camera, const uint tile, const ui
     }
 }
 
+#else
+struct GsplatAccumulateParams {
+    uint64_t camera;
+    Ptr<float, Access.ReadWrite> means, scales, quats, opacities;
+    uint64_t mip;
+    uint64_t visible;
+    Ptr<float, Access.ReadWrite> rows;
+    Ptr<int, Access.ReadWrite> radii;
+    Ptr<float, Access.ReadWrite> means2d;
+    Ptr<float, Access.ReadWrite> means_grad, scaling_grad, rotation_grad, opacity_grad, sh0_grad;
+    uint64_t sh_rest_grad;                     // swizzled float, or null
+    Ptr<float, Access.ReadWrite> colour_grad;  // [N, 3] or null
+    Ptr<float, Access.ReadWrite> grad_norms;   // densification row 0, or null
+    Ptr<float, Access.ReadWrite> shares;       // [N] or null
+    uint count, shown, columns;
+    uint degree, layout_rest;
+    uint width, height;
+    float flatten_weight;
+};
+[[vk::binding(0, 0)]] ConstantBuffer<GsplatAccumulateParams, Std430DataLayout> accumulateParameters;
+
 void accumulate(GsplatAccumulateParams p, GsplatCamera camera, const uint slot) {
     const uint g = elementAt<uint>(p.visible, slot)[0];
     const Ptr<float, Access.ReadWrite> row = rowAt(p.rows, slot, p.columns);
@@ -410,28 +421,30 @@ void accumulate(GsplatAccumulateParams p, GsplatCamera camera, const uint slot) 
     }
 }
 
+#endif
+
 [numthreads(128, 1, 1)] void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
     uint3 grid = spirv_asm {
 result:
         $$uint3 = OpLoad builtin(NumWorkgroups : uint3);
     };
     const uint stage = variant & kStageMask;
-    if (stage == kAccumulate || stage == kFlatten) {
-        const GsplatAccumulateParams p = accumulateParameters;
-        const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
-        for (uint i = gid.x * 128 + lane; i < (stage == kFlatten ? p.count : p.shown); i += grid.x * 128) {
-            if (stage == kFlatten) {
-                const float3 scale = exp(loadFloat3(p.scales, i));
-                const uint axis = gsplat_normal_axis(scale);
-                rowAt(p.scaling_grad, i, 3)[axis] += p.flatten_weight * scale[axis] / float(p.count);
-            } else {
-                accumulate(p, camera, i);
-            }
+#if GSPLAT_BACKWARD_PASS == 1
+    const GsplatAccumulateParams p = accumulateParameters;
+    const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
+    for (uint i = gid.x * 128 + lane; i < (stage == kFlatten ? p.count : p.shown); i += grid.x * 128) {
+        if (stage == kFlatten) {
+            const float3 scale = exp(loadFloat3(p.scales, i));
+            const uint axis = gsplat_normal_axis(scale);
+            rowAt(p.scaling_grad, i, 3)[axis] += p.flatten_weight * scale[axis] / float(p.count);
+        } else {
+            accumulate(p, camera, i);
         }
-    } else {
-        const GsplatRasterParams p = rasterParameters;
-        const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
-        for (uint tile = gid.x; tile < p.tilesX * p.tilesY; tile += grid.x)
-            raster(p, camera, tile, lane, stage == kPop, (variant & kGeometry) != 0);
     }
+#else
+    const GsplatRasterParams p = rasterParameters;
+    const GsplatCamera camera = gsplat_camera_load((Ptr<float, Access.ReadWrite>)p.camera);
+    for (uint tile = gid.x; tile < p.tilesX * p.tilesY; tile += grid.x)
+        raster(p, camera, tile, lane, stage == kPop, (variant & kGeometry) != 0);
+#endif
 }

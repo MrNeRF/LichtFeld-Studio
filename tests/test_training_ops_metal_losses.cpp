@@ -172,7 +172,8 @@ namespace {
     };
 
     SsimForward ssim_forward(const Field& x, const Field& raw, const Field& y, const Shape4& s, const double weight,
-                             const Field& mask = {}) {
+                             const Field& mask = {}, const bool contrast_densify_map = false,
+                             const bool half_partials = true) {
         SsimForward out;
         for (Field* f : {&out.ssim, &out.cs, &out.dm_mu, &out.dm_s1, &out.dm_s12, &out.raw_dm_mu})
             f->assign(s.numel(), 0.0);
@@ -192,6 +193,7 @@ namespace {
                 out[i] = window_mass[i] >= 1e-30 ? out[i] / window_mass[i] : 0.0;
             return out;
         };
+        const double cs_c2 = contrast_densify_map ? kC2 * 0.25 : kC2;
         for (int n = 0; n < s.n; ++n) {
             for (int c = 0; c < s.c; ++c) {
                 const Field px = plane_of(x, s, n, c), py = plane_of(y, s, n, c);
@@ -201,16 +203,19 @@ namespace {
                 const Field ry = moment(product(pr, py));
                 const size_t base = (static_cast<size_t>(n) * s.c + c) * s.plane();
                 for (size_t i = 0; i < s.plane(); ++i) {
-                    // Weight before half rounding, as in the saved GPU partials.
+                    // Weight before half rounding, as in the saved GPU partials; single-pass kernels keep fp32 partials.
                     const double derivative_weight = mask.empty() ? 1.0 : (window_mass[i] >= 1e-30 ? mask[i] / window_mass[i] : 0.0);
-                    const auto partial = [&](double v) { return to_half(v * derivative_weight); };
+                    const auto partial = [&](double v) {
+                        return half_partials ? to_half(v * derivative_weight) : v * derivative_weight;
+                    };
                     const double s_r = rr[i] - mr[i] * mr[i], s_y = yy[i] - my[i] * my[i], s_ry = ry[i] - mr[i] * my[i];
                     const double B = s_r + s_y + kC2, D = 2 * s_ry + kC2;
+                    const double cs_map = (2.0 * s_ry + cs_c2) / (s_r + s_y + cs_c2);
                     const size_t e = base + i;
                     if (raw.empty()) {
                         const double A = mx[i] * mx[i] + my[i] * my[i] + kC1, C = 2 * mx[i] * my[i] + kC1;
                         out.ssim[e] = C * D / (A * B);
-                        out.cs[e] = D / B;
+                        out.cs[e] = cs_map;
                         const double mu1 = mx[i], mu2 = my[i];
                         out.dm_mu[e] = partial(mu2 * 2 * D / (A * B) - mu2 * 2 * C / (A * B) - mu1 * 2 * C * D / (A * A * B) +
                                                mu1 * 2 * C * D / (A * B * B));
@@ -219,9 +224,10 @@ namespace {
                     } else {
                         const double A = mx[i] * mx[i] + my[i] * my[i] + kC1, C = 2 * mx[i] * my[i] + kC1;
                         const double lum = C / A;
-                        out.cs[e] = D / B;
-                        out.ssim[e] = lum * out.cs[e];
-                        out.dm_mu[e] = partial(out.cs[e] * 2 * (my[i] * A - mx[i] * C) / (A * A));
+                        const double cs = D / B;
+                        out.cs[e] = cs_map;
+                        out.ssim[e] = lum * cs;
+                        out.dm_mu[e] = partial(cs * 2 * (my[i] * A - mx[i] * C) / (A * A));
                         const double ds1 = weight * (-(lum * D) / (B * B)), ds12 = weight * (2 * lum / B);
                         out.dm_s1[e] = partial(ds1);
                         out.dm_s12[e] = partial(ds12);
@@ -305,7 +311,8 @@ namespace {
         Field grad, grad_raw, ssim_map, cs_map;
     };
 
-    PhotoRef photo_reference(const PhotoCase& pc, const Field& x, const Field& raw, const Field& y, const Field& mask) {
+    PhotoRef photo_reference(const PhotoCase& pc, const Field& x, const Field& raw, const Field& y, const Field& mask,
+                             const bool half_partials = true) {
         const Shape4& s = pc.shape;
         const bool decoupled = pc.path == ops::PhotoPath::Decoupled || pc.path == ops::PhotoPath::MaskedDecoupled;
         const bool masked = !mask.empty();
@@ -320,7 +327,7 @@ namespace {
         }
         const bool pure = pc.path == ops::PhotoPath::SSIM;
         const double w = pure ? 1.0 : pc.weight;
-        const SsimForward f = ssim_forward(x, decoupled ? raw : Field{}, y, s, w, mask);
+        const SsimForward f = ssim_forward(x, decoupled ? raw : Field{}, y, s, w, mask, !pure, half_partials);
         const Field ssim_mean = channel_mean(f.ssim, s);
         ref.ssim_map = pure ? f.ssim : ssim_mean;
         ref.cs_map = pure ? f.cs : channel_mean(f.cs, s);
@@ -429,7 +436,19 @@ namespace {
         table.photometric->evaluate(saved, in.x, decoupled ? in.raw : Tensor{}, in.y, masked ? in.mask : Tensor{},
                                     {.path = pc.path, .ssim_weight = pc.weight, .valid_padding = true}, loss, grad,
                                     grad_raw);
-        const PhotoRef ref = photo_reference(pc, in.hx, decoupled ? in.hraw : Field{}, in.hy, masked ? in.hmask : Field{});
+        auto align_up_256 = [](const std::vector<size_t>& fields) {
+            size_t total = 0;
+            for (const size_t bytes : fields)
+                total = ((total + 255) & ~size_t{255}) + bytes;
+            return (total + 255) & ~size_t{255};
+        };
+        const size_t fused_two_pass_bytes = align_up_256(
+            {pc.shape.n * pc.shape.plane() * 4, pc.shape.numel() * 2, pc.shape.numel() * 2, pc.shape.numel() * 2,
+             pc.shape.numel() * 4, 4096, 4});
+        const bool half_partials =
+            pc.path != ops::PhotoPath::Fused || table.photometric->workspace_bytes(saved).required >= fused_two_pass_bytes;
+        const PhotoRef ref =
+            photo_reference(pc, in.hx, decoupled ? in.hraw : Field{}, in.hy, masked ? in.hmask : Field{}, half_partials);
         expect_value(download(loss)[0], ref.loss, 1e-5, name + " loss");
         expect_field(download(grad), ref.grad, 1e-9, 2e-4, name + " grad");
         if (decoupled)
@@ -543,8 +562,11 @@ namespace {
                 total = ((total + 255) & ~size_t{255}) + bytes;
             return (total + 255) & ~size_t{255};
         };
-        const auto fused_bytes = [&](const Shape4& s) {
+        const auto fused_two_pass_bytes = [&](const Shape4& s) {
             return layout({s.n * s.plane() * 4, s.numel() * 2, s.numel() * 2, s.numel() * 2, s.numel() * 4, 4096, 4});
+        };
+        const auto fused_single_pass_bytes = [&](const Shape4& s) {
+            return layout({s.n * s.plane() * 4, s.numel() * 4, 4096, 4});
         };
         // As LossWorkspaceArena::masked_decoupled_layout_bytes: the raw-render gradient is not an arena field.
         const auto masked_decoupled_bytes = [&](const Shape4& s) {
@@ -562,6 +584,10 @@ namespace {
         const Shape4 big{1, 3, 32, 40}, small{1, 3, 16, 20};
         run(ops::PhotoPath::Fused, big);
         auto bytes = table_->photometric->workspace_bytes(saved);
+        const bool single_pass = bytes.required == fused_single_pass_bytes(big);
+        const auto fused_bytes = [&](const Shape4& s) {
+            return single_pass ? fused_single_pass_bytes(s) : fused_two_pass_bytes(s);
+        };
         EXPECT_EQ(bytes.required, fused_bytes(big));
         EXPECT_EQ(bytes.allocated, fused_bytes(big));
         run(ops::PhotoPath::Fused, small);
@@ -578,7 +604,7 @@ namespace {
         Tensor error;
         table_->photometric->error_map(saved, photo_inputs({ops::PhotoPath::SSIM, big}, 1).x,
                                        photo_inputs({ops::PhotoPath::SSIM, big}, 2).x, error, false);
-        EXPECT_EQ(table_->photometric->workspace_bytes(saved).error_map, big.numel() * 4);
+        EXPECT_EQ(table_->photometric->workspace_bytes(saved).error_map, 0u);
         table_->photometric->reset(saved);
         bytes = table_->photometric->workspace_bytes(saved);
         EXPECT_EQ(bytes.required, 0u);

@@ -84,7 +84,8 @@ float unpackHalf(uint h) {
     if (exp == 0u) {
         if (mant == 0u)
             return asfloat(sign);
-        return asfloat(sign) + ldexp(float(mant), -24);
+        const float value = ldexp(float(mant), -24);
+        return sign != 0u ? -value : value;
     }
     if (exp == 31u) {
         return asfloat(sign | 0x7f800000u | (mant << 13u));

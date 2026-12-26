@@ -15,6 +15,8 @@ constant bool kPhotoMaskedWindow = kPhotoLossMode == 3 || kPhotoLossMode == 4;
 
 constant float kSsimC1 = 0.01f * 0.01f;
 constant float kSsimC2 = 0.03f * 0.03f;
+// Stabilizer of the contrast-structure densification map relative to C2 (matches ssim.cu).
+constant float kSsimContrastC2 = kSsimC2 * 0.25f;
 constant float kSsimMaskEpsilon = 1e-8f;
 constant float kSsimGauss[11] = {
     0.001028380123898387f, 0.0075987582094967365f, 0.036000773310661316f, 0.10936068743467331f,
@@ -217,7 +219,7 @@ static void photo_vertical(const uint2 t, threadgroup const float* conv, thread 
 // under fast math, these sums fuse into the window sums differently in the
 // masked and unmasked kernels, which then round equal moments apart.
 struct PhotoSsimTerms {
-    float A, B, Cn, D, luminance, cs, ssim;
+    float A, B, Cn, D, luminance, cs, cs_map, ssim;
 };
 
 template <bool Decoupled>
@@ -235,6 +237,8 @@ static PhotoSsimTerms photo_ssim_terms(thread const float* v) {
         s.B = sigma_r + sigma_g + kSsimC2;
         s.D = 2.0f * sigma_rg + kSsimC2;
         s.cs = s.D / s.B;
+        s.cs_map = kPhotoChannelMean != 0 ? (2.0f * sigma_rg + kSsimContrastC2) / (sigma_r + sigma_g + kSsimContrastC2)
+                                          : s.cs;
         s.ssim = s.luminance * s.cs;
     } else {
         const float mu1 = v[0], mu2 = v[2];
@@ -249,6 +253,8 @@ static PhotoSsimTerms photo_ssim_terms(thread const float* v) {
         s.luminance = 0.0f;
         s.ssim = (s.Cn * s.D) / (s.A * s.B);
         s.cs = s.D / s.B;
+        s.cs_map = kPhotoChannelMean != 0 ? (2.0f * sigma12 + kSsimContrastC2) / (sigma1 + sigma2 + kSsimContrastC2)
+                                          : s.cs;
     }
     return s;
 }
@@ -261,14 +267,14 @@ static void photo_ssim(constant PhotoForwardParams& p, thread const float* v, co
     const PhotoSsimTerms s = photo_ssim_terms<Decoupled>(v);
     const float A = s.A, B = s.B, Cn = s.Cn, D = s.D;
     ssim = s.ssim;
-    cs = s.cs;
+    cs = s.cs_map;
     if (p.write_partials == 0)
         return;
     if (Decoupled) {
         const float mu_c = v[0], mu_r = v[1], mu_g = v[3];
         const float luminance = s.luminance;
         const float dl_dmu = 2.0f * (mu_g * A - mu_c * Cn) / (A * A);
-        p.dm_mu[index] = half(cs * dl_dmu * derivative_weight);
+        p.dm_mu[index] = half(s.cs * dl_dmu * derivative_weight);
         const float ds1 = p.ssim_weight * (-(luminance * D) / (B * B));
         const float ds12 = p.ssim_weight * ((2.0f * luminance) / B);
         p.dm_sigma1[index] = half(ds1 * derivative_weight);

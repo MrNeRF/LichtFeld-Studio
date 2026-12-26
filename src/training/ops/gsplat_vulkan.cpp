@@ -54,13 +54,26 @@ namespace lfs::training {
                                 kCompact = 9,
                                 kPairCounts = 10,
                                 kEmit = 11 };
+        std::string_view forward_module(const uint32_t stage) {
+            switch (stage & 15u) {
+            case kSetup: return "gsplat_setup";
+            case kProject: return "gsplat_project";
+            case kRays: return "gsplat_rays";
+            case kScan:
+            case kScanCarry: return "gsplat_scan";
+            default: return "gsplat_bin";
+            }
+        }
         // With `control`, its dispatch words from `word` on replace `groups`.
         template <class P>
         void launch(Stage stage, const P& p, std::initializer_list<const core::Tensor*> tensors, uint32_t groups, const core::Tensor* control = nullptr, size_t word = 0) {
             auto refs = storages(tensors);
             if (control)
                 refs.push_back(mk::ref(*control));
-            mk::dispatch("gsplat_forward", p, refs, refs, groups, stage, control ? mk::ref(*control) : mk::StorageRef{}, word * 4);
+            const uint32_t specialization =
+                (stage == kSetup || stage == kRays) ? UINT32_MAX : static_cast<uint32_t>(stage);
+            mk::dispatch(forward_module(stage), p, refs, refs, groups, specialization,
+                         control ? mk::ref(*control) : mk::StorageRef{}, word * 4);
         }
         template <class P>
         void launch_items(Stage stage, const P& p, std::initializer_list<const core::Tensor*> tensors, size_t count) {
@@ -134,7 +147,12 @@ namespace lfs::training {
         void launch_backward(uint32_t variant, const P& p, std::initializer_list<const Tensor*> tensors, size_t groups) {
             const auto refs = storages(tensors);
             const auto& caps = core::internal::acquire_vulkan_context()->caps();
-            mk::dispatch(caps.shader_atomic_float ? "gsplat_backward_atomic" : "gsplat_backward", p, refs, refs,
+            const uint32_t stage = variant & 15u;
+            const std::string_view module = (stage == kAccumulateStage || stage == kFlattenStage)
+                                                ? "gsplat_accumulate"
+                                            : caps.shader_atomic_float ? "gsplat_backward_atomic"
+                                                                       : "gsplat_backward";
+            mk::dispatch(module, p, refs, refs,
                          uint32_t(std::min<size_t>(groups, caps.max_workgroup_count[0])), variant);
         }
 

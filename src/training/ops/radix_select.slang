@@ -62,15 +62,24 @@ void pick_bin(uint lane : SV_GroupIndex) {
     const Ptr<uint, Access.ReadWrite> histogram = rowAt(p.histogram, lane, kBins), state = rowAt(p.state, lane, 2u);
     const uint rank = state[1];
     uint below = 0u;
+    uint chosen = 0u;
+    uint nextRank = 0u;
     bool found = false;
+    // Keep the scan loop read-only so SPIRV-Cross on MoltenVK cannot forward
+    // PhysicalStorageBuffer loads past the histogram clear.
     for (uint bin = 0u; bin < kBins; ++bin) {
         const uint count = histogram[bin];
         if (!found && below + count > rank) {
-            state[0] |= bin << p.shift;
-            state[1] = rank - below;
+            chosen = bin;
+            nextRank = rank - below;
             found = true;
         }
         below += count;
-        histogram[bin] = 0u;
     }
+    if (found) {
+        state[0] |= chosen << p.shift;
+        state[1] = nextRank;
+    }
+    for (uint bin = 0u; bin < kBins; ++bin)
+        histogram[bin] = 0u;
 }

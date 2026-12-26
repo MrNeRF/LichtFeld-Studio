@@ -180,6 +180,8 @@ void prepareBounds(uint slots, uint block, uint lane) {
         [unroll] for (uint i = 0; i < 3; ++i)
             momentOverflow[lane * 3 + i] = 0;
         float4 mm = float4(0), to = float4(0);
+        lazyStored[lane] = mm;
+        lazyBounds[lane] = to;
         if (((slots >> lane) & 1) != 0) {
             const AdamGroup g = adamGroup(lane);
             Ptr<float4, Access.ReadWrite> at = elementAt<float4>(g.bounds, block);
@@ -187,11 +189,11 @@ void prepareBounds(uint slots, uint block, uint lane) {
             // The codes of unset bounds belong to moments that are 0 under any.
             to = unsetBounds(found) ? initialSparseBounds(g.bits) : degenerateBounds(found) ? widenedBounds(found, g.bits) : found;
             mm = unsetBounds(found) ? to : found;
+            lazyStored[lane] = mm;
+            lazyBounds[lane] = to;
             if (any(to != found))
                 at[0] = to;
         }
-        lazyStored[lane] = mm;
-        lazyBounds[lane] = to;
     }
     GroupMemoryBarrierWithGroupSync();
 }

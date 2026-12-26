@@ -160,9 +160,11 @@ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex, uniform Parameters 
             if (lane == 255)
                 ((Ptr<int, Access.ReadWrite>)p.sourceBounds)[0] = int(marks[lane]);
             for (uint chunk = first; chunk < last; ++chunk) {
-                const uint runs = chunkRuns[chunk];
+                // Materialize via this lane's dead groupshared slot before overwriting chunkRuns[chunk]
+                // so SPIRV-Cross on MoltenVK cannot forward the PhysicalStorageBuffer load past the store.
+                marks[lane] = before + chunkRuns[chunk];
                 chunkRuns[chunk] = before;
-                before += runs;
+                before = marks[lane];
             }
             return;
         }
