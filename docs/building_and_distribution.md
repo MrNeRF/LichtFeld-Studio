@@ -215,9 +215,12 @@ Linux:
 dist/
 ├── bin/
 │   ├── LichtFeld-Studio
+│   ├── lichtfeld-thumbnailer # File manager thumbnails
 │   └── run_lichtfeld.sh    # Use this to launch
 ├── lib/                    # Bundled CUDA & runtime libs
 ├── share/LichtFeld-Studio/ # Shaders, icons, fonts
+├── share/mime/             # .licht file type
+├── share/thumbnailers/     # .licht thumbnailer entry
 └── LICENSE                 # GPL-3.0
 ```
 
@@ -228,6 +231,23 @@ whole package together; `bin/bin.manifest` is required to resolve its DLLs.
 Use a full `cmake --install` to assemble the distribution. Packaging requires
 the Windows SDK `mt.exe` selected by CMake to update the installed executable's
 manifest before distribution signing.
+
+### Project thumbnails in Linux file managers
+
+File managers that use freedesktop thumbnailers can show the preview stored in a
+`.licht` project. This needs Python 3. A `dist/` folder is not on the desktop's
+search path, so copy the three files to `/usr/local` and update the file type
+database:
+
+```bash
+sudo install -D -m 755 dist/bin/lichtfeld-thumbnailer -t /usr/local/bin
+sudo install -D -m 644 dist/share/thumbnailers/lichtfeld-studio.thumbnailer -t /usr/local/share/thumbnailers
+sudo install -D -m 644 dist/share/mime/packages/lichtfeld-studio.xml -t /usr/local/share/mime/packages
+sudo update-mime-database /usr/local/share/mime
+```
+
+Then restart the file manager. Use `/usr/local` rather than `~/.local`, because
+GNOME runs thumbnailers in a sandbox that cannot see the home directory.
 
 ## CMake Options
 

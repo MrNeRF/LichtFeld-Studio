@@ -1367,6 +1367,16 @@ if(WIN32 AND BUILD_PORTABLE)
 else()
     install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # File manager thumbnails for .licht projects
+    set(_linux_desktop_dir "${CMAKE_SOURCE_DIR}/resources/linux")
+    install(PROGRAMS "${_linux_desktop_dir}/lichtfeld-thumbnailer"
+        DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES "${_linux_desktop_dir}/lichtfeld-studio.thumbnailer"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/thumbnailers)
+    install(FILES "${_linux_desktop_dir}/lichtfeld-studio.xml"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/mime/packages)
+endif()
 install(TARGETS lfs_core
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
