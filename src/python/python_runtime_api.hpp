@@ -11,5 +11,5 @@
 #define LFS_PYTHON_RUNTIME_API __declspec(dllimport)
 #endif
 #else
-#define LFS_PYTHON_RUNTIME_API
+#define LFS_PYTHON_RUNTIME_API __attribute__((visibility("default")))
 #endif

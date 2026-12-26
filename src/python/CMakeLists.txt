@@ -129,8 +129,9 @@ if(WIN32 AND _IS_MULTI_CONFIG)
     )
 endif()
 
-# Windows consumers must share runner callbacks, initialization status and
-# package/plugin state with the existing Python runtime DLL.
+# Shared-library consumers (Windows, macOS, hidden-symbol builds) must share
+# runner callbacks, initialization status and package/plugin state through the
+# single Python runtime shared library instead of embedding separate static copies.
 set(LFS_PYTHON_UTILS_SOURCES
     runner.cpp
     python_buffer_analysis.cpp
@@ -141,7 +142,7 @@ set(LFS_PYTHON_UTILS_SOURCES
 )
 
 set(LFS_PYTHON_UTILS_RUNTIME_DEPENDENCY)
-if(WIN32)
+if(WIN32 OR APPLE OR LFS_HIDDEN_SYMBOLS)
     target_sources(lfs_python_runtime PRIVATE ${LFS_PYTHON_UTILS_SOURCES})
     add_library(lfs_python_utils INTERFACE)
     target_link_libraries(lfs_python_utils INTERFACE lfs_python_runtime)
