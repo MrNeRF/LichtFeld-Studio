@@ -4985,6 +4985,7 @@ namespace lfs::vis {
                 pc_request.scene.dirty_ranges = &frame_ctx.scene_state.point_cloud_dirty_ranges;
                 pc_request.scene.data_revision = frame_ctx.scene_state.point_cloud_revision;
                 pc_request.scene.positions_revision = frame_ctx.scene_state.point_cloud_positions_revision;
+                pc_request.scene.prefer_linear_streaming = frame_ctx.scene_state.point_cloud_prefer_linear_streaming;
                 pc_request.scene.force_full_upload = frame_ctx.scene_state.point_cloud_force_full_upload;
             }
 
@@ -5057,6 +5058,10 @@ namespace lfs::vis {
                 vk_req.positions_revision = pc_positions_revision;
                 vk_req.colors_revision = pc_content_revision;
                 vk_req.dirty_ranges = pc_request.scene.dirty_ranges;
+                vk_req.prefer_linear_streaming =
+                    pc_request.scene.prefer_linear_streaming ||
+                    (rendering_standalone_point_cloud && frame_ctx.scene_state.point_cloud &&
+                     frame_ctx.scene_state.point_cloud->prefer_linear_streaming);
                 vk_req.force_full_upload = pc_request.scene.force_full_upload;
                 if (frame_settings.point_cloud_mode && has_visible_gaussian_model &&
                     model->has_deleted_mask() && model->deleted_mask_matches_size()) {

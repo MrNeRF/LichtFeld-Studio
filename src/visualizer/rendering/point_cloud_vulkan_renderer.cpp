@@ -2352,6 +2352,7 @@ namespace lfs::vis {
             const bool can_spatial_chunk =
                 !device_copy_failed && context->externalMemoryInteropEnabled() &&
                 context->multiDrawIndirectEnabled() &&
+                !req.prefer_linear_streaming &&
                 !is_partial_dirty && !incremental && !cache.streaming_linear_mode &&
                 n_points >= lfs::core::cuda::kPointCloudChunkThreshold;
             const bool spatial_needs_rebuild =

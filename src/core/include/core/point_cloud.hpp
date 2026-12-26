@@ -42,6 +42,10 @@ namespace lfs::core {
         // live scan-wavefront ticks or one-shot loop-closure dimming) so downstream
         // renderers skip redundant position buffer copies/uploads when means did not change.
         uint64_t positions_revision = 0;
+        // Hints the Vulkan point-cloud renderer to stay in linear streaming mode
+        // while live streaming/wavefront color ticks are active so >=131k-point clouds
+        // never re-chunk spatially or trigger full position re-uploads on color updates.
+        bool prefer_linear_streaming = false;
 
         [[nodiscard]] uint64_t effectivePositionsRevision() const noexcept {
             return positions_revision != 0 ? positions_revision : render_cache_revision;
@@ -147,6 +151,7 @@ namespace lfs::core {
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
             pc.render_cache_revision = render_cache_revision;
             pc.positions_revision = positions_revision;
+            pc.prefer_linear_streaming = prefer_linear_streaming;
             pc.render_dirty_history = render_dirty_history;
             pc.render_dirty_history_len = render_dirty_history_len;
             pc.render_dirty_history_head = render_dirty_history_head;

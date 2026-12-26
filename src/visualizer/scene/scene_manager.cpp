@@ -6233,6 +6233,7 @@ namespace lfs::vis {
                 part.offset = offset;
                 part.count = static_cast<size_t>(point_cloud.size());
                 part.visible = scene_.isNodeEffectivelyVisible(node->id);
+                part.prefer_linear_streaming = point_cloud.prefer_linear_streaming;
                 offset += part.count;
                 parts.push_back(std::move(part));
             }
@@ -6322,6 +6323,7 @@ namespace lfs::vis {
                     }
                     cache.merged->render_cache_revision = cache.revision;
                     cache.merged->positions_revision = cache.positions_revision;
+                    cache.merged->prefer_linear_streaming = cache.prefer_linear_streaming;
                     cache.merged->attribute_names = point_cloud_nodes.front()->point_cloud->attribute_names;
                 };
                 const auto full_rebuild = [&](const bool deletion_rebuild) {
@@ -6348,9 +6350,12 @@ namespace lfs::vis {
                     cache.parts = parts;
                     cache.transforms.clear();
                     cache.visibility.clear();
+                    cache.prefer_linear_streaming = false;
                     for (const auto& part : cache.parts) {
                         cache.transforms.push_back(part.world_transform);
                         cache.visibility.push_back(part.visible);
+                        if (part.visible && part.prefer_linear_streaming)
+                            cache.prefer_linear_streaming = true;
                     }
                     cache.transform_indices =
                         total == 0
@@ -6564,6 +6569,7 @@ namespace lfs::vis {
                     size_t visibility_changes = 0;
                     cache.transforms.resize(parts.size());
                     cache.visibility.resize(parts.size());
+                    cache.prefer_linear_streaming = false;
                     for (size_t i = 0; i < parts.size(); ++i) {
                         if (!same_matrix(cache.parts[i].world_transform, parts[i].world_transform)) {
                             ++pose_changes;
@@ -6573,6 +6579,8 @@ namespace lfs::vis {
                         }
                         cache.transforms[i] = parts[i].world_transform;
                         cache.visibility[i] = parts[i].visible;
+                        if (parts[i].visible && parts[i].prefer_linear_streaming)
+                            cache.prefer_linear_streaming = true;
                     }
                     if (layout_changed) {
                         cache.transform_indices =
@@ -6681,10 +6689,13 @@ namespace lfs::vis {
                     state.point_cloud_dirty_ranges = merged_point_cloud_cache_.dirty_ranges;
                     state.point_cloud_revision = merged_point_cloud_cache_.revision;
                     state.point_cloud_positions_revision = merged_point_cloud_cache_.positions_revision;
+                    state.point_cloud_prefer_linear_streaming = merged_point_cloud_cache_.prefer_linear_streaming;
                     state.point_cloud_force_full_upload = merged_point_cloud_cache_.force_full_upload;
                 }
             } else if (visible_point_cloud_nodes.size() == 1) {
                 state.point_cloud = visible_point_cloud_nodes.front()->point_cloud.get();
+                state.point_cloud_prefer_linear_streaming =
+                    state.point_cloud && state.point_cloud->prefer_linear_streaming;
                 state.point_cloud_transform = rendering::dataWorldTransformToVisualizerWorld(
                     scene_.getWorldTransform(visible_point_cloud_nodes.front()->id));
             }

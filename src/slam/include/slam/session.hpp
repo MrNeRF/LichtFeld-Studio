@@ -275,6 +275,7 @@ namespace lfs::slam {
         std::filesystem::path source_mask_path;  // Original native mask file on disk for image sequences.
         uint32_t source_video_index = 0;         // Clip index for multi-video captures.
         uint64_t source_frame_index = 0;         // Global CaptureSource frame index (used for CaptureMaskSpec lookup).
+        uint64_t source_frame_uid = UINT64_MAX;  // Full 64-bit worker/frame UID (UINT64_MAX = fallback to clip/id).
         std::filesystem::path source_video_path; // Per-sample native video path for multi-video captures.
         double source_local_timestamp = -1.0;    // Per-clip local presentation timestamp (seconds; < 0 if unset).
         int source_display_rotation = -1;        // >= 0 overrides Snapshot::display_rotation for heterogeneous clips.

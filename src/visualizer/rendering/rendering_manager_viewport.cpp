@@ -1541,6 +1541,8 @@ namespace lfs::vis {
                 vk_req.colors = &cloud->colors;
                 vk_req.positions_revision = pc_positions_revision;
                 vk_req.colors_revision = pc_revision;
+                vk_req.prefer_linear_streaming =
+                    use_multi_pc ? render_state.point_cloud_prefer_linear_streaming : cloud->prefer_linear_streaming;
                 vk_req.transparent_background = transparent;
                 vk_req.equirectangular = false;
                 vk_req.disable_lod = true;

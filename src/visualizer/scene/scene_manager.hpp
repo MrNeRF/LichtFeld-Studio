@@ -718,6 +718,7 @@ namespace lfs::vis {
             size_t offset = 0;
             size_t count = 0;
             bool visible = false;
+            bool prefer_linear_streaming = false;
         };
         struct MergedPointCloudCache {
             std::vector<MergedPointCloudCachePart> parts;
@@ -731,6 +732,7 @@ namespace lfs::vis {
             std::vector<std::pair<size_t, size_t>> dirty_ranges;
             uint64_t revision = 0;
             uint64_t positions_revision = 0;
+            bool prefer_linear_streaming = false;
             bool force_full_upload = false;
             size_t logical_points = 0;
             size_t data_capacity = 0;
@@ -746,6 +748,7 @@ namespace lfs::vis {
                 dirty_ranges.clear();
                 revision = 0;
                 positions_revision = 0;
+                prefer_linear_streaming = false;
                 force_full_upload = false;
                 logical_points = 0;
                 data_capacity = 0;

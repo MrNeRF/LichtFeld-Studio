@@ -46,6 +46,7 @@ namespace lfs::vis {
         std::vector<std::pair<size_t, size_t>> point_cloud_dirty_ranges;
         std::uint64_t point_cloud_revision = 0;
         std::uint64_t point_cloud_positions_revision = 0;
+        bool point_cloud_prefer_linear_streaming = false;
         bool point_cloud_force_full_upload = false;
         std::vector<core::Scene::VisibleMesh> meshes; // Visible mesh nodes with transforms
         std::vector<glm::mat4> model_transforms;

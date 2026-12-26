@@ -391,13 +391,13 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
     publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
 
-    auto s = makeSnapshot(
-        1, 1,
-        lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 0.2f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CUDA),
-        2);
+    const auto dense_storage = lfs::core::Tensor::from_vector(
+        {0.0f, 0.0f, 2.0f, 0.2f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CUDA);
+    const auto dense_col_storage = lfs::core::Tensor::from_vector(
+        {0.5f, 0.2f, 0.1f, 0.5f, 0.2f, 0.1f}, {2, 3}, lfs::core::Device::CUDA);
+    auto s = makeSnapshot(1, 1, makeNativeDensePrefix(dense_storage, 2), 2);
     s->running = true;
-    s->depth_colors = lfs::core::Tensor::from_vector({0.5f, 0.2f, 0.1f, 0.5f, 0.2f, 0.1f}, {2, 3},
-                                                     lfs::core::Device::CUDA);
+    s->depth_colors = makeNativeDensePrefix(dense_col_storage, 2);
     s->depth_normals = lfs::core::Tensor::from_vector({0.0f, -1.0f, 0.0f, 0.0f, -1.0f, 0.0f}, {2, 3},
                                                       lfs::core::Device::CUDA);
     s->points = lfs::core::Tensor::from_vector({0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 2.0f}, {2, 3}, lfs::core::Device::CPU);
@@ -408,7 +408,7 @@ TEST(SlamScenePublisherTest, VisualOptionsToggleOverlaysWavefrontAndSparseGapFil
     cam0.center = {0.0, 0.0, 0.0};
     lfs::slam::CameraSample cam1;
     cam1.id = UINT32_MAX;
-    cam1.center = {0.0, 0.0, 0.5};
+    cam1.center = {0.0, 0.0, 1.75};
     s->trajectory = {cam0, cam1};
     s->cameras = {cam1};
 
@@ -2167,4 +2167,144 @@ TEST(SlamScenePublisherTest, MismatchedDenseColorIsRejectedAndEmptyReplacementCl
     EXPECT_EQ(depth_node->gaussian_count, 0u);
     EXPECT_FALSE(depth_node->visible);
     EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).timeline_hover_point.has_value());
+}
+
+TEST(SlamScenePublisherTest, WavefrontOverflowDirtyRangeCoversSettledPrefixAndLinearStreamingTracksRunState) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    constexpr size_t kCap = 112000;
+    constexpr size_t kFirst = 100000;
+    constexpr size_t kSecond = 110000;
+    constexpr size_t kExpectedSettledBegin = kFirst - 65536; // 34464
+    auto pts_storage = lfs::core::Tensor::zeros({kCap, 3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+    auto cols_storage = lfs::core::Tensor::zeros({kCap, 3}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+    cols_storage.fill_(0.5f);
+
+    // 1. First native publication (100,000 points) caps animated tail to [34464, 100000) and prefers linear streaming.
+    auto s1 = makeSnapshot(1, 1, makeNativeDensePrefix(pts_storage, kFirst), kFirst);
+    s1->depth_revision = 1;
+    s1->depth_colors = makeNativeDensePrefix(cols_storage, kFirst);
+    s1->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    EXPECT_TRUE(depth_node->point_cloud->prefer_linear_streaming);
+    const uint64_t rev_after_first = depth_node->point_cloud->render_cache_revision;
+
+    // 2. Appending to 110,000 points overflows the 65,536-point wave cap: [34464, 44464) settles and MUST be
+    //    included in the published dirty range (dirtyBeginSince == 34464, NOT 44464).
+    auto s2 = makeSnapshot(2, 2, makeNativeDensePrefix(pts_storage, kSecond), kSecond);
+    s2->depth_revision = 1;
+    s2->depth_colors = makeNativeDensePrefix(cols_storage, kSecond);
+    s2->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, true));
+    const auto dirty_begin = depth_node->point_cloud->dirtyBeginSince(rev_after_first);
+    ASSERT_TRUE(dirty_begin.has_value());
+    EXPECT_EQ(*dirty_begin, kExpectedSettledBegin);
+    EXPECT_TRUE(depth_node->point_cloud->prefer_linear_streaming);
+
+    // 3. Finalizing (!running) clears prefer_linear_streaming so static clouds can spatially chunk.
+    auto s3 = makeSnapshot(3, 2, makeNativeDensePrefix(pts_storage, kSecond), kSecond);
+    s3->depth_revision = 1;
+    s3->depth_colors = makeNativeDensePrefix(cols_storage, kSecond);
+    s3->running = false;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, true));
+    EXPECT_FALSE(depth_node->point_cloud->prefer_linear_streaming);
+}
+
+TEST(SlamScenePublisherTest, SplitRecordingMergePreservesDistinctWorkerTroubleFlags) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_split_pose = [](uint32_t chunk_idx, uint32_t local_id, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = local_id;
+        c.source_video_index = 0; // Same single recording split across workers!
+        c.source_frame_uid = (static_cast<uint64_t>(chunk_idx) << 32) | static_cast<uint64_t>(local_id);
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    // 1. Worker 0 tracks frame 41 healthy, then frame 42 under high reprojection error -> trouble recorded on (chunk 0, 42).
+    auto w0_a = makeSnapshot(1, 0, {}, 0);
+    w0_a->running = true;
+    w0_a->parallel_submap_active = true;
+    w0_a->followed_submap_index = 0;
+    w0_a->followed_submap_state = "Tracking";
+    w0_a->trajectory = {make_split_pose(0, 41, 1.0, 1.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_a, scene, false));
+
+    auto w0_b = makeSnapshot(2, 0, {}, 0);
+    w0_b->running = true;
+    w0_b->parallel_submap_active = true;
+    w0_b->followed_submap_index = 0;
+    w0_b->followed_submap_state = "Tracking";
+    w0_b->reprojection_median_px = 3.5;
+    w0_b->trajectory = {make_split_pose(0, 41, 1.0, 1.0), make_split_pose(0, 42, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_b, scene, false));
+
+    // 2. Worker 1 (same recording, video_index 0!) tracks its own frame 41 & 42 healthy.
+    auto w1 = makeSnapshot(3, 0, {}, 0);
+    w1->running = true;
+    w1->parallel_submap_active = true;
+    w1->followed_submap_index = 1;
+    w1->followed_submap_state = "Tracking";
+    w1->reprojection_median_px = 0.7;
+    w1->trajectory = {make_split_pose(1, 41, 10.0, 10.0), make_split_pose(1, 42, 11.0, 11.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w1, scene, false));
+
+    // 3. Merged global snapshot combines both chunks -> ONLY chunk 0's frame 42 is troubled; chunk 1's frame 42 stays 0!
+    auto merged = makeSnapshot(4, 0, {}, 0);
+    merged->running = false;
+    merged->parallel_submap_active = false;
+    merged->trajectory = {
+        make_split_pose(0, 41, 1.0, 1.0),
+        make_split_pose(0, 42, 2.0, 2.0),
+        make_split_pose(1, 41, 10.0, 10.0),
+        make_split_pose(1, 42, 11.0, 11.0),
+    };
+    ASSERT_NO_THROW(publisher.publishSnapshot(merged, scene, false));
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_EQ(ov.trajectory_vertex_trouble.size(), 1u);
+    ASSERT_EQ(ov.trajectory_vertex_trouble[0].size(), 4u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][0], 0u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][1], 1u); // Worker 0 frame 42
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][2], 0u);
+    EXPECT_EQ(ov.trajectory_vertex_trouble[0][3], 0u); // Worker 1 frame 42 MUST NOT collide!
+}
+
+TEST(SlamScenePublisherTest, RankZeroDepthTensorDoesNotThrowOrAdvanceDepthGeneration) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    const auto pts = lfs::core::Tensor::from_vector(std::vector<float>(12, 1.0f), {4, 3}, lfs::core::Device::CPU);
+    const auto cols = lfs::core::Tensor::from_vector(std::vector<float>(12, 0.5f), {4, 3}, lfs::core::Device::CPU);
+    auto s1 = makeSnapshot(1, 1, pts, 4);
+    s1->depth_revision = 1;
+    s1->depth_colors = cols;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
+
+    // Rank-0 depth_points tensor must not throw std::out_of_range or advance depth_generation/sequence.
+    auto s_rank0 = makeSnapshot(2, 9, lfs::core::Tensor::zeros({}, lfs::core::Device::CPU, lfs::core::DataType::Float32), 0);
+    s_rank0->depth_revision = 7;
+    s_rank0->depth_colors = cols;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_rank0, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
+
+    // Mismatched color count must also leave depth_generation/sequence at last valid surface.
+    auto s_bad_col = makeSnapshot(3, 10, pts, 4);
+    s_bad_col->depth_revision = 8;
+    s_bad_col->depth_colors = lfs::core::Tensor::from_vector(std::vector<float>(6, 0.5f), {2, 3}, lfs::core::Device::CPU);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_bad_col, scene, true));
+    EXPECT_EQ(publisher.renderCacheStats().depth_generation, 1u);
+    EXPECT_EQ(publisher.renderCacheStats().depth_sequence, 1u);
 }

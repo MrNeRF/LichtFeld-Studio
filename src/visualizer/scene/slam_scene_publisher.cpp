@@ -363,13 +363,19 @@ namespace lfs::vis {
             return true;
         }
 
+        [[nodiscard]] size_t safeFloat32Vec3Rows(const core::Tensor& t) noexcept {
+            return (t.is_valid() && t.dtype() == core::DataType::Float32 &&
+                    t.ndim() == 2 && t.shape()[1] == 3)
+                       ? t.shape()[0]
+                       : size_t{0};
+        }
+
         [[nodiscard]] bool isValidFloat32Vec3(const core::Tensor& t, const size_t min_rows) noexcept {
-            return t.is_valid() && t.dtype() == core::DataType::Float32 &&
-                   t.ndim() == 2 && t.shape()[1] == 3 && t.shape()[0] >= min_rows;
+            return safeFloat32Vec3Rows(t) >= min_rows;
         }
 
         [[nodiscard]] bool hasExactFloat32Vec3(const core::Tensor& t, const size_t rows) noexcept {
-            return rows > 0 && isValidFloat32Vec3(t, rows) && t.shape()[0] == rows;
+            return rows > 0 && safeFloat32Vec3Rows(t) == rows;
         }
 
         [[nodiscard]] double finitePositive(const double v) noexcept {
@@ -645,8 +651,10 @@ namespace lfs::vis {
             };
         }
 
-        uint64_t poseKey(const uint32_t video_index, const uint32_t pose_id) noexcept {
-            return (static_cast<uint64_t>(video_index) << 32) | static_cast<uint64_t>(pose_id);
+        uint64_t poseKey(const slam::CameraSample& pose) noexcept {
+            if (pose.source_frame_uid != UINT64_MAX)
+                return pose.source_frame_uid;
+            return (static_cast<uint64_t>(pose.source_video_index) << 32) | static_cast<uint64_t>(pose.id);
         }
 
         uint64_t quantizeSpatialKey(const glm::vec3& p, const float cell_size) noexcept {
@@ -1448,10 +1456,10 @@ namespace lfs::vis {
                 lidar_bounds_valid_ = false;
             }
 
-            if (depth_node && depth_node->point_cloud && depth_source_.is_valid() &&
-                hasExactFloat32Vec3(depth_source_, depth_source_.shape()[0]) &&
-                hasExactFloat32Vec3(depth_colors_source_, depth_source_.shape()[0])) {
-                const size_t n = depth_source_.shape()[0];
+            const size_t depth_n = safeFloat32Vec3Rows(depth_source_);
+            if (depth_node && depth_node->point_cloud && depth_n > 0 &&
+                hasExactFloat32Vec3(depth_colors_source_, depth_n)) {
+                const size_t n = depth_n;
                 const auto& src_pts_gpu = cachedGpuTensor(
                     depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
                 const auto& src_cols_gpu = cachedGpuTensor(
@@ -1756,8 +1764,7 @@ namespace lfs::vis {
                 valid_buckets.push_back(b);
                 uint8_t tr = 0;
                 if (trouble_map) {
-                    const auto tit = trouble_map->find(
-                        poseKey(trajectory_poses_[i].source_video_index, trajectory_poses_[i].id));
+                    const auto tit = trouble_map->find(poseKey(trajectory_poses_[i]));
                     if (tit != trouble_map->end())
                         tr = tit->second;
                 }
@@ -1825,6 +1832,9 @@ namespace lfs::vis {
                     glm::length(valid_pts[vi] - glm::vec3(trajectory_poses_[seg.pose_indices.back()].center)) > 1e-4f) {
                     seg.pose_indices.push_back(orig_idx);
                     seg.vertex_trouble.push_back(valid_trouble[vi]);
+                } else if (!seg.vertex_trouble.empty() && valid_trouble[vi] != 0) {
+                    // Preserve stationary tracking trouble when collapsing duplicate vertex positions.
+                    seg.vertex_trouble.back() = 1;
                 }
             }
             flush_seg();
@@ -2321,12 +2331,11 @@ namespace lfs::vis {
                 visual_options_.scan_wavefront &&
                 (color_mode_ == SlamColorMode::LiveRgb) &&
                 (now_s <= wave_active_until_sec_ || wave_needs_settle_pass_);
+            const size_t wave_depth_n = safeFloat32Vec3Rows(depth_source_);
             if ((wave_animating || wave_needs_settle_on_show_) &&
-                depth_source_.is_valid() && depth_colors_source_.is_valid() &&
-                hasExactFloat32Vec3(depth_source_, depth_source_.shape()[0]) &&
-                hasExactFloat32Vec3(depth_colors_source_, depth_source_.shape()[0])) {
+                wave_depth_n > 0 && hasExactFloat32Vec3(depth_colors_source_, wave_depth_n)) {
                 auto* depth_node = scene->getNodeByUuid(depth_);
-                const size_t n = depth_source_.shape()[0];
+                const size_t n = wave_depth_n;
                 const bool depth_visible = depth_node && depth_node->visible && !depth_auto_hidden_;
                 const bool display_ready =
                     depth_node && depth_node->point_cloud && n > 0 &&
@@ -2443,7 +2452,7 @@ namespace lfs::vis {
                     for (size_t i = 0; i < trajectory_poses_.size(); ++i) {
                         const glm::vec3& p = prev_displayed[i];
                         if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
-                            prev_by_key[poseKey(trajectory_poses_[i].source_video_index, trajectory_poses_[i].id)] = p;
+                            prev_by_key[poseKey(trajectory_poses_[i])] = p;
                     }
                     std::vector<glm::vec3> from_pts(poses.size());
                     size_t matched = 0;
@@ -2452,7 +2461,7 @@ namespace lfs::vis {
                     glm::vec3 new_lo(std::numeric_limits<float>::infinity()), new_hi(-std::numeric_limits<float>::infinity());
                     for (size_t i = 0; i < poses.size(); ++i) {
                         const glm::vec3 dst(poses[i].center);
-                        const auto it = prev_by_key.find(poseKey(poses[i].source_video_index, poses[i].id));
+                        const auto it = prev_by_key.find(poseKey(poses[i]));
                         if (it != prev_by_key.end() && std::isfinite(dst.x) && std::isfinite(dst.y) && std::isfinite(dst.z)) {
                             from_pts[i] = it->second;
                             ++matched;
@@ -2506,7 +2515,7 @@ namespace lfs::vis {
             const size_t prev_pose_count = trajectory_poses_.size();
             bool trouble_changed = false;
             for (size_t i = 0; i < poses.size(); ++i) {
-                const uint64_t key = poseKey(poses[i].source_video_index, poses[i].id);
+                const uint64_t key = poseKey(poses[i]);
                 if (trouble_map.contains(key))
                     continue;
                 const bool is_frontier =
@@ -3325,13 +3334,12 @@ namespace lfs::vis {
                 scene->setPointCloudModified(true);
             };
             const bool have_displayed_surface = scene->getNodeByUuid(depth_) != nullptr;
+            const size_t raw_depth_rows = safeFloat32Vec3Rows(s->depth_points);
             const bool snapshot_depth_tensors_valid =
-                s->depth_points.is_valid() &&
-                hasExactFloat32Vec3(s->depth_points, s->depth_points.shape()[0]) &&
-                hasExactFloat32Vec3(s->depth_colors, s->depth_points.shape()[0]);
-            const size_t snapshot_depth_count = snapshot_depth_tensors_valid ? s->depth_points.shape()[0] : size_t{0};
+                raw_depth_rows > 0 && hasExactFloat32Vec3(s->depth_colors, raw_depth_rows);
+            const size_t snapshot_depth_count = snapshot_depth_tensors_valid ? raw_depth_rows : size_t{0};
             if (s->depth_points.is_valid() && s->depth_points.numel() > 0 && !snapshot_depth_tensors_valid) {
-                LOG_WARN("SlamScenePublisher: skipping dense surface with mismatched/invalid color tensor");
+                LOG_WARN("SlamScenePublisher: skipping dense surface with mismatched/invalid position or color tensor");
             }
             const bool snapshot_depth_mismatched =
                 (snapshot_depth_count > 0 && s->map_warp_epoch != s->depth_warp_epoch) ||
@@ -3345,11 +3353,11 @@ namespace lfs::vis {
                 const bool scale_compatible =
                     !(displayed_depth_span_ > 1e-3f && sparse_span > 1e-3f) ||
                     (sparse_span / displayed_depth_span_ >= 0.45f && sparse_span / displayed_depth_span_ <= 2.2f);
+                const size_t existing_depth_n = safeFloat32Vec3Rows(depth_source_);
                 const bool dim_instead_of_hide =
                     s->running && !frame_switched && have_displayed_surface && snapshot_depth_count > 0 &&
                     s->map_warp_epoch != s->depth_warp_epoch && scale_compatible &&
-                    depth_source_.is_valid() && hasExactFloat32Vec3(depth_source_, depth_source_.shape()[0]) &&
-                    hasExactFloat32Vec3(depth_colors_source_, depth_source_.shape()[0]);
+                    existing_depth_n > 0 && hasExactFloat32Vec3(depth_colors_source_, existing_depth_n);
                 if (dim_instead_of_hide) {
                     // Loop-closure map warp while running: keep dense cloud anchored and apply ONE single
                     // color-only desaturated dim pass per warp epoch instead of hiding the map like a dropout.
@@ -3361,7 +3369,7 @@ namespace lfs::vis {
                         wave_needs_settle_pass_ = false;
                         wave_needs_settle_on_show_ = false;
                         if (auto* depth_node = scene->getNodeByUuid(depth_); depth_node && depth_node->point_cloud) {
-                            const size_t n = depth_source_.shape()[0];
+                            const size_t n = existing_depth_n;
                             const auto& src_pts_gpu = cachedGpuTensor(
                                 depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
                             const auto& src_cols_gpu = cachedGpuTensor(
@@ -3438,7 +3446,7 @@ namespace lfs::vis {
                 depth_loop_dimmed_epoch_ = UINT64_MAX;
                 wave_needs_settle_on_show_ = false;
                 const bool native = s->depth_points.external_storage_kind() == "slam.native_dense";
-                const size_t prev_count = depth_source_.is_valid() ? depth_source_.shape()[0] : 0;
+                const size_t prev_count = safeFloat32Vec3Rows(depth_source_);
                 const auto src_pts_gpu = s->depth_points.device() == core::Device::CUDA
                                              ? s->depth_points
                                              : s->depth_points.to(core::Device::CUDA);
@@ -3518,20 +3526,14 @@ namespace lfs::vis {
                                     depth_display_colors_storage_.shape()[0] >= prev_count)) &&
                     (color_mode_ != SlamColorMode::LidarHeight || lidar_bounds_valid_);
 
-                depth_update_points_ = snapshot_depth_count - (can_append ? prev_count : 0);
+                const size_t pending_depth_update_points = snapshot_depth_count - (can_append ? prev_count : 0);
                 // Automatically attenuate wavefront peak tint on very large publication batches so
                 // true photographic RGB stays clean without washing out the room.
                 const float batch_u = std::clamp(
-                    (static_cast<float>(depth_update_points_) - 25000.0f) / 125000.0f, 0.0f, 1.0f);
+                    (static_cast<float>(pending_depth_update_points) - 25000.0f) / 125000.0f, 0.0f, 1.0f);
                 wave_peak_intensity_ = 0.38f - 0.12f * batch_u;
-                depth_upload_bytes_ =
+                const size_t pending_depth_upload_bytes =
                     s->depth_points.device() == core::Device::CUDA ? 0 : snapshot_depth_count * 6 * sizeof(float);
-                if (can_append)
-                    ++depth_append_publications_;
-                else
-                    ++depth_reset_publications_;
-                depth_sequence_ = s->depth_updates;
-                depth_generation_ = s->depth_revision;
 
                 auto* depth_node = scene->getNodeByUuid(depth_);
                 auto cloud = can_append && depth_node && depth_node->point_cloud
@@ -3542,6 +3544,7 @@ namespace lfs::vis {
                 const float now_el = elapsedSec();
 
                 size_t render_dirty_begin = 0;
+                size_t overflow_settled_begin = std::numeric_limits<size_t>::max();
                 bool surface_kernel_ok = true;
                 if (processed) {
                     if (color_mode_ == SlamColorMode::LidarHeight &&
@@ -3609,10 +3612,12 @@ namespace lfs::vis {
                                 wave_active_until_sec_ = 0.0;
                                 wave_needs_settle_pass_ = false;
                             } else {
-                                // Cap animated wavefront window to kMaxWaveAnimatedPoints; settle any overflow once.
+                                // Cap animated wavefront window to kMaxWaveAnimatedPoints; settle any overflow once
+                                // and preserve its earliest offset in the published dirty range.
                                 if (had_active_wave && wave_active_begin_ < wave_tail_floor && wave_tail_floor > 0) {
                                     const size_t settle_end = std::min(wave_tail_floor, prev_count);
                                     if (settle_end > wave_active_begin_) {
+                                        overflow_settled_begin = std::min(overflow_settled_begin, wave_active_begin_);
                                         depth_birth_times_storage_.slice(0, wave_active_begin_, settle_end).fill_(-1000.0f);
                                         surface_kernel_ok =
                                             runSurfaceDisplayKernel(src_pts_gpu, src_cols_gpu, src_nrms_gpu,
@@ -3667,7 +3672,7 @@ namespace lfs::vis {
                                 ? (color_mode_ == SlamColorMode::LiveRgb ? std::min(wave_active_begin_, prev_count)
                                                                          : prev_count)
                                 : dirty_wave_begin;
-                        render_dirty_begin = std::min(color_prefix_begin, prev_count);
+                        render_dirty_begin = std::min({color_prefix_begin, prev_count, overflow_settled_begin});
                         // Update existing animated prefix colors WITHOUT re-running cutaway or touching positions.
                         if (color_prefix_begin < prev_count) {
                             surface_kernel_ok =
@@ -3704,6 +3709,17 @@ namespace lfs::vis {
                 }
 
                 if (surface_kernel_ok) {
+                    depth_update_points_ = pending_depth_update_points;
+                    depth_upload_bytes_ = pending_depth_upload_bytes;
+                    if (can_append)
+                        ++depth_append_publications_;
+                    else
+                        ++depth_reset_publications_;
+                    depth_sequence_ = s->depth_updates;
+                    depth_generation_ = s->depth_revision;
+                    // Keep actively streaming live SLAM clouds in linear mode until finalized so
+                    // color-only updates never trigger spatial re-chunking or full position uploads.
+                    cloud->prefer_linear_streaming = s->running;
                     if (src_nrms_gpu.is_valid())
                         cloud->normals = src_nrms_gpu;
                     if (can_append && cloud->render_cache_revision != 0) {
@@ -4038,7 +4054,7 @@ namespace lfs::vis {
                             displayed_map_version_,
                             displayed_surface_revision_,
                             live_updates.empty() ? size_t{0} : live_updates.back().frame,
-                            depth_source_.is_valid() ? depth_source_.shape()[0] : size_t{0},
+                            safeFloat32Vec3Rows(depth_source_),
                             depth_node && scene->isNodeEffectivelyVisible(depth_node->id),
                             {}};
             if (scene->isNodeEffectivelyVisible(scene->getNodeByUuid(root_)->id))
@@ -4063,12 +4079,10 @@ namespace lfs::vis {
                 wave_needs_settle_pass_ = false;
                 wave_needs_settle_on_show_ = false;
                 wave_active_until_sec_ = 0.0;
-                if (had_live_effects) {
-                    auto* final_depth = scene->getNodeByUuid(depth_);
-                    if (final_depth && final_depth->point_cloud && depth_source_.is_valid() &&
-                        hasExactFloat32Vec3(depth_source_, depth_source_.shape()[0]) &&
-                        hasExactFloat32Vec3(depth_colors_source_, depth_source_.shape()[0])) {
-                        const size_t n = depth_source_.shape()[0];
+                if (auto* final_depth = scene->getNodeByUuid(depth_); final_depth && final_depth->point_cloud) {
+                    final_depth->point_cloud->prefer_linear_streaming = false;
+                    const size_t n = safeFloat32Vec3Rows(depth_source_);
+                    if (had_live_effects && n > 0 && hasExactFloat32Vec3(depth_colors_source_, n)) {
                         const auto& src_pts_gpu = cachedGpuTensor(
                             depth_source_, depth_source_gpu_cache_, depth_source_gpu_key_, depth_source_gpu_count_);
                         const auto& src_cols_gpu = cachedGpuTensor(
@@ -4555,7 +4569,7 @@ namespace lfs::vis {
             impl_->publication_.presentation
                 ? impl_->publication_.presentation->presented_ns.load(std::memory_order_acquire)
                 : uint64_t{0};
-        result.displayed_surface_points = impl_->depth_source_.is_valid() ? impl_->depth_source_.shape()[0] : size_t{0};
+        result.displayed_surface_points = safeFloat32Vec3Rows(impl_->depth_source_);
         const auto* current = python::get_application_scene();
         const auto* depth_node = current && current == impl_->scene_ ? current->getNodeByUuid(impl_->depth_) : nullptr;
         result.surface_node_present = depth_node && bool(depth_node->point_cloud);

@@ -1933,6 +1933,7 @@ namespace lfs::slam {
                         resolved_poses[ti], std::max(0.0, rec.timestamp - chunk_time_origin_s),
                         uint32_t(rec.frame_id & 0xFFFFFFFFULL));
                     c.source_video_index = static_cast<uint32_t>(chunk.clip_index);
+                    c.source_frame_uid = rec.frame_id;
                     c.source_display_rotation = rec.display_rotation;
                     c.starts_segment = pending_break || rec.starts_segment;
                     pending_break = false;
@@ -5058,6 +5059,7 @@ namespace lfs::slam {
             }
             auto c = makeCameraSampleFromSE3(resolved_poses[ti], rec.timestamp, uint32_t(rec.frame_id & 0xFFFFFFFFULL));
             c.source_video_index = rec.clip_id;
+            c.source_frame_uid = rec.frame_id;
             c.source_local_timestamp = rec.source_local_timestamp;
             c.source_pts = rec.source_pts;
             c.source_image_width = rec.source_image_width;
