@@ -5897,6 +5897,36 @@ TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
 }
 
+TEST(SubmapMerge, SequentialFallbackCountsEachFrameOnce) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by SLAM";
+
+    // As ordinary video these two five-second clips yield no usable submaps at 1 fps.
+    const auto fixtures = std::filesystem::path(__FILE__).parent_path() / "fixtures";
+    Options opts;
+    opts.videos = {fixtures / "panorama-open-gop-12fps.mp4", fixtures / "panorama-open-gop.mp4"};
+    opts.video = opts.videos.front();
+    opts.auto_order_clips = false;
+    opts.target_fps = 1.0;
+    opts.decoder = "software";
+    opts.no_dense = true;
+    opts.operator_mask = false;
+
+    Session session;
+    session.start(opts);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    auto state = session.snapshot();
+    while (state->running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        state = session.snapshot();
+    }
+    session.stop();
+    ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+    EXPECT_FALSE(state->parallel_submap_active);
+    EXPECT_EQ(state->frames, 10u);
+}
+
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
     const auto chunks = planOverlappingChunks("long_walk.mp4", 120.0, 3, 4.0);
     ASSERT_EQ(chunks.size(), 3u);

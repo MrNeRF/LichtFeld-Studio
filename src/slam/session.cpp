@@ -3368,6 +3368,11 @@ namespace lfs::slam {
                         return;
                     }
                     clear_parallel_state_fields(/*clear_geometry=*/true);
+                    // Parallel progress is provisional. The sequential tracker uses frames as its next frame ID.
+                    state.frames = 0;
+                    state.timestamp = 0.0;
+                    state.active_video_index = 0;
+                    state.message.clear();
                     parallel_submap_entered = false;
                     publish(state);
                     LOG_WARN("Parallel submap tracking produced no keyframes; falling back to sequential tracking");
