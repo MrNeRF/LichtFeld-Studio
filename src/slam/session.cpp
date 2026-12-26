@@ -2961,15 +2961,10 @@ namespace lfs::slam {
 
                 // Parallel submap tracking across 2..4 workers sharing SlamGpuService for offline
                 // multi-video sets or explicitly split long recordings.
-                const int requested_parallel_workers =
-                    options.parallel_submap_workers == 0
-                        ? ((!options.realtime && clip_paths.size() >= 2) ? std::min<int>(4, int(clip_paths.size())) : 1)
-                        : std::clamp(options.parallel_submap_workers, 1, 4);
-                const bool can_run_parallel_submaps =
-                    !options.realtime && requested_parallel_workers >= 2 && options.start_timestamp <= 0.0 &&
-                    options.range.isDefault(total_duration) &&
-                    (clip_paths.size() >= 2 || total_duration >= 20.0);
-                if (can_run_parallel_submaps && !stop.stop_requested()) {
+                const int requested_parallel_workers = submapWorkers(
+                    clip_paths.size(), total_duration, options.range, options.realtime,
+                    options.parallel_submap_workers, options.start_timestamp);
+                if (requested_parallel_workers >= 2 && !stop.stop_requested()) {
                     std::vector<VideoChunkPlan> chunks;
                     if (clip_paths.size() >= 2) {
                         chunks.reserve(clip_paths.size());

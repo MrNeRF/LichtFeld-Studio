@@ -185,6 +185,9 @@ namespace lfs::python {
 
     void register_slam(nb::module_& module) {
         module.def("_scene_epoch", &slamSceneEpoch);
+        module.def("_capture_submap_workers", [](size_t clips, double duration, const io::CaptureRange& range) {
+            return slam::submapWorkers(clips, duration, range, false, 0, 0.0);
+        });
         module.def("_resolve_rig_calibration", [](const std::string& path, const std::vector<std::string>& paths) {
             std::vector<std::filesystem::path> videos;
             videos.reserve(paths.size());

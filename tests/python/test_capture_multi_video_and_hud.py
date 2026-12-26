@@ -292,6 +292,31 @@ def test_packed_fisheye_calibration_is_not_resolved_as_multiple_video_files(capt
     assert ctrl.calibration_error == ""
 
 
+def test_submap_indicator_is_only_for_pre_start_multi_video_tracking(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    resolve = Mock(return_value=2)
+    monkeypatch.setattr(capture_modules.lf.slam, "_capture_submap_workers", resolve, raising=False)
+    workers = capture_modules.rail.CaptureRailPanel._submap_workers
+    ctrl.stage = 4
+    ctrl.source_kind = "video"
+    ctrl.video_paths = ["a.mov"]
+    assert workers() == 0
+    ctrl.video_paths.append("b.mov")
+    assert workers() == 2
+    resolve.assert_called_once_with(2, ctrl.duration, ctrl.capture_range)
+    ctrl.slam_phase = "running"
+    assert workers() == 0
+    ctrl.slam_phase = "stopped"
+    resolve.return_value = 1
+    assert workers() == 1
+    ctrl.calibration_info = {"cameras": [{}, {}]}
+    assert workers() == 0
+    ctrl.calibration_info = {}
+    ctrl.lens_count = 2
+    assert workers() == 0
+
+
 def test_capture_locks_preparation_and_sends_one_stop_while_slam_is_active(capture_modules):
     from concurrent.futures import Future
 

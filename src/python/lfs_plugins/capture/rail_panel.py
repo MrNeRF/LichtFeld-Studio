@@ -270,6 +270,8 @@ class CaptureRailPanel(Panel):
         b("cov1", lambda: self._cov(1))
 
         # Stage 4: SLAM
+        b("submap_workers", self._submap_workers)
+        b("parallel_mode", self._parallel_mode)
         b("engine_text", self._engine_text)
         b("show_slam_fps", lambda: st().source_kind == "video" and st().slam_phase in ("ready", "stopped"))
         model.bind("slam_fps", lambda: st().slam_fps, lambda v: st().set_slam_fps(float(v)))
@@ -1147,6 +1149,23 @@ class CaptureRailPanel(Panel):
             else:
                 parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
         return " · ".join(parts)
+
+    @staticmethod
+    def _submap_workers() -> int:
+        s = controller_mod.get()
+        if (s.stage != 4 or s.slam_phase not in ("ready", "stopped") or s.source_kind != "video"
+                or len(s.video_paths) < 2 or s.lens_count != 1 or s.calibration_info.get("cameras")
+                or s.metadata.get("spherical_projection")):
+            return 0
+        # Capture uses offline auto mode. Only a Range edit (including skipping
+        # the first clip) can force sequential tracking for these inputs.
+        return lf.slam._capture_submap_workers(len(s.video_paths), s.duration, s.capture_range)
+
+    def _parallel_mode(self) -> str:
+        workers = self._submap_workers()
+        if workers < 2:
+            return ""
+        return lf.ui.tr("capture.slam_parallel").format(count=len(controller_mod.get().video_paths), workers=workers)
 
     @staticmethod
     def _engine_text() -> str:
