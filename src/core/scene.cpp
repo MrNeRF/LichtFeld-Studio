@@ -5962,7 +5962,7 @@ namespace lfs::core {
                 result->set_active_sh_degree(active_sh);
                 result->set_antialiased(src.is_antialiased());
                 if (src.has_linear_opacity())
-                    result->set_opacity_linear(src.opacity_linear_raw().index_select(0, keep_mask).contiguous());
+                    result->set_opacity_linear(src.opacity_linear_raw().index_select(0, kept_indices).contiguous());
                 return limit_degree(std::move(result));
             }
 
@@ -5995,7 +5995,7 @@ namespace lfs::core {
             result->set_active_sh_degree(active_sh);
             result->set_antialiased(src.is_antialiased());
             if (src.has_linear_opacity())
-                result->set_opacity_linear(src.opacity_linear_raw().index_select(0, keep_mask).contiguous());
+                result->set_opacity_linear(src.opacity_linear_raw().index_select(0, kept_indices).contiguous());
             return limit_degree(std::move(result));
         };
 

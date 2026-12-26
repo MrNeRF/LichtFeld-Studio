@@ -263,7 +263,7 @@ namespace lfs::vis {
         black_sky->coeffs[1] = -0.5f * inv_c0;
         black_sky->coeffs[2] = -0.5f * inv_c0;
 
-        VulkanSplitViewParams params;
+        SplitViewCpuDesc params;
         params.content_rect = {0, 0, width, height};
         params.left.image = params.right.image = straight;
         params.left.end_position = params.right.start_position = 0.5f;
@@ -294,7 +294,8 @@ namespace lfs::vis {
         scene.addSplat("model", std::move(splat));
         scene_manager.changeContentType(SceneManager::ContentType::SplatFiles);
 
-        RenderingManager mgr;
+        lfs::vis::screen::ScreenService manager_views;
+        RenderingManager mgr{manager_views};
         RenderingManager::ExportImageRequest req{
             .rotation = glm::mat3(1.0f),
             .translation = glm::vec3(0.0f, 0.0f, 3.0f),

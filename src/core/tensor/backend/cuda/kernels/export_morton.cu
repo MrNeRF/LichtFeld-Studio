@@ -2,6 +2,8 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "export_entry.hpp"
+
 #include "core/logger.hpp"
 #include "core/morton.hpp"
 #include "core/tensor.hpp"
@@ -153,8 +155,7 @@ namespace lfs::core::export_cuda {
 
     Tensor morton_sort_indices_for_positions(
         const Tensor& positions,
-        Tensor* sorted_keys,
-        const cudaStream_t stream_override) {
+        Tensor* sorted_keys) {
         using lfs::core::DataType;
         using lfs::core::Device;
 
@@ -162,7 +163,7 @@ namespace lfs::core::export_cuda {
             return Tensor();
         }
 
-        const cudaStream_t stream = stream_override ? stream_override : lfs::core::getCurrentCUDAStream();
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         lfs::core::prepare_inputs_for_stream({&positions}, stream);
 
         const int n_positions = static_cast<int>(positions.size(0));

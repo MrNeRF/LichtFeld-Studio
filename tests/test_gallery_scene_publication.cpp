@@ -823,7 +823,8 @@ TEST(GalleryProjectExportTest, EncodedPortableAssetsAndSessionAreRetainedWithout
         const auto records = require_result(source.scene_graph().nodes());
         GalleryScenePublishRequest publication;
         std::string commit;
-        prepareGalleryProjectPublication({path, temporary.path / (kind + ".scene"), format, ""}, publication, commit);
+        // The committed portable-sog/ssog fixtures carry v2 payloads; request v2 to verify zero-hydration copy.
+        prepareGalleryProjectPublication({path, temporary.path / (kind + ".scene"), format, "", 2}, publication, commit);
         ASSERT_EQ(publication.nodes.size(), 1u);
         EXPECT_EQ(commit, source.source_commit_uuid()->to_string());
         ASSERT_TRUE(publication.nodes[0].encoded.has_value());

@@ -2454,7 +2454,7 @@ NB_MODULE(lichtfeld, m) {
                 throw std::invalid_argument("sog_version must be 2 or 3.");
             nb::gil_scoped_release release;
             emit_project_cmd_marshaled("python.prepare_gallery_scene", [path, format, sog_version] {
-                lfs::python::invoke_export(format, path, {}, 3, false, true, 4, false,
+                lfs::python::invoke_export(format, path, {}, 3, false, true, 4, false, true,
                                            4, 0.5f, 512, 16.0f, 8, 10, {}, sog_version);
             });
         },

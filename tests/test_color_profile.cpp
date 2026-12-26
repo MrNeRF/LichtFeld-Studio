@@ -347,7 +347,9 @@ TEST(ColorProfileTest, JpegDuplicateAndExcessiveApp2MarkersAreBounded) {
     const std::vector<uint8_t> pixels(12, 128);
     std::vector<uint8_t> jpg;
     std::string err;
-    ASSERT_TRUE(lfs::core::image_codecs::encode_jpeg_memory(pixels.data(), 2, 2, 3, 90, jpg, err)) << err;
+    const auto enc = lfs::core::image_codecs::encode_jpeg_memory(
+        pixels, 2, 2, 3, 2 * 3, jpg, {.quality = 90});
+    ASSERT_TRUE(enc) << enc.error().user_message();
     ASSERT_GE(jpg.size(), 4u);
     ASSERT_EQ(jpg[0], 0xFF);
     ASSERT_EQ(jpg[1], 0xD8);

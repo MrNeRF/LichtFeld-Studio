@@ -461,6 +461,7 @@ namespace lfs::vis {
             RenderTargetId target,
             std::size_t output_ring_slot,
             bool transparent_background,
+            bool straight_alpha_transparent,
             bool depth_view,
             float depth_min,
             float depth_max,

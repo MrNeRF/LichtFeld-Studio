@@ -470,6 +470,7 @@ namespace lfs::vis::gui {
             throw std::runtime_error("gallery_project_not_supported: " + std::string(records.error().user_message()));
         publication.path = source.destination;
         publication.format = source.payload_format;
+        publication.sog_version = source.sog_version;
         const auto source_license = document->project().license();
         if (!source_license)
             throw std::runtime_error(std::string(source_license.error().user_message()));

@@ -460,7 +460,6 @@ def is_panel_enabled(panel_id: str) -> bool:
 def get_main_panel_tabs() -> list[PanelSummary]:
     """Get all main panel tabs as typed panel summaries"""
 
-
 def get_bottom_dock_height() -> float:
     """
     Get the height of the bottom editor area in logical pixels, 0 when none is open.
@@ -470,9 +469,7 @@ def set_bottom_dock_height(height: float) -> None:
     """Set the height of the bottom editor area in logical pixels."""
 
 def activate_bottom_dock_tab(panel_id: str) -> None:
-    """
-    Show a panel in its editor area and open the area if it is closed.
-    """
+    """Show a panel in its editor area and open the area if it is closed."""
 
 def set_main_panel_active_tab(panel_id: str) -> None:
     """Activate a main panel tab by panel id"""

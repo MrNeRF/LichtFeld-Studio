@@ -1690,8 +1690,8 @@ namespace lfs::vis {
             rasterization_scale,
             false,
             &settings);
-        if (!direct_rgba || !direct_rgba->is_valid() || direct_rgba->ndim() != 3 ||
-            direct_rgba->shape()[2] != 4) {
+        if (!direct_rgba || !*direct_rgba || !(*direct_rgba)->is_valid() ||
+            (*direct_rgba)->ndim() != 3 || (*direct_rgba)->shape()[2] != 4) {
             return make_error(ErrorInit{
                 .code = ErrorCode::FailedPrecondition,
                 .domain = ErrorDomain::Rendering,
@@ -1699,7 +1699,7 @@ namespace lfs::vis {
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             });
         }
-        core::Tensor rgba = direct_rgba->to(core::Device::CPU).to(core::DataType::UInt8).contiguous();
+        core::Tensor rgba = (*direct_rgba)->to(core::Device::CPU).to(core::DataType::UInt8).contiguous();
         const glm::mat3 skybox_world_to_data = base_render_state.skybox_world_to_data;
         render_lock.reset();
         const ExportPostProcessView view{

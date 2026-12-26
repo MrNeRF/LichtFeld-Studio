@@ -279,13 +279,6 @@ target_compile_definitions(lfs_py PRIVATE
     LFS_PYTHON_EXECUTABLE="${Python_EXECUTABLE}"
 )
 
-
-# Keep static FFmpeg symbols local to lfs_py when the native tracker links them.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(lfs_py PRIVATE
-        "LINKER:--exclude-libs,libavcodec.a:libavformat.a:libavutil.a:libswscale.a:libswresample.a")
-endif()
-
 set(LFS_PY_INTERNAL_LINK_LIBS
     lfs_core
     lfs_diagnostics
