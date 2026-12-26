@@ -103,20 +103,17 @@ TEST(NativeSlamGeometry, Essential5PointRecoversExactPose) {
     const auto candidates = solveEssential5Point(b1, b2);
     ASSERT_FALSE(candidates.empty());
 
-    double min_rot_err = 1e9;
-    double min_dir_err = 1e9;
+    // Each rotation is paired with both translation signs. Check both errors on the same pose.
+    constexpr double tolerance = 1e-6;
     for (const auto& E : candidates) {
         for (const auto& pose : decomposeEssential(E)) {
             const double re = logSO3(pose.R * R_gt.transpose()).norm();
             const double de = std::acos(std::clamp(pose.t.normalized().dot(t_gt), -1.0, 1.0));
-            if (re < min_rot_err) {
-                min_rot_err = re;
-                min_dir_err = de;
-            }
+            if (re < tolerance && de < tolerance)
+                return;
         }
     }
-    EXPECT_LT(min_rot_err, 1e-6);
-    EXPECT_LT(min_dir_err, 1e-6);
+    FAIL() << "No candidate recovered both rotation and translation direction within " << tolerance << " radians";
 }
 
 TEST(NativeSlamGeometry, Homography4PointDecomposesPlanarScene) {
