@@ -1437,7 +1437,7 @@ namespace lfs::slam {
 
         float estimateMedianSceneDepth(const core::Tensor& points,
                                        const std::vector<SpatialCameraSnapshot>& cameras) {
-            if (!points.is_valid() || points.device() != core::Device::CPU ||
+            if (!points.is_valid() || points.device() != core::Device::CPU || !points.is_contiguous() ||
                 points.dtype() != core::DataType::Float32 || points.ndim() != 2 ||
                 points.shape()[1] != 3 || points.shape()[0] < 16) {
                 return 0.0f;
@@ -2260,13 +2260,25 @@ namespace lfs::slam {
                 u.spatial.forward =
                     (std::isfinite(flen) && flen > 1e-9) ? glm::vec3(fwd / flen) : glm::vec3(0.0f, 0.0f, 1.0f);
                 // Detect full-sphere 360 rigs (back-to-back dual-fisheye, 6-face cubemap rigs, etc.)
-                // via opposing lens viewing directions so in-place yaw scores full angular overlap.
+                // via opposing lens viewing directions combined with wide/fisheye or >=4-lens surround
+                // coverage so 2-lens narrow-FOV opposing pinhole rigs are not treated as 360 spheres.
+                size_t wide_lens_count = 0;
+                for (const auto* s : u.samples) {
+                    if (matrixFinite(s->rotation) && vectorFinite(s->center) &&
+                        estimateSampleFovRad(state, *s) >= 2.0f) {
+                        ++wide_lens_count;
+                    }
+                }
+                const bool supports_360_coverage =
+                    state.fisheye || lens_fwds.size() >= 4 || wide_lens_count >= 2;
                 bool omnidirectional_rig = false;
-                for (size_t a = 0; a < lens_fwds.size() && !omnidirectional_rig; ++a) {
-                    for (size_t b = a + 1; b < lens_fwds.size(); ++b) {
-                        if (glm::dot(lens_fwds[a], lens_fwds[b]) < -0.5) {
-                            omnidirectional_rig = true;
-                            break;
+                if (supports_360_coverage) {
+                    for (size_t a = 0; a < lens_fwds.size() && !omnidirectional_rig; ++a) {
+                        for (size_t b = a + 1; b < lens_fwds.size(); ++b) {
+                            if (glm::dot(lens_fwds[a], lens_fwds[b]) < -0.5) {
+                                omnidirectional_rig = true;
+                                break;
+                            }
                         }
                     }
                 }

@@ -278,7 +278,8 @@ namespace lfs::slam::engine {
         // optionally refine rig calibration on the full map, and run bounded Global BA.
         BaStats finish(const std::function<void()>& on_progress = {},
                        const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera = {},
-                       const HighResExtractFn& on_extract_highres = {});
+                       const HighResExtractFn& on_extract_highres = {},
+                       const std::function<void(std::string_view)>& on_stage = {});
 
         // Update the active camera model (e.g., after post-SLAM rig refinement) and re-unproject KF bearings.
         void updateCameraModel(const CameraModel& camera);

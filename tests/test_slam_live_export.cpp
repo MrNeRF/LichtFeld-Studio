@@ -6666,3 +6666,75 @@ TEST(SlamColmapExport, OverlapOnlyModeScalesMonotonicallyWithoutFpsCap) {
     EXPECT_GT(p70.proposed_keyframes, 12u);
     EXPECT_GE(p90.proposed_keyframes, 20u);
 }
+
+TEST(SlamColmapExport, TwoLensNarrowOpposingPinholeRigIsNotTreatedAs360Omnidirectional) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory temporary("lfs-overlap-narrow-rig");
+    const auto fake_video = temporary.path / "synthetic_narrow_rig.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(fake_video), std::ios::binary) << "x";
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.fisheye = false;
+    snap.image_width = 640;
+    snap.image_height = 480;
+    snap.fx = 550.0; // ~60 deg horizontal FOV (< 2.0 rad)
+    snap.fy = 550.0;
+    snap.cx = 320.0;
+    snap.cy = 240.0;
+    snap.source_video_path = fake_video;
+    const auto dummy_img = lfs::core::Tensor::full({8, 8, 3}, uint8_t(128), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    // 4 stationary yaw poses at 0, 90, 180, 270 deg with 2 opposing narrow pinhole lenses.
+    // Rotating 90 deg views completely unseen sideways regions so at least 2 distinct orientations must be kept,
+    // plus a moving tail so the selection runs with >2 units.
+    uint32_t next_id = 1;
+    for (uint64_t p = 0; p < 8; ++p) {
+        const double yaw = (p < 4) ? (double(p) * 0.5 * std::numbers::pi) : 0.0;
+        const double x = (p < 4) ? 0.0 : double(p - 3) * 3.0;
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const double sign = lens == 0 ? 1.0 : -1.0;
+            CameraSample cam;
+            cam.id = next_id++;
+            cam.pair_index = p;
+            cam.lens_index = lens;
+            cam.timestamp = double(p) * 0.5;
+            cam.is_slam_keyframe = true;
+            cam.image_width = 640;
+            cam.image_height = 480;
+            cam.colmap_model_id = 1; // PINHOLE
+            cam.colmap_width = 640;
+            cam.colmap_height = 480;
+            cam.colmap_params = {550.0, 550.0, 320.0, 240.0};
+            cam.fx = 550.0;
+            cam.fy = 550.0;
+            cam.cx = 320.0;
+            cam.cy = 240.0;
+            cam.image_rgb = dummy_img;
+            cam.sharpness = 100.0f;
+            cam.rotation = glm::dmat3(
+                glm::dvec3(sign * c, 0.0, -sign * s),
+                glm::dvec3(0.0, 1.0, 0.0),
+                glm::dvec3(sign * s, 0.0, sign * c));
+            cam.center = glm::dvec3(x, 0.0, 0.0);
+            snap.cameras.push_back(std::move(cam));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = false;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 75.0f;
+    opts.target_max_frames = 0;
+    opts.target_export_fps = -1.0f;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    std::unordered_set<uint64_t> stationary_pairs;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        const auto& cam = snap.cameras[id - 1];
+        if (cam.pair_index < 4)
+            stationary_pairs.insert(cam.pair_index);
+    }
+    EXPECT_GE(stationary_pairs.size(), 2u);
+}

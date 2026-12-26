@@ -2425,10 +2425,16 @@ namespace lfs::slam {
                 publish(state);
                 const auto ba_begin = Clock::now();
                 state.final_ba_attempted = true;
-                const auto ba_stats = eng.finish([&] {
-                    export_rig_state(true);
-                    publish(state);
-                });
+                const auto ba_stats = eng.finish(
+                    [&] {
+                        export_rig_state(true);
+                        publish(state);
+                    },
+                    {}, {},
+                    [&](const std::string_view stage_msg) {
+                        state.message = std::string(stage_msg);
+                        publish(state);
+                    });
                 state.final_ba_seconds = seconds(ba_begin);
                 state.final_ba_applied = ba_stats.applied;
                 state.final_ba_iterations = ba_stats.iterations;

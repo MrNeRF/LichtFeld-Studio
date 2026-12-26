@@ -20,7 +20,15 @@ namespace lfs::slam::cuda {
         int height = 0;
 
         [[nodiscard]] bool valid() const noexcept {
-            return width > 0 && height > 0 && levels[0].is_valid();
+            if (width <= 0 || height <= 0)
+                return false;
+            for (const auto& t : levels) {
+                if (!t.is_valid() || t.device() != core::Device::CUDA ||
+                    t.dtype() != core::DataType::UInt8 || t.ndim() != 2 || !t.is_contiguous()) {
+                    return false;
+                }
+            }
+            return true;
         }
     };
 

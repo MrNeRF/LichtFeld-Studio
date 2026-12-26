@@ -14100,7 +14100,12 @@ namespace lfs::slam::engine {
 
     BaStats SlamEngine::finish(const std::function<void()>& on_progress,
                                const std::function<bool(SlamMap&, CameraModel&)>& on_refine_camera,
-                               const HighResExtractFn& on_extract_highres) {
+                               const HighResExtractFn& on_extract_highres,
+                               const std::function<void(std::string_view)>& on_stage) {
+        const auto report_stage = [&](const std::string_view stage_msg) {
+            if (on_stage)
+                on_stage(stage_msg);
+        };
         // Drain mapping & loop queues cooperatively while allowing UI progress updates.
         if (!config_.deterministic_ordered_mapping) {
             for (;;) {
@@ -14145,6 +14150,7 @@ namespace lfs::slam::engine {
         }
 
         // Stage 1: Repair isolated single-keyframe pose glitches and enrich cross-frame spatial & PlaceDB covisibility.
+        report_stage("Enriching spatial covisibility");
         (void)repairOutlierKeyframes();
         std::vector<DeferredLoopSeed> deferred_loops;
         std::vector<detail::LoopPoseVote> pose_votes;
@@ -14201,6 +14207,7 @@ namespace lfs::slam::engine {
             return false;
         }();
         if (on_refine_camera && !has_vi_imu_kfs && !stop_.stop_requested()) {
+            report_stage("Refining rig calibration");
             CameraModel refined = camera_;
             if (on_refine_camera(map_, refined))
                 updateCameraModel(refined);
@@ -15366,6 +15373,7 @@ namespace lfs::slam::engine {
         const bool stage3a_lock_scale = pre_vi_ok && std::abs(vi_state.last_rescale - 1.0) > 0.06;
 
         // Stage 3A: Primary full-map Global Bundle Adjustment (jointly refining monocular intrinsics when perspective).
+        report_stage("Running Global BA");
         // Use a wide pre-BA rejection gate (100 px) so P3P-bridged cross-loop observations from
         // slightly drifted passes survive into Huber-loss BA instead of being stripped pre-solve;
         // BA's own second-pass chi2=5.991 gate prunes true outliers after poses converge.
@@ -15463,6 +15471,8 @@ namespace lfs::slam::engine {
         // Stage 3B: Iterative spatial covisibility enrichment + Global BA polish using aligned rings
         // and refined intrinsics. Continues up to 4 passes while significant cross-pass links unlock
         // or focal/principal-point calibration keeps refining.
+        if (stats.applied && !stop_.stop_requested())
+            report_stage("Polishing covisibility & Global BA");
         auto intr_shifted_since = [&](const Calibration& prev) -> bool {
             if (!opt_mono_intrinsics || !(prev.fx > 50.0))
                 return false;
@@ -15623,6 +15633,7 @@ namespace lfs::slam::engine {
         // retriangulation and tight final BA polish.
         bool soft_rig_refined = false;
         if (is_multi_cam_rig && config_.enable_soft_rig_refinement && stats.applied && !stop_.stop_requested()) {
+            report_stage("Refining multi-camera rig BA");
             const double elapsed_sr =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
             const double sr_total = std::min(30.0, std::max(6.0, total_budget - elapsed_sr));
@@ -15667,6 +15678,7 @@ namespace lfs::slam::engine {
                 std::isfinite(total_budget) ? std::min(6.0, 0.25 * rem_hr) : 0.0;
             const double hr_budget = std::min(25.0, std::max(0.0, rem_hr - reserve_stage3d_fallback));
             if (hr_budget > 1.5) {
+                report_stage("High-res keyframe refinement");
                 try {
                     const auto hr_stats = refineHighResMonocular(
                         on_extract_highres, hr_budget, opt_mono_intrinsics);
@@ -15807,6 +15819,8 @@ namespace lfs::slam::engine {
         // Stage 4.5: Pure metric gauge rescaling (1.0 m/unit) for free-scale and concentric
         // maps when global GPS alignment is verified. Rigs with a non-zero calibrated baseline
         // (maxPairwiseBaseline >= 1e-3) keep their physical rig scale untouched.
+        if (!stop_.stop_requested())
+            report_stage("Refining trajectory & scale");
         last_gps_metric_report_ = {};
         if (!stop_.stop_requested() && !vi_state.active &&
             (!camera_.isRig() || camera_.maxPairwiseBaseline() < 1e-3)) {

@@ -337,7 +337,8 @@ class CaptureRailPanel(Panel):
         b("result_range", self._result_range)
         b("fs_sharp_only", lambda: bool(st().frame_sel_sharp_only))
         b("fs_spatial", lambda: bool(st().frame_sel_spatial))
-        b("fs_overlap_only", lambda: bool(st().frame_sel_spatial and st().frame_sel_overlap_only))
+        b("fs_overlap_only", lambda: bool(
+            st().frame_sel_spatial and st().frame_sel_overlap_only and st().frame_sel_max_frames == 0))
         b("step5_show_cameras", lambda: st().step5_cameras_visible())
         b("step5_show_cameras_label", lambda: _tr("capture.show_cameras", "Show cameras"))
         model.bind("fs_min_sharp_pct", lambda: st().frame_sel_min_sharpness_pct,
@@ -347,7 +348,7 @@ class CaptureRailPanel(Panel):
                    lambda v: st().set_frame_sel_max_overlap_pct(float(v)))
         b("fs_max_overlap_text", lambda: f"{int(round(st().frame_sel_max_overlap_pct))} %")
         b("fs_has_fps", lambda: st().tracked_video_duration_sec() > 0.5 and not (
-            st().frame_sel_spatial and st().frame_sel_overlap_only))
+            st().frame_sel_spatial and st().frame_sel_overlap_only and st().frame_sel_max_frames == 0))
         model.bind("fs_export_fps_idx", lambda: float(st().frame_sel_export_fps_index()),
                    lambda v: st().set_frame_sel_export_fps_index(float(v)))
         b("fs_export_fps_text", self._export_fps_text)
@@ -1174,12 +1175,18 @@ class CaptureRailPanel(Panel):
                 return f"{rp:.2f} px"
             if str(snap.get("phase", "")).lower() == "refining":
                 msg = str(snap.get("message") or "").strip().lower()
+                if "trajectory" in msg or "rescal" in msg:
+                    return "Trajectory…"
                 if "high-res" in msg or "high res" in msg:
                     return "High-res BA…"
+                if "polish" in msg:
+                    return "Global BA polish…"
+                if "rig" in msg and ("calibrat" in msg or re.search(r"\bba\b", msg)):
+                    return "Rig BA…"
+                if "global" in msg or "bundle" in msg or re.search(r"\bba\b", msg):
+                    return "Global BA…"
                 if "covis" in msg or "loop" in msg:
                     return "Covisibility…"
-                if "global" in msg or "bundle" in msg or "ba" in msg:
-                    return "Global BA…"
                 return "Refining…"
             return "…"
         if i == 3:
@@ -1205,23 +1212,29 @@ class CaptureRailPanel(Panel):
             if "trajectory" in msg or "rescal" in msg:
                 return "0.900"
             if "high-res" in msg or "high res" in msg:
-                return "0.700"
-            if "global" in msg or "bundle" in msg or "ba" in msg:
+                return "0.750"
+            if "polish" in msg:
+                return "0.600"
+            if "rig" in msg and ("calibrat" in msg or re.search(r"\bba\b", msg)):
+                return "0.550"
+            if "global" in msg or "bundle" in msg or re.search(r"\bba\b", msg):
                 return "0.450"
             if "covis" in msg or "loop" in msg:
                 return "0.250"
-            return "0.200"
+            return "0.150"
         if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
             dm = str(snap.get("depth_message") or "")
+            # Strip any leading "Stage X/Y · " prefix so the frame counter (e.g. "10 / 100") is parsed.
+            dm_body = re.sub(r"^\s*stage\s+\d+\s*/\s*\d+\s*[·:\-]?\s*", "", dm, flags=re.IGNORECASE)
             frac = None
-            if "/" in dm:
-                parts = dm.split("/")
+            m = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", dm_body)
+            if m:
                 try:
-                    num = float(parts[0].strip().split()[-1])
-                    den = float(parts[1].strip().split()[0])
+                    num = float(m.group(1))
+                    den = float(m.group(2))
                     if den > 0:
                         frac = min(1.0, max(0.0, num / den))
-                except (ValueError, IndexError):
+                except ValueError:
                     frac = None
             dml = dm.lower()
             if "estimating depth" in dml:

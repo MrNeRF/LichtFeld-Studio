@@ -31,6 +31,16 @@ def test_sam_tool_status_distinguishes_stages_and_lens_step(capture_modules):
     s.mask_range_status = {"stage": "reverse", "progress": 0.80, "completed": 80, "total": 100, "lens_index": 2, "lens_total": 2}
     assert mk.sam_tool_status(s) == "Tracking reverse (2/2) · 80% (80 / 100)"
 
+    for stage_key, expected_prefix in [
+        ("preparing", "Preparing frames"),
+        ("patches", "Extracting patches"),
+        ("motion", "Analyzing motion"),
+        ("seed", "Seeding subject"),
+        ("writing", "Writing masks"),
+    ]:
+        s.mask_range_status = {"stage": stage_key, "progress": 0.50, "completed": 5, "total": 10}
+        assert mk.sam_tool_status(s).startswith(expected_prefix)
+
 
 def test_people_range_updates_coverage_after_first_lens_and_cleans_on_cancel(capture_modules):
     ctrl_mod = capture_modules.controller
@@ -116,13 +126,76 @@ def test_stage4_refining_progress_imu_badge_and_fast_sparse_mode(capture_modules
         assert 0.2 <= float(rail_mod.CaptureRailPanel._track_progress()) <= 0.9
         assert "IMU: active" in rail_mod.CaptureRailPanel._imu_badge_text()
 
-        ctrl.snap["message"] = "High-res keyframe refinement"
-        assert rail_mod.CaptureRailPanel._step_value(2) == "High-res BA…"
-        assert float(rail_mod.CaptureRailPanel._track_progress()) >= 0.7
+        # Verify monotonic refining progress across all real C++ SlamEngine::finish() stages
+        # and ensure "ba" substring does not false-match unrelated words like "balance".
+        stage_progression = [
+            ("Finishing map optimization", "Refining…"),
+            ("Enriching spatial covisibility", "Covisibility…"),
+            ("Running Global BA", "Global BA…"),
+            ("Refining multi-camera rig BA", "Rig BA…"),
+            ("Polishing covisibility & Global BA", "Global BA polish…"),
+            ("High-res keyframe refinement", "High-res BA…"),
+            ("Refining trajectory & scale", "Trajectory…"),
+        ]
+        prev_prog = 0.0
+        for msg, expected_label in stage_progression:
+            ctrl.snap["message"] = msg
+            assert rail_mod.CaptureRailPanel._step_value(2) == expected_label
+            cur_prog = float(rail_mod.CaptureRailPanel._track_progress())
+            assert cur_prog > prev_prog, f"Non-monotonic refining progress for {msg!r}: {cur_prog} <= {prev_prog}"
+            prev_prog = cur_prog
+        ctrl.snap["message"] = "Rebalancing map weights"
+        assert rail_mod.CaptureRailPanel._step_value(2) == "Refining…"
+
+        # Verify Stage 1/3..3/3 depth drain prefix does not break frame counter parsing!
+        ctrl.snap = {"phase": "colorizing", "state": "Draining depth", "depth_message": "Stage 1/3 · Estimating depth 10 / 100"}
+        p1_early = float(rail_mod.CaptureRailPanel._track_progress())
+        ctrl.snap["depth_message"] = "Stage 1/3 · Estimating depth 90 / 100"
+        p1_late = float(rail_mod.CaptureRailPanel._track_progress())
+        assert p1_late > p1_early + 0.30
+
+        ctrl.snap["depth_message"] = "Stage 2/3 · Refining depth (MVS) 10 / 100"
+        p2_early = float(rail_mod.CaptureRailPanel._track_progress())
+        ctrl.snap["depth_message"] = "Stage 2/3 · Refining depth (MVS) 90 / 100"
+        p2_late = float(rail_mod.CaptureRailPanel._track_progress())
+        assert p2_early > p1_late
+        assert p2_late > p2_early + 0.15
+
+        ctrl.snap["depth_message"] = "Stage 3/3 · Fusing surfaces 10 / 100"
+        p3_early = float(rail_mod.CaptureRailPanel._track_progress())
+        ctrl.snap["depth_message"] = "Stage 3/3 · Fusing surfaces 90 / 100"
+        p3_late = float(rail_mod.CaptureRailPanel._track_progress())
+        assert p3_early > p2_late
+        assert p3_late > p3_early + 0.05
 
         ctrl.snap["orientation_predictions"] = 0
         ctrl.snap["orientation_samples"] = 0
         assert rail_mod.CaptureRailPanel._imu_badge_text() == ""
+
+    # Stage 4 refining step2 must have a progress bar wired to track_progress in capture_rail.rml
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    step2_progress = [
+        el for el in root.iter("progress")
+        if el.get("data-if") == "step2_on" and el.get("data-attr-value") == "track_progress"
+    ]
+    assert len(step2_progress) == 1
+
+    # Overlap-only toggle clears cleanly when setting explicit Max frames or Export FPS
+    ctrl.frame_sel_spatial = True
+    ctrl.frame_sel_overlap_only = False
+    ctrl.toggle_frame_sel_overlap_only()
+    assert ctrl.frame_sel_overlap_only is True
+    assert ctrl.frame_selection_dict()["target_export_fps"] == -1.0
+    ctrl.set_frame_sel_max_frames(50)
+    assert ctrl.frame_sel_overlap_only is False
+    assert ctrl.frame_selection_dict()["target_max_frames"] == 50
+    assert ctrl.frame_selection_dict()["target_export_fps"] > 0.0
+    ctrl.toggle_frame_sel_overlap_only()
+    assert ctrl.frame_sel_overlap_only is True
+    ctrl.set_frame_sel_export_fps(2.0)
+    assert ctrl.frame_sel_overlap_only is False
+    assert ctrl.frame_selection_dict()["target_export_fps"] == 2.0
 
     # Fast sparse mode toggle forwards no_dense=True to Session.start
     clip_file = tmp_path / "clip.mp4"
