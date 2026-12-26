@@ -27,6 +27,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
 #include <shared_mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace lfs::vis::op {
@@ -132,12 +133,53 @@ namespace lfs::vis::op {
             }
             return out;
         }
+
+        // Whether some trainer may still step. Stopping counts, and so does a worker that has not wound down.
+        bool trainingMayStep() {
+            const auto* const trainers = services().trainerOrNull();
+            if (!trainers)
+                return false;
+            const auto state = trainers->getStateMachine().getState();
+            if (state == TrainingState::Paused)
+                return false;
+            return state == TrainingState::Starting || state == TrainingState::Running || state == TrainingState::Stopping ||
+                   trainers->hasLiveTrainingThread();
+        }
+
+        // Keeps a trainer from writing its model for as long as this lives. The render lock holds the topology,
+        // the access lock the values, and the read bracket orders GPU copies after the last optimizer step.
+        class ModelReadGuard {
+        public:
+            explicit ModelReadGuard(training::Trainer* const trainer) : trainer_(trainer) {
+                if (!trainer_)
+                    return;
+                render_lock_ = std::shared_lock(trainer_->getRenderMutex());
+                access_lock_ = std::shared_lock(trainer_->getModelAccessMutex());
+                (void)trainer_->beginModelRead(stream_);
+            }
+            ~ModelReadGuard() {
+                if (!trainer_)
+                    return;
+                try {
+                    trainer_->endModelRead(stream_);
+                } catch (const std::exception& e) {
+                    // The copies ended on the CPU, so nothing on the GPU is still reading.
+                    LOG_ERROR("Automatic model alignment could not close its model read: {}", e.what());
+                }
+            }
+            ModelReadGuard(const ModelReadGuard&) = delete;
+            ModelReadGuard& operator=(const ModelReadGuard&) = delete;
+
+        private:
+            training::Trainer* trainer_;
+            cudaStream_t stream_ = core::getCurrentCUDAStream();
+            std::shared_lock<std::shared_mutex> render_lock_, access_lock_;
+        };
     } // namespace
     struct ModelAlignmentOperator::AutoJob {
         std::atomic<float> progress{0.0f};
-        std::atomic<bool> done{false};
+        std::atomic<bool> done{false}; // Set once the result is final, collected by the modal tick.
         ModelContent content;
-        // Written by the worker before it posts the completion.
         std::expected<geometry::RegistrationResult, geometry::RegistrationError> result =
             std::unexpected(geometry::RegistrationError::Cancelled);
         std::jthread thread; // Last, so that it joins before the rest goes away.
@@ -169,10 +211,9 @@ namespace lfs::vis::op {
         if (!session_ || auto_job_ || pointEditingBlocked())
             return;
         const auto& scene = manager.getScene();
-        auto* const trainers = services().trainerOrNull();
-        // Every step changes the model, so a search could only answer for one that is already gone.
-        if (trainers && trainers->isTrainingActive() && !trainers->isPaused() &&
-            std::ranges::contains(session_->nodes, scene.getTrainingModelNodeUuid())) {
+        // Every step changes its model, and the content revision that a result is checked against covers the
+        // whole scene. Training a third model would therefore void the search as well.
+        if (trainingMayStep()) {
             setStatus("align.auto_training", 5.0);
             return;
         }
@@ -195,24 +236,15 @@ namespace lfs::vis::op {
             return;
         std::array<std::vector<geometry::RegistrationSplat>, 2> splats;
         try {
-            // A paused trainer may still finish a step. The render lock holds the topology, the access lock
-            // the values, and the read bracket orders the copies after the last optimizer step on the GPU.
-            std::optional<std::shared_lock<std::shared_mutex>> render_lock, access_lock;
-            auto* const trainer = trainers ? trainers->getTrainer() : nullptr;
-            const auto stream = core::getCurrentCUDAStream();
-            if (trainer) {
-                render_lock.emplace(trainer->getRenderMutex());
-                access_lock.emplace(trainer->getModelAccessMutex());
-                (void)trainer->beginModelRead(stream);
-            }
+            // A paused trainer may still finish a step.
+            auto* const trainers = services().trainerOrNull();
+            const ModelReadGuard guard(trainers ? trainers->getTrainer() : nullptr);
             for (size_t i = 0; i < splats.size(); ++i) {
                 const auto* node = scene.getNodeByUuid(session_->nodes[i]);
                 if (!node || !node->model)
-                    return;
+                    throw std::runtime_error("a model is not loaded");
                 splats[i] = snapshotSplats(*node->model);
             }
-            if (trainer)
-                trainer->endModelRead(stream);
         } catch (const std::exception& e) {
             LOG_ERROR("Automatic model alignment could not read the models: {}", e.what());
             setStatus("align.auto_failed", 8.0);
@@ -221,21 +253,23 @@ namespace lfs::vis::op {
         auto_fit_.reset();
         const auto job = std::make_shared<AutoJob>();
         job->content = *content;
+        const auto wake = [viewer] {
+            (void)viewer->postWork({.run = [] {
+                                        if (active_)
+                                            active_->markOverlayDirty();
+                                    },
+                                    .cancel = {}});
+        };
         // The job owns its thread, so the thread holds a plain pointer to it. Whoever drops a job joins first.
-        job->thread = std::jthread([job = job.get(), weak = std::weak_ptr(job), viewer, world = session_->world,
-                                    splats = std::move(splats), options = std::move(options)](const std::stop_token stop) mutable {
-            options.stop = stop;
-            options.progress = [job, viewer, &stop](const float progress) {
-                job->progress.store(progress, std::memory_order_relaxed);
-                if (stop.stop_requested())
-                    return;
-                (void)viewer->postWork({.run = [] {
-                                            if (active_)
-                                                active_->markOverlayDirty();
-                                        },
-                                        .cancel = {}});
-            };
+        auto search = [job = job.get(), wake, world = session_->world, splats = std::move(splats),
+                       options = std::move(options)](const std::stop_token stop) mutable {
             try {
+                options.stop = stop;
+                options.progress = [job, wake, &stop](const float progress) {
+                    job->progress.store(progress, std::memory_order_relaxed);
+                    if (!stop.stop_requested())
+                        wake();
+                };
                 if (geometry::transformSplats(splats[0], world[0], stop) && geometry::transformSplats(splats[1], world[1], stop)) {
                     const auto reference = geometry::sampleRegistrationCloud(splats[0], geometry::DEFAULT_SAMPLE_COUNT, 1, stop);
                     const auto moving = geometry::sampleRegistrationCloud(splats[1], geometry::DEFAULT_SAMPLE_COUNT, 1, stop);
@@ -245,49 +279,61 @@ namespace lfs::vis::op {
                     job->result = std::unexpected(geometry::RegistrationError::NoMatch);
                 }
             } catch (const std::exception& e) {
-                LOG_ERROR("Automatic model alignment failed: {}", e.what());
                 job->result = std::unexpected(geometry::RegistrationError::NoMatch);
-            }
-            if (!stop.stop_requested()) {
-                (void)viewer->postWork({.run = [weak] {
-                                            const auto finished = weak.lock();
-                                            const auto* const scenes = services().sceneOrNull();
-                                            if (active_ && finished && scenes)
-                                                active_->finishAutoAlign(finished, scenes->getScene());
-                                        },
-                                        .cancel = {}});
+                LOG_ERROR("Automatic model alignment failed: {}", e.what());
+            } catch (...) {
+                job->result = std::unexpected(geometry::RegistrationError::NoMatch);
+                LOG_ERROR("Automatic model alignment failed with an unknown error");
             }
             job->done.store(true, std::memory_order_release);
-        });
+            // Only wakes the viewer up. The modal tick of every frame looks at the flag, so the result also
+            // arrives when the queue drops this item or refuses it.
+            try {
+                if (!stop.stop_requested())
+                    wake();
+            } catch (const std::exception& e) {
+                LOG_WARN("Automatic model alignment could not wake the viewer: {}", e.what());
+            } catch (...) {
+                LOG_WARN("Automatic model alignment could not wake the viewer");
+            }
+        };
+        try {
+            job->thread = std::jthread(std::move(search));
+        } catch (const std::exception& e) { // Out of threads or memory.
+            LOG_ERROR("Automatic model alignment could not start: {}", e.what());
+            setStatus("align.auto_failed", 8.0);
+            return;
+        }
         auto_job_ = job;
         publish_align_state_generation();
         markOverlayDirty();
     }
 
-    void ModelAlignmentOperator::finishAutoAlign(const std::shared_ptr<AutoJob>& job, const core::Scene& scene) {
-        // A completion that was already posted when its job was dropped must not count.
-        if (!session_ || job != auto_job_)
-            return;
+    bool ModelAlignmentOperator::collectAutoAlign(const core::Scene& scene) {
+        if (!session_ || !auto_job_ || !auto_job_->done.load(std::memory_order_acquire))
+            return false;
+        const auto job = auto_job_;
         stopAutoAlign();
         if (modelContent(scene) != job->content) {
-            setStatus("align.auto_changed", 8.0);
-            return;
+            setStatus(trainingMayStep() ? "align.auto_training" : "align.auto_changed", 8.0);
+            return true;
         }
         if (!job->result || !job->result->reliable) {
             if (job->result)
-                LOG_INFO("Automatic alignment rejected: similarity {:.3f}, overlap {:.2f}, next best {:.3f}, observability {:.4f}",
-                         job->result->similarity, job->result->overlap, job->result->runner_up, job->result->observability);
+                LOG_INFO("Automatic alignment rejected: similarity {:.3f}, overlap {:.2f}, next best {:.3f}, observability {:.4f}, sharpened {}",
+                         job->result->similarity, job->result->overlap, job->result->runner_up, job->result->observability, job->result->sharpened);
             setStatus("align.auto_failed", 8.0);
-            return;
+            return true;
         }
         const auto& fit = *job->result;
-        LOG_INFO("Automatic alignment: scale {:.5g}, overlap {:.2f}, RMS {:.4g}, similarity {:.3f}, next best {:.3f}, observability {:.4f}",
-                 fit.scale, fit.overlap, fit.rms, fit.similarity, fit.runner_up, fit.observability);
+        LOG_INFO("Automatic alignment: scale {:.5g}, overlap {:.2f}, RMS {:.4g}, similarity {:.3f}, next best {:.3f}, observability {:.4f}, sharpened {}",
+                 fit.scale, fit.overlap, fit.rms, fit.similarity, fit.runner_up, fit.observability, fit.sharpened);
         showAutoFit({
             .transform = glm::mat4(fit.transform),
             .summary = LOCF("align.auto_fit", fit.scale, static_cast<int>(std::lround(100.0 * fit.overlap)), fit.rms),
             .content = job->content,
         });
+        return true;
     }
 
     bool ModelAlignmentOperator::dropStaleAutoFit(OperatorContext& ctx) {
@@ -295,7 +341,7 @@ namespace lfs::vis::op {
             return false;
         dropAutoAlign();
         restorePreview(ctx);
-        setStatus("align.auto_changed", 8.0);
+        setStatus(trainingMayStep() ? "align.auto_training" : "align.auto_changed", 8.0);
         return true;
     }
 
@@ -582,6 +628,13 @@ namespace lfs::vis::op {
             session_->world = world;
             if (had_points)
                 setStatus("align.pair_moved", 3.0);
+            return OperatorResult::RUNNING_MODAL;
+        }
+        // Only on the tick, so that no input is lost. An action that was requested before the result showed up
+        // was not meant for it.
+        const auto* const event = ctx.event();
+        if ((!event || event->type == ModalEvent::Type::NONE) && collectAutoAlign(scene)) {
+            (void)point_state_.takeUiAction();
             return OperatorResult::RUNNING_MODAL;
         }
         return std::nullopt;

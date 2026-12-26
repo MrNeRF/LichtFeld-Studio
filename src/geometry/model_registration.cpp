@@ -22,6 +22,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace lfs::geometry {
     namespace {
@@ -74,6 +75,11 @@ namespace lfs::geometry {
         void throwIfStopped(const std::stop_token& stop) {
             if (stop.stop_requested())
                 throw Stopped{};
+        }
+        // For the body of a long plain loop.
+        void pollStop(const std::size_t i, const std::stop_token& stop) {
+            if (i % 16'384 == 0)
+                throwIfStopped(stop);
         }
 
         // Rethrows the first exception of any worker on the calling thread, and stops between grains.
@@ -748,6 +754,16 @@ namespace lfs::geometry {
             return {pose, true, last_step};
         }
 
+        // Smallest eigenvalue of a symmetric system, or nothing when it cannot be told.
+        std::optional<double> smallestEigenvalue(const Eigen::Matrix<double, 7, 7>& system) {
+            if (!system.allFinite())
+                return std::nullopt;
+            const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> solver(system, Eigen::EigenvaluesOnly);
+            if (solver.info() != Eigen::Success || !std::isfinite(solver.eigenvalues()[0]))
+                return std::nullopt;
+            return std::max(0.0, solver.eigenvalues()[0]);
+        }
+
         struct Evidence {
             double rms = 0.0;
             // How firmly the surfaces hold the least certain direction of the pose, 0 when nothing does.
@@ -821,21 +837,67 @@ namespace lfs::geometry {
                     system.noalias() += c.weight / weight * row * row.transpose();
                 }
             }
-            const Eigen::SelfAdjointEigenSolver<Eigen::Matrix<double, 7, 7>> solver(system, Eigen::EigenvaluesOnly);
-            const double smallest = solver.eigenvalues()[0];
-            if (solver.info() != Eigen::Success || !std::isfinite(smallest) || !std::isfinite(error))
+            const auto smallest = smallestEigenvalue(system);
+            if (!smallest || !std::isfinite(error))
                 return std::nullopt;
-            return Evidence{.rms = std::sqrt(error / weight), .observability = std::max(0.0, smallest)};
+            return Evidence{.rms = std::sqrt(error / weight), .observability = *smallest};
         }
 
         // ---------------------------------------------------------------- sharpening
 
         constexpr std::size_t MAX_DETAILS = 120'000;
         constexpr std::size_t MIN_DETAILS = 2'000;
+        constexpr double MIN_DETAIL_CONTACTS = 300.0;
+        // Contacts after weighting, as an effective count. Real scans keep over 300 at the coarsest step.
+        constexpr double MIN_EFFECTIVE_CONTACTS = 100.0;
 
         struct Details {
             std::vector<Vec3> points, normals, colors;
             std::vector<float> sizes; // Geometric mean of the two long axes.
+        };
+
+        // Whether weighted contacts hold every direction of a pose. The pull between points is left out, as in
+        // assess(), because it makes any system look solvable.
+        struct Support {
+            Eigen::Matrix<double, 7, 7> planes = Eigen::Matrix<double, 7, 7>::Zero();
+            Eigen::Vector3d first = Eigen::Vector3d::Zero();
+            double second = 0.0, weight = 0.0, squares = 0.0;
+
+            void add(const Eigen::Vector3d& arm, const Eigen::Vector3d& normal, const double w) {
+                Eigen::Matrix<double, 7, 1> row;
+                row << arm.cross(normal), normal, arm.dot(normal);
+                planes.noalias() += w * row * row.transpose();
+                first += w * arm;
+                second += w * arm.squaredNorm();
+                weight += w;
+                squares += w * w;
+            }
+            void operator+=(const Support& o) {
+                planes += o.planes;
+                first += o.first;
+                second += o.second;
+                weight += o.weight;
+                squares += o.squares;
+            }
+            bool determinesPose(const double splat_size) const {
+                // Contacts that carry the sum, as opposed to those that merely exist.
+                if (!(weight > 0.0) || !(weight * weight >= MIN_EFFECTIVE_CONTACTS * squares))
+                    return false;
+                const Eigen::Vector3d center = first / weight;
+                const double spread = std::sqrt(second / weight - center.squaredNorm());
+                if (!(spread > splat_size)) // All in one spot.
+                    return false;
+                // Same units as in assess(): arms from the center of the contacts, in units of their spread.
+                Eigen::Matrix<double, 7, 7> units = Eigen::Matrix<double, 7, 7>::Identity();
+                Eigen::Matrix3d cross;
+                cross << 0.0, -center.z(), center.y(), center.z(), 0.0, -center.x(), -center.y(), center.x(), 0.0;
+                units.topLeftCorner<3, 3>() /= spread;
+                units.block<3, 3>(0, 3) = -cross / spread;
+                units.block<1, 3>(6, 3) = -center.transpose() / spread;
+                units(6, 6) /= spread;
+                const auto smallest = smallestEigenvalue(units * planes * units.transpose() / weight);
+                return smallest && *smallest >= MIN_OBSERVABILITY;
+            }
         };
 
         // Every stride-th splat, with the color of the patch it stands for.
@@ -874,6 +936,7 @@ namespace lfs::geometry {
                 Mat7 a = Mat7::Zero();
                 Vec7 b = Vec7::Zero();
                 double contacts = 0.0, weight = 0.0;
+                Support support;
                 Eigen::Vector3d mean_m = Eigen::Vector3d::Zero(), mean_r = Eigen::Vector3d::Zero();
                 Eigen::Vector3d square_m = Eigen::Vector3d::Zero(), square_r = Eigen::Vector3d::Zero();
                 void operator+=(const Sum& o) {
@@ -881,6 +944,7 @@ namespace lfs::geometry {
                     b += o.b;
                     contacts += o.contacts;
                     weight += o.weight;
+                    support += o.support;
                     mean_m += o.mean_m;
                     mean_r += o.mean_r;
                     square_m += o.square_m;
@@ -942,6 +1006,7 @@ namespace lfs::geometry {
                         sum.b.noalias() -= w * delta.cast<double>().dot(direction) * jacobian;
                     };
                     row(normal.cast<double>(), weight);
+                    sum.support.add(arm, normal.cast<double>(), weight);
                     for (int axis = 0; axis < 3; ++axis)
                         row(Eigen::Vector3d::Unit(axis), 0.1 * weight);
                 };
@@ -983,7 +1048,7 @@ namespace lfs::geometry {
                 Sum total;
                 for (const auto& sum : sums)
                     total += sum;
-                if (!(total.contacts >= 300.0) || !(total.weight > 0.0))
+                if (!(total.contacts >= MIN_DETAIL_CONTACTS) || !(total.weight > 0.0))
                     return {pose, false, 0.0};
                 const Eigen::Array3d mean_m = total.mean_m / total.weight, mean_r = total.mean_r / total.weight;
                 const Eigen::Array3d spread_m = (total.square_m.array() / total.weight - mean_m.square()).max(0.0).sqrt();
@@ -996,8 +1061,15 @@ namespace lfs::geometry {
                 if (first)
                     continue; // Learned the exposure. The pose moves once colors take part.
 
+                // Splats that coincide or lie in one plane leave the system singular. Its solution can then be no
+                // step at all, which would pass for convergence.
+                if (!total.support.determinesPose(typical))
+                    return {pose, false, 0.0};
                 total.a.diagonal() *= 1.0 + 1e-9;
-                const Vec7 step = total.a.ldlt().solve(total.b);
+                const auto factors = total.a.ldlt();
+                if (factors.info() != Eigen::Success || !factors.isPositive())
+                    return {pose, false, 0.0};
+                const Vec7 step = factors.solve(total.b);
                 if (!step.allFinite())
                     return {pose, false, 0.0};
                 const Eigen::Vector3d turn = step.head<3>();
@@ -1043,9 +1115,10 @@ namespace lfs::geometry {
 
         // Centers the cloud on its median, scales it to unit size and drops the far tail, where
         // captures of open scenes keep their sky and background shell.
-        std::optional<Normalized> normalize(const RegistrationCloud& cloud) {
+        std::optional<Normalized> normalize(const RegistrationCloud& cloud, const std::stop_token& stop) {
             std::vector<std::size_t> valid;
             for (std::size_t i = 0; i < cloud.points.size(); ++i) {
+                pollStop(i, stop);
                 const auto& p = cloud.points[i];
                 if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))
                     valid.push_back(i);
@@ -1054,6 +1127,7 @@ namespace lfs::geometry {
                 return std::nullopt;
             Normalized out;
             for (int axis = 0; axis < 3; ++axis) {
+                throwIfStopped(stop);
                 std::vector<float> values;
                 values.reserve(valid.size());
                 for (const auto i : valid)
@@ -1068,12 +1142,14 @@ namespace lfs::geometry {
             };
             for (const auto i : valid)
                 distances.push_back(static_cast<float>(offset(i).norm()));
+            throwIfStopped(stop);
             const double limit = std::min(1.5 * percentile(distances, 0.95), 6.0 * percentile(distances, 0.5));
             if (!(limit > 0.0))
                 return std::nullopt;
             out.extent = limit;
             const bool colored = cloud.colors.size() == cloud.points.size();
             for (std::size_t k = 0; k < valid.size(); ++k) {
+                pollStop(k, stop);
                 if (distances[k] > limit)
                     continue;
                 out.samples.points.push_back((offset(valid[k]) / limit).cast<float>());
@@ -1095,19 +1171,23 @@ namespace lfs::geometry {
         }
 
         // The splats of a cloud in its normalized frame. Empty when there are too few to sharpen with.
-        std::optional<Details> normalizeDetails(const RegistrationCloud& cloud, const Normalized& frame) {
+        std::optional<Details> normalizeDetails(const RegistrationCloud& cloud, const Normalized& frame, const std::stop_token& stop) {
             Details out;
             // Neighbors in space next to each other in memory make the searches several times faster.
             std::vector<std::pair<std::uint64_t, std::uint32_t>> order;
             order.reserve(cloud.details.size());
             for (std::size_t i = 0; i < cloud.details.size(); ++i) {
+                pollStop(i, stop);
                 const auto& at = cloud.details[i].position;
                 const Eigen::Vector3d p = (Eigen::Vector3d(at.x, at.y, at.z) - frame.center) / frame.extent;
                 if (p.allFinite() && p.norm() <= 1.0)
                     order.emplace_back(mortonCode(p.cast<float>()), static_cast<std::uint32_t>(i));
             }
+            throwIfStopped(stop);
             std::ranges::sort(order);
-            for (const auto& [code, index] : order) {
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                pollStop(i, stop);
+                const auto index = order[i].second;
                 const auto& splat = cloud.details[index];
                 const Eigen::Vector3d p = (Eigen::Vector3d(splat.position.x, splat.position.y, splat.position.z) - frame.center) / frame.extent;
                 std::array<float, 3> scale{splat.scale.x, splat.scale.y, splat.scale.z};
@@ -1156,85 +1236,99 @@ namespace lfs::geometry {
             }
             return out;
         }
+
+        RegistrationCloud sampleSurface(const std::span<const RegistrationSplat> splats,
+                                        const std::size_t sample_count, const std::uint32_t seed, const std::stop_token& stop) {
+            std::vector<std::size_t> valid;
+            std::vector<float> largest;
+            for (std::size_t i = 0; i < splats.size(); ++i) {
+                pollStop(i, stop);
+                const auto& s = splats[i];
+                // Written so that NaN fails every test. One bad value would poison the area table.
+                const float turn = glm::dot(s.rotation, s.rotation);
+                if (!(s.opacity >= 0.1f && s.opacity <= 1.0f) || !std::isfinite(s.position.x + s.position.y + s.position.z) ||
+                    !(std::min({s.scale.x, s.scale.y, s.scale.z}) >= 0.0f) || !std::isfinite(s.scale.x + s.scale.y + s.scale.z) ||
+                    !(turn > 1e-12f) || !std::isfinite(turn) || !std::isfinite(s.color.x + s.color.y + s.color.z))
+                    continue;
+                valid.push_back(i);
+                largest.push_back(std::max({s.scale.x, s.scale.y, s.scale.z}));
+            }
+            if (valid.empty())
+                return {};
+            // Large Gaussians are mostly sky and haze. A plain wall can be a few large ones too, but those are opaque
+            // thin disks, still small against the scene.
+            glm::vec3 center(0.0f);
+            for (int axis = 0; axis < 3; ++axis) {
+                throwIfStopped(stop);
+                std::vector<float> values(valid.size());
+                std::ranges::transform(valid, values.begin(), [&](const std::size_t i) { return splats[i].position[axis]; });
+                center[axis] = percentile(std::move(values), 0.5);
+            }
+            throwIfStopped(stop);
+            std::vector<float> distances(valid.size());
+            std::ranges::transform(valid, distances.begin(), [&](const std::size_t i) { return glm::length(splats[i].position - center); });
+            const float disk_limit = 0.1f * percentile(std::move(distances), 0.5);
+            throwIfStopped(stop);
+            const float blob_limit = std::min(disk_limit, 4.0f * percentile(largest, 0.95));
+            std::vector<double> cumulative;
+            std::vector<std::size_t> kept;
+            double area = 0.0;
+            const float floor = 0.05f * percentile(largest, 0.5);
+            for (std::size_t k = 0; k < valid.size(); ++k) {
+                pollStop(k, stop);
+                const auto& s = splats[valid[k]];
+                const float smallest = std::min({s.scale.x, s.scale.y, s.scale.z});
+                const float middle = s.scale.x + s.scale.y + s.scale.z - largest[k] - smallest;
+                if (largest[k] > (s.opacity > 0.8f && smallest < 0.02f * middle ? disk_limit : blob_limit))
+                    continue;
+                area += static_cast<double>(s.opacity) * std::max(largest[k], floor) * std::max(middle, floor) + 1e-30;
+                cumulative.push_back(area);
+                kept.push_back(valid[k]);
+            }
+            if (kept.empty())
+                return {};
+            RegistrationCloud out;
+            out.points.reserve(sample_count);
+            out.colors.reserve(sample_count);
+            std::mt19937 random(seed);
+            std::normal_distribution<float> gaussian;
+            std::uniform_real_distribution<double> jitter(0.0, 1.0);
+            std::size_t index = 0;
+            for (std::size_t i = 0; i < sample_count; ++i) {
+                const double target = (static_cast<double>(i) + jitter(random)) / static_cast<double>(sample_count) * area;
+                while (index + 1 < cumulative.size() && cumulative[index] < target)
+                    ++index;
+                pollStop(i, stop);
+                const auto& s = splats[kept[index]];
+                const glm::vec3 local(gaussian(random), gaussian(random), gaussian(random));
+                out.points.push_back(s.position + glm::normalize(s.rotation) * (glm::clamp(local, -1.5f, 1.5f) * s.scale));
+                out.colors.push_back(s.color);
+            }
+            throwIfStopped(stop);
+            std::erase_if(kept, [&](const std::size_t i) {
+                const auto& s = splats[i];
+                const float smallest = std::min({s.scale.x, s.scale.y, s.scale.z});
+                const float middle = s.scale.x + s.scale.y + s.scale.z - std::max({s.scale.x, s.scale.y, s.scale.z}) - smallest;
+                return s.opacity < 0.5f || smallest > 0.35f * middle;
+            });
+            throwIfStopped(stop);
+            std::ranges::shuffle(kept, random);
+            kept.resize(std::min(kept.size(), MAX_DETAILS));
+            out.details.reserve(kept.size());
+            for (const auto i : kept)
+                out.details.push_back(splats[i]);
+            return out;
+        }
     } // namespace
 
     RegistrationCloud sampleRegistrationCloud(const std::span<const RegistrationSplat> splats,
                                               const std::size_t sample_count, const std::uint32_t seed, const std::stop_token stop) {
-        std::vector<std::size_t> valid;
-        std::vector<float> largest;
-        for (std::size_t i = 0; i < splats.size(); ++i) {
-            if (i % 65'536 == 0 && stop.stop_requested())
-                return {};
-            const auto& s = splats[i];
-            // Written so that NaN fails every test. One bad value would poison the area table.
-            const float turn = glm::dot(s.rotation, s.rotation);
-            if (!(s.opacity >= 0.1f && s.opacity <= 1.0f) || !std::isfinite(s.position.x + s.position.y + s.position.z) ||
-                !(std::min({s.scale.x, s.scale.y, s.scale.z}) >= 0.0f) || !std::isfinite(s.scale.x + s.scale.y + s.scale.z) ||
-                !(turn > 1e-12f) || !std::isfinite(turn) || !std::isfinite(s.color.x + s.color.y + s.color.z))
-                continue;
-            valid.push_back(i);
-            largest.push_back(std::max({s.scale.x, s.scale.y, s.scale.z}));
-        }
-        if (valid.empty())
+        try {
+            return sampleSurface(splats, sample_count, seed, stop);
+        } catch (const Stopped&) {
+            // LFS-CENSUS-OK(empty-catch): the caller asked for this.
             return {};
-        // Large Gaussians are mostly sky and haze. A plain wall can be a few large ones too, but those are opaque
-        // thin disks, still small against the scene.
-        glm::vec3 center(0.0f);
-        for (int axis = 0; axis < 3; ++axis) {
-            std::vector<float> values(valid.size());
-            std::ranges::transform(valid, values.begin(), [&](const std::size_t i) { return splats[i].position[axis]; });
-            center[axis] = percentile(std::move(values), 0.5);
         }
-        std::vector<float> distances(valid.size());
-        std::ranges::transform(valid, distances.begin(), [&](const std::size_t i) { return glm::length(splats[i].position - center); });
-        const float disk_limit = 0.1f * percentile(std::move(distances), 0.5);
-        const float blob_limit = std::min(disk_limit, 4.0f * percentile(largest, 0.95));
-        std::vector<double> cumulative;
-        std::vector<std::size_t> kept;
-        double area = 0.0;
-        const float floor = 0.05f * percentile(largest, 0.5);
-        for (std::size_t k = 0; k < valid.size(); ++k) {
-            const auto& s = splats[valid[k]];
-            const float smallest = std::min({s.scale.x, s.scale.y, s.scale.z});
-            const float middle = s.scale.x + s.scale.y + s.scale.z - largest[k] - smallest;
-            if (largest[k] > (s.opacity > 0.8f && smallest < 0.02f * middle ? disk_limit : blob_limit))
-                continue;
-            area += static_cast<double>(s.opacity) * std::max(largest[k], floor) * std::max(middle, floor) + 1e-30;
-            cumulative.push_back(area);
-            kept.push_back(valid[k]);
-        }
-        if (kept.empty())
-            return {};
-        RegistrationCloud out;
-        out.points.reserve(sample_count);
-        out.colors.reserve(sample_count);
-        std::mt19937 random(seed);
-        std::normal_distribution<float> gaussian;
-        std::uniform_real_distribution<double> jitter(0.0, 1.0);
-        std::size_t index = 0;
-        for (std::size_t i = 0; i < sample_count; ++i) {
-            const double target = (static_cast<double>(i) + jitter(random)) / static_cast<double>(sample_count) * area;
-            while (index + 1 < cumulative.size() && cumulative[index] < target)
-                ++index;
-            if (i % 16'384 == 0 && stop.stop_requested())
-                return {};
-            const auto& s = splats[kept[index]];
-            const glm::vec3 local(gaussian(random), gaussian(random), gaussian(random));
-            out.points.push_back(s.position + glm::normalize(s.rotation) * (glm::clamp(local, -1.5f, 1.5f) * s.scale));
-            out.colors.push_back(s.color);
-        }
-        std::erase_if(kept, [&](const std::size_t i) {
-            const auto& s = splats[i];
-            const float smallest = std::min({s.scale.x, s.scale.y, s.scale.z});
-            const float middle = s.scale.x + s.scale.y + s.scale.z - std::max({s.scale.x, s.scale.y, s.scale.z}) - smallest;
-            return s.opacity < 0.5f || smallest > 0.35f * middle;
-        });
-        std::ranges::shuffle(kept, random);
-        kept.resize(std::min(kept.size(), MAX_DETAILS));
-        out.details.reserve(kept.size());
-        for (const auto i : kept)
-            out.details.push_back(splats[i]);
-        return out;
     }
 
     bool transformSplats(std::vector<RegistrationSplat>& splats, const glm::mat4& transform, const std::stop_token& stop) {
@@ -1265,17 +1359,25 @@ namespace lfs::geometry {
                     return;
                 }
                 const float length = glm::dot(splat.rotation, splat.rotation);
-                glm::mat3 axes = linear * glm::mat3_cast(splat.rotation / std::sqrt(length));
+                if (!(length > 1e-12f) || !std::isfinite(length)) {
+                    splat.opacity = 0.0f; // Skipped by the sampler.
+                    return;
+                }
+                const glm::mat3 axes = linear * glm::mat3_cast(splat.rotation / std::sqrt(length));
                 Eigen::Matrix3d shape;
                 for (int c = 0; c < 3; ++c) {
                     for (int r = 0; r < 3; ++r)
                         shape(r, c) = static_cast<double>(axes[c][r]) * splat.scale[c];
                 }
-                if (!(length > 1e-12f) || !shape.allFinite()) {
-                    splat.opacity = 0.0f; // Skipped by the sampler.
+                if (!shape.allFinite()) {
+                    splat.opacity = 0.0f;
                     return;
                 }
                 const Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> solver(shape * shape.transpose());
+                if (solver.info() != Eigen::Success) {
+                    splat.opacity = 0.0f;
+                    return;
+                }
                 Eigen::Matrix3d basis = solver.eigenvectors();
                 if (basis.determinant() < 0.0)
                     basis.col(0) = -basis.col(0);
@@ -1301,8 +1403,8 @@ namespace lfs::geometry {
             };
             if (!report(0.0f))
                 return std::unexpected(RegistrationError::Cancelled);
-            const auto moving = normalize(moving_cloud);
-            const auto reference = normalize(reference_cloud);
+            const auto moving = normalize(moving_cloud, options.stop);
+            const auto reference = normalize(reference_cloud, options.stop);
             if (!moving || !reference)
                 return std::unexpected(RegistrationError::TooFewPoints);
 
@@ -1459,8 +1561,8 @@ namespace lfs::geometry {
             if (!report(0.96f))
                 return std::unexpected(RegistrationError::Cancelled);
             // The splats themselves have the last word, as long as they only sharpen what the surfaces found.
-            const auto moving_details = normalizeDetails(moving_cloud, *moving);
-            const auto reference_details = normalizeDetails(reference_cloud, *reference);
+            const auto moving_details = normalizeDetails(moving_cloud, *moving, options.stop);
+            const auto reference_details = normalizeDetails(reference_cloud, *reference, options.stop);
             bool converged = polished.last_step <= MAX_LAST_STEP;
             if (moving_details && reference_details) {
                 const auto sharp = sharpen(best.pose, *moving_details, *reference_details, options.stop);
@@ -1469,6 +1571,7 @@ namespace lfs::geometry {
                     if (agreement.similarity >= 0.9 * best.agreement.similarity) {
                         best = {sharp.pose, agreement};
                         converged = true;
+                        result.sharpened = true;
                     }
                 }
             }

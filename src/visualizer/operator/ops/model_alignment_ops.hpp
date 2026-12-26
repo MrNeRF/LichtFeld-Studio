@@ -142,7 +142,8 @@ namespace lfs::vis::op {
         // Stopped searches that may still be winding down. The viewer thread never waits for them while a
         // session is open; the destructor joins what is left.
         std::vector<std::shared_ptr<AutoJob>> retired_jobs_;
-        void finishAutoAlign(const std::shared_ptr<AutoJob>& job, const core::Scene& scene);
+        // Takes the result of a search that has ended. False while there is none.
+        bool collectAutoAlign(const core::Scene& scene);
         // Drops a fit that was found for other model content than the scene holds now.
         bool dropStaleAutoFit(OperatorContext& ctx);
         void showAutoFit(AutoFit fit);

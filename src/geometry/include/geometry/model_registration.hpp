@@ -71,6 +71,7 @@ namespace lfs::geometry {
         double runner_up = 0.0;  // Similarity of the best clearly different pose.
         // How firmly the shared surface holds the pose, 0 when it can slide, turn or grow freely.
         double observability = 0.0;
+        bool sharpened = false; // The splats themselves refined the pose, see RegistrationCloud::details.
         // Enough shared surface that determines the pose, and clearly more than any other pose. Do not apply the rest unseen.
         bool reliable = false;
     };

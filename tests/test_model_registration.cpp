@@ -4,6 +4,7 @@
 
 #include "geometry/model_registration.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
@@ -243,14 +244,50 @@ TEST(ModelRegistration, SharpensThePoseWithTheSplatsThemselves) {
     const auto sharp = registerModels(moving, reference);
     ASSERT_TRUE(sharp);
     EXPECT_TRUE(sharp->reliable);
+    EXPECT_TRUE(sharp->sharpened);
     moving.details.clear();
     reference.details.clear();
     const auto coarse = registerModels(moving, reference);
     ASSERT_TRUE(coarse);
+    EXPECT_FALSE(coarse->sharpened);
     const double sharp_error = cornerError(sharp->transform, pose);
     const double coarse_error = cornerError(coarse->transform, pose);
     EXPECT_LT(sharp_error, 0.004) << "without details " << coarse_error;
     EXPECT_LT(sharp_error, coarse_error);
+}
+
+// Such splats agree perfectly and ask for no further step, which says nothing about the pose. They must not
+// vouch for what the surfaces found.
+TEST(ModelRegistration, IgnoresDetailsThatDoNotDetermineThePose) {
+    const auto room = makeRoom(3);
+    auto moving = capture(room, 91, 0.0f, 12.0f, glm::dmat4(1.0), SAMPLES, 1.0f);
+    auto reference = capture(room, 92, 0.0f, 12.0f, glm::dmat4(1.0), SAMPLES, 1.0f);
+    RegistrationOptions options;
+    options.global_search = false;
+    options.initial_guesses.emplace_back(1.0);
+    const auto plain = registerModels(moving, reference, options);
+    ASSERT_TRUE(plain);
+    enum class Layout { Spot,
+                        SpotInAllDirections,
+                        Plane };
+    for (const auto layout : {Layout::Spot, Layout::SpotInAllDirections, Layout::Plane}) {
+        SCOPED_TRACE(static_cast<int>(layout));
+        std::mt19937 random(93);
+        std::normal_distribution<float> gaussian;
+        std::vector<RegistrationSplat> details(4'000, {.position = {6.0f, 4.0f, 0.5f}, .scale = {0.05f, 0.05f, 0.001f}});
+        for (std::size_t i = 0; i < details.size(); ++i) {
+            if (layout == Layout::SpotInAllDirections)
+                details[i].rotation = glm::normalize(glm::quat(gaussian(random), gaussian(random), gaussian(random), gaussian(random)));
+            else if (layout == Layout::Plane)
+                details[i].position = {1.0f + 0.1f * static_cast<float>(i % 80), 1.0f + 0.1f * static_cast<float>(i / 80), 0.5f};
+        }
+        moving.details = reference.details = details;
+        const auto result = registerModels(moving, reference, options);
+        ASSERT_TRUE(result);
+        EXPECT_FALSE(result->sharpened);
+        EXPECT_EQ(result->reliable, plain->reliable);
+        EXPECT_LT(cornerError(result->transform * glm::inverse(plain->transform), glm::dmat4(1.0)), 1e-3);
+    }
 }
 
 TEST(ModelRegistration, StopsFromAnotherThread) {
@@ -291,6 +328,15 @@ TEST(ModelRegistration, TransformsSplatsByAnyInvertibleMap) {
     std::vector splats(100, splat);
     EXPECT_FALSE(transformSplats(splats, glm::scale(turn, {1.0f, 0.0f, 1.0f})));
     EXPECT_FALSE(transformSplats(splats, glm::mat4(std::numeric_limits<float>::quiet_NaN())));
+
+    // A nonuniform map has to decompose each splat. Those without a valid rotation are left to the sampler to skip.
+    splats.assign(3, splat);
+    splats[0].rotation = glm::quat(0.0f, 0.0f, 0.0f, 0.0f);
+    splats[1].rotation.x = std::numeric_limits<float>::quiet_NaN();
+    ASSERT_TRUE(transformSplats(splats, glm::scale(turn, {3.0f, 0.5f, 1.0f})));
+    EXPECT_EQ(splats[0].opacity, 0.0f);
+    EXPECT_EQ(splats[1].opacity, 0.0f);
+    EXPECT_EQ(splats[2].opacity, 1.0f);
 }
 
 TEST(ModelRegistration, SkipsBrokenSplats) {

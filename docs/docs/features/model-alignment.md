@@ -19,7 +19,7 @@ Choose **Align automatically** (the magnet) in the toolbar. No starting position
 
 When it finds a reliable match, the preview opens with the scale, the shared surface and the remaining error. Compare the models in the overlay or with the wipe, then apply the alignment or leave the preview. Nothing in the scene changes until you apply it, and you can undo it afterwards.
 
-Applying is blocked while the search runs. If a model is edited or replaced after the search started, the result is dropped and you are asked to align again. A model in training can be aligned once the training is paused.
+Applying is blocked while the search runs. If a model is edited or replaced after the search started, the result is dropped and you are asked to align again. While any model in the scene is training, automatic alignment is not available; pause or stop the training first.
 
 Check the parts closest to the cameras before you apply. A small remaining error shows there first, as double edges.
 
