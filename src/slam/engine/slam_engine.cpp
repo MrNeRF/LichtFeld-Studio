@@ -7177,9 +7177,12 @@ namespace lfs::slam::engine {
             ~ResumeGuard() { self->resumeWorkers(); }
         } resume_guard{this};
 
-        std::shared_ptr<const ImuMeasurements> imu_src;
-        uint32_t imu_clip = 0;
-        std::vector<std::shared_ptr<Keyframe>> vi_kfs_ptrs;
+        struct ViClipGroup {
+            uint32_t clip_id = 0;
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            std::vector<std::shared_ptr<Keyframe>> kfs;
+        };
+        std::vector<ViClipGroup> clip_groups;
         {
             std::lock_guard lock(map_.mutex);
             for (const uint32_t id : map_.keyframe_order) {
@@ -7187,76 +7190,98 @@ namespace lfs::slam::engine {
                 if (!kf || kf->erased || !kf->motion.source || !kf->motion.source->has_calibrated_accel ||
                     kf->motion.source->samples.size() < 100)
                     continue;
-                if (!imu_src) {
-                    imu_src = kf->motion.source;
-                    imu_clip = kf->clip_id;
+                auto it = std::find_if(clip_groups.begin(), clip_groups.end(), [&](const ViClipGroup& g) {
+                    return g.clip_id == kf->clip_id && g.imu_src == kf->motion.source;
+                });
+                if (it == clip_groups.end()) {
+                    clip_groups.push_back({kf->clip_id, kf->motion.source, {kf}});
+                } else {
+                    it->kfs.push_back(kf);
                 }
-                if (kf->clip_id == imu_clip && kf->motion.source == imu_src)
-                    vi_kfs_ptrs.push_back(kf);
             }
         }
-        if (!imu_src || vi_kfs_ptrs.size() < 18) {
-            return false;
-        }
-        std::sort(vi_kfs_ptrs.begin(), vi_kfs_ptrs.end(),
-                  [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
-        const double dur_s = vi_kfs_ptrs.back()->timestamp - vi_kfs_ptrs.front()->timestamp;
-        if (dur_s < 6.5) {
-            return false;
-        }
+        std::stable_sort(clip_groups.begin(), clip_groups.end(),
+                         [](const ViClipGroup& a, const ViClipGroup& b) { return a.kfs.size() > b.kfs.size(); });
 
-        const double t_base = std::min(vi_kfs_ptrs.front()->timestamp, imu_src->samples.front().time) - 1.0;
-        const double t_end_imu = vi_kfs_ptrs.back()->timestamp + 0.1;
-        std::vector<ViImuSample> vi_imu;
-        for (const auto& s : imu_src->samples) {
-            if (s.time > t_end_imu)
-                break;
-            ViImuSample out;
-            out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
-            out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
-            out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
-            vi_imu.push_back(out);
-        }
-        std::vector<ViKeyframePose> vi_kfs;
-        vi_kfs.reserve(vi_kfs_ptrs.size());
+        std::shared_ptr<const ImuMeasurements> imu_src;
+        uint32_t imu_clip = 0;
+        std::vector<std::shared_ptr<Keyframe>> vi_kfs_ptrs;
+        ViMetricAlignResult aligned;
+        double dur_s = 0.0;
         double raw_path = 0.0;
-        for (size_t i = 0; i < vi_kfs_ptrs.size(); ++i) {
-            const SE3 T_wc = vi_kfs_ptrs[i]->pose_cw.inverse();
-            if (i > 0)
-                raw_path += (T_wc.t - vi_kfs_ptrs[i - 1]->pose_cw.center()).norm();
-            ViKeyframePose kp;
-            kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((vi_kfs_ptrs[i]->timestamp - t_base) * 1e9)));
-            kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+        bool early_accepted = false;
+        for (auto& group : clip_groups) {
+            if (group.kfs.size() < 18)
+                continue;
+            std::sort(group.kfs.begin(), group.kfs.end(),
+                      [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
+            const double group_dur_s = group.kfs.back()->timestamp - group.kfs.front()->timestamp;
+            if (group_dur_s < 6.5)
+                continue;
+
+            const double t_base = std::min(group.kfs.front()->timestamp, group.imu_src->samples.front().time) - 1.0;
+            const double t_end_imu = group.kfs.back()->timestamp + 0.1;
+            std::vector<ViImuSample> vi_imu;
+            for (const auto& s : group.imu_src->samples) {
+                if (s.time > t_end_imu)
+                    break;
+                ViImuSample out;
+                out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
+                out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
+                out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
+                vi_imu.push_back(out);
+            }
+            std::vector<ViKeyframePose> vi_kfs;
+            vi_kfs.reserve(group.kfs.size());
+            double group_raw_path = 0.0;
+            for (size_t i = 0; i < group.kfs.size(); ++i) {
+                const SE3 T_wc = group.kfs[i]->pose_cw.inverse();
+                if (i > 0)
+                    group_raw_path += (T_wc.t - group.kfs[i - 1]->pose_cw.center()).norm();
+                ViKeyframePose kp;
+                kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((group.kfs[i]->timestamp - t_base) * 1e9)));
+                kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
+                vi_kfs.push_back(kp);
+            }
+            std::array<double, 9> R_ri_arr{};
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
-                    kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
-            vi_kfs.push_back(kp);
-        }
-        std::array<double, 9> R_ri_arr{};
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                R_ri_arr[size_t(3 * r + c)] = imu_src->rig_from_imu(r, c);
-        const std::array<double, 3> t_ri_arr{
-            imu_src->t_rig_imu.x(), imu_src->t_rig_imu.y(), imu_src->t_rig_imu.z()};
+                    R_ri_arr[size_t(3 * r + c)] = group.imu_src->rig_from_imu(r, c);
+            const std::array<double, 3> t_ri_arr{
+                group.imu_src->t_rig_imu.x(), group.imu_src->t_rig_imu.y(), group.imu_src->t_rig_imu.z()};
 
-        ViMetricAlignOptions aopts;
-        aopts.refine_timeshift = true;
-        const auto aligned = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
-        const Eigen::Vector3d ba_chk(aligned.accel_bias_mps2[0], aligned.accel_bias_mps2[1], aligned.accel_bias_mps2[2]);
-        const bool mature_recovery =
-            vi_kfs_ptrs.size() >= 70 && aligned.gyro_median_error_deg <= 0.15 && ba_chk.norm() <= 0.25;
-        const double max_pos_rms = mature_recovery ? 0.16 : 0.08;
-        const double max_vel_rms = mature_recovery ? 0.32 : 0.25;
-        if (!aligned.valid || !(aligned.metres_per_unit > 0.05 && aligned.metres_per_unit < 20.0) ||
-            aligned.gyro_median_error_deg > 0.35 || aligned.pos_residual_rms_m > max_pos_rms ||
-            aligned.vel_residual_rms_mps > max_vel_rms || aligned.metres_per_unit * raw_path < 3.0 ||
-            !ba_chk.allFinite() || ba_chk.norm() > 0.50) {
-            LOG_DEBUG("Early VI rescale skipped at {} KFs: valid={} s={:.3f} gmed={:.3f}deg pos={:.3f}m vel={:.3f}m/s path={:.1f}m |ba|={:.3f}",
-                      vi_kfs_ptrs.size(), aligned.valid ? 1 : 0, aligned.metres_per_unit,
-                      aligned.gyro_median_error_deg, aligned.pos_residual_rms_m, aligned.vel_residual_rms_mps,
-                      aligned.metres_per_unit * raw_path, ba_chk.norm());
-            return false;
+            ViMetricAlignOptions aopts;
+            aopts.refine_timeshift = true;
+            const auto cand = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
+            const Eigen::Vector3d ba_chk(cand.accel_bias_mps2[0], cand.accel_bias_mps2[1], cand.accel_bias_mps2[2]);
+            const bool mature_recovery =
+                group.kfs.size() >= 70 && cand.gyro_median_error_deg <= 0.15 && ba_chk.norm() <= 0.25;
+            const double max_pos_rms = mature_recovery ? 0.16 : 0.08;
+            const double max_vel_rms = mature_recovery ? 0.32 : 0.25;
+            if (!cand.valid || !(cand.metres_per_unit > 0.05 && cand.metres_per_unit < 20.0) ||
+                cand.gyro_median_error_deg > 0.35 || cand.pos_residual_rms_m > max_pos_rms ||
+                cand.vel_residual_rms_mps > max_vel_rms || cand.metres_per_unit * group_raw_path < 3.0 ||
+                !ba_chk.allFinite() || ba_chk.norm() > 0.50) {
+                LOG_DEBUG("Early VI rescale skipped on clip {} at {} KFs: valid={} s={:.3f} gmed={:.3f}deg pos={:.3f}m vel={:.3f}m/s path={:.1f}m |ba|={:.3f}",
+                          group.clip_id, group.kfs.size(), cand.valid ? 1 : 0, cand.metres_per_unit,
+                          cand.gyro_median_error_deg, cand.pos_residual_rms_m, cand.vel_residual_rms_mps,
+                          cand.metres_per_unit * group_raw_path, ba_chk.norm());
+                continue;
+            }
+            imu_src = std::move(group.imu_src);
+            imu_clip = group.clip_id;
+            vi_kfs_ptrs = std::move(group.kfs);
+            aligned = cand;
+            dur_s = group_dur_s;
+            raw_path = group_raw_path;
+            early_accepted = true;
+            break;
         }
+        if (!early_accepted || !imu_src)
+            return false;
 
         const double sc = aligned.metres_per_unit;
         Eigen::Matrix3d R_ri_ref = imu_src->rig_from_imu;
@@ -15492,9 +15517,12 @@ namespace lfs::slam::engine {
         // rotational rolling-shutter self-calibration & deskewing (when a calibrated metric IMU
         // is attached to keyframes).
         auto run_vi_metric_calibration = [&](bool apply_rescale, bool run_rs_calib) -> bool {
-            std::shared_ptr<const ImuMeasurements> imu_src;
-            uint32_t imu_clip = 0;
-            std::vector<std::shared_ptr<Keyframe>> vi_kf_ptrs;
+            struct ViClipGroup {
+                uint32_t clip_id = 0;
+                std::shared_ptr<const ImuMeasurements> imu_src;
+                std::vector<std::shared_ptr<Keyframe>> kfs;
+            };
+            std::vector<ViClipGroup> clip_groups;
             {
                 std::lock_guard lock(map_.mutex);
                 for (const uint32_t id : map_.keyframe_order) {
@@ -15502,52 +15530,86 @@ namespace lfs::slam::engine {
                     if (!kf || kf->erased || !kf->motion.source || !kf->motion.source->has_calibrated_accel ||
                         kf->motion.source->samples.size() < 100)
                         continue;
-                    if (!imu_src) {
-                        imu_src = kf->motion.source;
-                        imu_clip = kf->clip_id;
+                    auto it = std::find_if(clip_groups.begin(), clip_groups.end(), [&](const ViClipGroup& g) {
+                        return g.clip_id == kf->clip_id && g.imu_src == kf->motion.source;
+                    });
+                    if (it == clip_groups.end()) {
+                        clip_groups.push_back({kf->clip_id, kf->motion.source, {kf}});
+                    } else {
+                        it->kfs.push_back(kf);
                     }
-                    if (kf->clip_id == imu_clip && kf->motion.source == imu_src)
-                        vi_kf_ptrs.push_back(kf);
                 }
             }
-            if (!imu_src || vi_kf_ptrs.size() < 12)
-                return false;
-            std::sort(vi_kf_ptrs.begin(), vi_kf_ptrs.end(),
-                      [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
+            std::stable_sort(clip_groups.begin(), clip_groups.end(),
+                             [](const ViClipGroup& a, const ViClipGroup& b) { return a.kfs.size() > b.kfs.size(); });
 
-            const double t_base = std::min(vi_kf_ptrs.front()->timestamp, imu_src->samples.front().time) - 1.0;
-            std::vector<ViImuSample> vi_imu;
-            vi_imu.reserve(imu_src->samples.size());
-            for (const auto& s : imu_src->samples) {
-                ViImuSample out;
-                out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
-                out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
-                out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
-                vi_imu.push_back(out);
-            }
-            std::vector<ViKeyframePose> vi_kfs;
-            vi_kfs.reserve(vi_kf_ptrs.size());
-            for (const auto& kf : vi_kf_ptrs) {
-                const SE3 T_wc = kf->pose_cw.inverse();
-                ViKeyframePose kp;
-                kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((kf->timestamp - t_base) * 1e9)));
-                kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+            std::shared_ptr<const ImuMeasurements> imu_src;
+            uint32_t imu_clip = 0;
+            std::vector<std::shared_ptr<Keyframe>> vi_kf_ptrs;
+            ViMetricAlignResult aligned;
+            bool have_candidate = false;
+            const auto passes_observability = [](const ViMetricAlignResult& r) {
+                const Eigen::Vector3d ba(r.accel_bias_mps2[0], r.accel_bias_mps2[1], r.accel_bias_mps2[2]);
+                return r.valid && (r.metres_per_unit > 1e-3 && r.metres_per_unit < 1e3) &&
+                       r.intervals_used >= 10 &&
+                       std::isfinite(r.eiv_spread) && r.eiv_spread <= 0.35 &&
+                       std::isfinite(r.scale_std_rel) && r.scale_std_rel <= 0.25 &&
+                       ba.allFinite() && ba.norm() <= 0.65 &&
+                       r.pos_residual_rms_m <= 0.35 && r.vel_residual_rms_mps <= 0.50 &&
+                       r.gyro_median_error_deg <= 0.60;
+            };
+
+            for (auto& group : clip_groups) {
+                if (group.kfs.size() < 12)
+                    continue;
+                std::sort(group.kfs.begin(), group.kfs.end(),
+                          [](const auto& a, const auto& b) { return a->timestamp < b->timestamp; });
+                const double t_base = std::min(group.kfs.front()->timestamp, group.imu_src->samples.front().time) - 1.0;
+                std::vector<ViImuSample> vi_imu;
+                vi_imu.reserve(group.imu_src->samples.size());
+                for (const auto& s : group.imu_src->samples) {
+                    ViImuSample out;
+                    out.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((s.time - t_base) * 1e9)));
+                    out.gyro_radps = {s.angular_velocity.x(), s.angular_velocity.y(), s.angular_velocity.z()};
+                    out.accel_mps2 = {s.acceleration.x(), s.acceleration.y(), s.acceleration.z()};
+                    vi_imu.push_back(out);
+                }
+                std::vector<ViKeyframePose> vi_kfs;
+                vi_kfs.reserve(group.kfs.size());
+                for (const auto& kf : group.kfs) {
+                    const SE3 T_wc = kf->pose_cw.inverse();
+                    ViKeyframePose kp;
+                    kp.timestamp_ns = uint64_t(std::max<long long>(0LL, std::llround((kf->timestamp - t_base) * 1e9)));
+                    kp.p_w_c0 = {T_wc.t.x(), T_wc.t.y(), T_wc.t.z()};
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
+                    vi_kfs.push_back(kp);
+                }
+                std::array<double, 9> R_ri_arr{};
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 3; ++c)
-                        kp.R_w_c0[size_t(3 * r + c)] = T_wc.R(r, c);
-                vi_kfs.push_back(kp);
-            }
-            std::array<double, 9> R_ri_arr{};
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c)
-                    R_ri_arr[size_t(3 * r + c)] = imu_src->rig_from_imu(r, c);
-            const std::array<double, 3> t_ri_arr{
-                imu_src->t_rig_imu.x(), imu_src->t_rig_imu.y(), imu_src->t_rig_imu.z()};
+                        R_ri_arr[size_t(3 * r + c)] = group.imu_src->rig_from_imu(r, c);
+                const std::array<double, 3> t_ri_arr{
+                    group.imu_src->t_rig_imu.x(), group.imu_src->t_rig_imu.y(), group.imu_src->t_rig_imu.z()};
 
-            ViMetricAlignOptions aopts;
-            aopts.refine_timeshift = true;
-            const auto aligned = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
-            if (!aligned.valid || !(aligned.metres_per_unit > 1e-3 && aligned.metres_per_unit < 1e3))
+                ViMetricAlignOptions aopts;
+                aopts.refine_timeshift = true;
+                const auto cand = alignVisualInertialMetric(vi_kfs, vi_imu, R_ri_arr, t_ri_arr, aopts);
+                if (!cand.valid || !(cand.metres_per_unit > 1e-3 && cand.metres_per_unit < 1e3))
+                    continue;
+                const bool obs_ok = passes_observability(cand);
+                if (!have_candidate || obs_ok) {
+                    imu_src = group.imu_src;
+                    imu_clip = group.clip_id;
+                    vi_kf_ptrs = group.kfs;
+                    aligned = cand;
+                    have_candidate = true;
+                }
+                if (obs_ok || !apply_rescale)
+                    break;
+            }
+            if (!have_candidate || !imu_src)
                 return false;
 
             const ViMetricState prev_vi_state = vi_state;

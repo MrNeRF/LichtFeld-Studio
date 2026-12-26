@@ -18765,3 +18765,294 @@ TEST(SubmapMerge, TinyPositiveBudgetMarksSkippedRefinementAsBudgetExhausted) {
     EXPECT_FALSE(rep_disabled.ba_applied);
     EXPECT_FALSE(rep_disabled.ba_budget_exhausted);
 }
+
+TEST(Osmo360Telemetry, ParsesOq101AndOq102ImuGpsAndFeedsCaptureMotion) {
+    auto encodeVarint = [](std::string& out, uint64_t v) {
+        while (v >= 0x80u) {
+            out.push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+            v >>= 7;
+        }
+        out.push_back(static_cast<char>(v));
+    };
+    auto appendTag = [&](std::string& out, unsigned num, unsigned wire) {
+        encodeVarint(out, (uint64_t(num) << 3) | uint64_t(wire));
+    };
+    auto appendVarintField = [&](std::string& out, unsigned num, uint64_t v) {
+        appendTag(out, num, 0);
+        encodeVarint(out, v);
+    };
+    auto appendFloatField = [&](std::string& out, unsigned num, float v) {
+        appendTag(out, num, 5);
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 4; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendDoubleField = [&](std::string& out, unsigned num, double v) {
+        appendTag(out, num, 1);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 8; ++i)
+            out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
+    };
+    auto appendBytesField = [&](std::string& out, unsigned num, const std::string& bytes) {
+        appendTag(out, num, 2);
+        encodeVarint(out, bytes.size());
+        out.append(bytes);
+    };
+    auto makeQuatMsg = [&](float w, float x, float y, float z, bool omit_zeros) {
+        std::string m;
+        if (!omit_zeros || w != 0.0f)
+            appendFloatField(m, 1, w);
+        if (!omit_zeros || x != 0.0f)
+            appendFloatField(m, 2, x);
+        if (!omit_zeros || y != 0.0f)
+            appendFloatField(m, 3, y);
+        if (!omit_zeros || z != 0.0f)
+            appendFloatField(m, 4, z);
+        return m;
+    };
+    auto makeDewarpProfile = [&](bool oq102_zero_tan, float fx, float cx) {
+        std::string dp;
+        appendFloatField(dp, 1, fx);
+        appendFloatField(dp, 2, fx);
+        appendFloatField(dp, 3, cx);
+        appendFloatField(dp, 4, cx);
+        appendFloatField(dp, 5, 0.06f);
+        appendFloatField(dp, 6, -0.01f);
+        appendFloatField(dp, 7, 0.005f);
+        appendFloatField(dp, 8, -0.004f);
+        appendFloatField(dp, 15, 0.0007f);
+        appendFloatField(dp, 10, 3840.0f);
+        appendFloatField(dp, 11, 3840.0f);
+        appendFloatField(dp, 24, 8.0f);
+        appendFloatField(dp, 20, -0.0004f);
+        appendFloatField(dp, 20, 0.0003f);
+        if (oq102_zero_tan) {
+            appendFloatField(dp, 27, 0.0f);
+            appendFloatField(dp, 27, 0.0f);
+        } else {
+            appendFloatField(dp, 27, -0.0004f);
+            appendFloatField(dp, 27, 0.0003f);
+        }
+        // Identity quaternion with proto3 omitted zeros must still parse as present.
+        appendBytesField(dp, 28, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, /*omit_zeros=*/true));
+        return dp;
+    };
+    auto makeGpsMsg = [&](double lat_deg, double lon_deg, double alt_m) {
+        std::string ll;
+        appendDoubleField(ll, 2, lat_deg);
+        appendDoubleField(ll, 3, lon_deg);
+        std::string g;
+        appendBytesField(g, 1, ll);
+        appendVarintField(g, 2, static_cast<uint64_t>(std::llround(alt_m * 1000.0)));
+        return g;
+    };
+
+    // 1. Synthetic Osmo 360 v1 (dvtm_oq101.proto): 1000 Hz frame.3.2.1 attitude + 50 Hz cam.10 accel + GPS.
+    constexpr double kOmegaZ = 0.6; // rad/s around IMU +Z
+    constexpr double kLat0 = 35.0116;
+    constexpr double kLon0 = 135.7681;
+    std::vector<std::string> oq101_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq101_pkts;
+    for (int f = 0; f < 10; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_oq101.proto");
+            appendBytesField(head, 10, "Osmo 360");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 10, imu_hz);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(false, 1042.0f, 1918.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(false, 1048.0f, 1918.0f));
+            std::string st;
+            appendBytesField(st, 6, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f); // Upright in DJI NED IMU frame -> -1g on Z
+        std::string cam;
+        appendBytesField(cam, 9, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        appendBytesField(cam, 10, acc_msg);
+
+        std::string att_main;
+        appendVarintField(att_main, 1, 1'000'000ULL + uint64_t(f) * 20'000ULL);
+        for (int k = 0; k < 20; ++k) {
+            const double t = double(f) * 0.02 + double(k) * 0.001;
+            const double half = 0.5 * kOmegaZ * t;
+            appendBytesField(att_main, 3, makeQuatMsg(float(std::cos(half)), 0.0f, 0.0f, float(std::sin(half)), false));
+        }
+        std::string att_grp;
+        appendBytesField(att_grp, 1, att_main);
+        std::string sensor;
+        appendBytesField(sensor, 2, att_grp);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0001 * double(f), kLon0, 50.0 + double(f)));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq101_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq101_raw.size(); ++i)
+        oq101_pkts.push_back({double(i) * 0.02, oq101_raw[i]});
+
+    const auto parsed_v1 = osmo::parse(oq101_raw.front(), 3);
+    EXPECT_EQ(parsed_v1.schema, "dvtm_oq101.proto");
+    EXPECT_EQ(parsed_v1.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v1.dewarp_profiles[0].cam_extri_q.present);
+
+    const auto tel_v1 = osmo::parse_telemetry_packets(oq101_pkts, 3);
+    ASSERT_TRUE(tel_v1.has_value());
+    EXPECT_TRUE(tel_v1->has_attitude_imu);
+    EXPECT_FALSE(tel_v1->has_raw_imu);
+    ASSERT_GE(tel_v1->imu.size(), 180u);
+    EXPECT_NEAR(tel_v1->imu[50].gyro_radps[2], kOmegaZ, 0.01);
+    EXPECT_NEAR(tel_v1->imu[50].accel_mps2[2], -9.80665, 1e-3);
+    ASSERT_EQ(tel_v1->gps.size(), 10u);
+
+    // 2. Synthetic Osmo 360 II (dvtm_OQ102.proto): dewarp in stream.5, p!=0 & tangent_coeff==0, raw 1000 Hz frame.3.5 IMU.
+    std::vector<std::string> oq102_raw;
+    std::vector<osmo::OsmoTelemetryPacket> oq102_pkts;
+    for (int f = 0; f < 6; ++f) {
+        std::string pkt;
+        if (f == 0) {
+            std::string head;
+            appendBytesField(head, 1, "dvtm_OQ102.proto");
+            appendBytesField(head, 10, "Osmo 360 II");
+            std::string clip;
+            appendBytesField(clip, 1, head);
+            std::string imu_hz;
+            appendVarintField(imu_hz, 1, 1000);
+            appendBytesField(clip, 8, imu_hz);
+            std::string fps_m;
+            appendFloatField(fps_m, 1, 29.97f);
+            appendBytesField(clip, 9, fps_m);
+            std::string dim_m;
+            appendVarintField(dim_m, 1, 3840);
+            appendVarintField(dim_m, 2, 3840);
+            appendBytesField(clip, 12, dim_m);
+            appendBytesField(pkt, 1, clip);
+            std::string pano;
+            appendBytesField(pano, 1, makeDewarpProfile(true, 1055.8f, 1917.0f));
+            appendBytesField(pano, 2, makeDewarpProfile(true, 1056.1f, 1921.4f));
+            std::string st;
+            appendBytesField(st, 5, pano);
+            appendBytesField(pkt, 2, st);
+        }
+        std::string fh;
+        appendVarintField(fh, 1, uint64_t(f + 1));
+        appendVarintField(fh, 2, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        std::string cam;
+        appendBytesField(cam, 22, makeQuatMsg(1.0f, 0.0f, 0.0f, 0.0f, true));
+        std::string acc_msg;
+        appendFloatField(acc_msg, 2, 0.0f);
+        appendFloatField(acc_msg, 3, 0.0f);
+        appendFloatField(acc_msg, 4, -1.0f);
+        appendBytesField(cam, 23, acc_msg);
+
+        std::string raw_imu;
+        appendVarintField(raw_imu, 1, 2'000'000ULL + uint64_t(f) * 33'000ULL);
+        for (int k = 0; k < 33; ++k) {
+            std::string s;
+            appendFloatField(s, 1, 0.10f);
+            appendFloatField(s, 2, -0.20f);
+            appendFloatField(s, 3, 0.30f);
+            appendFloatField(s, 4, 0.0f);
+            appendFloatField(s, 5, 0.0f);
+            appendFloatField(s, 6, -1.0f);
+            appendBytesField(raw_imu, 2, s);
+        }
+        std::string sensor;
+        appendBytesField(sensor, 5, raw_imu);
+        appendBytesField(sensor, 4, makeGpsMsg(kLat0 + 0.0002 * double(f), kLon0 + 0.0001 * double(f), 55.0));
+        std::string frame;
+        appendBytesField(frame, 1, fh);
+        appendBytesField(frame, 2, cam);
+        appendBytesField(frame, 3, sensor);
+        appendBytesField(pkt, 3, frame);
+        oq102_raw.push_back(std::move(pkt));
+    }
+    for (size_t i = 0; i < oq102_raw.size(); ++i)
+        oq102_pkts.push_back({double(i) * 0.033, oq102_raw[i]});
+
+    const auto parsed_v2 = osmo::parse(oq102_raw.front(), 3);
+    EXPECT_EQ(parsed_v2.schema, "dvtm_OQ102.proto");
+    EXPECT_EQ(parsed_v2.product, "Osmo 360 II");
+    EXPECT_EQ(parsed_v2.imu_sampling_rate_hz, 1000u);
+    EXPECT_EQ(parsed_v2.sensor_width, 3840u);
+    ASSERT_EQ(parsed_v2.dewarp_profiles.size(), 2u);
+    EXPECT_TRUE(parsed_v2.dewarp_profiles[0].cam_extri_q.present);
+
+    RecordingMetadata meta_v2;
+    meta_v2.dji_osmo.push_back(parsed_v2);
+    const auto profiles_v2 = recordingLensProfiles(meta_v2);
+    ASSERT_EQ(profiles_v2.size(), 2u);
+    EXPECT_TRUE(profiles_v2[0].supported);
+    EXPECT_TRUE(profiles_v2[1].supported);
+    EXPECT_NEAR(profiles_v2[0].calibration.theta_tangential[0], -0.0004, 1e-6);
+
+    const auto tel_v2 = osmo::parse_telemetry_packets(oq102_pkts, 3);
+    ASSERT_TRUE(tel_v2.has_value());
+    EXPECT_TRUE(tel_v2->has_raw_imu);
+    ASSERT_GE(tel_v2->imu.size(), 190u);
+    EXPECT_NEAR(tel_v2->imu[50].gyro_radps[0], 0.10, 1e-4);
+    EXPECT_NEAR(tel_v2->imu[50].accel_mps2[2], -9.80665, 1e-3);
+
+    // 3. CaptureMotion builds calibrated IMU (with exact master vs slave R_cam0_imu) and shared-origin GPS.
+    RecordingMetadata meta_v1;
+    meta_v1.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v1);
+    meta_v2.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(*tel_v2);
+
+    rig::RigFrontendOptions slave_rig;
+    slave_rig.cameras[0].provenance = "clip.osv#CAM3.native_refine_slave";
+    CaptureMotion cm_slave(/*enabled=*/true, &meta_v1, &slave_rig);
+    const auto fm_slave = cm_slave.frame(0.10);
+    ASSERT_NE(fm_slave.source, nullptr);
+    EXPECT_TRUE(fm_slave.source->has_calibrated_accel);
+    EXPECT_TRUE(cm_slave.hasGpsTrack());
+    ASSERT_TRUE(fm_slave.position_enu.has_value());
+    EXPECT_GT(fm_slave.position_enu->y(), 40.0); // Moved north
+    // Slave lens: +X_cam = -Y_imu, +Y_cam = +Z_imu, +Z_cam = -X_imu.
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(0, 1), -1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_slave.source->rig_from_imu(2, 0), -1.0, 1e-9);
+    const auto up_slave = cm_slave.imageUp(0.15);
+    ASSERT_TRUE(up_slave.has_value());
+    EXPECT_NEAR(up_slave->y(), -1.0, 0.05); // Upright specific force maps to -Y_cam (image up)
+
+    // Multi-clip reset onto Osmo 360 II with slave cam0 (stream 0) preserves clip-0 GPS origin
+    // and applies Osmo 360 II's 180-deg-yawed IMU mounting (+X_cam = +Y_imu, +Y_cam = +Z_imu, +Z_cam = +X_imu).
+    rig::RigFrontendOptions oq102_slave_rig;
+    oq102_slave_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_slave";
+    cm_slave.resetForClip(10.0, &meta_v2, &oq102_slave_rig);
+    const auto fm_oq102 = cm_slave.frame(10.10);
+    ASSERT_NE(fm_oq102.source, nullptr);
+    EXPECT_TRUE(fm_oq102.source->has_calibrated_accel);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102.source->rig_from_imu(2, 0), 1.0, 1e-9);
+    ASSERT_TRUE(fm_oq102.position_enu.has_value());
+    EXPECT_GT(fm_oq102.position_enu->x(), 10.0); // Moved east relative to shared Clip 0 origin
+
+    // Master-labeled cam0 on Osmo 360 II must KEEP stream 0's physical (+Y_imu, +Z_imu, +X_imu) mounting
+    // regardless of rig self-calibration's master/slave profile assignment.
+    rig::RigFrontendOptions oq102_master_rig;
+    oq102_master_rig.cameras[0].provenance = "clip2.mp4#CAM3.native_refine_master";
+    cm_slave.resetForClip(20.0, &meta_v2, &oq102_master_rig);
+    const auto fm_oq102_m = cm_slave.frame(20.10);
+    ASSERT_NE(fm_oq102_m.source, nullptr);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(0, 1), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(1, 2), 1.0, 1e-9);
+    EXPECT_NEAR(fm_oq102_m.source->rig_from_imu(2, 0), 1.0, 1e-9);
+}

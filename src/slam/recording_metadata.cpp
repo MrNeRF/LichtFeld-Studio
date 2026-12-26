@@ -252,6 +252,12 @@ namespace lfs::slam {
                 if (om.has_camera_attitude)
                     has_attitude = true;
             }
+            if (result.dji_osmo_telemetry) {
+                if (result.dji_osmo_telemetry->usableImu())
+                    has_attitude = true;
+                if (result.dji_osmo_telemetry->usableGps())
+                    has_gps = true;
+            }
 
             std::string calib_kind = "unknown";
             const size_t track_count =
@@ -682,7 +688,7 @@ namespace lfs::slam {
                     if (!report["product"].get<std::string>().empty() && report["product"] != product)
                         throw std::runtime_error("DJI metadata streams disagree about camera product");
                     report["product"] = product;
-                    if (schema == "dvtm_oq101.proto") {
+                    if (osmo::is_supported_schema(schema)) {
                         result.dji_osmo.push_back(osmo::parse(bytes, stream));
                         report["metadata_streams"].push_back(json::parse(osmo::calibration_json(result.dji_osmo.back())));
                         report["calibration_profiles"] = report["calibration_profiles"].get<size_t>() + result.dji_osmo.back().dewarp_profiles.size();
@@ -780,7 +786,34 @@ namespace lfs::slam {
         }
         if (inspected != dji_tracks)
             throw std::runtime_error("DJI calibration headers were unavailable within the bounded metadata prefix");
-        if (!result.gpmf || result.gpmf->gps.size() < 2) {
+        if (!result.dji_osmo.empty()) {
+            int best_osmo_stream = -1;
+            int best_score = -1;
+            for (const auto& om : result.dji_osmo) {
+                const int score = (om.has_camera_acc ? 4 : 0) +
+                                  (om.has_camera_attitude ? 2 : 0) +
+                                  (!om.dewarp_profiles.empty() ? 1 : 0);
+                if (score > best_score && om.metadata_stream_index >= 0) {
+                    best_score = score;
+                    best_osmo_stream = om.metadata_stream_index;
+                }
+            }
+            if (auto tel = osmo::read_telemetry(video, best_osmo_stream, stop)) {
+                report["telemetry_format"] = tel->has_raw_imu ? "dji_osmo_imu" : "dji_osmo_attitude_imu";
+                report["has_gyroscope"] = tel->usableImu();
+                report["has_accelerometer"] = tel->usableImu();
+                report["has_gravity"] = tel->usableImu();
+                if (tel->usableGps())
+                    report["has_gps"] = true;
+                report["osmo_imu_samples"] = tel->imu.size();
+                report["osmo_gps_samples"] = tel->gps.size();
+                result.dji_osmo_telemetry = std::make_shared<const osmo::OsmoTelemetry>(std::move(*tel));
+            }
+        }
+        const bool have_embedded_gps =
+            (result.gpmf && result.gpmf->gps.size() >= 2) ||
+            (result.dji_osmo_telemetry && result.dji_osmo_telemetry->usableGps());
+        if (!have_embedded_gps) {
             if (auto srt = readSrtMetadata(video, stop)) {
                 report["has_gps"] = true;
                 report["srt_format"] = srt->format;

@@ -688,6 +688,38 @@ namespace lfs::slam {
                 }
             }
 
+            const auto collect_active_tracked_landmarks = [&]() -> std::vector<ActiveLandmarkSample> {
+                std::vector<ActiveLandmarkSample> result;
+                if (!curr.pose_valid || curr.landmark_ids.empty())
+                    return result;
+                std::lock_guard lock(map.mutex);
+                constexpr size_t kMaxActiveTracked = 128;
+                const size_t n_obs = curr.landmark_ids.size();
+                const size_t obs_stride = std::max<size_t>(1, n_obs / (kMaxActiveTracked * 2));
+                result.reserve(std::min(n_obs, kMaxActiveTracked));
+                for (size_t i = 0; i < n_obs && result.size() < kMaxActiveTracked; i += obs_stride) {
+                    const uint32_t lm_id = curr.landmark_ids[i];
+                    if (lm_id == 0)
+                        continue;
+                    const auto lm = map.getLandmark(lm_id);
+                    if (!lm || lm->erased || !lm->position.allFinite())
+                        continue;
+                    const uint8_t lens_idx =
+                        i < curr.observations.size() ? static_cast<uint8_t>(curr.observations[i].sensor % 2u) : 0u;
+                    result.push_back({
+                        .id = lm_id,
+                        .position = {static_cast<float>(lm->position.x()),
+                                     static_cast<float>(lm->position.y()),
+                                     static_cast<float>(lm->position.z())},
+                        .lens_index = lens_idx,
+                        .track_length = static_cast<uint16_t>(
+                            std::min<size_t>(lm->observations.size(), size_t(UINT16_MAX))),
+                        .parallax_deg = lm->max_parallax_deg,
+                    });
+                }
+                return result;
+            };
+
             if (!due) {
                 if (curr.pose_valid) {
                     auto live_cam = makeCameraSample(curr.pose_cw, state.timestamp, UINT32_MAX);
@@ -695,6 +727,9 @@ namespace lfs::slam {
                         state.cameras.back() = live_cam;
                     else
                         state.cameras.push_back(live_cam);
+                    state.active_tracked_landmarks = collect_active_tracked_landmarks();
+                } else {
+                    state.active_tracked_landmarks.clear();
                 }
                 return;
             }
