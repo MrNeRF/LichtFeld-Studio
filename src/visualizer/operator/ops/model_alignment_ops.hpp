@@ -5,9 +5,12 @@
 #include "point_pick_operator.hpp"
 #include "rendering/rendering_types.hpp"
 #include <array>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <thread>
 
 namespace lfs::vis::op {
     enum class ModelAlignmentDisplayMode { Separate,
@@ -24,6 +27,7 @@ namespace lfs::vis::op {
         bool can_delete_pair = false;
         bool has_pairs = false;
         bool can_undo = false;
+        bool auto_running = false;
     };
 
     class LFS_VIS_API ModelAlignmentOperator : public PointPickOperator {
@@ -91,6 +95,11 @@ namespace lfs::vis::op {
             std::string summary;
         };
         const PreviewFeedback& feedback() const { return feedback_; }
+        // Finds the alignment from the shapes of both models on a worker thread and opens the preview.
+        // With three or more complete pairs it refines their fit instead of searching.
+        void startAutoAlign(const SceneManager& manager);
+        [[nodiscard]] std::optional<float> autoAlignProgress() const;
+        [[nodiscard]] bool hasAutoFit() const { return auto_fit_.has_value(); }
         static bool canBegin(const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         bool begin(Viewport&, const core::Scene&, const core::SceneNode&, const core::SceneNode&);
         void end();
@@ -118,6 +127,18 @@ namespace lfs::vis::op {
             std::vector<Pair> pairs;
             std::optional<size_t> target_slot;
         } pair_edit_;
+        struct AutoFit {
+            glm::mat4 transform;
+            std::string summary;
+        };
+        struct AutoJob;
+        std::optional<AutoFit> auto_fit_;
+        std::shared_ptr<AutoJob> auto_job_;
+        std::jthread auto_thread_;
+        void finishAutoAlign(const std::shared_ptr<AutoJob>& job);
+        void showAutoFit(AutoFit fit);
+        void stopAutoAlign();
+        void dropAutoAlign();
         struct PointEdit {
             std::vector<glm::vec3> points;
             std::optional<int> selected;
@@ -131,7 +152,10 @@ namespace lfs::vis::op {
         void pointSelected(size_t index) override;
         void pointsWillChange() override;
         void undoPointEdit();
-        void pointsCleared() override { pair_edit_ = {}; }
+        void pointsCleared() override {
+            pair_edit_ = {};
+            dropAutoAlign();
+        }
         void appendPickedPoint(const PointSample&) override;
         void erasePickedPoint(size_t, bool) override;
         bool acceptsPointSample(const PointSample&, std::optional<int>) const override;
@@ -142,6 +166,8 @@ namespace lfs::vis::op {
         void handleToolUiAction(OperatorContext&, PointPickState::UiAction) override;
         OperatorResult handleToolAction(OperatorContext&, input::Action) override;
         std::optional<glm::mat4> computePairPreviewTransform() const;
+        // The automatic fit until a point changes, the fit of the pairs otherwise.
+        std::optional<glm::mat4> currentFit() const;
         bool updatePreview(OperatorContext&);
         void restorePreview(OperatorContext&);
         bool applyAlignment(OperatorContext&);

@@ -967,6 +967,8 @@ namespace lfs::vis::op {
             operation.syncPickedPointsToServices();
         }
 
+        void showAutoFit(const glm::mat4& transform) { operation_.showAutoFit({transform, "auto"}); }
+
         std::array<core::Uuid, 2> pairTargets() const { return operation_.session()->nodes; }
 
         glm::mat4 transform() const { return manager_->getScene().getNode("target")->transform(); }
@@ -1289,6 +1291,48 @@ namespace lfs::vis::op {
         EXPECT_EQ(bound(input::Action::APPLY_ALIGNMENT), OperatorResult::RUNNING_MODAL);
         ASSERT_NE(operation_.pointState().getStatusMessage(), nullptr);
         EXPECT_EQ(*operation_.pointState().getStatusMessage(), LOC("align.pair_degenerate"));
+        EXPECT_FALSE(previewEnabled());
+        EXPECT_EQ(undoHistory().undoCount(), 0u);
+    }
+
+    TEST_F(ModelAlignmentTest, AutomaticFitPreviewsAppliesAndUndoesWithoutPairs) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        const auto original = manager_->getNodeTransform("mobile");
+        EXPECT_FALSE(operation_.state().can_apply);
+        showAutoFit(glm::scale(glm::mat4(1.0f), glm::vec3(3.0f)));
+        EXPECT_TRUE(previewEnabled());
+        EXPECT_TRUE(operation_.state().can_apply);
+        EXPECT_EQ(operation_.feedback().summary, "auto");
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), original);
+        // Leaving the preview keeps the fit, so it can be opened again without another search.
+        action(PointPickState::UiAction::TogglePreview);
+        EXPECT_FALSE(previewEnabled());
+        action(PointPickState::UiAction::TogglePreview);
+        EXPECT_TRUE(previewEnabled());
+        EXPECT_EQ(operation_.feedback().summary, "auto");
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::FINISHED);
+        EXPECT_NEAR(glm::length(glm::vec3(manager_->getNodeTransform("mobile")[0])), 3.0f, 1e-5f);
+        ASSERT_TRUE(undoHistory().undo().success);
+        EXPECT_EQ(manager_->getNodeTransform("mobile"), original);
+    }
+
+    TEST_F(ModelAlignmentTest, AutomaticFitEndsWithAPointEditOrAMovedModel) {
+        pair_rendering_ = std::make_unique<RenderingManager>();
+        startPairAlignment(*pair_rendering_, false);
+        ASSERT_FALSE(HasFatalFailure());
+        const auto fit = glm::scale(glm::mat4(1.0f), glm::vec3(3.0f));
+        showAutoFit(fit);
+        action(PointPickState::UiAction::TogglePreview);
+        ASSERT_TRUE(sample({1, 0, 0}, SplitViewPanelId::Left));
+        EXPECT_FALSE(operation_.hasAutoFit());
+        EXPECT_FALSE(operation_.state().can_apply);
+
+        showAutoFit(fit);
+        ASSERT_TRUE(manager_->setNodeTransform("reference", glm::translate(glm::mat4(1.0f), glm::vec3(2.0f, 0.0f, 0.0f))));
+        EXPECT_EQ(action(PointPickState::UiAction::Apply), OperatorResult::RUNNING_MODAL);
+        EXPECT_FALSE(operation_.hasAutoFit());
         EXPECT_FALSE(previewEnabled());
         EXPECT_EQ(undoHistory().undoCount(), 0u);
     }

@@ -3,22 +3,29 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "model_alignment_ops.hpp"
+#include "core/logger.hpp"
 #include "core/services.hpp"
+#include "core/splat_data_transform.hpp"
+#include "geometry/model_registration.hpp"
 #include "gui/gui_manager.hpp"
 #include "operation/undo_entry.hpp"
 #include "operation/undo_history.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/viewport_request_builder.hpp"
 #include "scene/scene_manager.hpp"
+#include "training/trainer.hpp"
+#include "training/training_manager.hpp"
 #include "visualizer/app_store.hpp"
 #include "visualizer/scene_coordinate_utils.hpp"
 #include "visualizer_impl.hpp"
 #include <algorithm>
 #include <cmath>
+#include <expected>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
+#include <shared_mutex>
 #include <utility>
 
 namespace lfs::vis::op {
@@ -71,7 +78,184 @@ namespace lfs::vis::op {
                 return {};
             return {scene.getNode(reference), scene.getNode(moving)};
         }
+
+        // Copies an even share of the splats to the CPU, posed in the world.
+        std::vector<geometry::RegistrationSplat> snapshotSplats(const core::SplatData& model, const glm::mat4& world) {
+            constexpr size_t MAX_SPLATS = 1'500'000;
+            const bool has_tree = model.lod_tree && model.lod_tree->has_tree();
+            const auto leaves = has_tree ? core::make_lod_leaf_view(model) : nullptr;
+            const auto& source = leaves ? *leaves : model;
+            const size_t total = source.size();
+            const size_t stride = (total + MAX_SPLATS - 1) / MAX_SPLATS;
+            const size_t count = total == 0 ? 0 : (total + stride - 1) / stride;
+            if (count == 0)
+                return {};
+            std::vector<int> rows(count);
+            for (size_t i = 0; i < count; ++i)
+                rows[i] = static_cast<int>(i * stride);
+            const auto fetch = [&](const core::Tensor& tensor) {
+                const auto index = core::Tensor::from_vector(rows, {count}, tensor.device());
+                return tensor.index_select(0, index).cpu().contiguous();
+            };
+            const auto fetch_floats = [&](const core::Tensor& tensor) {
+                const auto selected = fetch(tensor);
+                return selected.dtype() == core::DataType::Float32 ? selected : selected.to(core::DataType::Float32).contiguous();
+            };
+            const auto means = fetch_floats(source.means_raw());
+            const auto rotations = fetch_floats(source.rotation_raw());
+            const auto scales = fetch_floats(source.scaling_raw());
+            const auto opacities = fetch_floats(source.opacity_raw());
+            const auto colors = fetch_floats(source.sh0_raw());
+            const auto deleted = source.has_deleted_mask() && source.deleted_mask_matches_size()
+                                     ? fetch(source.deleted()).to(core::DataType::Float32).contiguous()
+                                     : core::Tensor{};
+            const auto* const p = means.ptr<float>();
+            const auto* const r = rotations.ptr<float>();
+            const auto* const s = scales.ptr<float>();
+            const auto* const o = opacities.ptr<float>();
+            const auto* const c = colors.ptr<float>();
+            const auto* const d = deleted.is_valid() ? deleted.ptr<float>() : nullptr;
+            const glm::mat3 linear(world);
+            const float scale = std::cbrt(std::abs(glm::determinant(linear)));
+            const glm::quat rotation = glm::normalize(glm::quat_cast(linear / scale));
+            constexpr float SH_C0 = 0.28209479177387814f;
+
+            std::vector<geometry::RegistrationSplat> out;
+            out.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                if (d && d[i] != 0.0f)
+                    continue;
+                out.push_back({
+                    .position = glm::vec3(world * glm::vec4(p[3 * i], p[3 * i + 1], p[3 * i + 2], 1.0f)),
+                    .rotation = rotation * glm::normalize(glm::quat(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3])),
+                    .scale = scale * glm::exp(glm::vec3(s[3 * i], s[3 * i + 1], s[3 * i + 2])),
+                    .color = glm::clamp(SH_C0 * glm::vec3(c[3 * i], c[3 * i + 1], c[3 * i + 2]) + 0.5f, 0.0f, 1.0f),
+                    .opacity = 1.0f / (1.0f + std::exp(-o[i])),
+                });
+            }
+            return out;
+        }
     } // namespace
+    struct ModelAlignmentOperator::AutoJob {
+        std::atomic<float> progress{0.0f};
+        // Written by the worker before it posts the completion.
+        std::expected<geometry::RegistrationResult, geometry::RegistrationError> result =
+            std::unexpected(geometry::RegistrationError::Cancelled);
+    };
+
+    void ModelAlignmentOperator::startAutoAlign(const SceneManager& manager) {
+        auto* gui = services().guiOrNull();
+        auto* viewer = gui ? gui->getViewer() : nullptr;
+        if (!session_ || !viewer || auto_job_ || pointEditingBlocked())
+            return;
+        const auto& scene = manager.getScene();
+        std::array<std::vector<geometry::RegistrationSplat>, 2> splats;
+        {
+            std::optional<std::shared_lock<std::shared_mutex>> render_lock;
+            if (const auto* trainers = manager.getTrainerManager()) {
+                if (const auto* trainer = trainers->getTrainer())
+                    render_lock.emplace(trainer->getRenderMutex());
+            }
+            for (size_t i = 0; i < splats.size(); ++i) {
+                const auto* node = scene.getNodeByUuid(session_->nodes[i]);
+                if (!node || !node->model)
+                    return;
+                splats[i] = snapshotSplats(*node->model, session_->world[i]);
+            }
+        }
+        geometry::RegistrationOptions options;
+        if (const auto pair_fit = computePairPreviewTransform()) {
+            // The user has settled which places match. Searching again could only disagree.
+            options.initial_guesses.emplace_back(*pair_fit);
+            options.global_search = false;
+        } else {
+            options.initial_guesses.emplace_back(1.0); // Models that already sit nearly right.
+        }
+        auto_fit_.reset();
+        const auto job = std::make_shared<AutoJob>();
+        auto_job_ = job;
+        auto_thread_ = std::jthread([job, viewer, splats = std::move(splats), options = std::move(options)](const std::stop_token stop) mutable {
+            options.stop = stop;
+            options.progress = [&job, viewer](const float progress) {
+                job->progress.store(progress, std::memory_order_relaxed);
+                (void)viewer->postWork({.run = [] {
+                                            if (active_)
+                                                active_->markOverlayDirty();
+                                        },
+                                        .cancel = {}});
+            };
+            try {
+                auto reference = geometry::sampleRegistrationCloud(splats[0]);
+                auto moving = geometry::sampleRegistrationCloud(splats[1]);
+                splats = {};
+                job->result = geometry::registerModels(moving, reference, options);
+            } catch (const std::exception& e) {
+                LOG_ERROR("Automatic model alignment failed: {}", e.what());
+                job->result = std::unexpected(geometry::RegistrationError::NoMatch);
+            }
+            if (!stop.stop_requested()) {
+                (void)viewer->postWork({.run = [job] {
+                                            if (active_)
+                                                active_->finishAutoAlign(job);
+                                        },
+                                        .cancel = {}});
+            }
+        });
+        publish_align_state_generation();
+        markOverlayDirty();
+    }
+
+    void ModelAlignmentOperator::finishAutoAlign(const std::shared_ptr<AutoJob>& job) {
+        // A completion that was already posted when its job was dropped must not count.
+        if (!session_ || job != auto_job_)
+            return;
+        stopAutoAlign();
+        if (!job->result || !job->result->reliable) {
+            if (job->result)
+                LOG_INFO("Automatic alignment rejected: similarity {:.3f}, overlap {:.2f}, next best {:.3f}",
+                         job->result->similarity, job->result->overlap, job->result->runner_up);
+            setStatus("align.auto_failed", 8.0);
+            return;
+        }
+        const auto& fit = *job->result;
+        LOG_INFO("Automatic alignment: scale {:.5g}, overlap {:.2f}, RMS {:.4g}, similarity {:.3f}, next best {:.3f}",
+                 fit.scale, fit.overlap, fit.rms, fit.similarity, fit.runner_up);
+        showAutoFit({
+            .transform = glm::mat4(fit.transform),
+            .summary = LOCF("align.auto_fit", fit.scale, static_cast<int>(std::lround(100.0 * fit.overlap)), fit.rms),
+        });
+    }
+
+    void ModelAlignmentOperator::showAutoFit(AutoFit fit) {
+        auto_fit_ = std::move(fit);
+        pending_pick_.reset();
+        press_active_ = false;
+        setPreview(auto_fit_->transform);
+        feedback_ = {.focus = std::nullopt, .summary = auto_fit_->summary};
+    }
+
+    void ModelAlignmentOperator::stopAutoAlign() {
+        if (!auto_job_)
+            return;
+        auto_job_.reset();
+        auto_thread_ = {}; // Requests a stop and joins. The worker checks between short steps.
+        publish_align_state_generation();
+        markOverlayDirty();
+    }
+
+    void ModelAlignmentOperator::dropAutoAlign() {
+        stopAutoAlign();
+        auto_fit_.reset();
+    }
+
+    std::optional<float> ModelAlignmentOperator::autoAlignProgress() const {
+        return auto_job_ ? std::optional(auto_job_->progress.load(std::memory_order_relaxed)) : std::nullopt;
+    }
+
+    std::optional<glm::mat4> ModelAlignmentOperator::currentFit() const {
+        return auto_fit_ ? std::optional(auto_fit_->transform) : computePairPreviewTransform();
+    }
+
     bool ModelAlignmentOperator::poll(const OperatorContext& ctx, const OperatorProperties* props) const {
         const auto& scene = ctx.scene().getScene();
         const auto [reference, mobile] = session_
@@ -178,6 +362,7 @@ namespace lfs::vis::op {
     }
 
     void ModelAlignmentOperator::pointsWillChange() {
+        dropAutoAlign();
         edits_.push_back({picked_points_, selected_point_, pick_panel_, pair_edit_});
     }
     void ModelAlignmentOperator::undoPointEdit() {
@@ -328,21 +513,31 @@ namespace lfs::vis::op {
         feedback_ = {};
     }
     bool ModelAlignmentOperator::updatePreview(OperatorContext&) {
-        const auto transform = computePairPreviewTransform();
+        const auto transform = currentFit();
         if (!transform || !session_) {
             reportPairFitFailure();
             return false;
         }
         setPreview(transform);
-        publishPairPreviewFeedback(*transform);
+        if (auto_fit_)
+            feedback_ = {.focus = std::nullopt, .summary = auto_fit_->summary};
+        else
+            publishPairPreviewFeedback(*transform);
         return true;
     }
     void ModelAlignmentOperator::handleToolUiAction(OperatorContext& ctx, const PointPickState::UiAction action) {
         if (action == PointPickState::UiAction::TogglePreview) {
-            if (pointEditingBlocked())
+            if (pointEditingBlocked()) {
                 restorePreview(ctx);
-            else
+            } else {
+                stopAutoAlign();
                 (void)updatePreview(ctx);
+            }
+        } else if (action == PointPickState::UiAction::AutoAlign) {
+            if (auto_job_)
+                stopAutoAlign();
+            else
+                startAutoAlign(ctx.scene());
         } else if (action == PointPickState::UiAction::RefreshPreview && pointEditingBlocked()) {
             (void)updatePreview(ctx);
         }
@@ -393,7 +588,7 @@ namespace lfs::vis::op {
             return false;
         auto& scene = ctx.scene().getScene();
         const auto* mobile = scene.getNodeByUuid(session_->nodes[1]);
-        const auto fit = computePairPreviewTransform();
+        const auto fit = currentFit();
         if (!fit) {
             reportPairFitFailure();
             return false;
@@ -473,6 +668,7 @@ namespace lfs::vis::op {
     void ModelAlignmentOperator::end() {
         if (!session_)
             return;
+        dropAutoAlign();
         const auto saved = session_;
         session_.reset();
         active_ = nullptr;
@@ -585,7 +781,8 @@ namespace lfs::vis::op {
         result.active = true;
         result.has_pairs = !pairs().empty();
         result.preview = session_->preview.has_value();
-        result.can_apply = completePairCount() >= 3;
+        result.can_apply = auto_fit_ || completePairCount() >= 3;
+        result.auto_running = auto_job_ != nullptr;
         result.linked = session_->linked && session_->display_mode != ModelAlignmentDisplayMode::Wipe;
         result.display_mode = session_->display_mode;
         const auto* manager = services().sceneOrNull();
@@ -602,6 +799,7 @@ namespace lfs::vis::op {
 
         if (!canSwapRoles(scene))
             return;
+        dropAutoAlign();
         std::swap(session_->nodes[0], session_->nodes[1]);
         std::swap(session_->world[0], session_->world[1]);
         auto& right = renderer->projectSecondaryViewport();

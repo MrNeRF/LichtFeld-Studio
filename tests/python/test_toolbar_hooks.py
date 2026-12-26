@@ -2826,10 +2826,10 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
     lf.ui.apply_model_alignment = lambda: calls.append("apply")
     lf.ui.clear_model_alignment_points = lambda: calls.append("clear")
 
-    def state(linked=False, mode="separate", swap=True, delete=False, undo=False):
+    def state(linked=False, mode="separate", swap=True, delete=False, undo=False, auto=False):
         return SimpleNamespace(active=True, preview=lf.ui.get_align_preview(), can_apply=lf.ui.can_apply_align(),
                                linked=linked, display_mode=mode, can_swap_roles=swap,
-                               can_delete_pair=delete, can_undo=undo, has_pairs=delete)
+                               can_delete_pair=delete, can_undo=undo, has_pairs=delete, auto_running=auto)
 
     lf.ui.get_model_alignment_state = lambda: state()
     lf.ui.set_model_alignment_display = lambda mode: calls.append(mode)
@@ -2863,6 +2863,17 @@ def test_model_alignment_replaces_active_tool_controls_and_refreshes_on_preview(
         "align.pair_menu_complete": "Pair {0} complete",
         "align.pair_menu_unmatched": "Pair {0} needs a match",
     }.get(key, key)
+    lf.ui.toggle_auto_model_alignment = lambda: calls.append("auto")
+    assert selected["align-auto"]["tooltip_key"] == "align.auto"
+    assert not selected["align-auto"]["selected"]
+    idle_signature = controller._toolbar_signature(None)
+    lf.ui.get_model_alignment_state = lambda: state(delete=True, undo=True, auto=True)
+    assert controller._toolbar_signature(None) != idle_signature
+    searching = {record["button_id"]: record for record in controller._gizmo.snapshot()["align_action_buttons"]}
+    assert searching["align-auto"]["selected"]
+    assert searching["align-auto"]["tooltip_key"] == "align.auto_stop"
+    controller._on_toolbar_action(None, None, ["model_alignment_auto", ""])
+    assert calls.pop() == "auto"
     lf.ui.get_model_alignment_pairs = lambda: [(1, True), (7, False)]
     lf.ui.get_mouse_screen_pos = lambda: (100, 200)
     lf.ui.select_model_alignment_pair = lambda number: calls.append(number)
