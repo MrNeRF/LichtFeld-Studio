@@ -89,9 +89,14 @@ namespace lfs::slam::rig {
         const RigFrontendOptions& options() const { return options_; }
 
     private:
+        struct ErodedMaskCache {
+            core::Tensor source_ref;
+            core::Tensor eroded;
+        };
         RigFrontendOptions options_;
         // TensorSift serializes access to its process-wide model.  One
         // extractor is therefore deliberately reused for the two lenses.
         std::unique_ptr<TensorSift> extractor_;
+        std::array<ErodedMaskCache, 2> mask_cache_;
     };
 } // namespace lfs::slam::rig

@@ -254,9 +254,15 @@ class PeopleMaskingMixin:
         tracking = self._people_range
         if tracking.job is not None:
             status = tracking.job.status()
+            lens_total = max(1, len(tracking.proposal.masks))
             if not status.get("done", False):
-                progress = (len(tracking.completed) + float(status.get("progress", 0.0))) / len(tracking.proposal.masks)
-                update = {**status, "progress": progress}
+                progress = (len(tracking.completed) + float(status.get("progress", 0.0))) / lens_total
+                update = {
+                    **status,
+                    "progress": progress,
+                    "lens_index": min(lens_total, len(tracking.completed) + 1),
+                    "lens_total": lens_total,
+                }
                 changed = update != self.mask_range_status
                 self.mask_range_status = update
                 return changed
@@ -267,6 +273,11 @@ class PeopleMaskingMixin:
                     self._discard_people_range()
                 return True
             tracking.completed[self._active_range_job] = tracking.job
+            # Refresh masked coverage progressively as each lens finishes while keeping
+            # mask_range_jobs atomic until all lenses succeed.
+            self._update_coverage()
+            self.wells_rev += 1
+            self.lanes_rev += 1
             tracking.job = None
 
         if (
@@ -317,6 +328,7 @@ class PeopleMaskingMixin:
         self._people_range = None
         self._active_range_job = None
         self.mask_range_status = {}
+        self._update_coverage()
 
     def _poll_people_proposal(self, updated: bool) -> bool:
         changed = False

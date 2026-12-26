@@ -13,6 +13,7 @@
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "sift_matcher.hpp"
+#include "srt_metadata.hpp"
 #include "tensor_sift.hpp"
 #include "video.hpp"
 
@@ -24,6 +25,7 @@
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/nn/models/anycalib_default.hpp>
 #include <core/path_utils.hpp>
 #include <cstdio>
 #include <format>
@@ -998,6 +1000,46 @@ namespace lfs::slam {
                 }
             }
 
+            std::vector<engine::BaPosPrior> pos_priors;
+            {
+                const auto gps_rep = engine::SlamEngine::fitGpsSim3OnMap(target_map);
+                const double max_gps_err = std::min(4.0, 0.06 * gps_rep.span_m);
+                if (gps_rep.valid && gps_rep.span_m >= 15.0 && gps_rep.inliers >= 15 &&
+                    gps_rep.median_err_m <= max_gps_err && gps_rep.scale > 1e-6) {
+                    const double eff_sigma_m = std::max(2.0, 1.5 * gps_rep.median_err_m);
+                    const double sigma_map = gps_rep.scale * eff_sigma_m;
+                    const double inv_var = 1.0 / std::max(1e-8, sigma_map * sigma_map);
+                    std::lock_guard lock(target_map.mutex);
+                    for (size_t i = 0; i < ba_poses.size(); ++i) {
+                        const auto kf = target_map.getKeyframe(ba_poses[i].kf_id);
+                        if (!kf || kf->erased)
+                            continue;
+                        double dt = 0.0;
+                        if (kf->motion.gps_track) {
+                            if (const auto it = gps_rep.clip_time_offsets.find(kf->clip_id);
+                                it != gps_rep.clip_time_offsets.end()) {
+                                dt = it->second;
+                            } else {
+                                dt = gps_rep.time_offset_s;
+                            }
+                        }
+                        const auto p_enu = engine::framePositionEnu(kf->motion, dt, true);
+                        if (!p_enu || !p_enu->allFinite())
+                            continue;
+                        const Eigen::Vector3d target_c =
+                            gps_rep.scale * (gps_rep.R_map_from_enu * (*p_enu)) + gps_rep.t_map;
+                        if (target_c.allFinite())
+                            pos_priors.push_back({int(i), target_c, inv_var, 2.5});
+                    }
+                    if (pos_priors.size() >= 10) {
+                        ba_poses[0].fixed = false;
+                        dist_priors.clear();
+                    } else {
+                        pos_priors.clear();
+                    }
+                }
+            }
+
             engine::BaOptions ba_opts;
             ba_opts.max_iterations = max_iterations;
             ba_opts.second_pass_iterations = second_pass_iterations;
@@ -1013,7 +1055,7 @@ namespace lfs::slam {
             engine::CameraModel refined_cam = target_camera;
             stats = engine::optimizeBundleAdjustment(
                 target_camera, ba_poses, ba_points, ba_edges, {}, ba_opts, stop,
-                actual_opt_mono ? &refined_cam : nullptr, {}, {}, dist_priors);
+                actual_opt_mono ? &refined_cam : nullptr, pos_priors, {}, dist_priors);
             if (!stats.applied)
                 return stats;
 
@@ -1772,9 +1814,33 @@ namespace lfs::slam {
         vopts.resolved_colors = std::move(resolved_video_colors);
 
         const size_t probe_width = static_cast<size_t>(std::clamp(options.processing_width / 2, 480, 960));
+        std::optional<std::array<double, 3>> prescan_gps_origin;
         for (size_t i = 0; i < clip_paths.size() && !stop.stop_requested(); ++i) {
             inputs[i].path = clip_paths[i];
             inputs[i].start_epoch_s = probeContainerCreationEpoch(clip_paths[i]);
+            if (auto srt = readSrtMetadata(clip_paths[i], stop); srt && !srt->gps.empty()) {
+                const auto& g0 = srt->gps.front();
+                if (!prescan_gps_origin)
+                    prescan_gps_origin = std::array<double, 3>{g0.lat_deg, g0.lon_deg, g0.alt_m};
+                constexpr double kDeg2Rad = std::numbers::pi / 180.0;
+                constexpr double kA = 6378137.0;
+                constexpr double kF = 1.0 / 298.257223563;
+                constexpr double kE2 = kF * (2.0 - kF);
+                const double lat0 = (*prescan_gps_origin)[0] * kDeg2Rad;
+                const double sl = std::sin(lat0);
+                const double cl = std::cos(lat0);
+                const double rn = kA / std::sqrt(1.0 - kE2 * sl * sl);
+                const double rm = rn * (1.0 - kE2) / (1.0 - kE2 * sl * sl);
+                double dlon = g0.lon_deg - (*prescan_gps_origin)[1];
+                if (dlon > 180.0)
+                    dlon -= 360.0;
+                else if (dlon < -180.0)
+                    dlon += 360.0;
+                inputs[i].gps_enu_anchor = Eigen::Vector3d(
+                    dlon * kDeg2Rad * rn * cl,
+                    (g0.lat_deg - (*prescan_gps_origin)[0]) * kDeg2Rad * rm,
+                    g0.alt_m - (*prescan_gps_origin)[2]);
+            }
             try {
                 Video video(clip_paths[i], static_cast<int>(probe_width), stop, vopts);
                 inputs[i].duration_s = video.duration();
@@ -1903,7 +1969,68 @@ namespace lfs::slam {
 
                     SeamAlignment best_seam;
                     std::vector<SeamAlignment> all_seams;
+                    bool gps_seeded = false;
+                    engine::Sim3 S_gps_ts;
                     if (!target_empty) {
+                        // Check whether both target_map and sub_map have verified GPS fits in the same
+                        // shared ENU frame: this gives a hard geometric sanity gate against false
+                        // visual seams (e.g. near-planar ground homography flips) and a clean fallback
+                        // alignment when steep viewpoint changes reduce PlaceDB visual overlap.
+                        bool have_gps_prior = false;
+                        Eigen::Vector3d sub_centroid = Eigen::Vector3d::Zero();
+                        double gps_max_disp = 0.0;
+                        {
+                            const auto tgt_gps = engine::SlamEngine::fitGpsSim3OnMap(target_map);
+                            const auto sub_gps = engine::SlamEngine::fitGpsSim3OnMap(sub_map);
+                            const bool tgt_ok = tgt_gps.valid && tgt_gps.has_enu_orientation &&
+                                                tgt_gps.span_m >= 15.0 && tgt_gps.inliers >= 15 &&
+                                                tgt_gps.median_err_m <= std::min(4.0, 0.06 * tgt_gps.span_m) &&
+                                                tgt_gps.scale > 1e-6;
+                            const bool sub_ok = sub_gps.valid && sub_gps.has_enu_orientation &&
+                                                sub_gps.span_m >= 15.0 && sub_gps.inliers >= 15 &&
+                                                sub_gps.median_err_m <= std::min(4.0, 0.06 * sub_gps.span_m) &&
+                                                sub_gps.scale > 1e-6;
+                            if (tgt_ok && sub_ok) {
+                                const double s_rel = tgt_gps.scale / sub_gps.scale;
+                                const Eigen::Matrix3d R_rel =
+                                    tgt_gps.R_map_from_enu * sub_gps.R_map_from_enu.transpose();
+                                const Eigen::Vector3d t_rel =
+                                    tgt_gps.t_map - s_rel * (R_rel * sub_gps.t_map);
+                                if (std::isfinite(s_rel) && s_rel >= 0.02 && s_rel <= 50.0 &&
+                                    R_rel.allFinite() && t_rel.allFinite()) {
+                                    S_gps_ts.s = s_rel;
+                                    S_gps_ts.R = R_rel;
+                                    S_gps_ts.t = t_rel;
+                                    have_gps_prior = true;
+                                    gps_max_disp = std::max(25.0, 0.25 * sub_gps.span_m) * tgt_gps.scale;
+                                    std::lock_guard lock(sub_map.mutex);
+                                    size_t cnt = 0;
+                                    for (const uint32_t kid : sub_map.keyframe_order) {
+                                        if (const auto kf = sub_map.getKeyframe(kid); kf && !kf->erased) {
+                                            sub_centroid += kf->pose_cw.center();
+                                            ++cnt;
+                                        }
+                                    }
+                                    if (cnt > 0)
+                                        sub_centroid /= double(cnt);
+                                }
+                            }
+                        }
+                        auto seam_consistent_with_gps = [&](const SeamAlignment& seam) -> bool {
+                            if (!have_gps_prior)
+                                return true;
+                            constexpr double kRadToDeg = 180.0 / std::numbers::pi;
+                            const double d_rot =
+                                Eigen::AngleAxisd(seam.S_target_from_sub.R * S_gps_ts.R.transpose()).angle() *
+                                kRadToDeg;
+                            const double s_ratio = seam.S_target_from_sub.s / std::max(1e-6, S_gps_ts.s);
+                            const double disp =
+                                ((seam.S_target_from_sub * sub_centroid) - (S_gps_ts * sub_centroid)).norm();
+                            return std::isfinite(d_rot) && d_rot <= 20.0 &&
+                                   std::isfinite(s_ratio) && s_ratio >= 0.68 && s_ratio <= 1.47 &&
+                                   std::isfinite(disp) && disp <= gps_max_disp;
+                        };
+
                         // 1. PlaceDB retrieval across submap keyframes -> target_map keyframes.
                         struct CandPair {
                             uint32_t sub_kf = 0;
@@ -2046,7 +2173,7 @@ namespace lfs::slam {
                                     continue;
                                 auto seam = verifySeamPair(target_camera, sub.camera, *tkf, *skf,
                                                            target_map, sub_map, raw, options);
-                                if (seam.valid) {
+                                if (seam.valid && seam_consistent_with_gps(seam)) {
                                     if (!best_seam.valid || seam.inliers > best_seam.inliers ||
                                         (seam.inliers == best_seam.inliers && seam.median_err_px < best_seam.median_err_px)) {
                                         best_seam = seam;
@@ -2063,18 +2190,26 @@ namespace lfs::slam {
                                 auto pooled_seams = verifyPooledSeam(
                                     target_camera, sub.camera, target_map, sub_map,
                                     pooled_inputs, options, pooled_thresh);
-                                if (!pooled_seams.empty()) {
+                                if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
                                     best_seam = pooled_seams.front();
                                     all_seams = std::move(pooled_seams);
                                 }
                             }
                         }
-                        if (!best_seam.valid)
-                            continue; // Retry in a later pass after other submaps attach!
+                        if (!best_seam.valid) {
+                            if (have_gps_prior) {
+                                gps_seeded = true;
+                                LOG_INFO("Merged multi-video submap {} using GPS ENU alignment prior (scale={:.3f}); cross-clip visual enrichment will refine seam",
+                                         si, S_gps_ts.s);
+                            } else {
+                                continue; // Retry in a later pass after other submaps attach!
+                            }
+                        }
                     }
 
                     // 4. Fuse submap into target_map under lock: remap IDs, warp poses & landmarks, fuse duplicates.
-                    const engine::Sim3 S_ts = best_seam.valid ? best_seam.S_target_from_sub : engine::Sim3{};
+                    const engine::Sim3 S_ts =
+                        best_seam.valid ? best_seam.S_target_from_sub : (gps_seeded ? S_gps_ts : engine::Sim3{});
                     std::scoped_lock lock(target_map.mutex, sub_map.mutex);
 
                     // Register submap's monocular calibrations into target_camera if heterogeneous.
@@ -2090,6 +2225,9 @@ namespace lfs::slam {
                     uint32_t merged_root = 1;
                     if (best_seam.valid) {
                         if (const auto tkf = target_map.getKeyframe(best_seam.target_kf_id))
+                            merged_root = tkf->spanning_root;
+                    } else if (gps_seeded && !target_map.keyframe_order.empty()) {
+                        if (const auto tkf = target_map.getKeyframe(target_map.keyframe_order.front()))
                             merged_root = tkf->spanning_root;
                     }
 
@@ -2738,12 +2876,162 @@ namespace lfs::slam {
         struct ClipFisheyeProbeCache {
             std::once_flag once;
             std::optional<AutoCircularFisheyeProbeResult> result;
+            std::optional<Calibration> anycalib_calibration;
         };
         std::unordered_map<size_t, std::unique_ptr<ClipFisheyeProbeCache>> clip_fisheye_probes;
+        struct ClipTelemetry {
+            std::shared_ptr<const GpmfMetadata> gpmf;
+            std::shared_ptr<const SrtMetadata> srt;
+        };
+        std::unordered_map<size_t, ClipTelemetry> clip_telemetry;
+        std::optional<CaptureMotion::GpsOrigin> shared_gps_origin;
         for (const auto& ch : chunks) {
             if (!clip_fisheye_probes.contains(ch.clip_index))
                 clip_fisheye_probes.emplace(ch.clip_index, std::make_unique<ClipFisheyeProbeCache>());
+            if (options.use_orientation && !clip_telemetry.contains(ch.clip_index)) {
+                ClipTelemetry tel;
+                if (auto gpmf = readGpmfMetadata(ch.path, stop))
+                    tel.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
+                if (!tel.gpmf || tel.gpmf->gps.size() < 2) {
+                    if (auto srt = readSrtMetadata(ch.path, stop))
+                        tel.srt = std::make_shared<const SrtMetadata>(std::move(*srt));
+                }
+                if (!shared_gps_origin) {
+                    if (tel.gpmf && tel.gpmf->gps.size() >= 2) {
+                        for (const auto& g : tel.gpmf->gps) {
+                            if (g.fix >= 2 && g.dop <= 15.0 && std::isfinite(g.lat_deg) && std::isfinite(g.lon_deg) &&
+                                std::isfinite(g.alt_m) && std::abs(g.lat_deg) <= 90.0 && std::abs(g.lon_deg) <= 180.0 &&
+                                (std::abs(g.lat_deg) > 1e-6 || std::abs(g.lon_deg) > 1e-6)) {
+                                shared_gps_origin = CaptureMotion::GpsOrigin{g.lat_deg, g.lon_deg, g.alt_m};
+                                break;
+                            }
+                        }
+                    } else if (tel.srt && tel.srt->gps.size() >= 2) {
+                        const auto& g = tel.srt->gps.front();
+                        shared_gps_origin = CaptureMotion::GpsOrigin{g.lat_deg, g.lon_deg, g.alt_m};
+                    }
+                }
+                clip_telemetry.emplace(ch.clip_index, std::move(tel));
+            }
         }
+
+        auto probe_anycalib_for_clip = [&](const std::filesystem::path& clip_path, Calibration& cal) {
+            if (!options.calibration.empty() || stop.stop_requested())
+                return;
+            if (!cal.source.starts_with("Automatic pinhole") || cal.isAutoCircularFisheye())
+                return;
+            if (cal.width < 64 || cal.height < 64)
+                return;
+            const double aspect =
+                std::max(double(cal.width) / double(cal.height), double(cal.height) / double(cal.width));
+            if (aspect > 2.15)
+                return;
+            std::filesystem::path calib_weights = options.calib_weights;
+            if (calib_weights.empty())
+                calib_weights = core::nn::models::defaultAnyCalibWeightsPath();
+            std::error_code wec;
+            if (calib_weights.empty() || !core::native_fs::is_regular_file(calib_weights, wec))
+                return;
+            try {
+                VideoOptions probe_opts = base_vopts;
+                probe_opts.causal_replay = false;
+                probe_opts.retain_cpu_preview = false;
+                probe_opts.color = io::video::VideoColorOptions::original();
+                probe_opts.resolved_colors.reset();
+                probe_opts.read_motion_metadata = false;
+                Video probe(clip_path, /*max_width=*/512, stop, probe_opts);
+                if (probe.width() < 64 || probe.height() < 64)
+                    return;
+                std::vector<VideoFrame> sample_frames;
+                sample_frames.reserve(5);
+                VideoFrame first_f;
+                if (probe.next(first_f, 0.0) && first_f.rgb.is_valid())
+                    sample_frames.push_back(std::move(first_f));
+                const double dur = probe.duration();
+                if (!stop.stop_requested() && std::isfinite(dur) && dur > 1.5) {
+                    for (const double frac : {0.20, 0.40, 0.60, 0.80}) {
+                        if (stop.stop_requested())
+                            break;
+                        try {
+                            const double target_t = dur * frac;
+                            probe.seek(target_t);
+                            VideoFrame sf;
+                            if (probe.next(sf, std::max(0.0, target_t - 0.1)) && sf.rgb.is_valid())
+                                sample_frames.push_back(std::move(sf));
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): stop sampling optional probe frames if seeking fails on this container
+                            break;
+                        }
+                    }
+                }
+                if (sample_frames.empty())
+                    return;
+                std::vector<core::Tensor> probe_chw_frames;
+                probe_chw_frames.reserve(sample_frames.size());
+                for (const auto& sf : sample_frames) {
+                    if (stop.stop_requested())
+                        break;
+                    core::Tensor rgb_cpu = sf.rgb.device() == core::Device::CPU
+                                               ? sf.rgb.contiguous()
+                                               : sf.rgb.to(core::Device::CPU).contiguous();
+                    if (rgb_cpu.ndim() != 3 || rgb_cpu.shape()[2] != 3 || rgb_cpu.dtype() != core::DataType::UInt8)
+                        continue;
+                    const int h = static_cast<int>(rgb_cpu.shape()[0]);
+                    const int w = static_cast<int>(rgb_cpu.shape()[1]);
+                    if (w < 64 || h < 64)
+                        continue;
+                    const unsigned quarter = depthQuarterTurnsForDisplayRotation(sf.display_rotation);
+                    const glm::ivec2 rot_sz = depthRotatedSize(w, h, quarter);
+                    const int rot_w = rot_sz.x, rot_h = rot_sz.y;
+                    auto chw = core::Tensor::empty(
+                        core::TensorShape{3, static_cast<size_t>(rot_h), static_cast<size_t>(rot_w)},
+                        core::Device::CPU, core::DataType::Float32);
+                    const auto* src = rgb_cpu.ptr<uint8_t>();
+                    float* dst = chw.ptr<float>();
+                    const size_t plane = static_cast<size_t>(rot_w) * static_cast<size_t>(rot_h);
+                    constexpr float kInv255 = 1.0f / 255.0f;
+                    for (int y = 0; y < h; ++y) {
+                        for (int x = 0; x < w; ++x) {
+                            const size_t si = (static_cast<size_t>(y) * size_t(w) + size_t(x)) * 3;
+                            const size_t di = (quarter == 0)
+                                                  ? (static_cast<size_t>(y) * size_t(w) + size_t(x))
+                                                  : depthRotatedPixel(x, y, w, h, quarter);
+                            dst[di] = float(src[si + 0]) * kInv255;
+                            dst[plane + di] = float(src[si + 1]) * kInv255;
+                            dst[2 * plane + di] = float(src[si + 2]) * kInv255;
+                        }
+                    }
+                    probe_chw_frames.push_back(std::move(chw));
+                }
+                if (probe_chw_frames.empty())
+                    return;
+                const auto est = SlamGpuService::instance().estimateCalibration(
+                    CalibProbeRequest{calib_weights, std::move(probe_chw_frames),
+                                      /*fix_principal_point=*/true,
+                                      stop,
+                                      {}});
+                if (est.valid && std::isfinite(est.focal_over_diag)) {
+                    const double diag = std::hypot(double(cal.width), double(cal.height));
+                    const double f_med = est.focal_over_diag * diag;
+                    if (std::isfinite(f_med) && f_med >= 0.25 * diag && f_med <= 2.5 * diag) {
+                        const double old_f = cal.fx;
+                        cal.fx = f_med;
+                        cal.fy = f_med;
+                        if (est.has_radial_prior && std::isfinite(est.radial_k1)) {
+                            cal.model = Calibration::Model::RadialTangential;
+                            cal.k[0] = est.radial_k1;
+                        }
+                        cal.source =
+                            "Automatic pinhole estimate (AnyCalib focal prior; provide calibration JSON for exact intrinsics)";
+                        LOG_INFO("Multi-video AnyCalib auto-pinhole focal prior ({}x{}, {} view(s)): f {:.1f} -> {:.1f} px, k1={:.3f}",
+                                 cal.width, cal.height, est.views_used, old_f, f_med,
+                                 est.has_radial_prior ? est.radial_k1 : 0.0);
+                    }
+                }
+            } catch (const std::exception& e) {
+                LOG_DEBUG("Multi-video AnyCalib focal probe skipped: {}", e.what());
+            }
+        };
 
         auto worker_fn = [&] {
             TensorSift sift; // Lightweight SiftLease on shared SlamGpuService (zero VRAM duplication!)
@@ -2767,10 +3055,17 @@ namespace lfs::slam {
                         std::call_once(entry.once, [&] {
                             entry.result = probeVideoAutoCircularFisheye(
                                 chunk.path, base_vopts, cal_raw, video.width(), video.height(), stop);
+                            if (!entry.result) {
+                                Calibration probed = cal_raw;
+                                probe_anycalib_for_clip(chunk.path, probed);
+                                entry.anycalib_calibration = std::move(probed);
+                            }
                         });
                         if (entry.result) {
                             cal_raw = entry.result->calibration;
                             tracking_aperture_mask = entry.result->tracking_mask;
+                        } else if (entry.anycalib_calibration) {
+                            cal_raw = *entry.anycalib_calibration;
                         }
                     }
                     const Calibration cal = cal_raw.scaled(video.width(), video.height());
@@ -2779,7 +3074,10 @@ namespace lfs::slam {
                     engine::EngineConfig ecfg;
                     ecfg.enable_loop_closure = true;
                     ecfg.deterministic_ordered_mapping = true; // Deterministic per-submap mapping on worker thread
-                    ecfg.final_global_ba_budget_seconds = 0.0;
+                    ecfg.final_global_ba_budget_seconds =
+                        options.final_sparse_ba_budget_seconds > 0.0
+                            ? std::min(3.5, options.final_sparse_ba_budget_seconds * 0.35)
+                            : 0.0;
                     engine::SlamEngine eng(cam_model, ecfg, stop);
 
                     double next_t = chunk.local_start_s;
@@ -2788,10 +3086,19 @@ namespace lfs::slam {
                     AutoDynamicMasker auto_masker;
                     CaptureMotion clip_motion(options.use_orientation);
                     if (options.use_orientation) {
-                        if (auto gpmf = readGpmfMetadata(chunk.path, stop)) {
-                            clip_motion.setGpmfSource(
-                                std::make_shared<const GpmfMetadata>(std::move(*gpmf)),
-                                Eigen::Matrix3d::Identity(), chunk.global_offset_s);
+                        if (shared_gps_origin) {
+                            clip_motion.setGpsOrigin(shared_gps_origin->lat_deg,
+                                                     shared_gps_origin->lon_deg,
+                                                     shared_gps_origin->alt_m);
+                        }
+                        if (const auto it = clip_telemetry.find(chunk.clip_index); it != clip_telemetry.end()) {
+                            if (it->second.gpmf) {
+                                clip_motion.setGpmfSource(
+                                    it->second.gpmf, Eigen::Matrix3d::Identity(), chunk.global_offset_s);
+                            }
+                            if (!clip_motion.hasGpsTrack() && it->second.srt) {
+                                clip_motion.setSrtSource(it->second.srt, chunk.global_offset_s);
+                            }
                         }
                     }
                     VideoFrame vf;
@@ -2960,7 +3267,10 @@ namespace lfs::slam {
                     }
                     total_frames.fetch_add(local_frames, std::memory_order_relaxed);
 
-                    // Stop background loop worker before moving map data out.
+                    // Polish each submap (loop closure, bounded Global BA, GPS metric alignment)
+                    // before moving map data out into multi-video submap merge.
+                    if (!stop.stop_requested())
+                        (void)eng.finish();
                     eng.stopWorkers();
                     auto smap = std::make_unique<engine::SlamMap>();
                     {
@@ -3037,6 +3347,10 @@ namespace lfs::slam {
         mopts.global_ba_budget_seconds =
             options.final_sparse_ba_budget_seconds > 0.0 ? options.final_sparse_ba_budget_seconds : 10.0;
         out.merge_report = mergeSubmaps(*out.merged_map, out.merged_camera, submaps, mopts, stop);
+        if (!stop.stop_requested() && out.merged_map && out.merged_map->numKeyframes() > 0) {
+            out.gps_metric_report =
+                engine::SlamEngine::applyGpsMetricRescalingToMap(*out.merged_map, out.merged_camera);
+        }
         return out;
     }
 
@@ -3377,10 +3691,23 @@ namespace lfs::slam {
             }
         }
         state.tracked_frames = state.trajectory.size();
-        const auto visual_grav = estimateVisualGravityFromPoses(
-            state.trajectorySamples(), nullptr, 0, state.display_rotation);
-        if (visual_grav.available) {
-            state.gravity_alignment = visual_grav;
+        if (result.gps_metric_report.rescaled && result.gps_metric_report.has_enu_orientation) {
+            glm::dmat3 R_enu(1.0);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    R_enu[c][r] = result.gps_metric_report.R_map_from_enu(r, c);
+            const auto gps_grav = makeGpsEnuAlignment(
+                R_enu, result.gps_metric_report.inliers, result.gps_metric_report.median_err_m);
+            if (gps_grav.available) {
+                state.gravity_alignment = gps_grav;
+            }
+        }
+        if (!state.gravity_alignment.available) {
+            const auto visual_grav = estimateVisualGravityFromPoses(
+                state.trajectorySamples(), nullptr, 0, state.display_rotation);
+            if (visual_grav.available) {
+                state.gravity_alignment = visual_grav;
+            }
         }
         state.state = "Tracking";
     }

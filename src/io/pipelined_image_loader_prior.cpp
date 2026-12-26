@@ -40,7 +40,23 @@ namespace lfs::io::loader_detail {
         const bool sixteen_bit = file->get() && stbi_is_16_bit_from_file(file->get());
 
         PriorSamples result;
-        if (channels == 3 && file->get() && !sixteen_bit && is_jpeg_or_png(path)) {
+        if (channels == 3 && file->get() && sixteen_bit && is_jpeg_or_png(path)) {
+            // Prefer streaming libpng via load_image_u16() over stb_image for 16-bit PNG priors,
+            // falling back to stb_image if the primary codec cannot decode the file.
+            try {
+                int count = 0;
+                uint16_t* samples = nullptr;
+                std::tie(samples, result.width, result.height, count) = lfs::core::load_image_u16(path, 1, 0);
+                result.type = Type::UInt16;
+                result.data.reset(samples, lfs::core::free_image);
+                if (result.data && result.width > 0 && result.height > 0 && count == channels)
+                    return result;
+            } catch (const std::exception& e) {
+                LOG_DEBUG("[PipelinedImageLoader] Streaming 16-bit normal decode failed for {}, falling back to stb: {}",
+                          lfs::core::path_to_utf8(path), e.what());
+            }
+            result = {};
+        } else if (channels == 3 && file->get() && !sixteen_bit && is_jpeg_or_png(path)) {
             try {
                 int count = 0;
                 unsigned char* samples = nullptr;

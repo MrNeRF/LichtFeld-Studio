@@ -12,6 +12,14 @@
 #include <stdexcept>
 #include <vector>
 
+#if !defined(__CUDACC__)
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+#endif
+
 namespace lfs::slam {
 
     inline constexpr size_t kRootSiftDim = 128;
@@ -117,7 +125,7 @@ namespace lfs::slam {
 
     using QuantizedDesc = std::array<uint8_t, kRootSiftDim>;
 
-    inline int32_t dotUint8x128(const uint8_t* a, const uint8_t* b) {
+    inline int32_t dotUint8x128Scalar(const uint8_t* a, const uint8_t* b) noexcept {
         int32_t acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
         for (size_t i = 0; i < kRootSiftDim; i += 4) {
             acc0 += int32_t(a[i + 0]) * int32_t(b[i + 0]);
@@ -126,6 +134,79 @@ namespace lfs::slam {
             acc3 += int32_t(a[i + 3]) * int32_t(b[i + 3]);
         }
         return (acc0 + acc1) + (acc2 + acc3);
+    }
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+    inline int32_t dotUint8x128Sse2(const uint8_t* a, const uint8_t* b) noexcept {
+        const __m128i zero = _mm_setzero_si128();
+        __m128i acc = zero;
+        for (size_t i = 0; i < kRootSiftDim; i += 16) {
+            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+            const __m128i a_lo = _mm_unpacklo_epi8(va, zero);
+            const __m128i b_lo = _mm_unpacklo_epi8(vb, zero);
+            const __m128i a_hi = _mm_unpackhi_epi8(va, zero);
+            const __m128i b_hi = _mm_unpackhi_epi8(vb, zero);
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(a_lo, b_lo));
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(a_hi, b_hi));
+        }
+        const __m128i shuf = _mm_shuffle_epi32(acc, _MM_SHUFFLE(2, 3, 0, 1));
+        const __m128i sums = _mm_add_epi32(acc, shuf);
+        const __m128i shuf2 = _mm_shuffle_epi32(sums, _MM_SHUFFLE(1, 0, 3, 2));
+        return _mm_cvtsi128_si32(_mm_add_epi32(sums, shuf2));
+    }
+
+#if defined(__AVX2__) || defined(__GNUC__) || defined(__clang__)
+#if !defined(__AVX2__)
+    __attribute__((target("avx2")))
+#endif
+    inline int32_t
+    dotUint8x128Avx2(const uint8_t* a, const uint8_t* b) noexcept {
+        __m256i acc = _mm256_setzero_si256();
+        for (size_t i = 0; i < kRootSiftDim; i += 16) {
+            const __m128i va8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+            const __m128i vb8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+            const __m256i va16 = _mm256_cvtepu8_epi16(va8);
+            const __m256i vb16 = _mm256_cvtepu8_epi16(vb8);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va16, vb16));
+        }
+        const __m128i lo = _mm256_castsi256_si128(acc);
+        const __m128i hi = _mm256_extracti128_si256(acc, 1);
+        const __m128i sum128 = _mm_add_epi32(lo, hi);
+        const __m128i shuf = _mm_shuffle_epi32(sum128, _MM_SHUFFLE(2, 3, 0, 1));
+        const __m128i sums = _mm_add_epi32(sum128, shuf);
+        const __m128i shuf2 = _mm_shuffle_epi32(sums, _MM_SHUFFLE(1, 0, 3, 2));
+        return _mm_cvtsi128_si32(_mm_add_epi32(sums, shuf2));
+    }
+#endif
+#endif
+
+    inline int32_t dotUint8x128(const uint8_t* a, const uint8_t* b) noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__AVX2__)
+        return dotUint8x128Avx2(a, b);
+#elif defined(__GNUC__) || defined(__clang__)
+        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        if (has_avx2)
+            return dotUint8x128Avx2(a, b);
+        return dotUint8x128Sse2(a, b);
+#else
+        return dotUint8x128Sse2(a, b);
+#endif
+#elif !defined(__CUDACC__) && defined(__ARM_NEON)
+        uint32x4_t acc = vdupq_n_u32(0);
+        for (size_t i = 0; i < kRootSiftDim; i += 16) {
+            const uint8x16_t va = vld1q_u8(a + i);
+            const uint8x16_t vb = vld1q_u8(b + i);
+            const uint16x8_t lo = vmull_u8(vget_low_u8(va), vget_low_u8(vb));
+            const uint16x8_t hi = vmull_u8(vget_high_u8(va), vget_high_u8(vb));
+            acc = vpadalq_u16(acc, lo);
+            acc = vpadalq_u16(acc, hi);
+        }
+        return static_cast<int32_t>(vaddvq_u32(acc));
+#else
+        return dotUint8x128Scalar(a, b);
+#endif
     }
 
     inline float angularDistanceFromUint8Dot(int32_t dot) {

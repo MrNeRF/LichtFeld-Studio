@@ -3,6 +3,7 @@
 #include "tracker.hpp"
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
+#include "cuda/klt_se2.cuh"
 #include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "engine/slam_engine.hpp"
@@ -211,8 +212,26 @@ namespace lfs::slam {
             core::Tensor source_ref;
             core::Tensor eroded;
         } mono_mask_cache;
+        bool canonical_features = true;
+        bool klt_enabled = true;
+        bool ordered_offline_reconstruction = false;
+        std::atomic<bool> skip_eager_prepare{false};
+        std::unique_ptr<cuda::KltSe2Workspace> klt_workspace;
+        cuda::GrayPyramidU8 klt_prev_pyr;
+        cuda::GrayPyramidU8 klt_curr_pyr;
+        bool klt_prev_valid = false;
+        size_t klt_streak = 0;
+        size_t klt_frames_total = 0;
+        size_t sift_frames_total = 0;
+        size_t klt_skip_prepared = 0;
+        size_t klt_fail_seed = 0;
+        size_t klt_fail_low_track = 0;
+        size_t klt_fail_pose = 0;
+        size_t klt_fail_kf_due = 0;
+        size_t klt_fail_warp = 0;
         std::map<double, core::Tensor> full_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_tracking_aperture_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_eroded_aperture_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_encodes{0};
@@ -334,13 +353,18 @@ namespace lfs::slam {
             if (rig_bodies.empty()) {
                 extractor = std::make_unique<TensorSift>();
             }
+            canonical_features = true;
+            ordered_offline_reconstruction = options.ordered_offline_reconstruction;
+            klt_enabled = !options.deterministic_ordered_mapping;
             seedGpmfGravity(metadata, 0.0);
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
-            cfg.deterministic_ordered_mapping = !options.realtime;
+            cfg.deterministic_ordered_mapping =
+                options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
+            cfg.allow_load_shedding = options.realtime && !cfg.deterministic_ordered_mapping;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
-            if (options.ordered_offline_reconstruction && cfg.deterministic_ordered_mapping && rig_bodies.empty() &&
+            if (options.ordered_offline_reconstruction && !options.realtime && rig_bodies.empty() &&
                 !cfg.enable_inertial_recovery && cfg.final_global_ba_budget_seconds > 0)
                 cfg.final_global_ba_budget_seconds = std::numeric_limits<double>::infinity();
             engine = std::make_unique<engine::SlamEngine>(camera, cfg, stop);
@@ -1213,7 +1237,18 @@ namespace lfs::slam {
                 imu_est.stabilized_imu = gravity_is_stabilized;
                 if (imu_est.available && (!imu_est.stabilized_imu || state.gravity_alignment.source != GravitySource::VisualNormals)) {
                     state.gravity_alignment = imu_est;
-                } else if (state.gravity_alignment.source != GravitySource::VisualNormals) {
+                } else if (engine && engine->lastGpsMetricReport().rescaled &&
+                           engine->lastGpsMetricReport().has_enu_orientation) {
+                    const auto& greport = engine->lastGpsMetricReport();
+                    glm::dmat3 R_enu(1.0);
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            R_enu[c][r] = greport.R_map_from_enu(r, c);
+                    const auto gps_grav = makeGpsEnuAlignment(R_enu, greport.inliers, greport.median_err_m);
+                    if (gps_grav.available)
+                        state.gravity_alignment = gps_grav;
+                } else if (state.gravity_alignment.source != GravitySource::VisualNormals &&
+                           state.gravity_alignment.source != GravitySource::Gps) {
                     const auto visual = estimateVisualGravityFromPoses(traj_samples, nullptr, 0, state.display_rotation);
                     if (visual.available) {
                         const bool accept_visual =
@@ -1334,14 +1369,24 @@ namespace lfs::slam {
         }
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
         p.seedGpmfGravity(rig_metadata, time_offset);
+        p.klt_prev_valid = false;
+        p.klt_streak = 0;
+        p.skip_eager_prepare.store(false, std::memory_order_release);
         return mono_idx;
     }
 
+    bool Tracker::shouldSkipEagerPrepare() const {
+        return impl_->skip_eager_prepare.load(std::memory_order_acquire);
+    }
+
     void Tracker::setApertureMasks(const uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask) {
-        if (tracking_mask.is_valid())
+        if (tracking_mask.is_valid()) {
+            impl_->clip_eroded_aperture_masks[clip_id] = erodeBinaryMaskU8(tracking_mask, 7);
             impl_->clip_tracking_aperture_masks[clip_id] = std::move(tracking_mask);
-        else
+        } else {
             impl_->clip_tracking_aperture_masks.erase(clip_id);
+            impl_->clip_eroded_aperture_masks.erase(clip_id);
+        }
         if (native_mask.is_valid())
             impl_->clip_native_valid_masks[clip_id] = std::move(native_mask);
         else
@@ -1378,7 +1423,7 @@ namespace lfs::slam {
         prepared->feature_started = std::chrono::steady_clock::now();
         {
             std::lock_guard lock(p.extractor_mutex);
-            p.extractor->extract(frame.rgb, prepared->keypoints, prepared->descriptors, true);
+            p.extractor->extract(frame.rgb, prepared->keypoints, prepared->descriptors, p.canonical_features);
         }
         prepared->feature_ready = std::chrono::steady_clock::now();
         return prepared;
@@ -1412,6 +1457,219 @@ namespace lfs::slam {
             state.lens_count = 1;
         }
 
+        const uint8_t cam_idx = p.active_mono_camera_index;
+        const Calibration& active_cal = p.camera.monoCalibration(cam_idx);
+
+        // Prepare pre-eroded aperture & user mask pointers once so both KLT and SIFT paths share
+        // identical mask rejection with O(1) lookup on static masks.
+        const uint8_t* mask_ptr = nullptr;
+        bool mask_pre_eroded = false;
+        int mask_w = 0, mask_h = 0;
+        if (frame.mask.is_valid() && frame.mask.device() == core::Device::CPU &&
+            frame.mask.dtype() == core::DataType::UInt8 && frame.mask.ndim() == 2 &&
+            frame.mask.shape()[0] > 0 && frame.mask.shape()[1] > 0) {
+            const bool same_static_mask =
+                p.mono_mask_cache.source_ref.is_valid() &&
+                p.mono_mask_cache.source_ref.ptr<uint8_t>() == frame.mask.ptr<uint8_t>() &&
+                p.mono_mask_cache.source_ref.shape() == frame.mask.shape();
+            if (same_static_mask) {
+                if (!p.mono_mask_cache.eroded.is_valid())
+                    p.mono_mask_cache.eroded = erodeBinaryMaskU8(frame.mask, 7);
+                mask_ptr = p.mono_mask_cache.eroded.ptr<uint8_t>();
+                mask_pre_eroded = true;
+            } else {
+                p.mono_mask_cache.source_ref = frame.mask;
+                p.mono_mask_cache.eroded = {};
+                mask_ptr = frame.mask.ptr<uint8_t>();
+            }
+            mask_h = int(frame.mask.shape()[0]);
+            mask_w = int(frame.mask.shape()[1]);
+        }
+        const uint8_t* aperture_ptr = nullptr;
+        bool aperture_pre_eroded = false;
+        int aperture_w = 0, aperture_h = 0;
+        if (const auto eit = p.clip_eroded_aperture_masks.find(frame.source_video_index);
+            eit != p.clip_eroded_aperture_masks.end() && eit->second.is_valid() &&
+            eit->second.device() == core::Device::CPU && eit->second.dtype() == core::DataType::UInt8 &&
+            eit->second.ndim() == 2 && eit->second.shape()[0] > 0 && eit->second.shape()[1] > 0) {
+            aperture_ptr = eit->second.ptr<uint8_t>();
+            aperture_pre_eroded = true;
+            aperture_h = int(eit->second.shape()[0]);
+            aperture_w = int(eit->second.shape()[1]);
+        } else if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
+                   ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
+                   ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
+                   ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
+            aperture_ptr = ait->second.ptr<uint8_t>();
+            aperture_h = int(ait->second.shape()[0]);
+            aperture_w = int(ait->second.shape()[1]);
+        }
+        const auto pixel_clear_of_masks = [&](const Eigen::Vector2d& px) -> bool {
+            if (aperture_ptr && active_cal.width > 0 && active_cal.height > 0) {
+                const int ax = int(std::lround((px.x() + 0.5) * double(aperture_w) / double(active_cal.width) - 0.5));
+                const int ay = int(std::lround((px.y() + 0.5) * double(aperture_h) / double(active_cal.height) - 0.5));
+                const bool clear =
+                    aperture_pre_eroded
+                        ? (ax >= 0 && ay >= 0 && ax < aperture_w && ay < aperture_h &&
+                           aperture_ptr[static_cast<size_t>(ay) * static_cast<size_t>(aperture_w) +
+                                        static_cast<size_t>(ax)] != 0)
+                        : maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7);
+                if (!clear) {
+                    ++state.masked_keypoints_rejected;
+                    return false;
+                }
+            }
+            if (mask_ptr && active_cal.width > 0 && active_cal.height > 0) {
+                const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(active_cal.width) - 0.5));
+                const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(active_cal.height) - 0.5));
+                const bool clear =
+                    mask_pre_eroded
+                        ? (mx >= 0 && my >= 0 && mx < mask_w && my < mask_h &&
+                           mask_ptr[static_cast<size_t>(my) * static_cast<size_t>(mask_w) +
+                                    static_cast<size_t>(mx)] != 0)
+                        : maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7);
+                if (!clear) {
+                    ++state.masked_keypoints_rejected;
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // Hybrid CUDA fused SE(2) KLT fast-path for monocular non-keyframes:
+        // skips PopSIFT, CPU thumbnail readback, and local-map descriptor search on ~90%+ of frames
+        // while seamlessly falling back to full PopSIFT whenever a keyframe is due or tracks thin out.
+        const bool klt_capable =
+            p.klt_enabled && p.rig_bodies.empty() && frame.rgb.is_valid() &&
+            frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 && frame.rgb.dtype() == core::DataType::UInt8 &&
+            frame.rgb.shape()[0] >= 32 && frame.rgb.shape()[1] >= 32;
+        bool curr_pyr_built = false;
+        double rejected_klt_ms = 0.0;
+        const bool allow_klt_over_prepared = !prepared || p.ordered_offline_reconstruction;
+        if (klt_capable && !allow_klt_over_prepared && p.klt_prev_valid)
+            ++p.klt_skip_prepared;
+        if (klt_capable && allow_klt_over_prepared && p.klt_prev_valid && p.klt_streak < 15 &&
+            p.engine->canUseKltNonKeyframe(frame.source_video_index, cam_idx)) {
+            const auto klt_begin = std::chrono::steady_clock::now();
+            if (!p.klt_workspace)
+                p.klt_workspace = std::make_unique<cuda::KltSe2Workspace>();
+            cuda::buildGrayPyramidU8(frame.rgb, p.klt_curr_pyr, p.klt_workspace->stream());
+            curr_pyr_built = true;
+            if (p.klt_curr_pyr.width == p.klt_prev_pyr.width &&
+                p.klt_curr_pyr.height == p.klt_prev_pyr.height) {
+                const auto fmotion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu,
+                                                    frame.attitude_is_gimbal, frame.attitude_is_stabilized);
+                engine::SlamEngine::KltSeedContext seed;
+                if (!p.engine->prepareKltSeed(frame.source_video_index, cam_idx, frame.timestamp, fmotion, seed, 384)) {
+                    ++p.klt_fail_seed;
+                } else {
+                    std::vector<cuda::KltPointInput> klt_in;
+                    klt_in.reserve(seed.points.size());
+                    for (const auto& sp : seed.points) {
+                        klt_in.push_back({static_cast<float>(sp.prev_pixel.x()), static_cast<float>(sp.prev_pixel.y()),
+                                          static_cast<float>(sp.init_pixel.x()), static_cast<float>(sp.init_pixel.y())});
+                    }
+                    std::vector<cuda::KltPointResult> klt_out;
+                    cuda::KltSe2Options klt_opts;
+                    klt_opts.max_iterations = 5;
+                    klt_opts.exit_step_px = 0.05f;
+                    klt_opts.max_fb_err_px = 0.50f;
+                    cuda::trackKltSe2ForwardBackward(p.klt_prev_pyr, p.klt_curr_pyr, klt_in, klt_out, klt_opts,
+                                                     p.klt_workspace.get());
+                    const auto klt_done = std::chrono::steady_clock::now();
+
+                    std::vector<engine::SlamEngine::KltTrackedObservation> tracked_obs;
+                    tracked_obs.reserve(klt_out.size());
+                    for (size_t i = 0; i < klt_out.size(); ++i) {
+                        if (!klt_out[i].valid)
+                            continue;
+                        const Eigen::Vector2d px(klt_out[i].x, klt_out[i].y);
+                        if (!pixel_clear_of_masks(px))
+                            continue;
+                        tracked_obs.push_back({i, px});
+                    }
+
+                    engine::FrameData klt_fdata;
+                    klt_fdata.frame_id = state.frames;
+                    klt_fdata.clip_id = frame.source_video_index;
+                    klt_fdata.mono_camera_index = cam_idx;
+                    klt_fdata.timestamp = frame.timestamp;
+                    klt_fdata.source_local_timestamp =
+                        !frame.source_video_path.empty() ? frame.source_local_timestamp : frame.timestamp;
+                    klt_fdata.source_pts = frame.source_pts;
+                    klt_fdata.source_video_path = frame.source_video_path;
+                    klt_fdata.video_stream_index = frame.source_stream_index;
+                    klt_fdata.source_image_path = frame.source_image_path;
+                    klt_fdata.source_mask_path = frame.source_mask_path;
+                    klt_fdata.display_rotation = frame.display_rotation;
+                    klt_fdata.source_image_width = frame.source_image_width;
+                    klt_fdata.source_image_height = frame.source_image_height;
+                    klt_fdata.motion = fmotion;
+                    klt_fdata.sharpness = computeOpticalSharpness(frame.rgb);
+
+                    engine::TrackingMetrics metrics;
+                    engine::SlamEngine::KltCommitStatus klt_status = engine::SlamEngine::KltCommitStatus::Accepted;
+                    if (p.engine->commitKltFrame(klt_fdata, seed, tracked_obs, metrics,
+                                                 /*prev_was_klt=*/p.klt_streak > 0, &klt_status)) {
+                        const auto tracked_done = std::chrono::steady_clock::now();
+                        std::swap(p.klt_prev_pyr, p.klt_curr_pyr);
+                        ++p.klt_streak;
+                        ++p.klt_frames_total;
+                        p.skip_eager_prepare.store(true, std::memory_order_release);
+
+                        state.feature_ms = std::chrono::duration<double, std::milli>(klt_done - klt_begin).count();
+                        state.tracking_ms = std::chrono::duration<double, std::milli>(tracked_done - klt_done).count();
+                        state.map_lock_wait_ms = metrics.map_lock_wait_ms;
+                        state.motion_track_ms = state.feature_ms;
+                        state.local_map_search_ms = 0.0;
+                        state.pose_optimize_ms = metrics.pose_optimize_ms;
+                        state.relocalization_ms = 0.0;
+                        state.relocalization_candidates = 0;
+                        state.local_landmarks_considered = seed.points.size();
+                        state.backend_inliers = metrics.inliers;
+                        if (metrics.imu_prior_used)
+                            ++state.orientation_predictions;
+
+                        ++state.frames;
+                        ++state.tracked_frames;
+                        state.features = seed.points.size();
+                        state.inliers = metrics.inliers;
+                        state.rmse = metrics.rmse_px;
+                        state.image_rmse = metrics.rmse_px;
+                        state.orientation_samples = frame.orientation_samples;
+                        state.has_orientation = frame.orientation.has_value();
+                        if (frame.orientation)
+                            state.orientation = *frame.orientation;
+                        state.state = "Tracking";
+                        state.message = "Native SLAM tracking and loop detection active";
+                        p.motion.observe(klt_fdata.motion, metrics.pose_cw.R, true);
+                        state.orientation_status = p.motion.status();
+
+                        p.image_points.clear();
+                        p.image_points.reserve(klt_fdata.observations.size());
+                        for (size_t i = 0; i < klt_fdata.observations.size(); ++i) {
+                            const auto& obs = klt_fdata.observations[i];
+                            p.image_points.push_back({{float(obs.pixel.x()), float(obs.pixel.y())}, true});
+                        }
+                        const auto pub_start = std::chrono::steady_clock::now();
+                        p.publishMonoSnapshot(state, false);
+                        state.publish_ms =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pub_start).count();
+                        return;
+                    }
+                    switch (klt_status) {
+                    case engine::SlamEngine::KltCommitStatus::LowTracked: ++p.klt_fail_low_track; break;
+                    case engine::SlamEngine::KltCommitStatus::PoseRejected: ++p.klt_fail_pose; break;
+                    case engine::SlamEngine::KltCommitStatus::KeyframeDue: ++p.klt_fail_kf_due; break;
+                    case engine::SlamEngine::KltCommitStatus::WarpChanged: ++p.klt_fail_warp; break;
+                    case engine::SlamEngine::KltCommitStatus::Accepted: break;
+                    }
+                }
+            }
+            rejected_klt_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - klt_begin).count();
+        }
+
         std::vector<Keypoint> keypoints;
         DescriptorMatrix descriptors;
         std::chrono::steady_clock::time_point extracted;
@@ -1420,42 +1678,25 @@ namespace lfs::slam {
                 throw std::invalid_argument("Prepared RootSIFT features do not match the video frame");
             if (prepared->consumed.exchange(true))
                 throw std::logic_error("Prepared RootSIFT features were consumed more than once");
-            keypoints = prepared->keypoints;
-            descriptors = prepared->descriptors;
-            state.feature_ms = prepared->feature_ms();
+            keypoints = std::move(prepared->keypoints);
+            descriptors = std::move(prepared->descriptors);
+            state.feature_ms = prepared->feature_ms() + rejected_klt_ms;
             extracted = std::chrono::steady_clock::now();
         } else {
             const auto begin = std::chrono::steady_clock::now();
             {
                 std::lock_guard lock(p.extractor_mutex);
-                p.extractor->extract(frame.rgb, keypoints, descriptors, true);
+                p.extractor->extract(frame.rgb, keypoints, descriptors, p.canonical_features);
             }
             extracted = std::chrono::steady_clock::now();
-            state.feature_ms = std::chrono::duration<double, std::milli>(extracted - begin).count();
+            state.feature_ms =
+                std::chrono::duration<double, std::milli>(extracted - begin).count() + rejected_klt_ms;
         }
 
         const auto thumb = frame.preview_rgb.is_valid() ? frame.preview_rgb : cameraThumbnail(frame.rgb);
         p.thumbnails[frame.timestamp] = thumb;
-        const uint8_t* mask_ptr = nullptr;
-        int mask_w = 0, mask_h = 0;
-        if (frame.mask.is_valid() && frame.mask.device() == core::Device::CPU &&
-            frame.mask.dtype() == core::DataType::UInt8 && frame.mask.ndim() == 2 &&
-            frame.mask.shape()[0] > 0 && frame.mask.shape()[1] > 0) {
+        if (mask_ptr)
             p.full_masks[frame.timestamp] = frame.mask;
-            mask_ptr = frame.mask.ptr<uint8_t>();
-            mask_h = int(frame.mask.shape()[0]);
-            mask_w = int(frame.mask.shape()[1]);
-        }
-        const uint8_t* aperture_ptr = nullptr;
-        int aperture_w = 0, aperture_h = 0;
-        if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
-            ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
-            ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
-            ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
-            aperture_ptr = ait->second.ptr<uint8_t>();
-            aperture_h = int(ait->second.shape()[0]);
-            aperture_w = int(ait->second.shape()[1]);
-        }
         if (!p.camera_image_directory.empty() && frame.rgb.is_valid()) {
             constexpr size_t kMaxFullFrames = 16;
             p.full_frames[frame.timestamp] = frame.rgb.cpu().contiguous();
@@ -1472,8 +1713,6 @@ namespace lfs::slam {
         }
 
         // Build native FrameData (filter valid bearings + sample thumbnail colors).
-        const uint8_t cam_idx = p.active_mono_camera_index;
-        const Calibration& active_cal = p.camera.monoCalibration(cam_idx);
         engine::FrameData fdata;
         fdata.frame_id = state.frames;
         fdata.clip_id = frame.source_video_index;
@@ -1516,22 +1755,8 @@ namespace lfs::slam {
         for (size_t i = 0; i < keypoints.size(); ++i) {
             const auto& kp = keypoints[i];
             const Eigen::Vector2d px(kp.pt.x, kp.pt.y);
-            if (aperture_ptr && active_cal.width > 0 && active_cal.height > 0) {
-                const int ax = int(std::lround((px.x() + 0.5) * double(aperture_w) / double(active_cal.width) - 0.5));
-                const int ay = int(std::lround((px.y() + 0.5) * double(aperture_h) / double(active_cal.height) - 0.5));
-                if (!maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7)) {
-                    ++state.masked_keypoints_rejected;
-                    continue;
-                }
-            }
-            if (mask_ptr && active_cal.width > 0 && active_cal.height > 0) {
-                const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(active_cal.width) - 0.5));
-                const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(active_cal.height) - 0.5));
-                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7)) {
-                    ++state.masked_keypoints_rejected;
-                    continue;
-                }
-            }
+            if (!pixel_clear_of_masks(px))
+                continue;
             const auto b = p.camera.unprojectSensor(cam_idx, px);
             if (!b)
                 continue;
@@ -1576,6 +1801,23 @@ namespace lfs::slam {
         }
 
         const auto metrics = p.engine->processFrame(fdata);
+        ++p.sift_frames_total;
+        const bool klt_supported =
+            klt_capable && p.engine->hasKltTrackingSupport(frame.source_video_index, cam_idx);
+        if (klt_supported) {
+            if (!p.klt_workspace)
+                p.klt_workspace = std::make_unique<cuda::KltSe2Workspace>();
+            if (curr_pyr_built)
+                std::swap(p.klt_prev_pyr, p.klt_curr_pyr);
+            else
+                cuda::buildGrayPyramidU8(frame.rgb, p.klt_prev_pyr, p.klt_workspace->stream());
+            p.klt_prev_valid = p.klt_prev_pyr.valid();
+            p.klt_streak = 0;
+        } else {
+            p.klt_prev_valid = false;
+            p.klt_streak = 0;
+        }
+        p.skip_eager_prepare.store(klt_supported && p.klt_prev_valid, std::memory_order_release);
         if (frame.highres_luma.is_valid()) {
             if (metrics.inserted_keyframe) {
                 core::Tensor promoted_init;
@@ -2811,6 +3053,15 @@ namespace lfs::slam {
         }
 
         const auto ba_start = std::chrono::steady_clock::now();
+        if (p.klt_frames_total > 0 || p.klt_fail_low_track > 0 || p.klt_fail_pose > 0 || p.klt_fail_kf_due > 0) {
+            const size_t total_f = p.klt_frames_total + p.sift_frames_total;
+            LOG_INFO("Monocular hybrid frontend: {} KLT non-KF frames, {} SIFT frames ({:.1f}% KLT; "
+                     "skip_prep={} fail_seed={} low_trk={} pose_rej={} kf_due={} warp={})",
+                     p.klt_frames_total, p.sift_frames_total,
+                     total_f > 0 ? (100.0 * double(p.klt_frames_total) / double(total_f)) : 0.0,
+                     p.klt_skip_prepared, p.klt_fail_seed, p.klt_fail_low_track,
+                     p.klt_fail_pose, p.klt_fail_kf_due, p.klt_fail_warp);
+        }
         const auto ba = p.engine->finish(
             [&] {
                 if (!p.rig_options)

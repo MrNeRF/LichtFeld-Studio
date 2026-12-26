@@ -419,3 +419,32 @@ def test_getting_started_defaults_to_editing_and_switches_all_tabs(panel_modules
         events[f"show_{selected}"]()
         assert {name for name in tab_fields if views[name]()} == {f"show_{selected}"}
         assert set(dirty) == tab_fields
+
+
+def test_getting_started_includes_release_055_video_and_translations(panel_modules):
+    import json
+    import re
+
+    _, getting_started = panel_modules
+    project_root = Path(__file__).parent.parent.parent
+    rml = (
+        project_root / "src" / "visualizer" / "gui" / "rmlui" / "resources" / "getting_started.rml"
+    ).read_text(encoding="utf-8")
+
+    match = re.search(
+        r'id="card-release-055"[^>]*data-url="([^"]+)"',
+        rml,
+        re.DOTALL,
+    )
+    assert match is not None
+    assert getting_started._extract_video_id(match.group(1)) == "v_sRyB7LboA"
+    assert rml.index('id="card-release-055"') < rml.index('id="card-release-054"')
+    assert "@tr:getting_started.video_release_055" in rml
+
+    locales_dir = project_root / "src" / "visualizer" / "gui" / "resources" / "locales"
+    locale_files = sorted(locales_dir.glob("*.json"))
+    assert len(locale_files) == 10
+    for locale_file in locale_files:
+        data = json.loads(locale_file.read_text(encoding="utf-8"))
+        value = data["getting_started"].get("video_release_055", "")
+        assert value.strip(), f"Missing getting_started.video_release_055 in {locale_file.name}"

@@ -951,18 +951,37 @@ namespace lfs::training {
                             slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{32}));
                     }
                 }
+                const int target_w = static_cast<int>(
+                    std::min<size_t>(width, static_cast<size_t>(std::numeric_limits<int>::max())));
+                const int target_h = static_cast<int>(
+                    std::min<size_t>(height, static_cast<size_t>(std::numeric_limits<int>::max())));
                 if (aux_config.load_depths && cam->has_depth()) {
                     estimate.has_sidecars = true;
+                    const auto depth_prior = cam->depth_prior_size();
                     slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
-                                                                   sizeof(float)));
+                        slot_bytes, lfs::core::saturating_multiply(
+                                        pipelined_prior_pixels(*cam, depth_prior, target_w, target_h),
+                                        sizeof(float)));
+                    estimate.max_downscale_decode_bytes = std::max(
+                        estimate.max_downscale_decode_bytes,
+                        pipelined_prior_downscale_decode_bytes(*cam, depth_prior, target_w, target_h, false));
                 }
                 if (aux_config.load_normals && cam->has_normal()) {
                     estimate.has_sidecars = true;
+                    const auto normal_prior = cam->normal_prior_size();
                     // Cached normal decode retains float HWC input beside float CHW output.
                     slot_bytes = lfs::core::saturating_add(
-                        slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
-                                                                   size_t{6} * sizeof(float)));
+                        slot_bytes, lfs::core::saturating_multiply(
+                                        pipelined_prior_pixels(*cam, normal_prior, target_w, target_h),
+                                        size_t{6} * sizeof(float)));
+                    auto normal_ext = lfs::core::path_to_utf8(cam->normal_path().extension());
+                    std::ranges::transform(normal_ext, normal_ext.begin(),
+                                           [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    const bool float_normal_source = normal_ext == ".tif" || normal_ext == ".tiff";
+                    estimate.max_downscale_decode_bytes = std::max(
+                        estimate.max_downscale_decode_bytes,
+                        pipelined_prior_downscale_decode_bytes(
+                            *cam, normal_prior, target_w, target_h, true, float_normal_source));
                 }
 
                 estimate.max_slot_bytes = std::max(estimate.max_slot_bytes, slot_bytes);

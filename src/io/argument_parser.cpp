@@ -793,7 +793,7 @@ namespace {
                 "LichtFeld Studio: High-performance GPU implementation of 3D Gaussian Splatting.\n",
                 "\nSUBCOMMANDS:\n"
                 "convert -- Convert between .ply, .sog, .ssog, .spz, .usd/.usda/.usdc, .html\n"
-                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem)\n"
+                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair, a collision mesh (.obj) or a Voxel Schematic (.schem)\n"
                 "compare -- Score test images against reference images\n"
                 "eval -- Score a finished model or splat file against its images\n"
                 "mesh2splat -- Convert a mesh file to Gaussian splats\n"
@@ -3955,13 +3955,13 @@ lfs::io::args::parse_args(const int argc, const char* const argv[]) {
         }
 
         if (arg1 == "voxelize") {
-            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem).",
+            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair, a collision mesh (.obj) or a Voxel Schematic (.schem).",
                                           "Scene-unit distances, squared scene-unit areas. Use --auto for roughly 360 blocks across a schematic.");
             parser.Prog(std::string(argv[0]) + " voxelize");
             ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
             ::args::Positional<std::string> input(parser, "input", "Gaussian splat file or SOG/SSOG folder");
-            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json or .schem");
-            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json or .schem", {'o', "output"});
+            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json, .obj or .schem");
+            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json, .obj or .schem", {'o', "output"});
             VoxelizeMode mode;
             ::args::ValueFlag<std::string> crop(parser, "bounds", "Schematic bounds in source axes xmin,ymin,zmin,xmax,ymax,zmax", {"crop"});
             ::args::Flag white(parser, "white", "Discard weak, unsupported bright haze while retaining solid white surfaces", {"reject-white"});
@@ -4003,8 +4003,8 @@ lfs::io::args::parse_args(const int argc, const char* const argv[]) {
                 };
                 if (crop && !parse_box(::args::get(crop), mode.surface.low, mode.surface.high))
                     return std::unexpected("Bounds require six comma-separated coordinates with minimum below maximum");
-                if (!schematic && !core::path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
-                    return std::unexpected("Output must end in .voxel.json or .schem");
+                if (!schematic && !lfs::core::has_extension(mode.output_path, ".obj") && !core::path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
+                    return std::unexpected("Output must end in .voxel.json, .obj or .schem");
                 if (filter && ::args::get(filter) != "cleanup" && ::args::get(filter) != "none")
                     return std::unexpected("--filter supports cleanup or none");
                 mode.settings.cleanup = !filter || ::args::get(filter) == "cleanup";

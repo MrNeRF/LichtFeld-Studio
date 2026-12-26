@@ -230,7 +230,11 @@
           <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step3_has_progress"></progress>
         </div>
         <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
+        <span class="cs-readout" data-if="slam_started &amp;&amp; imu_badge_text != ''">{{imu_badge_text}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
+        <div class="cs-chips" data-if="show_slam_no_dense">
+          <span id="cs-slam-no-dense" class="cs-chip" data-class-is-on="slam_no_dense" data-event-click="toggle_slam_no_dense" data-attr-title="slam_no_dense_hint">{{slam_no_dense_label}}</span>
+        </div>
         <div class="cs-stage-slider" data-if="show_slam_fps" data-attr-title="slam_fps_hint">
           <div class="cs-stage-slider-head"><label class="cs-k" for="cs-slam-fps">@tr:capture.slam_fps</label><span class="cs-v cs-alpha-v">{{slam_fps_text}}</span></div>
           <input type="range" id="cs-slam-fps" class="cs-alpha" min="1" max="60" data-attr-max="slam_fps_max" step="1" data-value="slam_fps"/>
@@ -260,7 +264,7 @@
         <div class="cs-seg" data-if="slam_started">
           <button type="button" id="cs-color-live-rgb" class="cs-seg-item" data-class-is-on="color_live_rgb" data-event-click="set_color_live_rgb" data-attr-aria-pressed="color_live_rgb ? 'true' : 'false'" title="@tr:slam.color_live_rgb_hint"><span>@tr:slam.color_live_rgb</span></button>
           <button type="button" id="cs-color-rgb" class="cs-seg-item" data-class-is-on="color_rgb" data-event-click="set_color_rgb" data-attr-aria-pressed="color_rgb ? 'true' : 'false'" title="@tr:slam.color_rgb_hint"><span>@tr:slam.color_rgb</span></button>
-          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar ? 'true' : 'false'" title="@tr:slam.color_lidar_hint"><span>@tr:slam.color_lidar</span></button>
+          <button type="button" id="cs-color-lidar" class="cs-seg-item" data-if="has_lidar" data-class-is-on="color_lidar" data-event-click="set_color_lidar" data-attr-aria-pressed="color_lidar ? 'true' : 'false'" title="@tr:slam.color_lidar_hint"><span>@tr:slam.color_lidar</span></button>
         </div>
         <div id="cs-slam-visuals" class="cs-visuals" data-if="show_visuals &amp;&amp; slam_started">
           <div class="cs-chips">
@@ -300,6 +304,8 @@
           <div class="cs-chips">
             <span id="cs-fs-sharp" class="cs-chip" data-class-is-on="fs_sharp_only" data-event-click="toggle_fs_sharp">@tr:capture.fs_sharp_only</span>
             <span id="cs-fs-spatial" class="cs-chip" data-class-is-on="fs_spatial" data-event-click="toggle_fs_spatial">@tr:capture.fs_spatial</span>
+            <span id="cs-fs-overlap-only" class="cs-chip" data-if="fs_spatial" data-class-is-on="fs_overlap_only" data-event-click="toggle_fs_overlap_only">@tr:capture.fs_overlap_only</span>
+            <span id="cs-step5-cameras" class="cs-chip" data-class-is-on="step5_show_cameras" data-event-click="toggle_step5_cameras">{{step5_show_cameras_label}}</span>
           </div>
           <div class="cs-stage-slider" data-if="fs_sharp_only">
             <div class="cs-stage-slider-head"><label class="cs-k" for="cs-fs-min-sharp">@tr:capture.fs_min_sharpness</label><span class="cs-v cs-alpha-v">{{fs_min_sharp_text}}</span></div>

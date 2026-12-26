@@ -387,3 +387,94 @@ TEST(NormalPriorDecodeTest, Truncated16BitPngRejectedByProbeAndDegradesAtWarnLev
     EXPECT_EQ(warn_reports.load(std::memory_order_relaxed), 1);
     EXPECT_EQ(error_reports.load(std::memory_order_relaxed), 0);
 }
+
+TEST(NormalPriorDecodeTest, LoadImageU16PngMatrixPreservesChannelsAndSamples) {
+    using namespace lfs::core;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("lfs_png_u16_matrix_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{dir};
+
+    constexpr int W = 17;
+    constexpr int H = 13;
+    // 1. 16-bit grayscale PNG -> load_image_u16 expands to 3-channel RGB identically.
+    {
+        std::vector<uint16_t> gray(W * H);
+        for (size_t i = 0; i < gray.size(); ++i)
+            gray[i] = static_cast<uint16_t>((i * 257u + 19u) & 0xFFFFu);
+        const auto p = dir / "gray16.png";
+        ASSERT_TRUE(save_png(p, gray.data(), W, H, 1, 16, 1));
+        auto [data, w, h, c] = load_image_u16(p);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(w, W);
+        EXPECT_EQ(h, H);
+        EXPECT_EQ(c, 3);
+        for (size_t i = 0; i < gray.size(); ++i) {
+            EXPECT_EQ(data[3 * i + 0], gray[i]);
+            EXPECT_EQ(data[3 * i + 1], gray[i]);
+            EXPECT_EQ(data[3 * i + 2], gray[i]);
+        }
+        free_image(data);
+
+        // High-bitdepth grayscale helper reads compact 1-channel float32 normalized by 65535.
+        auto [gdata, gw, gh] = load_image_gray_high_bitdepth(p);
+        ASSERT_NE(gdata, nullptr);
+        EXPECT_EQ(gw, W);
+        EXPECT_EQ(gh, H);
+        for (size_t i = 0; i < gray.size(); ++i)
+            EXPECT_NEAR(gdata[i], static_cast<float>(gray[i]) / 65535.0f, 1e-6f);
+        free_image(gdata);
+    }
+
+    // 2. 16-bit RGB and RGBA PNGs -> load_image_u16 strips alpha and preserves RGB bit-for-bit.
+    for (const int src_c : {3, 4}) {
+        std::vector<uint16_t> pixels(W * H * src_c);
+        for (size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = static_cast<uint16_t>((i * 521u + 7u) & 0xFFFFu);
+        const auto p = dir / (src_c == 3 ? "rgb16.png" : "rgba16.png");
+        ASSERT_TRUE(save_png(p, pixels.data(), W, H, src_c, 16, 1));
+        auto [data, w, h, c] = load_image_u16(p);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(w, W);
+        EXPECT_EQ(h, H);
+        EXPECT_EQ(c, 3);
+        for (int i = 0; i < W * H; ++i) {
+            for (int ch = 0; ch < 3; ++ch)
+                EXPECT_EQ(data[3 * i + ch], pixels[src_c * i + ch]);
+        }
+        free_image(data);
+    }
+
+    // 3. 8-bit RGB PNG decoded through load_image_u16 expands 8->16 cleanly (v * 257).
+    {
+        std::vector<uint8_t> rgb8(W * H * 3);
+        for (size_t i = 0; i < rgb8.size(); ++i)
+            rgb8[i] = static_cast<uint8_t>((i * 13u + 5u) & 0xFFu);
+        const auto p = dir / "rgb8.png";
+        ASSERT_TRUE(save_png(p, rgb8.data(), W, H, 3, 8, 1));
+        auto [data, w, h, c] = load_image_u16(p);
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(w, W);
+        EXPECT_EQ(h, H);
+        EXPECT_EQ(c, 3);
+        for (size_t i = 0; i < rgb8.size(); ++i)
+            EXPECT_EQ(data[i], static_cast<uint16_t>(rgb8[i]) * 257u);
+        free_image(data);
+    }
+
+    // 4. Truncated 16-bit PNG fails cleanly instead of returning partial rows.
+    {
+        std::vector<uint16_t> rgb16(W * H * 3, 40000);
+        const auto p = dir / "trunc16.png";
+        ASSERT_TRUE(save_png(p, rgb16.data(), W, H, 3, 16, 1));
+        const auto full_size = std::filesystem::file_size(p);
+        std::filesystem::resize_file(p, full_size / 2);
+        EXPECT_THROW((void)load_image_u16(p), std::runtime_error);
+    }
+}

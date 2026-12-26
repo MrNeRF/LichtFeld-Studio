@@ -2282,16 +2282,19 @@ namespace lfs::io {
             throw std::runtime_error("Expected 2D tensor, got " + std::to_string(shape.rank()) + "D");
         }
         const bool byte_input = eight_bit && image.dtype() == DataType::UInt8;
-        if ((!byte_input && image.dtype() != DataType::Float32) || image.device() != Device::GPU)
-            throw std::runtime_error("Grayscale JPEG2000 requires a float tensor or eight-bit samples on the device");
+        const bool uint16_samples = !eight_bit && image.dtype() == DataType::Float16;
+        if ((!byte_input && !uint16_samples && image.dtype() != DataType::Float32) || image.device() != Device::GPU)
+            throw std::runtime_error("Grayscale JPEG2000 requires float, uint16, or eight-bit samples on the device");
 
         const uint32_t height = static_cast<uint32_t>(shape[0]);
         const uint32_t width = static_cast<uint32_t>(shape[1]);
         constexpr uint32_t channels = 1;
 
+        const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const Tensor samples = image.contiguous();
+        samples.sync_to_stream(stream);
         Tensor encoded;
-        if (byte_input) {
+        if (byte_input || uint16_samples) {
             encoded = samples;
         } else if (eight_bit) {
             encoded = (samples * 255.0f).clamp(0.0f, 255.0f).to(DataType::UInt8);
@@ -2300,7 +2303,7 @@ namespace lfs::io {
             shared_image_ops(GpuBackend::CUDA)->convert(samples, encoded, lfs::gpu_ops::ImageConversion::F32HWCToU16HWC, height, width, channels, {});
         }
         encoded = encoded.contiguous();
-        if (const auto err = cudaStreamSynchronize(static_cast<cudaStream_t>(cuda_stream));
+        if (const auto err = cudaStreamSynchronize(stream);
             err != cudaSuccess) {
             throw std::runtime_error(std::string("Grayscale JPEG2000 staging failed: ") +
                                      cudaGetErrorString(err));

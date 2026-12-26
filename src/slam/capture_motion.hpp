@@ -13,6 +13,7 @@
 namespace lfs::slam {
     struct GpmfMetadata;
     struct RecordingMetadata;
+    struct SrtMetadata;
     namespace rig {
         struct RigFrontendOptions;
     }
@@ -20,6 +21,12 @@ namespace lfs::slam {
     // Capture decoding and online visual-vs-IMU qualification.
     class CaptureMotion {
     public:
+        struct GpsOrigin {
+            double lat_deg = 0.0;
+            double lon_deg = 0.0;
+            double alt_m = 0.0;
+        };
+
         CaptureMotion(bool enabled, const RecordingMetadata* metadata = nullptr,
                       const rig::RigFrontendOptions* rig = nullptr);
         void resetForClip(double time_offset, const RecordingMetadata* metadata = nullptr,
@@ -27,6 +34,10 @@ namespace lfs::slam {
         void setGpmfSource(const std::shared_ptr<const GpmfMetadata>& gpmf,
                            const Eigen::Matrix3d& rig_from_cam0 = Eigen::Matrix3d::Identity(),
                            double time_offset = 0.0);
+        void setSrtSource(const std::shared_ptr<const SrtMetadata>& srt, double time_offset = 0.0);
+        void setGpsOrigin(double lat_deg, double lon_deg, double alt_m);
+        [[nodiscard]] std::optional<GpsOrigin> gpsOrigin() const { return gps_origin_; }
+        [[nodiscard]] bool hasGpsTrack() const { return gps_track_ && gps_track_->samples.size() >= 2; }
         engine::FrameMotion frame(double time, const std::optional<glm::dquat>& attitude = {},
                                   const std::optional<glm::dvec3>& position_enu = {},
                                   bool attitude_is_gimbal = false,
@@ -40,12 +51,6 @@ namespace lfs::slam {
         nlohmann::json diagnostics() const;
 
     private:
-        struct GpsOrigin {
-            double lat_deg = 0.0;
-            double lon_deg = 0.0;
-            double alt_m = 0.0;
-        };
-
         bool requested_ = false, qualified_ = false, calibrated_vi_ = false, gpmf_imu_ = false;
         std::shared_ptr<const engine::ImuMeasurements> source_;
         std::shared_ptr<const engine::GpsTrack> gps_track_;

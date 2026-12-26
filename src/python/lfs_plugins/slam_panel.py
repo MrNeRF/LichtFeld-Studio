@@ -278,6 +278,10 @@ class SlamPanel(Panel):
         global _pending_video, _pending_videos, _pending_auto_start, _pending_output_path
         self._session = lf.slam.Session()
         self._publisher = lf.slam.ScenePublisher()
+        try:
+            self._publisher.set_transient(True)
+        except Exception:
+            pass
         self._published_root = None
         self._last_project_blocked = None
         self._texture = None
@@ -1005,6 +1009,10 @@ class SlamPanel(Panel):
             self._start_time = monotonic()
             self._playback.close()
             self._publisher = lf.slam.ScenePublisher()
+            try:
+                self._publisher.set_transient(True)
+            except Exception:
+                pass
             self._apply_publisher_visual_state()
             self._published = {}
             self._next_ui_poll = 0.0
@@ -1034,7 +1042,7 @@ class SlamPanel(Panel):
                 calibration,
                 int(self._width),
                 target_fps,
-                True,
+                False,
                 self._use_orientation,
                 not tracking_only,
                 progressive_depth=self._live_dense and not tracking_only,

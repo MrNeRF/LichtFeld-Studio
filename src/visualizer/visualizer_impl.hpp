@@ -207,6 +207,8 @@ namespace lfs::vis {
         projectIsDirty() override;
         lfs::Result<bool>
         projectHasPath() override;
+        lfs::Result<bool>
+        projectIsBlank() override;
         lfs::Result<ProjectInfo>
         projectGetInfo() override;
         void projectMarkSessionChapterCommitted(std::string_view chapter) override;

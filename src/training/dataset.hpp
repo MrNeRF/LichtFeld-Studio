@@ -522,14 +522,74 @@ namespace lfs::training {
                static_cast<int64_t>(prior.width) * prior.height <= static_cast<int64_t>(target_width) * target_height;
     }
 
-    // Pixels the pipelined loader's slot holds for a depth or normal prior of `cam`.
+    // Pixels the pipelined loader's slot holds for a depth or normal prior of `cam`
+    // at the given target image dimensions (after resize_factor, max_width, or undistort).
     [[nodiscard]] inline size_t pipelined_prior_pixels(const lfs::core::Camera& cam,
-                                                       const lfs::core::Camera::PriorSize prior) {
-        const int width = std::max(cam.image_width(), 0);
-        const int height = std::max(cam.image_height(), 0);
+                                                       const lfs::core::Camera::PriorSize prior,
+                                                       const int target_width,
+                                                       const int target_height) {
+        const int width = std::max(target_width, 0);
+        const int height = std::max(target_height, 0);
         return prior_keeps_own_size(cam, prior, width, height)
                    ? static_cast<size_t>(prior.width) * static_cast<size_t>(prior.height)
                    : static_cast<size_t>(width) * static_cast<size_t>(height);
+    }
+
+    // Pixels the pipelined loader's slot holds for a depth or normal prior of `cam`.
+    [[nodiscard]] inline size_t pipelined_prior_pixels(const lfs::core::Camera& cam,
+                                                       const lfs::core::Camera::PriorSize prior) {
+        return pipelined_prior_pixels(cam, prior, cam.image_width(), cam.image_height());
+    }
+
+    // Transient GPU peak while decoding a full-resolution prior before downscaling
+    // to the target dimensions. Returns 0 when the prior is not downscaled.
+    [[nodiscard]] inline size_t pipelined_prior_downscale_decode_bytes(
+        const lfs::core::Camera& cam,
+        const lfs::core::Camera::PriorSize prior,
+        const int target_width,
+        const int target_height,
+        const bool is_normal,
+        const bool is_float_source = false) {
+        if (prior_keeps_own_size(cam, prior, target_width, target_height)) {
+            return 0;
+        }
+        const size_t out_pixels = pipelined_prior_pixels(cam, prior, target_width, target_height);
+        size_t src_pixels = 0;
+        if (prior.width > 0 && prior.height > 0) {
+            src_pixels = lfs::core::saturating_multiply(
+                static_cast<size_t>(prior.width), static_cast<size_t>(prior.height));
+        } else {
+            const size_t src_w = cam.is_undistort_prepared()
+                                     ? static_cast<size_t>(std::max({cam.undistort_params().src_width,
+                                                                     cam.camera_width(), cam.image_width()}))
+                                     : static_cast<size_t>(std::max(cam.camera_width(), cam.image_width()));
+            const size_t src_h = cam.is_undistort_prepared()
+                                     ? static_cast<size_t>(std::max({cam.undistort_params().src_height,
+                                                                     cam.camera_height(), cam.image_height()}))
+                                     : static_cast<size_t>(std::max(cam.camera_height(), cam.image_height()));
+            src_pixels = lfs::core::saturating_multiply(src_w, src_h);
+        }
+        if (src_pixels <= out_pixels) {
+            return 0;
+        }
+        if (is_normal) {
+            // Cold normal downscale holds full-res upload staging (up to 6 B/px for 16-bit,
+            // 12 B/px for float TIFF) beside full-res float32 CHW (12 B/px), then full-res
+            // CHW beside resized float32 CHW (12 B/out-px).
+            const size_t convert_bpp = size_t{12} + (is_float_source ? size_t{12} : size_t{6});
+            return std::max(
+                lfs::core::saturating_multiply(src_pixels, convert_bpp),
+                lfs::core::saturating_add(
+                    lfs::core::saturating_multiply(src_pixels, size_t{12}),
+                    lfs::core::saturating_multiply(out_pixels, size_t{12})));
+        }
+        // Cold depth downscale holds full-res uint16 staging + float32 (6 B/src-px)
+        // or full-res float32 beside resized float32 output (4 B/src-px + 4 B/out-px).
+        return std::max(
+            lfs::core::saturating_multiply(src_pixels, size_t{6}),
+            lfs::core::saturating_add(
+                lfs::core::saturating_multiply(src_pixels, sizeof(float)),
+                lfs::core::saturating_multiply(out_pixels, sizeof(float))));
     }
 
     // Compact 8-bit JPEG datasets decode fast enough on CPU threads without

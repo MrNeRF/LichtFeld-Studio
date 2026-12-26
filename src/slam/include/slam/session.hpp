@@ -97,7 +97,8 @@ namespace lfs::slam {
         std::string color_matrix = "legacy"; // legacy swscale default, bt601, bt709.
         int processing_width = 1920;
         double target_fps = 30;
-        bool realtime = true;
+        bool realtime = false;
+        bool deterministic_ordered_mapping = false; // Run mapping/loop closure synchronously on the tracking thread for reproducible tests.
         bool use_orientation = true;
         bool gravity_leveling = true; // Presentation/export only; never changes tracker coordinates.
         bool progressive_depth = true;

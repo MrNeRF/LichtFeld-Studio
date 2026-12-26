@@ -5892,6 +5892,18 @@ namespace lfs::vis {
         return project_lifecycle_->hasSourcePath();
     }
 
+    lfs::Result<bool>
+    VisualizerImpl::projectIsBlank() {
+        if (!project_lifecycle_) {
+            return visualizerFailure<bool>(
+                lfs::ErrorCode::Unavailable,
+                "Project lifecycle is unavailable.",
+                "The visualizer did not initialize its project lifecycle service",
+                "project.lifecycle");
+        }
+        return project_lifecycle_->isBlankProject();
+    }
+
     lfs::Result<void>
     VisualizerImpl::projectCompact() {
         if (!project_lifecycle_) {

@@ -154,26 +154,6 @@ namespace lfs::core::image_codecs {
                    std::equal(kPngSignature.begin(), kPngSignature.end(), data.begin());
         }
 
-        bool png_gray_has_transparency(const std::vector<std::uint8_t>& data) {
-            if (!is_png(data) || data.size() < 33 || data[25] != PNG_COLOR_TYPE_GRAY)
-                return false;
-            std::size_t offset = 33;
-            while (offset + 12 <= data.size()) {
-                const auto length = (static_cast<std::size_t>(data[offset]) << 24) |
-                                    (static_cast<std::size_t>(data[offset + 1]) << 16) |
-                                    (static_cast<std::size_t>(data[offset + 2]) << 8) |
-                                    static_cast<std::size_t>(data[offset + 3]);
-                if (length > data.size() - offset - 12)
-                    return false;
-                if (std::memcmp(data.data() + offset + 4, "tRNS", 4) == 0)
-                    return true;
-                if (std::memcmp(data.data() + offset + 4, "IDAT", 4) == 0)
-                    return false;
-                offset += 12 + length;
-            }
-            return false;
-        }
-
         bool is_jpeg(const std::vector<std::uint8_t>& data) {
             return data.size() >= 2 && data[0] == 0xff && data[1] == 0xd8;
         }
@@ -368,19 +348,20 @@ namespace lfs::core::image_codecs {
                 png_set_gray_to_rgb(png);
             if (color_type == PNG_COLOR_TYPE_GRAY_ALPHA || color_type == PNG_COLOR_TYPE_RGBA)
                 png_set_strip_alpha(png);
-            if (bit_depth == 8 && target.sample_type == SampleType::UInt16)
+            if (bit_depth <= 8 && target.sample_type == SampleType::UInt16)
                 png_set_expand_16(png);
+            if constexpr (std::endian::native == std::endian::little) {
+                if (target.sample_type == SampleType::UInt16)
+                    png_set_swap(png);
+            }
             png_read_update_info(png, info);
             const int output_channels = png_get_channels(png, info);
             const int output_bit_depth = png_get_bit_depth(png, info);
+            const int expected_channels = compact_gray ? 1 : target.channels;
             const int expected_bit_depth = target.sample_type == SampleType::UInt16 ? 16 : 8;
-            if (output_channels != (compact_gray ? 1 : target.channels) || output_bit_depth != expected_bit_depth) {
+            if (output_channels != expected_channels || output_bit_depth != expected_bit_depth) {
                 error = "PNG target layout mismatch";
                 return false;
-            }
-            if constexpr (std::endian::native == std::endian::little) {
-                if (output_bit_depth == 16)
-                    png_set_swap(png);
             }
             const auto bytes_per_sample = static_cast<std::size_t>(output_bit_depth / 8);
             const auto decoded_row_bytes = static_cast<std::size_t>(width) * (compact_gray ? 1 : target.channels) * bytes_per_sample;
@@ -413,28 +394,6 @@ namespace lfs::core::image_codecs {
 
         bool decode_png_file_to_buffer(const std::filesystem::path& path, DecodeTarget& target,
                                        Probe& result, std::string& error) {
-            if (target.sample_type == SampleType::UInt16 && target.channels == 3) {
-                std::vector<std::uint8_t> file_data;
-                if (!read_file(path, file_data, error))
-                    return false;
-                const bool is_16_bit_png = is_png(file_data) && file_data.size() >= 25 && file_data[24] == 16;
-                int width = 0;
-                int height = 0;
-                int source_channels = 0;
-                // STB owns its allocation. Keep that fast path only when the
-                // caller did not supply a buffer or an allocator to honor.
-                if (is_16_bit_png && !target.data && !target.allocate) {
-                    auto* decoded = stbi_load_16_from_memory(file_data.data(), static_cast<int>(file_data.size()),
-                                                             &width, &height, &source_channels, target.channels);
-                    if (decoded && source_channels != 2 && !png_gray_has_transparency(file_data)) {
-                        target.data = decoded;
-                        result = {width, height, target.channels, target.sample_type};
-                        return true;
-                    }
-                    stbi_image_free(decoded);
-                }
-                return decode_png_memory_to_buffer(file_data.data(), file_data.size(), target, result, error);
-            }
             auto* file = open_binary_file(path);
             if (!file) {
                 error = "Could not open file " + path_to_utf8(path);

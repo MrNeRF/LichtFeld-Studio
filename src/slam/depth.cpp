@@ -4607,7 +4607,9 @@ namespace lfs::slam {
                     return v->learned_refinement_depth.is_valid();
                 });
             }
+            size_t mvs_pass_index = 0;
             for (auto* view : order) {
+                ++mvs_pass_index;
                 if (stop.stop_requested())
                     return;
                 LearnedDepthRefinementDiagnostics record;
@@ -5001,8 +5003,8 @@ namespace lfs::slam {
                     extra_call_issued = true;
                 const auto began = std::chrono::steady_clock::now();
                 if ((finishing_drain || request.drain) && ping) {
-                    state.depth_message = std::format("Refining depth (MVS) {} / {}",
-                                                      diag.learned_depth_refinement_attempts, order.size());
+                    state.depth_message = std::format("Stage 2/3 · Refining depth (MVS) {} / {}",
+                                                      std::min(mvs_pass_index, order.size()), order.size());
                     ping();
                 }
                 try {
@@ -5626,7 +5628,9 @@ namespace lfs::slam {
                 diag.views.push_back(std::move(vd));
                 continue;
             }
-            state.depth_message = std::format("Estimating depth {} / {}", p.cache.size() + 1, state.depth_total);
+            const size_t est_total = std::max(state.depth_total, p.cache.size() + 1);
+            state.depth_message = std::format("Stage 1/3 · Estimating depth {} / {}",
+                                              std::min(p.cache.size() + 1, est_total), est_total);
             ping();
             CachedView view;
             view.id = camera->id;
@@ -6012,7 +6016,9 @@ namespace lfs::slam {
                                                   !p.surface_consolidated;
         const auto fuse_progress = [&](size_t done) {
             const auto started = std::chrono::steady_clock::now();
-            state.depth_message = std::format("Fusing surfaces {} / {}", done, accepted.size());
+            const size_t fuse_total = std::max<size_t>(1, accepted.size());
+            state.depth_message = std::format("Stage 3/3 · Fusing surfaces {} / {}",
+                                              std::min(done, fuse_total), fuse_total);
             ping();
             diag.fusion_progress_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };
@@ -6020,7 +6026,8 @@ namespace lfs::slam {
         // The preview volume accumulates atomically. After canonical TSDF surface
         // consolidation, derive leveling from the consolidated normals instead.
         const auto update_visual_gravity = [&](const DepthFusionResult& result) {
-            if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
+            if (state.gravity_alignment.source != GravitySource::Gps &&
+                (state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                 result.normals.is_valid() && result.normals.ndim() == 2 &&
                 result.normals.shape()[0] >= 500 && result.normals.shape()[1] == 3) {
                 const auto normals_cpu = result.normals.cpu().contiguous();
@@ -6034,13 +6041,28 @@ namespace lfs::slam {
         std::optional<SparseDepthCheck> sparse_check;
         // Drops the depth that the landmarks contradict before it can form a second surface.
         const auto mask_contradicted_depth = [&](std::vector<DepthFusionInput>& fusion,
-                                                 const std::vector<const CachedView*>& sources) {
+                                                 const std::vector<const CachedView*>& sources,
+                                                 const std::vector<uint8_t>& depth_corrected) {
             std::unordered_map<uint32_t, glm::dvec3> landmarks;
             std::vector<SparseCheckView> views;
             views.reserve(fusion.size());
             for (size_t i = 0; i < fusion.size(); ++i) {
                 const auto& input = fusion[i];
                 const auto& camera = sources[i]->camera;
+                std::function<Tensor()> learned_depth;
+                const bool use_raw_seed =
+                    (i >= depth_corrected.size() || !depth_corrected[i]) &&
+                    input.confidence.is_valid() &&
+                    sources[i]->learned_refinement_seed.size() == size_t(input.width) * size_t(input.height);
+                if (use_raw_seed) {
+                    const auto* seed_vec = &sources[i]->learned_refinement_seed;
+                    const int w = input.width, h = input.height;
+                    learned_depth = [seed_vec, w, h]() {
+                        auto t = Tensor::empty_unpinned({size_t(h), size_t(w)});
+                        std::copy(seed_vec->begin(), seed_vec->end(), t.ptr<float>());
+                        return t;
+                    };
+                }
                 views.push_back({.width = input.width,
                                  .height = input.height,
                                  .fx = input.fx,
@@ -6050,7 +6072,9 @@ namespace lfs::slam {
                                  .rotation = camera.rotation,
                                  .center = camera.center,
                                  .depth = input.materialize_depth ? input.materialize_depth
-                                                                  : [depth = input.depth] { return depth; }});
+                                                                  : [depth = input.depth] { return depth; },
+                                 .learned_depth = std::move(learned_depth),
+                                 .confidence = input.confidence});
                 if (camera.projected_depth_anchors)
                     for (const auto& anchor : *camera.projected_depth_anchors)
                         landmarks.try_emplace(anchor.landmark_id, anchor.world);
@@ -6120,18 +6144,21 @@ namespace lfs::slam {
                 p.fusion_consistency.surface_policy != SurfacePolicy::Balanced || fusion.size() < 3)
                 return;
             std::atomic<size_t> corrected{0};
+            std::vector<uint8_t> corrected_flags(sources.size(), 0);
             tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, 8));
             arena.execute([&] {
                 tbb::parallel_for(size_t{0}, sources.size(), [&](const size_t i) {
                     if (stop.stop_requested())
                         return;
-                    if (correct_learned_depth(fusion[i], *sources[i]))
+                    if (correct_learned_depth(fusion[i], *sources[i])) {
+                        corrected_flags[i] = 1;
                         corrected.fetch_add(1, std::memory_order_relaxed);
+                    }
                 });
             });
             LOG_INFO("Validated depth-aware corrections on {} of {} views", corrected.load(), sources.size());
             if (!stop.stop_requested())
-                mask_contradicted_depth(fusion, sources);
+                mask_contradicted_depth(fusion, sources, corrected_flags);
         };
 
         const auto configure_consolidation_parameters = [&](SurfaceConsolidationParameters& parameters) {
@@ -6359,6 +6386,7 @@ namespace lfs::slam {
                                 state.gravity_alignment.source == GravitySource::VisualNormals &&
                                 state.gravity_alignment.samples >= 5000;
                             if (!normals_locked &&
+                                state.gravity_alignment.source != GravitySource::Gps &&
                                 (state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                                 result.normals.is_valid() && result.normals.ndim() == 2 &&
                                 result.normals.shape()[0] >= 1500 && result.normals.shape()[1] == 3) {
@@ -6711,7 +6739,14 @@ namespace lfs::slam {
 
             [[nodiscard]] double evalStage1(const double z) const noexcept {
                 const double inv_z = p_eff / z + q_eff;
-                return (inv_z > 1e-6 && std::isfinite(inv_z)) ? (1.0 / inv_z) : z;
+                if (!(inv_z > 1e-9 && std::isfinite(inv_z)))
+                    return z * std::exp(0.35);
+                const double z_out = 1.0 / inv_z;
+                // Keep exact projective planarity across the entire scene depth span while
+                // smoothly clamping only out-of-range horizon/sky pixels.
+                const double lo = z * std::exp(-0.35);
+                const double hi = z * std::exp(0.35);
+                return std::clamp(z_out, lo, hi);
             }
 
             [[nodiscard]] double evalField(const int x, const int y, const double z) const noexcept {
@@ -7037,8 +7072,12 @@ namespace lfs::slam {
             dp = (h11 * b0 - h01 * b1) / det;
             q = (-h01 * b0 + h00 * b1) / det;
         }
-        // Linearly shrink (dp, q) toward (0, 0) until the entire valid depth range [z_min, z_max]
-        // stays strictly within [exp(-0.28), exp(+0.28)] without any per-pixel clamping kinks.
+        // Linearly shrink (dp, q) toward (0, 0) until the supported scene depth range
+        // [z_bound_lo, z_bound_hi] stays strictly within [exp(-0.28), exp(+0.28)] without per-pixel
+        // clamping kinks on real surfaces. Using the anchor depth envelope rather than the single
+        // farthest horizon/sky pixel prevents oblique aerial horizons from shrinking q to zero.
+        const double z_bound_lo = std::max(z_min, std::exp(lz_lo - 0.35));
+        const double z_bound_hi = std::min(z_max, std::exp(lz_hi + 0.35));
         double shrink = 1.0;
         const auto bound_delta = [&](const double delta, const double lo_d, const double hi_d) {
             if (delta > hi_d && delta > 1e-12)
@@ -7049,8 +7088,8 @@ namespace lfs::slam {
         const double ratio_lo = std::exp(-0.28) - 1.0;
         const double ratio_hi = std::exp(0.28) - 1.0;
         bound_delta(dp, -0.25, 0.35);
-        bound_delta(dp + q * z_min, ratio_lo, ratio_hi);
-        bound_delta(dp + q * z_max, ratio_lo, ratio_hi);
+        bound_delta(dp + q * z_bound_lo, ratio_lo, ratio_hi);
+        bound_delta(dp + q * z_bound_hi, ratio_lo, ratio_hi);
         shrink = std::clamp(shrink, 0.0, 1.0);
         const double p_eff = 1.0 + shrink * dp;
         const double q_eff = shrink * q;

@@ -100,3 +100,21 @@ def test_max_frames_api_has_no_artificial_cap(capture_modules):
     st.set_frame_sel_max_frames(25000)
     assert st.frame_sel_max_frames == 25000
     assert st.frame_selection_dict()["target_max_frames"] == 25000
+
+
+def test_overlap_only_mode_decouples_fps_cap(capture_modules):
+    controller_mod = capture_modules.controller
+    st = controller_mod.CaptureController()
+    st.duration = 60.0
+    assert st.frame_sel_overlap_only is False
+    assert st.frame_selection_dict()["target_export_fps"] == 2.0
+
+    st.toggle_frame_sel_overlap_only()
+    assert st.frame_sel_overlap_only is True
+    assert st.frame_sel_spatial is True
+    assert st.frame_selection_dict()["target_export_fps"] == -1.0
+    assert st.frame_selection_dict()["target_max_frames"] == 0
+
+    st.toggle_frame_sel_overlap_only()
+    assert st.frame_sel_overlap_only is False
+    assert st.frame_selection_dict()["target_export_fps"] == 2.0

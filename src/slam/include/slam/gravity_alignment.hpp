@@ -19,6 +19,7 @@ namespace lfs::slam {
         Imu = 1,
         VisualTrajectory = 2,
         VisualNormals = 3,
+        Gps = 4,
     };
     inline const char* gravitySourceName(GravitySource source) {
         switch (source) {
@@ -26,6 +27,7 @@ namespace lfs::slam {
         case GravitySource::Imu: return "imu";
         case GravitySource::VisualTrajectory: return "visual_trajectory";
         case GravitySource::VisualNormals: return "visual_normals";
+        case GravitySource::Gps: return "gps";
         }
         return "none";
     }
@@ -418,6 +420,42 @@ namespace lfs::slam {
             downs.push_back(pose.rotation * camera_down);
         }
         return estimateVisualGravity(centers, downs, surface_normals, normal_count);
+    }
+
+    // Builds a right-handed map -> COLMAP-ENU (+X East, +Y Down / -Y Up, +Z North)
+    // world alignment from a verified SO(3) R_map_from_enu matrix whose columns are
+    // East, North, and Up unit vectors expressed in raw map coordinates.
+    inline GravityAlignment makeGpsEnuAlignment(const glm::dmat3& R_map_from_enu,
+                                                size_t samples, double median_err_m) {
+        GravityAlignment result;
+        const glm::dvec3 east_map = R_map_from_enu[0];
+        const glm::dvec3 north_map = R_map_from_enu[1];
+        const glm::dvec3 up_map = R_map_from_enu[2];
+        if (!gravityDirectionValid(east_map) || !gravityDirectionValid(north_map) || !gravityDirectionValid(up_map))
+            return result;
+        const glm::dvec3 e = glm::normalize(east_map);
+        const glm::dvec3 u = glm::normalize(up_map);
+        const glm::dvec3 d = -u;
+        // Re-orthonormalize so R * e = (1,0,0), R * d = (0,1,0), R * n = (0,0,1), det(R) = +1.
+        const glm::dvec3 n = glm::normalize(glm::cross(e, d));
+        const glm::dvec3 e_orth = glm::normalize(glm::cross(d, n));
+        glm::dmat3 R_out(1.0);
+        // GLM matrices are column-major: R_out[col][row]. Row 0 = e_orth, Row 1 = d, Row 2 = n.
+        for (int c = 0; c < 3; ++c) {
+            R_out[c][0] = e_orth[c];
+            R_out[c][1] = d[c];
+            R_out[c][2] = n[c];
+        }
+        result.rotation = R_out;
+        result.down_map = d;
+        result.samples = samples;
+        result.median_degrees = 0.0;
+        result.p95_degrees = 0.0;
+        result.available = true;
+        result.source = GravitySource::Gps;
+        result.status = "GPS ENU metric world alignment (med=" +
+                        std::to_string(std::round(median_err_m * 100.0) / 100.0) + "m)";
+        return result;
     }
 
     // The control belongs at the output boundary. Estimation and tracker publication

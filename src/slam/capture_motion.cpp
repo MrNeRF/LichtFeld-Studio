@@ -4,6 +4,7 @@
 #include "gpmf_metadata.hpp"
 #include "recording_metadata.hpp"
 #include "rig_frontend.hpp"
+#include "srt_metadata.hpp"
 #include "vi_mcap.hpp"
 
 #include <algorithm>
@@ -507,6 +508,83 @@ namespace lfs::slam {
             track->max_extrapolation = std::clamp(median_dt, 1.0, 2.0);
             return track;
         }
+
+        double wrapLongitudeDiffDeg(const double dlon) {
+            if (dlon > 180.0)
+                return dlon - 360.0;
+            if (dlon < -180.0)
+                return dlon + 360.0;
+            return dlon;
+        }
+
+        std::shared_ptr<const engine::GpsTrack> buildSrtGpsTrack(
+            const SrtMetadata& srt,
+            const double time_offset,
+            std::optional<std::array<double, 3>>& origin_lla) {
+            if (!srt.recognized || srt.gps.size() < 2)
+                return nullptr;
+            struct Fix {
+                double t_s = 0.0;
+                double lat = 0.0;
+                double lon = 0.0;
+                double alt = 0.0;
+            };
+            std::vector<Fix> valid;
+            valid.reserve(srt.gps.size());
+            for (const auto& s : srt.gps) {
+                if (!std::isfinite(s.time_s) || !std::isfinite(s.lat_deg) ||
+                    !std::isfinite(s.lon_deg) || !std::isfinite(s.alt_m))
+                    continue;
+                if (std::abs(s.lat_deg) > 90.0 || std::abs(s.lon_deg) > 180.0)
+                    continue;
+                if (std::abs(s.lat_deg) <= 1e-6 && std::abs(s.lon_deg) <= 1e-6)
+                    continue;
+                valid.push_back({s.time_s + time_offset, s.lat_deg, s.lon_deg, s.alt_m});
+            }
+            if (valid.size() < 2)
+                return nullptr;
+            std::stable_sort(valid.begin(), valid.end(),
+                             [](const Fix& a, const Fix& b) { return a.t_s < b.t_s; });
+            if (!origin_lla)
+                origin_lla = std::array<double, 3>{valid.front().lat, valid.front().lon, valid.front().alt};
+
+            constexpr double kWgs84A = 6378137.0;
+            constexpr double kWgs84F = 1.0 / 298.257223563;
+            constexpr double kWgs84E2 = kWgs84F * (2.0 - kWgs84F);
+            const double lat0_rad = (*origin_lla)[0] * kDegToRad;
+            const double s_lat = std::sin(lat0_rad);
+            const double c_lat = std::cos(lat0_rad);
+            const double denom = std::sqrt(1.0 - kWgs84E2 * s_lat * s_lat);
+            const double rn = kWgs84A / denom;
+            const double rm = rn * (1.0 - kWgs84E2) / (1.0 - kWgs84E2 * s_lat * s_lat);
+
+            auto track = std::make_shared<engine::GpsTrack>();
+            track->samples.reserve(valid.size());
+            std::vector<double> dts;
+            dts.reserve(valid.size());
+            for (const auto& f : valid) {
+                const double east = wrapLongitudeDiffDeg(f.lon - (*origin_lla)[1]) * kDegToRad * rn * c_lat;
+                const double north = (f.lat - (*origin_lla)[0]) * kDegToRad * rm;
+                const double up = f.alt - (*origin_lla)[2];
+                const Eigen::Vector3d enu(east, north, up);
+                if (!enu.allFinite() || enu.norm() > 1e6)
+                    continue;
+                if (!track->samples.empty()) {
+                    const double dt = f.t_s - track->samples.back().time;
+                    if (!(dt > 1e-6))
+                        continue;
+                    if (dt < 30.0)
+                        dts.push_back(dt);
+                }
+                track->samples.push_back({f.t_s, enu});
+            }
+            if (track->samples.size() < 2)
+                return nullptr;
+            const double median_dt = dts.empty() ? 1.0 : quantile(std::move(dts), 0.5);
+            track->max_gap = std::clamp(3.0 * median_dt, 3.0, 10.0);
+            track->max_extrapolation = std::clamp(2.0 * median_dt, 2.0, 4.0);
+            return track;
+        }
     } // namespace
 
     CaptureMotion::CaptureMotion(bool enabled, const RecordingMetadata* metadata, const rig::RigFrontendOptions* rig)
@@ -526,6 +604,12 @@ namespace lfs::slam {
             if (origin_lla)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
+        if (!gps_track_ && metadata && metadata->srt) {
+            std::optional<std::array<double, 3>> origin_lla;
+            gps_track_ = buildSrtGpsTrack(*metadata->srt, 0.0, origin_lla);
+            if (origin_lla)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        }
         if (!rig) {
             if (metadata && metadata->gpmf) {
                 if (auto imu = buildGpmfImuMeasurements(*metadata->gpmf, Eigen::Matrix3d::Identity(), 0.0)) {
@@ -535,7 +619,7 @@ namespace lfs::slam {
                     return;
                 }
             }
-            source_status_ = "Waiting for supported DJI attitude";
+            source_status_ = gps_track_ ? "Companion SRT GPS telemetry active" : "Waiting for supported DJI attitude";
             return;
         }
         source_status_ = "No qualified raw IMU profile for this camera";
@@ -602,6 +686,27 @@ namespace lfs::slam {
         }
     }
 
+    void CaptureMotion::setGpsOrigin(double lat_deg, double lon_deg, double alt_m) {
+        if (std::isfinite(lat_deg) && std::isfinite(lon_deg) && std::isfinite(alt_m))
+            gps_origin_ = GpsOrigin{lat_deg, lon_deg, alt_m};
+    }
+
+    void CaptureMotion::setSrtSource(const std::shared_ptr<const SrtMetadata>& srt, const double time_offset) {
+        if (!requested_ || !srt)
+            return;
+        std::optional<std::array<double, 3>> origin_lla;
+        if (gps_origin_)
+            origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+        auto track = buildSrtGpsTrack(*srt, time_offset, origin_lla);
+        if (track) {
+            gps_track_ = std::move(track);
+            if (origin_lla && !gps_origin_)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+            if (!source_)
+                source_status_ = "Companion SRT GPS telemetry active";
+        }
+    }
+
     void CaptureMotion::resetForClip(double time_offset, const RecordingMetadata* metadata,
                                      const rig::RigFrontendOptions* rig) {
         anchor_.reset();
@@ -624,8 +729,19 @@ namespace lfs::slam {
             if (origin_lla && !gps_origin_)
                 gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
         }
-        if (!rig && !gpmf_imu_ && !(metadata && metadata->gpmf))
+        if (!gps_track_ && metadata && metadata->srt) {
+            std::optional<std::array<double, 3>> origin_lla;
+            if (gps_origin_)
+                origin_lla = std::array<double, 3>{gps_origin_->lat_deg, gps_origin_->lon_deg, gps_origin_->alt_m};
+            gps_track_ = buildSrtGpsTrack(*metadata->srt, time_offset, origin_lla);
+            if (origin_lla && !gps_origin_)
+                gps_origin_ = GpsOrigin{(*origin_lla)[0], (*origin_lla)[1], (*origin_lla)[2]};
+        }
+        if (!rig && !gpmf_imu_ && !(metadata && metadata->gpmf)) {
+            if (gps_track_)
+                source_status_ = "Companion SRT GPS telemetry active";
             return;
+        }
         source_.reset();
         qualified_ = false;
         errors_.clear();

@@ -110,6 +110,8 @@ namespace lfs::python {
                      return result; })
             .def("set_lidar_color", &vis::SlamScenePublisher::setLidarColor, nanobind::arg("enabled"))
             .def("lidar_color", &vis::SlamScenePublisher::lidarColor)
+            .def("set_transient", &vis::SlamScenePublisher::setTransient, nanobind::arg("enabled"))
+            .def("transient", &vis::SlamScenePublisher::transient)
             .def("set_color_mode", [](vis::SlamScenePublisher& self, const std::string& mode) {
                      if (mode == "lidar")
                          self.setColorMode(vis::SlamColorMode::LidarHeight);

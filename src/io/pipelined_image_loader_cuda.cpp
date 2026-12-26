@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/cuda/mask_normalization.hpp"
+#include "cuda/image_format_kernels.cuh"
 #include "cuda/image_sharpen.hpp"
 #include "cuda/masked_image_fill.hpp"
 #include "io/video/cube_lut.cuh"
@@ -1086,7 +1087,10 @@ namespace lfs::io {
                 if (kind != SidecarCacheFormat::DepthFloat && (tensor.ndim() != 3 || tensor.shape()[2] != 3)) {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
                 }
-                const auto cpu = tensor.cpu();
+                // Copy via the caller's non-blocking stream rather than Tensor::cpu() (legacy stream 0),
+                // so post-delivery cache writes never implicitly synchronize with the blocking training stream.
+                const auto stream = static_cast<cudaStream_t>(cuda_stream);
+                const auto cpu = stream ? tensor.to_pageable_host(stream) : tensor.cpu();
                 const bool normal = kind != SidecarCacheFormat::DepthFloat;
                 const size_t header = normal ? RAW_IMAGE_HEADER_BYTES : FLOAT_DEPTH_HEADER_BYTES;
                 const auto& magic = kind == SidecarCacheFormat::NormalSamples8 ? U8_NORMAL_MAGIC
@@ -1099,32 +1103,20 @@ namespace lfs::io {
                 std::memcpy(bytes.data() + magic.size(), dimensions.data(), sizeof(dimensions));
                 std::memcpy(bytes.data() + header, cpu.data_ptr(), cpu.bytes());
             } else if (kind == SidecarCacheFormat::Depth) {
-                bytes = nvcodec.encode_grayscale_to_jpeg2k(tensor, cuda_stream);
+                bytes = nvcodec.encode_grayscale_to_jpeg2k(tensor, cuda_stream, true);
             } else if (kind == SidecarCacheFormat::Depth8) {
                 bytes = nvcodec.encode_grayscale_to_jpeg2k(tensor, cuda_stream, true, true);
             } else if (kind == SidecarCacheFormat::NormalSamples16) {
                 if (tensor.ndim() != 3 || tensor.shape()[2] != 3) {
                     throw std::runtime_error("Normal sample cache expects [H,W,3] tensor");
                 }
-                bytes = nvcodec.encode_to_jpeg2k(tensor, RgbLayout::HWC, cuda_stream);
+                bytes = nvcodec.encode_to_jpeg2k(tensor, RgbLayout::HWC, cuda_stream, true);
             } else {
-                if (tensor.ndim() != 3 || tensor.shape()[0] != 3) {
-                    throw std::runtime_error("Normal sidecar cache expects [3,H,W] tensor");
+                if (tensor.dtype() != lfs::core::DataType::Float16 ||
+                    tensor.ndim() != 3 || tensor.shape()[2] != 3) {
+                    throw std::runtime_error("Normal sidecar cache expects pre-staged [H,W,3] uint16 tensor");
                 }
-                const DerivedCacheStageGuard stage_guard(*this);
-                if (!stage_guard.acquired())
-                    return;
-                const auto stream = static_cast<cudaStream_t>(cuda_stream);
-                const lfs::core::CUDAStreamGuard stream_guard(stream);
-                const size_t height = tensor.shape()[1];
-                const size_t width = tensor.shape()[2];
-                auto hwc = lfs::core::Tensor::empty(
-                    lfs::core::TensorShape({height, width, size_t{3}}),
-                    lfs::core::Device::GPU,
-                    lfs::core::DataType::Float32);
-                const lfs::core::CUDAStreamGuard execution_scope(static_cast<cudaStream_t>(cuda_stream));
-                lfs::core::shared_image_ops(lfs::core::GpuBackend::CUDA)->convert(tensor, hwc, lfs::gpu_ops::ImageConversion::NormalCHWToJ2KHWC, height, width, 3, {});
-                bytes = nvcodec.encode_to_jpeg2k(hwc, RgbLayout::HWC, cuda_stream);
+                bytes = nvcodec.encode_to_jpeg2k(tensor, RgbLayout::HWC, cuda_stream, true);
             }
             put_in_jpeg_cache(item.cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
@@ -2249,14 +2241,43 @@ namespace lfs::io {
                             }
                         }
                     } else {
-                        if (nvcodec) {
-                            if (depth_samples_u8.is_valid())
-                                write_sidecar_cache(*nvcodec, depth_samples_u8, item, SidecarCacheFormat::Depth8, sidecar_stream);
-                            else
-                                write_sidecar_cache(*nvcodec, aux_tensor, item,
-                                                    float_depth ? SidecarCacheFormat::DepthFloat : SidecarCacheFormat::Depth,
-                                                    sidecar_stream);
+                        // Stage a separate cache copy before recording ready_event so training
+                        // receives depth immediately without waiting on the J2K encode.
+                        const bool can_cache_depth =
+                            nvcodec && !item.params.skip_blob_cache && !item.skip_sidecar_cache && nvcodec_hot_path_;
+                        const SidecarCacheFormat depth_cache_format =
+                            depth_samples_u8.is_valid() ? SidecarCacheFormat::Depth8
+                            : float_depth               ? SidecarCacheFormat::DepthFloat
+                                                        : SidecarCacheFormat::Depth;
+                        const bool depth_cache_raw = depth_cache_format == SidecarCacheFormat::DepthFloat;
+                        lfs::core::Tensor depth_cache_staging;
+                        std::optional<CacheWriteGuard> cache_write;
+                        if (can_cache_depth &&
+                            (depth_cache_raw || jpeg2k_cache_available_.load(std::memory_order_relaxed))) {
+                            try {
+                                if (depth_samples_u8.is_valid()) {
+                                    depth_cache_staging = std::move(depth_samples_u8);
+                                } else if (float_depth) {
+                                    depth_cache_staging = aux_tensor.clone();
+                                } else {
+                                    depth_cache_staging = lfs::core::Tensor::empty(
+                                        aux_tensor.shape(), lfs::core::Device::GPU, lfs::core::DataType::Float16);
+                                    cuda::launch_float32_hwc_to_uint16_hwc(
+                                        aux_tensor.ptr<float>(),
+                                        reinterpret_cast<uint16_t*>(depth_cache_staging.data_ptr()),
+                                        aux_tensor.shape()[0], aux_tensor.shape()[1], 1, sidecar_stream);
+                                }
+                                if (depth_cache_staging.is_valid()) {
+                                    cache_write.emplace(*this, item, item.cache_key);
+                                }
+                            } catch (...) {
+                                depth_cache_staging = {};
+                                LOG_DEBUG("[PipelinedImageLoader] Depth cache staging skipped for {}: {}",
+                                          lfs::core::path_to_utf8(item.path),
+                                          describe_current_exception("non-standard depth staging exception"));
+                            }
                         }
+                        depth_samples_u8 = {};
                         auto ready_event = record_sidecar_ready_event(sidecar_stream);
                         try_complete_pair(
                             item.sequence_id,
@@ -2266,6 +2287,10 @@ namespace lfs::io {
                             std::move(aux_tensor),
                             std::nullopt,
                             std::move(ready_event));
+                        if (depth_cache_staging.is_valid() && running_.load(std::memory_order_acquire)) {
+                            write_sidecar_cache(*nvcodec, depth_cache_staging, item,
+                                                depth_cache_format, sidecar_stream);
+                        }
                     }
 
                 } else if (item.is_normal) {
@@ -2290,19 +2315,8 @@ namespace lfs::io {
                         normal_float   ? lfs::core::DataType::Float32
                         : normal_16bit ? lfs::core::DataType::Float16
                                        : lfs::core::DataType::UInt8);
-                    const auto gpu_staging = cpu_tensor.to(lfs::core::Device::GPU, sidecar_stream);
+                    auto gpu_staging = cpu_tensor.to(lfs::core::Device::GPU, sidecar_stream);
                     synchronize_async_upload_before_free(gpu_staging.stream(), "normal");
-
-                    // At their own size, normals are cached as the file's samples (8-bit stays
-                    // 8-bit), every cached visit repeats the transform below, and the trainer fits
-                    // them where the loss reads them.
-                    if (item.prior_own_size && nvcodec) {
-                        write_sidecar_cache(*nvcodec, gpu_staging, item,
-                                            normal_float   ? SidecarCacheFormat::NormalSamplesFloat
-                                            : normal_16bit ? SidecarCacheFormat::NormalSamples16
-                                                           : SidecarCacheFormat::NormalSamples8,
-                                            sidecar_stream);
-                    }
 
                     const auto prior_transform = normal_prior_transform(item);
 
@@ -2319,8 +2333,11 @@ namespace lfs::io {
                     }
 
                     const auto [target_w, target_h] = sidecar_target_size(item, src_w, src_h);
-                    if (!item.prior_own_size)
+                    if (!item.prior_own_size) {
+                        // Release full-resolution upload staging before resize/undistort.
+                        gpu_staging = {};
                         normal_tensor = lfs::core::shared_image_ops(lfs::core::GpuBackend::CUDA)->resize(normal_tensor, target_h, target_w, lfs::gpu_ops::Resample::NormalPrior, 2);
+                    }
 
                     if (!normal_tensor.is_valid() || normal_tensor.ndim() != 3 || normal_tensor.shape()[0] != 3) {
                         throw std::runtime_error("Normal preprocessing produced an invalid tensor");
@@ -2346,8 +2363,50 @@ namespace lfs::io {
                     if (!normal_tensor.is_valid() || normal_tensor.ndim() != 3 || normal_tensor.shape()[0] != 3) {
                         throw std::runtime_error("Normal preprocessing produced an invalid tensor");
                     }
-                    if (!item.prior_own_size && nvcodec)
-                        write_sidecar_cache(*nvcodec, normal_tensor, item, SidecarCacheFormat::Normal, sidecar_stream);
+
+                    // Stage a separate cache copy before recording ready_event so training
+                    // receives the normal map immediately without waiting on the J2K encode.
+                    const bool can_cache_normal =
+                        nvcodec && !item.params.skip_blob_cache && !item.skip_sidecar_cache && nvcodec_hot_path_;
+                    lfs::core::Tensor normal_cache_staging;
+                    SidecarCacheFormat normal_cache_format = SidecarCacheFormat::Normal;
+                    std::optional<CacheWriteGuard> cache_write;
+                    if (can_cache_normal) {
+                        try {
+                            if (item.prior_own_size) {
+                                normal_cache_format = normal_float   ? SidecarCacheFormat::NormalSamplesFloat
+                                                      : normal_16bit ? SidecarCacheFormat::NormalSamples16
+                                                                     : SidecarCacheFormat::NormalSamples8;
+                                const bool raw_format =
+                                    normal_cache_format == SidecarCacheFormat::NormalSamplesFloat ||
+                                    normal_cache_format == SidecarCacheFormat::NormalSamples8;
+                                if (raw_format || jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+                                    normal_cache_staging = std::move(gpu_staging);
+                                }
+                            } else if (jpeg2k_cache_available_.load(std::memory_order_relaxed)) {
+                                normal_cache_format = SidecarCacheFormat::Normal;
+                                const size_t height = normal_tensor.shape()[1];
+                                const size_t width = normal_tensor.shape()[2];
+                                normal_cache_staging = lfs::core::Tensor::empty(
+                                    lfs::core::TensorShape({height, width, size_t{3}}),
+                                    lfs::core::Device::GPU,
+                                    lfs::core::DataType::Float16);
+                                cuda::launch_normal_chw_to_uint16_hwc(
+                                    normal_tensor.ptr<float>(),
+                                    reinterpret_cast<uint16_t*>(normal_cache_staging.data_ptr()),
+                                    height, width, sidecar_stream);
+                            }
+                            if (normal_cache_staging.is_valid()) {
+                                cache_write.emplace(*this, item, item.cache_key);
+                            }
+                        } catch (...) {
+                            normal_cache_staging = {};
+                            LOG_DEBUG("[PipelinedImageLoader] Normal cache staging skipped for {}: {}",
+                                      lfs::core::path_to_utf8(item.path),
+                                      describe_current_exception("non-standard normal staging exception"));
+                        }
+                    }
+                    gpu_staging = {};
                     auto ready_event = record_sidecar_ready_event(sidecar_stream);
 
                     try_complete_pair(
@@ -2358,6 +2417,10 @@ namespace lfs::io {
                         std::nullopt,
                         std::move(normal_tensor),
                         std::move(ready_event));
+                    if (normal_cache_staging.is_valid() && running_.load(std::memory_order_acquire)) {
+                        write_sidecar_cache(*nvcodec, normal_cache_staging, item,
+                                            normal_cache_format, sidecar_stream);
+                    }
                 } else {
                     const cudaStream_t rgb_stream = sidecar_stream;
                     if (!nvcodec && is_decoded_u8_cache_eligible(item.params)) {

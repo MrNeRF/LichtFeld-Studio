@@ -1384,6 +1384,38 @@ namespace lfs::slam::engine {
                 cam_block_begin[vc + 1] += cam_block_begin[vc];
         }
 
+        struct CamAccum {
+            std::vector<Eigen::Matrix<double, 6, 6>> H_cc;
+            std::vector<Eigen::Matrix<double, 6, 1>> g_c;
+            Eigen::MatrixXd H_ci;
+            Eigen::MatrixXd H_ii;
+            Eigen::VectorXd g_i;
+
+            void prepareZero(const int n_var_in, const bool opt_mono_in, const int cam_dim_in, const int intr_dim_in) {
+                if (static_cast<int>(H_cc.size()) != n_var_in) {
+                    H_cc.resize(static_cast<size_t>(n_var_in));
+                    g_c.resize(static_cast<size_t>(n_var_in));
+                }
+                for (int vc = 0; vc < n_var_in; ++vc) {
+                    H_cc[vc].setZero();
+                    g_c[vc].setZero();
+                }
+                if (opt_mono_in) {
+                    if (H_ci.rows() != cam_dim_in || H_ci.cols() != intr_dim_in)
+                        H_ci.resize(cam_dim_in, intr_dim_in);
+                    if (H_ii.rows() != intr_dim_in || H_ii.cols() != intr_dim_in)
+                        H_ii.resize(intr_dim_in, intr_dim_in);
+                    if (g_i.size() != intr_dim_in)
+                        g_i.resize(intr_dim_in);
+                    H_ci.setZero();
+                    H_ii.setZero();
+                    g_i.setZero();
+                }
+            }
+        };
+        std::vector<CamAccum> partial_pool;
+        CamAccum single_accum;
+
         auto run_pass = [&](int max_iters) {
             int small_gain_streak = 0;
             bool force_exact_next = false;
@@ -1420,13 +1452,6 @@ namespace lfs::slam::engine {
 
                 // Parallel normal-equation assembly over points (each point exclusively owns
                 // its H_pp[p], g_p[p], point_active[p], and all edge_blocks[ei] for ei in point_edges[p]).
-                struct CamAccum {
-                    std::vector<Eigen::Matrix<double, 6, 6>> H_cc;
-                    std::vector<Eigen::Matrix<double, 6, 1>> g_c;
-                    Eigen::MatrixXd H_ci;
-                    Eigen::MatrixXd H_ii;
-                    Eigen::VectorXd g_i;
-                };
                 auto assemble_point_range = [&](size_t p_begin, size_t p_end, CamAccum& acc) {
                     for (size_t p = p_begin; p < p_end; ++p) {
                         H_pp[p].setZero();
@@ -1516,20 +1541,16 @@ namespace lfs::slam::engine {
                     // Partition by point index. Thread-local sums change the LM step
                     // when the scheduler assigns the same points to different workers.
                     const size_t parts = std::min<size_t>(16, (points.size() + 127) / 128);
-                    std::vector<CamAccum> partial(parts);
+                    if (partial_pool.size() < parts)
+                        partial_pool.resize(parts);
                     tbb::parallel_for(size_t(0), parts, [&](size_t part) {
-                        auto& a = partial[part];
-                        a.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
-                        a.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
-                        if (opt_mono) {
-                            a.H_ci = Eigen::MatrixXd::Zero(cam_dim, intr_dim);
-                            a.H_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
-                            a.g_i = Eigen::VectorXd::Zero(intr_dim);
-                        }
+                        auto& a = partial_pool[part];
+                        a.prepareZero(n_var, opt_mono, cam_dim, intr_dim);
                         assemble_point_range(part * points.size() / parts,
                                              (part + 1) * points.size() / parts, a);
                     });
-                    for (const auto& a : partial) {
+                    for (size_t part = 0; part < parts; ++part) {
+                        const auto& a = partial_pool[part];
                         for (int vc = 0; vc < n_var; ++vc) {
                             H_cc[vc].noalias() += a.H_cc[vc];
                             g_c[vc].noalias() += a.g_c[vc];
@@ -1541,23 +1562,16 @@ namespace lfs::slam::engine {
                         }
                     }
                 } else {
-                    CamAccum single;
-                    single.H_cc.assign(n_var, Eigen::Matrix<double, 6, 6>::Zero());
-                    single.g_c.assign(n_var, Eigen::Matrix<double, 6, 1>::Zero());
-                    if (opt_mono) {
-                        single.H_ci = Eigen::MatrixXd::Zero(cam_dim, intr_dim);
-                        single.H_ii = Eigen::MatrixXd::Zero(intr_dim, intr_dim);
-                        single.g_i = Eigen::VectorXd::Zero(intr_dim);
-                    }
-                    assemble_point_range(0, points.size(), single);
+                    single_accum.prepareZero(n_var, opt_mono, cam_dim, intr_dim);
+                    assemble_point_range(0, points.size(), single_accum);
                     for (int vc = 0; vc < n_var; ++vc) {
-                        H_cc[vc].noalias() += single.H_cc[vc];
-                        g_c[vc].noalias() += single.g_c[vc];
+                        H_cc[vc].noalias() += single_accum.H_cc[vc];
+                        g_c[vc].noalias() += single_accum.g_c[vc];
                     }
                     if (opt_mono) {
-                        H_ci.noalias() += single.H_ci;
-                        H_ii.noalias() += single.H_ii;
-                        g_i.noalias() += single.g_i;
+                        H_ci.noalias() += single_accum.H_ci;
+                        H_ii.noalias() += single_accum.H_ii;
+                        g_i.noalias() += single_accum.g_i;
                     }
                 }
 

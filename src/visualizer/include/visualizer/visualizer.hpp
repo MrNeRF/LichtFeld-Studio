@@ -283,6 +283,10 @@ namespace lfs::vis {
         projectIsDirty() = 0;
         virtual lfs::Result<bool>
         projectHasPath() = 0;
+        virtual lfs::Result<bool>
+        projectIsBlank() {
+            return false;
+        }
         virtual lfs::Result<ProjectInfo>
         projectGetInfo() = 0;
         virtual void projectMarkSessionChapterCommitted(std::string_view chapter) {

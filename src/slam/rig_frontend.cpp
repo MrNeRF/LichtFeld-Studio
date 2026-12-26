@@ -101,11 +101,25 @@ namespace lfs::slam::rig {
             const auto& preview = frame.cameras[camera].preview_rgb;
             const auto& raw_mask = frame.cameras[camera].mask;
             const uint8_t* mask_ptr = nullptr;
+            bool mask_pre_eroded = false;
             int mask_w = 0, mask_h = 0;
             if (raw_mask.is_valid() && raw_mask.device() == core::Device::CPU &&
                 raw_mask.dtype() == core::DataType::UInt8 && raw_mask.ndim() == 2 &&
                 raw_mask.shape()[0] > 0 && raw_mask.shape()[1] > 0) {
-                mask_ptr = raw_mask.ptr<uint8_t>();
+                auto& cache = mask_cache_[camera];
+                const bool same_static_mask =
+                    cache.source_ref.is_valid() && cache.source_ref.ptr<uint8_t>() == raw_mask.ptr<uint8_t>() &&
+                    cache.source_ref.shape() == raw_mask.shape();
+                if (same_static_mask) {
+                    if (!cache.eroded.is_valid())
+                        cache.eroded = erodeBinaryMaskU8(raw_mask, 7);
+                    mask_ptr = cache.eroded.ptr<uint8_t>();
+                    mask_pre_eroded = true;
+                } else {
+                    cache.source_ref = raw_mask;
+                    cache.eroded = {};
+                    mask_ptr = raw_mask.ptr<uint8_t>();
+                }
                 mask_h = int(raw_mask.shape()[0]);
                 mask_w = int(raw_mask.shape()[1]);
             }
@@ -129,8 +143,14 @@ namespace lfs::slam::rig {
                         const int mx = int(std::lround((pixel.x() + 0.5) * double(mask_w) / double(img_w) - 0.5));
                         const int my = int(std::lround((pixel.y() + 0.5) * double(mask_h) / double(img_h) - 0.5));
                         // 7 px square clearance matches 7 px mask erosion so SIFT patches stay inside valid mask.
-                        if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7))
+                        if (mask_pre_eroded) {
+                            if (mx < 0 || my < 0 || mx >= mask_w || my >= mask_h ||
+                                mask_ptr[static_cast<size_t>(my) * static_cast<size_t>(mask_w) +
+                                         static_cast<size_t>(mx)] == 0)
+                                masked_out = true;
+                        } else if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7)) {
                             masked_out = true;
+                        }
                     }
                     const auto bearing = masked_out
                                              ? std::optional<Eigen::Vector3d>{}

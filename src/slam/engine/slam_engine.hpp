@@ -35,6 +35,7 @@ namespace lfs::slam::engine {
     struct EngineConfig {
         bool enable_loop_closure = true;
         bool deterministic_ordered_mapping = false;
+        bool allow_load_shedding = false; // Shed keyframes/Local BA under backpressure (live causal replay only).
         double final_global_ba_budget_seconds = 10.0;
         bool enable_inertial_recovery = false;
         size_t max_local_ba_keyframes = 14;
@@ -169,6 +170,57 @@ namespace lfs::slam::engine {
         // Track a prepared frame (with observations + quantized RootSIFT + spatial grids).
         TrackingMetrics processFrame(FrameData& frame);
 
+        // Hybrid CUDA SE(2) KLT non-keyframe tracking interface (keeps PopSIFT + PlaceDB + BA on keyframes).
+        struct KltSeedPoint {
+            uint32_t landmark_id = 0;
+            Eigen::Vector3d position = Eigen::Vector3d::Zero();
+            Eigen::Vector2d prev_pixel = Eigen::Vector2d::Zero();
+            Eigen::Vector2d init_pixel = Eigen::Vector2d::Zero();
+            float sigma_px = 1.0f;
+            int octave = 0;
+            std::array<float, 3> color{0.7f, 0.7f, 0.7f};
+            QuantizedDesc descriptor{};
+        };
+
+        struct KltSeedContext {
+            SE3 predicted_pose;
+            std::optional<RotationPrior> rot_prior;
+            std::optional<PositionPrior> pos_prior;
+            std::optional<Eigen::Vector3d> gps_center;
+            bool gps_valid = false;
+            bool gps_uses_track = false;
+            double gps_scale = 1.0;
+            double gps_median_err_m = 0.0;
+            uint64_t start_warp_epoch = 0;
+            bool imu_prior_used = false;
+            size_t seed_budget = 384;
+            std::vector<KltSeedPoint> points;
+        };
+
+        struct KltTrackedObservation {
+            size_t seed_index = 0;
+            Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+        };
+
+        enum class KltCommitStatus {
+            Accepted,
+            LowTracked,
+            PoseRejected,
+            KeyframeDue,
+            WarpChanged,
+        };
+
+        [[nodiscard]] bool canUseKltNonKeyframe(uint32_t clip_id, uint8_t mono_camera_index) const;
+        [[nodiscard]] bool hasKltTrackingSupport(uint32_t clip_id, uint8_t mono_camera_index) const;
+        [[nodiscard]] bool prepareKltSeed(uint32_t clip_id, uint8_t mono_camera_index, double timestamp,
+                                          const FrameMotion& motion, KltSeedContext& out,
+                                          size_t max_points = 384);
+        [[nodiscard]] bool commitKltFrame(FrameData& frame, const KltSeedContext& seed,
+                                          std::span<const KltTrackedObservation> tracked,
+                                          TrackingMetrics& metrics,
+                                          bool prev_was_klt = false,
+                                          KltCommitStatus* status_out = nullptr);
+
         // Transition to a new independent video clip inside the same unified map.
         // Non-blocking: allows pending async mapping/loop work from the previous clip to
         // continue draining in the background while immediately resetting foreground
@@ -264,9 +316,14 @@ namespace lfs::slam::engine {
         struct GpsMetricReport {
             bool valid = false;
             bool rescaled = false;
+            bool has_enu_orientation = false;
             double scale_applied = 1.0;
+            double scale = 1.0;
+            Eigen::Matrix3d R_map_from_enu = Eigen::Matrix3d::Identity();
+            Eigen::Vector3d t_map = Eigen::Vector3d::Zero();
             double median_err_m = 0.0;
             double span_m = 0.0;
+            size_t inliers = 0;
             double time_offset_s = 0.0;
             std::map<uint32_t, double> clip_time_offsets;
         };
@@ -276,6 +333,11 @@ namespace lfs::slam::engine {
         [[nodiscard]] size_t loopCandidates() const { return loop_candidates_.load(std::memory_order_relaxed); }
         [[nodiscard]] size_t loopClosures() const { return loop_closures_.load(std::memory_order_relaxed); }
         [[nodiscard]] const GpsMetricReport& lastGpsMetricReport() const { return last_gps_metric_report_; }
+
+        // Reusable GPS Sim(3) fit & metric rescaling helpers shared with multi-video submap merging.
+        [[nodiscard]] static GpsMetricReport fitGpsSim3OnMap(const SlamMap& map);
+        [[nodiscard]] static GpsMetricReport applyGpsMetricRescalingToMap(SlamMap& map,
+                                                                          const CameraModel& camera);
 
     private:
         struct LocalMapCandidate {
@@ -308,7 +370,8 @@ namespace lfs::slam::engine {
         bool runEarlyViMetricRescale();
         bool runEarlyStereoMetricRescale();
         void triangulateKeyframeStereo(const std::shared_ptr<Keyframe>& kf, FrameData* frame_to_sync = nullptr);
-        bool shouldInsertKeyframe(const FrameData& frame, size_t inliers) const;
+        bool shouldInsertKeyframe(const FrameData& frame, size_t inliers, size_t klt_seed_count = 0,
+                                  size_t frames_since_kf_override = 0) const;
         void insertKeyframe(FrameData& frame);
         void buildLiveMatches(const FrameData& frame, uint32_t ref_kf_id,
                               const std::vector<std::pair<int, int>>* init_matches = nullptr);
@@ -540,6 +603,24 @@ namespace lfs::slam::engine {
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
         };
+        struct LocalMapMatchEntry {
+            uint32_t obs_idx = 0;
+            uint32_t lm_id = 0;
+            int32_t dot = 0;
+            uint32_t cand_idx = 0;
+        };
+        struct LocalMapPartitionScratch {
+            std::vector<LocalMapMatchEntry> matches;
+            std::vector<uint32_t> visible_lms;
+        };
+        std::vector<LocalMapPartitionScratch> local_map_partitions_;
+        std::vector<uint32_t> local_map_obs_lm_;
+        std::vector<uint32_t> local_map_obs_cand_;
+        std::vector<int32_t> local_map_obs_dot_;
+        std::vector<uint32_t> local_map_touched_obs_;
+        std::vector<uint32_t> local_map_seen_lm_gen_;
+        uint32_t local_map_seen_gen_ = 0;
+
         LiveViState live_vi_state_;
     };
 

@@ -137,3 +137,37 @@ def test_new_project_recognizes_ssog(import_dialog_module, tmp_path):
 def test_new_project_recognizes_ssog_bundle(import_dialog_module, tmp_path):
     module, _, _, _ = import_dialog_module
     assert module.NewProjectPanel._is_splat_path(str(tmp_path / "scene.ssog"))
+
+
+def test_new_project_slam_source_creates_blank_project_and_opens_capture(import_dialog_module, monkeypatch, tmp_path):
+    module, _state, _checkpoint, _dataset = import_dialog_module
+    video = tmp_path / "walk.mp4"
+    video.write_bytes(b"video")
+    created_targets = []
+    opened_captures = []
+
+    module.lf.is_dataset_path = lambda _path: False
+    module.lf.project_create = lambda target, **_kwargs: (created_targets.append(target) or True)
+    module.lf.project_create_pending = lambda: False
+    module.lf.optimization_params = lambda: SimpleNamespace(has_params=lambda: False)
+    module.lf.ui.get_project_location = lambda: str(tmp_path)
+    monkeypatch.setitem(
+        sys.modules,
+        "lfs_plugins.capture",
+        SimpleNamespace(
+            open_capture=lambda path: opened_captures.append(path),
+            use_legacy_windows=lambda: False,
+        ),
+    )
+
+    panel = module.NewProjectPanel()
+    panel._dialog_mounted = True
+    panel._set_name("walk_project")
+    panel._set_source_path(str(video))
+    panel._start_source_probe()
+    assert panel._source_kind == "slam"
+    assert panel._can_create() is True
+
+    panel._on_do_create()
+    assert created_targets == [str(tmp_path / "walk_project.licht")]
+    assert opened_captures == [str(video)]
