@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Write the PNG preview stored in a .licht project to a file.
+
+File managers run this through lichtfeld-studio.thumbnailer. It reads only the
+superblock, the two head slots, and the PNG range that the newest valid head
+points to. See "Preview locator" in docs/licht_format.md.
+"""
+
+import struct
+import sys
+
+SUPERBLOCK_MAGIC = b"\x89LFS\r\n\x1a\n"
+SUPERBLOCK_BYTES = 256
+HEAD_MAGIC = b"LFSHEAD\0"
+HEAD_SLOT_OFFSETS = (4096, 8192)
+HEAD_SLOT_BYTES = 4096
+CHUNK_ALIGNMENT = 64
+MAX_PREVIEW_BYTES = 16 * 1024 * 1024
+PREVIEW_FORMAT_PNG = 1
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def has_valid_crc(record):
+    return struct.unpack_from("<I", record, len(record) - 4)[0] == crc32c(record[:-4])
+
+
+def read_at(stream, offset, size):
+    stream.seek(offset)
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("the file is truncated")
+    return data
+
+
+def read_head(stream, slot, file_ids, file_size):
+    """Return (sequence, preview offset, preview bytes), or None for an unusable slot."""
+    head = read_at(stream, HEAD_SLOT_OFFSETS[slot], HEAD_SLOT_BYTES)
+    if not head.startswith(HEAD_MAGIC) or not has_valid_crc(head):
+        return None
+    slot_id, head_bytes, sequence = struct.unpack_from("<IIQ", head, 8)
+    if slot_id != slot or head_bytes != HEAD_SLOT_BYTES or head[32:64] != file_ids:
+        return None
+    (committed_end,) = struct.unpack_from("<Q", head, 96)
+    offset, size, preview_format = struct.unpack_from("<QII", head, 112)
+    if committed_end > file_size:
+        return None
+    if offset != 0 and (
+        preview_format != PREVIEW_FORMAT_PNG
+        or offset % CHUNK_ALIGNMENT != 0
+        or not 1 <= size <= MAX_PREVIEW_BYTES
+        or offset + size > committed_end
+    ):
+        return None
+    return sequence, offset, size
+
+
+def read_preview(path):
+    with open(path, "rb") as stream:
+        file_size = stream.seek(0, 2)
+        superblock = read_at(stream, 0, SUPERBLOCK_BYTES)
+        if not superblock.startswith(SUPERBLOCK_MAGIC) or not has_valid_crc(superblock):
+            raise ValueError("not a .licht project")
+        if struct.unpack_from("<H", superblock, 8)[0] != 1:
+            raise ValueError("unsupported .licht format version")
+        slots = range(len(HEAD_SLOT_OFFSETS))
+        heads = [read_head(stream, slot, superblock[24:56], file_size) for slot in slots]
+        heads = [head for head in heads if head is not None]
+        if not heads:
+            raise ValueError("no valid head slot")
+        _, offset, size = max(heads, key=lambda head: head[0])
+        if offset == 0:
+            raise ValueError("the project has no preview")
+        preview = read_at(stream, offset, size)
+    if not preview.startswith(PNG_MAGIC):
+        raise ValueError("the preview is not a PNG image")
+    return preview
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: lichtfeld-thumbnailer INPUT.licht OUTPUT.png", file=sys.stderr)
+        return 2
+    try:
+        preview = read_preview(argv[1])
+        with open(argv[2], "wb") as output:
+            output.write(preview)
+    except (OSError, ValueError) as error:
+        print(f"lichtfeld-thumbnailer: {argv[1]}: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1811,6 +1811,7 @@ set(LFS_PYTHON_FAST_TESTS
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_default_reset.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_ci_format_push.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_ci_retry_configure.py
+    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_licht_thumbnailer.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_gallery_storage.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_icon_export.py
     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_asset_identity.py
