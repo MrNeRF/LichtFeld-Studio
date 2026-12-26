@@ -1883,6 +1883,44 @@ namespace lfs::slam {
         }
     }
 
+    NativeVideoExtractWorkerPlan planNativeVideoExtractWorkers(
+        const size_t num_groups,
+        const size_t total_chunks,
+        const size_t total_requests,
+        const size_t hw_cores,
+        const size_t reserved_cpu_threads) {
+        NativeVideoExtractWorkerPlan plan;
+        if (num_groups == 0 || total_chunks == 0)
+            return plan;
+
+        // Cap Auto/NVDEC workers to stay within practical GPU hardware decode session limits
+        // and bound concurrent full-resolution decoder memory on large multi-video captures.
+        plan.num_hw_workers = std::min<size_t>({
+            std::max<size_t>(num_groups, size_t(2)),
+            total_chunks,
+            NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers,
+        });
+        const size_t safe_cores = std::max<size_t>(1, hw_cores);
+        const size_t avail_cpu = safe_cores > reserved_cpu_threads + plan.num_hw_workers + 2
+                                     ? (safe_cores - reserved_cpu_threads - plan.num_hw_workers - 2)
+                                     : 0;
+        if (total_requests >= 96 && total_chunks > plan.num_hw_workers && avail_cpu >= 6) {
+            plan.num_cpu_helpers = (avail_cpu >= 16 && total_chunks >= plan.num_hw_workers + 4) ? 2 : 1;
+            plan.cpu_threads_each = std::clamp<int>(static_cast<int>(avail_cpu / plan.num_cpu_helpers), 4, 12);
+        }
+        return plan;
+    }
+
+    size_t nativeVideoExtractStartGroup(
+        const size_t worker_index,
+        const size_t worker_count,
+        const size_t num_groups,
+        const size_t phase_offset) {
+        if (num_groups == 0 || worker_count == 0)
+            return 0;
+        return ((worker_index * num_groups) / worker_count + phase_offset) % num_groups;
+    }
+
     void extractNativeVideoBatches(
         std::vector<NativeVideoExtractBatch> batches,
         const VideoColorMatrix color_matrix,
@@ -1998,17 +2036,12 @@ namespace lfs::slam {
         }
 
         const size_t num_groups = queues.size();
-        const size_t num_hw_workers = std::min<size_t>(std::max<size_t>(num_groups, size_t(2)), total_chunks);
         const size_t hw_cores = std::max<size_t>(1, std::thread::hardware_concurrency());
-        const size_t avail_cpu = hw_cores > reserved_cpu_threads + num_hw_workers + 2
-                                     ? (hw_cores - reserved_cpu_threads - num_hw_workers - 2)
-                                     : 0;
-        size_t num_cpu_helpers = 0;
-        int cpu_threads_each = 4;
-        if (total_requests >= 96 && total_chunks > num_hw_workers && avail_cpu >= 6) {
-            num_cpu_helpers = (avail_cpu >= 16 && total_chunks >= num_hw_workers + 4) ? 2 : 1;
-            cpu_threads_each = std::clamp<int>(static_cast<int>(avail_cpu / num_cpu_helpers), 4, 12);
-        }
+        const auto worker_plan = planNativeVideoExtractWorkers(
+            num_groups, total_chunks, total_requests, hw_cores, reserved_cpu_threads);
+        const size_t num_hw_workers = worker_plan.num_hw_workers;
+        const size_t num_cpu_helpers = worker_plan.num_cpu_helpers;
+        const int cpu_threads_each = worker_plan.cpu_threads_each;
 
         std::mutex err_mutex;
         std::exception_ptr first_error;
@@ -2129,10 +2162,17 @@ namespace lfs::slam {
 
         std::vector<std::jthread> workers;
         workers.reserve(num_hw_workers + num_cpu_helpers);
-        for (size_t w = 0; w < num_hw_workers; ++w)
-            workers.emplace_back(run_worker, w % num_groups, VideoDecoder::Auto, 0);
-        for (size_t w = 0; w < num_cpu_helpers; ++w)
-            workers.emplace_back(run_worker, w % num_groups, VideoDecoder::Software, cpu_threads_each);
+        for (size_t w = 0; w < num_hw_workers; ++w) {
+            const size_t start_group = nativeVideoExtractStartGroup(w, num_hw_workers, num_groups);
+            workers.emplace_back(run_worker, start_group, VideoDecoder::Auto, 0);
+        }
+        const size_t cpu_phase_offset =
+            num_hw_workers > 0 ? std::max<size_t>(size_t(1), num_groups / (2 * num_hw_workers)) : 0;
+        for (size_t w = 0; w < num_cpu_helpers; ++w) {
+            const size_t start_group =
+                nativeVideoExtractStartGroup(w, num_cpu_helpers, num_groups, cpu_phase_offset);
+            workers.emplace_back(run_worker, start_group, VideoDecoder::Software, cpu_threads_each);
+        }
         workers.clear();
         if (first_error)
             std::rethrow_exception(first_error);

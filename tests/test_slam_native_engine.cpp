@@ -18513,3 +18513,57 @@ TEST(SlamInitializer, SharpnessPreferencePromotesSharpStartAndGuardsCommitBlur) 
         EXPECT_EQ(committed_fid, commit_frame_sharp + 1);
     }
 }
+
+TEST(SlamVideoExtract, WorkerPlanCapsConcurrentDecodersAndSpreadsLargeClipSets) {
+    using lfs::slam::nativeVideoExtractStartGroup;
+    using lfs::slam::NativeVideoExtractWorkerPlan;
+    using lfs::slam::planNativeVideoExtractWorkers;
+
+    // Empty inputs produce zero workers.
+    {
+        const auto plan = planNativeVideoExtractWorkers(0, 10, 100, 16, 0);
+        EXPECT_EQ(plan.num_hw_workers, 0u);
+        EXPECT_EQ(plan.num_cpu_helpers, 0u);
+    }
+    {
+        const auto plan = planNativeVideoExtractWorkers(4, 0, 0, 16, 0);
+        EXPECT_EQ(plan.num_hw_workers, 0u);
+        EXPECT_EQ(plan.num_cpu_helpers, 0u);
+    }
+
+    // Small 1..4 clip captures preserve existing concurrency bounds.
+    EXPECT_EQ(planNativeVideoExtractWorkers(1, 1, 16, 16, 0).num_hw_workers, 1u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(1, 8, 256, 16, 0).num_hw_workers, 2u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(2, 8, 256, 16, 0).num_hw_workers, 2u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(3, 8, 256, 16, 0).num_hw_workers, 3u);
+    EXPECT_EQ(planNativeVideoExtractWorkers(4, 8, 256, 16, 0).num_hw_workers, 4u);
+
+    // Large 88-clip capture caps hardware decode workers at kMaxHwDecodeWorkers (4)
+    // and keeps spare CPU cores available for controlled software helpers instead of underflowing.
+    {
+        const auto plan = planNativeVideoExtractWorkers(88, 650, 20675, 16, 2);
+        EXPECT_EQ(plan.num_hw_workers, NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers);
+        EXPECT_EQ(plan.num_cpu_helpers, 1u);
+        EXPECT_GE(plan.cpu_threads_each, 4);
+        EXPECT_LE(plan.cpu_threads_each, 12);
+    }
+    {
+        const auto plan = planNativeVideoExtractWorkers(88, 650, 20675, 32, 2);
+        EXPECT_EQ(plan.num_hw_workers, NativeVideoExtractWorkerPlan::kMaxHwDecodeWorkers);
+        EXPECT_EQ(plan.num_cpu_helpers, 2u);
+        EXPECT_GE(plan.cpu_threads_each, 4);
+        EXPECT_LE(plan.cpu_threads_each, 12);
+    }
+    // Never spawn more workers than chunks even on many clips.
+    EXPECT_EQ(planNativeVideoExtractWorkers(88, 3, 30, 16, 0).num_hw_workers, 3u);
+
+    // Starting groups spread evenly across 88 clips with non-colliding CPU helper offsets.
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 4, 88), 0u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 4, 88), 22u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(2, 4, 88), 44u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(3, 4, 88), 66u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 88, 11), 11u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 88, 11), 55u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 1), 0u);
+    EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 1), 0u);
+}

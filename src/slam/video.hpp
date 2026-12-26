@@ -342,6 +342,26 @@ namespace lfs::slam {
         std::vector<NativeFrameRequest> requests;
     };
 
+    struct NativeVideoExtractWorkerPlan {
+        static constexpr size_t kMaxHwDecodeWorkers = 4;
+        size_t num_hw_workers = 0;
+        size_t num_cpu_helpers = 0;
+        int cpu_threads_each = 4;
+    };
+
+    [[nodiscard]] NativeVideoExtractWorkerPlan planNativeVideoExtractWorkers(
+        size_t num_groups,
+        size_t total_chunks,
+        size_t total_requests,
+        size_t hw_cores,
+        size_t reserved_cpu_threads);
+
+    [[nodiscard]] size_t nativeVideoExtractStartGroup(
+        size_t worker_index,
+        size_t worker_count,
+        size_t num_groups,
+        size_t phase_offset = 0);
+
     // High-throughput multi-stream native frame extraction using chunked work-stealing
     // across NVDEC hardware workers plus software CPU helper workers when spare cores
     // and large frame counts are present. `on_frame` may be invoked concurrently from
