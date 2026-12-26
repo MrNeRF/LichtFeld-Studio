@@ -75,7 +75,7 @@ namespace {
     }
 
     TEST_F(TrainingNotificationTest, StoppedBodyIsLocalizedInAllLanguages) {
-        for (const auto* language : {"en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"}) {
+        for (const auto* language : {"en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"}) {
             SCOPED_TRACE(language);
             ASSERT_TRUE(locale_.setLanguage(language));
             ASSERT_TRUE(locale_.hasKey("messages.training_stopped_body"));

@@ -197,6 +197,7 @@ def test_scrub_drag_acceleration_modifiers_and_mid_drag_change():
     ("it", "0,5", 0.5),
     ("nl", "0,5", 0.5),
     ("pl", "0,5", 0.5),
+    ("tr", "0,5", 0.5),
     ("de", "0.5", 0.5),
     ("fr", "0.5", 0.5),
     ("en", "0.5", 0.5),

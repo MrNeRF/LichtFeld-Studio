@@ -426,7 +426,7 @@ class ScrubFieldController:
                 language = lf.ui.get_current_language()
             except (ImportError, AttributeError):
                 language = "en"
-            if language in {"de", "es", "fr", "it", "nl", "pl"}:
+            if language in {"de", "es", "fr", "it", "nl", "pl", "tr"}:
                 text = text.replace(",", ".")
 
         try:

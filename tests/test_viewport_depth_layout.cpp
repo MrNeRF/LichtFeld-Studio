@@ -590,7 +590,7 @@ namespace {
         const auto path = resources / "rmlui/resources/viewport_overlay.rml";
         std::ifstream input(path);
         const std::string original((std::istreambuf_iterator<char>(input)), {});
-        for (const char* locale : {"en", "de", "pl", "es", "fr", "it", "ja", "ko", "zh", "nl"}) {
+        for (const char* locale : {"en", "de", "pl", "es", "fr", "it", "ja", "ko", "zh", "nl", "tr"}) {
             SCOPED_TRACE(locale);
             std::ifstream translations(resources / "resources/locales" / (std::string(locale) + ".json"));
             ASSERT_TRUE(translations);

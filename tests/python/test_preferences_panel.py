@@ -23,6 +23,7 @@ def test_project_folder_remove_label_uses_sentence_case_in_all_locales():
         "ko": "폴더 제거",
         "nl": "Map verwijderen",
         "pl": "Usuń folder",
+        "tr": "Klasörü kaldır",
         "zh": "移除文件夹",
     }
     locales = Path(__file__).resolve().parents[2] / "src/visualizer/gui/resources/locales"

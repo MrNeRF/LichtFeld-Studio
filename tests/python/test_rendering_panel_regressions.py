@@ -985,7 +985,7 @@ def test_obj_export_latches_format_and_target_while_the_picker_is_open(controls,
     assert controls.path == "collision.voxel.json"
 
 
-@pytest.mark.parametrize("locale", ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "zh"])
+@pytest.mark.parametrize("locale", ["en", "de", "es", "fr", "it", "ja", "ko", "nl", "pl", "tr", "zh"])
 def test_collision_errors_translate_keys_and_preserve_only_supplied_details(controls, locale):
     import json
     from lfs_plugins import collision_panel as module
