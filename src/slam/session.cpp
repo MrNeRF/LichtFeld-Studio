@@ -3339,7 +3339,7 @@ namespace lfs::slam {
                             queued.decoded_ns = ns();
                             queued.available_ns = source_epoch_ns.load(std::memory_order_relaxed) +
                                                   uint64_t(queued.frame.timestamp * 1e9);
-                            if (options.feature_overlap) {
+                            if (options.feature_overlap && !tracker.shouldSkipEagerPrepare()) {
                                 queued.feature_started_ns = ns();
                                 queued.features = tracker.prepare(queued.frame);
                                 queued.features_ready_ns = ns();

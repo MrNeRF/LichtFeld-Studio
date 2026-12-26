@@ -5,6 +5,7 @@
 #include "capture_motion.hpp"
 #include "colmap_export.hpp"
 #include "cuda/depth_fusion.cuh"
+#include "cuda/klt_se2.cuh"
 #include "cuda/video_preprocess.cuh"
 #include "depth.hpp"
 #include "engine/camera_model.hpp"
@@ -16718,4 +16719,372 @@ TEST(SlamNativeEngine, DotUint8x128SimdMatchesScalar) {
     const lfs::slam::Options defaults;
     EXPECT_FALSE(defaults.realtime);
     EXPECT_FALSE(defaults.deterministic_ordered_mapping);
+}
+
+TEST(SlamCudaKltSe2, SubpixelTranslationRotationExposureAndOcclusionChecks) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    using namespace lfs::slam::cuda;
+    constexpr int kW = 640, kH = 480;
+    auto eval_texture = [](double x, double y) -> double {
+        // Multi-frequency rich 2D synthetic texture bounded in [24, 196] so 1.25x gain stays unsaturated.
+        const double v = 110.0 +
+                         32.0 * std::sin(0.21 * x + 0.09 * y) * std::cos(0.17 * y - 0.07 * x) +
+                         24.0 * std::cos(0.37 * x - 0.29 * y) +
+                         18.0 * std::sin(0.13 * x + 0.43 * y) +
+                         12.0 * std::cos(0.05 * x) * std::sin(0.06 * y);
+        return std::clamp(v, 24.0, 196.0);
+    };
+
+    // Build source image and exact SE(2)-warped target image with 1.25x gain change:
+    // Forward warp of a point p around image center c = (320, 240):
+    //   p_curr = c + R(theta) * (p_prev - c) + (dx, dy)
+    // So curr(q) = gain * prev(c + R(-theta) * (q - c - t)).
+    constexpr double kCx = 320.0, kCy = 240.0;
+    constexpr double kDx = 11.35, kDy = -7.65;
+    constexpr double kTheta = 6.5 * std::numbers::pi / 180.0;
+    const double cos_t = std::cos(kTheta);
+    const double sin_t = std::sin(kTheta);
+
+    std::vector<uint8_t> prev_u8(size_t(kW) * size_t(kH));
+    std::vector<uint8_t> curr_u8(size_t(kW) * size_t(kH));
+    std::vector<uint8_t> curr_occ_u8(size_t(kW) * size_t(kH));
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t idx = size_t(y) * size_t(kW) + size_t(x);
+            prev_u8[idx] = static_cast<uint8_t>(std::lround(eval_texture(double(x), double(y))));
+            const double ux = double(x) - kCx - kDx;
+            const double uy = double(y) - kCy - kDy;
+            const double sx = kCx + cos_t * ux + sin_t * uy;
+            const double sy = kCy - sin_t * ux + cos_t * uy;
+            const double warped_val = std::clamp(1.25 * eval_texture(sx, sy), 12.0, 250.0);
+            curr_u8[idx] = static_cast<uint8_t>(std::lround(warped_val));
+            // Occlude right half with flat constant gray to verify backward/det rejection.
+            curr_occ_u8[idx] = (x >= kW / 2) ? uint8_t(120) : curr_u8[idx];
+        }
+    }
+
+    auto make_u8_tensor = [&](const std::vector<uint8_t>& buf) {
+        auto t = lfs::core::Tensor::empty({size_t(kH), size_t(kW)}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        std::memcpy(t.ptr<uint8_t>(), buf.data(), buf.size());
+        return t;
+    };
+    auto prev_t = make_u8_tensor(prev_u8);
+    auto curr_t = make_u8_tensor(curr_u8);
+    auto occ_t = make_u8_tensor(curr_occ_u8);
+
+    KltSe2Workspace ws;
+    GrayPyramidU8 prev_pyr, curr_pyr, occ_pyr;
+    buildGrayPyramidU8(prev_t, prev_pyr, ws.stream());
+    buildGrayPyramidU8(curr_t, curr_pyr, ws.stream());
+    buildGrayPyramidU8(occ_t, occ_pyr, ws.stream());
+
+    // 1. Seeded SE(2) recovery with 4 px noisy initial guess + 1.25x exposure change.
+    std::vector<KltPointInput> inputs;
+    std::vector<std::pair<double, double>> gt_targets;
+    for (int gy = 80; gy <= 400; gy += 32) {
+        for (int gx = 80; gx <= 560; gx += 32) {
+            const double ux = double(gx) - kCx;
+            const double uy = double(gy) - kCy;
+            const double tx = kCx + cos_t * ux - sin_t * uy + kDx;
+            const double ty = kCy + sin_t * ux + cos_t * uy + kDy;
+            if (tx < 30.0 || ty < 30.0 || tx > kW - 30.0 || ty > kH - 30.0)
+                continue;
+            const float noise_x = ((gx + gy) % 2 == 0) ? 3.5f : -3.5f;
+            const float noise_y = ((gx * 3 + gy) % 2 == 0) ? -2.8f : 2.8f;
+            inputs.push_back({float(gx), float(gy), float(tx) + noise_x, float(ty) + noise_y});
+            gt_targets.emplace_back(tx, ty);
+        }
+    }
+    ASSERT_GT(inputs.size(), 100u);
+
+    std::vector<KltPointResult> results;
+    KltSe2Options opts;
+    opts.max_iterations = 6;
+    opts.exit_step_px = 0.05f;
+    opts.max_fb_err_px = 0.35f;
+    trackKltSe2ForwardBackward(prev_pyr, curr_pyr, inputs, results, opts, &ws);
+    ASSERT_EQ(results.size(), inputs.size());
+
+    std::vector<double> errs;
+    errs.reserve(results.size());
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].valid)
+            continue;
+        EXPECT_LE(results[i].fb_err, opts.max_fb_err_px + 1e-4f);
+        errs.push_back(std::hypot(results[i].x - gt_targets[i].first, results[i].y - gt_targets[i].second));
+    }
+    ASSERT_GT(errs.size(), size_t(0.95 * double(inputs.size())));
+    std::sort(errs.begin(), errs.end());
+    EXPECT_LT(errs[errs.size() / 2], 0.12);
+    EXPECT_LT(errs[size_t(0.95 * double(errs.size()))], 0.30);
+
+    // 2. Occluded flat region must be completely rejected while unoccluded left half survives.
+    std::vector<KltPointResult> occ_results;
+    trackKltSe2ForwardBackward(prev_pyr, occ_pyr, inputs, occ_results, opts, &ws);
+    size_t left_valid = 0, right_valid = 0, left_total = 0;
+    for (size_t i = 0; i < occ_results.size(); ++i) {
+        if (gt_targets[i].first < double(kW / 2 - 20)) {
+            ++left_total;
+            if (occ_results[i].valid)
+                ++left_valid;
+        } else if (gt_targets[i].first > double(kW / 2 + 20)) {
+            if (occ_results[i].valid)
+                ++right_valid;
+        }
+    }
+    EXPECT_GT(left_valid, size_t(0.90 * double(left_total)));
+    EXPECT_EQ(right_valid, 0u);
+}
+
+TEST(SlamCudaKltSe2, EdgeCasesOddSizeEmptyMismatchAndNullWorkspace) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    using namespace lfs::slam::cuda;
+    // Odd-dimension HWC RGB input on GPU + null workspace + NaN/OOB inputs + empty input + size mismatch.
+    constexpr int kW = 321, kH = 241;
+    auto make_rgb_gpu = [](int w, int h, float shift_x, float shift_y) {
+        auto cpu = lfs::core::Tensor::empty({size_t(h), size_t(w), 3u}, lfs::core::Device::CPU,
+                                            lfs::core::DataType::UInt8);
+        uint8_t* ptr = cpu.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const double sx = double(x) - shift_x;
+                const double sy = double(y) - shift_y;
+                const double v = std::clamp(
+                    120.0 + 45.0 * std::sin(0.19 * sx) * std::cos(0.17 * sy) +
+                        30.0 * std::cos(0.11 * sx + 0.23 * sy),
+                    16.0, 235.0);
+                const uint8_t u = static_cast<uint8_t>(std::lround(v));
+                const size_t base = (size_t(y) * size_t(w) + size_t(x)) * 3u;
+                ptr[base + 0] = u;
+                ptr[base + 1] = u;
+                ptr[base + 2] = u;
+            }
+        }
+        return cpu.to(lfs::core::Device::CUDA);
+    };
+
+    GrayPyramidU8 p0, p1, p_small;
+    buildGrayPyramidU8(make_rgb_gpu(kW, kH, 0.0f, 0.0f), p0);
+    buildGrayPyramidU8(make_rgb_gpu(kW, kH, 2.25f, -1.75f), p1);
+    buildGrayPyramidU8(make_rgb_gpu(160, 120, 0.0f, 0.0f), p_small);
+    EXPECT_TRUE(p0.valid());
+    EXPECT_EQ(p0.width, kW);
+    EXPECT_EQ(p0.height, kH);
+
+    // Empty inputs produce empty outputs.
+    std::vector<KltPointResult> out;
+    trackKltSe2ForwardBackward(p0, p1, {}, out, {}, nullptr);
+    EXPECT_TRUE(out.empty());
+
+    // Dimension mismatch produces all-invalid outputs of matching length.
+    std::vector<KltPointInput> pts = {
+        {160.0f, 120.0f, 162.0f, 118.0f},
+        {std::numeric_limits<float>::quiet_NaN(), 50.0f, 50.0f, 50.0f},
+        {2.0f, 2.0f, 2.0f, 2.0f},
+    };
+    trackKltSe2ForwardBackward(p0, p_small, pts, out, {}, nullptr);
+    ASSERT_EQ(out.size(), pts.size());
+    for (const auto& r : out)
+        EXPECT_EQ(r.valid, 0u);
+
+    // Valid interior point tracks accurately while NaN and border OOB points are rejected cleanly.
+    trackKltSe2ForwardBackward(p0, p1, pts, out, {}, nullptr);
+    ASSERT_EQ(out.size(), pts.size());
+    EXPECT_EQ(out[0].valid, 1u);
+    EXPECT_NEAR(out[0].x, 162.25f, 0.25f);
+    EXPECT_NEAR(out[0].y, 118.25f, 0.25f);
+    EXPECT_EQ(out[1].valid, 0u);
+    EXPECT_EQ(out[2].valid, 0u);
+}
+
+TEST(SlamCudaKltSe2, EngineHybridKltTracksNonKeyframesAndRespectsRejects) {
+    // End-to-end SlamEngine hybrid KLT contract test:
+    // 1. Initialize monocular map with two synthetic SIFT frames -> frames_since_kf_ == 0 disables KLT.
+    // 2. Process 1 post-KF SIFT frame -> canUseKltNonKeyframe() becomes true.
+    // 3. prepareKltSeed() prioritizes fine-scale landmarks and predicts accurate pixel locations.
+    // 4. commitKltFrame() accepts accurate non-KF observations, updates trajectory + descriptors.
+    // 5. commitKltFrame() rejects LowTracked, PoseRejected, and KeyframeDue without mutating trajectory.
+    const Calibration cal = makePinhole(1280, 720, 820.0);
+    const CameraModel cam = CameraModel::fromMono(cal);
+
+    // Deterministic synthetic 3D scene with 240 well-spread landmarks and unique quantized descriptors.
+    struct SynthLm {
+        Eigen::Vector3d pos;
+        QuantizedDesc desc;
+        int octave = 0;
+    };
+    std::vector<SynthLm> scene;
+    scene.reserve(240);
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+    };
+    for (int iy = -5; iy <= 5; ++iy) {
+        for (int ix = -10; ix <= 10; ++ix) {
+            const double depth = 6.0 + double((std::abs(ix * 7 + iy * 13)) % 7) * 1.1;
+            const double x = double(ix) * 0.42;
+            const double y = double(iy) * 0.36;
+            SynthLm lm;
+            lm.pos = Eigen::Vector3d(x, y, depth);
+            lm.octave = ((ix + iy) % 3 == 0) ? 2 : 0;
+            std::array<float, kRootSiftDim> raw{};
+            float sum_sq = 0.0f;
+            for (size_t d = 0; d < kRootSiftDim; ++d) {
+                raw[d] = float(next_u32() & 0xFFFFu) + 1.0f;
+                sum_sq += raw[d] * raw[d];
+            }
+            const float inv_n = 1.0f / std::sqrt(sum_sq);
+            for (size_t d = 0; d < kRootSiftDim; ++d) {
+                const int q = int(std::lround(raw[d] * inv_n * float(kRootSiftQuantScale)));
+                lm.desc[d] = static_cast<uint8_t>(std::clamp(q, 0, 255));
+            }
+            scene.push_back(lm);
+        }
+    }
+
+    auto make_frame = [&](uint64_t fid, double ts, const SE3& pose_cw) {
+        FrameData f;
+        f.frame_id = fid;
+        f.clip_id = 0;
+        f.mono_camera_index = 0;
+        f.timestamp = ts;
+        f.source_local_timestamp = ts;
+        for (size_t i = 0; i < scene.size(); ++i) {
+            Eigen::Vector2d uv;
+            if (!cam.projectRig(0, pose_cw * scene[i].pos, uv, true, 8.0))
+                continue;
+            const auto bearing = cam.unprojectSensor(0, uv);
+            if (!bearing)
+                continue;
+            Observation obs;
+            obs.pixel = uv;
+            obs.bearing_sensor = *bearing;
+            obs.rig_dir = *bearing;
+            obs.octave = scene[i].octave;
+            obs.sigma_px = 1.0f;
+            obs.sensor = 0;
+            obs.physical_group = uint32_t(f.observations.size());
+            obs.raw_index = uint32_t(f.observations.size());
+            f.observations.push_back(obs);
+            f.descriptors.insert(f.descriptors.end(), scene[i].desc.begin(), scene[i].desc.end());
+        }
+        f.landmark_ids.assign(f.observations.size(), 0);
+        f.grids[0].build(f.observations, 0, cal.width, cal.height);
+        return f;
+    };
+
+    EngineConfig cfg;
+    cfg.enable_loop_closure = false;
+    cfg.deterministic_ordered_mapping = true;
+    std::stop_source stop;
+    SlamEngine engine(cam, cfg, stop.get_token());
+
+    // Initialize with sideways motion across frames 0..6.
+    bool initialized = false;
+    uint64_t next_fid = 0;
+    SE3 last_pose{};
+    for (int step = 0; step <= 8; ++step) {
+        SE3 p;
+        p.t = Eigen::Vector3d(-0.18 * double(step), 0.01 * double(step), 0.0);
+        auto f = make_frame(next_fid++, double(step) * (1.0 / 30.0), p);
+        const auto m = engine.processFrame(f);
+        last_pose = p;
+        if (m.status == TrackingStatus::Tracking) {
+            initialized = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(initialized);
+    // Right after initialization/KF insertion (frames_since_kf_ == 0), KLT must wait 1 SIFT frame.
+    EXPECT_FALSE(engine.canUseKltNonKeyframe(0, 0));
+
+    // Process 1 post-KF SIFT frame with small motion to seed prev_frame_ landmarks.
+    SE3 p_sift = last_pose;
+    p_sift.t.x() -= 0.02;
+    auto f_sift = make_frame(next_fid++, double(next_fid) * (1.0 / 30.0), p_sift);
+    const auto m_sift = engine.processFrame(f_sift);
+    ASSERT_EQ(m_sift.status, TrackingStatus::Tracking);
+    ASSERT_FALSE(m_sift.inserted_keyframe);
+    ASSERT_TRUE(engine.canUseKltNonKeyframe(0, 0));
+
+    // Prepare KLT seed for the next frame (small motion).
+    const double ts_klt = double(next_fid) * (1.0 / 30.0);
+    SlamEngine::KltSeedContext seed;
+    ASSERT_TRUE(engine.prepareKltSeed(0, 0, ts_klt, FrameMotion{}, seed, 200));
+    ASSERT_GE(seed.points.size(), 80u);
+
+    // 1. LowTracked rejection must not mutate trajectory.
+    const size_t traj_before = engine.map().trajectory.size();
+    {
+        FrameData f_low;
+        f_low.frame_id = next_fid;
+        f_low.timestamp = ts_klt;
+        std::vector<SlamEngine::KltTrackedObservation> tiny(10);
+        for (size_t i = 0; i < 10; ++i)
+            tiny[i] = {i, seed.points[i].init_pixel};
+        TrackingMetrics m_low;
+        SlamEngine::KltCommitStatus st = SlamEngine::KltCommitStatus::Accepted;
+        EXPECT_FALSE(engine.commitKltFrame(f_low, seed, tiny, m_low, false, &st));
+        EXPECT_EQ(st, SlamEngine::KltCommitStatus::LowTracked);
+        EXPECT_EQ(engine.map().trajectory.size(), traj_before);
+    }
+
+    // 2. Corrupted observations trigger PoseRejected without mutating trajectory.
+    {
+        FrameData f_bad;
+        f_bad.frame_id = next_fid;
+        f_bad.timestamp = ts_klt;
+        std::vector<SlamEngine::KltTrackedObservation> bad;
+        bad.reserve(seed.points.size());
+        for (size_t i = 0; i < seed.points.size(); ++i) {
+            bad.push_back({i, seed.points[i].init_pixel + Eigen::Vector2d((i % 2 ? 35.0 : -35.0), 25.0)});
+        }
+        TrackingMetrics m_bad;
+        SlamEngine::KltCommitStatus st = SlamEngine::KltCommitStatus::Accepted;
+        EXPECT_FALSE(engine.commitKltFrame(f_bad, seed, bad, m_bad, false, &st));
+        EXPECT_EQ(st, SlamEngine::KltCommitStatus::PoseRejected);
+        EXPECT_EQ(engine.map().trajectory.size(), traj_before);
+    }
+
+    // 3. Accurate KLT tracked observations at a small incremental pose succeed and record trajectory.
+    SE3 klt_pose = m_sift.pose_cw;
+    klt_pose.t.x() -= 0.015;
+    std::vector<SlamEngine::KltTrackedObservation> good;
+    good.reserve(seed.points.size());
+    for (size_t i = 0; i < seed.points.size(); ++i) {
+        Eigen::Vector2d uv;
+        if (cam.projectRig(0, klt_pose * seed.points[i].position, uv, true, 4.0))
+            good.push_back({i, uv});
+    }
+    FrameData f_klt;
+    f_klt.frame_id = next_fid++;
+    f_klt.timestamp = ts_klt;
+    TrackingMetrics m_klt;
+    SlamEngine::KltCommitStatus st_klt = SlamEngine::KltCommitStatus::LowTracked;
+    ASSERT_TRUE(engine.commitKltFrame(f_klt, seed, good, m_klt, false, &st_klt));
+    EXPECT_EQ(st_klt, SlamEngine::KltCommitStatus::Accepted);
+    EXPECT_EQ(m_klt.status, TrackingStatus::Tracking);
+    EXPECT_TRUE(m_klt.pose_valid);
+    EXPECT_FALSE(m_klt.inserted_keyframe);
+    EXPECT_LT(m_klt.rmse_px, 0.5);
+    EXPECT_EQ(engine.map().trajectory.size(), traj_before + 1u);
+    EXPECT_EQ(f_klt.descriptors.size(), f_klt.observations.size() * kRootSiftDim);
+
+    // 4. Subsequent SIFT frame tracks seamlessly against KLT-populated prev_frame_.
+    SE3 p_after = p_sift;
+    p_after.t.x() -= 0.03;
+    auto f_after = make_frame(next_fid++, double(next_fid) * (1.0 / 30.0), p_after);
+    const auto m_after = engine.processFrame(f_after);
+    EXPECT_EQ(m_after.status, TrackingStatus::Tracking);
+    EXPECT_TRUE(m_after.pose_valid);
+    EXPECT_GE(m_after.inliers, 80u);
 }

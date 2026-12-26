@@ -60,6 +60,7 @@ namespace lfs::slam {
         Tracker& operator=(const Tracker&) = delete;
 
         std::shared_ptr<PreparedSlamFeatures> prepare(const VideoFrame& frame);
+        [[nodiscard]] bool shouldSkipEagerPrepare() const;
         uint8_t beginNewClip(uint32_t clip_id, const Calibration* mono_calibration = nullptr,
                              double time_offset = 0.0, const RecordingMetadata* rig_metadata = nullptr,
                              uint8_t rig_body_index = 0);
