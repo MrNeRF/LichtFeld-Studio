@@ -6003,6 +6003,7 @@ TEST(SubmapMerge, FrameLimitSelectsOnePrefixAcrossClips) {
 }
 
 TEST(SubmapMerge, FrameLimitCoveringBothClipsPreservesParallelTracking) {
+    checkTwoClipFrameCount(10, 10, true);
     checkTwoClipFrameCount(50, 10, true);
 }
 

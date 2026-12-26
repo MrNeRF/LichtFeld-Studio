@@ -3318,7 +3318,16 @@ namespace lfs::slam {
                             chunks.clear();
                             break;
                         }
-                        planned_frames += 1.0 + std::floor(span / step);
+                        // Video::next returns the first frame at or after the requested
+                        // time. Estimate its stride in source frames, including the first
+                        // sample. The worker budget still guards irregular timestamps.
+                        const double fps = chunk.clock.fps;
+                        const double stride = std::max(1.0, std::ceil(step * fps));
+                        const double samples = fps > 0.0 && std::isfinite(fps)
+                                                   ? span * fps / stride
+                                                   : span / step;
+                        // Whole clips end at EOF. Split chunks include the sample at their end.
+                        planned_frames += chunk.local_end_s > 0.0 ? 1.0 + std::floor(samples) : std::ceil(samples);
                     }
                     if (options.maximum_frames && planned_frames > double(options.maximum_frames))
                         chunks.clear();
