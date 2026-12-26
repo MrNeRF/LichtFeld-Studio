@@ -427,11 +427,23 @@ namespace lfs::slam {
     }
 
     std::optional<GpmfMetadata> readGpmfMetadata(const std::filesystem::path& path, const std::stop_token stop) {
-        auto container = media::readContainerGpmfStream(path, kMaxPackets, kMaxPacketBytes, stop);
+        GpmfMetadata result;
+        std::vector<ParsedPacket> packets;
+        const auto container = media::readContainerGpmfStream(
+            path, kMaxPackets, kMaxPacketBytes, stop,
+            [&](const double pts_s, const double duration_s, const std::span<const uint8_t> bytes) -> bool {
+                ParsedPacket pkt;
+                pkt.pts_s = pts_s;
+                pkt.duration_s = duration_s;
+                walkKlv(bytes, pkt, 0);
+                if (result.device_name.empty() && !pkt.device_name.empty())
+                    result.device_name = pkt.device_name;
+                packets.push_back(std::move(pkt));
+                return true;
+            });
         if (!container)
             return std::nullopt;
 
-        GpmfMetadata result;
         result.recognized = true;
         result.display_rotation_degrees = container->display_rotation_degrees;
         result.video_fps = container->video_fps;
@@ -440,22 +452,11 @@ namespace lfs::slam {
             result.warning = "GPMF metadata stream exceeds bounded packet limit";
             return result;
         }
-
-        std::vector<ParsedPacket> packets;
-        packets.reserve(container->packets.size());
-        for (const auto& raw_pkt : container->packets) {
-            if (stop.stop_requested())
-                break;
-            ParsedPacket pkt;
-            pkt.pts_s = raw_pkt.pts_s;
-            pkt.duration_s = raw_pkt.duration_s;
-            walkKlv(raw_pkt.bytes, pkt, 0);
-            if (result.device_name.empty() && !pkt.device_name.empty())
-                result.device_name = pkt.device_name;
-            packets.push_back(std::move(pkt));
-        }
+        if (container->io_error)
+            result.warning = "GPMF metadata stream read interrupted by I/O error";
         if (packets.empty()) {
-            result.warning = "GPMF metadata track contains no readable packets";
+            if (result.warning.empty())
+                result.warning = "GPMF metadata track contains no readable packets";
             return result;
         }
 

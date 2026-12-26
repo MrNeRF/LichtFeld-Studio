@@ -84,7 +84,6 @@ target_include_directories(lfs_slam_gpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/src/training/include)
-target_include_directories(lfs_slam_gpu SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIRS})
 set_target_properties(lfs_slam_gpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(lfs_slam_depth_kernels STATIC
@@ -134,7 +133,6 @@ target_link_libraries(lfs_slam_gpu
         lfs_slam_depth_kernels
         lfs_slam_sift_kernels
         lfs::popsift
-        ${FFMPEG_LIBRARIES}
         nlohmann_json::nlohmann_json
         spdlog::spdlog
         TBB::tbb

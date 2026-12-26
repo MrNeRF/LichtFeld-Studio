@@ -5,12 +5,8 @@
 #include "cuda_scope.hpp"
 #include "image_sequence.hpp"
 #include "io/video/cube_lut.cuh"
-#include "io/video/log_detection.hpp"
-#include "io/video/stream_display_rotation.hpp"
-#include "io/video/video_metadata.hpp"
-#include "media/decoded_video_frame_ffmpeg.hpp"
-#include "media/frame_color_range.hpp"
 #include "media/hdr_renderer.hpp"
+#include "media/video_decode_session.hpp"
 #include "motion.hpp"
 #include "vi_mcap.hpp"
 
@@ -20,16 +16,6 @@
 #include <core/native_fs.hpp>
 #include <core/path_utils.hpp>
 #include <core/tensor_cuda_interop.hpp>
-
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libavutil/hwcontext.h>
-#include <libavutil/hwcontext_cuda.h>
-#include <libavutil/opt.h>
-#include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
-}
 
 #include <cuda_runtime.h>
 
@@ -50,41 +36,13 @@ extern "C" {
 
 namespace lfs::slam {
     namespace {
-        io::HdrFormat probeStreamHdrFormat(const AVCodecParameters* const codecpar) {
-            if (!codecpar)
-                return io::HdrFormat::UNKNOWN;
-            io::video::VideoMetadata color;
-            io::video::readVideoHdrMetadata(codecpar, color);
-            const bool color_known = color.is_hdr || codecpar->color_trc != AVCOL_TRC_UNSPECIFIED;
-            return color_known ? color.hdr_format : io::HdrFormat::UNKNOWN;
-        }
-
-        io::video::ResolvedVideoColor resolveStreamColor(const io::video::VideoColorOptions& options,
-                                                         const AVFormatContext& format, const int stream,
-                                                         const std::filesystem::path& path) {
-            const auto color = options.forPath(path);
-            io::video::VideoSourceColor source(probeStreamHdrFormat(format.streams[stream]->codecpar));
-            if (color.mode == io::video::VideoColorMode::Auto)
-                source.log_profile = io::video::detectLogProfile(&format, path);
-            return io::video::resolveVideoColor(color, source);
-        }
-
-        const char* hw_decoder_name(const AVCodecID id) {
-            switch (id) {
-            case AV_CODEC_ID_H264: return "h264_cuvid";
-            case AV_CODEC_ID_HEVC: return "hevc_cuvid";
-            case AV_CODEC_ID_VP8: return "vp8_cuvid";
-            case AV_CODEC_ID_VP9: return "vp9_cuvid";
-            case AV_CODEC_ID_AV1: return "av1_cuvid";
-            default: return nullptr;
+        media::VideoColorMatrixMode toMatrixMode(const VideoColorMatrix choice) {
+            switch (choice) {
+            case VideoColorMatrix::BT709: return media::VideoColorMatrixMode::BT709;
+            case VideoColorMatrix::BT601: return media::VideoColorMatrixMode::BT601;
+            case VideoColorMatrix::SoftwareDefault:
+            default: return media::VideoColorMatrixMode::SoftwareDefault;
             }
-        }
-
-        AVPixelFormat choose_cuda_format(AVCodecContext*, const AVPixelFormat* formats) {
-            for (const AVPixelFormat* p = formats; *p != AV_PIX_FMT_NONE; ++p)
-                if (*p == AV_PIX_FMT_CUDA)
-                    return *p;
-            return AV_PIX_FMT_NONE;
         }
 
         double elapsed(const std::chrono::steady_clock::time_point start) {
@@ -100,34 +58,14 @@ namespace lfs::slam {
             }
         }
 
-        // VideoDiagnostics::selected_color_matrix of an AVColorSpace the LUT path converts with.
-        int matrix_code(const int matrix) {
-            switch (matrix) {
-            case AVCOL_SPC_RGB: return 0;
-            case AVCOL_SPC_BT709: return 2;
-            case AVCOL_SPC_BT2020_NCL:
-            case AVCOL_SPC_BT2020_CL: return 3;
-            default: return 1;
-            }
-        }
-
         const char* configured_matrix_name(const VideoColorMatrix choice) {
             return choice == VideoColorMatrix::BT709 ? "bt709" : "bt601";
         }
 
-        const char* ffmpeg_enum_name(const char* name) {
-            return name && name[0] ? name : "unspecified";
-        }
-
-        template <typename T>
-        T first_specified(const T frame_value, const T codec_value, const T unspecified) {
-            return frame_value != unspecified ? frame_value : codec_value;
-        }
-
         struct ChromaDecision {
-            AVChromaLocation frame = AVCHROMA_LOC_UNSPECIFIED;
-            AVChromaLocation codec = AVCHROMA_LOC_UNSPECIFIED;
-            AVChromaLocation declared = AVCHROMA_LOC_UNSPECIFIED;
+            int frame = 0;    // AVCHROMA_LOC_UNSPECIFIED
+            int codec = 0;    // AVCHROMA_LOC_UNSPECIFIED
+            int declared = 0; // AVCHROMA_LOC_UNSPECIFIED
             cuda::VideoChromaLocation selected = cuda::VideoChromaLocation::Center;
             bool from_frame = false;
             bool unspecified = true;
@@ -139,14 +77,14 @@ namespace lfs::slam {
         // non-legacy input also selects Center: that matches historical NVDEC
         // and FFmpeg 4.4 swscale's 4:2:0 default, and is not a claim that the
         // source was JPEG-sited.  Locations outside the FFmpeg enum are errors.
-        ChromaDecision resolve_chroma_location(const AVFrame* frame, const AVCodecContext* codec,
+        ChromaDecision resolve_chroma_location(const media::VideoDecodeFrameInfo& frame,
                                                const VideoColorMatrix choice) {
             ChromaDecision decision;
-            decision.frame = frame ? frame->chroma_location : AVCHROMA_LOC_UNSPECIFIED;
-            decision.codec = codec ? codec->chroma_sample_location : AVCHROMA_LOC_UNSPECIFIED;
-            decision.from_frame = decision.frame != AVCHROMA_LOC_UNSPECIFIED;
-            decision.declared = first_specified(decision.frame, decision.codec, AVCHROMA_LOC_UNSPECIFIED);
-            decision.unspecified = decision.declared == AVCHROMA_LOC_UNSPECIFIED;
+            decision.frame = frame.frame_chroma_location;
+            decision.codec = frame.codec_chroma_location;
+            decision.from_frame = decision.frame != 0;
+            decision.declared = frame.declared_chroma_location;
+            decision.unspecified = decision.declared == 0;
             if (choice == VideoColorMatrix::SoftwareDefault) {
                 decision.selected = cuda::VideoChromaLocation::Center;
                 decision.legacy_forced = true;
@@ -156,8 +94,7 @@ namespace lfs::slam {
                 decision.selected = cuda::VideoChromaLocation::Center;
                 return decision;
             }
-            const auto candidate =
-                static_cast<cuda::VideoChromaLocation>(static_cast<int>(decision.declared));
+            const auto candidate = static_cast<cuda::VideoChromaLocation>(decision.declared);
             float ox = 0.0f;
             float oy = 0.0f;
             if (!cuda::chroma_location_luma_offsets(candidate, ox, oy))
@@ -166,121 +103,43 @@ namespace lfs::slam {
             return decision;
         }
 
-        bool frame_full_range(const AVFrame* frame, const AVCodecContext* codec) {
-            const AVColorRange range = frame && frame->color_range != AVCOL_RANGE_UNSPECIFIED
-                                           ? frame->color_range
-                                           : (codec ? codec->color_range : AVCOL_RANGE_UNSPECIFIED);
-            return range == AVCOL_RANGE_JPEG;
-        }
-
         void record_color_diagnostics(VideoDiagnostics& diagnostics, const VideoOptions& options,
-                                      const AVFrame* frame, const AVCodecContext* codec,
-                                      const bool full_range, const ChromaDecision& chroma,
+                                      const media::VideoDecodeFrameInfo& frame,
+                                      const ChromaDecision& chroma,
                                       const bool conversion_range_applied) {
-            diagnostics.frame_color_space = frame ? static_cast<int>(frame->colorspace)
-                                                  : static_cast<int>(AVCOL_SPC_UNSPECIFIED);
-            diagnostics.frame_color_range = frame ? static_cast<int>(frame->color_range)
-                                                  : static_cast<int>(AVCOL_RANGE_UNSPECIFIED);
-            diagnostics.frame_chroma_location = static_cast<int>(chroma.frame);
-            diagnostics.codec_color_space = codec ? static_cast<int>(codec->colorspace)
-                                                  : static_cast<int>(AVCOL_SPC_UNSPECIFIED);
-            diagnostics.codec_color_range = codec ? static_cast<int>(codec->color_range)
-                                                  : static_cast<int>(AVCOL_RANGE_UNSPECIFIED);
-            diagnostics.codec_chroma_location = static_cast<int>(chroma.codec);
-            const AVColorSpace declared_space = first_specified(
-                frame ? frame->colorspace : AVCOL_SPC_UNSPECIFIED,
-                codec ? codec->colorspace : AVCOL_SPC_UNSPECIFIED,
-                AVCOL_SPC_UNSPECIFIED);
-            const AVColorPrimaries declared_primaries = first_specified(
-                frame ? frame->color_primaries : AVCOL_PRI_UNSPECIFIED,
-                codec ? codec->color_primaries : AVCOL_PRI_UNSPECIFIED,
-                AVCOL_PRI_UNSPECIFIED);
-            const AVColorTransferCharacteristic declared_trc = first_specified(
-                frame ? frame->color_trc : AVCOL_TRC_UNSPECIFIED,
-                codec ? codec->color_trc : AVCOL_TRC_UNSPECIFIED,
-                AVCOL_TRC_UNSPECIFIED);
-            const AVColorRange declared_range = first_specified(
-                frame ? frame->color_range : AVCOL_RANGE_UNSPECIFIED,
-                codec ? codec->color_range : AVCOL_RANGE_UNSPECIFIED,
-                AVCOL_RANGE_UNSPECIFIED);
-            diagnostics.declared_color_space = static_cast<int>(declared_space);
-            diagnostics.declared_color_primaries = static_cast<int>(declared_primaries);
-            diagnostics.declared_color_trc = static_cast<int>(declared_trc);
-            diagnostics.declared_color_range = static_cast<int>(declared_range);
-            diagnostics.declared_chroma_location = static_cast<int>(chroma.declared);
+            diagnostics.frame_color_space = frame.frame_color_space;
+            diagnostics.frame_color_range = frame.frame_color_range;
+            diagnostics.frame_chroma_location = chroma.frame;
+            diagnostics.codec_color_space = frame.codec_color_space;
+            diagnostics.codec_color_range = frame.codec_color_range;
+            diagnostics.codec_chroma_location = chroma.codec;
+            diagnostics.declared_color_space = frame.declared_color_space;
+            diagnostics.declared_color_primaries = frame.declared_color_primaries;
+            diagnostics.declared_color_trc = frame.declared_color_trc;
+            diagnostics.declared_color_range = frame.declared_color_range;
+            diagnostics.declared_chroma_location = chroma.declared;
             diagnostics.selected_color_matrix = configured_matrix(options.color_matrix);
             diagnostics.selected_chroma_location = static_cast<int>(chroma.selected);
-            diagnostics.source_full_range = full_range;
+            diagnostics.source_full_range = frame.full_range;
             diagnostics.chroma_location_from_frame = chroma.from_frame;
             diagnostics.chroma_location_unspecified = chroma.unspecified;
             diagnostics.chroma_location_legacy_forced = chroma.legacy_forced;
-            diagnostics.declared_color_space_name = ffmpeg_enum_name(av_color_space_name(declared_space));
-            diagnostics.declared_color_primaries_name =
-                ffmpeg_enum_name(av_color_primaries_name(declared_primaries));
-            diagnostics.declared_color_trc_name = ffmpeg_enum_name(av_color_transfer_name(declared_trc));
-            diagnostics.declared_color_range_name = ffmpeg_enum_name(av_color_range_name(declared_range));
-            diagnostics.declared_chroma_location_name =
-                ffmpeg_enum_name(av_chroma_location_name(chroma.declared));
+            diagnostics.declared_color_space_name = frame.declared_color_space_name;
+            diagnostics.declared_color_primaries_name = frame.declared_color_primaries_name;
+            diagnostics.declared_color_trc_name = frame.declared_color_trc_name;
+            diagnostics.declared_color_range_name = frame.declared_color_range_name;
+            diagnostics.declared_chroma_location_name = frame.declared_chroma_location_name;
             diagnostics.selected_color_matrix_name = configured_matrix_name(options.color_matrix);
             diagnostics.selected_color_range_name = conversion_range_applied
-                                                        ? (full_range ? "full" : "limited")
+                                                        ? (frame.full_range ? "full" : "limited")
                                                         : "swscale_default";
-            diagnostics.selected_chroma_location_name = ffmpeg_enum_name(
-                av_chroma_location_name(static_cast<AVChromaLocation>(chroma.selected)));
+            diagnostics.selected_chroma_location_name =
+                media::VideoDecodeSession::chromaLocationName(static_cast<int>(chroma.selected));
         }
 
         int preview_height(const int width, const int height, const int max_width) {
             const int target_width = std::max(1, std::min(width, max_width));
             return std::max(1, height * target_width / width);
-        }
-
-        void set_explicit_sws_matrix(SwsContext* scaler, const VideoColorMatrix choice,
-                                     const AVFrame* source, const AVColorRange fallback_range) {
-            if (!scaler || choice == VideoColorMatrix::SoftwareDefault)
-                return;
-            const int source_matrix = choice == VideoColorMatrix::BT709 ? SWS_CS_ITU709 : SWS_CS_DEFAULT;
-            const AVColorRange range = source && source->color_range != AVCOL_RANGE_UNSPECIFIED
-                                           ? source->color_range
-                                           : fallback_range;
-            const int source_range = range == AVCOL_RANGE_JPEG ? 1 : 0;
-            if (sws_setColorspaceDetails(scaler, sws_getCoefficients(source_matrix), source_range,
-                                         sws_getCoefficients(SWS_CS_ITU709), 1,
-                                         0, 1 << 16, 1 << 16) < 0)
-                throw std::runtime_error("Cannot configure video color matrix");
-        }
-
-        struct SwsContextFree {
-            void operator()(SwsContext* context) const noexcept { sws_freeContext(context); }
-        };
-
-        SwsContext* make_explicit_scaler(const int src_w, const int src_h,
-                                         const AVPixelFormat src_fmt,
-                                         const int dst_w, const int dst_h,
-                                         const cuda::VideoChromaLocation chroma) {
-            std::unique_ptr<SwsContext, SwsContextFree> scaler(sws_alloc_context());
-            if (!scaler)
-                throw std::bad_alloc();
-            const auto set_int = [&](const char* name, const int64_t value) {
-                if (av_opt_set_int(scaler.get(), name, value, 0) < 0)
-                    throw std::runtime_error(std::string("Cannot set software scaler option ") + name);
-            };
-            set_int("srcw", src_w);
-            set_int("srch", src_h);
-            set_int("src_format", src_fmt);
-            set_int("dstw", dst_w);
-            set_int("dsth", dst_h);
-            set_int("dst_format", AV_PIX_FMT_RGB24);
-            set_int("sws_flags", SWS_BILINEAR);
-            int xpos = 0;
-            int ypos = 0;
-            if (av_chroma_location_enum_to_pos(&xpos, &ypos,
-                                               static_cast<AVChromaLocation>(chroma)) < 0)
-                throw std::runtime_error("Cannot map chroma location for software conversion");
-            set_int("src_h_chr_pos", xpos);
-            set_int("src_v_chr_pos", ypos);
-            if (sws_init_context(scaler.get(), nullptr, nullptr) < 0)
-                throw std::runtime_error("Cannot convert video pixels");
-            return scaler.release();
         }
 
         core::Tensor nearest_preview(const core::Tensor& rgb, const int width) {
@@ -306,23 +165,10 @@ namespace lfs::slam {
     } // namespace
 
     struct Video::Impl {
-        AVFormatContext* format = nullptr;
-        AVCodecContext* codec = nullptr;
-        AVFrame* frame = nullptr;
-        AVFrame* transfer_frame = nullptr;
-        AVPacket* packet = nullptr;
-        SwsContext* scaler = nullptr;
+        media::VideoDecodeSession session;
         io::video::ResolvedVideoColor resolved_color{};
         std::unique_ptr<io::HdrLibplaceboRenderer> hdr_renderer;
         std::vector<unsigned char> hdr_rgb;
-        int scaler_src_w = 0;
-        int scaler_src_h = 0;
-        int scaler_dst_w = 0;
-        int scaler_dst_h = 0;
-        AVPixelFormat scaler_src_fmt = AV_PIX_FMT_NONE;
-        int scaler_chroma = -1;
-        bool scaler_explicit = false;
-        AVBufferRef* hw_device = nullptr;
         cudaStream_t cuda_stream = nullptr;
         cudaEvent_t convert_begin = nullptr;
         cudaEvent_t convert_end = nullptr;
@@ -522,13 +368,6 @@ namespace lfs::slam {
                 core::release_cuda_stream(cuda_stream);
                 (void)cudaStreamDestroy(cuda_stream);
             }
-            sws_freeContext(scaler);
-            av_packet_free(&packet);
-            av_frame_free(&transfer_frame);
-            av_frame_free(&frame);
-            avcodec_free_context(&codec);
-            av_buffer_unref(&hw_device);
-            avformat_close_input(&format);
         }
     };
 
@@ -581,229 +420,64 @@ namespace lfs::slam {
         // this remains false unless the header validation below has to reject
         // an incomplete stream.
         d.diagnostics.causal_stream_probe_uncontrolled = false;
-        d.format = avformat_alloc_context();
-        if (!d.format)
-            throw std::bad_alloc();
-        d.format->interrupt_callback = {[](void* opaque) {
-                                            return static_cast<Impl*>(opaque)->stop.stop_requested() ? 1 : 0;
-                                        },
-                                        &d};
-        const int open_err = avformat_open_input(&d.format, core::path_to_utf8(path).c_str(), nullptr, nullptr);
-        if (open_err < 0) {
-            char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
-            av_strerror(open_err, err_buf, sizeof(err_buf));
-            throw std::runtime_error(std::string("Cannot open video (") + err_buf + ")");
-        }
-        // Demux-only timeline readers and causal decoders see the header origin.
-        // Stream probing can discover a different start time on the same input.
-        std::vector<int64_t> header_start_pts;
-        if (options.use_demux_timeline) {
-            header_start_pts.reserve(d.format->nb_streams);
-            for (unsigned i = 0; i < d.format->nb_streams; ++i)
-                header_start_pts.push_back(d.format->streams[i]->start_time);
-        }
-        if (!options.causal_replay && avformat_find_stream_info(d.format, nullptr) < 0)
-            throw std::runtime_error("Cannot read video stream information");
-        const AVCodec* software_decoder = nullptr;
-        if (options.video_stream_index) {
-            const int selected = *options.video_stream_index;
-            if (selected < 0 || selected >= static_cast<int>(d.format->nb_streams))
-                throw std::runtime_error("Requested video stream index is out of range");
-            const AVStream* selected_stream = d.format->streams[selected];
-            if (!selected_stream || !selected_stream->codecpar ||
-                selected_stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-                (selected_stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
-                selected_stream->attached_pic.size > 0)
-                throw std::runtime_error(
-                    "Requested video stream is not a non-attached video stream");
-            d.stream = selected;
-            software_decoder = avcodec_find_decoder(selected_stream->codecpar->codec_id);
-            d.diagnostics.video_stream_explicit = true;
-        } else {
-            d.stream = av_find_best_stream(d.format, AVMEDIA_TYPE_VIDEO, -1, -1,
-                                           &software_decoder, 0);
-        }
-        if (d.stream < 0 || !software_decoder)
-            throw std::runtime_error(options.video_stream_index
-                                         ? "Requested video stream has no supported decoder"
-                                         : "No supported video stream");
-        auto* stream = d.format->streams[d.stream];
-        d.display_rotation = io::video::streamDisplayRotation(*stream);
-        {
-            std::optional<io::video::ResolvedVideoColor> authoritative = options.resolved_color_override;
-            if (!authoritative && options.resolved_colors) {
-                if (const auto found = options.resolved_colors->find(path, d.stream);
-                    found && found->settled()) {
-                    authoritative = found;
-                }
-            }
-            if (authoritative) {
-                d.resolved_color = *authoritative;
-            } else {
-                d.resolved_color = resolveStreamColor(options.color, *d.format, d.stream, path);
-            }
-            d.diagnostics.resolved_color = d.resolved_color;
-            if (d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr) {
-                const auto init_started = std::chrono::steady_clock::now();
-                d.hdr_renderer = std::make_unique<io::HdrLibplaceboRenderer>();
-                std::string error;
-                if (!d.hdr_renderer->isAvailable(error))
-                    throw std::runtime_error(LOCF("runtime.conversion_failed", error));
-                d.diagnostics.hdr_tonemap_init_seconds += elapsed(init_started);
-                d.diagnostics.color_conversion_backend = "libplacebo_vulkan";
-            }
-        }
-
-        d.diagnostics.video_stream_index = d.stream;
-
-        // A DJI ``djmd`` packet contains the fused attitude batch parsed by
-        // Motion.  Select exactly one stream: automatically only when the
-        // container has one candidate, and never concatenate independent lens
-        // streams when discovery is ambiguous.
-        std::vector<int> attitude_candidates;
-        if (options.read_motion_metadata || options.attitude_stream_index) {
-            attitude_candidates.reserve(d.format->nb_streams);
-            for (unsigned i = 0; i < d.format->nb_streams; ++i) {
-                const AVStream* candidate = d.format->streams[i];
-                if (candidate && candidate->codecpar &&
-                    candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd'))
-                    attitude_candidates.push_back(static_cast<int>(i));
-            }
-        }
-        d.diagnostics.attitude_stream_candidates = attitude_candidates.size();
-        if (options.attitude_stream_index) {
-            const int selected = *options.attitude_stream_index;
-            if (selected < 0 || selected >= static_cast<int>(d.format->nb_streams))
-                throw std::runtime_error("Requested attitude stream index is out of range");
-            const AVStream* selected_stream = d.format->streams[selected];
-            if (!selected_stream || !selected_stream->codecpar ||
-                selected_stream->codecpar->codec_tag != MKTAG('d', 'j', 'm', 'd'))
-                throw std::runtime_error(
-                    "Requested attitude stream is not a DJI djmd data stream");
-            d.attitude_stream = selected;
-            d.diagnostics.attitude_stream_explicit = true;
-        } else if (options.read_motion_metadata && attitude_candidates.size() == 1) {
-            d.attitude_stream = attitude_candidates.front();
-        } else if (attitude_candidates.size() > 1) {
-            d.diagnostics.attitude_stream_ambiguous = true;
-        }
-        d.diagnostics.attitude_stream_index = d.attitude_stream;
-        // Skip demuxing every container stream this decoder will never read (for example the
-        // opposing lens track in dual-fisheye containers, audio, debug/timecode tracks, and
-        // telemetry when motion parsing is disabled) so libavformat avoids wasted disk I/O.
-        for (unsigned i = 0; i < d.format->nb_streams; ++i) {
-            AVStream* candidate = d.format->streams[i];
-            if (!candidate)
-                continue;
-            const bool keep_video = static_cast<int>(i) == d.stream;
-            const bool keep_attitude = d.attitude_stream >= 0 && static_cast<int>(i) == d.attitude_stream;
-            const bool keep_callback =
-                bool(options.metadata_callback) && candidate->codecpar &&
-                candidate->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd');
-            if (!keep_video && !keep_attitude && !keep_callback)
-                candidate->discard = AVDISCARD_ALL;
-        }
-        if (options.causal_replay &&
-            (!stream->codecpar || stream->codecpar->codec_id == AV_CODEC_ID_NONE ||
-             stream->codecpar->width <= 0 || stream->codecpar->height <= 0 ||
-             stream->time_base.num <= 0 || stream->time_base.den <= 0)) {
-            // avformat_find_stream_info() may consume future packets while it
-            // estimates codec parameters.  Causal replay cannot establish an
-            // epoch after that read, so refuse an incomplete demux header
-            // rather than silently probing an uncontrolled prefix.
-            d.diagnostics.causal_stream_probe_uncontrolled = true;
-            throw std::runtime_error(
-                "Causal replay requires complete video headers; refusing avformat stream probing");
-        }
-        const bool avoid_cuvid_for_dolby_vision =
-            d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr &&
-            io::isDolbyVisionFormat(d.resolved_color.hdr_format);
-        if (avoid_cuvid_for_dolby_vision && options.decoder == VideoDecoder::NVDEC &&
-            !options.allow_cpu_fallback) {
-            throw std::runtime_error(
-                "NVDEC was requested without CPU fallback, but Dolby Vision HDR-to-SDR requires software decoding to preserve RPU metadata");
-        }
-        const AVCodec* decoder = software_decoder;
-        if (options.decoder != VideoDecoder::Software && !avoid_cuvid_for_dolby_vision) {
-            const char* name = hw_decoder_name(stream->codecpar->codec_id);
-            decoder = name ? avcodec_find_decoder_by_name(name) : nullptr;
+        bool cuda_runtime_ready = false;
+        if (options.decoder != VideoDecoder::Software) {
             // Attach this worker to the runtime's primary context and let
             // FFmpeg use it with its existing flags. Asking FFmpeg to create
             // a primary context requests blocking scheduling and fails when
             // the GUI renderer has already activated it with different flags.
             int device = 0;
-            const bool runtime_ready = cudaGetDevice(&device) == cudaSuccess &&
-                                       cudaSetDevice(device) == cudaSuccess && cudaFree(nullptr) == cudaSuccess;
-            if (decoder && runtime_ready && av_hwdevice_ctx_create(&d.hw_device, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, AV_CUDA_USE_CURRENT_CONTEXT) == 0) {
-                d.using_hw_decode = true;
-                d.diagnostics.hardware_active = true;
-            } else {
-                decoder = nullptr;
-            }
+            cuda_runtime_ready = cudaGetDevice(&device) == cudaSuccess &&
+                                 cudaSetDevice(device) == cudaSuccess && cudaFree(nullptr) == cudaSuccess;
         }
-        if (avoid_cuvid_for_dolby_vision) {
-            d.diagnostics.cpu_fallback = options.decoder != VideoDecoder::Software;
-            d.using_hw_decode = false;
-            decoder = software_decoder;
-            if (!decoder)
-                throw std::runtime_error("No software video decoder available");
-        } else if (!decoder) {
-            if (options.decoder == VideoDecoder::NVDEC && !options.allow_cpu_fallback)
-                throw std::runtime_error("NVDEC was requested but CUDA/NVDEC is unavailable");
-            d.diagnostics.cpu_fallback = options.decoder != VideoDecoder::Software;
-            d.using_hw_decode = false;
-            decoder = software_decoder;
-            if (!decoder)
-                throw std::runtime_error("No software video decoder available");
-        }
-
-        auto open_codec = [&](const AVCodec* candidate, const bool hardware) {
-            d.codec = avcodec_alloc_context3(candidate);
-            if (!d.codec)
-                throw std::bad_alloc();
-            if (avcodec_parameters_to_context(d.codec, stream->codecpar) < 0)
-                throw std::runtime_error("Invalid video parameters");
-            d.codec->pkt_timebase = stream->time_base;
-            if (hardware) {
-                // FFmpeg's CUVID backend maps this flag to
-                // cuparseinfo.ulMaxDisplayDelay = 0.  The DJI clip reports
-                // no codec reordering (video_delay/has_b_frames == 0), so
-                // the parser does not need a display reorder queue and can
-                // expose each decoded PTS without CUVID's default delay.
-                // Keep the default for streams that advertise reordering.
-                if (d.codec->has_b_frames == 0)
-                    d.codec->flags |= AV_CODEC_FLAG_LOW_DELAY;
-                d.codec->hw_device_ctx = av_buffer_ref(d.hw_device);
-                d.codec->get_format = choose_cuda_format;
-            } else {
-                d.codec->thread_count = options.software_decode_threads > 0 ? options.software_decode_threads : 4;
-            }
-            if (avcodec_open2(d.codec, candidate, nullptr) < 0) {
-                avcodec_free_context(&d.codec);
-                return false;
-            }
-            return true;
+        const media::VideoDecodeOpenOptions open_options{
+            .video_stream_index = options.video_stream_index,
+            .attitude_stream_index = options.attitude_stream_index,
+            .read_motion_metadata = options.read_motion_metadata,
+            .has_metadata_callback = bool(options.metadata_callback),
+            .causal_replay = options.causal_replay,
+            .use_demux_timeline = options.use_demux_timeline,
+            .request_hardware = options.decoder != VideoDecoder::Software,
+            .require_hardware = options.decoder == VideoDecoder::NVDEC,
+            .allow_cpu_fallback = options.allow_cpu_fallback,
+            .cuda_runtime_ready = cuda_runtime_ready,
+            .software_decode_threads = options.software_decode_threads,
+            .color = options.color,
+            .resolved_colors = options.resolved_colors,
+            .resolved_color_override = options.resolved_color_override,
         };
-        if (!open_codec(decoder, d.using_hw_decode)) {
-            if (!d.using_hw_decode || !options.allow_cpu_fallback)
-                throw std::runtime_error("Cannot start video decoder");
-            av_buffer_unref(&d.hw_device);
-            d.using_hw_decode = false;
-            d.diagnostics.hardware_active = false;
-            d.diagnostics.cpu_fallback = true;
-            if (!open_codec(software_decoder, false))
-                throw std::runtime_error("Cannot start software video decoder");
+        const auto info = d.session.open(path, stop, open_options, d.diagnostics.causal_stream_probe_uncontrolled);
+        d.stream = info.video_stream_index;
+        d.display_rotation = info.display_rotation;
+        d.resolved_color = info.resolved_color;
+        d.diagnostics.resolved_color = d.resolved_color;
+        if (d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr) {
+            const auto init_started = std::chrono::steady_clock::now();
+            d.hdr_renderer = std::make_unique<io::HdrLibplaceboRenderer>();
+            std::string error;
+            if (!d.hdr_renderer->isAvailable(error))
+                throw std::runtime_error(LOCF("runtime.conversion_failed", error));
+            d.diagnostics.hdr_tonemap_init_seconds += elapsed(init_started);
+            d.diagnostics.color_conversion_backend = "libplacebo_vulkan";
         }
+        d.diagnostics.video_stream_index = info.video_stream_index;
+        d.diagnostics.video_stream_explicit = info.video_stream_explicit;
+        d.attitude_stream = info.attitude_stream_index;
+        d.diagnostics.attitude_stream_index = info.attitude_stream_index;
+        d.diagnostics.attitude_stream_explicit = info.attitude_stream_explicit;
+        d.diagnostics.attitude_stream_candidates = info.attitude_stream_candidates;
+        d.diagnostics.attitude_stream_ambiguous = info.attitude_stream_ambiguous;
+        d.using_hw_decode = info.using_hw_decode;
+        d.diagnostics.hardware_active = info.hardware_active;
+        d.diagnostics.cpu_fallback = info.cpu_fallback;
+
         if (d.using_hw_decode && cudaStreamCreateWithFlags(&d.cuda_stream, cudaStreamNonBlocking) != cudaSuccess) {
             if (!options.allow_cpu_fallback)
                 throw std::runtime_error("Cannot create CUDA video stream");
-            avcodec_free_context(&d.codec);
-            av_buffer_unref(&d.hw_device);
+            d.session.fallbackToSoftware();
             d.using_hw_decode = false;
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
-            if (!open_codec(software_decoder, false))
-                throw std::runtime_error("Cannot start software video decoder");
         }
         if (d.using_hw_decode &&
             (cudaEventCreate(&d.convert_begin) != cudaSuccess ||
@@ -824,43 +498,23 @@ namespace lfs::slam {
             core::release_cuda_stream(d.cuda_stream);
             (void)cudaStreamDestroy(d.cuda_stream);
             d.cuda_stream = nullptr;
-            avcodec_free_context(&d.codec);
-            av_buffer_unref(&d.hw_device);
+            d.session.fallbackToSoftware();
             d.using_hw_decode = false;
             d.diagnostics.hardware_active = false;
             d.diagnostics.cpu_fallback = true;
-            if (!open_codec(software_decoder, false))
-                throw std::runtime_error("Cannot start software video decoder");
         }
-        if (d.codec->width <= 0 || d.codec->height <= 0 || d.codec->width > 16384 ||
-            d.codec->height > 16384)
-            throw std::runtime_error("Invalid video dimensions");
-        d.width = std::min(d.codec->width, max_width > 0 ? max_width : d.codec->width);
+
+        d.width = std::min(info.codec_width, max_width > 0 ? max_width : info.codec_width);
         d.height = std::max(1, static_cast<int>(std::lround(
-                                   double(d.codec->height) * d.width / d.codec->width)));
-        d.time_base = av_q2d(stream->time_base);
-        const auto start_pts = size_t(d.stream) < header_start_pts.size()
-                                   ? header_start_pts[d.stream]
-                                   : stream->start_time;
-        d.start = start_pts == AV_NOPTS_VALUE ? 0 : start_pts * d.time_base;
-        d.diagnostics.video_time_base_num = stream->time_base.num;
-        d.diagnostics.video_time_base_den = stream->time_base.den;
-        d.diagnostics.video_start_pts = start_pts;
-        d.diagnostics.video_start_offset = d.start;
-        d.duration = stream->duration == AV_NOPTS_VALUE ? double(d.format->duration) / AV_TIME_BASE
-                                                        : stream->duration * d.time_base;
-        if (options.use_demux_timeline && stream->duration != AV_NOPTS_VALUE && stream->start_time != AV_NOPTS_VALUE)
-            d.duration += std::max(0.0, stream->start_time * d.time_base - d.start);
-        if (!std::isfinite(d.duration) || d.duration < 0)
-            d.duration = 0;
-        const double stream_fps = av_q2d(stream->avg_frame_rate);
-        if (std::isfinite(stream_fps) && stream_fps > 0)
-            d.fps = stream_fps;
-        d.frame = av_frame_alloc();
-        d.transfer_frame = av_frame_alloc();
-        d.packet = av_packet_alloc();
-        if (!d.frame || !d.transfer_frame || !d.packet)
-            throw std::bad_alloc();
+                                   double(info.codec_height) * d.width / info.codec_width)));
+        d.time_base = info.time_base;
+        d.start = info.start_offset;
+        d.diagnostics.video_time_base_num = info.time_base_num;
+        d.diagnostics.video_time_base_den = info.time_base_den;
+        d.diagnostics.video_start_pts = info.start_pts;
+        d.diagnostics.video_start_offset = info.start_offset;
+        d.duration = info.duration;
+        d.fps = info.fps;
     }
 
     Video::~Video() = default;
@@ -885,15 +539,9 @@ namespace lfs::slam {
             }
             return;
         }
-        const auto target = static_cast<int64_t>(std::llround((timestamp + d.start) / d.time_base));
-        if (av_seek_frame(d.format, d.stream, target, AVSEEK_FLAG_BACKWARD) < 0)
-            throw std::runtime_error("Cannot seek video for vocabulary sampling");
-        avcodec_flush_buffers(d.codec);
+        d.session.seek(timestamp);
         if (d.hdr_renderer)
             d.hdr_renderer->reset();
-        av_frame_unref(d.frame);
-        av_frame_unref(d.transfer_frame);
-        av_packet_unref(d.packet);
         d.flushing = false;
         d.decoded = static_cast<int64_t>(std::llround(timestamp * d.fps));
         d.motion = Motion{};
@@ -901,61 +549,17 @@ namespace lfs::slam {
 
     bool Video::seekForTarget(const double current_timestamp, const double target_timestamp) {
         auto& d = *impl_;
-        if (d.options.causal_replay || d.is_image_sequence || !d.format || d.stream < 0 || !(d.time_base > 0.0))
+        if (d.options.causal_replay || d.is_image_sequence || d.stream < 0 || !(d.time_base > 0.0))
             return false;
-        const bool need_backward = current_timestamp >= 0.0 && current_timestamp > target_timestamp + 0.015;
-        auto* stream = d.format->streams[d.stream];
-        const bool preserve_hevc_leading_pictures =
-            d.options.use_demux_timeline && stream->codecpar->codec_id == AV_CODEC_ID_HEVC;
-        const double search_ts = std::max(0.0, target_timestamp - (preserve_hevc_leading_pictures ? 0.0 : 0.002));
-        const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
-        const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
-        if (idx >= 0) {
-            const AVIndexEntry* entry = avformat_index_get_entry(stream, idx);
-            // The index may contain the CRA's DTS, which comes before the PTS
-            // of its leading pictures. Decode from the previous keyframe so
-            // these pictures survive regardless of frame rate or reorder depth.
-            if (preserve_hevc_leading_pictures && entry && idx > 0) {
-                const int previous = av_index_search_timestamp(stream, entry->timestamp - 1, AVSEEK_FLAG_BACKWARD);
-                if (previous >= 0)
-                    entry = avformat_index_get_entry(stream, previous);
-            }
-            if (entry && (entry->flags & AVINDEX_KEYFRAME) != 0) {
-                const double kf_ts = entry->timestamp * d.time_base - d.start;
-                if (std::isfinite(kf_ts)) {
-                    const bool initial_skip = current_timestamp < 0.0 && kf_ts > 0.35;
-                    const bool forward_skip = current_timestamp >= 0.0 && kf_ts > current_timestamp + 0.35;
-                    if (need_backward || initial_skip || forward_skip) {
-                        if (av_seek_frame(d.format, d.stream, entry->timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
-                            avcodec_flush_buffers(d.codec);
-                            if (d.hdr_renderer)
-                                d.hdr_renderer->reset();
-                            av_frame_unref(d.frame);
-                            av_frame_unref(d.transfer_frame);
-                            av_packet_unref(d.packet);
-                            d.flushing = false;
-                            d.decoded = static_cast<int64_t>(std::llround(std::max(0.0, kf_ts) * d.fps));
-                            d.motion = Motion{};
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-            }
-        }
-        // Fallback when container lacks a keyframe index.
-        if (preserve_hevc_leading_pictures) {
-            if (!need_backward)
-                return false;
-            seek(0.0);
-            return true;
-        }
-        if (need_backward || (current_timestamp < 0.0 && target_timestamp > 2.0) ||
-            (current_timestamp >= 0.0 && target_timestamp - current_timestamp > 3.5)) {
-            seek(std::max(0.0, target_timestamp - 0.5));
-            return true;
-        }
-        return false;
+        double seek_ts = 0.0;
+        if (!d.session.seekForTarget(current_timestamp, target_timestamp, seek_ts))
+            return false;
+        if (d.hdr_renderer)
+            d.hdr_renderer->reset();
+        d.flushing = false;
+        d.decoded = static_cast<int64_t>(std::llround(std::max(0.0, seek_ts) * d.fps));
+        d.motion = Motion{};
+        return true;
     }
 
     bool Video::next(VideoFrame& output, const double minimum_timestamp,
@@ -1037,14 +641,13 @@ namespace lfs::slam {
         }
         while (!d.stop.stop_requested()) {
             const auto receive_started = std::chrono::steady_clock::now();
-            const int received = avcodec_receive_frame(d.codec, d.frame);
-            if (received == 0) {
-                io::video::restoreCuvidFullRange(d.frame, d.codec, d.format->streams[d.stream]->codecpar);
+            const media::VideoDecodeFrameInfo received = d.session.receiveFrame();
+            if (received.status == media::VideoDecodeReceiveStatus::Frame) {
                 if (d.decoded == 0 && d.display_rotation == 0)
-                    d.display_rotation = io::video::frameDisplayRotation(*d.frame);
-                const double time = d.frame->best_effort_timestamp == AV_NOPTS_VALUE
+                    d.display_rotation = received.frame_display_rotation;
+                const double time = received.best_effort_pts == media::kVideoNoPts
                                         ? d.decoded / d.fps
-                                        : d.frame->best_effort_timestamp * d.time_base - d.start;
+                                        : received.best_effort_pts * d.time_base - d.start;
                 ++d.decoded;
                 ++d.diagnostics.decoded_frames;
                 const double frame_decode_seconds = d.pending_decode_seconds + elapsed(receive_started);
@@ -1056,7 +659,7 @@ namespace lfs::slam {
                     continue;
                 if (d.options.causal_replay &&
                     d.options.source_epoch.time_since_epoch().count() != 0 &&
-                    d.frame->best_effort_timestamp != AV_NOPTS_VALUE) {
+                    received.best_effort_pts != media::kVideoNoPts) {
                     const auto frame_due = d.options.source_epoch +
                                            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                                std::chrono::duration<double>(std::max(0.0, time)));
@@ -1070,16 +673,16 @@ namespace lfs::slam {
                             d.diagnostics.causal_max_early_access_ns, static_cast<int64_t>(early));
                     }
                 }
-                if (d.frame->width != d.codec->width || d.frame->height != d.codec->height)
+                if (received.width != d.session.codecWidth() || received.height != d.session.codecHeight())
                     throw std::runtime_error("Video dimensions changed during tracking");
                 output.display_rotation = d.display_rotation;
                 output.source_stream_index = d.stream;
                 output.timestamp = std::max(0.0, time);
-                output.source_pts = d.frame->pts;
-                output.source_best_effort_pts = d.frame->best_effort_timestamp;
-                output.source_dts = d.frame->pkt_dts;
-                output.source_time_base_num = d.format->streams[d.stream]->time_base.num;
-                output.source_time_base_den = d.format->streams[d.stream]->time_base.den;
+                output.source_pts = received.pts;
+                output.source_best_effort_pts = received.best_effort_pts;
+                output.source_dts = received.pkt_dts;
+                output.source_time_base_num = d.diagnostics.video_time_base_num;
+                output.source_time_base_den = d.diagnostics.video_time_base_den;
                 output.source_start_pts = d.diagnostics.video_start_pts;
                 output.source_start_offset = d.start;
                 output.orientation = d.motion.orientation(output.timestamp);
@@ -1090,26 +693,18 @@ namespace lfs::slam {
                 output.orientation_samples = d.motion.sampleCount();
                 output.decode_seconds = frame_decode_seconds;
                 const auto conversion_started = std::chrono::steady_clock::now();
-                const bool decoded_on_hw = d.using_hw_decode && d.frame->format == AV_PIX_FMT_CUDA;
+                const bool decoded_on_hw = received.is_cuda_hw;
                 bool converted_on_gpu = false;
-                AVFrame* source = d.frame;
+                bool use_transfer_frame = false;
+                media::VideoDecodeFrameInfo source_info = received;
                 const io::video::CubeLut* const lut = d.resolved_color.lut.get();
                 if (decoded_on_hw) {
-                    const auto* frames = d.frame->hw_frames_ctx
-                                             ? reinterpret_cast<const AVHWFramesContext*>(d.frame->hw_frames_ctx->data)
-                                             : nullptr;
-                    const AVPixelFormat sw_format = frames
-                                                        ? static_cast<AVPixelFormat>(frames->sw_format)
-                                                        : AV_PIX_FMT_NONE;
-                    const bool p010 = sw_format == AV_PIX_FMT_P010LE;
+                    const bool p010 = received.hw_is_p010;
                     d.diagnostics.source_is_p010 = p010;
-                    if (!d.hdr_renderer && (sw_format == AV_PIX_FMT_NV12 || p010) &&
-                        d.frame->data[0] && d.frame->data[1]) {
-                        const bool full_range = frame_full_range(d.frame, d.codec);
-                        const ChromaDecision chroma =
-                            resolve_chroma_location(d.frame, d.codec, d.options.color_matrix);
-                        record_color_diagnostics(d.diagnostics, d.options, d.frame, d.codec,
-                                                 full_range, chroma, true);
+                    if (!d.hdr_renderer && (received.hw_is_nv12 || p010) &&
+                        received.hw_data[0] && received.hw_data[1]) {
+                        const ChromaDecision chroma = resolve_chroma_location(received, d.options.color_matrix);
+                        record_color_diagnostics(d.diagnostics, d.options, received, chroma, true);
                         output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
                                                          core::Device::CUDA, core::DataType::UInt8);
                         output.rgb.set_stream(d.cuda_stream);
@@ -1117,26 +712,23 @@ namespace lfs::slam {
                             throw std::runtime_error("Cannot record video CUDA conversion timing");
                         std::optional<io::video::YuvSurface> lut_surface;
                         if (lut) {
-                            lut_surface = io::video::yuvSurfaceFromFrame(
-                                *d.frame, d.format->streams[d.stream]->codecpar, true,
-                                d.resolved_color.default_full_range);
+                            lut_surface = d.session.currentYuvSurface(false, true, d.resolved_color.default_full_range);
                             io::video::yuvToRgbLutCuda(*lut_surface, lut, output.rgb.ptr<uint8_t>(),
                                                        d.width, d.height, d.cuda_stream);
                         } else {
-                            cuda::yuv_to_rgb_resize({d.frame->data[0], d.frame->data[1],
-                                                     static_cast<size_t>(d.frame->linesize[0]),
-                                                     static_cast<size_t>(d.frame->linesize[1]),
-                                                     d.frame->width, d.frame->height, p010,
-                                                     full_range, chroma.selected},
+                            cuda::yuv_to_rgb_resize({received.hw_data[0], received.hw_data[1],
+                                                     received.hw_linesize[0], received.hw_linesize[1],
+                                                     received.width, received.height, p010,
+                                                     received.full_range, chroma.selected},
                                                     output.rgb,
                                                     configured_matrix(d.options.color_matrix),
                                                     d.cuda_stream);
                         }
                         // Optional high-res luma capture on GPU (~18us) for keyframe-only final BA refinement.
                         if (d.options.native_luma_max_width > d.width &&
-                            d.frame->width * 4 >= d.width * 5) {
-                            const int lw = std::min(d.frame->width, d.options.native_luma_max_width) & ~1;
-                            const int lh = std::max(2, (d.frame->height * lw / d.frame->width) & ~1);
+                            received.width * 4 >= d.width * 5) {
+                            const int lw = std::min(received.width, d.options.native_luma_max_width) & ~1;
+                            const int lh = std::max(2, (received.height * lw / received.width) & ~1);
                             if (lw > d.width && lh > d.height) {
                                 output.highres_luma = core::Tensor::empty(
                                     {size_t(lh), size_t(lw)}, core::Device::CUDA, core::DataType::UInt8);
@@ -1146,10 +738,10 @@ namespace lfs::slam {
                                     io::video::yuvToLumaLutCuda(*lut_surface, lut, output.highres_luma.ptr<uint8_t>(),
                                                                 lw, lh, d.cuda_stream);
                                 } else {
-                                    cuda::extract_luma_u8_resize({d.frame->data[0], nullptr,
-                                                                  static_cast<size_t>(d.frame->linesize[0]), 0,
-                                                                  d.frame->width, d.frame->height, p010,
-                                                                  full_range, chroma.selected},
+                                    cuda::extract_luma_u8_resize({received.hw_data[0], nullptr,
+                                                                  received.hw_linesize[0], 0,
+                                                                  received.width, received.height, p010,
+                                                                  received.full_range, chroma.selected},
                                                                  output.highres_luma, d.cuda_stream);
                                 }
                             }
@@ -1161,21 +753,16 @@ namespace lfs::slam {
                         converted_on_gpu = true;
                         d.diagnostics.color_conversion_backend = lut ? "cuda_lut3d" : "cuda";
                     } else {
-                        av_frame_unref(d.transfer_frame);
-                        if (av_hwframe_transfer_data(d.transfer_frame, d.frame, 0) < 0)
-                            throw std::runtime_error("Cannot transfer NVDEC frame to CPU");
-                        if (av_frame_copy_props(d.transfer_frame, d.frame) < 0)
-                            throw std::runtime_error("Cannot copy NVDEC frame color metadata");
+                        source_info = d.session.transferHwFrameToCpu();
+                        use_transfer_frame = true;
                         ++d.diagnostics.hw_to_cpu_transfers;
-                        source = d.transfer_frame;
                     }
                 }
                 if (d.hdr_renderer) {
-                    const auto* stream = d.format->streams[d.stream];
-                    io::video::inheritHdrStreamColorimetry(source, stream->codecpar, d.resolved_color.hdr_format);
                     std::string error;
                     io::HdrTonemapTiming timing{};
-                    const auto described = media::detail::describeDecodedVideoFrame(source, stream);
+                    const auto described =
+                        d.session.describeCurrentFrameForHdr(use_transfer_frame, d.resolved_color.hdr_format);
                     if (!described)
                         throw std::runtime_error(LOCF("runtime.conversion_failed", described.error().detail()));
                     if (!d.hdr_renderer->tonemapToSdr(&*described, d.resolved_color.hdr_format,
@@ -1195,69 +782,33 @@ namespace lfs::slam {
                     d.diagnostics.hdr_tonemap_readback_seconds += timing.readback_seconds;
                 } else if (!converted_on_gpu && lut) {
                     d.diagnostics.color_conversion_backend = "cpu_lut3d";
-                    record_color_diagnostics(d.diagnostics, d.options, source, d.codec,
-                                             frame_full_range(source, d.codec),
-                                             resolve_chroma_location(source, d.codec, d.options.color_matrix), true);
+                    record_color_diagnostics(d.diagnostics, d.options, source_info,
+                                             resolve_chroma_location(source_info, d.options.color_matrix), true);
                     output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
                                                      core::Device::CPU, core::DataType::UInt8);
-                    io::video::frameToRgbLutCpu(*source, d.format->streams[d.stream]->codecpar, *lut,
-                                                d.resolved_color.default_full_range, output.rgb.ptr<uint8_t>(),
-                                                d.width, d.height);
+                    d.session.convertCurrentFrameLutCpu(use_transfer_frame, *lut,
+                                                        d.resolved_color.default_full_range,
+                                                        output.rgb.ptr<uint8_t>(), d.width, d.height);
                 } else if (!converted_on_gpu) {
                     d.diagnostics.color_conversion_backend = "swscale";
-                    d.diagnostics.source_is_p010 =
-                        static_cast<AVPixelFormat>(source->format) == AV_PIX_FMT_P010LE;
-                    const bool full_range = frame_full_range(source, d.codec);
-                    const ChromaDecision chroma =
-                        resolve_chroma_location(source, d.codec, d.options.color_matrix);
-                    record_color_diagnostics(d.diagnostics, d.options, source, d.codec,
-                                             full_range, chroma,
+                    d.diagnostics.source_is_p010 = source_info.sw_is_p010;
+                    const ChromaDecision chroma = resolve_chroma_location(source_info, d.options.color_matrix);
+                    record_color_diagnostics(d.diagnostics, d.options, source_info, chroma,
                                              d.options.color_matrix != VideoColorMatrix::SoftwareDefault);
-                    const AVPixelFormat src_fmt = static_cast<AVPixelFormat>(source->format);
-                    if (d.options.color_matrix == VideoColorMatrix::SoftwareDefault) {
-                        d.scaler = sws_getCachedContext(d.scaler, source->width, source->height,
-                                                        src_fmt, d.width, d.height, AV_PIX_FMT_RGB24,
-                                                        SWS_BILINEAR, nullptr, nullptr, nullptr);
-                        d.scaler_explicit = false;
-                    } else if (!d.scaler || !d.scaler_explicit ||
-                               d.scaler_src_w != source->width || d.scaler_src_h != source->height ||
-                               d.scaler_dst_w != d.width || d.scaler_dst_h != d.height ||
-                               d.scaler_src_fmt != src_fmt ||
-                               d.scaler_chroma != static_cast<int>(chroma.selected)) {
-                        SwsContext* replacement = make_explicit_scaler(
-                            source->width, source->height, src_fmt, d.width, d.height, chroma.selected);
-                        sws_freeContext(d.scaler);
-                        d.scaler = replacement;
-                        d.scaler_src_w = source->width;
-                        d.scaler_src_h = source->height;
-                        d.scaler_dst_w = d.width;
-                        d.scaler_dst_h = d.height;
-                        d.scaler_src_fmt = src_fmt;
-                        d.scaler_chroma = static_cast<int>(chroma.selected);
-                        d.scaler_explicit = true;
-                    }
-                    if (!d.scaler)
-                        throw std::runtime_error("Cannot convert video pixels");
-                    set_explicit_sws_matrix(d.scaler, d.options.color_matrix, source,
-                                            d.codec->color_range);
                     output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
                                                      core::Device::CPU, core::DataType::UInt8);
-                    uint8_t* destination[] = {output.rgb.ptr<uint8_t>(), nullptr, nullptr, nullptr};
-                    int strides[] = {d.width * 3, 0, 0, 0};
-                    if (sws_scale(d.scaler, source->data, source->linesize, 0, source->height,
-                                  destination, strides) != d.height)
-                        throw std::runtime_error("Video conversion failed");
+                    d.session.scaleCurrentFrameToRgb24(use_transfer_frame, toMatrixMode(d.options.color_matrix),
+                                                       static_cast<int>(chroma.selected),
+                                                       d.width, d.height, output.rgb.ptr<uint8_t>());
                 }
                 if (lut) {
                     // The LUT path follows the stream's own colorimetry, not options.color_matrix.
-                    const auto used = io::video::frameColorimetry(*source, d.format->streams[d.stream]->codecpar,
-                                                                  true, d.resolved_color.default_full_range);
-                    d.diagnostics.selected_color_matrix = matrix_code(used.matrix);
-                    d.diagnostics.selected_color_matrix_name =
-                        ffmpeg_enum_name(av_color_space_name(static_cast<AVColorSpace>(used.matrix)));
+                    const auto used =
+                        d.session.currentFrameLutColorimetry(use_transfer_frame, d.resolved_color.default_full_range);
+                    d.diagnostics.selected_color_matrix = used.matrix_code;
+                    d.diagnostics.selected_color_matrix_name = used.matrix_name;
                     d.diagnostics.selected_chroma_location = used.chroma_location;
-                    d.diagnostics.selected_chroma_location_name =
-                        ffmpeg_enum_name(av_chroma_location_name(static_cast<AVChromaLocation>(used.chroma_location)));
+                    d.diagnostics.selected_chroma_location_name = used.chroma_name;
                     d.diagnostics.source_full_range = used.full_range;
                     d.diagnostics.selected_color_range_name = used.full_range ? "full" : "limited";
                     d.diagnostics.chroma_location_legacy_forced = false;
@@ -1328,134 +879,125 @@ namespace lfs::slam {
                 output.counters = d.diagnostics;
                 return true;
             }
-            if (received == AVERROR_EOF)
+            if (received.status == media::VideoDecodeReceiveStatus::Eof)
                 return false;
-            if (received != AVERROR(EAGAIN))
+            if (received.status != media::VideoDecodeReceiveStatus::Again)
                 throw std::runtime_error("Video decode failed");
             if (d.flushing)
                 throw std::runtime_error("Video decoder stalled at end of stream");
-            int read = 0;
-            do {
-                av_packet_unref(d.packet);
-                read = av_read_frame(d.format, d.packet);
-                if (read >= 0 && d.packet->stream_index >= 0 &&
-                    d.packet->stream_index < static_cast<int>(d.format->nb_streams)) {
-                    AVStream* packet_stream = d.format->streams[d.packet->stream_index];
-                    const bool is_dji_metadata = d.attitude_stream >= 0 &&
-                                                 d.packet->stream_index == d.attitude_stream;
-                    const bool has_callback_metadata = d.options.metadata_callback &&
-                                                       packet_stream->codecpar &&
-                                                       packet_stream->codecpar->codec_tag == MKTAG('d', 'j', 'm', 'd');
-                    if (((is_dji_metadata && d.packet->size > 0) || has_callback_metadata) && d.packet->size >= 0 &&
-                        d.packet->size <= 16 * 1024 * 1024) {
-                        if (has_callback_metadata) {
-                            const bool callback_has_pts = d.packet->pts != AV_NOPTS_VALUE;
-                            const double callback_tb = av_q2d(packet_stream->time_base);
-                            const bool callback_timed = callback_has_pts &&
-                                                        std::isfinite(callback_tb) && callback_tb > 0.0 && d.time_base > 0.0;
-                            if (d.options.causal_replay && !callback_timed) {
-                                d.diagnostics.metadata_callback_timing_missing = true;
-                                throw std::runtime_error("Causal metadata callback requires original packet PTS and time base");
-                            }
-                            if (d.options.causal_replay) {
-                                if (d.options.source_epoch.time_since_epoch().count() == 0)
-                                    throw std::runtime_error("Causal metadata callback requires a source epoch");
-                                const double callback_time = d.packet->pts * callback_tb - d.start;
-                                if (!std::isfinite(callback_time))
-                                    throw std::runtime_error("Invalid metadata presentation timestamp");
-                                const auto due = d.options.source_epoch +
-                                                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                     std::chrono::duration<double>(std::max(0.0, callback_time)));
-                                const auto wait_started = std::chrono::steady_clock::now();
-                                while (!d.stop.stop_requested()) {
-                                    const auto now = std::chrono::steady_clock::now();
-                                    if (now >= due)
-                                        break;
-                                    std::this_thread::sleep_for(std::min(due - now,
-                                                                         std::chrono::steady_clock::duration(std::chrono::milliseconds(2))));
-                                }
-                                d.diagnostics.metadata_callback_wait_seconds += elapsed(wait_started);
-                            }
-                            if (d.stop.stop_requested())
-                                return false;
-                            const VideoMetadataPacket callback_packet{
-                                .bytes = std::string_view(reinterpret_cast<const char*>(d.packet->data),
-                                                          static_cast<size_t>(d.packet->size)),
-                                .container_stream_index = d.packet->stream_index,
-                                .pts = d.packet->pts,
-                                .dts = d.packet->dts,
-                                .start_pts = packet_stream->start_time,
-                                .selected_video_start_pts = d.diagnostics.video_start_pts,
-                                .time_base_num = packet_stream->time_base.num,
-                                .time_base_den = packet_stream->time_base.den,
-                                .selected_video_time_base_num = d.diagnostics.video_time_base_num,
-                                .selected_video_time_base_den = d.diagnostics.video_time_base_den};
-                            d.options.metadata_callback(callback_packet);
-                            ++d.diagnostics.metadata_callback_packets;
+            media::VideoDecodePacketInfo pkt{};
+            for (;;) {
+                pkt = d.session.readNextPacket();
+                if (d.stop.stop_requested())
+                    return false;
+                if (pkt.kind != media::VideoDecodePacketKind::Metadata)
+                    break;
+                if (pkt.is_callback_stream) {
+                    const bool callback_has_pts = pkt.pts != media::kVideoNoPts;
+                    const double callback_tb = pkt.time_base;
+                    const bool callback_timed = callback_has_pts &&
+                                                std::isfinite(callback_tb) && callback_tb > 0.0 && d.time_base > 0.0;
+                    if (d.options.causal_replay && !callback_timed) {
+                        d.diagnostics.metadata_callback_timing_missing = true;
+                        throw std::runtime_error("Causal metadata callback requires original packet PTS and time base");
+                    }
+                    if (d.options.causal_replay) {
+                        if (d.options.source_epoch.time_since_epoch().count() == 0)
+                            throw std::runtime_error("Causal metadata callback requires a source epoch");
+                        const double callback_time = pkt.pts * callback_tb - d.start;
+                        if (!std::isfinite(callback_time))
+                            throw std::runtime_error("Invalid metadata presentation timestamp");
+                        const auto due = d.options.source_epoch +
+                                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                             std::chrono::duration<double>(std::max(0.0, callback_time)));
+                        const auto wait_started = std::chrono::steady_clock::now();
+                        while (!d.stop.stop_requested()) {
+                            const auto now = std::chrono::steady_clock::now();
+                            if (now >= due)
+                                break;
+                            std::this_thread::sleep_for(std::min(due - now,
+                                                                 std::chrono::steady_clock::duration(std::chrono::milliseconds(2))));
                         }
-                        if (!is_dji_metadata || d.packet->size <= 0)
-                            continue;
-                        bool release_metadata = true;
-                        const bool has_metadata_pts = d.packet->pts != AV_NOPTS_VALUE;
-                        const int64_t metadata_timestamp = has_metadata_pts ? d.packet->pts : d.packet->dts;
-                        const double metadata_time_base = av_q2d(packet_stream->time_base);
-                        const double metadata_start = packet_stream->start_time == AV_NOPTS_VALUE
-                                                          ? 0.0
-                                                          : packet_stream->start_time * metadata_time_base;
-                        std::optional<double> packet_time;
-                        if (metadata_timestamp != AV_NOPTS_VALUE && std::isfinite(metadata_time_base) &&
-                            metadata_time_base > 0.0) {
-                            const double t = metadata_timestamp * metadata_time_base - metadata_start;
-                            if (std::isfinite(t))
-                                packet_time = std::max(0.0, t);
-                        }
-                        if (d.options.causal_replay &&
-                            d.options.source_epoch.time_since_epoch().count() != 0 &&
-                            packet_time.has_value()) {
-                            const auto due = d.options.source_epoch +
-                                             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                 std::chrono::duration<double>(*packet_time));
-                            while (!d.stop.stop_requested()) {
-                                const auto now = std::chrono::steady_clock::now();
-                                if (now >= due)
-                                    break;
-                                std::this_thread::sleep_for(std::min(
-                                    due - now, std::chrono::steady_clock::duration(std::chrono::milliseconds(2))));
-                            }
-                            release_metadata = !d.stop.stop_requested();
-                        }
-                        if (release_metadata) {
-                            const size_t before = d.motion.sampleCount();
-                            d.motion.ingest({reinterpret_cast<const char*>(d.packet->data),
-                                             static_cast<size_t>(d.packet->size)},
-                                            packet_time);
-                            const size_t added = d.motion.sampleCount() >= before
-                                                     ? d.motion.sampleCount() - before
-                                                     : 0;
-                            ++d.diagnostics.metadata_packets;
-                            d.diagnostics.metadata_samples += added;
-                            if (d.options.causal_replay && added > 1) {
-                                // Motion::ingest decodes a batch atomically. We
-                                // gate the metadata packet itself by PTS, but
-                                // cannot inspect each private sample timestamp.
-                                // Qualified attitude can enter tracking; this
-                                // flag records the separate, still unverified
-                                // sample-arrival timing in causal replay.
-                                ++d.diagnostics.metadata_future_batch_packets;
-                                d.diagnostics.metadata_future_batch_unverified = true;
-                            }
-                        }
+                        d.diagnostics.metadata_callback_wait_seconds += elapsed(wait_started);
+                    }
+                    if (d.stop.stop_requested())
+                        return false;
+                    const VideoMetadataPacket callback_packet{
+                        .bytes = std::string_view(reinterpret_cast<const char*>(pkt.data),
+                                                  static_cast<size_t>(pkt.size)),
+                        .container_stream_index = pkt.stream_index,
+                        .pts = pkt.pts,
+                        .dts = pkt.dts,
+                        .start_pts = pkt.start_pts,
+                        .selected_video_start_pts = d.diagnostics.video_start_pts,
+                        .time_base_num = pkt.time_base_num,
+                        .time_base_den = pkt.time_base_den,
+                        .selected_video_time_base_num = d.diagnostics.video_time_base_num,
+                        .selected_video_time_base_den = d.diagnostics.video_time_base_den};
+                    d.options.metadata_callback(callback_packet);
+                    ++d.diagnostics.metadata_callback_packets;
+                }
+                if (!pkt.is_attitude_stream || pkt.size <= 0)
+                    continue;
+                bool release_metadata = true;
+                const bool has_metadata_pts = pkt.pts != media::kVideoNoPts;
+                const int64_t metadata_timestamp = has_metadata_pts ? pkt.pts : pkt.dts;
+                const double metadata_time_base = pkt.time_base;
+                const double metadata_start = pkt.start_pts == media::kVideoNoPts
+                                                  ? 0.0
+                                                  : pkt.start_pts * metadata_time_base;
+                std::optional<double> packet_time;
+                if (metadata_timestamp != media::kVideoNoPts && std::isfinite(metadata_time_base) &&
+                    metadata_time_base > 0.0) {
+                    const double t = metadata_timestamp * metadata_time_base - metadata_start;
+                    if (std::isfinite(t))
+                        packet_time = std::max(0.0, t);
+                }
+                if (d.options.causal_replay &&
+                    d.options.source_epoch.time_since_epoch().count() != 0 &&
+                    packet_time.has_value()) {
+                    const auto due = d.options.source_epoch +
+                                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                         std::chrono::duration<double>(*packet_time));
+                    while (!d.stop.stop_requested()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= due)
+                            break;
+                        std::this_thread::sleep_for(std::min(
+                            due - now, std::chrono::steady_clock::duration(std::chrono::milliseconds(2))));
+                    }
+                    release_metadata = !d.stop.stop_requested();
+                }
+                if (release_metadata) {
+                    const size_t before = d.motion.sampleCount();
+                    d.motion.ingest({reinterpret_cast<const char*>(pkt.data),
+                                     static_cast<size_t>(pkt.size)},
+                                    packet_time);
+                    const size_t added = d.motion.sampleCount() >= before
+                                             ? d.motion.sampleCount() - before
+                                             : 0;
+                    ++d.diagnostics.metadata_packets;
+                    d.diagnostics.metadata_samples += added;
+                    if (d.options.causal_replay && added > 1) {
+                        // Motion::ingest decodes a batch atomically. We
+                        // gate the metadata packet itself by PTS, but
+                        // cannot inspect each private sample timestamp.
+                        // Qualified attitude can enter tracking; this
+                        // flag records the separate, still unverified
+                        // sample-arrival timing in causal replay.
+                        ++d.diagnostics.metadata_future_batch_packets;
+                        d.diagnostics.metadata_future_batch_unverified = true;
                     }
                 }
-            } while (read >= 0 && d.packet->stream_index != d.stream && !d.stop.stop_requested());
+            }
             if (d.stop.stop_requested())
                 return false;
-            if (read < 0 && read != AVERROR_EOF)
+            if (pkt.kind == media::VideoDecodePacketKind::Error)
                 throw std::runtime_error("Cannot read video packet");
-            if (read >= 0 && d.packet->stream_index == d.stream) {
+            if (pkt.kind == media::VideoDecodePacketKind::Video) {
                 if (d.options.causal_replay)
                     ++d.diagnostics.causal_packets_seen;
-                const bool has_pts = d.packet->pts != AV_NOPTS_VALUE;
+                const bool has_pts = pkt.pts != media::kVideoNoPts;
                 if (d.options.causal_replay && has_pts)
                     ++d.diagnostics.causal_packets_with_pts;
                 if (d.options.causal_replay &&
@@ -1463,8 +1005,8 @@ namespace lfs::slam {
                     // Gate by PTS whenever available. DTS can be earlier than
                     // a B-frame's presentation timestamp and would expose
                     // future pixels during a causal replay.
-                    const int64_t packet_timestamp = has_pts ? d.packet->pts : d.packet->dts;
-                    if (packet_timestamp != AV_NOPTS_VALUE) {
+                    const int64_t packet_timestamp = has_pts ? pkt.pts : pkt.dts;
+                    if (packet_timestamp != media::kVideoNoPts) {
                         const double packet_time = packet_timestamp * d.time_base - d.start;
                         const auto due = d.options.source_epoch +
                                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1500,10 +1042,9 @@ namespace lfs::slam {
                     }
                 }
             }
-            d.flushing = read == AVERROR_EOF;
+            d.flushing = pkt.kind == media::VideoDecodePacketKind::Eof;
             const auto submit_started = std::chrono::steady_clock::now();
-            if (avcodec_send_packet(d.codec, d.flushing ? nullptr : d.packet) < 0)
-                throw std::runtime_error("Cannot submit video packet");
+            d.session.submitCurrentVideoPacket(d.flushing);
             // Packet gating/pacing is source scheduling time, not decoder
             // time. Keep it out of the selected-frame decode counter.
             d.pending_decode_seconds += elapsed(submit_started);
@@ -1513,8 +1054,8 @@ namespace lfs::slam {
 
     int Video::width() const { return impl_->width; }
     int Video::height() const { return impl_->height; }
-    int Video::sourceWidth() const { return impl_->is_image_sequence ? impl_->source_width : impl_->codec->width; }
-    int Video::sourceHeight() const { return impl_->is_image_sequence ? impl_->source_height : impl_->codec->height; }
+    int Video::sourceWidth() const { return impl_->is_image_sequence ? impl_->source_width : impl_->session.codecWidth(); }
+    int Video::sourceHeight() const { return impl_->is_image_sequence ? impl_->source_height : impl_->session.codecHeight(); }
     double Video::duration() const { return impl_->duration; }
     bool Video::isImageSequence() const { return impl_->is_image_sequence; }
     VideoDiagnostics Video::diagnostics() const { return impl_->diagnostics; }
@@ -1620,47 +1161,8 @@ namespace lfs::slam {
         if (!core::native_fs::is_regular_file(source, ec))
             throw std::runtime_error("Cannot open video source '" + core::path_to_utf8(source) + "'");
 
-        AVFormatContext* raw = nullptr;
-        if (avformat_open_input(&raw, core::path_to_utf8(source).c_str(), nullptr, nullptr) < 0)
-            throw std::runtime_error("Cannot open video file '" + core::path_to_utf8(source) + "'");
-        const auto close_fmt = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
-        std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt(raw, close_fmt);
-        if (avformat_find_stream_info(fmt.get(), nullptr) < 0)
-            throw std::runtime_error("Cannot read video stream information from '" + core::path_to_utf8(source) + "'");
-
-        int stream_idx = -1;
-        const AVCodec* software_decoder = nullptr;
-        if (video_stream_index) {
-            const int selected = *video_stream_index;
-            if (selected < 0 || selected >= static_cast<int>(fmt->nb_streams))
-                throw std::runtime_error("Requested video stream index is out of range");
-            const AVStream* selected_stream = fmt->streams[selected];
-            if (!selected_stream || !selected_stream->codecpar ||
-                selected_stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
-                (selected_stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
-                selected_stream->attached_pic.size > 0)
-                throw std::runtime_error("Requested video stream is not a non-attached video stream");
-            stream_idx = selected;
-            software_decoder = avcodec_find_decoder(selected_stream->codecpar->codec_id);
-        } else {
-            stream_idx = av_find_best_stream(fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, &software_decoder, 0);
-        }
-        if (stream_idx < 0 || !software_decoder)
-            throw std::runtime_error(video_stream_index
-                                         ? "Requested video stream has no supported decoder"
-                                         : "No supported video stream");
-
-        std::optional<io::video::ResolvedVideoColor> resolved;
-        if (resolved_colors) {
-            if (const auto found = resolved_colors->find(source, stream_idx);
-                found && found->settled()) {
-                resolved = found;
-            }
-        }
-        if (!resolved)
-            resolved = resolveStreamColor(color, *fmt, stream_idx, source);
-        fmt.reset();
-        preflightSingleHdrStream(source, stream_idx, *resolved, stop, decoder, allow_cpu_fallback);
+        const auto probe = media::probeVideoStreamForPreflight(source, video_stream_index, color, resolved_colors);
+        preflightSingleHdrStream(source, probe.stream_index, probe.resolved, stop, decoder, allow_cpu_fallback);
     }
 
     void extractNativeVideoFrames(
@@ -1693,7 +1195,7 @@ namespace lfs::slam {
 
         const auto diagnostics = video.diagnostics();
         const auto exactSourcePts = [](const NativeFrameRequest& request) {
-            return request.exact_timestamp && request.source_pts != AV_NOPTS_VALUE;
+            return request.exact_timestamp && request.source_pts != media::kVideoNoPts;
         };
         const auto targetTime = [&](const NativeFrameRequest& request) {
             if (!exactSourcePts(request))

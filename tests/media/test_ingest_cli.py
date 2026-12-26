@@ -2851,6 +2851,20 @@ class IngestCLI(unittest.TestCase):
                                      "tests/media/extractor/encode_session_contracts.cpp"}.issubset(
                                          {source["path"] for source in target.get("sources",[])}))
                     allowed_providers.add(target["name"])
+                if target["name"]=="slam_live_export_tests":
+                    # This unit-test executable synthesizes MP4 fixtures via FFmpeg;
+                    # production targets must still use the single lfs_media provider.
+                    self.assertEqual(target["type"],"EXECUTABLE")
+                    self.assertIn("tests/test_slam_live_export.cpp",
+                                  {source["path"] for source in target.get("sources",[])})
+                    allowed_providers.add(target["name"])
+                if target["name"]=="video_color_lut_tests":
+                    # This unit-test executable constructs synthetic AVFrames directly
+                    # to exercise colorimetry/LUT helpers; production still uses lfs_media.
+                    self.assertEqual(target["type"],"EXECUTABLE")
+                    self.assertIn("tests/test_video_color_lut.cpp",
+                                  {source["path"] for source in target.get("sources",[])})
+                    allowed_providers.add(target["name"])
                 self.assertIn(target["name"],allowed_providers,f"FFmpeg linked independently by {target['name']}: {ffmpeg}")
         self.assertIn("lfs_media",providers)
         filename="lfs_media.dll" if sys.platform=="win32" else ("liblfs_media.dylib" if sys.platform=="darwin" else "liblfs_media.so")

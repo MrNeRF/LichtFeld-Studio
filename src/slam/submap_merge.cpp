@@ -70,8 +70,12 @@ namespace lfs::slam {
         }
 
         double probeContainerCreationEpoch(const std::filesystem::path& path) {
-            const auto tag = media::probeContainerCreationTime(path);
-            return tag ? parseIso8601EpochSeconds(tag->c_str()) : -1.0;
+            for (const auto& tag : media::probeContainerCreationTimes(path)) {
+                const double epoch = parseIso8601EpochSeconds(tag.c_str());
+                if (epoch >= 0.0)
+                    return epoch;
+            }
+            return -1.0;
         }
 
         CameraSample makeCameraSampleFromSE3(const engine::SE3& pose_cw, const double timestamp, const uint32_t id) {

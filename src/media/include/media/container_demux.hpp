@@ -33,18 +33,13 @@ namespace lfs::media {
         std::vector<int64_t> pts;
     };
 
-    struct ContainerGpmfPacket {
-        double pts_s = 0.0;
-        double duration_s = 0.0;
-        std::vector<uint8_t> bytes;
-    };
-
-    struct ContainerGpmfStream {
+    struct ContainerGpmfStreamInfo {
         int display_rotation_degrees = 0;
         double video_fps = 0.0;
         double duration_seconds = 0.0;
         bool exceeded_packet_limit = false;
-        std::vector<ContainerGpmfPacket> packets;
+        bool io_error = false;
+        size_t packet_count = 0;
     };
 
     struct ContainerVideoStreamInfo {
@@ -79,8 +74,8 @@ namespace lfs::media {
     [[nodiscard]] LFS_MEDIA_API int64_t rescalePtsToNanoseconds(int64_t pts, int32_t numerator,
                                                                 int32_t denominator) noexcept;
 
-    // Reads the container or first stream "creation_time" tag if present.
-    [[nodiscard]] LFS_MEDIA_API std::optional<std::string> probeContainerCreationTime(
+    // Reads all candidate "creation_time" tags in order: container metadata first, then each stream.
+    [[nodiscard]] LFS_MEDIA_API std::vector<std::string> probeContainerCreationTimes(
         const std::filesystem::path& path);
 
     // Demuxes raw presentation timestamps for the requested video stream indices.
@@ -91,12 +86,35 @@ namespace lfs::media {
         std::stop_token stop,
         std::vector<ContainerTrackPts>& out_tracks);
 
-    // Extracts raw GPMF metadata packets and basic video timing from a container.
-    [[nodiscard]] LFS_MEDIA_API std::optional<ContainerGpmfStream> readContainerGpmfStream(
+    using ContainerGpmfPacketCallback = bool (*)(double pts_s, double duration_s,
+                                                 const uint8_t* data, size_t size, void* user_data);
+
+    // Streams raw GPMF metadata packets incrementally without retaining payloads in memory.
+    // Callback returns false to stop early.
+    [[nodiscard]] LFS_MEDIA_API std::optional<ContainerGpmfStreamInfo> readContainerGpmfStreamRaw(
         const std::filesystem::path& path,
         size_t max_packets,
         size_t max_packet_bytes,
-        std::stop_token stop);
+        std::stop_token stop,
+        ContainerGpmfPacketCallback callback,
+        void* user_data);
+
+    template <typename Fn>
+    [[nodiscard]] std::optional<ContainerGpmfStreamInfo> readContainerGpmfStream(
+        const std::filesystem::path& path,
+        const size_t max_packets,
+        const size_t max_packet_bytes,
+        const std::stop_token stop,
+        Fn&& fn) {
+        using Callable = std::remove_reference_t<Fn>;
+        const auto trampoline = [](const double pts_s, const double duration_s,
+                                   const uint8_t* const data, const size_t size,
+                                   void* const opaque) -> bool {
+            return (*static_cast<Callable*>(opaque))(pts_s, duration_s,
+                                                     std::span<const uint8_t>(data, size));
+        };
+        return readContainerGpmfStreamRaw(path, max_packets, max_packet_bytes, stop, trampoline, &fn);
+    }
 
     // Probes container video tracks, HDR/log metadata, spherical side data, and telemetry track indices.
     [[nodiscard]] LFS_MEDIA_API ContainerRecordingProbe inspectRecordingContainer(

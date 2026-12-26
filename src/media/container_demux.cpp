@@ -43,7 +43,7 @@ namespace lfs::media {
             const AVPacketSideData* const sd = av_packet_side_data_get(
                 stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
                 AV_PKT_DATA_DISPLAYMATRIX);
-            if (!sd || sd->size < static_cast<int>(9 * sizeof(int32_t)))
+            if (!sd || sd->size < 9 * sizeof(int32_t))
                 return 0;
             const double rot = -av_display_rotation_get(reinterpret_cast<const int32_t*>(sd->data));
             if (!std::isfinite(rot))
@@ -58,28 +58,29 @@ namespace lfs::media {
         return av_rescale_q(pts, {numerator, denominator}, {1, 1000000000});
     }
 
-    std::optional<std::string> probeContainerCreationTime(const std::filesystem::path& path) {
-        AVFormatContext* fmt = nullptr;
+    std::vector<std::string> probeContainerCreationTimes(const std::filesystem::path& path) {
+        std::vector<std::string> tags;
         const std::string utf8 = core::path_to_utf8(path);
+        AVFormatContext* fmt = nullptr;
         if (avformat_open_input(&fmt, utf8.c_str(), nullptr, nullptr) != 0 || !fmt)
-            return std::nullopt;
+            return tags;
         const auto close_fmt = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close_fmt)> guard(fmt, close_fmt);
 
         if (const AVDictionaryEntry* const tag = av_dict_get(fmt->metadata, "creation_time", nullptr, 0);
-            tag && tag->value) {
-            return std::string(tag->value);
+            tag && tag->value && tag->value[0] != '\0') {
+            tags.emplace_back(tag->value);
         }
         for (unsigned i = 0; i < fmt->nb_streams; ++i) {
             if (!fmt->streams[i] || !fmt->streams[i]->metadata)
                 continue;
             if (const AVDictionaryEntry* const tag =
                     av_dict_get(fmt->streams[i]->metadata, "creation_time", nullptr, 0);
-                tag && tag->value) {
-                return std::string(tag->value);
+                tag && tag->value && tag->value[0] != '\0') {
+                tags.emplace_back(tag->value);
             }
         }
-        return std::nullopt;
+        return tags;
     }
 
     bool readContainerVideoTrackPts(
@@ -91,13 +92,14 @@ namespace lfs::media {
         out_tracks.assign(stream_indices.size(), {});
         if (stop.stop_requested())
             return false;
+        const std::string utf8 = core::path_to_utf8(path);
         AVFormatContext* raw = avformat_alloc_context();
         if (!raw)
             throw std::bad_alloc();
         raw->interrupt_callback = {
             [](void* const opaque) { return static_cast<int>(static_cast<std::stop_token*>(opaque)->stop_requested()); },
             &stop};
-        if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0) {
+        if (avformat_open_input(&raw, utf8.c_str(), nullptr, nullptr) < 0) {
             avformat_free_context(raw);
             return false;
         }
@@ -165,15 +167,17 @@ namespace lfs::media {
         return !stop.stop_requested() && status == AVERROR_EOF;
     }
 
-    std::optional<ContainerGpmfStream> readContainerGpmfStream(
+    std::optional<ContainerGpmfStreamInfo> readContainerGpmfStreamRaw(
         const std::filesystem::path& path,
         const size_t max_packets,
         const size_t max_packet_bytes,
-        const std::stop_token stop) {
+        const std::stop_token stop,
+        const ContainerGpmfPacketCallback callback,
+        void* const user_data) {
         if (stop.stop_requested())
             return std::nullopt;
-        AVFormatContext* raw = nullptr;
         const std::string utf8 = core::path_to_utf8(path);
+        AVFormatContext* raw = nullptr;
         if (avformat_open_input(&raw, utf8.c_str(), nullptr, nullptr) < 0)
             return std::nullopt;
         const auto close = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
@@ -213,7 +217,7 @@ namespace lfs::media {
         if (video_idx < 0 || data_idx < 0)
             return std::nullopt;
 
-        ContainerGpmfStream result;
+        ContainerGpmfStreamInfo result;
         const AVStream* const video = context->streams[video_idx];
         result.display_rotation_degrees = gpmfDisplayRotationDegrees(video);
         const AVRational rate = av_guess_frame_rate(context.get(), const_cast<AVStream*>(video), nullptr);
@@ -227,32 +231,35 @@ namespace lfs::media {
         AVStream* const data = context->streams[data_idx];
         const double data_tb = av_q2d(data->time_base);
         const int indexed = avformat_index_get_entries_count(data);
-        if (indexed > static_cast<int>(max_packets)) {
+        if (indexed > 0 && static_cast<size_t>(indexed) > max_packets) {
             result.exceeded_packet_limit = true;
             return result;
         }
 
         if (indexed > 0 && context->pb) {
-            result.packets.reserve(static_cast<size_t>(indexed));
+            std::vector<uint8_t> buffer;
             for (int i = 0; i < indexed && !stop.stop_requested(); ++i) {
                 const AVIndexEntry* const entry = avformat_index_get_entry(data, i);
                 if (!entry || entry->pos < 0 || entry->size <= 0 ||
                     static_cast<size_t>(entry->size) > max_packet_bytes)
                     continue;
-                ContainerGpmfPacket pkt;
-                pkt.bytes.resize(static_cast<size_t>(entry->size));
-                if (avio_seek(context->pb, entry->pos, SEEK_SET) < 0)
+                buffer.resize(static_cast<size_t>(entry->size));
+                if (avio_seek(context->pb, entry->pos, SEEK_SET) < 0 ||
+                    avio_read(context->pb, buffer.data(), entry->size) != entry->size) {
+                    result.io_error = true;
                     break;
-                if (avio_read(context->pb, pkt.bytes.data(), entry->size) != entry->size)
-                    break;
-                pkt.pts_s = static_cast<double>(entry->timestamp) * data_tb;
+                }
+                const double pts_s = static_cast<double>(entry->timestamp) * data_tb;
+                double duration_s = 0.0;
                 if (i + 1 < indexed) {
                     if (const AVIndexEntry* const next = avformat_index_get_entry(data, i + 1);
                         next && next->timestamp > entry->timestamp) {
-                        pkt.duration_s = static_cast<double>(next->timestamp - entry->timestamp) * data_tb;
+                        duration_s = static_cast<double>(next->timestamp - entry->timestamp) * data_tb;
                     }
                 }
-                result.packets.push_back(std::move(pkt));
+                ++result.packet_count;
+                if (callback && !callback(pts_s, duration_s, buffer.data(), buffer.size(), user_data))
+                    break;
             }
         } else {
             AVPacket* const avpkt = av_packet_alloc();
@@ -260,17 +267,31 @@ namespace lfs::media {
                 return std::nullopt;
             const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
             const std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(avpkt, free_pkt);
-            while (!stop.stop_requested() && av_read_frame(context.get(), avpkt) >= 0) {
+            int read_status = AVERROR_EOF;
+            while (!stop.stop_requested() && (read_status = av_read_frame(context.get(), avpkt)) >= 0) {
+                bool keep_reading = true;
                 if (avpkt->stream_index == data_idx && avpkt->size > 0 &&
-                    static_cast<size_t>(avpkt->size) <= max_packet_bytes &&
-                    result.packets.size() < max_packets) {
-                    ContainerGpmfPacket pkt;
-                    pkt.pts_s = avpkt->pts != AV_NOPTS_VALUE ? static_cast<double>(avpkt->pts) * data_tb : 0.0;
-                    pkt.duration_s = avpkt->duration > 0 ? static_cast<double>(avpkt->duration) * data_tb : 0.0;
-                    pkt.bytes.assign(avpkt->data, avpkt->data + avpkt->size);
-                    result.packets.push_back(std::move(pkt));
+                    static_cast<size_t>(avpkt->size) <= max_packet_bytes) {
+                    if (result.packet_count >= max_packets) {
+                        result.exceeded_packet_limit = true;
+                        av_packet_unref(avpkt);
+                        break;
+                    }
+                    const double pts_s = avpkt->pts != AV_NOPTS_VALUE ? static_cast<double>(avpkt->pts) * data_tb : 0.0;
+                    const double duration_s = avpkt->duration > 0 ? static_cast<double>(avpkt->duration) * data_tb : 0.0;
+                    ++result.packet_count;
+                    if (callback && !callback(pts_s, duration_s, avpkt->data,
+                                              static_cast<size_t>(avpkt->size), user_data)) {
+                        keep_reading = false;
+                    }
                 }
                 av_packet_unref(avpkt);
+                if (!keep_reading)
+                    break;
+            }
+            if (!stop.stop_requested() && !result.exceeded_packet_limit &&
+                read_status < 0 && read_status != AVERROR_EOF) {
+                result.io_error = true;
             }
         }
         return result;
@@ -283,13 +304,14 @@ namespace lfs::media {
         ReadBudget budget{stop, deadline};
         if (budget.interrupted())
             throw std::runtime_error("Camera metadata inspection cancelled");
+        const std::string utf8 = core::path_to_utf8(path);
         AVFormatContext* raw = avformat_alloc_context();
         if (!raw)
             throw std::bad_alloc();
         raw->interrupt_callback = {
             [](void* const opaque) { return static_cast<int>(static_cast<ReadBudget*>(opaque)->interrupted()); },
             &budget};
-        const int open_err = avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr);
+        const int open_err = avformat_open_input(&raw, utf8.c_str(), nullptr, nullptr);
         if (open_err < 0) {
             avformat_free_context(raw);
             char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -406,13 +428,14 @@ namespace lfs::media {
         if (budget.interrupted())
             throw std::runtime_error("Camera metadata inspection cancelled or exceeded its read budget");
 
+        const std::string utf8 = core::path_to_utf8(path);
         AVFormatContext* raw = avformat_alloc_context();
         if (!raw)
             throw std::bad_alloc();
         raw->interrupt_callback = {
             [](void* const opaque) { return static_cast<int>(static_cast<ReadBudget*>(opaque)->interrupted()); },
             &budget};
-        const int open_err = avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr);
+        const int open_err = avformat_open_input(&raw, utf8.c_str(), nullptr, nullptr);
         if (open_err < 0) {
             avformat_free_context(raw);
             char err_buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -432,8 +455,12 @@ namespace lfs::media {
         for (size_t count = 0; count < max_packets && scanned_bytes <= max_scanned_bytes; ++count) {
             if (budget.interrupted())
                 throw std::runtime_error("Camera metadata inspection cancelled or exceeded its read budget");
-            if (av_read_frame(raw, packet.get()) < 0)
+            const int read_status = av_read_frame(raw, packet.get());
+            if (read_status < 0) {
+                if (budget.interrupted())
+                    throw std::runtime_error("Camera metadata inspection cancelled or exceeded its read budget");
                 break;
+            }
             if (packet->size < 0) {
                 av_packet_unref(packet.get());
                 throw std::runtime_error("Invalid recording packet size");
