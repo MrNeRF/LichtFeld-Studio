@@ -165,6 +165,23 @@ namespace lfs::slam {
     [[nodiscard]] double computeAdaptiveMergedBaBudgetSeconds(size_t total_keyframes,
                                                               double requested_budget_seconds) noexcept;
 
+    struct MergedBaPassOutcome {
+        bool ran = false;
+        bool budget_exhausted = false;
+        bool skipped_for_budget = false;
+    };
+
+    // Aggregates multi-pass merged Global BA outcomes into a single user-facing budget-exhaustion
+    // flag. An earlier sub-budgeted pass hitting its slice is cleared if a later BA pass runs and
+    // finishes within budget, unless any required enrichment/BA stage was skipped for budget.
+    // User cancellation always reports false.
+    [[nodiscard]] bool summarizeMergedBaBudgetExhausted(
+        const MergedBaPassOutcome& pass1,
+        const MergedBaPassOutcome& pass2,
+        const MergedBaPassOutcome& pass3,
+        bool enrichment_skipped_for_budget,
+        bool cancelled) noexcept;
+
     // Aligns and merges `submaps` into `target_map` / `target_camera` using PlaceDB retrieval,
     // batched GPU SIFT matching, RANSAC Sim(3)/SE(3) verification, duplicate landmark fusion,
     // and bounded sparse Global BA.

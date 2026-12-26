@@ -877,9 +877,12 @@ namespace lfs::slam {
                                               const int second_pass_iterations,
                                               const std::vector<unsigned>& opt_mono_cam_indices,
                                               const std::stop_token stop,
-                                              std::vector<unsigned>* rejected_cam_indices = nullptr) {
+                                              std::vector<unsigned>* rejected_cam_indices = nullptr,
+                                              bool* solver_ran = nullptr) {
             if (rejected_cam_indices)
                 rejected_cam_indices->clear();
+            if (solver_ran)
+                *solver_ran = false;
             engine::BaStats stats;
             if (!(budget_seconds > 0.2) || stop.stop_requested())
                 return stats;
@@ -1061,6 +1064,8 @@ namespace lfs::slam {
             ba_opts.optimize_distortion = actual_opt_mono;
 
             engine::CameraModel refined_cam = target_camera;
+            if (solver_ran)
+                *solver_ran = true;
             stats = engine::optimizeBundleAdjustment(
                 target_camera, ba_poses, ba_points, ba_edges, {}, ba_opts, stop,
                 actual_opt_mono ? &refined_cam : nullptr, pos_priors, {}, dist_priors);
@@ -3344,9 +3349,23 @@ namespace lfs::slam {
                                      [&](unsigned a, unsigned b) { return kf_counts[a] > kf_counts[b]; });
                 }
                 std::unordered_set<unsigned> rejected_intr_cams;
+                const bool ba_budget_enabled = total_budget > 0.25;
+                bool any_ba_solver_ran = false;
+
+                struct BaFallbackResult {
+                    engine::BaStats stats;
+                    MergedBaPassOutcome outcome;
+                };
 
                 auto run_ba_with_fallback = [&](double pass_budget, int max_iters, int second_iters,
-                                                const std::vector<unsigned>& try_cams) {
+                                                const std::vector<unsigned>& try_cams) -> BaFallbackResult {
+                    BaFallbackResult res;
+                    if (stop.stop_requested())
+                        return res;
+                    if (!(pass_budget > 0.2)) {
+                        res.outcome.skipped_for_budget = any_ba_solver_ran;
+                        return res;
+                    }
                     std::vector<unsigned> filtered;
                     filtered.reserve(try_cams.size());
                     for (const unsigned ci : try_cams) {
@@ -3354,12 +3373,16 @@ namespace lfs::slam {
                             filtered.push_back(ci);
                     }
                     std::vector<unsigned> rejected;
+                    bool solver_ran = false;
                     const auto pass_t0 = std::chrono::steady_clock::now();
-                    auto st = runMergedGlobalBaPass(
+                    res.stats = runMergedGlobalBaPass(
                         target_map, target_camera, options, kf_to_submap,
-                        pass_budget, max_iters, second_iters, filtered, stop, &rejected);
-                    ba_solver_elapsed_s +=
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
+                        pass_budget, max_iters, second_iters, filtered, stop, &rejected, &solver_ran);
+                    if (solver_ran) {
+                        any_ba_solver_ran = true;
+                        ba_solver_elapsed_s +=
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_t0).count();
+                    }
                     if (!rejected.empty() && !stop.stop_requested()) {
                         for (const unsigned ci : rejected)
                             rejected_intr_cams.insert(ci);
@@ -3370,32 +3393,51 @@ namespace lfs::slam {
                         }
                         const double retry_budget = std::min(pass_budget, remaining_budget());
                         if (retry_budget > 0.2) {
+                            std::vector<unsigned> retry_rejected;
+                            bool retry_solver_ran = false;
                             const auto retry_t0 = std::chrono::steady_clock::now();
-                            st = runMergedGlobalBaPass(
+                            res.stats = runMergedGlobalBaPass(
                                 target_map, target_camera, options, kf_to_submap,
-                                retry_budget, max_iters, second_iters, retry_cams, stop);
-                            ba_solver_elapsed_s +=
-                                std::chrono::duration<double>(std::chrono::steady_clock::now() - retry_t0).count();
+                                retry_budget, max_iters, second_iters, retry_cams, stop, &retry_rejected, &retry_solver_ran);
+                            if (retry_solver_ran) {
+                                any_ba_solver_ran = true;
+                                ba_solver_elapsed_s +=
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - retry_t0).count();
+                            }
+                            for (const unsigned ci : retry_rejected)
+                                rejected_intr_cams.insert(ci);
+                            res.outcome.ran = retry_solver_ran && retry_rejected.empty();
+                            res.outcome.budget_exhausted = res.outcome.ran && res.stats.budget_exhausted;
+                        } else {
+                            res.outcome.skipped_for_budget = true;
                         }
+                    } else {
+                        res.outcome.ran = solver_ran;
+                        res.outcome.budget_exhausted = solver_ran && res.stats.budget_exhausted;
                     }
-                    return st;
+                    return res;
                 };
 
-                const auto st1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, auto_cam_indices);
-                report.initial_ba_cost = st1.initial_cost;
-                report.final_ba_cost = st1.final_cost;
-                report.ba_applied = st1.applied;
-                report.ba_budget_exhausted = report.ba_budget_exhausted || st1.budget_exhausted;
+                bool enrichment_skipped_for_budget = false;
+
+                const auto pass1 = run_ba_with_fallback(total_budget * 0.35, 25, 8, auto_cam_indices);
+                report.initial_ba_cost = pass1.stats.initial_cost;
+                report.final_ba_cost = pass1.stats.final_cost;
+                report.ba_applied = pass1.stats.applied;
 
                 CrossClipEnrichStats enr1;
-                if (remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    enr1 = enrichCrossClipCovisibility(
-                        target_map, target_camera, options, kf_to_submap,
-                        /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
-                    report.landmarks_fused += enr1.landmarks_fused;
-                    if (enr1.pairs_verified > 0) {
-                        LOG_INFO("Merged multi-video cross-clip enrichment pass 1: {}/{} verified pairs, +{} fused landmarks",
-                                 enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
+                if (!stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        enr1 = enrichCrossClipCovisibility(
+                            target_map, target_camera, options, kf_to_submap,
+                            /*max_pairs=*/768, /*allow_triangulate=*/false, stop);
+                        report.landmarks_fused += enr1.landmarks_fused;
+                        if (enr1.pairs_verified > 0) {
+                            LOG_INFO("Merged multi-video cross-clip enrichment pass 1: {}/{} verified pairs, +{} fused landmarks",
+                                     enr1.pairs_verified, enr1.pairs_matched, enr1.landmarks_fused);
+                        }
+                    } else if (ba_budget_enabled) {
+                        enrichment_skipped_for_budget = true;
                     }
                 }
 
@@ -3410,34 +3452,50 @@ namespace lfs::slam {
                         break;
                     }
                 }
-                if ((enr1.landmarks_fused > 0 || any_unrejected_pass2) && remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    const auto st2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cams);
-                    if (st2.applied) {
-                        report.final_ba_cost = st2.final_cost;
-                        report.ba_applied = true;
+                BaFallbackResult pass2;
+                if ((enr1.landmarks_fused > 0 || any_unrejected_pass2) && !stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        pass2 = run_ba_with_fallback(remaining_budget() * 0.65, 25, 8, pass2_cams);
+                        if (pass2.stats.applied) {
+                            report.final_ba_cost = pass2.stats.final_cost;
+                            report.ba_applied = true;
+                        }
+                    } else if (ba_budget_enabled) {
+                        pass2.outcome.skipped_for_budget = true;
                     }
-                    report.ba_budget_exhausted = report.ba_budget_exhausted || st2.budget_exhausted;
                 }
 
-                if (remaining_budget() > 0.25 && !stop.stop_requested()) {
-                    const auto enr2 = enrichCrossClipCovisibility(
-                        target_map, target_camera, options, kf_to_submap,
-                        /*max_pairs=*/400, /*allow_triangulate=*/true, stop);
-                    report.landmarks_fused += enr2.landmarks_fused;
-                    if (enr2.landmarks_fused > 0 || enr2.landmarks_created > 0) {
-                        LOG_INFO("Merged multi-video cross-clip enrichment pass 2: {}/{} verified pairs, +{} fused, +{} triangulated",
-                                 enr2.pairs_verified, enr2.pairs_matched, enr2.landmarks_fused, enr2.landmarks_created);
-                        const double rem = remaining_budget();
-                        if (rem > 0.25 && !stop.stop_requested()) {
-                            const auto st3 = run_ba_with_fallback(rem, 15, 6, {});
-                            if (st3.applied) {
-                                report.final_ba_cost = st3.final_cost;
-                                report.ba_applied = true;
+                BaFallbackResult pass3;
+                if (!stop.stop_requested()) {
+                    if (remaining_budget() > 0.25) {
+                        const auto enr2 = enrichCrossClipCovisibility(
+                            target_map, target_camera, options, kf_to_submap,
+                            /*max_pairs=*/400, /*allow_triangulate=*/true, stop);
+                        report.landmarks_fused += enr2.landmarks_fused;
+                        if (enr2.landmarks_fused > 0 || enr2.landmarks_created > 0) {
+                            LOG_INFO("Merged multi-video cross-clip enrichment pass 2: {}/{} verified pairs, +{} fused, +{} triangulated",
+                                     enr2.pairs_verified, enr2.pairs_matched, enr2.landmarks_fused, enr2.landmarks_created);
+                            const double rem = remaining_budget();
+                            if (!stop.stop_requested()) {
+                                if (rem > 0.25) {
+                                    pass3 = run_ba_with_fallback(rem, 15, 6, {});
+                                    if (pass3.stats.applied) {
+                                        report.final_ba_cost = pass3.stats.final_cost;
+                                        report.ba_applied = true;
+                                    }
+                                } else if (ba_budget_enabled) {
+                                    pass3.outcome.skipped_for_budget = true;
+                                }
                             }
-                            report.ba_budget_exhausted = report.ba_budget_exhausted || st3.budget_exhausted;
                         }
+                    } else if (ba_budget_enabled) {
+                        enrichment_skipped_for_budget = true;
                     }
                 }
+
+                report.ba_budget_exhausted = summarizeMergedBaBudgetExhausted(
+                    pass1.outcome, pass2.outcome, pass3.outcome,
+                    enrichment_skipped_for_budget, stop.stop_requested());
 
                 if (!stop.stop_requested()) {
                     std::lock_guard lock(target_map.mutex);
@@ -3475,6 +3533,28 @@ namespace lfs::slam {
             return requested_budget_seconds;
         const double scaled = requested_budget_seconds + 0.08 * double(total_keyframes - 400);
         return std::min(300.0, std::max(requested_budget_seconds, scaled));
+    }
+
+    bool summarizeMergedBaBudgetExhausted(
+        const MergedBaPassOutcome& pass1,
+        const MergedBaPassOutcome& pass2,
+        const MergedBaPassOutcome& pass3,
+        const bool enrichment_skipped_for_budget,
+        const bool cancelled) noexcept {
+        if (cancelled)
+            return false;
+        if (enrichment_skipped_for_budget ||
+            pass1.skipped_for_budget ||
+            pass2.skipped_for_budget ||
+            pass3.skipped_for_budget) {
+            return true;
+        }
+        bool exhausted = false;
+        for (const auto& pass : {pass1, pass2, pass3}) {
+            if (pass.ran)
+                exhausted = pass.budget_exhausted;
+        }
+        return exhausted;
     }
 
     SubmapMergeReport mergeSubmaps(

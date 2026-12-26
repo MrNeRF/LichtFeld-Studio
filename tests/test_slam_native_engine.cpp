@@ -18567,3 +18567,37 @@ TEST(SlamVideoExtract, WorkerPlanCapsConcurrentDecodersAndSpreadsLargeClipSets) 
     EXPECT_EQ(nativeVideoExtractStartGroup(0, 2, 1), 0u);
     EXPECT_EQ(nativeVideoExtractStartGroup(1, 2, 1), 0u);
 }
+
+TEST(SubmapMerge, SummarizeMergedBaBudgetExhaustedOnlyWarnsWhenRefinementCutShort) {
+    using lfs::slam::MergedBaPassOutcome;
+    using lfs::slam::summarizeMergedBaBudgetExhausted;
+
+    const MergedBaPassOutcome not_run{};
+    const MergedBaPassOutcome converged{.ran = true, .budget_exhausted = false, .skipped_for_budget = false};
+    const MergedBaPassOutcome exhausted{.ran = true, .budget_exhausted = true, .skipped_for_budget = false};
+    const MergedBaPassOutcome skipped{.ran = false, .budget_exhausted = false, .skipped_for_budget = true};
+
+    // Pass 1 hits its 35% sub-budget slice, but Passes 2 & 3 (or Pass 2 alone) converge cleanly:
+    // must NOT raise a false-positive time-limit warning.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, converged, false, false));
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, converged, not_run, false, false));
+
+    // Pass 1 hits its slice and no later BA pass runs: refinement WAS left incomplete.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, not_run, not_run, false, false));
+
+    // Pass 2 hits its budget and Pass 3 does not run, or Pass 3 itself hits budget: warn.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, exhausted, not_run, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, exhausted, false, false));
+
+    // Any required enrichment or follow-up BA/retry skipped because budget ran out: warn,
+    // even if earlier passes finished within their slices.
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, not_run, true, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(exhausted, skipped, converged, false, false));
+    EXPECT_TRUE(summarizeMergedBaBudgetExhausted(converged, converged, skipped, false, false));
+
+    // Disabled / zero-budget runs (nothing ran, nothing skipped for budget): do not warn.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(not_run, not_run, not_run, false, false));
+
+    // User cancellation never reports a time-limit warning even if a pass flagged exhaustion.
+    EXPECT_FALSE(summarizeMergedBaBudgetExhausted(exhausted, skipped, not_run, true, true));
+}
