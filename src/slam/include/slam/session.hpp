@@ -81,6 +81,18 @@ namespace lfs::slam {
         return "idle";
     }
 
+    // Ordinary video tracking only. Rig, panorama and LiDAR sessions use separate engines.
+    [[nodiscard]] inline int submapWorkers(const size_t clip_count, const double duration,
+                                           const io::CaptureRange& range, const bool realtime,
+                                           const int requested, const double start_timestamp) {
+        const int workers = requested == 0 ? static_cast<int>(std::min<size_t>(4, clip_count))
+                                           : std::clamp(requested, 1, 4);
+        return !realtime && workers >= 2 && start_timestamp <= 0.0 && range.isDefault(duration) &&
+                       (clip_count >= 2 || duration >= 20.0)
+                   ? workers
+                   : 1;
+    }
+
     struct Options {
         std::filesystem::path video;
         std::vector<std::filesystem::path> videos; // Optional explicit multi-video list (N >= 1); falls back to `video` when empty.

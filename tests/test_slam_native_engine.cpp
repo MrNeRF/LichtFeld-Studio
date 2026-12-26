@@ -5880,6 +5880,23 @@ TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras
         EXPECT_GE(res.overlap_edges[i - 1].combined_score, res.overlap_edges[i].combined_score);
 }
 
+TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
+    using lfs::slam::submapWorkers;
+    lfs::io::CaptureRange range;
+    range.reset(20.0);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 0.0), 2);
+    EXPECT_EQ(submapWorkers(6, 20.0, range, false, 0, 0.0), 4);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, true, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 1, 0.0), 1);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 1.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 19.9, range, false, 3, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 3);
+    range.excludeSpan(2.0, 3.0, 20.0);
+    EXPECT_EQ(submapWorkers(2, 20.0, range, false, 0, 0.0), 1);
+    EXPECT_EQ(submapWorkers(1, 20.0, range, false, 3, 0.0), 1);
+}
+
 TEST(SubmapMerge, PlanOverlappingChunksCoversDurationWithOverlap) {
     const auto chunks = planOverlappingChunks("long_walk.mp4", 120.0, 3, 4.0);
     ASSERT_EQ(chunks.size(), 3u);

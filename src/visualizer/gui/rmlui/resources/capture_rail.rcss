@@ -66,7 +66,7 @@ body { width: 100%; height: 100%; }
 
 .cs-pills { margin-bottom: 6dp; display: flex; flex-direction: row; flex-wrap: wrap; gap: 4dp; }
 .cs-pill { display: inline-block; flex-shrink: 0; font-size: 10.5dp; padding: 2dp 5dp; border-width: 1dp; white-space: nowrap; }
-.cs-pill-cameras { flex-shrink: 1; min-width: 0; white-space: normal; }
+.cs-slam-mode, .cs-pill-cameras { flex-shrink: 1; min-width: 0; white-space: normal; }
 .cs-pill-k { font-size: 10.5dp; margin-right: 5dp; }
 .cs-facts { display: block; font-size: 11dp; }
 .cs-note { display: block; font-size: 10.5dp; }
