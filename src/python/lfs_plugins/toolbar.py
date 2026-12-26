@@ -853,7 +853,12 @@ class _GizmoToolbarController:
                 cancel,
             )
         else:
+            running = alignment.auto_running
             records = [
+                _button_record("align-auto", "model_alignment_auto", "", _icon_src("magnet"),
+                               tooltip_key="align.auto_stop" if running else "align.auto",
+                               tooltip_text="Stop the search" if running else "Align automatically",
+                               selected=running, enabled=True),
                 _button_record("align-preview", "model_alignment_preview", "", _icon_src("scene/visible"),
                                tooltip_key="align.preview", tooltip_text="Preview alignment",
                                enabled=alignment.can_apply),
@@ -1277,6 +1282,9 @@ class _GizmoToolbarController:
                 apply_crop_tool()
             return
 
+        if action == "model_alignment_auto":
+            lf.ui.toggle_auto_model_alignment()
+            return
         if action == "model_alignment_preview":
             lf.ui.toggle_model_alignment_preview()
             return
@@ -2303,7 +2311,8 @@ class _ViewportToolbarController:
             align_split_mode = split_mode
             if alignment.active:
                 align_split_mode = (split_mode, alignment.linked, alignment.display_mode,
-                                    alignment.can_swap_roles, alignment.can_delete_pair, alignment.can_undo, alignment.has_pairs)
+                                    alignment.can_swap_roles, alignment.can_delete_pair, alignment.can_undo, alignment.has_pairs,
+                                    alignment.auto_running)
             align_can_apply = alignment.can_apply if alignment.active else bool(call(False, getattr(lf.ui, "can_apply_align", None)))
             align_axis_snap = bool(call(True, getattr(lf.ui, "get_align_axis_snap", None)))
             align_edge_to_axis = lf.ui.get_align_edge_to_axis()
@@ -2442,6 +2451,7 @@ class _ViewportToolbarController:
             "crop_delete",
             "crop_toggle_enabled",
             "model_alignment_control",
+            "model_alignment_auto",
             "model_alignment_preview",
             "model_alignment_apply",
             "model_alignment_clear",

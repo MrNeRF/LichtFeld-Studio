@@ -282,6 +282,12 @@ target_link_libraries(lichtfeld_apriltag_scaling_tests PRIVATE
 add_test(NAME lichtfeld.apriltag_scaling COMMAND lichtfeld_apriltag_scaling_tests)
 set_tests_properties(lichtfeld.apriltag_scaling PROPERTIES LABELS "fast;cpu;geometry" TIMEOUT 30)
 
+add_executable(lichtfeld_model_registration_tests test_model_registration.cpp)
+target_compile_features(lichtfeld_model_registration_tests PRIVATE cxx_std_23)
+target_link_libraries(lichtfeld_model_registration_tests PRIVATE lfs_geometry GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.model_registration COMMAND lichtfeld_model_registration_tests)
+set_tests_properties(lichtfeld.model_registration PROPERTIES LABELS "cpu;geometry" TIMEOUT 300)
+
 # =============================================================================
 # CPU-only visualizer tests (no LibTorch)
 # =============================================================================

@@ -72,10 +72,10 @@ namespace lfs::vis::op {
         void clearAllPoints();
         [[nodiscard]] bool tryPlacePoint(double x, double y);
         void setStatus(const char* locale_key, double duration_seconds = 1.5) const;
+        void markOverlayDirty() const;
 
     private:
         OperatorResult handlePendingUiAction(OperatorContext& ctx);
-        void markOverlayDirty() const;
         bool drag_edit_recorded_ = false;
         PointPickState& state_;
         size_t max_points_;
