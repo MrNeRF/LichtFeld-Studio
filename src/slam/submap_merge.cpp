@@ -3703,8 +3703,10 @@ namespace lfs::slam {
             }
         }
         if (!state.gravity_alignment.available) {
-            const auto visual_grav = estimateVisualGravityFromPoses(
-                state.trajectorySamples(), nullptr, 0, state.display_rotation);
+            const auto poses = state.trajectorySamples();
+            auto visual_grav = estimateVisualGravityFromPoses(poses, nullptr, 0, state.display_rotation);
+            if (!visual_grav.available && !result.merged_camera.isRig())
+                visual_grav = estimateGravityFromLevelHorizons(poses, state.display_rotation);
             if (visual_grav.available) {
                 state.gravity_alignment = visual_grav;
             }

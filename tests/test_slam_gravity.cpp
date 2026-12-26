@@ -189,6 +189,47 @@ TEST(Gravity, PortraitCameraDownUsesDisplayBasis) {
     }
 }
 
+TEST(Gravity, LevelHorizonsRecoverVerticalAcrossChangingPitchAndDisplayRotation) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+    };
+    const auto tilt = glm::angleAxis(0.9, glm::dvec3(1, 0, 0));
+    const auto expected = tilt * glm::dvec3(0, 1, 0);
+    for (const int degrees : {0, 90, 180, 270}) {
+        const auto display = glm::angleAxis(glm::radians(double(degrees)), glm::dvec3(0, 0, 1));
+        std::vector<Pose> poses;
+        for (int i = 0; i < 72; ++i) {
+            const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
+            const auto pitch = glm::angleAxis(0.9 + 0.3 * std::sin(i), glm::dvec3(1, 0, 0));
+            poses.push_back({{}, glm::mat3_cast(tilt * yaw * pitch * display)});
+        }
+        ASSERT_FALSE(estimateVisualGravityFromPoses(poses, nullptr, 0, degrees).available);
+        const auto g = estimateGravityFromLevelHorizons(poses, degrees);
+        ASSERT_TRUE(g.available);
+        EXPECT_LT(glm::length(g.rotation * expected - glm::dvec3(0, 1, 0)), 1e-8);
+        EXPECT_EQ(g.samples, poses.size());
+        poses.front().rotation[0].x = NAN;
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees).available);
+    }
+}
+
+TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
+    struct Pose {
+        glm::dmat3 rotation{1.0};
+    };
+    std::vector<Pose> poses(72);
+    EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
+    for (const auto [pitch, roll] : {std::pair{90.0, 0.0}, std::pair{45.0, 20.0}}) {
+        for (size_t i = 0; i < poses.size(); ++i) {
+            const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
+            poses[i].rotation = glm::mat3_cast(yaw * glm::angleAxis(glm::radians(pitch), glm::dvec3(1, 0, 0)) *
+                                               glm::angleAxis(glm::radians(roll), glm::dvec3(0, 0, 1)));
+        }
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
+    }
+}
+
 TEST(Gravity, ActionCamera5ProStabilizedQ9IngestsAttitudeAndGravity) {
     auto make_stabilized_packet = [&](uint64_t stamp_us, float w, float x, float y, float z, bool include_sensor_fps) {
         std::string clip = bytes(1, bytes(1, "dvtm_ac204.proto") + bytes(10, "DJI OsmoAction5 Pro")) +

@@ -422,6 +422,59 @@ namespace lfs::slam {
         return estimateVisualGravity(centers, downs, surface_normals, normal_count);
     }
 
+    // When pitch varies widely, a stabilized camera can still keep its display
+    // horizontal axis level across many headings. Fit a plane through the origin.
+    template <typename Poses>
+    inline GravityAlignment estimateGravityFromLevelHorizons(const Poses& poses, int display_rotation) {
+        const auto down = DisplayOrientation(display_rotation).displayDownInCamera();
+        const glm::dvec3 right(down.y, -down.x, 0.0);
+        double scatter[3][3]{};
+        glm::dvec3 down_sum(0.0);
+        for (const auto& pose : poses) {
+            const auto r = pose.rotation * right;
+            const auto d = pose.rotation * down;
+            if (!gravityDirectionValid(r) || !gravityDirectionValid(d))
+                return {};
+            down_sum += d;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    scatter[i][j] += r[i] * r[j];
+        }
+        if (poses.size() < 10)
+            return {};
+
+        double values[3]{}, axes[3][3]{};
+        detail::symmetricEigen3x3(scatter, values, axes);
+        // Reject narrow heading coverage, substantial roll and ambiguous nadir views.
+        const double count = static_cast<double>(poses.size());
+        if (values[1] < 0.1 * count || values[0] > 0.005 * count)
+            return {};
+        glm::dvec3 vertical(axes[0][0], axes[1][0], axes[2][0]);
+        if (glm::dot(vertical, down_sum) < 0)
+            vertical = -vertical;
+        if (glm::dot(vertical, down_sum) < 0.4 * count)
+            return {};
+
+        std::vector<double> errors;
+        errors.reserve(poses.size());
+        for (const auto& pose : poses) {
+            if (glm::dot(vertical, pose.rotation * down) < -0.1)
+                return {};
+            const double tilt = glm::dot(vertical, pose.rotation * right);
+            errors.push_back(glm::degrees(std::asin(std::min(1.0, std::abs(tilt)))));
+        }
+        GravityAlignment result;
+        result.down_map = vertical;
+        result.rotation = gravityShortestArc(vertical);
+        result.samples = errors.size();
+        result.median_degrees = gravityQuantile(errors, 0.5);
+        result.p95_degrees = gravityQuantile(std::move(errors), 0.95);
+        result.available = true;
+        result.source = GravitySource::VisualTrajectory;
+        result.status = "Visual upright estimate from camera orientation";
+        return result;
+    }
+
     // Builds a right-handed map -> COLMAP-ENU (+X East, +Y Down / -Y Up, +Z North)
     // world alignment from a verified SO(3) R_map_from_enu matrix whose columns are
     // East, North, and Up unit vectors expressed in raw map coordinates.
