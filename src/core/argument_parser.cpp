@@ -3896,6 +3896,12 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
             ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area (0 disables the explicit limit)", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
             ::args::ValueFlag<std::string> filter(parser, "filter", "cleanup (default) or none", {"filter"});
             ::args::Flag automatic(parser, "auto", "Scale-relative automatic resolution", {"auto"});
+            const CollisionMeshSettings mesh;
+            ::args::Flag low_poly(parser, "low-poly", "Write a simplified triangle mesh (.obj only)", {"low-poly"});
+            ::args::ValueFlag<float> tolerance(parser, "cells", "Low-poly: allowed average deviation in cells", {"tolerance"}, mesh.tolerance);
+            ::args::ValueFlag<float> min_piece(parser, "size", "Low-poly: drop separate pieces shorter than this (0 keeps all)", {"min-piece"}, mesh.min_piece);
+            ::args::ValueFlag<uint64_t> target_triangles(parser, "count", "Low-poly: exceed the tolerance to approach this count (0 is off)", {"target-triangles"}, mesh.target_triangles);
+            ::args::Flag allow_thin_loss(parser, "allow-thin-loss", "Low-poly: fewer triangles, but thin walls and gaps may close or vanish", {"allow-thin-loss"});
             ::args::Flag overwrite(parser, "overwrite", "Replace output file(s)", {'y', "overwrite"});
             LogLevelFlag log_level(parser);
             try {
@@ -3911,6 +3917,14 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
                 const bool schematic = lfs::core::has_extension(mode.output_path, ".schem");
                 if ((white || largest || crop) && !schematic)
                     return std::unexpected("Surface options require .schem output");
+                if (low_poly) {
+                    if (!lfs::core::has_extension(mode.output_path, ".obj"))
+                        return std::unexpected("--low-poly requires .obj output");
+                    mode.low_poly = CollisionMeshSettings{.tolerance = ::args::get(tolerance), .keep_cells = !allow_thin_loss, .min_piece = ::args::get(min_piece), .target_triangles = ::args::get(target_triangles)};
+                    mode.low_poly->validate();
+                } else if (tolerance || min_piece || target_triangles || allow_thin_loss) {
+                    return std::unexpected("--tolerance, --min-piece, --target-triangles and --allow-thin-loss require --low-poly");
+                }
                 mode.surface.reject_white = white;
                 mode.surface.largest_component = largest;
                 auto parse_box = [](const std::string& value, glm::vec3& low, glm::vec3& high) {

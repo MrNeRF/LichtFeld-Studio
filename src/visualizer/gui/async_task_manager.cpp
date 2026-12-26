@@ -4676,7 +4676,95 @@ namespace lfs::vis::gui {
         });
     }
 
-    void AsyncTaskManager::startCollisionExport(core::Uuid uuid, const std::filesystem::path& path) {
+    std::shared_ptr<const io::CollisionMesh> AsyncTaskManager::cachedCollisionMesh(
+        const std::shared_ptr<const core::CollisionVolume>& volume, const core::CollisionMeshSettings& settings) const {
+        return collision_mesh_.volume == volume && collision_mesh_.settings == settings ? collision_mesh_.mesh : nullptr;
+    }
+
+    uint64_t AsyncTaskManager::collisionMeshTriangles(core::Uuid uuid, const core::CollisionMeshSettings& settings) const {
+        // The worker writes the cache while it runs.
+        const auto* manager = viewer_->getSceneManager();
+        const auto* node = manager && !collision_worker_.valid() ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+        if (!node || !node->collision)
+            return 0;
+        const auto mesh = cachedCollisionMesh(node->collision, settings);
+        return mesh ? mesh->triangles.size() : 0;
+    }
+
+    void AsyncTaskManager::startCollisionMeshPreview(core::Uuid uuid, core::CollisionMeshSettings settings) {
+        if (!viewer_->isOnViewerThread())
+            throw core::collisionError("selection.operation_failed_generic", "Collision preview requires the viewer thread");
+        pollCollision();
+        settings.validate();
+        if (const auto state = collisionJob(); state && state->running())
+            throw core::collisionError("projects.gallery.eligibility.busy", "A collision job is already running");
+        auto* manager = viewer_->getSceneManager();
+        const auto* node = manager ? manager->getScene().getNodeByUuid(uuid) : nullptr;
+        if (!node || node->type != core::NodeType::COLLISION || !node->collision)
+            throw core::collisionError("collision.select_export", "The preview target is not a collision node");
+        launchCollision([this, uuid, settings, volume = node->collision, name = node->name + " (low poly)",
+                         transform = manager->getScene().getWorldTransform(node->id)](std::stop_token stop, const core::ProgressCallback& progress) {
+            auto mesh = cachedCollisionMesh(volume, settings);
+            if (!mesh) {
+                mesh = std::make_shared<const io::CollisionMesh>(io::buildCollisionMesh(*volume, settings, stop, progress));
+                collision_mesh_ = {volume, settings, mesh};
+            }
+            // The node keeps the collider's transform, so its own coordinates stay small and precise.
+            auto vertices = core::Tensor::empty({mesh->vertices.size(), size_t{3}}, core::Device::CPU, core::DataType::Float32);
+            auto indices = core::Tensor::empty({mesh->triangles.size(), size_t{3}}, core::Device::CPU, core::DataType::Int32);
+            for (size_t i = 0; i < mesh->vertices.size(); ++i) {
+                const glm::vec3 p(io::collisionMeshPosition(*volume, mesh->vertices[i]));
+                std::copy_n(&p.x, 3, vertices.ptr<float>() + 3 * i);
+            }
+            for (size_t i = 0; i < mesh->triangles.size(); ++i)
+                std::copy_n(mesh->triangles[i].data(), 3, indices.ptr<int32_t>() + 3 * i);
+            CollisionMeshPreview preview{.collider = uuid, .name = name, .transform = transform, .mesh = std::make_shared<core::MeshData>(std::move(vertices), std::move(indices))};
+            preview.mesh->compute_normals();
+            preview.mesh->materials.push_back({.base_color = {.25f, .75f, .7f, 1}, .roughness = .8f, .double_sided = true, .name = "Collision"});
+            preview.mesh->submeshes.push_back({.start_index = 0, .index_count = 3 * mesh->triangles.size(), .material_index = 0});
+            collision_preview_ = std::move(preview);
+            return false;
+        });
+    }
+
+    void AsyncTaskManager::installCollisionPreview() {
+        auto preview = *std::exchange(collision_preview_, std::nullopt);
+        auto* scene_manager = viewer_->getSceneManager();
+        if (!scene_manager)
+            throw core::collisionError("runtime.no_scene_manager", "No scene manager");
+        auto& scene = scene_manager->getScene();
+        const op::SceneGraphCaptureOptions options{.include_selected_nodes = false, .include_scene_context = false, .scoped_topology = true};
+        // Replace this collider's previous preview unless it was deleted, so that trying settings does not pile up nodes.
+        std::vector<core::NodeId> previous;
+        for (const auto* node : scene.getNodes())
+            if (const auto it = collision_previews_.find(node->uuid);
+                node->type == core::NodeType::MESH && it != collision_previews_.end() && it->second == preview.collider)
+                previous.push_back(node->id);
+        const auto collider = scene.getNodeIdByUuid(preview.collider);
+        std::vector<core::NodeId> before_ids, after_ids;
+        if (collider != core::NULL_NODE)
+            before_ids = after_ids = {collider};
+        before_ids.insert(before_ids.end(), previous.begin(), previous.end());
+        auto before = op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, before_ids, options);
+        // First, so that the new node can take over the name.
+        for (const auto id : previous)
+            scene.removeNodeById(id);
+        core::Uuid uuid;
+        const auto id = scene.addMesh(preview.name, std::move(preview.mesh), core::NULL_NODE, &uuid);
+        if (id == core::NULL_NODE)
+            throw core::collisionError("selection.operation_failed_generic", "Cannot add collision mesh node");
+        scene.setNodeTransform(id, collider != core::NULL_NODE ? scene.getWorldTransform(collider) : preview.transform);
+        if (collider != core::NULL_NODE)
+            scene.setNodeVisibility(collider, false);
+        after_ids.push_back(id);
+        collision_previews_.emplace(uuid, preview.collider);
+        op::undoHistory().push(std::make_unique<op::SceneGraphPatchEntry>(
+            *scene_manager, LOC("collision.preview"), std::move(before),
+            op::SceneGraphPatchEntry::captureStateByIds(*scene_manager, after_ids, options)));
+    }
+
+    void AsyncTaskManager::startCollisionExport(core::Uuid uuid, const std::filesystem::path& path,
+                                                const std::optional<core::CollisionMeshSettings>& low_poly) {
         if (!viewer_->isOnViewerThread())
             throw core::collisionError("selection.operation_failed_generic", "Collision export capture requires the viewer thread");
         pollCollision();
@@ -4687,8 +4775,13 @@ namespace lfs::vis::gui {
         if (!node || node->type != core::NodeType::COLLISION || !node->collision)
             throw core::collisionError("collision.select_export", "The export target is not a collision node");
         const auto transform = manager->getScene().getWorldTransform(node->id);
-        launchCollision([volume = node->collision, transform, path](std::stop_token stop, const core::ProgressCallback& progress) {
-            io::exportCollision(*volume, path, transform, stop, progress);
+        if (low_poly)
+            low_poly->validate();
+        launchCollision([this, volume = node->collision, transform, path, low_poly](std::stop_token stop, const core::ProgressCallback& progress) {
+            if (const auto mesh = low_poly ? cachedCollisionMesh(volume, *low_poly) : nullptr)
+                io::exportCollisionMesh(*volume, *mesh, path, transform, stop, progress);
+            else
+                io::exportCollision(*volume, path, transform, stop, progress, low_poly);
             return true; // Publication wins a cancellation arriving after installation.
         });
     }
@@ -4700,6 +4793,7 @@ namespace lfs::vis::gui {
         if (!beginJob(collision_job_, JobType::Collision, LOC("gallery.transfer.phase.preparing")))
             throw core::collisionError("projects.gallery.eligibility.busy", "Cannot start collision job");
         collision_result_.reset();
+        collision_preview_.reset();
         collision_epoch_ = viewer_->project_lifecycle_->documentEpoch();
         publish_viewport_toolbar_generation();
         const auto job = collision_job_;
@@ -4747,10 +4841,18 @@ namespace lfs::vis::gui {
             return;
         }
         auto result = std::move(collision_result_);
-        if (result && (state->cancel_requested ||
-                       !viewer_->project_lifecycle_ ||
-                       collision_epoch_ != viewer_->project_lifecycle_->documentEpoch())) {
+        if ((result || collision_preview_) && (state->cancel_requested ||
+                                               !viewer_->project_lifecycle_ ||
+                                               collision_epoch_ != viewer_->project_lifecycle_->documentEpoch())) {
             jobs_.canceled(collision_job_);
+            collision_preview_.reset();
+        } else if (collision_preview_ && !state->worker_canceled && state->error.empty()) {
+            try {
+                installCollisionPreview();
+            } catch (const std::exception& e) {
+                LOG_ERROR("Collision preview failed: {}", e.what());
+                jobs_.failed(collision_job_, core::localizedCollisionError(e));
+            }
         } else if (result && !state->worker_canceled && state->error.empty()) {
             try {
                 auto* scene_manager = viewer_->getSceneManager();

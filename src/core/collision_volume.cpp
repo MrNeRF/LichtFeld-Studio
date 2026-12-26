@@ -5,6 +5,7 @@
 #include <bit>
 #include <cmath>
 #include <format>
+#include <limits>
 
 namespace lfs::core {
     void CollisionSettings::validate() const {
@@ -16,6 +17,13 @@ namespace lfs::core {
                                  ErrorCode::InvalidArgument,
                                  std::format("{}; {}; {}; {}", voxel_size, opacity, max_gaussian_area, int(cleanup)));
     }
+    void CollisionMeshSettings::validate() const {
+        if (!std::isfinite(tolerance) || tolerance < 0 || !std::isfinite(min_piece) || min_piece < 0 ||
+            target_triangles > uint64_t(std::numeric_limits<int>::max()))
+            throw collisionError("collision.mesh_settings_invalid", "Collision mesh tolerance and minimum piece size must be finite and not negative",
+                                 ErrorCode::InvalidArgument, std::format("{}; {}; {}", tolerance, min_piece, target_triangles));
+    }
+
     bool CollisionVolume::occupied(glm::ivec3 p) const {
         if (glm::any(glm::lessThan(p, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(p, dimensions)))
             return false;

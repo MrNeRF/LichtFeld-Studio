@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "io/collision_export.hpp"
+#include "collision_blocks.hpp"
 #include "core/collision.hpp"
 #include "core/file_extensions.hpp"
 #include "core/logger.hpp"
@@ -79,25 +80,6 @@ namespace lfs::io {
                 throw exportError("collision.export_write",
                                   Error{ErrorCode::WRITE_FAILURE, std::format("Cannot write voxel output: {}", std::strerror(errno ? errno : EIO)), path},
                                   core::path_to_utf8(path));
-        }
-        // Occupied cells of the 4x4x4 block starting at p, clipped to the logical grid.
-        uint64_t blockCells(const core::CollisionVolume& v, I3 p) {
-            if (glm::any(glm::lessThan(p, I3(0))) || glm::any(glm::greaterThanEqual(p, v.dimensions)))
-                return 0;
-            uint32_t value = v.words[0];
-            for (int size = v.edge / 2; value > 1 && !(value & core::CollisionVolume::brick_tag); size /= 2)
-                value = v.words[value - 2 + bool(p.x & size) + 2 * bool(p.y & size) + 4 * bool(p.z & size)];
-            if (value > 1) {
-                const auto base = value & ~core::CollisionVolume::brick_tag;
-                return v.words[base] | (uint64_t(v.words[base + 1]) << 32);
-            }
-            if (!value || glm::all(glm::lessThanEqual(p + 4, v.dimensions)))
-                return value ? UINT64_MAX : 0;
-            uint64_t cells = 0;
-            for (int b = 0; b < 64; ++b)
-                if (glm::all(glm::lessThan(p + I3(b & 3, (b >> 2) & 3, b >> 4), v.dimensions)))
-                    cells |= uint64_t(1) << b;
-            return cells;
         }
         // Grid corners are linear indices: dimensions reach 2^21, so three packed corner
         // coordinates would need 66 bits.
@@ -196,10 +178,41 @@ namespace lfs::io {
             }
             std::ranges::for_each(open, close);
         }
+        void appendVertex(std::string& text, const glm::dmat4& transform, glm::dvec3 local) {
+            // Ten digits keep cells apart far from the origin; adding zero drops negative zeros.
+            const auto p = glm::dvec3(transform * glm::dvec4(local, 1)) + 0.;
+            std::format_to(std::back_inserter(text), "v {:.10g} {:.10g} {:.10g}\n", p.x, p.y, p.z);
+        }
+        // body appends to the given text; its second argument, lines(count, line), writes long lists in batches.
+        void writeObj(const std::filesystem::path& path, const std::stop_token& stop, const ExportProgressCallback& progress, float begin, auto&& body) {
+            if (auto result = ensure_output_parent_directory(path); !result)
+                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
+            ScopedAtomicOutputFile file(path);
+            write(file.temp_path(), [&](std::ostream& out) {
+                std::string text = "# LichtFeld Studio collision mesh\no collision\n";
+                float done = begin;
+                body(text, [&](size_t count, auto&& line) {
+                    // Vertices first, then faces: half of the remaining bar each.
+                    const float start = done;
+                    done += (.95f - begin) / 2;
+                    for (size_t i = 0; i < count; ++i) {
+                        line(i);
+                        if (i % 16384 == 16383 || i + 1 == count) {
+                            core::reportProgress(stop, progress, start + (done - start) * float(i + 1) / float(count),
+                                                 core::collisionStage("export.export", "Writing collision mesh"));
+                            out.write(text.data(), std::streamsize(text.size()));
+                            text.clear();
+                        }
+                    }
+                });
+            });
+            if (auto result = file.commit(); !result)
+                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
+        }
         // Unlike the voxel pair, a mesh can carry any invertible affine transform. Coordinates stay in
         // data-world axes, the ones splat PLY files use, so that both line up in other software.
-        void exportCollisionMesh(const core::CollisionVolume& v, const std::filesystem::path& path, const glm::mat4& world,
-                                 const std::stop_token& stop, const ExportProgressCallback& progress) {
+        void exportVoxelFaces(const core::CollisionVolume& v, const std::filesystem::path& path, const glm::mat4& world,
+                              const std::stop_token& stop, const ExportProgressCallback& progress) {
             core::collisionInverse(world);
             if (!v.occupied_count)
                 throw core::collisionError("collision.empty", "The collision volume has no occupied cells to export", lfs::ErrorCode::InvalidArgument);
@@ -223,33 +236,16 @@ namespace lfs::io {
                 corners.insert(corners.end(), quad.begin(), quad.end());
             std::ranges::sort(corners);
             corners.erase(std::ranges::unique(corners).begin(), corners.end());
-            if (auto result = ensure_output_parent_directory(path); !result)
-                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
-            ScopedAtomicOutputFile file(path);
-            write(file.temp_path(), [&](std::ostream& out) {
-                std::string text = "# LichtFeld Studio collision mesh\no collision\n";
+            writeObj(path, stop, progress, .6f, [&](std::string& text, auto&& lines) {
                 for (const auto& normal : normals) {
                     const auto n = normal + 0.;
                     std::format_to(std::back_inserter(text), "vn {:.10g} {:.10g} {:.10g}\n", n.x, n.y, n.z);
                 }
-                auto lines = [&](size_t count, float begin, float end, auto&& line) {
-                    for (size_t i = 0; i < count; ++i) {
-                        line(i);
-                        if (i % 16384 == 16383 || i + 1 == count) {
-                            core::reportProgress(stop, progress, begin + (end - begin) * float(i + 1) / float(count),
-                                                 core::collisionStage("export.export", "Writing collision mesh"));
-                            out.write(text.data(), std::streamsize(text.size()));
-                            text.clear();
-                        }
-                    }
-                };
-                lines(corners.size(), .6f, .8f, [&](size_t i) {
+                lines(corners.size(), [&](size_t i) {
                     const auto local = glm::dvec3(v.origin) + double(v.settings.voxel_size) * glm::dvec3(surface.position(corners[i]));
-                    // Ten digits keep cells apart far from the origin; adding zero drops negative zeros.
-                    const auto p = glm::dvec3(transform * glm::dvec4(local, 1)) + 0.;
-                    std::format_to(std::back_inserter(text), "v {:.10g} {:.10g} {:.10g}\n", p.x, p.y, p.z);
+                    appendVertex(text, transform, local);
                 });
-                lines(surface.quads.size(), .8f, .95f, [&](size_t i) {
+                lines(surface.quads.size(), [&](size_t i) {
                     const auto normal = std::ranges::upper_bound(quads_end, i) - quads_end.begin() + 1;
                     text += 'f';
                     for (const auto corner : surface.quads[i])
@@ -257,8 +253,6 @@ namespace lfs::io {
                     text += '\n';
                 });
             });
-            if (auto result = file.commit(); !result)
-                throw exportError("collision.export_write", result.error(), core::path_to_utf8(path));
         }
     } // namespace
     std::vector<std::filesystem::path> collisionOutputFiles(const std::filesystem::path& path) {
@@ -290,12 +284,40 @@ namespace lfs::io {
         core::reportProgress(stop, progress, 1, "Captured full-detail splats");
         return source;
     }
+    void exportCollisionMesh(const core::CollisionVolume& v, const CollisionMesh& mesh, const std::filesystem::path& path,
+                             const glm::mat4& world, std::stop_token stop, ExportProgressCallback progress) {
+        if (!core::has_extension(path, ".obj"))
+            throw core::collisionError("collision.low_poly_obj", "A low-poly collision mesh needs an .obj path: " + core::path_to_utf8(path),
+                                       lfs::ErrorCode::InvalidArgument, core::path_to_utf8(path));
+        core::collisionInverse(world);
+        const glm::dmat4 transform(world);
+        const bool mirrored = glm::determinant(glm::dmat3(transform)) < 0;
+        writeObj(path, stop, progress, 0, [&](std::string& text, auto&& lines) {
+            lines(mesh.vertices.size(), [&](size_t i) { appendVertex(text, transform, collisionMeshPosition(v, mesh.vertices[i])); });
+            lines(mesh.triangles.size(), [&](size_t i) {
+                auto t = mesh.triangles[i];
+                if (mirrored)
+                    std::swap(t[1], t[2]);
+                std::format_to(std::back_inserter(text), "f {} {} {}\n", uint64_t(t[0]) + 1, uint64_t(t[1]) + 1, uint64_t(t[2]) + 1);
+            });
+        });
+    }
     void exportCollision(const core::CollisionVolume& v, const std::filesystem::path& path,
-                         const glm::mat4& world, std::stop_token stop, ExportProgressCallback progress) try {
+                         const glm::mat4& world, std::stop_token stop, ExportProgressCallback progress,
+                         const std::optional<CollisionMeshSettings>& low_poly) try {
+        if (low_poly) {
+            // Reject bad input before spending minutes on the mesh.
+            if (!core::has_extension(path, ".obj"))
+                throw core::collisionError("collision.low_poly_obj", "A low-poly collision mesh needs an .obj path: " + core::path_to_utf8(path),
+                                           lfs::ErrorCode::InvalidArgument, core::path_to_utf8(path));
+            core::collisionInverse(world);
+            const auto mesh = buildCollisionMesh(v, *low_poly, stop, scale_export_progress(progress, 0, .9f));
+            return exportCollisionMesh(v, mesh, path, world, stop, scale_export_progress(progress, .9f, 1));
+        }
         core::reportProgress(stop, progress, 0, core::collisionStage("runtime.export_preparing_data", "Preparing voxel export"));
         if (core::has_extension(path, ".obj"))
             try {
-                return exportCollisionMesh(v, path, world, stop, progress);
+                return exportVoxelFaces(v, path, world, stop, progress);
             } catch (const std::bad_alloc&) {
                 throw core::collisionError("collision.output_limit", "Not enough memory to build the collision mesh; increase cell size and regenerate", lfs::ErrorCode::ResourceExhausted);
             }

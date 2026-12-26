@@ -59,6 +59,20 @@ def test_generate_save_and_decode_voxels(lf, numpy, gpu_available, tmp_path):
     lf.io.save_voxels(volume, mesh, overwrite=True)
     assert mesh.with_suffix(".bin").read_bytes() == b"unrelated"
 
+    low_poly = lf.io.CollisionMeshSettings()
+    assert (low_poly.tolerance, low_poly.keep_cells, low_poly.min_piece, low_poly.target_triangles) == (.5, True, 0, 0)
+    simplified = tmp_path / "low.obj"
+    lf.io.save_voxels(volume, simplified, low_poly=low_poly)
+    faces = [line.split()[1:] for line in simplified.read_text().splitlines() if line.startswith("f ")]
+    assert faces and all(len(face) == 3 for face in faces)
+    with pytest.raises(lf.Error) as caught:
+        lf.io.save_voxels(volume, tmp_path / "low.voxel.json", low_poly=low_poly)
+    assert caught.value.message_key == "collision.low_poly_obj"
+    low_poly.tolerance = -1
+    with pytest.raises(lf.Error) as caught:
+        lf.io.save_voxels(volume, simplified, overwrite=True, low_poly=low_poly)
+    assert caught.value.message_key == "collision.mesh_settings_invalid"
+
 
 @pytest.mark.parametrize("kind,key", [
     ("missing", "collision.source_load_failed"),

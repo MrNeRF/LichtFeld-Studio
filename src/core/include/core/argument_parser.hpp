@@ -66,6 +66,7 @@ namespace lfs::core::args {
         CollisionSettings settings;
         bool overwrite = false;
         SurfaceOptions surface;
+        std::optional<CollisionMeshSettings> low_poly;
     };
     struct Mesh2SplatMode {
         param::Mesh2SplatParameters params;

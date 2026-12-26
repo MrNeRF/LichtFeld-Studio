@@ -2960,17 +2960,50 @@ namespace lfs::app {
                     return json{{"job_id", "collision.main"}};
                 });
             });
+        const json collision_mesh_schema{
+            {"type", "object"},
+            {"description", "Low-poly mesh options"},
+            {"properties",
+             {{"tolerance", {{"type", "number"}, {"description", "Allowed root-mean-square deviation in cells; default 0.5"}}},
+              {"keep_cells", {{"type", "boolean"}, {"description", "Never move the surface across a cell center, which keeps thin walls and gaps; default true"}}},
+              {"min_piece", {{"type", "number"}, {"description", "Drop separate pieces shorter than this many scene units; default 0 keeps all"}}},
+              {"target_triangles", {{"type", "integer"}, {"description", "Exceed the tolerance to approach this count; default 0 is off"}}}}}};
+        const auto collision_mesh_settings = [](const json& args) {
+            const core::CollisionMeshSettings defaults;
+            return core::CollisionMeshSettings{
+                .tolerance = args.value("tolerance", defaults.tolerance),
+                .keep_cells = args.value("keep_cells", defaults.keep_cells),
+                .min_piece = args.value("min_piece", defaults.min_piece),
+                .target_triangles = args.value("target_triangles", defaults.target_triangles)};
+        };
         registry.register_tool(
             McpTool{.name = "scene.export_collision",
-                    .description = "Export a collision node UUID to a .voxel.json/.voxel.bin pair or an .obj mesh, chosen by the path suffix; caller approves replacing existing files",
-                    .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"path", {{"type", "string"}}}}, .required = {"uuid", "path"}},
+                    .description = "Export a collision node UUID to a .voxel.json/.voxel.bin pair or an .obj mesh, chosen by the path suffix; low_poly simplifies the .obj mesh. Caller approves replacing existing files",
+                    .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"path", {{"type", "string"}}}, {"low_poly", collision_mesh_schema}}, .required = {"uuid", "path"}},
                     .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
-            [viewer, viewer_impl](const json& args) -> json {
-                return post_and_wait(viewer, [viewer_impl, args]() -> json {
+            [viewer, viewer_impl, collision_mesh_settings](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args, collision_mesh_settings]() -> json {
                     const auto uuid = core::Uuid::from_string(args.at("uuid").get<std::string>());
                     if (!uuid || !viewer_impl->getGuiManager())
                         throw std::invalid_argument("Invalid collision UUID or unavailable GUI");
-                    viewer_impl->getGuiManager()->asyncTasks().startCollisionExport(*uuid, core::utf8_to_path(args.at("path").get<std::string>()));
+                    std::optional<core::CollisionMeshSettings> low_poly;
+                    if (args.contains("low_poly") && !args.at("low_poly").is_null())
+                        low_poly = collision_mesh_settings(args.at("low_poly"));
+                    viewer_impl->getGuiManager()->asyncTasks().startCollisionExport(*uuid, core::utf8_to_path(args.at("path").get<std::string>()), low_poly);
+                    return json{{"job_id", "collision.main"}};
+                });
+            });
+        registry.register_tool(
+            McpTool{.name = "scene.preview_collision_mesh",
+                    .description = "Add the low-poly mesh of a collision node to the scene as an undoable mesh node, replacing the previous preview; observe collision.main",
+                    .input_schema = {.type = "object", .properties = json{{"uuid", {{"type", "string"}}}, {"low_poly", collision_mesh_schema}}, .required = {"uuid"}},
+                    .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
+            [viewer, viewer_impl, collision_mesh_settings](const json& args) -> json {
+                return post_and_wait(viewer, [viewer_impl, args, collision_mesh_settings]() -> json {
+                    const auto uuid = core::Uuid::from_string(args.at("uuid").get<std::string>());
+                    if (!uuid || !viewer_impl->getGuiManager())
+                        throw std::invalid_argument("Invalid collision UUID or unavailable GUI");
+                    viewer_impl->getGuiManager()->asyncTasks().startCollisionMeshPreview(*uuid, collision_mesh_settings(args.value("low_poly", json::object())));
                     return json{{"job_id", "collision.main"}};
                 });
             });

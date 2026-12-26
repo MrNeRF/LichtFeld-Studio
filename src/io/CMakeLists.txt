@@ -271,6 +271,7 @@ endif()
 
 add_library(lfs_io STATIC
     collision_export.cpp
+    collision_mesh.cpp
     schematic.cpp
         # Implementation file only (header is in include/io/)
         loader.cpp
@@ -486,6 +487,7 @@ target_link_libraries(lfs_io
         assimp::assimp         # Multi-format mesh import
         lfs_tinyusdz           # USDA parser for flat Gaussian ParticleField interchange
         OpenMeshCore
+        OpenMeshTools
         spz_lib                # Niantic SPZ compressed format
 )
 target_compile_definitions(lfs_io PRIVATE nsel_CONFIG_SELECT_EXPECTED=1)

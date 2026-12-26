@@ -26204,6 +26204,90 @@ namespace lfs::vis::gui {
             }
         }
 
+        std::vector<const SceneNode*> meshes() {
+            return scene().getNodes() | std::views::filter([](const auto* node) { return node->type == NodeType::MESH; }) | std::ranges::to<std::vector>();
+        }
+        void MeshPreviewReplacesItselfAndUndoes() {
+            const auto collider = scene().addCollision("Floor", collision_test::box({0, 0, 0}, {20, 3, 20}));
+            const auto world = glm::translate(glm::mat4(1), glm::vec3(5, 6, 7));
+            scene().setNodeTransform(collider, world);
+            const auto uuid = scene().getNodeUuid(collider);
+            const CollisionMeshSettings loose{.tolerance = 1}, exact{.tolerance = 0};
+            EXPECT_THROW(tasks().startCollisionMeshPreview(uuid, {.tolerance = -1}), lfs::Exception);
+            EXPECT_THROW(tasks().startCollisionMeshPreview(generate_uuid_v4(), exact), lfs::Exception);
+
+            tasks().startCollisionMeshPreview(uuid, exact);
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            ASSERT_EQ(meshes().size(), 1);
+            const auto first = meshes().front()->uuid;
+            const auto triangles = tasks().collisionMeshTriangles(uuid, exact);
+            EXPECT_GT(triangles, 0);
+            EXPECT_EQ(tasks().collisionMeshTriangles(uuid, loose), 0);
+            EXPECT_EQ(meshes().front()->mesh->face_count(), int64_t(triangles));
+            EXPECT_EQ(scene().getWorldTransform(meshes().front()->id), world);
+            const auto shown = [&] { return bool(scene().getNodeByUuid(uuid)->visible); };
+            EXPECT_FALSE(shown()); // Its voxels would cover the mesh.
+
+            // Exporting the previewed settings reuses the mesh and writes the same triangles.
+            const auto built = tasks().collision_mesh_.mesh;
+            const auto path = temporary_.path / "preview.obj";
+            tasks().startCollisionExport(uuid, path, exact);
+            finish();
+            ASSERT_EQ(tasks().collisionJob()->status, JobStatus::Completed) << tasks().collisionJob()->error;
+            EXPECT_EQ(tasks().collision_mesh_.mesh, built);
+            std::ifstream exported(path);
+            size_t faces = 0;
+            for (std::string line; std::getline(exported, line);)
+                faces += line.starts_with("f ");
+            EXPECT_EQ(faces, triangles);
+
+            tasks().startCollisionMeshPreview(uuid, loose);
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            const auto second = meshes().front()->uuid;
+            EXPECT_NE(second, first);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, first);
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            EXPECT_TRUE(meshes().empty());
+            ASSERT_NE(scene().getNodeByUuid(uuid), nullptr);
+            EXPECT_TRUE(shown());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            EXPECT_FALSE(shown());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, second);
+
+            // A preview that Undo brought back is replaced as well.
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            tasks().startCollisionMeshPreview(uuid, loose);
+            finish();
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->name, "Floor (low poly)");
+            const auto third = meshes().front()->uuid;
+
+            tasks().startCollisionMeshPreview(uuid, exact);
+            tasks().cancelCollision();
+            finish();
+            EXPECT_EQ(tasks().collisionJob()->status, JobStatus::Canceled);
+            ASSERT_EQ(meshes().size(), 1);
+            EXPECT_EQ(meshes().front()->uuid, third);
+
+            // Another collider keeps its own preview, placed where the collider is when the mesh is ready.
+            const auto wall = scene().addCollision("Wall", collision_test::box({0, 0, 0}, {3, 20, 20}));
+            const auto moved = glm::translate(glm::mat4(1), glm::vec3(-4, 0, 2));
+            tasks().startCollisionMeshPreview(scene().getNodeUuid(wall), exact);
+            scene().setNodeTransform(wall, moved);
+            finish();
+            ASSERT_EQ(meshes().size(), 2);
+            EXPECT_NE(scene().getNodeByUuid(third), nullptr);
+            ASSERT_NE(scene().getNodeIdByName("Wall (low poly)"), NULL_NODE);
+            EXPECT_EQ(scene().getWorldTransform(scene().getNodeIdByName("Wall (low poly)")), moved);
+        }
+
         void ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity() {
             const auto path = temporary_.path / "other.licht";
             const auto second_path = temporary_.path / "second.licht";
@@ -26383,6 +26467,10 @@ namespace lfs::vis::gui {
 
     TEST_F(CollisionJobsTest, EligibilityAndAllOutcomesSettle) {
         EligibilityAndAllOutcomesSettle();
+    }
+
+    TEST_F(CollisionJobsTest, MeshPreviewReplacesItselfAndUndoes) {
+        MeshPreviewReplacesItselfAndUndoes();
     }
 
     TEST_F(CollisionJobsTest, ActualOpenReopenClearAndNewRejectEvenReusedSourceIdentity) {

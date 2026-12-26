@@ -42,6 +42,39 @@ class VoxelSettings:
     @cleanup.setter
     def cleanup(self, arg: bool, /) -> None: ...
 
+class CollisionMeshSettings:
+    """Low-poly collision mesh options"""
+
+    def __init__(self) -> None: ...
+
+    @property
+    def tolerance(self) -> float:
+        """Allowed root-mean-square deviation in cells"""
+
+    @tolerance.setter
+    def tolerance(self, arg: float, /) -> None: ...
+
+    @property
+    def keep_cells(self) -> bool:
+        """Never move the surface across a cell center, which keeps thin walls and gaps"""
+
+    @keep_cells.setter
+    def keep_cells(self, arg: bool, /) -> None: ...
+
+    @property
+    def min_piece(self) -> float:
+        """Drop separate pieces shorter than this many scene units; 0 keeps all"""
+
+    @min_piece.setter
+    def min_piece(self, arg: float, /) -> None: ...
+
+    @property
+    def target_triangles(self) -> int:
+        """Exceed the tolerance to approach this count; 0 is off"""
+
+    @target_triangles.setter
+    def target_triangles(self, arg: int, /) -> None: ...
+
 class VoxelVolume:
     @property
     def occupied_count(self) -> int: ...
@@ -59,9 +92,9 @@ def generate_voxels(path: str | os.PathLike, settings: VoxelSettings = ..., prog
     Generate owned full-detail occupancy; save_voxels checks the voxel pair's own limits. Callback False cancels.
     """
 
-def save_voxels(volume: VoxelVolume, path: str | os.PathLike, overwrite: bool = False, transform: Sequence[float] = [], progress: object | None = None) -> None:
+def save_voxels(volume: VoxelVolume, path: str | os.PathLike, overwrite: bool = False, transform: Sequence[float] = [], progress: object | None = None, low_poly: CollisionMeshSettings | None = None) -> None:
     """
-    Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform.
+    Save a SuperSplat v1.1 voxel pair or, for an .obj path, a collision mesh, baking a captured data-world transform. Pass CollisionMeshSettings as low_poly to simplify the .obj mesh.
     """
 
 def native_path(path: str | os.PathLike, force_extended: bool = False) -> str:

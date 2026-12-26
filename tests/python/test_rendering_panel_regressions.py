@@ -404,7 +404,8 @@ def test_collision_popup_is_dirty_driven_and_reopens_current_model(rendering_pan
     controls = panel._load()
     bindings, events = model.func_bindings, model.events
     assert PANEL_SPECS["collision"].update_policy == "dirty"
-    assert set(model.bindings) == {"collision_automatic", "collision_cleanup", "collision_export_format"}
+    assert set(model.bindings) == {"collision_automatic", "collision_cleanup", "collision_export_format",
+                                   "collision_low_poly", "collision_keep_cells"}
     assert not bindings["collision_source"]() and bindings["collision_target"]() == "Floor"
     state.update(target_uuid="second", target_name="Wall")
     for stage in ("Preparing", "Processing", "Exporting", "Ready"):
@@ -966,6 +967,42 @@ def test_obj_export_uses_its_picker_and_ignores_a_neighboring_bin(controls, tmp_
     assert controls.path == str(tmp_path / "collision.voxel.json")
     controls.set_export_format("unknown")
     assert controls.export_format == "voxel"
+
+
+def test_low_poly_settings_reach_preview_and_export_only_for_obj(controls, tmp_path):
+    from types import SimpleNamespace
+    from lfs_plugins import collision_panel as module
+    module.lf.io.CollisionMeshSettings.side_effect = SimpleNamespace
+    module.lf.collision_mesh_triangles.side_effect = lambda uuid, settings: 1234 if settings.tolerance == 1.5 else 0
+    path = tmp_path / "collision.obj"
+    controls.export_target = ("first", "Floor")
+    controls.set_flag("low_poly", True)
+    assert controls.mesh_settings() is None
+    controls.preview()
+    module.lf.preview_collision_mesh.assert_not_called()
+
+    controls.set_export_format("obj")
+    assert controls.mesh_triangles == 0
+    for key, value in (("tolerance", 1.5), ("min_piece", .2), ("target_triangles", 5000)):
+        controls.set_value(key, value)
+        controls.commit(key, value)
+    controls.set_flag("keep_cells", False)
+    expected = SimpleNamespace(tolerance=1.5, min_piece=.2, target_triangles=5000, keep_cells=False)
+    assert controls.mesh_triangles == 1234
+    controls.preview()
+    module.lf.preview_collision_mesh.assert_called_once_with("first", expected)
+
+    def pick(default):
+        controls.set_flag("low_poly", False)
+        return str(path), False
+    module.lf.ui.save_obj_file_dialog_with_confirmation.side_effect = pick
+    controls.run(controls.export)
+    module.lf.export_collision.assert_called_once_with("first", str(path), low_poly=expected)
+    assert controls.mesh_triangles == 0
+    module.lf.get_collision_state.return_value["active"] = True
+    controls.set_flag("low_poly", True)
+    controls.preview()
+    module.lf.preview_collision_mesh.assert_called_once()
 
 
 def test_obj_export_latches_format_and_target_while_the_picker_is_open(controls, tmp_path):

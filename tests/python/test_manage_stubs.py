@@ -90,7 +90,8 @@ def test_collision_aliases_reexport_one_canonical_signature():
     import ast
     root = Path(__file__).resolve().parents[2]
     stubs = root / "src/python/stubs/lichtfeld"
-    names = {"generate_collision", "export_collision", "cancel_collision", "get_collision_state", "set_walk_settings"}
+    names = {"generate_collision", "export_collision", "preview_collision_mesh", "collision_mesh_triangles",
+             "cancel_collision", "get_collision_state", "set_walk_settings"}
     scene = ast.parse((stubs / "scene.pyi").read_text())
     top = ast.parse((stubs / "__init__.pyi").read_text())
     for name in names:
