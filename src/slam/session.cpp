@@ -3008,6 +3008,7 @@ namespace lfs::slam {
                         populateSnapshotFromMergedMap(par, state);
                         publish(state);
 
+                        const bool needs_upright = !state.gravity_alignment.available && !par.merged_camera.isRig();
                         if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
                             state.phase = SlamPhase::Colorizing;
                             state.state = "Adding depth";
@@ -3021,6 +3022,13 @@ namespace lfs::slam {
                             }
                             state.final_depth_drain_seconds = seconds(drain_begin);
                             state.state = "Colorizing";
+                        }
+                        // Resolve the output orientation after depth so it cannot steer surface fusion.
+                        if (needs_upright && !stop.stop_requested()) {
+                            const auto visual = estimateGravityFromLevelHorizons(
+                                state.trajectory, state.display_rotation, state.gravity_alignment);
+                            if (visual.available)
+                                state.gravity_alignment = visual;
                         }
                         state.preview = {};
                         state.preview_right = {};

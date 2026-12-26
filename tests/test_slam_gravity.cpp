@@ -189,6 +189,109 @@ TEST(Gravity, PortraitCameraDownUsesDisplayBasis) {
     }
 }
 
+TEST(Gravity, LevelHorizonsRecoverVerticalAcrossChangingPitchAndDisplayRotation) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    const auto tilt = glm::angleAxis(0.9, glm::dvec3(1, 0, 0));
+    const auto expected = tilt * glm::dvec3(0, 1, 0);
+    for (const int degrees : {0, 90, 180, 270}) {
+        std::vector<Pose> poses;
+        for (int i = 0; i < 72; ++i) {
+            const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
+            const auto pitch = glm::angleAxis(0.9 + 0.3 * std::sin(i), glm::dvec3(1, 0, 0));
+            // The second clip overrides the session rotation with a quarter turn.
+            const int override_degrees = i < 36 ? -1 : (degrees + 90) % 360;
+            const int rotation = i < 36 ? degrees : override_degrees;
+            const auto display = glm::angleAxis(glm::radians(double(rotation)), glm::dvec3(0, 0, 1));
+            poses.push_back({{}, glm::mat3_cast(tilt * yaw * pitch * display), override_degrees});
+        }
+        ASSERT_FALSE(estimateVisualGravityFromPoses(poses, nullptr, 0, degrees).available);
+        const auto g = estimateGravityFromLevelHorizons(poses, degrees);
+        ASSERT_TRUE(g.available);
+        EXPECT_LT(glm::length(g.rotation * expected - glm::dvec3(0, 1, 0)), 1e-8);
+        EXPECT_EQ(g.samples, poses.size());
+
+        GravityAlignment current;
+        current.available = true;
+        current.source = GravitySource::VisualNormals;
+        current.down_map = expected;
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees, current).available);
+        current.down_map = tilt * glm::dvec3(1, 0, 0);
+        const auto corrected = estimateGravityFromLevelHorizons(poses, degrees, current);
+        ASSERT_TRUE(corrected.available);
+        EXPECT_LT(glm::length(corrected.down_map - expected), 1e-8);
+        for (auto source : {GravitySource::Gps, GravitySource::Imu, GravitySource::VisualTrajectory}) {
+            current.source = source;
+            EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees, current).available);
+        }
+        poses.front().rotation[0].x = NAN;
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees).available);
+    }
+}
+
+TEST(Gravity, LevelHorizonsRejectUnobservableAndInconsistentVertical) {
+    struct Pose {
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    std::vector<Pose> poses(72);
+    EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
+    for (const auto [pitch, roll] : {std::pair{90.0, 0.0}, std::pair{45.0, 20.0}}) {
+        for (size_t i = 0; i < poses.size(); ++i) {
+            const auto yaw = glm::angleAxis(glm::radians(5.0 * i), glm::dvec3(0, 1, 0));
+            poses[i].rotation = glm::mat3_cast(yaw * glm::angleAxis(glm::radians(pitch), glm::dvec3(1, 0, 0)) *
+                                               glm::angleAxis(glm::radians(roll), glm::dvec3(0, 0, 1)));
+        }
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
+    }
+}
+
+TEST(Gravity, PartialPanRejectsConstantBankAndPreservesPlausibleSurface) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    for (double bank : {0.0, 10.0}) {
+        std::vector<Pose> poses;
+        for (int heading = -100; heading <= 100; ++heading) {
+            const auto yaw = glm::angleAxis(glm::radians(double(heading)), glm::dvec3(0, 1, 0));
+            const auto pitch = glm::angleAxis(glm::radians(50.0), glm::dvec3(1, 0, 0));
+            const auto roll = glm::angleAxis(glm::radians(bank), glm::dvec3(0, 0, 1));
+            poses.push_back({{}, glm::mat3_cast(yaw * pitch * roll)});
+        }
+        ASSERT_FALSE(estimateVisualGravityFromPoses(poses).available);
+        const auto g = estimateGravityFromLevelHorizons(poses, 0);
+        EXPECT_EQ(g.available, bank == 0.0);
+        GravityAlignment surface;
+        surface.available = true;
+        surface.source = GravitySource::VisualNormals;
+        surface.down_map = glm::dvec3(0, 0, 1);
+        // Only the ends of the sweep disagree with this surface.
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0, surface).available);
+    }
+}
+
+TEST(Gravity, TwoBankedHeadingsCannotEstablishLevelHorizons) {
+    struct Pose {
+        glm::dvec3 center{0.0};
+        glm::dmat3 rotation{1.0};
+        int source_display_rotation = -1;
+    };
+    std::vector<Pose> poses;
+    for (double heading : {-65.0, 65.0}) {
+        const auto yaw = glm::angleAxis(glm::radians(heading), glm::dvec3(0, 1, 0));
+        const auto pitch = glm::angleAxis(glm::radians(60.0), glm::dvec3(1, 0, 0));
+        const auto bank = glm::angleAxis(glm::radians(15.0), glm::dvec3(0, 0, 1));
+        poses.resize(poses.size() + 30, Pose{{}, glm::mat3_cast(yaw * pitch * bank)});
+    }
+    ASSERT_FALSE(estimateVisualGravityFromPoses(poses).available);
+    EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, 0).available);
+}
+
 TEST(Gravity, ActionCamera5ProStabilizedQ9IngestsAttitudeAndGravity) {
     auto make_stabilized_packet = [&](uint64_t stamp_us, float w, float x, float y, float z, bool include_sensor_fps) {
         std::string clip = bytes(1, bytes(1, "dvtm_ac204.proto") + bytes(10, "DJI OsmoAction5 Pro")) +
