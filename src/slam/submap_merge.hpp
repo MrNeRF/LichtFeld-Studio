@@ -72,7 +72,7 @@ namespace lfs::slam {
         std::vector<int> clip_group_index;
     };
 
-    // Strict complete-linkage simultaneous take grouping (>= 50% overlap of shorter clip,
+    // Strict complete-linkage simultaneous take grouping (>= 50% duration ratio and overlap of shorter clip,
     // without single-link chaining across adjacent takes) for UI display and camera coloring.
     [[nodiscard]] TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips);
 

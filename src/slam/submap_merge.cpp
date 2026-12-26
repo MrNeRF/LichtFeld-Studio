@@ -2132,6 +2132,11 @@ namespace lfs::slam {
         return std::format("{:02d}:{:02d}", hh, mm);
     }
 
+    // A short clip contained in a much longer take can overlap its entire duration.
+    static bool comparableTakeDurations(const double a, const double b) {
+        return std::min(a, b) >= 0.5 * std::max(a, b);
+    }
+
     TakeGroupResult computeSimultaneousTakeGroups(const std::vector<TakeGroupClipInput>& clips) {
         TakeGroupResult result;
         const size_t n = clips.size();
@@ -2144,7 +2149,8 @@ namespace lfs::slam {
                    std::isfinite(clips[i].duration_s) && clips[i].duration_s > 0.0;
         };
         auto overlap_ratio = [&](const size_t i, const size_t j) -> double {
-            if (!has_valid_time(i) || !has_valid_time(j))
+            if (!has_valid_time(i) || !has_valid_time(j) ||
+                !comparableTakeDurations(clips[i].duration_s, clips[j].duration_s))
                 return -1.0;
             const double a0 = clips[i].start_epoch_s;
             const double a1 = a0 + clips[i].duration_s;
@@ -2287,7 +2293,7 @@ namespace lfs::slam {
                     if (overlap > 0.0) {
                         edge.temporal_overlap_s = overlap;
                         const double sim_thresh = std::min(2.0, 0.25 * min_dur);
-                        if (overlap >= sim_thresh) {
+                        if (overlap >= sim_thresh && comparableTakeDurations(clips[i].duration_s, clips[j].duration_s)) {
                             edge.simultaneous = true;
                             sim_adj[i].push_back(j);
                             sim_adj[j].push_back(i);

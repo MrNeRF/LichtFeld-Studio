@@ -421,6 +421,34 @@ namespace lfs::slam {
             EXPECT_EQ(seq_res.clip_group_index, (std::vector<int>{-1, -1, -1}));
         }
 
+        TEST(SlamSkyMaskTest, ShortClipCannotDisplaceMatchingCameraFromNextTake) {
+            const double start = 1719400000.0;
+            const std::vector<TakeGroupClipInput> clips = {
+                {start, 85.4, "a"},
+                {start + 1, 85.3, "b"},
+                {start + 2, 7.9, "previous"},
+                {start + 20, 85.4, "c"},
+            };
+            const auto groups = computeSimultaneousTakeGroups(clips);
+            ASSERT_EQ(groups.groups.size(), 2u);
+            EXPECT_EQ(groups.groups.front().clip_indices, (std::vector<size_t>{0, 1, 3}));
+            EXPECT_EQ(groups.groups.back().clip_indices, (std::vector<size_t>{2}));
+
+            std::vector<ClipPreScanInput> inputs(clips.size());
+            for (size_t i = 0; i < clips.size(); ++i) {
+                inputs[i].start_epoch_s = clips[i].start_epoch_s;
+                inputs[i].duration_s = clips[i].duration_s;
+            }
+            const auto scan = preScanClips(inputs);
+            ASSERT_EQ(scan.simultaneous_groups.size(), 1u);
+            EXPECT_EQ(scan.simultaneous_groups.front(), (std::vector<size_t>{0, 1, 3}));
+            ASSERT_EQ(scan.overlap_edges.size(), 6u);
+            for (const auto& edge : scan.overlap_edges) {
+                if (edge.clip_a == 2 || edge.clip_b == 2)
+                    EXPECT_FALSE(edge.simultaneous);
+            }
+        }
+
         TEST(SlamSkyMaskTest, InitFrameReferenceInvalidationPreservesProbeCadence) {
             SkyMaskConfig cfg;
             cfg.enabled = true;
