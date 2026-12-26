@@ -6,8 +6,9 @@
 #include "gut_camera_model_cuda.hpp"
 #include "preprocessing/lens_priors.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
+#if LFS_HAS_CUDA
 #include "training/kernels/multiview.hpp"
-#include "training/kernels/parent_projection.cuh"
+#endif
 #include "training/normal_auto_generate.hpp"
 #include <algorithm>
 #include <cmath>
@@ -92,6 +93,7 @@ namespace {
                     ASSERT_TRUE(std::ranges::any_of(plan, [&](const auto& f) { return contains(f.params, ray); }));
                 }
             }
+#if LFS_HAS_CUDA
             // Also cover rectangular corners outside the inscribed circle.
             std::vector<lfs::training::FaceImage> images;
             std::vector<UndistortParams> lenses;
@@ -114,6 +116,7 @@ namespace {
                         ASSERT_EQ(validity[y * p.dst_width + x] > 0, inside) << reach << " " << i << " " << x << " " << y << " " << q.x << " " << q.y;
                     }
             }
+#endif
         }
     }
 

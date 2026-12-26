@@ -150,20 +150,20 @@ namespace {
                 for (size_t id = 0; id < 2; ++id) {
                     const int x = id == 0 ? 20 : 44;
                     const float expected = id == 0 ? -2.f : 2.f;
-                    const float expected_pick = id == 0 ? -1.f : 2.f;
                     const float value = depth.ptr<float>()[32 * 64 + x];
                     const float red = color.ptr<float>()[(32 * 64 + x) * 4];
                     const auto picked = renderer.readDepth({.pixel = {x, 32}, .source_size = {64, 64}, .target = target});
                     if (!mask.ptr<uint8_t>()[id] || !(red > .1f) || !(std::abs(value - expected) <= 1e-4f) ||
-                        !picked || !(std::abs(*picked - expected_pick) <= 1e-4f))
+                        !picked || !picked->hit() || !(std::abs(picked->view_depth - expected) <= 1e-4f))
                         throw std::runtime_error(std::format("Orthographic splats must render, select and retain viewport depth "
-                                                             "(id={}, gut={}, expected_depth={}, selected={}, red={}, depth={}, picked={}, expected={}, expected_pick={})",
-                                                             id, gut, expected_depth, mask.ptr<uint8_t>()[id], red, value, picked ? *picked : -1e10f, expected, expected_pick));
+                                                             "(id={}, gut={}, expected_depth={}, selected={}, red={}, depth={}, picked_hit={}, picked={}, expected={})",
+                                                             id, gut, expected_depth, mask.ptr<uint8_t>()[id], red, value,
+                                                             picked && picked->hit(), picked ? picked->view_depth : -1e10f, expected));
                 }
             }
         if (auto released = renderer.release(target); !released)
             throw std::runtime_error(format_for_developer(released.error()));
-        std::printf("Orthographic eye setback: transformed splats behind/in front rendered and selected; median/expected depths preserved; picking rejects nonpositive depth (Gaussian/GUT).\n");
+        std::printf("Orthographic eye setback: transformed splats behind/in front rendered and selected; median/expected depths and signed orthographic picking preserved (Gaussian/GUT).\n");
     }
     void run(bool native_only, core::GpuBackend backend) {
         core::GpuBackendScope scope(backend);

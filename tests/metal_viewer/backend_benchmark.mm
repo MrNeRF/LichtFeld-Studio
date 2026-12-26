@@ -920,11 +920,11 @@ namespace {
             if (o.depth_boundary) {
                 const auto native_depth = metal.readDepth({.pixel = {o.width / 2, o.height / 2}, .source_size = {o.width, o.height}, .target = kTarget});
                 const auto reference_depth = vulkan.readPreviewDepth(context, kTarget);
-                if (!native_depth || !reference_depth)
+                if (!native_depth || !native_depth->hit() || !reference_depth)
                     throw std::runtime_error("Boundary depth readback failed");
                 const auto center = size_t(o.height / 2) * o.width + o.width / 2;
-                if (std::abs(*native_depth - 6.f) > 1e-5f || std::abs((*reference_depth)->ptr<float>()[center] - 6.f) > 1e-5f)
-                    throw std::runtime_error("Exact median lost at FP16 batch boundary: Metal=" + std::to_string(*native_depth) + " Vulkan=" + std::to_string((*reference_depth)->ptr<float>()[center]) + " expected=6");
+                if (std::abs(native_depth->view_depth - 6.f) > 1e-5f || std::abs((*reference_depth)->ptr<float>()[center] - 6.f) > 1e-5f)
+                    throw std::runtime_error("Exact median lost at FP16 batch boundary: Metal=" + std::to_string(native_depth->view_depth) + " Vulkan=" + std::to_string((*reference_depth)->ptr<float>()[center]) + " expected=6");
             }
             if (!o.images.empty()) {
                 const auto save = [&](const core::Tensor& image, const char* backend) {

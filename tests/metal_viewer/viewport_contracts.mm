@@ -178,7 +178,8 @@ static void failed_reservation_preserves_output_contract(vis::VulkanContext& con
             require(std::memcmp(expected.data_ptr(), actual.data_ptr(), expected.bytes()) == 0,
                     "Rejected reservation changed cached pixels");
             const auto depth = renderer.readDepth({.pixel = {48, 32}, .source_size = {96, 64}, .target = target});
-            require(depth && std::isfinite(*depth) && *depth > 0, "Rejected reservation lost cached depth");
+            require(depth && depth->hit() && std::isfinite(depth->view_depth) && depth->view_depth > 0,
+                    "Rejected reservation lost cached depth");
         }
         require(renderer.render(context, model, request, target).has_value(), "Viewport did not recover after admission failures");
         require(renderer.readColor(target, expected, 0, 0).has_value(), "Recovered viewport read failed");
@@ -443,9 +444,11 @@ static void bound_vulkan_contract(vis::VulkanContext& context) {
                     std::memcmp(color.data_ptr(), (*reference_color)->data_ptr(), color.bytes()) == 0 &&
                     std::memcmp(depth.data_ptr(), (*reference_depth)->data_ptr(), depth.bytes()) == 0,
                 "Bound Vulkan tickets changed pixels or depth");
-        const auto sample = adapter->sampleDepthAtPixel({.pixel = {48, 32}, .source_size = {96, 64}, .target = target});
-        const auto raw_sample = direct.sampleDepthAtPixel(context, {.pixel = {48, 32}, .source_size = {96, 64}, .target = target});
-        require(sample && raw_sample && *sample == *raw_sample, "Bound Vulkan depth sample differs");
+        const auto sample = adapter->sampleDepth({.pixel = {48, 32}, .source_size = {96, 64}, .target = target});
+        const auto raw_sample = direct.sampleDepth(context, {.pixel = {48, 32}, .source_size = {96, 64}, .target = target});
+        require(sample && raw_sample && sample->status == raw_sample->status &&
+                    sample->view_depth == raw_sample->view_depth,
+                "Bound Vulkan depth sample differs");
     }
     require(adapter->releaseRenderTarget(target) && !adapter->hasRenderTarget(target), "Bound Vulkan target release failed");
     adapter->releaseSceneResources();
@@ -528,7 +531,7 @@ static void run(bool compare_vulkan) {
         const auto depth = renderer.readDepth({.pixel = size / 2, .source_size = size, .target = vis::RenderTargetId{1}});
         if (!depth)
             throw std::runtime_error(lfs::format_for_developer(depth.error()));
-        require(std::abs(*depth - 3.f) < 1e-4f, "Native desktop depth differs");
+        require(depth->hit() && std::abs(depth->view_depth - 3.f) < 1e-4f, "Native desktop depth differs");
         auto asynchronous = Tensor::full({size_t(size.y) + 2, size_t(size.x) + 2, 3}, -1.f, Device::CPU);
         const auto ticket = renderer.submitReadback(vis::RenderTargetId{1}, asynchronous, 1, 1, false);
         require(ticket.has_value(), "Native asynchronous color submit failed");
@@ -607,7 +610,7 @@ static void run(bool compare_vulkan) {
     const auto k = request.frame_view.getCameraIntrinsics();
     const float x = (48.5f - k.center_x) / k.focal_x, y = (32.5f - k.center_y) / k.focal_y;
     const float analytic_depth = 3.f / (1.f + x * x + y * y);
-    require(gut_depth.has_value() && std::abs(*gut_depth - analytic_depth) < 1e-4f,
+    require(gut_depth.has_value() && gut_depth->hit() && std::abs(gut_depth->view_depth - analytic_depth) < 1e-4f,
             "3DGUT depth did not use the closest point on the pixel ray");
     request.equirectangular = true;
     require(vis::MetalViewportRenderer::supports(model, request), "Native panorama rejected");
@@ -617,7 +620,7 @@ static void run(bool compare_vulkan) {
     const float ray_z = std::cos(azimuth) * std::cos(elevation);
     const auto panorama_depth = renderer.readDepth({.pixel = {48, 32}, .source_size = {96, 64}, .target = vis::RenderTargetId{1}});
     // A panorama stores the distance along its unit ray to the closest point, as the Vulkan viewer does.
-    require(panorama_depth.has_value() && std::abs(*panorama_depth - 3.f * ray_z) < 1e-4f,
+    require(panorama_depth.has_value() && panorama_depth->hit() && std::abs(panorama_depth->view_depth - 3.f * ray_z) < 1e-4f,
             "Panorama depth is not the distance along its spherical pixel ray");
     model.means_raw() = Tensor::from_vector(std::vector<float>{0, 0, 3}, {1, 3}, Device::GPU);
     const auto seam = snapshot(request);
@@ -817,7 +820,8 @@ static void run(bool compare_vulkan) {
     require(renderer.readColor(vis::RenderTargetId{1}, point_pixels, 0, 0).has_value(), "Point async output read failed");
     require(point_pixels.ptr<float>()[center + 1] > .9f, "Point async dependency lost the nearest color");
     const auto point_depth = renderer.readDepth({.pixel = {48, 32}, .source_size = {96, 64}, .target = vis::RenderTargetId{1}});
-    require(point_depth.has_value() && std::abs(*point_depth - 3.f) < 1e-4f, "Point linear depth differs");
+    require(point_depth.has_value() && point_depth->hit() && std::abs(point_depth->view_depth - 3.f) < 1e-4f,
+            "Point linear depth differs");
     if (compare_vulkan) {
         auto point_reference = vis::createVulkanPointSceneRenderer(context);
         const auto reference_frame = point_reference->render(points, vis::RenderTargetId{1});

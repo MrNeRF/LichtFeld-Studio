@@ -8,7 +8,6 @@
 
 #include "app/mcp_gui_tools.hpp"
 #include "core/checkpoint_format.hpp"
-#include "core/cuda/memory_arena.hpp"
 #include "core/error_bus.hpp"
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/event_bridge/event_bridge.hpp"

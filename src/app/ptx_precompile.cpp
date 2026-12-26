@@ -711,8 +711,19 @@ namespace lfs::app::ptx {
                 };
                 constexpr int kChannelFd = 3;
                 int fds[2];
+#ifdef __linux__
                 if (pipe2(fds, O_CLOEXEC) != 0)
                     return fail("pipe2", errno);
+#else
+                if (pipe(fds) != 0)
+                    return fail("pipe", errno);
+                if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+                    const int code = errno;
+                    ::close(fds[0]);
+                    ::close(fds[1]);
+                    return fail("fcntl", code);
+                }
+#endif
                 channel = fds[0];
                 int write_end = fds[1];
                 if (write_end == kChannelFd) { // dup2 onto itself would keep O_CLOEXEC

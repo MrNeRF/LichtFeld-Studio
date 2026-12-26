@@ -18,10 +18,12 @@
 #include "training/components/holdout_appearance.hpp"
 #include "training/dataset.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
+#if LFS_HAS_CUDA
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/depth_loss.hpp"
 #include "training/kernels/multiview.hpp"
 #include "training/kernels/parent_projection.cuh"
+#endif
 #include "training/normal_auto_generate.hpp"
 #include "training/popspa_cameras.hpp"
 #include "training/strategies/strategy_factory.hpp"
@@ -53,6 +55,7 @@ namespace lfs::training {
     };
 
     struct TrainerViewIdTestAccess {
+#if LFS_HAS_CUDA
         static void check_retained_mass(Trainer& trainer, const std::vector<std::shared_ptr<core::Camera>>& cameras) {
             Trainer::ParentCharts group;
             trainer.params_.dataset.resize_factor = 1;
@@ -80,6 +83,7 @@ namespace lfs::training {
             trainer.update_mask_area(group, opt);
             EXPECT_NEAR(group.retained_scale, 1.f, 1.e-5f);
         }
+#endif
 
         // Expands `cameras` as training does and makes them the training set.
         static void train_through_views(Trainer& trainer, std::vector<std::shared_ptr<core::Camera>>& cameras) {
@@ -109,6 +113,7 @@ namespace lfs::training {
             std::erase_if(cameras, [&](const auto& camera) { return camera->photograph_uid() == photograph; });
             trainer.train_dataset_ = std::make_shared<CameraDataset>(cameras, DatasetConfig{});
         }
+#if LFS_HAS_CUDA
         static std::vector<size_t> drawn_views(Trainer& t, const std::vector<std::shared_ptr<core::Camera>>& views, core::param::MaskMode mode) {
             t.params_.dataset.resize_factor = 1, t.params_.dataset.max_width = 0;
             t.params_.optimization.mask_mode = mode, t.params_.optimization.mask_threshold = .5f, t.params_.optimization.invert_masks = false;
@@ -125,8 +130,10 @@ namespace lfs::training {
         static core::param::OptimizationParameters& optimization(Trainer& t) { return t.params_.optimization; }
         static const Trainer::ParentCharts& charts(const Trainer& t, int p) { return t.parent_charts_.at(p); }
         static std::uint8_t active_faces(Trainer& t, int p) { return t.update_mask_area(t.parent_charts_.at(p), t.params_.optimization), t.parent_charts_.at(p).active_faces; }
+#endif
     };
 
+#if LFS_HAS_CUDA
     struct TrainerSkyVoteTestAccess {
         static void give(Trainer& t, std::unique_ptr<IStrategy>& s, std::unique_ptr<BackgroundSH>& sky, const std::vector<int>& vis, const std::vector<int>& sh, const std::vector<int>& fg, int n) {
             t.params_.optimization.bg_mode = core::param::BackgroundMode::Skysphere, t.strategy_ = std::move(s), t.skybox_ = std::move(sky), vote(t, vis, sh, fg, n);
@@ -139,6 +146,7 @@ namespace lfs::training {
         static void spend(Trainer& t, int it, bool ref) { t.spend_sky_votes(it, ref, t.params_.optimization); }
         static int views(const Trainer& t) { return t.skybox_->sky_votes().views; }
     };
+#endif
 
     struct TrainerDepthAnchorTestAccess {
         // Fits the anchors of the drawn cameras as training does at start; the strategy is handed back.
@@ -177,6 +185,7 @@ namespace {
         return plan_camera_views(*prior_panorama({}, width, height), 0);
     }
 
+#if LFS_HAS_CUDA
     UndistortParams seam_test_lens(float cx, float dst_f = 4.0f) {
         return {.src_fx = 120.f, .src_fy = 120.f, .src_cx = 64.f, .src_cy = 32.f, .dst_fx = dst_f, .dst_fy = dst_f, .dst_cx = cx, .dst_cy = 2.f, .src_width = 128, .src_height = 64, .dst_width = 8, .dst_height = 4, .model_type = CameraModelType::PINHOLE};
     }
@@ -196,6 +205,7 @@ namespace {
         l.dst_cx += target_x - px.x, l.dst_cy += 2.0f - px.y;
         return l;
     }
+#endif
 
     Tensor direction_panorama(const int width, const int height) {
         std::vector<float> pixels(3 * width * height);
@@ -956,6 +966,7 @@ namespace {
             EXPECT_EQ(std::ranges::count(*epoch, i), 1);
     }
 
+#if LFS_HAS_CUDA
     TEST(PanoramaViews, FoldRejectionAndSensorArea) {
         using namespace lfs::training;
         UndistortParams p{};
@@ -984,9 +995,11 @@ namespace {
         EXPECT_NEAR(d.z, std::cos(1.f), 1.e-5f);
         EXPECT_FALSE(parent::unproject(p, 450, 200, 2.f, d));
     }
+#endif
 
     TEST(PanoramaViews, RetainedMassAndActiveErrorMean) {
         using namespace lfs::training;
+#if LFS_HAS_CUDA
         Scene scene;
         const auto reference = photograph(CameraModelType::EQUIRECTANGULAR, 0);
         scene.addCamera(reference->image_name(), NULL_NODE, reference);
@@ -996,19 +1009,21 @@ namespace {
             auto plan = plan_camera_views_default(*source);
             TrainerViewIdTestAccess::check_retained_mass(trainer, make_camera_views(*source, plan, 10));
         }
+#endif
         for (int n : {5, 6}) {
             // Only the last chart carries supervision.
             const float retained = .75f;
             EXPECT_NEAR(retained_scale(n, retained) * retained / n, 1.f, 1.e-6f);
             EXPECT_TRUE(std::isfinite(retained_scale(n, 0)));
         }
-        const auto weight = Tensor::from_vector(std::vector<float>{0, 0, .25f, 1.f}, {2, 2}, Device::CUDA);
-        const auto weighted = Tensor::from_vector(std::vector<float>{0, 0, .5f, 3.f}, {2, 2}, Device::CUDA);
+        const auto weight = Tensor::from_vector(std::vector<float>{0, 0, .25f, 1.f}, {2, 2}, Device::GPU);
+        const auto weighted = Tensor::from_vector(std::vector<float>{0, 0, .5f, 3.f}, {2, 2}, Device::GPU);
         EXPECT_NEAR(owned_error_mean(weighted, weight).item<float>(), 2.8f, 1.e-6f);
         const auto empty = Tensor::zeros_like(weight);
         EXPECT_EQ(owned_error_mean(empty, empty).item<float>(), 0);
     }
 
+#if LFS_HAS_CUDA
     TEST(PanoramaViews, IgnoreMaskNeverDrawsFacesWithoutKeptPixels) {
         using namespace lfs::training;
         using A = TrainerViewIdTestAccess;
@@ -1131,6 +1146,7 @@ namespace {
             EXPECT_FLOAT_EQ(v[1] * 2, v[2]);
         }
     }
+#endif
 
     TEST(PanoramaViews, UndatedHoldoutInterpolatesOneExposureAndColor) {
         using namespace lfs::training;
@@ -1173,7 +1189,7 @@ namespace {
             signal[i] = uint8_t(i * 101 + i / 37);
         ASSERT_TRUE(save_png(path, signal.data(), 256, 128, 3, 8, 0));
         const auto lens = panorama_plan(256, 128).front().params;
-        lfs::io::PipelinedImageLoader loader;
+        lfs::io::PipelinedImageLoader loader({.backend = default_gpu_backend()});
         lfs::io::ImageRequest request{};
         request.path = path;
         request.normal_path = path;
@@ -1214,9 +1230,10 @@ namespace {
                 }
             }
         }
-        EXPECT_GE(loader.get_stats().hot_path_hits, 4u);
+        EXPECT_GE(loader.get_stats().hot_path_hits, default_gpu_backend() == GpuBackend::CUDA ? 4u : 2u);
     }
 
+#if LFS_HAS_CUDA
     TEST(PanoramaViews, StitchProjectionAndFaceWeightsRejectInvalidInputs) {
         using namespace lfs::training;
         const auto base = seam_test_lens(4.0f);
@@ -1481,6 +1498,7 @@ namespace {
             }
         }
     }
+#endif
 
     // Fails if view ids are spaced by the photograph uid (first + 6 * uid): everything sized by the largest camera id
     // then holds up to six unused slots per camera. Every scene photograph that is split, trained or not, takes a
@@ -1732,6 +1750,7 @@ namespace {
         }
     }
 
+#if LFS_HAS_CUDA
     TEST(PanoramaUndistort, DepthAnchorVisibilityRejectsBackWallAndSchemaV4HashesParams) {
         using namespace lfs::training::kernels;
         const lfs::core::GpuBackendScope cuda(lfs::core::GpuBackend::CUDA);
@@ -1794,4 +1813,5 @@ namespace {
         EXPECT_NE(fp_a.hash, fp_b.hash);
         EXPECT_NE(fp_a.hash, fp_c.hash);
     }
+#endif
 } // namespace
