@@ -1328,6 +1328,8 @@
     "navigation_mode": "Navigation Mode",
     "zoom_speed": "Zoom speed",
     "zoom_speed_tooltip": "Default speed for zooming the camera with the mouse wheel.",
+    "zoom_to_cursor": "Zoom to cursor",
+    "zoom_to_cursor_tooltip": "Zoom toward the point under the mouse cursor instead of the orbit center.",
     "camera_browse_repeat": "Hold arrows to browse camera images",
     "camera_browse_repeat_rate": "Images per second",
     "camera_browse_repeat_tooltip": "Hold Left or Right to browse dataset camera images, with or without GT comparison. Release to stop.",

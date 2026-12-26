@@ -1319,6 +1319,8 @@
     "navigation_mode": "Navigatiemodus",
     "zoom_speed": "Zoomsnelheid",
     "zoom_speed_tooltip": "Standaardsnelheid voor het zoomen van de camera met het muiswiel.",
+    "zoom_to_cursor": "Zoomen naar cursor",
+    "zoom_to_cursor_tooltip": "Zoomt richting het punt onder de muisaanwijzer in plaats van het draaipunt.",
     "camera_browse_repeat": "Camerabeelden doorlopen met ingedrukte pijltjestoetsen",
     "camera_browse_repeat_rate": "Beelden per seconde",
     "camera_browse_repeat_tooltip": "Houd Links of Rechts ingedrukt om camerabeelden te doorlopen, met of zonder GT-vergelijking. Laat los om te stoppen.",

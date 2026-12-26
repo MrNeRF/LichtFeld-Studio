@@ -1319,6 +1319,8 @@
     "navigation_mode": "Modo de navegación",
     "zoom_speed": "Velocidad de zoom",
     "zoom_speed_tooltip": "Velocidad predeterminada para hacer zoom con la rueda del ratón.",
+    "zoom_to_cursor": "Zoom hacia el cursor",
+    "zoom_to_cursor_tooltip": "Acerca o aleja hacia el punto bajo el cursor en lugar del centro de órbita.",
     "camera_browse_repeat": "Mantener las flechas para recorrer imágenes",
     "camera_browse_repeat_rate": "Imágenes por segundo",
     "camera_browse_repeat_tooltip": "Mantén Izquierda o Derecha para recorrer imágenes de cámara, con o sin comparación GT. Suelta para detener.",

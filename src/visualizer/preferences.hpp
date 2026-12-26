@@ -72,6 +72,8 @@ namespace lfs::vis {
         [[nodiscard]] std::string floatingWindowGeometry();
         void setZoomSpeed(float value, bool persist = true);
         [[nodiscard]] float zoomSpeed();
+        void setZoomToCursor(bool enabled);
+        [[nodiscard]] bool zoomToCursor();
         void setNavigationSpeed(float value, bool persist = true);
         [[nodiscard]] float navigationSpeed();
 
@@ -154,6 +156,8 @@ namespace lfs::vis {
     [[nodiscard]] LFS_VIS_API std::string loadCameraNavigationPreference();
     LFS_VIS_API void saveZoomSpeedPreference(float speed, bool persist = true);
     [[nodiscard]] LFS_VIS_API float loadZoomSpeedPreference();
+    LFS_VIS_API void saveZoomToCursorPreference(bool enabled);
+    [[nodiscard]] LFS_VIS_API bool loadZoomToCursorPreference();
     LFS_VIS_API void saveNavigationSpeedPreference(float speed, bool persist = true);
     [[nodiscard]] LFS_VIS_API float loadNavigationSpeedPreference();
     LFS_VIS_API void setRememberCameraNavigationPreference(bool enabled);

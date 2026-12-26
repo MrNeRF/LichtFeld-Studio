@@ -284,6 +284,11 @@ class PreferencesPanel(Panel):
         model.bind("new_project_align_grid", lf.get_new_project_align_grid, self._set_new_project_align_grid)
         model.bind("zoom_speed", lf.ui.get_zoom_speed_preference, self._set_zoom_speed)
         model.bind(
+            "zoom_to_cursor",
+            lf.ui.get_zoom_to_cursor_preference,
+            self._set_zoom_to_cursor,
+        )
+        model.bind(
             "navigation_speed",
             lf.ui.get_navigation_speed_preference,
             self._set_navigation_speed,
@@ -516,6 +521,7 @@ class PreferencesPanel(Panel):
             lf.get_new_project_navigation_up_axis(),
             lf.get_new_project_align_grid(),
             float(lf.ui.get_zoom_speed_preference()),
+            bool(lf.ui.get_zoom_to_cursor_preference()),
             float(lf.ui.get_navigation_speed_preference()),
             lf.ui.get_camera_browse_repeat(),
             float(lf.ui.get_camera_browse_repeat_rate()),
@@ -976,6 +982,10 @@ class PreferencesPanel(Panel):
 
     def _set_zoom_speed(self, value):
         lf.ui.set_zoom_speed_preference(float(value))
+        self._refresh_selection()
+
+    def _set_zoom_to_cursor(self, enabled):
+        lf.ui.set_zoom_to_cursor_preference(bool(enabled))
         self._refresh_selection()
 
     def _set_navigation_speed(self, value):
@@ -1991,6 +2001,7 @@ class PreferencesPanel(Panel):
                 return reset_error
             lf.set_new_project_navigation_defaults("legacy_y", True)
             lf.ui.set_zoom_speed_preference(11.0)
+            lf.ui.set_zoom_to_cursor_preference(False)
             lf.ui.set_navigation_speed_preference(10.0)
             lf.ui.set_camera_browse_repeat(True)
             self._camera_repeat_rate_draft = None
@@ -2043,6 +2054,7 @@ class PreferencesPanel(Panel):
             self._handle.dirty("navigation_up_idx")
             self._handle.dirty("new_project_align_grid")
             self._handle.dirty("zoom_speed")
+            self._handle.dirty("zoom_to_cursor")
             self._handle.dirty("navigation_speed")
             for key in (*self.VR_PREFERENCE_DEFAULTS, "status", "runtime_idx"):
                 self._handle.dirty("vr_" + key)

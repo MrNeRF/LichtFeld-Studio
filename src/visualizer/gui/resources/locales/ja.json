@@ -1319,6 +1319,8 @@
     "navigation_mode": "ナビゲーションモード",
     "zoom_speed": "ズーム速度",
     "zoom_speed_tooltip": "マウスホイールでカメラをズームする際の既定の速度。",
+    "zoom_to_cursor": "カーソル位置へズーム",
+    "zoom_to_cursor_tooltip": "回転中心ではなくマウスカーソル下の点に向かってズームします。",
     "camera_browse_repeat": "矢印キーの長押しでカメラ画像を切り替え",
     "camera_browse_repeat_rate": "1秒あたりの画像数",
     "camera_browse_repeat_tooltip": "左右の矢印キーを長押しするとカメラ画像を切り替えます。GT比較の有無を問いません。離すと停止します。",

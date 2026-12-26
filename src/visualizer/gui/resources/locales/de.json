@@ -1319,6 +1319,8 @@
     "navigation_mode": "Navigationsmodus",
     "zoom_speed": "Zoomgeschwindigkeit",
     "zoom_speed_tooltip": "Standardgeschwindigkeit für das Zoomen der Kamera mit dem Mausrad.",
+    "zoom_to_cursor": "Zum Cursor zoomen",
+    "zoom_to_cursor_tooltip": "Zoomt auf den Punkt unter dem Mauszeiger statt auf das Drehzentrum.",
     "camera_browse_repeat": "Kamerabilder mit gehaltenen Pfeiltasten wechseln",
     "camera_browse_repeat_rate": "Bilder pro Sekunde",
     "camera_browse_repeat_tooltip": "Links oder Rechts gedrückt halten, um Kamerabilder zu wechseln, mit oder ohne GT-Vergleich. Loslassen zum Stoppen.",

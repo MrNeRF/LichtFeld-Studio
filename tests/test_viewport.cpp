@@ -777,3 +777,148 @@ TEST(ViewportTest, PointerPanUsesSurfaceOrPivotPlaneIndependentOfSceneRadius) {
                         EXPECT_LT(glm::length(c.pivot - c.t - pivot), 1e-4f);
                     }
 }
+
+TEST(ViewportTest, ZoomTowardPointKeepsPerspectiveAnchorPinnedUnderCursor) {
+    Viewport viewport(1280, 720);
+    viewport.camera.t = glm::vec3(3.0f, 2.0f, 6.0f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.5f, 0.0f);
+    viewport.camera.R = lfs::rendering::makeVisualizerLookAtRotation(
+        viewport.camera.t, viewport.camera.pivot);
+    viewport.camera.setZoomSpeed(15.0f);
+
+    const float focal_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+    const glm::vec3 anchor(1.75f, 1.35f, -0.6f);
+    const auto before = lfs::rendering::projectWorldPoint(
+        viewport.camera.R, viewport.camera.t, viewport.windowSize, anchor, focal_mm);
+    ASSERT_TRUE(before.has_value());
+
+    for (const float delta : {1.0f, 1.0f, -0.5f, 2.0f, -1.5f}) {
+        const float dist_before = glm::distance(viewport.camera.t, anchor);
+        viewport.camera.zoomTowardPoint(delta, anchor, false);
+        const float dist_after = glm::distance(viewport.camera.t, anchor);
+        if (delta > 0.0f)
+            EXPECT_LT(dist_after, dist_before);
+        else
+            EXPECT_GT(dist_after, dist_before);
+        const auto after = lfs::rendering::projectWorldPoint(
+            viewport.camera.R, viewport.camera.t, viewport.windowSize, anchor, focal_mm);
+        ASSERT_TRUE(after.has_value());
+        EXPECT_NEAR(after->x, before->x, 1e-4f);
+        EXPECT_NEAR(after->y, before->y, 1e-4f);
+    }
+}
+
+TEST(ViewportTest, ZoomOrthographicTowardPointKeepsAnchorPinnedUnderCursor) {
+    Viewport viewport(1280, 720);
+    viewport.camera.t = glm::vec3(2.0f, 1.5f, 5.0f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.0f, 0.0f);
+    viewport.camera.R = lfs::rendering::makeVisualizerLookAtRotation(
+        viewport.camera.t, viewport.camera.pivot);
+    viewport.camera.setZoomSpeed(11.0f);
+
+    float ortho_scale = 80.0f;
+    const glm::vec3 anchor(1.25f, -0.8f, -1.5f);
+    const auto before = lfs::rendering::projectWorldPoint(
+        viewport.camera.R, viewport.camera.t, viewport.windowSize, anchor,
+        lfs::rendering::DEFAULT_FOCAL_LENGTH_MM, true, ortho_scale);
+    ASSERT_TRUE(before.has_value());
+
+    for (const float delta : {1.0f, 2.0f, -1.0f, -1.5f}) {
+        ortho_scale = viewport.camera.zoomOrthographicTowardPoint(delta, ortho_scale, anchor);
+        const auto after = lfs::rendering::projectWorldPoint(
+            viewport.camera.R, viewport.camera.t, viewport.windowSize, anchor,
+            lfs::rendering::DEFAULT_FOCAL_LENGTH_MM, true, ortho_scale);
+        ASSERT_TRUE(after.has_value());
+        EXPECT_NEAR(after->x, before->x, 1e-4f);
+        EXPECT_NEAR(after->y, before->y, 1e-4f);
+    }
+}
+
+TEST(ViewportTest, ZoomTowardPointPivotPlaneFallbackAndClamps) {
+    Viewport viewport(800, 600);
+    viewport.camera.t = glm::vec3(0.0f, 0.0f, 5.0f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.0f, 0.0f);
+    viewport.camera.R = glm::mat3(1.0f);
+    viewport.camera.setZoomSpeed(11.0f);
+
+    // Pivot-plane intersection for off-center pixel (200, 150) at depth = pivotViewDepth() = 5.0
+    const float pivot_depth = viewport.camera.pivotViewDepth();
+    ASSERT_NEAR(pivot_depth, 5.0f, 1e-5f);
+    const glm::vec3 plane_anchor = viewport.unprojectPixel(200.0f, 150.0f, pivot_depth);
+    ASSERT_TRUE(Viewport::isValidWorldPosition(plane_anchor));
+    EXPECT_NEAR(plane_anchor.z, 0.0f, 1e-4f);
+
+    const auto before = lfs::rendering::projectWorldPoint(
+        viewport.camera.R, viewport.camera.t, viewport.windowSize, plane_anchor,
+        lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
+    ASSERT_TRUE(before.has_value());
+    viewport.camera.zoomTowardPoint(1.0f, plane_anchor, false);
+    const auto after = lfs::rendering::projectWorldPoint(
+        viewport.camera.R, viewport.camera.t, viewport.windowSize, plane_anchor,
+        lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_NEAR(after->x, before->x, 1e-4f);
+    EXPECT_NEAR(after->y, before->y, 1e-4f);
+
+    // Repeated zoom-in never crosses past the anchor (clamped at kMinDistance = 0.1f)
+    for (int i = 0; i < 200; ++i)
+        viewport.camera.zoomTowardPoint(1.0f, plane_anchor, false);
+    EXPECT_GE(glm::distance(viewport.camera.t, plane_anchor), 0.1f - 1e-4f);
+    EXPECT_GT(glm::dot(plane_anchor - viewport.camera.t, lfs::rendering::cameraForward(viewport.camera.R)), 0.0f);
+
+    // Far-plane clamp on extreme zoom-out clamps projected camera-space depth to DEFAULT_FAR_PLANE.
+    viewport.camera.setZoomSpeed(100.0f);
+    viewport.camera.zoomTowardPoint(-std::numeric_limits<float>::max(), plane_anchor, false);
+    const float depth = glm::dot(plane_anchor - viewport.camera.t, lfs::rendering::cameraForward(viewport.camera.R));
+    ASSERT_TRUE(std::isfinite(depth));
+    EXPECT_NEAR(depth, lfs::rendering::DEFAULT_FAR_PLANE, lfs::rendering::DEFAULT_FAR_PLANE * 1e-4f);
+}
+
+TEST(ViewportTest, ZoomTowardPointClampsOffAxisNearDepthAndActiveFarPlane) {
+    Viewport viewport(800, 600);
+    viewport.camera.t = glm::vec3(0.0f, 0.0f, 5.0f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.0f, 0.0f);
+    viewport.camera.R = glm::mat3(1.0f); // forward = (0, 0, -1)
+    viewport.camera.setZoomSpeed(25.0f);
+
+    // Anchor at 45 deg off-axis: radial distance = sqrt(2) * depth.
+    const glm::vec3 off_axis_anchor(5.0f, 0.0f, 0.0f);
+    constexpr float kNear = 0.2f;
+    constexpr float kFar = 40.0f;
+    for (int i = 0; i < 300; ++i)
+        viewport.camera.zoomTowardPoint(1.0f, off_axis_anchor, false, kNear, kFar);
+
+    const glm::vec3 forward = lfs::rendering::cameraForward(viewport.camera.R);
+    const float remaining_depth = glm::dot(off_axis_anchor - viewport.camera.t, forward);
+    EXPECT_GT(remaining_depth, kNear);
+
+    // Extreme zoom-out clamps strictly on projected camera-space depth against the active
+    // far plane (40.0f), NOT radial distance (at 45 deg off-axis, radial dist ~= sqrt(2) * depth).
+    viewport.camera.zoomTowardPoint(-1e6f, off_axis_anchor, false, kNear, kFar);
+    const float outward_depth = glm::dot(off_axis_anchor - viewport.camera.t, forward);
+    const float outward_dist = glm::distance(viewport.camera.t, off_axis_anchor);
+    EXPECT_NEAR(outward_depth, kFar, 1e-2f);
+    EXPECT_GT(outward_dist, kFar * 1.1f);
+
+    // Valid short far plane (e.g. far=0.5f, near=0.1f) must be respected without a +1.0f floor.
+    viewport.camera.t = glm::vec3(0.0f, 0.0f, 0.3f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.0f, 0.0f);
+    const glm::vec3 close_anchor(0.0f, 0.0f, 0.0f);
+    viewport.camera.zoomTowardPoint(-1e6f, close_anchor, false, 0.1f, 0.5f);
+    const float short_far_depth = glm::dot(close_anchor - viewport.camera.t, forward);
+    EXPECT_LE(short_far_depth, 0.5f + 1e-4f);
+    EXPECT_NEAR(short_far_depth, 0.5f, 1e-3f);
+
+    // Tight valid near/far pair (0.1 / 0.102) must NEVER raise the outward limit to 0.105.
+    viewport.camera.t = glm::vec3(0.0f, 0.0f, 0.1015f);
+    viewport.camera.pivot = glm::vec3(0.0f, 0.0f, 0.0f);
+    viewport.camera.zoomTowardPoint(-1e6f, close_anchor, false, 0.1f, 0.102f);
+    const float tight_out_depth = glm::dot(close_anchor - viewport.camera.t, forward);
+    EXPECT_LE(tight_out_depth, 0.102f + 1e-5f);
+    EXPECT_GE(tight_out_depth, 0.1015f - 1e-5f);
+
+    viewport.camera.zoomTowardPoint(1e6f, close_anchor, false, 0.1f, 0.102f);
+    const float tight_in_depth = glm::dot(close_anchor - viewport.camera.t, forward);
+    EXPECT_GT(tight_in_depth, 0.1f);
+    EXPECT_LE(tight_in_depth, 0.102f + 1e-5f);
+}

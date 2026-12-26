@@ -679,6 +679,10 @@
               <span class="slider-value">{{ zoom_speed | format_int }}</span>
             </div>
           </div>
+          <div class="preferences-row preferences-checkbox-row" data-tooltip="preferences.zoom_to_cursor_tooltip">
+            <span class="preferences-label">@tr:preferences.zoom_to_cursor</span>
+            <input type="checkbox" data-checked="zoom_to_cursor" />
+          </div>
           <div class="setting-row setting-row--aligned" data-tooltip="preferences.navigation_speed_tooltip">
             <span class="setting-row__label-col">@tr:preferences.navigation_speed</span>
             <div class="setting-row__control-col setting-row__control-col--slider">

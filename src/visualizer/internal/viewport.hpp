@@ -325,6 +325,104 @@ class Viewport {
                 1.0f, delta * (zoomSpeed / kDefaultZoomSpeed) * std::log(kOrthoZoomStep), scale);
         }
 
+        // Orthographic wheel zoom anchored on a world point under the cursor: scales the
+        // orthographic zoom and shifts eye + pivot laterally in the view plane so `anchor`
+        // stays projected onto the same screen pixel.
+        [[nodiscard]] float zoomOrthographicTowardPoint(const float delta,
+                                                        const float current_scale,
+                                                        const glm::vec3& anchor) {
+            const float next_scale = zoomOrthographic(delta, current_scale);
+            if (!lfs::rendering::isValidOrthoScale(current_scale) ||
+                !lfs::rendering::isValidOrthoScale(next_scale) ||
+                next_scale == current_scale || !finiteVector(anchor)) {
+                return next_scale;
+            }
+            const glm::vec3 to_anchor = anchor - t;
+            const glm::vec3 lateral_offset =
+                R[0] * glm::dot(to_anchor, R[0]) + R[1] * glm::dot(to_anchor, R[1]);
+            const glm::vec3 shift = lateral_offset * (1.0f - current_scale / next_scale);
+            if (finiteVector(t + shift) && finiteVector(pivot + shift)) {
+                t += shift;
+                pivot += shift;
+            }
+            return next_scale;
+        }
+
+        // Perspective wheel zoom anchored on a world point under the cursor: translates the
+        // eye along the ray normalize(anchor - t) so `anchor` stays pinned at the exact same
+        // screen pixel, respecting projected camera-space depth against the active clipping planes.
+        void zoomTowardPoint(const float delta,
+                             const glm::vec3& anchor,
+                             const bool carry_pivot = false,
+                             const float near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                             const float far_plane = lfs::rendering::DEFAULT_FAR_PLANE) {
+            if (!std::isfinite(delta) || !finiteVector(anchor)) {
+                zoom(delta, carry_pivot);
+                return;
+            }
+            const glm::vec3 forward = lfs::rendering::cameraForward(R);
+            const glm::vec3 to_anchor = anchor - t;
+            const float dist_to_anchor = glm::length(to_anchor);
+            const float anchor_depth = glm::dot(to_anchor, forward);
+            if (!std::isfinite(dist_to_anchor) || dist_to_anchor <= 1e-5f ||
+                !std::isfinite(anchor_depth) || anchor_depth <= 1e-4f) {
+                zoom(delta, carry_pivot);
+                return;
+            }
+
+            constexpr float kZoomFractionPerLevel = 0.01f;
+            const float effective_near = (std::isfinite(near_plane) && near_plane > 0.0f)
+                                             ? near_plane
+                                             : lfs::rendering::DEFAULT_NEAR_PLANE;
+            const float effective_far = std::max(
+                lfs::rendering::effectiveFarPlane(far_plane), effective_near);
+            // Keep min_depth strictly inside [effective_near, effective_far] so tight valid
+            // near/far pairs (e.g. 0.1 / 0.102) never push the outward clamp past effective_far.
+            const float safe_near = std::min(
+                std::max(effective_near * 1.05f, 1e-3f),
+                effective_near + 0.5f * (effective_far - effective_near));
+            const float min_depth = std::min(safe_near, effective_far);
+            const glm::vec3 dir = to_anchor / dist_to_anchor;
+            const float dir_forward = anchor_depth / dist_to_anchor;
+            const float adaptive_speed = zoomSpeed * kZoomFractionPerLevel * dist_to_anchor;
+            float distance = delta * adaptive_speed;
+
+            if (delta > 0.0f) {
+                // Clamp inward motion by projected camera-space depth so off-axis anchors
+                // never cross the active near clipping plane.
+                const float max_inward = std::max(0.0f, (anchor_depth - min_depth) / dir_forward);
+                distance = std::min(distance, max_inward);
+            } else if (delta < 0.0f && !carry_pivot) {
+                // Clamp outward motion strictly by projected camera-space depth against the
+                // active far clipping plane (not radial distance).
+                const float pivot_depth = std::max(0.0f, glm::dot(pivot - t, forward));
+                const float max_depth_now = std::max(anchor_depth, pivot_depth);
+                const float max_outward_depth =
+                    std::max(0.0f, (effective_far - max_depth_now) / dir_forward);
+                distance = std::max(distance, -max_outward_depth);
+            }
+
+            const glm::vec3 movement = distance * dir;
+            if (!finiteVector(t + movement))
+                return;
+
+            t += movement;
+            if (carry_pivot) {
+                if (finiteVector(pivot + movement))
+                    pivot += movement;
+                return;
+            }
+
+            // Shift pivot laterally with the eye so orbit distance tracks view depth without
+            // sliding the pivot off-axis; preserve forward depth and clamp behind-camera pivot.
+            const glm::vec3 lateral = movement - forward * glm::dot(movement, forward);
+            if (finiteVector(pivot + lateral))
+                pivot += lateral;
+            if (delta > 0.0f && glm::dot(pivot - t, forward) < min_depth) {
+                pivot = t + forward * min_depth;
+            }
+        }
+
         void zoom(float delta, bool carry_pivot = false) {
             const glm::vec3 forward = lfs::rendering::cameraForward(R);
             const float distToPivot = glm::length(pivot - t);

@@ -339,7 +339,8 @@ namespace lfs::vis {
                 (void)field<std::string>(values, key, {});
             for (const char* key : {"remember_camera_navigation", "remember_camera_view_snap",
                                     "camera_view_snap", "new_project_align_grid", "camera_browse_repeat",
-                                    "scene_graph_selection_markers", "marketplace_git_checkout"})
+                                    "scene_graph_selection_markers", "marketplace_git_checkout",
+                                    "zoom_to_cursor"})
                 (void)field<bool>(values, key, false);
             for (const char* key : {"zoom_speed", "navigation_speed", "camera_browse_repeat_rate", "viewport_toolbar_free_y"})
                 (void)field<float>(values, key, 0.0f);
@@ -1077,6 +1078,17 @@ namespace lfs::vis {
             return clampNavigationSpeed(it->get<float>(), kDefaultZoomSpeed);
         return kDefaultZoomSpeed;
     }
+    void UserPreferences::setZoomToCursor(const bool enabled) {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        impl_->values["zoom_to_cursor"] = enabled;
+        impl_->saveLocked();
+    }
+    bool UserPreferences::zoomToCursor() {
+        std::scoped_lock lock(impl_->mutex);
+        impl_->loadLocked();
+        return lfs::core::persisted_settings::field<bool>(impl_->values, "zoom_to_cursor", false);
+    }
     void UserPreferences::setNavigationSpeed(const float value, const bool persist) {
         std::scoped_lock lock(impl_->mutex);
         impl_->loadLocked();
@@ -1577,6 +1589,8 @@ namespace lfs::vis {
     std::string loadCameraNavigationPreference() { return UserPreferences::instance().cameraNavigation(); }
     void saveZoomSpeedPreference(const float speed, const bool persist) { UserPreferences::instance().setZoomSpeed(speed, persist); }
     float loadZoomSpeedPreference() { return UserPreferences::instance().zoomSpeed(); }
+    void saveZoomToCursorPreference(const bool enabled) { UserPreferences::instance().setZoomToCursor(enabled); }
+    bool loadZoomToCursorPreference() { return UserPreferences::instance().zoomToCursor(); }
     void saveNavigationSpeedPreference(const float speed, const bool persist) { UserPreferences::instance().setNavigationSpeed(speed, persist); }
     float loadNavigationSpeedPreference() { return UserPreferences::instance().navigationSpeed(); }
     void setRememberCameraNavigationPreference(const bool enabled) { UserPreferences::instance().setRememberCameraNavigation(enabled); }

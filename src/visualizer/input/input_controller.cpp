@@ -2304,16 +2304,107 @@ namespace lfs::vis {
         if (camera_navigation_mode_ == CameraNavigationMode::Walk && !orthographic_zoom)
             return;
 
+        const auto resolve_cursor_zoom_anchor = [&](const bool is_orthographic,
+                                                    const float current_ortho_scale) -> std::optional<glm::vec3> {
+            if (!rendering || !UserPreferences::instance().zoomToCursor() ||
+                carry_pivot || camera_navigation_mode_ == CameraNavigationMode::Walk) {
+                return std::nullopt;
+            }
+            const auto panel_info = rendering->resolveViewerPanel(
+                viewport_,
+                {viewport_bounds_.x, viewport_bounds_.y},
+                {viewport_bounds_.width, viewport_bounds_.height},
+                glm::vec2(static_cast<float>(mouse_x), static_cast<float>(mouse_y)));
+            if ((panel_info && panel_info->equirectangular) || rendering->getSettings().equirectangular) {
+                return std::nullopt;
+            }
+
+            const int sample_x = static_cast<int>(interaction->local_x);
+            const int sample_y = static_cast<int>(interaction->local_y);
+            const glm::ivec2 sample_source_size{
+                std::max(static_cast<int>(interaction->width), 1),
+                std::max(static_cast<int>(interaction->height), 1)};
+
+            const auto unproject_at_depth = [&](const float view_depth) -> std::optional<glm::vec3> {
+                if (panel_info && panel_info->valid() && panel_info->sampling_frame) {
+                    const auto& sampling_frame = *panel_info->sampling_frame;
+                    const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+                    const auto raster_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                        {sample_x, sample_y},
+                        sample_source_size,
+                        {.storage_size = full_raster_size,
+                         .full_raster_size = full_raster_size,
+                         .storage_origin = {0, 0}});
+                    if (raster_pixel) {
+                        const glm::vec3 world = sampling_frame.unprojectRasterPixel(
+                            glm::vec2(*raster_pixel), view_depth);
+                        if (Viewport::isValidWorldPosition(world))
+                            return world;
+                    }
+                }
+                const glm::vec3 world = lfs::rendering::unprojectScreenPoint(
+                    target_viewport.camera.R,
+                    target_viewport.camera.t,
+                    sample_source_size,
+                    interaction->local_x,
+                    interaction->local_y,
+                    view_depth,
+                    projection.focal_length_mm,
+                    is_orthographic,
+                    current_ortho_scale);
+                if (Viewport::isValidWorldPosition(world))
+                    return world;
+                return std::nullopt;
+            };
+
+            const bool can_sample_depth =
+                !panel_info || panel_info->depth_slot != RenderingManager::ViewerArtifactSlot::None;
+            if (can_sample_depth) {
+                const auto depth = rendering->sampleDepthAt(
+                    {sample_x, sample_y}, sample_source_size, interaction->panel, /*nonblocking=*/true);
+                if (depth.hit() &&
+                    (is_orthographic ||
+                     (depth.view_depth > 0.0f && depth.view_depth <= lfs::rendering::DEFAULT_FAR_PLANE))) {
+                    if (const auto anchor = unproject_at_depth(depth.view_depth))
+                        return anchor;
+                }
+            }
+
+            // Fallback: intersect cursor ray with the pivot plane perpendicular to camera forward.
+            float pivot_depth = target_viewport.camera.pivotViewDepth();
+            if (!is_orthographic && (!std::isfinite(pivot_depth) || pivot_depth <= 1e-4f)) {
+                const float dist = glm::length(target_viewport.camera.pivot - target_viewport.camera.t);
+                pivot_depth = (std::isfinite(dist) && dist > 1e-4f) ? dist : 5.0f;
+            } else if (!std::isfinite(pivot_depth)) {
+                pivot_depth = 5.0f;
+            }
+            return unproject_at_depth(pivot_depth);
+        };
+
         pauseGamepadNavigation();
         if (scroll_action == input::Action::CAMERA_ROLL) {
             target_viewport.camera.rotate_roll(delta);
         } else if (orthographic_zoom) {
-            // A parallel projection zooms by scale; the camera does not move.
+            // A parallel projection zooms by scale; when zoom-to-cursor is enabled,
+            // shift eye + pivot laterally to keep the cursor anchor pinned.
             const float current = target_viewport.effectiveOrthoScale(projection.ortho_scale);
-            applyPanelOrthoScale(*rendering, target_viewport, viewport_,
-                                 target_viewport.camera.zoomOrthographic(delta, current));
+            const float next_scale = [&]() {
+                if (const auto anchor = resolve_cursor_zoom_anchor(true, current)) {
+                    return target_viewport.camera.zoomOrthographicTowardPoint(delta, current, *anchor);
+                }
+                return target_viewport.camera.zoomOrthographic(delta, current);
+            }();
+            applyPanelOrthoScale(*rendering, target_viewport, viewport_, next_scale);
         } else if (scroll_action == input::Action::CAMERA_ZOOM) {
-            target_viewport.camera.zoom(delta, carry_pivot);
+            if (const auto anchor = resolve_cursor_zoom_anchor(false, projection.ortho_scale)) {
+                const auto render_settings = rendering->getSettings();
+                const float active_far = lfs::rendering::effectiveFarPlane(
+                    render_settings.depth_clip_enabled, render_settings.depth_clip_far);
+                target_viewport.camera.zoomTowardPoint(
+                    delta, *anchor, carry_pivot, lfs::rendering::DEFAULT_NEAR_PLANE, active_far);
+            } else {
+                target_viewport.camera.zoom(delta, carry_pivot);
+            }
         } else {
             return;
         }

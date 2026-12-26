@@ -1319,6 +1319,8 @@
     "navigation_mode": "Tryb nawigacji",
     "zoom_speed": "Prędkość powiększania",
     "zoom_speed_tooltip": "Domyślna prędkość przybliżania kamery kółkiem myszy.",
+    "zoom_to_cursor": "Powiększaj w stronę kursora",
+    "zoom_to_cursor_tooltip": "Powiększa w kierunku punktu pod kursorem myszy zamiast środka obrotu.",
     "camera_browse_repeat": "Przytrzymaj strzałki, aby przewijać obrazy kamer",
     "camera_browse_repeat_rate": "Obrazy na sekundę",
     "camera_browse_repeat_tooltip": "Przytrzymaj Lewo lub Prawo, aby przewijać obrazy kamer, z porównaniem GT lub bez niego. Zwolnij, aby zatrzymać.",

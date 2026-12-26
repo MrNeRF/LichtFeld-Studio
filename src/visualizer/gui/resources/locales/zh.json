@@ -1319,6 +1319,8 @@
     "navigation_mode": "导航模式",
     "zoom_speed": "缩放速度",
     "zoom_speed_tooltip": "使用鼠标滚轮缩放相机的默认速度。",
+    "zoom_to_cursor": "向光标缩放",
+    "zoom_to_cursor_tooltip": "向鼠标光标所指的位置缩放，而不是围绕旋转中心缩放。",
     "camera_browse_repeat": "按住方向键浏览相机图像",
     "camera_browse_repeat_rate": "每秒图像数",
     "camera_browse_repeat_tooltip": "按住左/右方向键浏览相机图像，无需开启GT对比。松开即停止。",
