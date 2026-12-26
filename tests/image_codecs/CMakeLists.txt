@@ -28,10 +28,12 @@ endif()
 
 add_executable(lichtfeld_image_codec_tests
     ../test_exr_codecs.cpp
+    ../test_color_profile.cpp
     ../test_image_codec_dependencies.cpp
     ../test_tiff_orientation.cpp
     ../test_stb_paths.cpp
     ${LFS_CODEC_ROOT}/src/io/stb_image_impl.cpp
+    ${LFS_CODEC_ROOT}/src/core/color_profile.cpp
     ${LFS_CODEC_ROOT}/src/core/image_codecs.cpp
     ${LFS_CODEC_ROOT}/src/core/image_exr.cpp)
 target_compile_features(lichtfeld_image_codec_tests PRIVATE cxx_std_20)
@@ -56,6 +58,7 @@ set_tests_properties(lichtfeld_image_codec_tests PROPERTIES LABELS "fast;image;c
 # Exercise the actual import/export boundary; direct-source codec tests cannot
 # detect missing exports from the hidden-visibility core shared library.
 add_library(lichtfeld_codec_exports SHARED
+    ${LFS_CODEC_ROOT}/src/core/color_profile.cpp
     ${LFS_CODEC_ROOT}/src/core/image_codecs.cpp
     ${LFS_CODEC_ROOT}/src/core/image_exr.cpp)
 target_compile_features(lichtfeld_codec_exports PUBLIC cxx_std_20)

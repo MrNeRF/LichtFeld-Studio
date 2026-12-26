@@ -315,8 +315,10 @@ namespace lfs::io {
         }
 
         ScopedAtomicOutputFile temp_sog(options.output_path);
+        // Bundled PlayCanvas HTML viewer supports SOG v1/v2 only; pin to v2 explicitly.
         const SogSaveOptions sog_options{
             .output_path = temp_sog.temp_path(),
+            .version = 2,
             .kmeans_iterations = options.kmeans_iterations,
             .use_gpu = true,
             .progress_callback = [&](float p, const std::string& stage) {

@@ -4515,10 +4515,15 @@ namespace lfs::app {
                         {"uuid", json{{"type", "string"}, {"description", "Optional durable node UUID; wins over node"}}},
                         {"uuids", json{{"type", "array"}, {"items", json{{"type", "string"}}}, {"description", "Optional durable node UUIDs; win over nodes"}}},
                         {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
+                        {"version", json{{"type", "integer"}, {"default", 3}, {"enum", json::array({2, 3})}, {"description", "SOG format version: 3 (default) or 2 (legacy)"}}},
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
-                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::SOG, "sog");
+                vis::gui::SceneExportOptions options;
+                options.sog_version = args.value("version", options.sog_version);
+                if (options.sog_version != 2 && options.sog_version != 3)
+                    return json{{"error", "SOG version must be 2 or 3"}};
+                return perform_managed_scene_export(viewer_impl, args, core::ExportFormat::SOG, "sog", options);
             });
 
         registry.register_tool(
@@ -4540,11 +4545,15 @@ namespace lfs::app {
                         {"chunk_extent", json{{"type", "number"}, {"default", 16.0}, {"minimum", 0.01}}},
                         {"chunk_min_k", json{{"type", "integer"}, {"default", 8}, {"minimum", 0}}},
                         {"kmeans_iterations", json{{"type", "integer"}, {"default", 10}, {"minimum", 1}}},
+                        {"version", json{{"type", "integer"}, {"default", 3}, {"enum", json::array({2, 3})}, {"description", "SOG unit format version: 3 (default) or 2 (legacy)"}}},
                         {"sh_degree", json{{"type", "integer"}, {"description", "Optional SH degree to keep in the export"}}},
                         {"include_provenance", json{{"type", "boolean"}, {"description", "When true (default), write a full provenance stamp; when false, write a minimal build stamp (app version + build commit)"}}}},
                     .required = {"path"}}},
             [viewer_impl](const json& args) -> json {
                 vis::gui::SceneExportOptions options;
+                options.sog_version = args.value("version", options.sog_version);
+                if (options.sog_version != 2 && options.sog_version != 3)
+                    return json{{"error", "SSOG unit version must be 2 or 3"}};
                 options.lod_levels = args.value("lod_levels", options.lod_levels);
                 options.lod_ratio = args.value("lod_ratio", options.lod_ratio);
                 options.chunk_count_k = args.value("chunk_count_k", options.chunk_count_k);

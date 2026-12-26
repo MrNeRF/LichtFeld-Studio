@@ -118,6 +118,7 @@ class ExportPanel(Panel):
         self._temporal_needs_fps = False
         self._temporal_settings = dict.fromkeys(("output_fps", "motion_tolerance", "opacity_tolerance"), "")
         self._spz_version = 4  # SPZ container: 4 (zstd) or 3 (legacy gzip)
+        self._sog_version = 3  # SOG format: 3 (current) or 2 (legacy)
         self._selection_seeded = False
         self._handle = None
         self._last_node_key = None
@@ -147,7 +148,7 @@ class ExportPanel(Panel):
     def _reset_default(self, prop):
         if self._exporting:
             return None
-        return {"sh_degree": self._max_export_sh_degree, "spz_version": 4, **SSOG_DEFAULTS}.get(prop)
+        return {"sh_degree": self._max_export_sh_degree, "spz_version": 4, "sog_version": 3, **SSOG_DEFAULTS}.get(prop)
 
     def _apply_reset(self, prop, value):
         if self._reset_default(prop) is None:
@@ -159,6 +160,9 @@ class ExportPanel(Panel):
         elif prop == "spz_version":
             self._set_spz_version(value)
             current = self._spz_version
+        elif prop == "sog_version":
+            self._set_sog_version(value)
+            current = self._sog_version
         elif prop in SSOG_DEFAULTS:
             self._set_ssog_setting(prop, value)
             current = self._ssog_settings[prop]
@@ -197,6 +201,7 @@ class ExportPanel(Panel):
             model.bind(field, lambda f=field: self._temporal_settings[f],
                        lambda value, f=field: self._set_temporal_setting(f, value))
         model.bind_func("show_spz_version", lambda: self._format == ExportFormat.SPZ)
+        model.bind_func("show_sog_version", lambda: self._format in (ExportFormat.SOG, ExportFormat.SSOG))
         model.bind_func("export_error_text", self._display_export_error)
         model.bind_func("can_export", lambda: not self._bound_export_error())
         model.bind_func("progress_value", lambda: self._progress_value)
@@ -210,6 +215,11 @@ class ExportPanel(Panel):
             "spz_version",
             lambda: str(self._spz_version),
             self._set_spz_version,
+        )
+        model.bind(
+            "sog_version",
+            lambda: str(self._sog_version),
+            self._set_sog_version,
         )
 
         model.bind_func("show_form", lambda: not self._exporting)
@@ -361,6 +371,16 @@ class ExportPanel(Panel):
             return
         self._spz_version = version
         self._dirty_model("spz_version", "show_include_provenance")
+
+    def _set_sog_version(self, value):
+        try:
+            version = int(float(value))
+        except (ValueError, TypeError):
+            return
+        if version not in (2, 3) or version == self._sog_version:
+            return
+        self._sog_version = version
+        self._dirty_model("sog_version")
 
     def _get_scrub_value(self, prop):
         del prop
@@ -920,11 +940,13 @@ class ExportPanel(Panel):
             "show_model_selection",
             "show_sh_degree",
             "show_spz_version",
+            "show_sog_version",
             "show_include_provenance",
             "export_error_text",
             "rad_flip_y",
             "rad_export_mode",
             "spz_version",
+            "sog_version",
             "can_export",
             "export_label",
         )
@@ -1155,6 +1177,7 @@ class ExportPanel(Panel):
                     rad_flip_y=self._rad_flip_y,
                     rad_streamable=self._rad_streamable,
                     spz_version=self._spz_version,
+                    sog_version=self._sog_version,
                     include_provenance=self._include_provenance,
                     **self._ssog_settings,
                     **(self._temporal_options() or {}),

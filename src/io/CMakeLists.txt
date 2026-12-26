@@ -8,6 +8,8 @@ add_library(lfs_io_cuda STATIC
         cuda/morton_encoding.cu
         cuda/emeans.hpp
         cuda/emeans.cu
+        cuda/sog_pack.hpp
+        cuda/sog_pack.cu
         cuda/splat_decimate.cu
         cuda/image_format_kernels.cuh
         cuda/image_format_kernels.cu

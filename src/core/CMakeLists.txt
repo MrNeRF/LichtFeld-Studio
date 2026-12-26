@@ -94,6 +94,7 @@ set(CORE_SOURCES
         collision_walk.cpp
         collision_voxelization.cpp
         checkpoint_format.cpp
+        color_profile.cpp
         crop_polygon.cpp
         image_loader.cpp
         cuda_version.cpp

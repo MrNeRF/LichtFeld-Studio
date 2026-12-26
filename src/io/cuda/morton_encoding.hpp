@@ -29,6 +29,9 @@ namespace lfs::io {
      * @param sorted_keys Optional output for the correspondingly sorted 63-bit keys.
      * @return Tensor of sorted indices (Int32, CUDA)
      */
-    Tensor morton_sort_indices_for_positions(const Tensor& positions, Tensor* sorted_keys = nullptr);
+    Tensor morton_sort_indices_for_positions(
+        const Tensor& positions,
+        Tensor* sorted_keys = nullptr,
+        cudaStream_t stream = nullptr);
 
 } // namespace lfs::io

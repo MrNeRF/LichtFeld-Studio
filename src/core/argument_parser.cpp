@@ -521,11 +521,12 @@ namespace {
     }
 
     struct SogFlags {
-        ::args::ValueFlag<int> iterations, levels, chunk_count, chunk_min;
+        ::args::ValueFlag<int> version, iterations, levels, chunk_count, chunk_min;
         ::args::ValueFlag<float> ratio, chunk_extent;
 
         explicit SogFlags(::args::Group& group)
-            : iterations(group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"}),
+            : version(group, "version", "SOG format version: 2 (legacy) or 3 (default)", {"sog-version"}),
+              iterations(group, "iterations", "SOG k-means iterations (default: 10)", {"sog-iterations"}),
               levels(group, "value", "LOD levels including finest [1-8] (default: 4)", {"lod-levels"}),
               chunk_count(group, "value", "Target unit size in K gaussians (default: 512)", {"lod-chunk-count"}),
               chunk_min(group, "value", "Minimum extent split size in K gaussians (default: 8)", {"lod-chunk-min"}),
@@ -533,6 +534,8 @@ namespace {
               chunk_extent(group, "value", "Leaf extent in world units (default: 16)", {"lod-chunk-extent"}) {}
 
         bool read(auto& params) {
+            if (version)
+                params.sog_version = ::args::get(version);
             if (iterations)
                 params.sog_iterations = ::args::get(iterations);
             if (levels)
@@ -546,6 +549,7 @@ namespace {
             if (chunk_min)
                 params.lod_chunk_min = ::args::get(chunk_min);
             return lfs::io::SsogSaveOptions{
+                .version = params.sog_version,
                 .lod_levels = params.lod_levels,
                 .lod_ratio = params.lod_ratio,
                 .chunk_count_k = params.lod_chunk_count,

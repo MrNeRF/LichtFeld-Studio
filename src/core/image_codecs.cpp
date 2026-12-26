@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "image_codecs.hpp"
+#include "color_profile.hpp"
 #include "core/native_fs.hpp"
 #include "image_exr.hpp"
 
@@ -45,6 +46,194 @@ namespace lfs::core::image_codecs {
     namespace {
 
         constexpr std::array<std::uint8_t, 8> kPngSignature{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+        constexpr std::uint64_t kMaxImageDimension = 65536u;
+        constexpr std::uint64_t kMaxImageBufferBytes = std::uint64_t{1} << 30; // 1 GiB
+
+        bool validate_image_dimensions(const std::uint64_t width, const std::uint64_t height,
+                                       const std::uint64_t channels, const std::uint64_t sample_bytes,
+                                       std::string& error) {
+            if (width == 0 || height == 0 || channels == 0 || channels > 4 || sample_bytes == 0) {
+                error = "Invalid image dimensions or channel count";
+                return false;
+            }
+            if (width > kMaxImageDimension || height > kMaxImageDimension) {
+                error = "Image dimensions exceed maximum supported limit (65536)";
+                return false;
+            }
+            const std::uint64_t bytes = width * height * channels * sample_bytes;
+            if (bytes > kMaxImageBufferBytes) {
+                error = "Decoded image buffer exceeds maximum supported limit (1 GiB)";
+                return false;
+            }
+            return true;
+        }
+
+        std::optional<color_profile::ColorTransform> extract_png_color_transform(png_structp png, png_infop info) {
+            int srgb_intent = 0;
+            if (png_get_sRGB(png, info, &srgb_intent) != 0)
+                return std::nullopt;
+            png_charp name = nullptr;
+            int compression_type = 0;
+            png_bytep profile = nullptr;
+            png_uint_32 proflen = 0;
+            if (png_get_iCCP(png, info, &name, &compression_type, &profile, &proflen) == PNG_INFO_iCCP &&
+                profile && proflen > 0) {
+                return color_profile::ColorTransform::fromIccProfile(
+                    std::span<const std::uint8_t>(profile, static_cast<std::size_t>(proflen)));
+            }
+            double wx = 0, wy = 0, rx = 0, ry = 0, gx = 0, gy = 0, bx = 0, by = 0;
+            if (png_get_cHRM(png, info, &wx, &wy, &rx, &ry, &gx, &gy, &bx, &by) == PNG_INFO_cHRM) {
+                double file_gamma = 0.0;
+                double encoding_gamma = 2.2;
+                if (png_get_gAMA(png, info, &file_gamma) == PNG_INFO_gAMA && file_gamma > 0.05 && file_gamma < 10.0) {
+                    encoding_gamma = 1.0 / file_gamma;
+                }
+                return color_profile::ColorTransform::fromChromaticities(
+                    rx, ry, gx, gy, bx, by, wx, wy, encoding_gamma, false);
+            }
+            return std::nullopt;
+        }
+
+        struct JpegIccCollector {
+            static constexpr std::size_t kSigLen = 12; // "ICC_PROFILE\0"
+            static constexpr std::size_t kMaxIccBytes = 4u * 1024u * 1024u;
+            static constexpr int kMaxApp2Markers = 256;
+
+            std::array<std::vector<std::uint8_t>, 256> chunks{};
+            std::array<bool, 256> seen{};
+            int expected_total = 0;
+            int marker_count = 0;
+            std::size_t total_bytes = 0;
+            bool failed = false;
+
+            [[nodiscard]] std::optional<color_profile::ColorTransform> buildTransform() const {
+                if (failed || expected_total <= 0 || total_bytes == 0)
+                    return std::nullopt;
+                std::vector<std::uint8_t> icc;
+                icc.reserve(total_bytes);
+                for (int i = 1; i <= expected_total; ++i) {
+                    if (!seen[static_cast<std::size_t>(i)])
+                        return std::nullopt;
+                    const auto& c = chunks[static_cast<std::size_t>(i)];
+                    icc.insert(icc.end(), c.begin(), c.end());
+                }
+                return color_profile::ColorTransform::fromIccProfile(icc);
+            }
+        };
+
+        boolean jpeg_read_byte(j_decompress_ptr cinfo, std::uint8_t& out) {
+            auto* src = cinfo->src;
+            if (src->bytes_in_buffer == 0) {
+                if (!(*src->fill_input_buffer)(cinfo))
+                    return FALSE;
+            }
+            out = static_cast<std::uint8_t>(*src->next_input_byte++);
+            --src->bytes_in_buffer;
+            return TRUE;
+        }
+
+        boolean jpeg_skip_bytes(j_decompress_ptr cinfo, std::size_t count) {
+            if (count == 0)
+                return TRUE;
+            auto* src = cinfo->src;
+            while (count > 0) {
+                if (src->bytes_in_buffer == 0) {
+                    if (!(*src->fill_input_buffer)(cinfo))
+                        return FALSE;
+                }
+                const std::size_t step = std::min(count, static_cast<std::size_t>(src->bytes_in_buffer));
+                src->next_input_byte += step;
+                src->bytes_in_buffer -= step;
+                count -= step;
+            }
+            return TRUE;
+        }
+
+        boolean bounded_jpeg_app2_marker_handler(j_decompress_ptr cinfo) {
+            std::uint8_t hi = 0, lo = 0;
+            if (!jpeg_read_byte(cinfo, hi) || !jpeg_read_byte(cinfo, lo))
+                return FALSE;
+            const std::size_t length = (static_cast<std::size_t>(hi) << 8) | static_cast<std::size_t>(lo);
+            if (length < 2)
+                return FALSE;
+            std::size_t remaining = length - 2;
+
+            auto* collector = static_cast<JpegIccCollector*>(cinfo->client_data);
+            if (!collector)
+                return jpeg_skip_bytes(cinfo, remaining);
+
+            if (++collector->marker_count > JpegIccCollector::kMaxApp2Markers) {
+                collector->failed = true;
+                return jpeg_skip_bytes(cinfo, remaining);
+            }
+            if (collector->failed || remaining <= JpegIccCollector::kSigLen + 2)
+                return jpeg_skip_bytes(cinfo, remaining);
+
+            std::array<std::uint8_t, JpegIccCollector::kSigLen + 2> header{};
+            for (std::size_t i = 0; i < header.size(); ++i) {
+                if (!jpeg_read_byte(cinfo, header[i]))
+                    return FALSE;
+            }
+            remaining -= header.size();
+
+            if (std::memcmp(header.data(), "ICC_PROFILE\0", JpegIccCollector::kSigLen) != 0)
+                return jpeg_skip_bytes(cinfo, remaining);
+
+            const int seq_no = static_cast<int>(header[JpegIccCollector::kSigLen]);
+            const int num_markers = static_cast<int>(header[JpegIccCollector::kSigLen + 1]);
+            if (seq_no < 1 || num_markers < 1 || seq_no > num_markers || num_markers > 255) {
+                collector->failed = true;
+                return jpeg_skip_bytes(cinfo, remaining);
+            }
+            if (collector->expected_total == 0) {
+                collector->expected_total = num_markers;
+            } else if (collector->expected_total != num_markers) {
+                collector->failed = true;
+                return jpeg_skip_bytes(cinfo, remaining);
+            }
+            // Reject duplicate sequence numbers rather than silently ignoring them.
+            if (collector->seen[static_cast<std::size_t>(seq_no)]) {
+                collector->failed = true;
+                return jpeg_skip_bytes(cinfo, remaining);
+            }
+            if (remaining > JpegIccCollector::kMaxIccBytes - collector->total_bytes) {
+                collector->failed = true;
+                return jpeg_skip_bytes(cinfo, remaining);
+            }
+            auto& dst = collector->chunks[static_cast<std::size_t>(seq_no)];
+            dst.resize(remaining);
+            for (std::size_t i = 0; i < remaining; ++i) {
+                if (!jpeg_read_byte(cinfo, dst[i]))
+                    return FALSE;
+            }
+            collector->seen[static_cast<std::size_t>(seq_no)] = true;
+            collector->total_bytes += remaining;
+            return TRUE;
+        }
+
+        std::optional<color_profile::ColorTransform> extract_tiff_color_transform(TIFF* tiff) {
+            std::uint32_t icc_len = 0;
+            void* icc_data = nullptr;
+            if (TIFFGetField(tiff, TIFFTAG_ICCPROFILE, &icc_len, &icc_data) == 1 && icc_data && icc_len > 0) {
+                return color_profile::ColorTransform::fromIccProfile(
+                    std::span<const std::uint8_t>(static_cast<const std::uint8_t*>(icc_data),
+                                                  static_cast<std::size_t>(icc_len)));
+            }
+            return std::nullopt;
+        }
+
+        void apply_color_transform(const std::optional<color_profile::ColorTransform>& xform,
+                                   void* data, const std::size_t pixel_count, const int channels,
+                                   const SampleType sample_type) {
+            if (!xform || !data || pixel_count == 0 || (channels != 3 && channels != 4))
+                return;
+            if (sample_type == SampleType::UInt8)
+                xform->convertU8(static_cast<std::uint8_t*>(data), pixel_count, channels);
+            else if (sample_type == SampleType::UInt16)
+                xform->convertU16(static_cast<std::uint16_t*>(data), pixel_count, channels);
+            else if (sample_type == SampleType::Float32)
+                xform->convertFloat(static_cast<float*>(data), pixel_count, channels);
+        }
 
         std::string lower_extension(const std::filesystem::path& path) {
             auto extension = lfs::core::path_to_utf8(path.extension());
@@ -269,6 +458,11 @@ namespace lfs::core::image_codecs {
                 return false;
             }
             const auto bytes_per_sample = static_cast<std::size_t>(output_bit_depth / 8);
+            if (!validate_image_dimensions(width, height, static_cast<std::uint64_t>(target.channels), bytes_per_sample, error))
+                return false;
+            const auto color_xform = (color_type != PNG_COLOR_TYPE_GRAY && color_type != PNG_COLOR_TYPE_GRAY_ALPHA)
+                                         ? extract_png_color_transform(png, info)
+                                         : std::nullopt;
             const auto decoded_row_bytes = static_cast<std::size_t>(width) * (compact_gray ? 1 : target.channels) * bytes_per_sample;
             const auto output_row_bytes = static_cast<std::size_t>(width) * target.channels * bytes_per_sample;
             if (!allocate_target(target, output_row_bytes * height, error))
@@ -292,6 +486,9 @@ namespace lfs::core::image_codecs {
                     output[pixel * 3 + 2] = value;
                 }
             }
+            apply_color_transform(color_xform, target.data,
+                                  static_cast<std::size_t>(width) * height,
+                                  target.channels, target.sample_type);
             return true;
         }
 
@@ -394,6 +591,11 @@ namespace lfs::core::image_codecs {
                     png_set_swap(png);
             }
             const std::size_t bytes_per_sample = static_cast<std::size_t>(bit_depth / 8);
+            if (!validate_image_dimensions(width, height, static_cast<std::uint64_t>(channels), bytes_per_sample, error)) {
+                png_destroy_read_struct(&png, &info, nullptr);
+                return false;
+            }
+            const auto color_xform = (channels >= 3) ? extract_png_color_transform(png, info) : std::nullopt;
             const std::size_t row_bytes = static_cast<std::size_t>(width) * channels * bytes_per_sample;
             result.width = static_cast<int>(width);
             result.height = static_cast<int>(height);
@@ -405,9 +607,14 @@ namespace lfs::core::image_codecs {
                 rows[y] = result.data.data() + static_cast<std::size_t>(y) * row_bytes;
             const bool success = read_png_pixels(png, info, rows.data());
             png_destroy_read_struct(&png, &info, nullptr);
-            if (!success)
+            if (!success) {
                 error = "PNG decode failed";
-            return success;
+                return false;
+            }
+            apply_color_transform(color_xform, result.data.data(),
+                                  static_cast<std::size_t>(width) * height,
+                                  channels, result.sample_type);
+            return true;
         }
 
         struct JpegError {
@@ -423,6 +630,10 @@ namespace lfs::core::image_codecs {
         }
 
         bool decode_jpeg_bytes(const std::uint8_t* bytes, std::size_t size, Image& result, std::string& error) {
+            // Non-trivial C++ objects MUST live outside the setjmp-protected scope so libjpeg longjmp
+            // never bypasses destructors (UB / leaked allocations on malformed JPEG errors).
+            JpegIccCollector icc_collector;
+            std::optional<color_profile::ColorTransform> color_xform;
             jpeg_decompress_struct cinfo{};
             JpegError jerror;
             cinfo.err = jpeg_std_error(&jerror.base);
@@ -433,9 +644,17 @@ namespace lfs::core::image_codecs {
                 return false;
             }
             jpeg_create_decompress(&cinfo);
+            cinfo.client_data = &icc_collector;
+            jpeg_set_marker_processor(&cinfo, JPEG_APP0 + 2, bounded_jpeg_app2_marker_handler);
             jpeg_mem_src(&cinfo, const_cast<unsigned char*>(bytes), size);
             jpeg_read_header(&cinfo, TRUE);
+            color_xform = icc_collector.buildTransform();
             jpeg_start_decompress(&cinfo);
+            if (!validate_image_dimensions(cinfo.output_width, cinfo.output_height,
+                                           static_cast<std::uint64_t>(cinfo.output_components), 1, error)) {
+                jpeg_destroy_decompress(&cinfo);
+                return false;
+            }
             result.width = static_cast<int>(cinfo.output_width);
             result.height = static_cast<int>(cinfo.output_height);
             result.channels = cinfo.output_components;
@@ -448,12 +667,22 @@ namespace lfs::core::image_codecs {
             }
             jpeg_finish_decompress(&cinfo);
             jpeg_destroy_decompress(&cinfo);
+            apply_color_transform(color_xform, result.data.data(),
+                                  static_cast<std::size_t>(result.width) * result.height,
+                                  result.channels, SampleType::UInt8);
             return true;
         }
 
+        // Caller must declare `icc_collector` and `color_xform` BEFORE setjmp so libjpeg longjmp
+        // never bypasses any non-trivial C++ destructors inside this function.
         bool decode_jpeg_source(jpeg_decompress_struct& cinfo, DecodeTarget& target,
+                                JpegIccCollector& icc_collector,
+                                std::optional<color_profile::ColorTransform>& color_xform,
                                 Probe& result, std::string& error) {
+            cinfo.client_data = &icc_collector;
+            jpeg_set_marker_processor(&cinfo, JPEG_APP0 + 2, bounded_jpeg_app2_marker_handler);
             jpeg_read_header(&cinfo, TRUE);
+            color_xform = (target.channels == 3) ? icc_collector.buildTransform() : std::nullopt;
             if (target.sample_type != SampleType::UInt8 || (target.channels != 1 && target.channels != 3)) {
                 error = "Unsupported JPEG target layout";
                 return false;
@@ -467,6 +696,10 @@ namespace lfs::core::image_codecs {
             jpeg_start_decompress(&cinfo);
             if (cinfo.output_components != target.channels) {
                 error = "JPEG target channel mismatch";
+                return false;
+            }
+            if (!validate_image_dimensions(cinfo.output_width, cinfo.output_height,
+                                           static_cast<std::uint64_t>(target.channels), 1, error)) {
                 return false;
             }
             if (target.footprint_x && target.footprint_y && cinfo.scale_denom > 1) {
@@ -517,6 +750,9 @@ namespace lfs::core::image_codecs {
                 jpeg_read_scanlines(&cinfo, rows, 1);
             }
             jpeg_finish_decompress(&cinfo);
+            apply_color_transform(color_xform, target.data,
+                                  static_cast<std::size_t>(width) * height,
+                                  target.channels, SampleType::UInt8);
             return true;
         }
 
@@ -527,6 +763,8 @@ namespace lfs::core::image_codecs {
                 error = "Could not open file " + path_to_utf8(path);
                 return false;
             }
+            JpegIccCollector icc_collector;
+            std::optional<color_profile::ColorTransform> color_xform;
             jpeg_decompress_struct cinfo{};
             JpegError jerror;
             cinfo.err = jpeg_std_error(&jerror.base);
@@ -539,7 +777,7 @@ namespace lfs::core::image_codecs {
             }
             jpeg_create_decompress(&cinfo);
             jpeg_stdio_src(&cinfo, file);
-            const bool success = decode_jpeg_source(cinfo, target, result, error);
+            const bool success = decode_jpeg_source(cinfo, target, icc_collector, color_xform, result, error);
             jpeg_destroy_decompress(&cinfo);
             std::fclose(file);
             return success;
@@ -547,6 +785,8 @@ namespace lfs::core::image_codecs {
 
         bool decode_jpeg_memory_to_buffer(const std::uint8_t* data, const std::size_t size,
                                           DecodeTarget& target, Probe& result, std::string& error) {
+            JpegIccCollector icc_collector;
+            std::optional<color_profile::ColorTransform> color_xform;
             jpeg_decompress_struct cinfo{};
             JpegError jerror;
             cinfo.err = jpeg_std_error(&jerror.base);
@@ -558,7 +798,7 @@ namespace lfs::core::image_codecs {
             }
             jpeg_create_decompress(&cinfo);
             jpeg_mem_src(&cinfo, const_cast<unsigned char*>(data), size);
-            const bool success = decode_jpeg_source(cinfo, target, result, error);
+            const bool success = decode_jpeg_source(cinfo, target, icc_collector, color_xform, result, error);
             jpeg_destroy_decompress(&cinfo);
             return success;
         }
@@ -745,6 +985,9 @@ namespace lfs::core::image_codecs {
         // Pass the file orientation so that conversion does not flip the stored layout.
         bool read_tiff_rgba_stored(TIFF* tiff, Image& result, const std::uint32_t width, const std::uint32_t height,
                                    std::string& error) {
+            if (!validate_image_dimensions(width, height, 4, 1, error))
+                return false;
+            const auto color_xform = extract_tiff_color_transform(tiff);
             std::uint16_t orientation = ORIENTATION_TOPLEFT;
             TIFFGetFieldDefaulted(tiff, TIFFTAG_ORIENTATION, &orientation);
             std::vector<std::uint32_t> rgba(static_cast<std::size_t>(width) * height);
@@ -763,6 +1006,8 @@ namespace lfs::core::image_codecs {
                 result.data[i * 4 + 2] = static_cast<std::uint8_t>((rgba[i] >> 16) & 0xff);
                 result.data[i * 4 + 3] = static_cast<std::uint8_t>((rgba[i] >> 24) & 0xff);
             }
+            apply_color_transform(color_xform, result.data.data(),
+                                  static_cast<std::size_t>(width) * height, 4, SampleType::UInt8);
             return true;
         }
 
@@ -802,6 +1047,11 @@ namespace lfs::core::image_codecs {
                 return false;
             }
             const std::size_t sample_size = bits / 8;
+            if (!validate_image_dimensions(width, height, channels, sample_size, error)) {
+                TIFFClose(tiff);
+                return false;
+            }
+            const auto color_xform = (channels >= 3) ? extract_tiff_color_transform(tiff) : std::nullopt;
             result.width = static_cast<int>(width);
             result.height = static_cast<int>(height);
             result.channels = channels;
@@ -846,6 +1096,8 @@ namespace lfs::core::image_codecs {
             if (photometric == PHOTOMETRIC_MINISWHITE && channels == 1 && sample_format == SAMPLEFORMAT_UINT)
                 invert_tiff_samples(result.data.data(), static_cast<std::size_t>(width) * height, bits);
             TIFFClose(tiff);
+            apply_color_transform(color_xform, result.data.data(),
+                                  static_cast<std::size_t>(width) * height, channels, result.sample_type);
             return true;
         }
 
@@ -885,6 +1137,11 @@ namespace lfs::core::image_codecs {
                 error = "TIFF layout requires conversion";
                 return false;
             }
+            if (!validate_image_dimensions(width, height, channels, sample_size, error)) {
+                TIFFClose(tiff);
+                return false;
+            }
+            const auto color_xform = (channels >= 3) ? extract_tiff_color_transform(tiff) : std::nullopt;
             if (!allocate_target(target, row_bytes * height, error)) {
                 TIFFClose(tiff);
                 return false;
@@ -910,6 +1167,8 @@ namespace lfs::core::image_codecs {
                 invert_tiff_samples(static_cast<std::uint8_t*>(target.data),
                                     static_cast<std::size_t>(width) * height, bits);
             TIFFClose(tiff);
+            apply_color_transform(color_xform, target.data,
+                                  static_cast<std::size_t>(width) * height, target.channels, target.sample_type);
             return true;
         }
 
@@ -926,6 +1185,13 @@ namespace lfs::core::image_codecs {
                 return false;
             }
             const int channels = features.has_alpha ? 4 : 3;
+            if (width <= 0 || height <= 0 ||
+                !validate_image_dimensions(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(height),
+                                           static_cast<std::uint64_t>(channels), 1, error)) {
+                return false;
+            }
+            const auto icc = color_profile::extractWebpIccChunk(file_data);
+            const auto color_xform = icc.empty() ? std::nullopt : color_profile::ColorTransform::fromIccProfile(icc);
             result.width = width;
             result.height = height;
             result.channels = channels;
@@ -938,6 +1204,8 @@ namespace lfs::core::image_codecs {
                 error = "WebP decode failed";
                 return false;
             }
+            apply_color_transform(color_xform, result.data.data(),
+                                  static_cast<std::size_t>(width) * height, channels, SampleType::UInt8);
             return true;
         }
 
@@ -1050,6 +1318,18 @@ namespace lfs::core::image_codecs {
             int width = 0;
             int height = 0;
             int channels = 0;
+            if (file_data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+                !stbi_info_from_memory(file_data.data(), static_cast<int>(file_data.size()),
+                                       &width, &height, &channels)) {
+                error = hdr ? "Invalid HDR header" : "Invalid STB image header";
+                return false;
+            }
+            if (width <= 0 || height <= 0 || channels <= 0 ||
+                !validate_image_dimensions(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(height),
+                                           static_cast<std::uint64_t>(channels),
+                                           hdr ? sizeof(float) : sizeof(std::uint8_t), error)) {
+                return false;
+            }
             if (hdr) {
                 float* decoded = stbi_loadf_from_memory(file_data.data(), static_cast<int>(file_data.size()),
                                                         &width, &height, &channels, 0);
@@ -1098,6 +1378,13 @@ namespace lfs::core::image_codecs {
                 error = "Unsupported WebP target layout";
                 return false;
             }
+            if (width <= 0 || height <= 0 ||
+                !validate_image_dimensions(static_cast<std::uint64_t>(width), static_cast<std::uint64_t>(height),
+                                           static_cast<std::uint64_t>(target.channels), 1, error)) {
+                return false;
+            }
+            const auto icc = color_profile::extractWebpIccChunk(file_data);
+            const auto color_xform = icc.empty() ? std::nullopt : color_profile::ColorTransform::fromIccProfile(icc);
             const auto bytes = static_cast<std::size_t>(width) * height * target.channels;
             if (!allocate_target(target, bytes, error))
                 return false;
@@ -1106,6 +1393,8 @@ namespace lfs::core::image_codecs {
                 error = "WebP decode failed";
                 return false;
             }
+            apply_color_transform(color_xform, target.data,
+                                  static_cast<std::size_t>(width) * height, target.channels, SampleType::UInt8);
             result = {width, height, target.channels, target.sample_type};
             return true;
         }
@@ -1128,6 +1417,19 @@ namespace lfs::core::image_codecs {
                             munmap(mapped, size);
                             close(descriptor);
                             error = "HDR pixel data is truncated or malformed";
+                            return false;
+                        }
+                        if (!stbi_info_from_memory(static_cast<const stbi_uc*>(mapped), static_cast<int>(size),
+                                                   &width, &height, &source_channels) ||
+                            width <= 0 || height <= 0 ||
+                            !validate_image_dimensions(static_cast<std::uint64_t>(width),
+                                                       static_cast<std::uint64_t>(height),
+                                                       static_cast<std::uint64_t>(target.channels),
+                                                       sizeof(float), error)) {
+                            munmap(mapped, size);
+                            close(descriptor);
+                            if (error.empty())
+                                error = "Invalid HDR header";
                             return false;
                         }
                         auto* decoded = stbi_loadf_from_memory(static_cast<const stbi_uc*>(mapped),
@@ -1156,6 +1458,25 @@ namespace lfs::core::image_codecs {
             int width = 0;
             int height = 0;
             int source_channels = 0;
+            if (!stbi_info_from_file(file, &width, &height, &source_channels)) {
+                std::fclose(file);
+                error = hdr ? "Invalid HDR header" : "Invalid STB image header";
+                return false;
+            }
+            std::clearerr(file);
+            if (std::fseek(file, 0, SEEK_SET) != 0) {
+                std::fclose(file);
+                error = "Could not rewind image file";
+                return false;
+            }
+            if (width <= 0 || height <= 0 ||
+                !validate_image_dimensions(static_cast<std::uint64_t>(width),
+                                           static_cast<std::uint64_t>(height),
+                                           static_cast<std::uint64_t>(target.channels),
+                                           hdr ? sizeof(float) : sizeof(std::uint8_t), error)) {
+                std::fclose(file);
+                return false;
+            }
             if (hdr) {
                 if (target.sample_type != SampleType::Float32) {
                     std::fclose(file);

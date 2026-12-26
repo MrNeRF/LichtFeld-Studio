@@ -1035,7 +1035,7 @@ namespace lfs::vis {
                                        int node_count, int sh_degree, bool rad_flip_y,
                                        bool rad_streamable, int spz_version,
                                        bool include_provenance,
-                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal) {
+                                       int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations, const lfs::core::TemporalExportOptions& temporal, int sog_version) {
             if (auto* gm = python::get_gui_manager()) {
                 std::vector<std::string> names;
                 names.reserve(node_count);
@@ -1047,6 +1047,7 @@ namespace lfs::vis {
                     {.rad_flip_y = rad_flip_y,
                      .rad_streamable = rad_streamable,
                      .spz_version = spz_version,
+                     .sog_version = sog_version,
                      .include_provenance = include_provenance,
                      .lod_levels = lod_levels,
                      .lod_ratio = lod_ratio,

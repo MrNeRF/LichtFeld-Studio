@@ -229,6 +229,7 @@ class GallerySync:
         self._origin = None
         self._owner = None
         self._source_formats = []
+        self._sog_versions = None
         self._max_file_bytes = DEFAULT_MAX_FILE_BYTES
         self._storage_hosts = None
         self._quota_bytes = None
@@ -428,6 +429,11 @@ class GallerySync:
                 "relink_required": snap.signed_in and self._relink_identity == self.identity(),
                 "unsupported": self._unsupported_identity == self.identity(),
                 "source_formats": self._source_formats if same else [],
+                "sog_versions": (list(self._sog_versions) if self._sog_versions is not None else None) if same else None,
+                "negotiated_sog_version": (
+                    2 if self._sog_versions is None
+                    else max((v for v in self._sog_versions if v in (2, 3)), default=None)
+                ) if same else 2,
                 "owner": self._owner if same else None,
                 "quotaBytes": self._quota_bytes if same else None,
                 "usedBytes": self._used_bytes if same else None,
@@ -589,6 +595,7 @@ class GallerySync:
                         cache = {}
                     self._quota_bytes = self._used_bytes = self._reserved_bytes = self._wrap_overhead_bytes = None
                     self._source_formats = []
+                    self._sog_versions = None
                 cached = self.scenes if same else copy.deepcopy(cache.get("scenes", []))
                 sequence = self._change_sequence if same else cache.get("changeSequence")
                 if not same:
@@ -641,6 +648,11 @@ class GallerySync:
                 self._origin = origin
                 self._completion = None if not same else self._completion
                 self._source_formats = capabilities.get("sourceFormats", [])
+                if "sogVersions" in capabilities:
+                    raw_sog_versions = capabilities.get("sogVersions")
+                    self._sog_versions = [v for v in raw_sog_versions if type(v) is int] if isinstance(raw_sog_versions, list) else []
+                else:
+                    self._sog_versions = None
                 self._max_file_bytes = capabilities.get("maxFileBytes", DEFAULT_MAX_FILE_BYTES)
                 self._storage_hosts = copy.deepcopy(capabilities.get("storageHosts"))
                 self._quota_bytes = capabilities.get("quotaBytes")

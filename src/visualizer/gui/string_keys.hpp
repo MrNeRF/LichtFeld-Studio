@@ -562,6 +562,9 @@ namespace lichtfeld::Strings {
         inline constexpr const char* SPZ_VERSION = "export_dialog.spz_version";
         inline constexpr const char* SPZ_VERSION_V4 = "export_dialog.spz_version_v4";
         inline constexpr const char* SPZ_VERSION_V3 = "export_dialog.spz_version_v3";
+        inline constexpr const char* SOG_VERSION = "export_dialog.sog_version";
+        inline constexpr const char* SOG_VERSION_V3 = "export_dialog.sog_version_v3";
+        inline constexpr const char* SOG_VERSION_V2 = "export_dialog.sog_version_v2";
         inline constexpr const char* EXPORT_MERGED = "export_dialog.export_merged";
     } // namespace ExportDialog
 

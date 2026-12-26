@@ -2523,6 +2523,7 @@ namespace lfs::training {
                 return lfs::io::save_ply(splat, {.output_path = output, .binary = true, .provenance = provenance});
             case OutputFormat::SSOG:
                 return lfs::io::save_ssog(splat, {.output_path = output,
+                                                  .version = params.sog_version,
                                                   .lod_levels = params.lod_levels,
                                                   .lod_ratio = params.lod_ratio,
                                                   .chunk_count_k = params.lod_chunk_count,
@@ -2531,7 +2532,7 @@ namespace lfs::training {
                                                   .kmeans_iterations = params.sog_iterations,
                                                   .provenance = provenance});
             case OutputFormat::SOG:
-                return lfs::io::save_sog(splat, {.output_path = output, .kmeans_iterations = 10, .provenance = provenance});
+                return lfs::io::save_sog(splat, {.output_path = output, .version = params.sog_version, .kmeans_iterations = params.sog_iterations, .provenance = provenance});
             case OutputFormat::SPZ:
                 return lfs::io::save_spz(splat, {.output_path = output, .version = 4, .provenance = provenance});
             case OutputFormat::GLB:

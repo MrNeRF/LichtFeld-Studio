@@ -66,6 +66,7 @@ namespace lfs::vis {
             bool rad_flip_y = false;
             bool rad_streamable = true;
             int spz_version = 4;
+            int sog_version = 3;
             bool include_provenance = true;
             int lod_levels = 4;
             float lod_ratio = 0.5f;
@@ -364,7 +365,7 @@ namespace lfs::vis {
             void startColmapExport(const std::filesystem::path& path);
             void startGalleryPublicationExport(GalleryScenePublishRequest publication,
                                                std::optional<GalleryProjectExportRequest> source = std::nullopt);
-            void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
+            void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format, int sog_version = 3);
             bool startAsyncImport(const std::filesystem::path& path,
                                   const lfs::core::param::TrainingParameters& params,
                                   bool replace_on_commit = false, bool preserve_view = false,

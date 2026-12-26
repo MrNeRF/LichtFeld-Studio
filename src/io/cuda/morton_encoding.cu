@@ -3,11 +3,13 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "morton_encoding.hpp"
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <limits>
 #include <thrust/device_ptr.h>
+#include <thrust/execution_policy.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
 #include <thrust/transform_reduce.h>
@@ -121,7 +123,10 @@ namespace lfs::io {
             float zmul = 0.0f;
         };
 
-        MortonParams compute_morton_params(const Tensor& positions, const int n_positions) {
+        MortonParams compute_morton_params(
+            const Tensor& positions,
+            const int n_positions,
+            const cudaStream_t stream) {
             thrust::counting_iterator<int> first(0);
             thrust::counting_iterator<int> last(n_positions);
 
@@ -129,7 +134,8 @@ namespace lfs::io {
             float3_minmax init;
 
             MortonParams params;
-            params.bbox = thrust::transform_reduce(first, last, transform_op, init, minmax_op());
+            params.bbox = thrust::transform_reduce(
+                thrust::cuda::par.on(stream), first, last, transform_op, init, minmax_op());
 
             const float xlen = params.bbox.max_val.x - params.bbox.min_val.x;
             const float ylen = params.bbox.max_val.y - params.bbox.min_val.y;
@@ -143,7 +149,10 @@ namespace lfs::io {
 
     } // anonymous namespace
 
-    Tensor morton_sort_indices_for_positions(const Tensor& positions, Tensor* sorted_keys) {
+    Tensor morton_sort_indices_for_positions(
+        const Tensor& positions,
+        Tensor* sorted_keys,
+        const cudaStream_t stream_override) {
         using lfs::core::DataType;
         using lfs::core::Device;
 
@@ -151,16 +160,21 @@ namespace lfs::io {
             return Tensor();
         }
 
+        const cudaStream_t stream = stream_override ? stream_override : lfs::core::getCurrentCUDAStream();
+        lfs::core::prepare_inputs_for_stream({&positions}, stream);
+
         const int n_positions = static_cast<int>(positions.size(0));
-        const MortonParams params = compute_morton_params(positions, n_positions);
+        const MortonParams params = compute_morton_params(positions, n_positions, stream);
 
         auto morton_codes = Tensor::empty({static_cast<size_t>(n_positions)}, Device::CUDA, DataType::Int64);
         auto indices = Tensor::empty({static_cast<size_t>(n_positions)}, Device::CUDA, DataType::Int32);
+        morton_codes.set_stream(stream);
+        indices.set_stream(stream);
 
         constexpr int BLOCK_SIZE = 256;
         const int grid_size = (n_positions + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-        morton_encode_kernel<<<grid_size, BLOCK_SIZE>>>(
+        morton_encode_kernel<<<grid_size, BLOCK_SIZE, 0, stream>>>(
             positions.ptr<float>(),
             morton_codes.ptr<int64_t>(),
             n_positions,
@@ -173,22 +187,28 @@ namespace lfs::io {
             return Tensor();
         }
 
+        const auto policy = thrust::cuda::par.on(stream);
         thrust::device_ptr<int32_t> indices_ptr(indices.ptr<int32_t>());
-        thrust::sequence(indices_ptr, indices_ptr + n_positions, 0);
+        thrust::sequence(policy, indices_ptr, indices_ptr + n_positions, 0);
 
         thrust::device_ptr<int64_t> keys_ptr(morton_codes.ptr<int64_t>());
         thrust::device_ptr<int32_t> values_ptr(indices.ptr<int32_t>());
 
         // Stable ordering makes ties deterministic and retains source order,
         // matching the stable JavaScript sort used by splat-transform.
-        thrust::stable_sort_by_key(keys_ptr, keys_ptr + n_positions, values_ptr);
+        thrust::stable_sort_by_key(policy, keys_ptr, keys_ptr + n_positions, values_ptr);
 
         err = cudaGetLastError();
         if (err != cudaSuccess) {
             return Tensor();
         }
 
-        cudaDeviceSynchronize();
+        err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            return Tensor();
+        }
+        morton_codes.record_stream(stream);
+        indices.record_stream(stream);
         if (sorted_keys)
             *sorted_keys = std::move(morton_codes);
         return indices;

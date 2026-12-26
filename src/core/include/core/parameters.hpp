@@ -781,6 +781,7 @@ namespace lfs::core {
             // Additional final-splat exports written next to project.licht after
             // training completes. Empty = only the .licht project is written.
             std::vector<OutputFormat> export_formats;
+            int sog_version = 3; // SOG format version: 3 (default) or 2 (legacy)
             int sog_iterations = 10;
             int lod_levels = 4;
             float lod_ratio = 0.5f;
@@ -865,7 +866,8 @@ namespace lfs::core {
             std::optional<double> output_fps;
             std::optional<double> motion_tolerance;
             std::optional<double> opacity_tolerance;
-            int sh_degree = 3; // 0-3, -1 = keep original
+            int sh_degree = 3;   // 0-3, -1 = keep original
+            int sog_version = 3; // SOG format version: 3 (default) or 2 (legacy)
             int sog_iterations = 10;
             int lod_levels = 4;
             float lod_ratio = 0.5f;
@@ -890,6 +892,7 @@ namespace lfs::core {
             OutputFormat format = OutputFormat::PLY;
             std::vector<OutputFormat> formats{OutputFormat::PLY};
             Mesh2SplatOptions options;
+            int sog_version = 3; // SOG format version: 3 (default) or 2 (legacy)
             int sog_iterations = 10;
             int lod_levels = 4;
             float lod_ratio = 0.5f;

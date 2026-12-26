@@ -2376,26 +2376,29 @@ NB_MODULE(lichtfeld, m) {
 
     m.def(
         "prepare_gallery_scene",
-        [](const std::string& path, const std::string& payload_format) {
+        [](const std::string& path, const std::string& payload_format, int sog_version) {
             const int format = payload_format == "ply" ? 9 : payload_format == "sog" ? 10
                                                          : payload_format == "ssog"  ? 11
                                                          : payload_format == "spz"   ? 12
                                                                                      : -1;
             if (format < 0)
                 throw std::invalid_argument("Choose PLY, SOG, SSOG or SPZ compression.");
+            if (sog_version != 2 && sog_version != 3)
+                throw std::invalid_argument("sog_version must be 2 or 3.");
             nb::gil_scoped_release release;
-            emit_project_cmd_marshaled("python.prepare_gallery_scene", [path, format] {
-                lfs::python::invoke_export(format, path, {}, 3, false, true, 4, false);
+            emit_project_cmd_marshaled("python.prepare_gallery_scene", [path, format, sog_version] {
+                lfs::python::invoke_export(format, path, {}, 3, false, true, 4, false,
+                                           4, 0.5f, 512, 16.0f, 8, 10, {}, sog_version);
             });
         },
-        nb::arg("path"), nb::arg("payload_format") = "ply",
+        nb::arg("path"), nb::arg("payload_format") = "ply", nb::arg("sog_version") = 3,
         "Publish visible splats and appearance into a fresh native .licht file. "
         "The selected PLY, SOG, SSOG or SPZ v4 data and HDR assets are embedded; training and editor state are excluded.");
 
     m.def(
         "prepare_gallery_project",
         [](const std::string& source_path, const std::string& destination,
-           const std::string& payload_format, const std::string& expected_commit_uuid) {
+           const std::string& payload_format, const std::string& expected_commit_uuid, int sog_version) {
             using lfs::core::ExportFormat;
             const auto format = (payload_format == "ply" || payload_format == "studio") ? ExportFormat::GALLERY_SCENE
                                 : payload_format == "sog"                               ? ExportFormat::GALLERY_SOG
@@ -2404,16 +2407,19 @@ NB_MODULE(lichtfeld, m) {
                                                                                         : throw std::invalid_argument("Choose .licht, SOG, SSOG or SPZ.");
             if (!expected_commit_uuid.empty() && !lfs::core::Uuid::from_string(expected_commit_uuid))
                 throw std::invalid_argument("Invalid expected project commit UUID.");
+            if (sog_version != 2 && sog_version != 3)
+                throw std::invalid_argument("sog_version must be 2 or 3.");
             lfs::core::events::cmd::PrepareGalleryProject command{
                 .source_path = python_utf8_path(source_path),
                 .destination = python_utf8_path(destination),
                 .payload_format = format,
-                .expected_commit_uuid = expected_commit_uuid};
+                .expected_commit_uuid = expected_commit_uuid,
+                .sog_version = sog_version};
             nb::gil_scoped_release release;
             emit_project_cmd_marshaled("python.prepare_gallery_project", [command = std::move(command)] { command.emit(); });
         },
         nb::arg("source_path"), nb::arg("destination"), nb::arg("payload_format") = "sog",
-        nb::arg("expected_commit_uuid") = "",
+        nb::arg("expected_commit_uuid") = "", nb::arg("sog_version") = 3,
         "Prepare a saved .licht project on the managed export worker without opening it in the editor. "
         "Destination must be a fresh staging directory. Poll ui.get_export_state() for progress, errors and commit_uuid.");
 
@@ -2422,11 +2428,12 @@ NB_MODULE(lichtfeld, m) {
         [](int format, const std::string& path, const std::vector<std::string>& node_names, int sh_degree,
            bool rad_flip_y, bool rad_streamable, int spz_version, bool include_provenance,
            int lod_levels, float lod_ratio, int chunk_count_k, float chunk_extent, int chunk_min_k, int kmeans_iterations,
-           std::optional<double> output_fps, std::optional<double> motion_tolerance, std::optional<double> opacity_tolerance) {
+           std::optional<double> output_fps, std::optional<double> motion_tolerance, std::optional<double> opacity_tolerance,
+           int sog_version) {
             if (format >= 9 && format <= 12)
                 throw std::runtime_error("Use prepare_gallery_scene() to prepare a gallery upload.");
             lfs::python::invoke_export(format, path, node_names, sh_degree, rad_flip_y, rad_streamable,
-                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, {output_fps, motion_tolerance, opacity_tolerance});
+                                       spz_version, include_provenance, lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k, kmeans_iterations, {output_fps, motion_tolerance, opacity_tolerance}, sog_version);
         },
         nb::arg("format"), nb::arg("path"), nb::arg("node_names"), nb::arg("sh_degree"),
         nb::arg("rad_flip_y") = false,
@@ -2443,8 +2450,10 @@ NB_MODULE(lichtfeld, m) {
         nb::arg("output_fps") = nb::none(),
         nb::arg("motion_tolerance") = nb::none(),
         nb::arg("opacity_tolerance") = nb::none(),
+        nb::arg("sog_version") = 3,
         "Export scene nodes to file or directory. Format: 0=PLY, 1=SOG, 2=SPZ, 3=HTML, 4=USD, 5=USDZ NuRec, 6=RAD, 7=COLMAP, 8=SSOG, 13=GLB, 14=TRiGS, 15=ASOG, 16=Voxel Schematic. "
         "For SSOG, path names a .ssog bundle or directory; lod_levels, lod_ratio, chunk_count_k, chunk_extent, chunk_min_k and kmeans_iterations control its LODs and chunks. "
+        "sog_version is 2 (legacy) or 3 (default) and applies to SOG and SSOG. "
         "spz_version is 3 (legacy gzip) or 4 (zstd, default) and is only used for SPZ. "
         "include_provenance (default true) writes a full provenance stamp into the format metadata slot; when false, a minimal build stamp is still embedded. "
         "Ignored for COLMAP and SPZ v3. "

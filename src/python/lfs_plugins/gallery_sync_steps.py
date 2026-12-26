@@ -5,6 +5,7 @@ from __future__ import annotations
 from _lfs_path_io import open
 
 import copy
+import inspect
 import uuid
 import time
 from _lfs_path_io import Path
@@ -17,6 +18,31 @@ from .gallery_logging import failure as log_failure, safe_url, stage as log_stag
 from .gallery_messages import tr
 from .gallery_preferences import resolve_upload_format
 from . import gallery_preparation
+
+
+def _negotiated_sog_version(state):
+    if not isinstance(state, dict) or "sog_versions" not in state or state["sog_versions"] is None:
+        return 2
+    versions = state["sog_versions"]
+    if not isinstance(versions, (list, tuple)):
+        return None
+    supported = [v for v in versions if type(v) is int and v in (2, 3)]
+    return max(supported) if supported else None
+
+
+def _call_prepare_gallery(fn, *args, sog_version=2):
+    if sog_version is None:
+        raise ValueError("This portal does not support a compatible SOG format version.")
+    try:
+        sig = inspect.signature(fn)
+        accepts_kw = "sog_version" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_kw = True
+    if accepts_kw:
+        return fn(*args, sog_version=sog_version)
+    return fn(*args)
 
 
 class LocalUpdateSteps:
@@ -656,7 +682,12 @@ class PublishSteps:
             self.cancelled = False
             self.identity = identity
             self.progress = 0
-            self.app.prepare_gallery_project(path, str(export), "ply" if upload_format == "studio" else upload_format, expected_commit)
+            sog_version = _negotiated_sog_version(self.model_state())
+            _call_prepare_gallery(
+                self.app.prepare_gallery_project,
+                path, str(export), "ply" if upload_format == "studio" else upload_format, expected_commit,
+                sog_version=sog_version,
+            )
             self.prepared_commit = expected_commit
             self.pending = (export, metadata, project_id, self.clock())
             self.schedule_poll()
@@ -727,7 +758,12 @@ class PublishSteps:
         self.progress = 0
         self.set_operation(project_id, metadata["title"])
         export = self.service.root / (str(uuid.uuid4()) + ".scene")
-        self.app.prepare_gallery_scene(str(export), "ply" if upload_format == "studio" else upload_format)
+        sog_version = _negotiated_sog_version(self.service.snapshot())
+        _call_prepare_gallery(
+            self.app.prepare_gallery_scene,
+            str(export), "ply" if upload_format == "studio" else upload_format,
+            sog_version=sog_version,
+        )
         self.pending = (export, metadata, project_id, self.clock())
         self.schedule_poll()
 
@@ -806,8 +842,13 @@ class PublishSteps:
         self.prepared_commit = metadata["_commitUuid"]
         self.identity = identity
         self.progress = 0
-        self.app.prepare_gallery_project(path, str(export), "ply" if upload_format == "studio" else upload_format,
-                                   self.prepared_commit)
+        sog_version = _negotiated_sog_version(self.service.snapshot())
+        _call_prepare_gallery(
+            self.app.prepare_gallery_project,
+            path, str(export), "ply" if upload_format == "studio" else upload_format,
+            self.prepared_commit,
+            sog_version=sog_version,
+        )
         if self.service.identity() != identity:
             self.cancelled = True
         self.pending = (export, metadata, project_id, self.clock())

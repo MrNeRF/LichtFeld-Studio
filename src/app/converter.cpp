@@ -118,6 +118,7 @@ namespace lfs::app {
         template <typename Parameters>
         lfs::io::SsogSaveOptions ssogOptions(const Parameters& p) {
             lfs::io::SsogSaveOptions o;
+            o.version = p.sog_version;
             o.lod_levels = p.lod_levels;
             o.lod_ratio = p.lod_ratio;
             o.chunk_count_k = p.lod_chunk_count;
@@ -151,7 +152,7 @@ namespace lfs::app {
                 ssog.progress_callback = progress;
                 return lfs::io::save_ssog(splat, ssog);
             case param::OutputFormat::SOG:
-                return lfs::io::save_sog(splat, {.output_path = output, .kmeans_iterations = sog_iterations, .progress_callback = progress, .provenance = provenance});
+                return lfs::io::save_sog(splat, {.output_path = output, .version = ssog.version, .kmeans_iterations = sog_iterations, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::SPZ:
                 return lfs::io::save_spz(splat, {.output_path = output, .version = spz_version, .progress_callback = progress, .provenance = provenance});
             case param::OutputFormat::GLB:

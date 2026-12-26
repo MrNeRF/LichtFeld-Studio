@@ -5935,6 +5935,8 @@ namespace lfs::core {
                         ? src.shN_value_bounds().clone()
                         : lfs::core::Tensor{});
                 result->set_antialiased(src.is_antialiased());
+                if (src.has_linear_opacity())
+                    result->set_opacity_linear(src.opacity_linear_raw().clone());
                 return limit_degree(std::move(result));
             }
 
@@ -5968,6 +5970,8 @@ namespace lfs::core {
                     lfs::core::SplatData::ShNLayout::Canonical);
                 result->set_active_sh_degree(active_sh);
                 result->set_antialiased(src.is_antialiased());
+                if (src.has_linear_opacity())
+                    result->set_opacity_linear(src.opacity_linear_raw().index_select(0, keep_mask).contiguous());
                 return limit_degree(std::move(result));
             }
 
@@ -6004,6 +6008,8 @@ namespace lfs::core {
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh);
             result->set_antialiased(src.is_antialiased());
+            if (src.has_linear_opacity())
+                result->set_opacity_linear(src.opacity_linear_raw().index_select(0, keep_mask).contiguous());
             return limit_degree(std::move(result));
         };
 
@@ -6091,6 +6097,8 @@ namespace lfs::core {
                             ? src->shN_value_bounds()
                             : lfs::core::Tensor{});
                     result->set_antialiased(src->is_antialiased());
+                    if (src->has_linear_opacity())
+                        result->set_opacity_linear(src->opacity_linear_raw());
                     if (src->lod_tree) {
                         result->lod_tree =
                             std::make_unique<lfs::core::SplatLodTree>(
@@ -6136,6 +6144,11 @@ namespace lfs::core {
             lfs::core::Tensor scaling = lfs::core::Tensor::empty({total_visible, 3}, device);
             lfs::core::Tensor rotation = lfs::core::Tensor::empty({total_visible, 4}, device);
             lfs::core::Tensor opacity = lfs::core::Tensor::empty({total_visible, 1}, device);
+            const bool any_linear_opacity = std::ranges::any_of(
+                splats, [](const auto& entry) { return entry.first->has_linear_opacity(); });
+            lfs::core::Tensor opacity_linear =
+                any_linear_opacity ? lfs::core::Tensor::empty({total_visible, 1}, device)
+                                   : lfs::core::Tensor{};
             lfs::core::Tensor shN = has_shN
                                         ? lfs::core::Tensor::zeros_direct(
                                               lfs::core::TensorShape({lfs::core::sh_swizzled_float_count(total_visible, dst_layout_rest)}),
@@ -6160,6 +6173,12 @@ namespace lfs::core {
                 scaling.slice(0, offset, offset + visible).copy_from(piece->scaling_raw());
                 rotation.slice(0, offset, offset + visible).copy_from(piece->rotation_raw());
                 opacity.slice(0, offset, offset + visible).copy_from(piece->opacity_raw());
+                if (opacity_linear.is_valid()) {
+                    const auto piece_lin = piece->has_linear_opacity()
+                                               ? piece->opacity_linear_raw().reshape({static_cast<int>(visible), 1})
+                                               : piece->opacity_raw().sigmoid().reshape({static_cast<int>(visible), 1});
+                    opacity_linear.slice(0, offset, offset + visible).copy_from(piece_lin);
+                }
 
                 const auto src_layout_rest = static_cast<std::uint32_t>(piece->max_sh_coeffs_rest());
                 if (shN.is_valid() && src_layout_rest > 0 && piece->shN_raw().is_valid() &&
@@ -6189,16 +6208,22 @@ namespace lfs::core {
                 total_scale / static_cast<float>(splats.size()),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(max_active_sh_identity);
+            if (opacity_linear.is_valid())
+                result->set_opacity_linear(std::move(opacity_linear));
             return finish_merge(std::move(result));
         }
 
         const int shN_coeffs = static_cast<int>(sh_rest_coefficients_for_degree(max_sh));
-        std::vector<lfs::core::Tensor> means_list, sh0_list, shN_list, scaling_list, rotation_list, opacity_list;
+        const bool any_linear_opacity_xform = std::ranges::any_of(
+            splats, [](const auto& entry) { return entry.first->has_linear_opacity(); });
+        std::vector<lfs::core::Tensor> means_list, sh0_list, shN_list, scaling_list, rotation_list, opacity_list, opacity_linear_list;
         means_list.reserve(splats.size());
         sh0_list.reserve(splats.size());
         scaling_list.reserve(splats.size());
         rotation_list.reserve(splats.size());
         opacity_list.reserve(splats.size());
+        if (any_linear_opacity_xform)
+            opacity_linear_list.reserve(splats.size());
         if (shN_coeffs > 0)
             shN_list.reserve(splats.size());
         std::vector<size_t> shN_sizes;
@@ -6242,6 +6267,13 @@ namespace lfs::core {
             scaling_list.push_back(transformed->scaling_raw().clone());
             rotation_list.push_back(transformed->rotation_raw().clone());
             opacity_list.push_back(transformed->opacity_raw().clone());
+            if (any_linear_opacity_xform) {
+                const int rows = static_cast<int>(transformed->size());
+                opacity_linear_list.push_back(
+                    transformed->has_linear_opacity()
+                        ? transformed->opacity_linear_raw().reshape({rows, 1}).clone()
+                        : transformed->opacity_raw().sigmoid().reshape({rows, 1}).clone());
+            }
 
             if (shN_coeffs > 0) {
                 shN_sizes.push_back(static_cast<size_t>(transformed->size()));
@@ -6295,6 +6327,8 @@ namespace lfs::core {
             total_scale / static_cast<float>(splats.size()),
             lfs::core::SplatData::ShNLayout::Swizzled);
         result->set_active_sh_degree(max_active_sh);
+        if (any_linear_opacity_xform && !opacity_linear_list.empty())
+            result->set_opacity_linear(lfs::core::Tensor::cat(opacity_linear_list, 0));
 
         return finish_merge(std::move(result));
     }

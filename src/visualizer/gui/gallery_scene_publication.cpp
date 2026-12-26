@@ -110,9 +110,10 @@ namespace lfs::vis::gui {
         }
 
         // An SSOG copied unchanged must stream: every level filled, the coarsest within the phone budget, stored
-        // textures and no empty license.
+        // textures, no empty license, and every unit meta.json matching the exact negotiated sog_version.
         [[nodiscard]] bool ssogEncodedAssetStreams(const lfs::io::project::LazyChunkValue& bytes,
-                                                   const std::uint64_t expected_count) {
+                                                   const std::uint64_t expected_count,
+                                                   const int required_sog_version) {
             const auto summary = io::summarize_ssog_archive(
                 bytes.size(), [&](const std::uint64_t offset, const std::span<std::byte> destination) {
                     return bytes.read_at(offset, destination).has_value();
@@ -120,10 +121,28 @@ namespace lfs::vis::gui {
             if (!summary)
                 return false;
             const auto& counts = summary->counts;
+            const bool version_ok =
+                summary->min_unit_sog_version.has_value() && summary->max_unit_sog_version.has_value() &&
+                *summary->min_unit_sog_version == required_sog_version &&
+                *summary->max_unit_sog_version == required_sog_version;
             return !counts.empty() && counts.front() == expected_count &&
                    std::ranges::all_of(counts, [](const std::size_t count) { return count > 0; }) &&
                    (counts.back() <= kGalleryCoarsestRows || counts.size() >= kGalleryMaxLodLevels) &&
-                   summary->webp_stored && !summary->empty_license;
+                   summary->webp_stored && !summary->empty_license && version_ok;
+        }
+
+        // Structurally verify meta.json version inside a stored/deflated SOG ZIP archive matches
+        // the exact negotiated target version (never reusing cached v2 when only v3 is allowed).
+        [[nodiscard]] bool sogEncodedAssetCompatibleWithVersion(
+            const lfs::io::project::LazyChunkValue& bytes,
+            const int required_version) {
+            if (required_version < 2 || required_version > 3)
+                return false;
+            const auto version = io::summarize_sog_archive_version(
+                bytes.size(), [&](const std::uint64_t offset, const std::span<std::byte> destination) {
+                    return bytes.read_at(offset, destination).has_value();
+                });
+            return version.has_value() && *version == required_version;
         }
 
         void throwIfCanceled(const std::function<bool()>& canceled, const char* message) {
@@ -803,8 +822,12 @@ namespace lfs::vis::gui {
                 if (reused_kind == "spz" &&
                     !spzEncodedAssetLooksLikeV4(published.encoded->bytes, published.snapshot.row_count))
                     reused_kind.reset();
+                if (reused_kind == "sog" &&
+                    !sogEncodedAssetCompatibleWithVersion(published.encoded->bytes, request.sog_version))
+                    reused_kind.reset();
                 if (reused_kind == "ssog" &&
-                    !ssogEncodedAssetStreams(published.encoded->bytes, published.snapshot.row_count))
+                    !ssogEncodedAssetStreams(published.encoded->bytes, published.snapshot.row_count,
+                                             request.sog_version))
                     reused_kind.reset();
             }
             const std::string extension = galleryPublicationExtension(request.format, reused_kind);
@@ -835,10 +858,12 @@ namespace lfs::vis::gui {
                 const auto result =
                     extension == "sog"
                         ? io::save_sog(*data, {.output_path = options.output_path,
+                                               .version = request.sog_version,
                                                .progress_callback = options.progress_callback,
                                                .provenance = options.provenance})
                     : extension == "ssog"
                         ? io::save_ssog(*data, {.output_path = options.output_path,
+                                                .version = request.sog_version,
                                                 .lod_levels = galleryLodLevels(published_count),
                                                 .chunk_count_k = kGalleryChunkCountK,
                                                 .progress_callback = options.progress_callback,

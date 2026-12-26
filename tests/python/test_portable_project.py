@@ -354,3 +354,236 @@ class SpzPortableValidationTests(unittest.TestCase):
 
     def test_does_not_require_python_zstd(self):
         self.assertFalse(hasattr(codec, 'zstd') or hasattr(codec, 'zstandard'))
+
+
+def _minimal_vp8l_webp(width, height):
+    """Build a valid minimal VP8L RIFF/WEBP header for bounded validator tests."""
+    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    payload = b'\x2f' + struct.pack('<I', bits) + b'\x00' * 4
+    vp8l = b'VP8L' + struct.pack('<I', len(payload)) + payload
+    return b'RIFF' + struct.pack('<I', 4 + len(vp8l)) + b'WEBP' + vp8l
+
+
+def _lossless_rgba_webp(width, height, pixels=None):
+    """Encode a real lossless RGBA WebP image using OpenCV (BGR/BGRA->RGB safe)."""
+    import cv2
+    import numpy as np
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    rgba[:, :, 3] = 255
+    if pixels is not None:
+        for index, (r, g, b, a) in pixels.items():
+            y, x = divmod(index, width)
+            rgba[y, x] = (r, g, b, a)
+    bgra = rgba[:, :, [2, 1, 0, 3]]
+    ok, buf = cv2.imencode('.webp', bgra, [cv2.IMWRITE_WEBP_QUALITY, 101])
+    assert ok
+    return buf.tobytes()
+
+
+def _make_sog_zip(meta, textures):
+    buf = io.BytesIO()
+    with ZipFile(buf, 'w') as archive:
+        archive.writestr('meta.json', json.dumps(meta))
+        for name, data in textures.items():
+            archive.writestr(name, data, compress_type=ZIP_STORED)
+    raw = buf.getvalue()
+    return codec.SliceReader(io.BytesIO(raw), 0, len(raw))
+
+
+class SogV3PortableValidationTests(unittest.TestCase):
+    def _base_v3(self, count=64, width=8, height=8):
+        tex = _minimal_vp8l_webp(width, height)
+        meta = {
+            'version': 3,
+            'count': count,
+            'means': {'mins': [0, 0, 0], 'maxs': [1, 1, 1], 'files': ['means_l.webp', 'means_u.webp']},
+            'scales': {'codebook': [0.0], 'files': ['scales.webp']},
+            'quats': {'files': ['quats.webp']},
+            'sh0': {'codebook': [0.0], 'files': ['sh0.webp']},
+        }
+        files = {
+            'means_l.webp': tex,
+            'means_u.webp': tex,
+            'scales.webp': tex,
+            'quats.webp': tex,
+            'sh0.webp': tex,
+        }
+        return meta, files
+
+    def test_valid_sog_v3_with_opacity_blind_and_24bit_shn(self):
+        meta, files = self._base_v3(count=64, width=8, height=8)
+        meta['opacity'] = {'max': 1.5625}
+        meta['shN'] = {
+            'count': 64,
+            'bands': 3,
+            'codebook': [0.0],
+            'files': ['shN_centroids.webp', 'shN_labels.webp'],
+        }
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 15, 1)
+        files['shN_labels.webp'] = _lossless_rgba_webp(8, 8)
+        meta['blind'] = [
+            {
+                'files': ['blind_0.webp'],
+                'fields': [
+                    {'name': 'segment', 'type': 'u16'},
+                    {'name': 'depth', 'type': 'unorm16', 'range': [0.1, 42.0]},
+                ],
+            }
+        ]
+        files['blind_0.webp'] = _minimal_vp8l_webp(8, 8)
+        self.assertEqual(codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64), 3)
+
+    def test_distinguishes_missing_version_from_explicit_null(self):
+        meta = {'count': 1}
+        self.assertEqual(codec.validate_compressed(_make_sog_zip(meta, {}), 'sog', 1), 0)
+        with self.assertRaisesRegex(ValueError, 'Unsupported compressed splat version'):
+            codec.validate_compressed(_make_sog_zip({'version': None, 'count': 1}, {}), 'sog', 1)
+        with self.assertRaisesRegex(ValueError, 'Unsupported compressed splat version'):
+            codec.validate_compressed(_make_sog_zip({'version': 4, 'count': 1}, {}), 'sog', 1)
+
+    def test_opacity_bounds_and_huge_int_overflow_guard(self):
+        for bad_max in (0.5, 1.0, 1.5626, True, 10 ** 400):
+            meta, files = self._base_v3()
+            meta['opacity'] = {'max': bad_max}
+            with self.subTest(bad_max=bad_max):
+                with self.assertRaisesRegex(ValueError, 'opacity'):
+                    codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+        # Opacity block is v3-only.
+        meta, files = self._base_v3()
+        meta['version'] = 2
+        meta['opacity'] = {'max': 1.5}
+        with self.assertRaisesRegex(ValueError, 'opacity'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+    def test_blind_validation_headers_dimensions_collisions_and_ranges(self):
+        # Colliding normalized shader identifiers ('a-b' vs 'a_b') must fail.
+        meta, files = self._base_v3()
+        meta['blind'] = [{
+            'files': ['blind_0.webp'],
+            'fields': [{'name': 'a-b', 'type': 'u8'}, {'name': 'a_b', 'type': 'u8'}],
+        }]
+        files['blind_0.webp'] = _minimal_vp8l_webp(8, 8)
+        with self.assertRaisesRegex(ValueError, 'Duplicate or colliding'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        # Empty / punctuation-only identifier ('--') must fail.
+        meta, files = self._base_v3()
+        meta['blind'] = [{'files': ['blind_0.webp'], 'fields': [{'name': '--', 'type': 'u8'}]}]
+        files['blind_0.webp'] = _minimal_vp8l_webp(8, 8)
+        with self.assertRaisesRegex(ValueError, 'blind field identifier'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        # Huge integer in blind range must not leak OverflowError.
+        meta, files = self._base_v3()
+        meta['blind'] = [{
+            'files': ['blind_0.webp'],
+            'fields': [{'name': 'depth', 'type': 'unorm8', 'range': [0, 10 ** 400]}],
+        }]
+        files['blind_0.webp'] = _minimal_vp8l_webp(8, 8)
+        with self.assertRaisesRegex(ValueError, 'blind field range'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        # Invalid WebP header or undersized blind texture must fail.
+        meta, files = self._base_v3()
+        meta['blind'] = [{'files': ['blind_0.webp'], 'fields': [{'name': 'seg', 'type': 'u8'}]}]
+        files['blind_0.webp'] = b'not-a-webp'
+        with self.assertRaisesRegex(ValueError, 'WebP'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        files['blind_0.webp'] = _minimal_vp8l_webp(4, 4)
+        with self.assertRaisesRegex(ValueError, 'too small'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+    def test_v3_shn_requires_count_and_exact_centroid_dimensions(self):
+        # Missing count in v3 shN must fail.
+        meta, files = self._base_v3()
+        meta['shN'] = {'bands': 1, 'codebook': [0.0], 'files': ['shN_centroids.webp', 'shN_labels.webp']}
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 3, 1)
+        files['shN_labels.webp'] = _lossless_rgba_webp(8, 8)
+        with self.assertRaisesRegex(ValueError, 'palette count is required'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        # Wrong centroid width or height must fail.
+        meta['shN']['count'] = 64
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 8, 1)
+        with self.assertRaisesRegex(ValueError, 'centroids texture width'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 3, 2)
+        with self.assertRaisesRegex(ValueError, 'centroids texture height'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64)
+
+        # v3 accepts 4-band SH (clamped to degree 3 for Studio).
+        meta['shN'] = {'count': 64, 'bands': 4, 'codebook': [0.0], 'files': ['shN_centroids.webp', 'shN_labels.webp']}
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 24, 1)
+        self.assertEqual(codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 64), 3)
+
+    def test_shn_labels_decoded_bounds_and_mandatory_sections(self):
+        # Count = 5 on a 4x4 texture (11 padding texels) with 1-entry palette.
+        meta, files = self._base_v3(count=5, width=4, height=4)
+        meta['shN'] = {'count': 1, 'bands': 1, 'codebook': [0.0], 'files': ['shN_centroids.webp', 'shN_labels.webp']}
+        files['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 3, 1)
+
+        # Valid label (0,0,0) on active splats + arbitrary (255,255,255) on padding texel 5 -> accepted!
+        files['shN_labels.webp'] = _lossless_rgba_webp(4, 4, {0: (0, 0, 0, 255), 5: (255, 255, 255, 255)})
+        self.assertEqual(codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 5), 1)
+
+        # Invalid active label (1,0,0) -> label=1 >= count(1) -> rejected!
+        files['shN_labels.webp'] = _lossless_rgba_webp(4, 4, {0: (1, 0, 0, 255)})
+        with self.assertRaisesRegex(ValueError, 'label index exceeds palette count'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 5)
+
+        # Invalid 24-bit active label (0,0,1) -> label=65536 >= count(1) -> rejected!
+        files['shN_labels.webp'] = _lossless_rgba_webp(4, 4, {4: (0, 0, 1, 255)})
+        with self.assertRaisesRegex(ValueError, 'label index exceeds palette count'):
+            codec.validate_compressed(_make_sog_zip(meta, files), 'sog', 5)
+
+        # Empty shN.files must be rejected.
+        meta_empty, files_empty = self._base_v3(count=5, width=4, height=4)
+        meta_empty['shN'] = {'count': 1, 'bands': 1, 'codebook': [0.0], 'files': []}
+        with self.assertRaisesRegex(ValueError, 'centroids and labels'):
+            codec.validate_compressed(_make_sog_zip(meta_empty, files_empty), 'sog', 5)
+
+        # Missing mandatory base section ('quats') on v3 must be rejected.
+        meta_missing, files_missing = self._base_v3(count=5, width=4, height=4)
+        del meta_missing['quats']
+        del files_missing['quats.webp']
+        with self.assertRaisesRegex(ValueError, 'Missing required compressed splat section: quats'):
+            codec.validate_compressed(_make_sog_zip(meta_missing, files_missing), 'sog', 5)
+
+        # v2 with count=5, omitted shN.count, and label 63 must be rejected (matches native reader).
+        meta_v2, files_v2 = self._base_v3(count=5, width=4, height=4)
+        meta_v2['version'] = 2
+        meta_v2['shN'] = {'bands': 1, 'codebook': [0.0], 'files': ['shN_centroids.webp', 'shN_labels.webp']}
+        files_v2['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 3, 1)
+        files_v2['shN_labels.webp'] = _lossless_rgba_webp(4, 4, {0: (63, 0, 0, 255)})
+        with self.assertRaisesRegex(ValueError, 'palette count is required'):
+            codec.validate_compressed(_make_sog_zip(meta_v2, files_v2), 'sog', 5)
+
+    def test_shn_labels_chunked_read_above_slice_reader_limit(self):
+        # Verify SliceReader succeeds when shN_labels.webp exceeds MAX_READ_BYTES.
+        import random
+        rng = random.Random(12345)
+        meta_big, files_big = self._base_v3(count=64 * 64, width=64, height=64)
+        meta_big['shN'] = {
+            'count': 4096, 'bands': 1, 'codebook': [0.0],
+            'files': ['shN_centroids.webp', 'shN_labels.webp'],
+        }
+        files_big['shN_centroids.webp'] = _minimal_vp8l_webp(64 * 3, 64)
+        # Random low-compressibility labels so encoded WebP exceeds 4 KiB.
+        pixels = {
+            i: (rng.randrange(256), rng.randrange(16), 0, 255)
+            for i in range(64 * 64)
+        }
+        files_big['shN_labels.webp'] = _lossless_rgba_webp(64, 64, pixels)
+        self.assertGreater(len(files_big['shN_labels.webp']), 4096)
+        big_stream = _make_sog_zip(meta_big, files_big)
+        orig_max = codec.codec.MAX_READ_BYTES
+        orig_chunk = codec.codec.CHUNK_BYTES
+        try:
+            codec.codec.CHUNK_BYTES = 1024
+            codec.codec.MAX_READ_BYTES = 4096
+            self.assertEqual(codec.validate_compressed(big_stream, 'sog', 64 * 64), 1)
+        finally:
+            codec.codec.MAX_READ_BYTES = orig_max
+            codec.codec.CHUNK_BYTES = orig_chunk

@@ -410,11 +410,22 @@ namespace lfs::io {
             int degree = 0;
             float scale = 1;
             bool antialiased = false;
-            Tensor means, sh0, shN, scaling, rotation, opacity;
-            Tensor device_means, device_sh0, device_shN, device_scaling, device_rotation, device_opacity;
+            Tensor means, sh0, shN, scaling, rotation, opacity, opacity_linear;
+            Tensor device_means, device_sh0, device_shN, device_scaling, device_rotation, device_opacity, device_opacity_linear;
             size_t size() const { return means.is_valid() ? means.size(0) : 0; }
             explicit HostSplats(const SplatData& s, bool resident = false)
-                : degree(s.get_max_sh_degree()), scale(s.get_scene_scale()), antialiased(s.is_antialiased()), means(s.means().to_pageable_host()), sh0(resident ? Tensor{} : s.sh0().to_pageable_host()), shN(resident ? Tensor{} : s.shN_canonical_cpu()), scaling(s.scaling_raw().to_pageable_host()), rotation(s.rotation_raw().to_pageable_host()), opacity(resident ? Tensor{} : s.opacity_raw().to_pageable_host()) {
+                : degree(s.get_max_sh_degree()),
+                  scale(s.get_scene_scale()),
+                  antialiased(s.is_antialiased()),
+                  means(s.means().to_pageable_host()),
+                  sh0(resident ? Tensor{} : s.sh0().to_pageable_host()),
+                  shN(resident ? Tensor{} : s.shN_canonical_cpu()),
+                  scaling(s.scaling_raw().to_pageable_host()),
+                  rotation(s.rotation_raw().to_pageable_host()),
+                  opacity(resident ? Tensor{} : s.opacity_raw().to_pageable_host()),
+                  opacity_linear((!resident && s.has_linear_opacity())
+                                     ? s.opacity_linear_raw().to_pageable_host()
+                                     : Tensor{}) {
                 if (resident) {
                     const auto borrow_cuda = [](const Tensor& t) {
                         return t.device() == Device::CUDA ? t : t.cuda();
@@ -427,6 +438,8 @@ namespace lfs::io {
                     device_scaling = borrow_cuda(s.scaling_raw());
                     device_rotation = borrow_cuda(s.rotation_raw());
                     device_opacity = borrow_cuda(s.opacity_raw());
+                    if (s.has_linear_opacity())
+                        device_opacity_linear = borrow_cuda(s.opacity_linear_raw());
                 }
             }
             HostSplats() = default;
@@ -440,18 +453,21 @@ namespace lfs::io {
                 auto rest = degree ? gather(shN, device_shN) : Tensor::empty({rows.size(), 0, 3}, Device::CUDA);
                 SplatData out(degree, gather(means, device_means), gather(sh0, device_sh0), std::move(rest), gather(scaling, device_scaling), gather(rotation, device_rotation), gather(opacity, device_opacity), scale);
                 out.set_antialiased(antialiased);
+                if (resident ? device_opacity_linear.is_valid() : opacity_linear.is_valid())
+                    out.set_opacity_linear(gather(opacity_linear, device_opacity_linear));
                 return out;
             }
             void filter(const Tensor& keep) {
-                for (auto* t : {&means, &sh0, &scaling, &rotation, &opacity})
+                for (auto* t : {&means, &sh0, &scaling, &rotation, &opacity, &opacity_linear})
                     if (t->is_valid())
                         *t = t->index_select(0, keep);
                 if (degree && shN.is_valid())
                     shN = shN.index_select(0, keep);
                 if (device_means.is_valid()) {
                     const auto ids = keep.cuda();
-                    for (auto* t : {&device_means, &device_sh0, &device_scaling, &device_rotation, &device_opacity})
-                        *t = t->index_select(0, ids);
+                    for (auto* t : {&device_means, &device_sh0, &device_scaling, &device_rotation, &device_opacity, &device_opacity_linear})
+                        if (t->is_valid())
+                            *t = t->index_select(0, ids);
                     if (degree)
                         device_shN = device_shN.index_select(0, ids);
                 }
@@ -462,18 +478,20 @@ namespace lfs::io {
             size_t count = 0;
             bool all_antialiased = false;
             bool saw_nonempty = false;
+            bool any_linear_opacity = false;
             const size_t meta_limit = std::min(parts.size(), metadata_part_count);
             for (size_t idx = 0; idx < parts.size(); ++idx) {
                 const auto& p = parts[idx];
                 degree = std::max(degree, p.degree);
                 count += p.size();
+                any_linear_opacity = any_linear_opacity || p.opacity_linear.is_valid();
                 if (idx < meta_limit && p.size() > 0) {
                     all_antialiased = saw_nonempty ? (all_antialiased && p.antialiased) : p.antialiased;
                     saw_nonempty = true;
                 }
             }
             const size_t k = (degree + 1) * (degree + 1) - 1;
-            std::vector<Tensor> means, sh0, scaling, rotation, opacity;
+            std::vector<Tensor> means, sh0, scaling, rotation, opacity, opacity_linear;
             auto shN = Tensor::zeros({count, k, 3}, Device::CPU);
             size_t offset = 0;
             auto* rest = shN.ptr<float>();
@@ -483,6 +501,12 @@ namespace lfs::io {
                 scaling.push_back(p.scaling);
                 rotation.push_back(p.rotation);
                 opacity.push_back(p.opacity.reshape({static_cast<int>(p.size()), 1}));
+                if (any_linear_opacity) {
+                    opacity_linear.push_back(
+                        p.opacity_linear.is_valid()
+                            ? p.opacity_linear.reshape({static_cast<int>(p.size()), 1})
+                            : p.opacity.reshape({static_cast<int>(p.size()), 1}).sigmoid());
+                }
                 const size_t pk = (p.degree + 1) * (p.degree + 1) - 1;
                 if (pk) {
                     const auto* source = p.shN.ptr<float>();
@@ -495,6 +519,8 @@ namespace lfs::io {
                 return SplatData(0, Tensor::empty({0, 3}, Device::CUDA), Tensor::empty({0, 1, 3}, Device::CUDA), Tensor::empty({0, 0, 3}, Device::CUDA), Tensor::empty({0, 3}, Device::CUDA), Tensor::empty({0, 4}, Device::CUDA), Tensor::empty({0, 1}, Device::CUDA), 1);
             SplatData out(degree, Tensor::cat(means).cuda(), Tensor::cat(sh0).cuda(), shN.cuda(), Tensor::cat(scaling).cuda(), Tensor::cat(rotation).cuda(), Tensor::cat(opacity).cuda(), 1);
             out.set_antialiased(all_antialiased);
+            if (any_linear_opacity && !opacity_linear.empty())
+                out.set_opacity_linear(Tensor::cat(opacity_linear).cuda());
             return out;
         }
         struct Bound {
@@ -892,6 +918,7 @@ namespace lfs::io {
                 const auto gathered = Clock::now();
                 SogEncodeOptions encode;
                 encode.output_path = temp.path / fs::path(filenames[f]).parent_path();
+                encode.version = o.version;
                 encode.kmeans_iterations = o.kmeans_iterations;
                 encode.use_gpu = o.use_gpu;
                 encode.provenance = stamp;
@@ -1020,89 +1047,193 @@ namespace lfs::io {
         }
     }
 
+    namespace {
+        struct ZipMemberRecord {
+            std::uint64_t uncompressed = 0, compressed = 0, offset = 0;
+            std::uint64_t method = 0;
+        };
+
+        Result<std::map<std::string, ZipMemberRecord>> read_zip_directory(
+            const std::uint64_t size,
+            const ByteRangeReader& read_at,
+            bool* webp_stored_out = nullptr) {
+            const auto invalid = [](const char* what) {
+                return make_error(ErrorCode::INVALID_DATASET, std::string("Invalid SOG/SSOG archive: ") + what);
+            };
+            const auto read = [&](const std::uint64_t offset, const std::uint64_t length, std::vector<std::byte>& out) {
+                if (offset > size || length > size - offset)
+                    return false;
+                out.resize(static_cast<std::size_t>(length));
+                return read_at(offset, out);
+            };
+            const auto le = [](const std::byte* p, const int bytes) {
+                std::uint64_t value = 0;
+                for (int i = bytes - 1; i >= 0; --i)
+                    value = value << 8 | std::to_integer<std::uint64_t>(p[i]);
+                return value;
+            };
+            constexpr std::uint64_t kEndRecord = 22, kLocator = 20, kMaxDirectory = 64ull << 20;
+            if (size < kEndRecord)
+                return invalid("too small");
+            std::vector<std::byte> tail;
+            const auto tail_size = std::min<std::uint64_t>(size, kEndRecord + 0xFFFF + kLocator);
+            if (!read(size - tail_size, tail_size, tail))
+                return invalid("unreadable");
+            std::optional<std::size_t> end;
+            for (std::size_t i = tail.size() - kEndRecord + 1; i-- > 0;)
+                if (le(&tail[i], 4) == 0x06054b50) {
+                    end = i;
+                    break;
+                }
+            if (!end)
+                return invalid("no central directory");
+            std::uint64_t entries = le(&tail[*end + 10], 2), directory_size = le(&tail[*end + 12], 4),
+                          directory_offset = le(&tail[*end + 16], 4);
+            if (entries == 0xFFFF || directory_size == 0xFFFFFFFF || directory_offset == 0xFFFFFFFF) {
+                std::vector<std::byte> record;
+                if (*end < kLocator || le(&tail[*end - kLocator], 4) != 0x07064b50 ||
+                    !read(le(&tail[*end - kLocator + 8], 8), 56, record) || le(record.data(), 4) != 0x06064b50)
+                    return invalid("no ZIP64 directory");
+                entries = le(&record[32], 8);
+                directory_size = le(&record[40], 8);
+                directory_offset = le(&record[48], 8);
+            }
+            if (entries > 100'000u)
+                return invalid("too many entries");
+            std::vector<std::byte> directory;
+            if (directory_size > kMaxDirectory || !read(directory_offset, directory_size, directory))
+                return invalid("central directory out of range");
+
+            std::map<std::string, ZipMemberRecord> members;
+            std::size_t at = 0;
+            for (std::uint64_t entry = 0; entry < entries; ++entry) {
+                if (at + 46 > directory.size() || le(&directory[at], 4) != 0x02014b50)
+                    return invalid("damaged central directory");
+                const auto* header = &directory[at];
+                const auto name_length = le(header + 28, 2), extra_length = le(header + 30, 2),
+                           comment_length = le(header + 32, 2);
+                if (name_length + extra_length + comment_length > directory.size() - (at + 46))
+                    return invalid("damaged central directory");
+                ZipMemberRecord member{le(header + 24, 4), le(header + 20, 4), le(header + 42, 4), le(header + 10, 2)};
+                const auto extra_end = 46 + name_length + extra_length;
+                for (std::uint64_t x = 46 + name_length; x + 4 <= extra_end;) {
+                    const auto id = le(header + x, 2), length = le(header + x + 2, 2);
+                    if (length > extra_end - (x + 4))
+                        break;
+                    if (id == 0x0001) {
+                        auto field = x + 4;
+                        for (auto* value : {&member.uncompressed, &member.compressed, &member.offset})
+                            if (*value == 0xFFFFFFFF && field + 8 <= x + 4 + length) {
+                                *value = le(header + field, 8);
+                                field += 8;
+                            }
+                    }
+                    x += 4 + length;
+                }
+                std::string name(reinterpret_cast<const char*>(header + 46), static_cast<std::size_t>(name_length));
+                at += static_cast<std::size_t>(46 + name_length + extra_length + comment_length);
+                if (webp_stored_out && name.ends_with(".webp") && member.method != 0)
+                    *webp_stored_out = false;
+                members.insert_or_assign(std::move(name), member);
+            }
+            return members;
+        }
+
+        Result<nlohmann::json> read_zip_json_member(
+            const std::uint64_t size,
+            const ByteRangeReader& read_at,
+            const ZipMemberRecord& member,
+            const char* label) {
+            constexpr std::uint64_t kMaxMeta = 16ull << 20;
+            const auto invalid = [&](const char* what) {
+                return make_error(ErrorCode::INVALID_DATASET, std::string(label) + ": " + what);
+            };
+            const auto read = [&](const std::uint64_t offset, const std::uint64_t length, std::vector<std::byte>& out) {
+                if (offset > size || length > size - offset)
+                    return false;
+                out.resize(static_cast<std::size_t>(length));
+                return read_at(offset, out);
+            };
+            const auto le = [](const std::byte* p, const int bytes) {
+                std::uint64_t value = 0;
+                for (int i = bytes - 1; i >= 0; --i)
+                    value = value << 8 | std::to_integer<std::uint64_t>(p[i]);
+                return value;
+            };
+            std::vector<std::byte> local, packed;
+            if (member.uncompressed > kMaxMeta || member.compressed > kMaxMeta ||
+                !read(member.offset, 30, local) || le(local.data(), 4) != 0x04034b50)
+                return invalid("unreadable");
+            const std::uint64_t local_skip = 30u + le(&local[26], 2) + le(&local[28], 2);
+            if (local_skip > size - member.offset ||
+                !read(member.offset + local_skip, member.compressed, packed))
+                return invalid("unreadable");
+
+            std::string text(static_cast<std::size_t>(member.uncompressed), '\0');
+            if (member.method == 0) {
+                if (member.compressed != member.uncompressed)
+                    return invalid("size mismatch");
+                if (!packed.empty())
+                    std::memcpy(text.data(), packed.data(), packed.size());
+            } else if (member.method == 8) {
+                z_stream stream{};
+                if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
+                    return invalid("does not inflate");
+                stream.next_in = reinterpret_cast<Bytef*>(packed.data());
+                stream.avail_in = static_cast<uInt>(packed.size());
+                stream.next_out = reinterpret_cast<Bytef*>(text.data());
+                stream.avail_out = static_cast<uInt>(text.size());
+                const bool complete = inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == text.size();
+                inflateEnd(&stream);
+                if (!complete)
+                    return invalid("does not inflate");
+            } else {
+                return invalid("unsupported compression");
+            }
+            const auto json = nlohmann::json::parse(text, nullptr, false);
+            if (json.is_discarded() || !json.is_object())
+                return invalid("not a JSON object");
+            return json;
+        }
+
+        std::optional<int> parse_sog_meta_version(const nlohmann::json& json) {
+            const auto it = json.find("version");
+            if (it == json.end())
+                return 1; // legacy v1 omits version
+            if (!it->is_number_integer())
+                return std::nullopt;
+            const auto v = it->get<std::int64_t>();
+            if (v < 1 || v > 3)
+                return std::nullopt;
+            return static_cast<int>(v);
+        }
+    } // namespace
+
+    Result<int> summarize_sog_archive_version(const std::uint64_t size, const ByteRangeReader& read_at) {
+        auto members = read_zip_directory(size, read_at);
+        if (!members)
+            return std::unexpected(members.error());
+        const auto it = members->find("meta.json");
+        if (it == members->end())
+            return make_error(ErrorCode::INVALID_DATASET, "Invalid SOG archive: missing meta.json");
+        auto json = read_zip_json_member(size, read_at, it->second, "meta.json");
+        if (!json)
+            return std::unexpected(json.error());
+        const auto version = parse_sog_meta_version(*json);
+        if (!version)
+            return make_error(ErrorCode::INVALID_DATASET, "Invalid SOG archive: unsupported meta.json version");
+        return *version;
+    }
+
     Result<SsogArchiveSummary> summarize_ssog_archive(const std::uint64_t size, const ByteRangeReader& read_at) {
         const auto invalid = [](const char* what) {
             return make_error(ErrorCode::INVALID_DATASET, std::string("Invalid SSOG archive: ") + what);
         };
-        const auto read = [&](const std::uint64_t offset, const std::uint64_t length, std::vector<std::byte>& out) {
-            if (offset > size || length > size - offset)
-                return false;
-            out.resize(static_cast<std::size_t>(length));
-            return read_at(offset, out);
-        };
-        const auto le = [](const std::byte* p, const int bytes) {
-            std::uint64_t value = 0;
-            for (int i = bytes - 1; i >= 0; --i)
-                value = value << 8 | std::to_integer<std::uint64_t>(p[i]);
-            return value;
-        };
-        constexpr std::uint64_t kEndRecord = 22, kLocator = 20, kMaxDirectory = 64ull << 20, kMaxMeta = 16ull << 20;
-        if (size < kEndRecord)
-            return invalid("too small");
-        std::vector<std::byte> tail;
-        const auto tail_size = std::min<std::uint64_t>(size, kEndRecord + 0xFFFF + kLocator);
-        if (!read(size - tail_size, tail_size, tail))
-            return invalid("unreadable");
-        std::optional<std::size_t> end;
-        for (std::size_t i = tail.size() - kEndRecord + 1; i-- > 0;)
-            if (le(&tail[i], 4) == 0x06054b50) {
-                end = i;
-                break;
-            }
-        if (!end)
-            return invalid("no central directory");
-        std::uint64_t entries = le(&tail[*end + 10], 2), directory_size = le(&tail[*end + 12], 4),
-                      directory_offset = le(&tail[*end + 16], 4);
-        if (entries == 0xFFFF || directory_size == 0xFFFFFFFF || directory_offset == 0xFFFFFFFF) {
-            std::vector<std::byte> record;
-            if (*end < kLocator || le(&tail[*end - kLocator], 4) != 0x07064b50 ||
-                !read(le(&tail[*end - kLocator + 8], 8), 56, record) || le(record.data(), 4) != 0x06064b50)
-                return invalid("no ZIP64 directory");
-            entries = le(&record[32], 8);
-            directory_size = le(&record[40], 8);
-            directory_offset = le(&record[48], 8);
-        }
-        std::vector<std::byte> directory;
-        if (directory_size > kMaxDirectory || !read(directory_offset, directory_size, directory))
-            return invalid("central directory out of range");
-
-        struct Member {
-            std::uint64_t uncompressed = 0, compressed = 0, offset = 0;
-            std::uint64_t method = 0;
-        };
-        std::map<std::string, Member> members;
         SsogArchiveSummary summary;
-        std::size_t at = 0;
-        for (std::uint64_t entry = 0; entry < entries; ++entry) {
-            if (at + 46 > directory.size() || le(&directory[at], 4) != 0x02014b50)
-                return invalid("damaged central directory");
-            const auto* header = &directory[at];
-            const auto name_length = le(header + 28, 2), extra_length = le(header + 30, 2), comment_length = le(header + 32, 2);
-            if (at + 46 + name_length + extra_length + comment_length > directory.size())
-                return invalid("damaged central directory");
-            Member member{le(header + 24, 4), le(header + 20, 4), le(header + 42, 4), le(header + 10, 2)};
-            // A ZIP64 extra field carries the saturated sizes and offset, in this order.
-            const auto extra_end = 46 + name_length + extra_length;
-            for (std::uint64_t x = 46 + name_length; x + 4 <= extra_end;) {
-                const auto id = le(header + x, 2), length = le(header + x + 2, 2);
-                if (x + 4 + length > extra_end)
-                    break;
-                if (id == 0x0001) {
-                    auto field = x + 4;
-                    for (auto* value : {&member.uncompressed, &member.compressed, &member.offset})
-                        if (*value == 0xFFFFFFFF && field + 8 <= x + 4 + length) {
-                            *value = le(header + field, 8);
-                            field += 8;
-                        }
-                }
-                x += 4 + length;
-            }
-            std::string name(reinterpret_cast<const char*>(header + 46), static_cast<std::size_t>(name_length));
-            at += static_cast<std::size_t>(46 + name_length + extra_length + comment_length);
-            if (name.ends_with(".webp") && member.method != 0)
-                summary.webp_stored = false;
-            members.insert_or_assign(std::move(name), member);
-        }
+        auto members_res = read_zip_directory(size, read_at, &summary.webp_stored);
+        if (!members_res)
+            return std::unexpected(members_res.error());
+        const auto& members = *members_res;
 
         constexpr std::string_view kMeta = "lod-meta.json";
         const std::string* meta_name = nullptr;
@@ -1118,35 +1249,10 @@ namespace lfs::io {
                 is_sog_license_member(std::string_view(name).substr(root.size())) && member.uncompressed == 0)
                 summary.empty_license = true;
 
-        const auto& meta = members.at(*meta_name);
-        std::vector<std::byte> local, packed;
-        if (meta.uncompressed > kMaxMeta || meta.compressed > kMaxMeta || !read(meta.offset, 30, local) ||
-            le(local.data(), 4) != 0x04034b50 ||
-            !read(meta.offset + 30 + le(&local[26], 2) + le(&local[28], 2), meta.compressed, packed))
-            return invalid("lod-meta.json unreadable");
-        std::string text(static_cast<std::size_t>(meta.uncompressed), '\0');
-        if (meta.method == 0) {
-            if (meta.compressed != meta.uncompressed)
-                return invalid("lod-meta.json size mismatch");
-            std::memcpy(text.data(), packed.data(), packed.size());
-        } else if (meta.method == 8) {
-            z_stream stream{};
-            if (inflateInit2(&stream, -MAX_WBITS) != Z_OK)
-                return invalid("lod-meta.json does not inflate");
-            stream.next_in = reinterpret_cast<Bytef*>(packed.data());
-            stream.avail_in = static_cast<uInt>(packed.size());
-            stream.next_out = reinterpret_cast<Bytef*>(text.data());
-            stream.avail_out = static_cast<uInt>(text.size());
-            const bool complete = inflate(&stream, Z_FINISH) == Z_STREAM_END && stream.total_out == text.size();
-            inflateEnd(&stream);
-            if (!complete)
-                return invalid("lod-meta.json does not inflate");
-        } else {
-            return invalid("lod-meta.json uses an unsupported compression");
-        }
-        const auto json = nlohmann::json::parse(text, nullptr, false);
-        if (json.is_discarded() || !json.is_object())
-            return invalid("lod-meta.json is not an object");
+        auto json_res = read_zip_json_member(size, read_at, members.at(*meta_name), "lod-meta.json");
+        if (!json_res)
+            return std::unexpected(json_res.error());
+        const auto& json = *json_res;
         if (const auto counts = json.find("counts"); counts != json.end()) {
             if (!counts->is_array())
                 return invalid("lod-meta.json counts");
@@ -1154,6 +1260,34 @@ namespace lfs::io {
                 if (!count.is_number_unsigned())
                     return invalid("lod-meta.json counts");
                 summary.counts.push_back(count.get<std::size_t>());
+            }
+        }
+        // Structurally verify every unit meta.json version in the SSOG archive.
+        if (const auto filenames = json.find("filenames"); filenames != json.end()) {
+            if (!filenames->is_array() || filenames->empty() || filenames->size() > 10'000u)
+                return invalid("lod-meta.json filenames");
+            constexpr std::uint64_t kMaxTotalUnitMetaBytes = 64ull << 20;
+            std::uint64_t total_meta_bytes = 0;
+            for (const auto& item : *filenames) {
+                if (!item.is_string())
+                    return invalid("lod-meta.json filenames entry");
+                const std::string unit_path = root + item.get<std::string>();
+                const auto unit_it = members.find(unit_path);
+                if (unit_it == members.end())
+                    return invalid("missing unit meta.json");
+                if (unit_it->second.uncompressed > kMaxTotalUnitMetaBytes - total_meta_bytes)
+                    return invalid("unit meta.json total size exceeds limit");
+                total_meta_bytes += unit_it->second.uncompressed;
+                auto unit_json = read_zip_json_member(size, read_at, unit_it->second, "unit meta.json");
+                if (!unit_json)
+                    return std::unexpected(unit_json.error());
+                const auto version = parse_sog_meta_version(*unit_json);
+                if (!version)
+                    return invalid("unsupported unit meta.json version");
+                summary.min_unit_sog_version =
+                    summary.min_unit_sog_version ? std::min(*summary.min_unit_sog_version, *version) : *version;
+                summary.max_unit_sog_version =
+                    summary.max_unit_sog_version ? std::max(*summary.max_unit_sog_version, *version) : *version;
             }
         }
         return summary;

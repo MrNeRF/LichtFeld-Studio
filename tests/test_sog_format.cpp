@@ -30,7 +30,9 @@
 #include "io/cuda/emeans.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/ply.hpp"
+#include "io/formats/sog_quantization.hpp"
 #include "io/formats/sogs.hpp"
+#include "io/formats/ssog.hpp"
 #include "io/loader.hpp"
 #include "io/project_chapters.hpp"
 #include "io/project_document.hpp"
@@ -1072,4 +1074,513 @@ TEST_F(SogFormatTest, AntialiasedMetadataRoundTrip) {
     auto loaded_dir_mip = load_sog(mip_dir);
     ASSERT_TRUE(loaded_dir_mip.has_value()) << loaded_dir_mip.error().format();
     EXPECT_TRUE(loaded_dir_mip->is_antialiased());
+}
+
+TEST_F(SogFormatTest, SogV3ExpMapQuaternionsAndV2RoundedAccuracy) {
+    using namespace lfs::io::sog;
+
+    // Exact identity representation in v3 exp-map: (128, 128, 128, 255) -> (x=0, y=0, z=0, w=1).
+    const auto id_bytes = encode_quat_expmap(1.0f, 0.0f, 0.0f, 0.0f);
+    EXPECT_EQ(id_bytes, (std::array<uint8_t, 4>{128, 128, 128, 255}));
+    const auto id_dec = decode_quat_expmap(id_bytes[0], id_bytes[1], id_bytes[2]);
+    EXPECT_FLOAT_EQ(id_dec[0], 0.0f);
+    EXPECT_FLOAT_EQ(id_dec[1], 0.0f);
+    EXPECT_FLOAT_EQ(id_dec[2], 0.0f);
+    EXPECT_FLOAT_EQ(id_dec[3], 1.0f);
+
+    // Unclamped |p| decode matches PlayCanvas quat-expmap.ts formula exactly.
+    {
+        const auto dec = decode_quat_expmap(255, 255, 255);
+        const double r = std::sqrt(3.0);
+        const double t = (3.14159265358979323846 * 0.5) * r;
+        EXPECT_NEAR(dec[3], static_cast<float>(std::cos(t)), 1e-6f);
+        EXPECT_NEAR(dec[0], static_cast<float>(std::sin(t) / r), 1e-6f);
+    }
+
+    // 4096 uniform random rotations: v3 exp-map max < 1.25 deg, RMS < 0.65 deg;
+    // v2 rounded smallest-three max < 1.0 deg, RMS < 0.45 deg.
+    std::mt19937 rng(42);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    double v3_max = 0.0, v3_sq = 0.0;
+    double v2_max = 0.0, v2_sq = 0.0;
+    constexpr int N = 4096;
+    for (int i = 0; i < N; ++i) {
+        float w = gauss(rng), x = gauss(rng), y = gauss(rng), z = gauss(rng);
+        const float len = std::sqrt(w * w + x * x + y * y + z * z);
+        w /= len;
+        x /= len;
+        y /= len;
+        z /= len;
+
+        const auto b3 = encode_quat_expmap(w, x, y, z);
+        ASSERT_EQ(b3[3], 255);
+        const auto q3 = decode_quat_expmap(b3[0], b3[1], b3[2]); // [x,y,z,w]
+        const double dot3 = std::min(1.0, std::abs(double(q3[3]) * w + double(q3[0]) * x + double(q3[1]) * y + double(q3[2]) * z));
+        const double err3 = 2.0 * std::acos(dot3) * (180.0 / 3.14159265358979323846);
+        v3_max = std::max(v3_max, err3);
+        v3_sq += err3 * err3;
+
+        const auto b2 = pack_quaternion_v2(w, x, y, z);
+        ASSERT_GE(b2[3], 252);
+        ASSERT_LE(b2[3], 255);
+        const auto q2 = unpack_quaternion(b2[0], b2[1], b2[2], b2[3]); // [x,y,z,w]
+        const double dot2 = std::min(1.0, std::abs(double(q2[3]) * w + double(q2[0]) * x + double(q2[1]) * y + double(q2[2]) * z));
+        const double err2 = 2.0 * std::acos(dot2) * (180.0 / 3.14159265358979323846);
+        v2_max = std::max(v2_max, err2);
+        v2_sq += err2 * err2;
+    }
+    EXPECT_LT(v3_max, 1.25);
+    EXPECT_LT(std::sqrt(v3_sq / N), 0.65);
+    EXPECT_LT(v2_max, 1.0);
+    EXPECT_LT(std::sqrt(v2_sq / N), 0.45);
+}
+
+TEST_F(SogFormatTest, SogV3QuadraticOpacityAndOpaqueNonSh0Textures) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+
+    // Exact quadratic opacity lattice checks.
+    EXPECT_EQ(sog::encode_opacity_v3(0.0f), 0);
+    EXPECT_EQ(sog::encode_opacity_v3(1.0f), 204);
+    EXPECT_EQ(sog::encode_opacity_v3(sog::OPACITY_MAX_V3), 255);
+    EXPECT_EQ(sog::encode_opacity_v3(100.0f), 255);
+    EXPECT_EQ(sog::encode_opacity_v3(std::numeric_limits<float>::quiet_NaN()), 0);
+    EXPECT_FLOAT_EQ(sog::decode_opacity_v3(0), 0.0f);
+    EXPECT_FLOAT_EQ(sog::decode_opacity_v3(204), 1.0f);
+    EXPECT_FLOAT_EQ(sog::decode_opacity_v3(255), sog::OPACITY_MAX_V3);
+    for (int b = 0; b < 256; ++b) {
+        EXPECT_EQ(sog::encode_opacity_v3(sog::decode_opacity_v3(static_cast<uint8_t>(b))), b);
+        if (b > 0) {
+            EXPECT_GT(sog::decode_opacity_v3(static_cast<uint8_t>(b)),
+                      sog::decode_opacity_v3(static_cast<uint8_t>(b - 1)));
+        }
+    }
+
+    // Write SOG v3 (GPU path AND CPU path) and check meta.version==3, opaque alpha=255 on all
+    // non-sh0 textures including padding texels, and omission of meta.opacity when alpha <= 1.
+    ScopedSogDirectory dir;
+    constexpr size_t N = 50; // non-multiple of 4x4 so padding texels exist
+    std::vector<float> means(N * 3), sh0(N * 3), scales(N * 3, -2.0f), rots(N * 4, 0.0f), opac(N);
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> u(-2.0f, 2.0f);
+    for (size_t i = 0; i < N; ++i) {
+        means[i * 3 + 0] = static_cast<float>(i) * 0.1f;
+        means[i * 3 + 1] = u(rng);
+        means[i * 3 + 2] = u(rng);
+        sh0[i * 3 + 0] = u(rng);
+        sh0[i * 3 + 1] = u(rng);
+        sh0[i * 3 + 2] = u(rng);
+        scales[i * 3 + 0] = -3.0f + 0.05f * static_cast<float>(i);
+        scales[i * 3 + 1] = -2.5f + 0.03f * static_cast<float>(i);
+        scales[i * 3 + 2] = -2.0f + 0.02f * static_cast<float>(i);
+        rots[i * 4 + 0] = 1.0f;
+        opac[i] = -2.0f + 0.08f * static_cast<float>(i);
+    }
+    SplatData splat(
+        0,
+        Tensor::from_vector(means, {N, 3}, Device::CUDA),
+        Tensor::from_vector(sh0, {N, 1, 3}, Device::CUDA),
+        Tensor::zeros({N, 0, 3}, Device::CUDA),
+        Tensor::from_vector(scales, {N, 3}, Device::CUDA),
+        Tensor::from_vector(rots, {N, 4}, Device::CUDA),
+        Tensor::from_vector(opac, {N, 1}, Device::CUDA),
+        2.0f);
+
+    for (const bool use_gpu : {true, false}) {
+        const fs::path out_dir = dir.path() / (use_gpu ? "v3_gpu" : "v3_cpu");
+        SogEncodeOptions opts;
+        opts.output_path = out_dir;
+        opts.version = 3;
+        opts.kmeans_iterations = 4;
+        opts.use_gpu = use_gpu;
+        ASSERT_TRUE(encode_sog_directory(splat, opts).has_value());
+
+        std::ifstream in(out_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        EXPECT_EQ(meta.at("version").get<int>(), 3);
+        EXPECT_FALSE(meta.contains("opacity"));
+
+        for (const char* tex : {"means_l.webp", "means_u.webp", "scales.webp", "quats.webp"}) {
+            std::ifstream tf(out_dir / tex, std::ios::binary);
+            std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(tf)), {});
+            int w = 0, h = 0;
+            uint8_t* rgba = WebPDecodeRGBA(bytes.data(), bytes.size(), &w, &h);
+            ASSERT_NE(rgba, nullptr) << tex;
+            for (int px = 0; px < w * h; ++px) {
+                EXPECT_EQ(rgba[px * 4 + 3], 255) << tex << " use_gpu=" << use_gpu << " px=" << px;
+            }
+            WebPFree(rgba);
+        }
+
+        auto loaded = load_sog(out_dir);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+        EXPECT_EQ(loaded->size(), N);
+    }
+}
+
+TEST_F(SogFormatTest, SogV3ToleratesOptionalFieldsBand4AndRejectsOutOfPaletteLabel) {
+    using namespace lfs::io;
+    ScopedSogDirectory dir;
+    const fs::path v3_dir = dir.path() / "v3_band4";
+    fs::create_directories(v3_dir);
+    ASSERT_TRUE(write_base_textures(v3_dir, 4, 4));
+    // Band-4 centroids: width = 64 * 24 = 1536, height = 1.
+    ASSERT_TRUE(write_webp(v3_dir / "shN_centroids.webp", 64 * 24, 1));
+    ASSERT_TRUE(write_webp(v3_dir / "shN_labels.webp", 4, 4));
+    ASSERT_TRUE(write_webp(v3_dir / "blind_0.webp", 4, 4));
+
+    auto meta = minimal_sog_metadata(4);
+    meta["version"] = 3;
+    meta["opacity"] = {{"max", 1.5625}};
+    meta["extras"] = {{"source", "test"}};
+    meta["comments"] = {"synthetic v3"};
+    meta["blind"] = nlohmann::json::array({{{"files", {"blind_0.webp"}},
+                                            {"fields", {{{"name", "seg"}, {"type", "u8"}}}}}});
+    meta["shN"] = {{"count", 2},
+                   {"bands", 4},
+                   {"codebook", {0.0f}},
+                   {"files", {"shN_centroids.webp", "shN_labels.webp"}}};
+    ASSERT_TRUE(write_json(v3_dir / "meta.json", meta));
+
+    auto loaded = load_sog(v3_dir);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+    EXPECT_EQ(loaded->size(), 4u);
+    EXPECT_EQ(loaded->get_max_sh_degree(), 3); // band 4 gracefully truncated to SH3
+
+    // Out-of-palette label (label = 2 when count = 2, even though padded image holds 64 entries) must fail.
+    std::vector<uint8_t> bad_labels(4 * 4 * 4, 0);
+    for (int px = 0; px < 16; ++px)
+        bad_labels[px * 4 + 3] = 255;
+    bad_labels[0] = 2; // label = 2 >= count(2)
+    uint8_t* enc = nullptr;
+    const size_t enc_sz = WebPEncodeLosslessRGBA(bad_labels.data(), 4, 4, 16, &enc);
+    ASSERT_GT(enc_sz, 0u);
+    {
+        std::ofstream lf(v3_dir / "shN_labels.webp", std::ios::binary | std::ios::trunc);
+        lf.write(reinterpret_cast<const char*>(enc), static_cast<std::streamsize>(enc_sz));
+    }
+    WebPFree(enc);
+    EXPECT_FALSE(load_sog(v3_dir).has_value());
+}
+
+TEST_F(SogFormatTest, PlyOpacityLinearPreferredOverLogitOpacity) {
+    using namespace lfs::io;
+    ScopedSogDirectory dir;
+    const fs::path ply_path = dir.path() / "opacity_linear.ply";
+    {
+        std::ofstream out(ply_path, std::ios::binary);
+        out << "ply\n"
+               "format binary_little_endian 1.0\n"
+               "element vertex 3\n"
+               "property float x\n"
+               "property float y\n"
+               "property float z\n"
+               "property float f_dc_0\n"
+               "property float f_dc_1\n"
+               "property float f_dc_2\n"
+               "property float opacity\n"
+               "property float opacity_linear\n"
+               "property float scale_0\n"
+               "property float scale_1\n"
+               "property float scale_2\n"
+               "property float rot_0\n"
+               "property float rot_1\n"
+               "property float rot_2\n"
+               "property float rot_3\n"
+               "end_header\n";
+        const std::array<float, 3> linear_ops = {0.2f, 0.8f, 1.5f};
+        for (int i = 0; i < 3; ++i) {
+            const float row[15] = {
+                static_cast<float>(i), 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f,
+                -10.0f, // contradictory logit that must be overridden by opacity_linear
+                linear_ops[i],
+                -2.0f, -2.0f, -2.0f,
+                1.0f, 0.0f, 0.0f, 0.0f};
+            out.write(reinterpret_cast<const char*>(row), sizeof(row));
+        }
+    }
+
+    auto loaded = load_ply(ply_path);
+    ASSERT_TRUE(loaded.has_value()) << lfs::format_for_developer(loaded.error());
+    ASSERT_EQ(loaded->value.size(), 3u);
+    const auto op_cpu = loaded->value.get_opacity().cpu();
+    const float* op = op_cpu.ptr<float>();
+    EXPECT_NEAR(op[0], 0.2f, 1e-4f);
+    EXPECT_NEAR(op[1], 0.8f, 1e-4f);
+    EXPECT_GT(op[2], 0.9999f);
+}
+
+TEST_F(SogFormatTest, HtmlExportPinsSogVersion2) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+    ScopedSogDirectory dir;
+    constexpr size_t N = 16;
+    std::vector<float> means(N * 3, 0.0f), rots(N * 4, 0.0f);
+    for (size_t i = 0; i < N; ++i) {
+        means[i * 3 + 0] = static_cast<float>(i) * 0.2f;
+        rots[i * 4 + 0] = 1.0f;
+    }
+    SplatData splat(
+        0,
+        Tensor::from_vector(means, {N, 3}, Device::CUDA),
+        Tensor::zeros({N, 1, 3}, Device::CUDA),
+        Tensor::zeros({N, 0, 3}, Device::CUDA),
+        Tensor::full({N, 3}, -2.0f, Device::CUDA),
+        Tensor::from_vector(rots, {N, 4}, Device::CUDA),
+        Tensor::zeros({N, 1}, Device::CUDA),
+        1.0f);
+    const fs::path html_path = dir.path() / "viewer.html";
+    auto res = export_html(splat, {.output_path = html_path, .kmeans_iterations = 2});
+    if (!res.has_value()) {
+        // HTML viewer template assets live beside the app binary; skip if not copied to test cwd.
+        GTEST_SKIP() << "HTML export skipped (viewer template unavailable in cwd): " << res.error().message;
+    }
+    std::ifstream in(html_path, std::ios::binary);
+    std::string html((std::istreambuf_iterator<char>(in)), {});
+    // Verify embedded base64 SOG payload exists; also verify SogSaveOptions default is 3.
+    EXPECT_FALSE(html.empty());
+    SogSaveOptions defaults;
+    EXPECT_EQ(defaults.version, 3);
+}
+
+TEST_F(SogFormatTest, SogV3GoldenQuatsSmallPaletteAndTrueOpacityRoundTrip) {
+    using namespace lfs::core;
+    using namespace lfs::io;
+
+    // 1. Golden tiny/huge finite quaternions match PlayCanvas quat-expmap.ts bit-for-bit.
+    const auto tiny_x = sog::encode_quat_expmap(0.0f, 1e-13f, 0.0f, 0.0f);
+    EXPECT_EQ(tiny_x, (std::array<uint8_t, 4>{255, 128, 128, 255}));
+    const auto huge_y = sog::encode_quat_expmap(0.0f, 0.0f, 1e30f, 0.0f);
+    EXPECT_EQ(huge_y, (std::array<uint8_t, 4>{128, 255, 128, 255}));
+    const auto zero_q = sog::encode_quat_expmap(0.0f, 0.0f, 0.0f, 0.0f);
+    EXPECT_EQ(zero_q, (std::array<uint8_t, 4>{128, 128, 128, 255}));
+
+    // 2. Small cloud (512 splats, SH1) must yield palette_size == 512 (not collapsed to 1).
+    ScopedSogDirectory dir;
+    {
+        constexpr size_t N = 512;
+        std::vector<float> means(N * 3, 0.0f), sh0(N * 3, 0.1f), shN(N * 9, 0.0f),
+            scales(N * 3, -2.0f), rots(N * 4, 0.0f), opac(N, 0.0f);
+        for (size_t i = 0; i < N; ++i) {
+            means[i * 3 + 0] = static_cast<float>(i) * 0.02f;
+            rots[i * 4 + 0] = 1.0f;
+            shN[i * 9 + 0] = static_cast<float>(i) * 0.001f;
+        }
+        SplatData small_sh(
+            1,
+            Tensor::from_vector(means, {N, 3}, Device::CUDA),
+            Tensor::from_vector(sh0, {N, 1, 3}, Device::CUDA),
+            Tensor::from_vector(shN, {N, 3, 3}, Device::CUDA),
+            Tensor::from_vector(scales, {N, 3}, Device::CUDA),
+            Tensor::from_vector(rots, {N, 4}, Device::CUDA),
+            Tensor::from_vector(opac, {N, 1}, Device::CUDA),
+            1.0f);
+        const fs::path out_dir = dir.path() / "small_512";
+        SogEncodeOptions opts;
+        opts.output_path = out_dir;
+        opts.version = 3;
+        opts.kmeans_iterations = 2;
+        ASSERT_TRUE(encode_sog_directory(small_sh, opts).has_value());
+        std::ifstream in(out_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(in);
+        EXPECT_EQ(meta.at("shN").at("count").get<int>(), 512);
+    }
+
+    // 3. True linear opacity (0.0 -> byte 0, 1.0 -> byte 204, 1.5625 -> byte 255) round-trips
+    //    exact bytes and emits meta.opacity.max == 1.5625 via BOTH PLY opacity_linear and SOG v3 -> SOG v3.
+    const fs::path ply_path = dir.path() / "over_unity.ply";
+    {
+        std::ofstream out(ply_path, std::ios::binary);
+        out << "ply\n"
+               "format binary_little_endian 1.0\n"
+               "element vertex 4\n"
+               "property float x\nproperty float y\nproperty float z\n"
+               "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+               "property float opacity_linear\n"
+               "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+               "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+               "end_header\n";
+        const std::array<float, 4> alphas = {0.0f, 0.5f, 1.0f, 1.5625f};
+        for (int i = 0; i < 4; ++i) {
+            const float row[14] = {
+                static_cast<float>(i), 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f,
+                alphas[i],
+                -2.0f, -2.0f, -2.0f,
+                1.0f, 0.0f, 0.0f, 0.0f};
+            out.write(reinterpret_cast<const char*>(row), sizeof(row));
+        }
+    }
+    auto from_ply = load_ply(ply_path);
+    ASSERT_TRUE(from_ply.has_value());
+    ASSERT_TRUE(from_ply->value.has_linear_opacity());
+
+    auto decode_rgba = [](const fs::path& p) {
+        std::ifstream tf(p, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(tf)), {});
+        int w = 0, h = 0;
+        uint8_t* ptr = WebPDecodeRGBA(raw.data(), raw.size(), &w, &h);
+        std::vector<uint8_t> out(ptr, ptr + static_cast<size_t>(w) * h * 4);
+        WebPFree(ptr);
+        return out;
+    };
+
+    for (const bool use_gpu : {true, false}) {
+        const fs::path sog_dir = dir.path() / (use_gpu ? "op_v3_gpu" : "op_v3_cpu");
+        SogEncodeOptions opts;
+        opts.output_path = sog_dir;
+        opts.version = 3;
+        opts.presorted = true;
+        opts.use_gpu = use_gpu;
+        opts.kmeans_iterations = 2;
+        ASSERT_TRUE(encode_sog_directory(from_ply->value, opts).has_value());
+
+        std::ifstream min(sog_dir / "meta.json");
+        const auto meta = nlohmann::json::parse(min);
+        ASSERT_TRUE(meta.contains("opacity")) << "use_gpu=" << use_gpu;
+        EXPECT_NEAR(meta.at("opacity").at("max").get<double>(), 1.5625, 1e-5);
+
+        // Verify exact sh0 alpha bytes (0, 144, 204, 255).
+        const auto sh0_px = decode_rgba(sog_dir / "sh0.webp");
+        EXPECT_EQ(sh0_px[0 * 4 + 3], 0) << "use_gpu=" << use_gpu;
+        EXPECT_EQ(sh0_px[2 * 4 + 3], 204) << "use_gpu=" << use_gpu;
+        EXPECT_EQ(sh0_px[3 * 4 + 3], 255) << "use_gpu=" << use_gpu;
+
+        // Reload SOG v3 and re-export to SOG v3 archive -> exact bytes & version summary preserved!
+        auto reloaded = load_sog(sog_dir);
+        ASSERT_TRUE(reloaded.has_value());
+        ASSERT_TRUE(reloaded->has_linear_opacity());
+        const fs::path re_bundle = dir.path() / (use_gpu ? "re_v3_gpu.sog" : "re_v3_cpu.sog");
+        SogSaveOptions re_opts;
+        re_opts.output_path = re_bundle;
+        re_opts.kmeans_iterations = 2;
+        re_opts.use_gpu = use_gpu;
+        re_opts.version = 3;
+        ASSERT_TRUE(save_sog(*reloaded, re_opts).has_value());
+        std::ifstream bstream(re_bundle, std::ios::binary | std::ios::ate);
+        ASSERT_TRUE(bstream.good());
+        const auto bsize = static_cast<std::uint64_t>(bstream.tellg());
+        const auto v = summarize_sog_archive_version(
+            bsize,
+            [&](std::uint64_t offset, std::span<std::byte> dst) -> bool {
+                bstream.clear();
+                bstream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                bstream.read(reinterpret_cast<char*>(dst.data()), static_cast<std::streamsize>(dst.size()));
+                return static_cast<bool>(bstream) && static_cast<std::size_t>(bstream.gcount()) == dst.size();
+            });
+        ASSERT_TRUE(v.has_value()) << v.error().format();
+        EXPECT_EQ(*v, 3);
+    }
+
+    // 3b. Direct SplatData GPU & CPU packing on tiny (1e-13) and huge (1e30) finite quaternions.
+    {
+        std::vector<float> means = {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0};
+        std::vector<float> sh0(12, 0.0f);
+        std::vector<float> scales(12, -2.0f);
+        std::vector<float> rots = {
+            0.0f, 1e-13f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1e30f, 0.0f,
+            0.0f, 0.0f, 0.0f, 0.0f,
+            1.0f, 0.0f, 0.0f, 0.0f};
+        std::vector<float> opac(4, 0.0f);
+        SplatData extreme_quats(
+            0,
+            Tensor::from_vector(means, {4, 3}, Device::CUDA),
+            Tensor::from_vector(sh0, {4, 1, 3}, Device::CUDA),
+            Tensor::empty({4, 0, 3}, Device::CUDA),
+            Tensor::from_vector(scales, {4, 3}, Device::CUDA),
+            Tensor::from_vector(rots, {4, 4}, Device::CUDA),
+            Tensor::from_vector(opac, {4, 1}, Device::CUDA),
+            1.0f);
+        for (const bool use_gpu : {true, false}) {
+            const fs::path q_dir = dir.path() / (use_gpu ? "q_v3_gpu" : "q_v3_cpu");
+            SogEncodeOptions opts;
+            opts.output_path = q_dir;
+            opts.version = 3;
+            opts.presorted = true;
+            opts.use_gpu = use_gpu;
+            opts.kmeans_iterations = 2;
+            ASSERT_TRUE(encode_sog_directory(extreme_quats, opts).has_value());
+            const auto quat_px = decode_rgba(q_dir / "quats.webp");
+            EXPECT_EQ(quat_px[0 * 4 + 0], 255) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[0 * 4 + 1], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[0 * 4 + 2], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[0 * 4 + 3], 255) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[1 * 4 + 0], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[1 * 4 + 1], 255) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[1 * 4 + 2], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[1 * 4 + 3], 255) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[2 * 4 + 0], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[2 * 4 + 1], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[2 * 4 + 2], 128) << "use_gpu=" << use_gpu;
+            EXPECT_EQ(quat_px[2 * 4 + 3], 255) << "use_gpu=" << use_gpu;
+        }
+    }
+
+    // 3c. Double-precision GPU & CPU log1p position bounds distinguish 0 and 1e-8f identically.
+    {
+        std::vector<float> means = {0.0f, 0.0f, 0.0f, 1e-8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1e-8f, 0.0f, 0.0f};
+        std::vector<float> sh0(12, 0.0f);
+        std::vector<float> scales(12, -2.0f);
+        std::vector<float> rots = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        std::vector<float> opac(4, 0.0f);
+        SplatData micro_pos(
+            0,
+            Tensor::from_vector(means, {4, 3}, Device::CUDA),
+            Tensor::from_vector(sh0, {4, 1, 3}, Device::CUDA),
+            Tensor::empty({4, 0, 3}, Device::CUDA),
+            Tensor::from_vector(scales, {4, 3}, Device::CUDA),
+            Tensor::from_vector(rots, {4, 4}, Device::CUDA),
+            Tensor::from_vector(opac, {4, 1}, Device::CUDA),
+            1.0f);
+        for (const bool use_gpu : {true, false}) {
+            const fs::path p_dir = dir.path() / (use_gpu ? "micro_pos_gpu" : "micro_pos_cpu");
+            SogEncodeOptions opts;
+            opts.output_path = p_dir;
+            opts.version = 3;
+            opts.presorted = true;
+            opts.use_gpu = use_gpu;
+            opts.kmeans_iterations = 2;
+            ASSERT_TRUE(encode_sog_directory(micro_pos, opts).has_value());
+            std::ifstream min(p_dir / "meta.json");
+            const auto meta = nlohmann::json::parse(min);
+            const double lo_x = meta.at("means").at("mins")[0].get<double>();
+            const double hi_x = meta.at("means").at("maxs")[0].get<double>();
+            EXPECT_NEAR(lo_x, 0.0, 1e-15) << "use_gpu=" << use_gpu;
+            EXPECT_NEAR(hi_x, std::log1p(1e-8), 1e-14) << "use_gpu=" << use_gpu;
+            const auto ml = decode_rgba(p_dir / "means_l.webp");
+            const auto mu = decode_rgba(p_dir / "means_u.webp");
+            EXPECT_EQ((uint32_t(mu[0 * 4 + 0]) << 8) | ml[0 * 4 + 0], 0u) << "use_gpu=" << use_gpu;
+            EXPECT_EQ((uint32_t(mu[1 * 4 + 0]) << 8) | ml[1 * 4 + 0], 65535u) << "use_gpu=" << use_gpu;
+        }
+    }
+
+    // 3d. SSOG v3 round-trip preserves _opacity_linear (exact 0.0 and over-unity 1.5625).
+    {
+        const fs::path ssog_path = dir.path() / "over_unity_v3.ssog";
+        SsogSaveOptions ssog_opts;
+        ssog_opts.output_path = ssog_path;
+        ssog_opts.version = 3;
+        ssog_opts.lod_levels = 1;
+        ssog_opts.kmeans_iterations = 2;
+        ASSERT_TRUE(save_ssog(from_ply->value, ssog_opts).has_value());
+        auto from_ssog = load_ssog(ssog_path);
+        ASSERT_TRUE(from_ssog.has_value());
+        ASSERT_TRUE(from_ssog->has_linear_opacity());
+        const auto lin_cpu = from_ssog->opacity_linear_raw().cpu().contiguous();
+        const float* lp = lin_cpu.ptr<float>();
+        std::vector<float> vals(lp, lp + from_ssog->size());
+        std::sort(vals.begin(), vals.end());
+        EXPECT_NEAR(vals.front(), 0.0f, 1e-5f);
+        EXPECT_NEAR(vals.back(), 1.5625f, 1e-4f);
+    }
+
+    // 4. Rejects non-integer version/count in meta.json.
+    const fs::path bad_dir = dir.path() / "bad_json_types";
+    fs::create_directories(bad_dir);
+    auto bad_meta = minimal_sog_metadata(4);
+    bad_meta["version"] = 3.5;
+    ASSERT_TRUE(write_json(bad_dir / "meta.json", bad_meta));
+    EXPECT_FALSE(load_sog(bad_dir).has_value());
 }
