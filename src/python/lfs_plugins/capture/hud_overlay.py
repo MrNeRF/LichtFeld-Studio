@@ -9,6 +9,7 @@ import os
 import lichtfeld as lf
 
 from . import controller as controller_mod
+from .camera_director import resolve_fit_metric
 
 
 def _rgba(c, a: float = 1.0) -> tuple[float, float, float, float]:
@@ -141,15 +142,8 @@ class CaptureHudOverlay(lf.ui.Panel):
 
     @staticmethod
     def _has_high_fit_error(s) -> bool:
-        snap = s.snap or {}
-        lidar_m = float(snap.get("lidar_rmse_m", 0.0) or 0.0)
-        if lidar_m > 0.15:
-            return True
-        if lidar_m <= 0.0:
-            reproj = float(snap.get("reprojection_median_px", 0.0) or snap.get("rmse", 0.0) or 0.0)
-            if reproj > 2.0:
-                return True
-        return False
+        _, _, _, is_high = resolve_fit_metric(s.snap or {})
+        return is_high
 
     @classmethod
     def _line2_alert_level(cls, s) -> str:

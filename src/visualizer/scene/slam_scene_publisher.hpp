@@ -67,6 +67,7 @@ namespace lfs::vis {
         uint64_t trajectory_generation = 0;
         uint64_t trajectory_append_publications = 0;
         uint64_t trajectory_reset_publications = 0;
+        uint64_t trajectory_decimation_builds = 0;
         size_t trajectory_update_points = 0;
         size_t trajectory_upload_bytes = 0;
         size_t trajectory_upload_bytes_total = 0;

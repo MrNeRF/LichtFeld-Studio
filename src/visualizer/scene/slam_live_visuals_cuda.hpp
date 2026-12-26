@@ -34,6 +34,7 @@ namespace lfs::vis {
         float wave_duration_sec = 2.6f;
         float wave_peak_intensity = 0.38f;
         float surface_dim = 0.0f;
+        bool write_positions = true;
         bool scan_wave_enabled = true;
         bool ceiling_cut_enabled = false;
         float ceiling_cut_dh = 0.45f;

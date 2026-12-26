@@ -1531,9 +1531,15 @@ namespace lfs::vis {
                 fillPointCloudVulkanRequest(vk_req, pc_request, preview_settings);
                 const std::uint64_t pc_revision =
                     use_multi_pc ? render_state.point_cloud_revision : cloud->render_cache_revision;
+                const std::uint64_t pc_positions_revision =
+                    use_multi_pc
+                        ? (render_state.point_cloud_positions_revision != 0
+                               ? render_state.point_cloud_positions_revision
+                               : pc_revision)
+                        : cloud->effectivePositionsRevision();
                 vk_req.positions = &cloud->means;
                 vk_req.colors = &cloud->colors;
-                vk_req.positions_revision = pc_revision;
+                vk_req.positions_revision = pc_positions_revision;
                 vk_req.colors_revision = pc_revision;
                 vk_req.transparent_background = transparent;
                 vk_req.equirectangular = false;

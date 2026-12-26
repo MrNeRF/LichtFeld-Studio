@@ -326,6 +326,7 @@ namespace lfs::rendering {
         std::vector<bool> node_visibility_mask;
         const std::vector<std::pair<size_t, size_t>>* dirty_ranges = nullptr;
         std::uint64_t data_revision = 0;
+        std::uint64_t positions_revision = 0;
         bool force_full_upload = false;
     };
 

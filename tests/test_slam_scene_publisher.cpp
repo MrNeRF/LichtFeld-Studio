@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -1946,4 +1947,224 @@ TEST(SlamScenePublisherTest, TimelineHoverAndLegendBucketHoverUpdateOverlayAndFr
 
     publisher.setHoveredLegendBucket(std::nullopt);
     EXPECT_FLOAT_EQ(lfs::vis::cameraFrustumStyle(*cam1_node->camera).color->a, 1.0f);
+}
+
+TEST(SlamScenePublisherTest, TrajectoryDecimationCacheReusedAcrossTicksAndHover) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto s = makeSnapshot(1, 0, {}, 0);
+    s->running = true;
+    s->trajectory.reserve(1200);
+    for (uint32_t i = 0; i < 1200; ++i) {
+        lfs::slam::CameraSample p;
+        p.id = i + 1;
+        p.timestamp = static_cast<double>(i) * 0.05;
+        p.center = {static_cast<double>(i) * 0.02, 0.0, std::sin(static_cast<double>(i) * 0.05)};
+        s->trajectory.push_back(p);
+    }
+    ASSERT_NO_THROW(publisher.publishSnapshot(s, scene, false));
+    const uint64_t builds_after_publish = publisher.renderCacheStats().trajectory_decimation_builds;
+    EXPECT_EQ(builds_after_publish, 1u);
+
+    // Interactive hover updates and visual ticks must reuse the cached decimation with zero rebuilds.
+    publisher.setTimelineHoverTime(12.3);
+    publisher.setHoveredLoopArc(std::pair<double, double>{1.0, 20.0});
+    publisher.setHoveredLegendBucket(0);
+    publisher.tickVisuals();
+    publisher.setTimelineHoverTime(std::nullopt);
+    publisher.setHoveredLoopArc(std::nullopt);
+    publisher.setHoveredLegendBucket(std::nullopt);
+    EXPECT_EQ(publisher.renderCacheStats().trajectory_decimation_builds, builds_after_publish);
+}
+
+TEST(SlamScenePublisherTest, HiddenDepthSuspendsWaveWithZeroIdleRedrawsAndNonNativeSkipsWaveLoop) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setColorMode(lfs::vis::SlamColorMode::LiveRgb);
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    // 1. Non-native full replacement computes display buffers once synchronously without a 30 Hz wave loop.
+    std::vector<float> pts(120 * 3, 0.0f);
+    std::vector<float> cols(120 * 3, 0.6f);
+    for (size_t i = 0; i < 120; ++i)
+        pts[3 * i + 2] = 1.0f + static_cast<float>(i) * 0.02f;
+    auto non_native_pts = lfs::core::Tensor::from_vector(pts, {120, 3}, lfs::core::Device::CPU);
+    auto non_native_cols = lfs::core::Tensor::from_vector(cols, {120, 3}, lfs::core::Device::CPU);
+    auto s_non_native = makeSnapshot(1, 1, non_native_pts, 120);
+    s_non_native->depth_colors = non_native_cols;
+    s_non_native->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_non_native, scene, true));
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    // 2. Native dense cloud activates bounded color-only wave; hiding depth suspends with zero idle redraws.
+    auto storage = lfs::core::Tensor::from_vector(pts, {120, 3}, lfs::core::Device::CUDA);
+    auto col_storage = lfs::core::Tensor::from_vector(cols, {120, 3}, lfs::core::Device::CUDA);
+    auto native_pts = makeNativeDensePrefix(storage, 120);
+    auto native_cols = makeNativeDensePrefix(col_storage, 120);
+    auto s_native = makeSnapshot(2, 2, native_pts, 120);
+    s_native->depth_revision = 2;
+    s_native->depth_colors = native_cols;
+    s_native->running = true;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_native, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    ASSERT_NE(depth_node->point_cloud, nullptr);
+    const uint64_t pos_rev_before = depth_node->point_cloud->effectivePositionsRevision();
+    EXPECT_TRUE(publisher.tickVisuals());
+    EXPECT_EQ(depth_node->point_cloud->effectivePositionsRevision(), pos_rev_before);
+
+    // Hiding depth must expire/suspend the wave immediately (returning false -> zero idle redraws).
+    scene.setNodeVisibility(depth_node->name, false);
+    EXPECT_FALSE(publisher.tickVisuals());
+    EXPECT_FALSE(publisher.tickVisuals());
+
+    // Showing depth again settles in ONE color-only pass without touching positions_revision or spinning.
+    scene.setNodeVisibility(depth_node->name, true);
+    EXPECT_FALSE(publisher.tickVisuals());
+    EXPECT_EQ(depth_node->point_cloud->effectivePositionsRevision(), pos_rev_before);
+}
+
+TEST(SlamScenePublisherTest, LoopClosurePrefixGlideSurvivesPoseAppend) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->running = true;
+    s1->trajectory = {make_pose(1, 0.0, 0.0), make_pose(2, 1.0, 1.0), make_pose(3, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+
+    // Loop closure shifts poses 1..3 by +1.0 m -> starts 0.65 s glide from old positions.
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->running = true;
+    s2->trajectory = {make_pose(1, 0.0, 1.0), make_pose(2, 1.0, 2.0), make_pose(3, 2.0, 3.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    EXPECT_TRUE(publisher.tickVisuals());
+
+    // Appending pose 4 during the glide must NOT snap prefix poses 1..3 directly to final targets.
+    auto s3 = makeSnapshot(3, 0, {}, 0);
+    s3->running = true;
+    s3->trajectory = {
+        make_pose(1, 0.0, 1.0), make_pose(2, 1.0, 2.0), make_pose(3, 2.0, 3.0), make_pose(4, 3.0, 4.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(s3, scene, false));
+    const auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_FALSE(ov.trajectory_segments.empty());
+    ASSERT_GE(ov.trajectory_segments.front().size(), 4u);
+    EXPECT_LT(ov.trajectory_segments.front()[0].x, 0.95f);         // Prefix still gliding from 0.0 -> 1.0
+    EXPECT_NEAR(ov.trajectory_segments.front()[3].x, 4.0f, 1e-3f); // Newly appended tail sits at 4.0
+}
+
+TEST(SlamScenePublisherTest, PerWorkerTroubleMemoryIsFrontierOnlyAndPreservedAcrossSwitches) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_pose = [](uint32_t id, uint32_t vid, double t, double x) {
+        lfs::slam::CameraSample c;
+        c.id = id;
+        c.source_video_index = vid;
+        c.timestamp = t;
+        c.center = {x, 0.0, 0.0};
+        return c;
+    };
+
+    // 1. Worker 0 tracks poses 1 & 2 healthy, then appends pose 3 with NaN reproj + high RMSE (3.2 px).
+    auto w0_a = makeSnapshot(1, 0, {}, 0);
+    w0_a->running = true;
+    w0_a->parallel_submap_active = true;
+    w0_a->followed_submap_index = 0;
+    w0_a->followed_submap_state = "Tracking";
+    w0_a->trajectory = {make_pose(1, 0, 0.0, 0.0), make_pose(2, 0, 1.0, 1.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_a, scene, false));
+
+    auto w0_b = makeSnapshot(2, 0, {}, 0);
+    w0_b->running = true;
+    w0_b->parallel_submap_active = true;
+    w0_b->followed_submap_index = 0;
+    w0_b->followed_submap_state = "Tracking";
+    w0_b->reprojection_median_px = std::numeric_limits<double>::quiet_NaN();
+    w0_b->rmse = 3.2;
+    w0_b->trajectory = {make_pose(1, 0, 0.0, 0.0), make_pose(2, 0, 1.0, 1.0), make_pose(3, 0, 2.0, 2.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_b, scene, false));
+    auto ov0 = lfs::vis::getSlamLiveOverlayData(scene);
+    ASSERT_FALSE(ov0.trajectory_vertex_trouble.empty());
+    EXPECT_EQ(ov0.trajectory_vertex_trouble.front().front(), 0u);
+    EXPECT_EQ(ov0.trajectory_vertex_trouble.back().back(), 1u);
+
+    // 2. Switch to Worker 1 during a Lost frame -> unseen historical poses MUST stay neutral (never painted amber).
+    auto w1 = makeSnapshot(3, 0, {}, 0);
+    w1->running = true;
+    w1->parallel_submap_active = true;
+    w1->followed_submap_index = 1;
+    w1->followed_submap_state = "Lost";
+    w1->live_camera_is_ghost = true;
+    w1->trajectory = {
+        make_pose(10, 1, 0.0, 10.0), make_pose(11, 1, 1.0, 11.0), make_pose(12, 1, 2.0, 12.0)};
+    ASSERT_NO_THROW(publisher.publishSnapshot(w1, scene, false));
+    auto ov1 = lfs::vis::getSlamLiveOverlayData(scene);
+    for (const auto& seg_flags : ov1.trajectory_vertex_trouble) {
+        for (const uint8_t f : seg_flags)
+            EXPECT_EQ(f, 0u);
+    }
+
+    // 3. Switch back to Worker 0 while healthy -> pose 3's genuine historical trouble MUST be preserved!
+    auto w0_c = makeSnapshot(4, 0, {}, 0);
+    w0_c->running = true;
+    w0_c->parallel_submap_active = true;
+    w0_c->followed_submap_index = 0;
+    w0_c->followed_submap_state = "Tracking";
+    w0_c->reprojection_median_px = 0.8;
+    w0_c->trajectory = w0_b->trajectory;
+    ASSERT_NO_THROW(publisher.publishSnapshot(w0_c, scene, false));
+    auto ov0_back = lfs::vis::getSlamLiveOverlayData(scene);
+    bool preserved = false;
+    for (const auto& seg_flags : ov0_back.trajectory_vertex_trouble) {
+        for (const uint8_t f : seg_flags)
+            preserved = preserved || (f != 0);
+    }
+    EXPECT_TRUE(preserved);
+}
+
+TEST(SlamScenePublisherTest, MismatchedDenseColorIsRejectedAndEmptyReplacementClearsDenseSurface) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    publisher.setCutawayMode(lfs::vis::SlamCutawayMode::Off);
+
+    const auto pts8 = lfs::core::Tensor::from_vector(
+        std::vector<float>(24, 1.0f), {8, 3}, lfs::core::Device::CPU);
+    const auto cols8 = lfs::core::Tensor::from_vector(
+        std::vector<float>(24, 0.5f), {8, 3}, lfs::core::Device::CPU);
+    auto s1 = makeSnapshot(1, 1, pts8, 8);
+    s1->depth_colors = cols8;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, true));
+    auto* depth_node = scene.getNode("Camera Tracking Depth");
+    ASSERT_NE(depth_node, nullptr);
+    EXPECT_EQ(depth_node->gaussian_count, 8u);
+    EXPECT_TRUE(depth_node->visible);
+
+    // Snapshot with shorter color tensor (2 rows vs 8 point rows) must be rejected safely without corrupting depth.
+    auto s_bad = makeSnapshot(2, 2, pts8, 8);
+    s_bad->depth_revision = 2;
+    s_bad->depth_colors = lfs::core::Tensor::from_vector(
+        std::vector<float>(6, 0.2f), {2, 3}, lfs::core::Device::CPU);
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_bad, scene, true));
+    EXPECT_EQ(depth_node->gaussian_count, 8u);
+
+    // Empty replacement snapshot must clear dense surface and hover state cleanly.
+    publisher.setTimelineHoverTime(1.0);
+    auto s_empty = makeSnapshot(3, 3, {}, 0);
+    s_empty->points = {};
+    s_empty->colors = {};
+    s_empty->map_points = 0;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s_empty, scene, true));
+    EXPECT_EQ(depth_node->gaussian_count, 0u);
+    EXPECT_FALSE(depth_node->visible);
+    EXPECT_FALSE(lfs::vis::getSlamLiveOverlayData(scene).timeline_hover_point.has_value());
 }

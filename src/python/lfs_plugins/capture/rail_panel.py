@@ -522,8 +522,16 @@ class CaptureRailPanel(Panel):
         s.rail_doc = doc
         doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
 
+    def on_visibility_changed(self, visible):
+        if not visible:
+            s = controller_mod.get()
+            if hasattr(s, "set_hovered_legend_bucket"):
+                s.set_hovered_legend_bucket(None)
+
     def on_unmount(self, doc):
         s = controller_mod.get()
+        if hasattr(s, "set_hovered_legend_bucket"):
+            s.set_hovered_legend_bucket(None)
         if s.rail_handle is self._handle:
             s.rail_handle = None
         if s.rail_doc is doc:

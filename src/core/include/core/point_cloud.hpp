@@ -38,6 +38,14 @@ namespace lfs::core {
         // the mutable behavior (always refreshed); file loaders and publishers
         // set non-zero revisions to enable caching.
         uint64_t render_cache_revision = 0;
+        // Tracks geometry-only mutations separately from color-only updates (such as
+        // live scan-wavefront ticks or one-shot loop-closure dimming) so downstream
+        // renderers skip redundant position buffer copies/uploads when means did not change.
+        uint64_t positions_revision = 0;
+
+        [[nodiscard]] uint64_t effectivePositionsRevision() const noexcept {
+            return positions_revision != 0 ? positions_revision : render_cache_revision;
+        }
 
         // Ring history of dirty-tail updates for streaming publishers. Consumers
         // holding a cached revision matching an unbroken suffix of this history
@@ -52,6 +60,24 @@ namespace lfs::core {
         uint8_t render_dirty_history_head = 0;
 
         void recordRenderDirtyRange(const uint64_t new_revision, const size_t dirty_begin) noexcept {
+            const uint64_t prev_pos = effectivePositionsRevision();
+            render_cache_revision = new_revision;
+            if (dirty_begin == 0) {
+                positions_revision = std::max(prev_pos + 1, new_revision);
+                render_dirty_history_len = 0;
+                render_dirty_history_head = 0;
+                return;
+            }
+            positions_revision = prev_pos != 0 ? prev_pos + 1 : new_revision;
+            render_dirty_history[render_dirty_history_head] = {new_revision, dirty_begin};
+            render_dirty_history_head = static_cast<uint8_t>((render_dirty_history_head + 1) % kRenderDirtyHistorySize);
+            if (render_dirty_history_len < kRenderDirtyHistorySize)
+                ++render_dirty_history_len;
+        }
+
+        void recordRenderColorDirtyRange(const uint64_t new_revision, const size_t dirty_begin) noexcept {
+            if (positions_revision == 0)
+                positions_revision = render_cache_revision;
             render_cache_revision = new_revision;
             if (dirty_begin == 0) {
                 render_dirty_history_len = 0;
@@ -120,6 +146,7 @@ namespace lfs::core {
             pc.scaling = scaling.is_valid() ? scaling.to(device) : scaling;
             pc.rotation = rotation.is_valid() ? rotation.to(device) : rotation;
             pc.render_cache_revision = render_cache_revision;
+            pc.positions_revision = positions_revision;
             pc.render_dirty_history = render_dirty_history;
             pc.render_dirty_history_len = render_dirty_history_len;
             pc.render_dirty_history_head = render_dirty_history_head;

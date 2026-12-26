@@ -129,6 +129,35 @@ def _hermite_vec3(
     return tuple(h00 * p0[i] + h10 * m0[i] + h01 * p1[i] + h11 * m1[i] for i in range(3))
 
 
+def _finite_pos(val) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if (math.isfinite(f) and f > 0.0) else 0.0
+
+
+def resolve_fit_metric(snap: dict | None) -> tuple[str, float, str, bool]:
+    """Resolve the active SLAM fit metric consistently across HUD, fit chip, and camera director.
+
+    Returns ``(label, value, formatted, is_high_error)`` using strictly finite positive values
+    and matching thresholds (``> 15 cm`` LiDAR RMSE or ``> 2.0 px`` visual reprojection/RMSE).
+    """
+    if not snap:
+        return ("Fit", 0.0, "—", False)
+    lidar_m = _finite_pos(snap.get("lidar_rmse_m"))
+    reproj_px = _finite_pos(snap.get("reprojection_median_px"))
+    rmse_px = _finite_pos(snap.get("rmse"))
+    visual_px = reproj_px if reproj_px > 0.0 else rmse_px
+    if snap.get("final_ba_applied") and visual_px > 0.0:
+        return ("Reprojection", visual_px, f"{visual_px:.2f} px", visual_px > 2.0)
+    if lidar_m > 0.0:
+        return ("LiDAR fit", lidar_m, f"{100.0 * lidar_m:.1f} cm", lidar_m > 0.15)
+    if visual_px > 0.0:
+        return ("Reprojection", visual_px, f"{visual_px:.2f} px", visual_px > 2.0)
+    return ("Fit", 0.0, "—", False)
+
+
 def _request_overlay_sync() -> None:
     ui = getattr(lf, "ui", None)
     sync = getattr(ui, "request_viewport_overlay_sync", None) if ui is not None else None

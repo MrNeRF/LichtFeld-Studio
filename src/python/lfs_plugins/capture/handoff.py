@@ -19,7 +19,7 @@ from typing import Any
 import lichtfeld as lf
 
 from . import preferences as capture_prefs
-from .camera_director import _capture_dataset_location, _request_overlay_sync, _work_root
+from .camera_director import _capture_dataset_location, _request_overlay_sync, _work_root, resolve_fit_metric
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -513,6 +513,10 @@ class SlamHandoffMixin:
             self.fit_trace = []
             self.last_loops = 0
         self._active_worker_key = new_key
+        if hasattr(self, "set_timeline_hover_time"):
+            self.set_timeline_hover_time(None)
+        if hasattr(self, "set_hovered_loop_arc"):
+            self.set_hovered_loop_arc(None)
         self.range_rev += 1
         self.lanes_rev += 1
 
@@ -847,13 +851,11 @@ class SlamHandoffMixin:
             if snap.get("parallel_submap_active")
             else str(snap.get("state") or "")
         )
-        lidar_m = float(snap.get("lidar_rmse_m", 0.0) or 0.0)
-        reproj_px = float(snap.get("reprojection_median_px", 0.0) or snap.get("rmse", 0.0) or 0.0)
+        _, _, _, fit_high = resolve_fit_metric(snap)
         unstable = (
             eff_state == "Lost"
             or bool(snap.get("live_camera_is_ghost", False))
-            or lidar_m > 0.15
-            or (lidar_m <= 0.0 and reproj_px > 2.0)
+            or fit_high
         )
         if unstable or c["center"] is None:
             target_sway = 0.0
@@ -1012,18 +1014,8 @@ class SlamHandoffMixin:
         self.touch()
 
     def fit_chip(self) -> tuple[str, str]:
-        s = self.snap
-        if not s:
-            return ("Fit", "—")
-        reproj = float(s.get("reprojection_median_px", 0.0) or 0.0)
-        if s.get("final_ba_applied") and reproj > 0.0:
-            return ("Reprojection", f"{reproj:.2f} px")
-        lidar_m = float(s.get("lidar_rmse_m", 0.0) or 0.0)
-        if lidar_m > 0.0:
-            return ("LiDAR fit", f"{100.0 * lidar_m:.1f} cm")
-        if reproj > 0.0:
-            return ("Reprojection", f"{reproj:.2f} px")
-        return ("Fit", "—")
+        label, _val, text, _high = resolve_fit_metric(self.snap)
+        return (label, text)
 
     # ------------------------------------------------------------------ Stage 5: Regular Trainer Handoff
     def _configure_training_params_for_handoff(self, has_masks: bool | None) -> None:

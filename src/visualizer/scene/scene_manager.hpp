@@ -707,6 +707,7 @@ namespace lfs::vis {
             core::Tensor means;
             core::Tensor colors;
             uint64_t revision = 0;
+            uint64_t positions_revision = 0;
             const void* means_ptr = nullptr;
             const void* colors_ptr = nullptr;
             core::TensorShape means_shape;
@@ -729,6 +730,7 @@ namespace lfs::vis {
             std::vector<bool> visibility;
             std::vector<std::pair<size_t, size_t>> dirty_ranges;
             uint64_t revision = 0;
+            uint64_t positions_revision = 0;
             bool force_full_upload = false;
             size_t logical_points = 0;
             size_t data_capacity = 0;
@@ -743,6 +745,7 @@ namespace lfs::vis {
                 visibility.clear();
                 dirty_ranges.clear();
                 revision = 0;
+                positions_revision = 0;
                 force_full_upload = false;
                 logical_points = 0;
                 data_capacity = 0;

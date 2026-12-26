@@ -2871,6 +2871,13 @@ namespace lfs::slam {
                 state.followed_submap_index = -1;
                 state.requested_submap_index = -1;
                 state.followed_submap_label.clear();
+                state.followed_submap_state.clear();
+                state.followed_submap_loop_closures = 0;
+                state.followed_submap_loop_arcs.clear();
+                state.followed_submap_timestamp = 0.0;
+                state.followed_submap_duration = 0.0;
+                state.live_camera_is_ghost = false;
+                state.active_tracked_landmarks.clear();
                 state.preview = {};
                 state.preview_right = {};
                 state.preview_ref = {};

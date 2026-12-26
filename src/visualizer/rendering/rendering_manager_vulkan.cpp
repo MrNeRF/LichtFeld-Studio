@@ -4984,6 +4984,7 @@ namespace lfs::vis {
                 pc_request.scene.node_visibility_mask = frame_ctx.scene_state.point_cloud_visibility_mask;
                 pc_request.scene.dirty_ranges = &frame_ctx.scene_state.point_cloud_dirty_ranges;
                 pc_request.scene.data_revision = frame_ctx.scene_state.point_cloud_revision;
+                pc_request.scene.positions_revision = frame_ctx.scene_state.point_cloud_positions_revision;
                 pc_request.scene.force_full_upload = frame_ctx.scene_state.point_cloud_force_full_upload;
             }
 
@@ -5043,9 +5044,17 @@ namespace lfs::vis {
                        frame_ctx.scene_state.point_cloud->render_cache_revision != 0)
                         ? frame_ctx.scene_state.point_cloud->render_cache_revision
                         : data_revision;
+                const std::uint64_t pc_positions_revision =
+                    pc_request.scene.positions_revision != 0
+                        ? pc_request.scene.positions_revision
+                    : (rendering_standalone_point_cloud &&
+                       frame_ctx.scene_state.point_cloud &&
+                       frame_ctx.scene_state.point_cloud->effectivePositionsRevision() != 0)
+                        ? frame_ctx.scene_state.point_cloud->effectivePositionsRevision()
+                        : pc_content_revision;
                 vk_req.positions = positions_ptr;
                 vk_req.colors = colors_ptr;
-                vk_req.positions_revision = pc_content_revision;
+                vk_req.positions_revision = pc_positions_revision;
                 vk_req.colors_revision = pc_content_revision;
                 vk_req.dirty_ranges = pc_request.scene.dirty_ranges;
                 vk_req.force_full_upload = pc_request.scene.force_full_upload;

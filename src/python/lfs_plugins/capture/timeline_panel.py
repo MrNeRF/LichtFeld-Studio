@@ -307,6 +307,11 @@ class CaptureTimelinePanel(Panel):
     def on_visibility_changed(self, visible):
         s = controller_mod.get()
         if not visible:
+            self._hide_match_hover()
+            if hasattr(s, "set_timeline_hover_time"):
+                s.set_timeline_hover_time(None)
+            if hasattr(s, "set_hovered_loop_arc"):
+                s.set_hovered_loop_arc(None)
             if self.expanded_preview is not None:
                 self.expanded_preview.release_surfaces()
                 lf.ui.set_panel_enabled("lfs.capture_preview", False)
@@ -330,6 +335,11 @@ class CaptureTimelinePanel(Panel):
             self.expanded_preview.release_surfaces()
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
         s = controller_mod.get()
+        self._hide_match_hover()
+        if hasattr(s, "set_timeline_hover_time"):
+            s.set_timeline_hover_time(None)
+        if hasattr(s, "set_hovered_loop_arc"):
+            s.set_hovered_loop_arc(None)
         self.stop_transport(restore_frame=True)
         self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
         s.review_preview_dim = 0
@@ -1335,8 +1345,19 @@ class CaptureTimelinePanel(Panel):
                 key = (w, h, s.range_rev, self._film_revision, s.stage)
             elif lane == "motion":
                 if s.timeline_mode == "match":
-                    ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
-                    structural_key = (w, h, "match", s.odometry is not None, s.slam_phase)
+                    clock_ts, clock_dur = (
+                        s.slam_timeline_clock()
+                        if hasattr(s, "slam_timeline_clock")
+                        else (float(s.snap.get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0, float(s.duration or 0.0))
+                    )
+                    worker_sig = (
+                        bool(s.snap.get("parallel_submap_active", False)),
+                        int(s.snap.get("followed_submap_index", -1)),
+                        int(getattr(s, "lanes_rev", 0)),
+                        round(clock_dur, 1),
+                    )
+                    ts = round(clock_ts, 1) if s.session is not None else 0.0
+                    structural_key = (w, h, "match", s.odometry is not None, s.slam_phase, worker_sig)
                     key = (*structural_key, ts)
                 else:
                     key = (w, h, s.range_rev, s.odometry is not None, s.stage)
@@ -1357,14 +1378,36 @@ class CaptureTimelinePanel(Panel):
             elif lane == "range":
                 key = (w, h, s.range_rev, s.timeline_mode)
             elif lane == "slam_loops":
-                ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
+                clock_ts, clock_dur = (
+                    s.slam_timeline_clock()
+                    if hasattr(s, "slam_timeline_clock")
+                    else (float(s.snap.get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0, float(s.duration or 0.0))
+                )
+                worker_sig = (
+                    bool(s.snap.get("parallel_submap_active", False)),
+                    int(s.snap.get("followed_submap_index", -1)),
+                    int(getattr(s, "lanes_rev", 0)),
+                    round(clock_dur, 1),
+                )
+                ts = round(clock_ts, 1) if s.session is not None else 0.0
                 arcs_n = len(getattr(s, "loop_arcs", ()) or ())
-                structural_key = (w, h, len(s.kf_marks), len(s.loop_marks), arcs_n, s.slam_phase)
+                structural_key = (w, h, len(s.kf_marks), len(s.loop_marks), arcs_n, s.slam_phase, worker_sig)
                 key = (*structural_key, ts)
             else:
-                ts = round(float(s.snap.get("timestamp", 0.0) or 0.0), 1) if s.session is not None else 0.0
+                clock_ts, clock_dur = (
+                    s.slam_timeline_clock()
+                    if hasattr(s, "slam_timeline_clock")
+                    else (float(s.snap.get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0, float(s.duration or 0.0))
+                )
+                worker_sig = (
+                    bool(s.snap.get("parallel_submap_active", False)),
+                    int(s.snap.get("followed_submap_index", -1)),
+                    int(getattr(s, "lanes_rev", 0)),
+                    round(clock_dur, 1),
+                )
+                ts = round(clock_ts, 1) if s.session is not None else 0.0
                 fit_n = len(getattr(s, "fit_trace", ()) or ())
-                structural_key = (w, h, fit_n, getattr(s, "fit_unit", "cm"), s.slam_phase)
+                structural_key = (w, h, fit_n, getattr(s, "fit_unit", "cm"), s.slam_phase, worker_sig)
                 key = (*structural_key, ts)
             full_key = (view, key)
             prev_full = self._lane_keys.get(lane)
@@ -1436,22 +1479,32 @@ class CaptureTimelinePanel(Panel):
 
     def _update_axis(self, doc, s):
         axis = doc.get_element_by_id("cs-axis")
-        if axis is None or s.duration <= 0.0:
+        if axis is None:
             return
         w = int(axis.absolute_width)
         if w < 40:
             return
         start, end = self._view(s)
         duration = max(0.0, end - start)
+        if duration <= 0.0:
+            return
         is_match = s.timeline_mode == "match"
-        ts_sec = (
-            int(round(float(s.snap.get("timestamp", 0.0) or 0.0)))
-            if (is_match and s.session is not None)
-            else -1
-        )
+        if is_match and s.session is not None:
+            clock_ts, _clock_dur = (
+                s.slam_timeline_clock()
+                if hasattr(s, "slam_timeline_clock")
+                else (float(s.snap.get("timestamp", 0.0) or 0.0), duration)
+            )
+            ts_sec = int(round(max(0.0, min(duration, clock_ts)))) if duration > 0.0 else int(round(max(0.0, clock_ts)))
+        else:
+            ts_sec = -1
+        worker_sig = (
+            bool(s.snap.get("parallel_submap_active", False)),
+            int(s.snap.get("followed_submap_index", -1)),
+        ) if is_match else None
         get_scale = getattr(getattr(lf, "ui", None), "get_ui_scale", None)
         dp_scale = max(0.75, float((get_scale() if callable(get_scale) else 1.0) or 1.0))
-        key = (w, duration, is_match, ts_sec, round(dp_scale, 2))
+        key = (w, duration, is_match, ts_sec, worker_sig, round(dp_scale, 2))
         if key == self._axis_key:
             return
         self._axis_key = key
@@ -1487,17 +1540,22 @@ class CaptureTimelinePanel(Panel):
     def _update_playhead(self, doc, s):
         ph = doc.get_element_by_id("cs-playhead")
         col = doc.get_element_by_id("cs-texcol")
-        if ph is None or col is None or s.duration <= 0.0:
+        if ph is None or col is None:
+            return
+        start, end = self._view(s)
+        if end <= start:
             return
         w = float(col.absolute_width)
         if w < 10.0:
             return
-        t = (
-            float(s.snap.get("timestamp", 0.0) or 0.0)
-            if (s.timeline_mode == "match" and s.session is not None)
-            else s.playhead
-        )
-        start, end = self._view(s)
+        if s.timeline_mode == "match" and s.session is not None:
+            t, _ = (
+                s.slam_timeline_clock()
+                if hasattr(s, "slam_timeline_clock")
+                else (float(s.snap.get("timestamp", 0.0) or 0.0), float(s.duration or 0.0))
+            )
+        else:
+            t = s.playhead
         frac = max(0.0, min(1.0, (t - start) / max(1e-6, end - start)))
         left = f"{frac * w:.1f}px"
         if left != self._playhead_left:
@@ -2850,8 +2908,12 @@ class CaptureTimelinePanel(Panel):
     def _time_text(self) -> str:
         s = controller_mod.get()
         if s.timeline_mode == "match" and s.session is not None:
-            t = float(s.snap.get("timestamp", 0.0) or 0.0)
-            return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
+            t, d = (
+                s.slam_timeline_clock()
+                if hasattr(s, "slam_timeline_clock")
+                else (float(s.snap.get("timestamp", 0.0) or 0.0), float(s.duration or 0.0))
+            )
+            return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(d, False)}"
         start, end = self._view(s)
         return f"{controller_mod.fmt_clock(s.playhead - start)} / {controller_mod.fmt_clock(end - start)}"
 

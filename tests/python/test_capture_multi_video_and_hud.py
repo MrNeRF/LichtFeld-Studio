@@ -6096,3 +6096,143 @@ def test_cutaway_auto_cycle_legend_hover_timeline_hover_and_chip_budget(capture_
     ctrl.publisher.set_timeline_hover_time.assert_called_with(None)
     ctrl.publisher.set_hovered_loop_arc.assert_called_with(None)
 
+
+def test_parallel_timeline_uses_local_clock_for_axis_playhead_and_worker_lane_keys(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.session = SimpleNamespace()
+    ctrl.timeline_mode = "match"
+    ctrl.slam_phase = "running"
+    ctrl.frame_count = 1800
+    ctrl.duration = 60.0
+    ctrl.snap = {
+        "state": "Tracking",
+        "timestamp": 60.0,
+        "duration": 60.0,
+        "parallel_submap_active": True,
+        "followed_submap_index": 0,
+        "followed_submap_timestamp": 2.0,
+        "followed_submap_duration": 15.0,
+    }
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    # 1. Axis chip renders local worker time (00:02) at ~13% width (never global 01:00 clamped to right edge).
+    axis_html = {}
+    axis_el = SimpleNamespace(
+        absolute_width=300,
+        set_inner_rml=lambda s: axis_html.__setitem__("rml", s),
+    )
+    ph_props = {}
+    ph_el = SimpleNamespace(
+        remove_property=lambda _k: None,
+        set_property=lambda k, v: ph_props.__setitem__(k, v),
+    )
+    col_el = SimpleNamespace(absolute_width=300.0)
+    doc = SimpleNamespace(
+        get_element_by_id=lambda eid: {"cs-axis": axis_el, "cs-playhead": ph_el, "cs-texcol": col_el}.get(eid)
+    )
+    panel._update_axis(doc, ctrl)
+    assert "00:02" in axis_html["rml"]
+    assert "01:00" not in axis_html["rml"]
+    # Chip left near 40 - 22 = 18px (far from right edge 300 - 48 = 252px)
+    assert "left:18px;" in axis_html["rml"]
+
+    # 2. Playhead and time text also use worker-local 00:02 / 00:15.
+    panel._update_playhead(doc, ctrl)
+    assert ph_props["left"] == "40.0px"
+    assert panel._time_text() == "00:02 / 00:15"
+
+    # 3. Switching followed workers with identically sized histories MUST invalidate lane cache keys!
+    lane_paints = []
+    tex_el = SimpleNamespace(absolute_width=200, absolute_height=40, parent=lambda: None)
+    lane_doc = SimpleNamespace(
+        get_element_by_id=lambda eid: tex_el if eid in ("cs-tex-slam_loops", "cs-tex-slam_fit") else None
+    )
+    panel._renderer = SimpleNamespace(
+        slam_loops_lane=lambda *a: lane_paints.append(("loops", ctrl.snap["followed_submap_index"])) or "t",
+        slam_fit_lane=lambda *a: lane_paints.append(("fit", ctrl.snap["followed_submap_index"])) or "t",
+        fit_scale_and_threshold=lambda _s: (4.0, 2.0, "px"),
+        fit_threshold_y_px=lambda *a: 20,
+    )
+    panel._set_tex = lambda *a: None
+    ctrl.kf_marks = [(1.0, 1)]
+    ctrl.fit_trace = [(1.0, 0.8, 0.8)]
+    panel._update_lanes(lane_doc, ctrl)
+    assert ("loops", 0) in lane_paints and ("fit", 0) in lane_paints
+
+    # Switch to worker 1 with identical history counts & timestamp -> must repaint both lanes!
+    ctrl.snap["followed_submap_index"] = 1
+    panel._update_lanes(lane_doc, ctrl)
+    assert ("loops", 1) in lane_paints and ("fit", 1) in lane_paints
+
+
+def test_shared_finite_positive_fit_resolver_consistency(capture_modules):
+    cam_mod = importlib.import_module(f"{capture_modules.controller.__package__}.camera_director")
+    hud = capture_modules.hud.CaptureHudOverlay
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "running"
+
+    # reproj=0, rmse=3.2 and reproj=NaN, rmse=3.2 MUST behave identically across fit_chip and HUD.
+    for snap in (
+        {"state": "Tracking", "reprojection_median_px": 0.0, "rmse": 3.2, "lidar_rmse_m": 0.0},
+        {"state": "Tracking", "reprojection_median_px": float("nan"), "rmse": 3.2, "lidar_rmse_m": 0.0},
+        {"state": "Tracking", "reprojection_median_px": float("inf"), "rmse": 3.2, "lidar_rmse_m": float("nan")},
+    ):
+        ctrl.snap = snap
+        label, val, text, is_high = cam_mod.resolve_fit_metric(snap)
+        assert label == "Reprojection"
+        assert val == pytest.approx(3.2)
+        assert text == "3.20 px"
+        assert is_high is True
+        assert ctrl.fit_chip() == ("Reprojection", "3.20 px")
+        assert hud._has_high_fit_error(ctrl) is True
+
+    # Finite healthy reproj / rmse -> no warning.
+    ctrl.snap = {"state": "Tracking", "reprojection_median_px": float("nan"), "rmse": 1.1}
+    assert ctrl.fit_chip() == ("Reprojection", "1.10 px")
+    assert hud._has_high_fit_error(ctrl) is False
+
+
+def test_hover_cleanup_on_worker_switch_and_panel_lifecycle(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.publisher = SimpleNamespace(
+        name="Camera Tracking",
+        set_timeline_hover_time=Mock(),
+        set_hovered_loop_arc=Mock(),
+        set_hovered_legend_bucket=Mock(),
+    )
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+
+    # 1. Worker history switch clears active timeline hover & loop arc.
+    ctrl.set_timeline_hover_time(4.0)
+    ctrl.set_hovered_loop_arc((1.0, 4.0))
+    ctrl._switch_worker_history(1)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+    ctrl.publisher.set_timeline_hover_time.assert_called_with(None)
+    ctrl.publisher.set_hovered_loop_arc.assert_called_with(None)
+
+    # 2. Timeline panel hide & unmount clear timeline hover & loop arc even without live doc.
+    tpanel = capture_modules.timeline.CaptureTimelinePanel()
+    ctrl.set_timeline_hover_time(6.0)
+    ctrl.set_hovered_loop_arc((2.0, 6.0))
+    tpanel.on_visibility_changed(False)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+
+    ctrl.set_timeline_hover_time(8.0)
+    ctrl.set_hovered_loop_arc((3.0, 8.0))
+    mock_doc = SimpleNamespace(get_element_by_id=lambda _id: None, remove_data_model=lambda _m: None)
+    tpanel.on_unmount(mock_doc)
+    assert ctrl._timeline_hover_time is None
+    assert ctrl._hovered_loop_arc is None
+
+    # 3. Rail panel hide & unmount clear hovered legend bucket.
+    rpanel = capture_modules.rail.CaptureRailPanel()
+    ctrl.set_hovered_legend_bucket(2)
+    rpanel.on_visibility_changed(False)
+    assert ctrl._hovered_legend_bucket is None
+    ctrl.set_hovered_legend_bucket(1)
+    rpanel.on_unmount(mock_doc)
+    assert ctrl._hovered_legend_bucket is None
+

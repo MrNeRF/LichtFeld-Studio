@@ -503,10 +503,10 @@ class LaneRenderer:
 
     def slam_lane(self, studio, w: int, h: int) -> lf.Tensor:
         buf = self._canvas(w, h)
-        if studio.duration <= 0.0:
+        ts, raw_dur = self._slam_clock(studio)
+        if raw_dur <= 0.0:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
-        d = studio.duration
-        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        d = raw_dur
         if ts > 0.0:
             x = self._x(ts, d, w)
             self._fill_rect(buf, w, h, 0, 2, x + 1, max(3, h - 2), self.primary_dim, 0.28)
@@ -729,8 +729,8 @@ class LaneRenderer:
         return float(cur), float(peak)
 
     def slam_motion_lane(self, studio, w: int, h: int, dp_scale: float = 1.0) -> lf.Tensor:
-        d = max(1e-6, float(studio.duration or 0.0))
-        ts = float(studio.snap.get("timestamp", 0.0) or 0.0) if studio.session is not None else 0.0
+        ts, raw_dur = self._slam_clock(studio)
+        d = max(1e-6, raw_dur)
         odo = getattr(studio, "odometry", None)
         vmax = self.motion_scale_max(studio)
         native = getattr(getattr(lf, "capture", None), "render_slam_motion_lane", None)
@@ -738,9 +738,9 @@ class LaneRenderer:
             times = [float(t) for t in (odo.get("times_s") if odo else ())]
             speeds = [float(v) for v in (odo.get("speeds_mps") if odo else ())]
             rests = [(float(a), float(b)) for a, b in (odo.get("at_rest_spans", ()) if odo else ())]
-            return native(int(w), int(h), float(studio.duration or 0.0), ts, times, speeds, rests, float(vmax), float(dp_scale))
+            return native(int(w), int(h), raw_dur, ts, times, speeds, rests, float(vmax), float(dp_scale))
         buf, x_now = self._match_canvas(w, h, ts, d)
-        if not odo or not odo.get("times_s") or studio.duration <= 0.0 or h < 8:
+        if not odo or not odo.get("times_s") or raw_dur <= 0.0 or h < 8:
             return lf.capture.tensor_from_bytes(bytes(buf), [h, w, 4])
 
         times = odo["times_s"]
