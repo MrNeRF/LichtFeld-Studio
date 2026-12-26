@@ -168,6 +168,7 @@ class SlamHandoffMixin:
             "capture_source": self.source,
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
+            "final_sparse_ba_budget_seconds": 120.0,
         }
         if bool(getattr(self, "slam_no_dense", False)):
             start_kwargs["no_dense"] = True
