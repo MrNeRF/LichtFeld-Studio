@@ -16,11 +16,15 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <queue>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1026,47 +1030,55 @@ namespace lfs::slam {
     }
 
     struct ViMcapRigReader::Impl {
+        static constexpr size_t kPrefetchSlots = 4;
+
+        struct PrefetchedPair {
+            size_t pair_cursor = 0;
+            double pair_timestamp_s = 0.0;
+            RigVideoFrame frame;
+        };
+
         std::shared_ptr<const ViMcapMetadata> meta;
         io::McapRandomReader reader;
         int processing_width = 1920;
         std::stop_token stop;
-        size_t cursor = 0;
         tbb::task_arena pair_arena{2};
         std::array<uint64_t, 2> decoded_counts{0, 0};
+
+        std::mutex queue_mutex;
+        std::condition_variable queue_cv;
+        std::deque<PrefetchedPair> queue;
+        size_t next_cursor = 0;
+        uint64_t seek_epoch = 0;
+        bool worker_started = false;
+        bool worker_stop = false;
+        bool eof = false;
+        std::exception_ptr worker_error;
+        std::jthread prefetch_thread;
 
         Impl(std::shared_ptr<const ViMcapMetadata> m, int proc_w, std::stop_token st)
             : meta(std::move(m)),
               reader(meta->path, meta->summary),
               processing_width(proc_w),
               stop(std::move(st)) {}
-    };
 
-    ViMcapRigReader::ViMcapRigReader(std::shared_ptr<const ViMcapMetadata> metadata,
-                                     const int processing_width_per_camera,
-                                     std::stop_token stop)
-        : impl_(std::make_unique<Impl>(std::move(metadata), processing_width_per_camera, std::move(stop))) {}
+        ~Impl() {
+            stopWorker();
+        }
 
-    ViMcapRigReader::~ViMcapRigReader() = default;
+        void stopWorker() noexcept {
+            {
+                std::lock_guard lock(queue_mutex);
+                worker_stop = true;
+            }
+            queue_cv.notify_all();
+            if (prefetch_thread.joinable())
+                prefetch_thread.join();
+        }
 
-    void ViMcapRigReader::seek(const double timestamp) {
-        auto& d = *impl_;
-        const auto it = std::lower_bound(d.meta->pairs.begin(), d.meta->pairs.end(), timestamp,
-                                         [](const ViMcapFramePair& p, double t) { return p.timestamp_s < t; });
-        d.cursor = size_t(it - d.meta->pairs.begin());
-    }
-
-    bool ViMcapRigReader::next(RigVideoFrame& output, const double minimum_timestamp) {
-        auto& d = *impl_;
-        while (true) {
+        bool decodePairAt(const size_t pair_idx, RigVideoFrame& output) {
             output = {};
-            if (d.stop.stop_requested())
-                return false;
-            while (d.cursor < d.meta->pairs.size() && d.meta->pairs[d.cursor].timestamp_s < minimum_timestamp)
-                ++d.cursor;
-            if (d.cursor >= d.meta->pairs.size())
-                return false;
-
-            const auto& pair = d.meta->pairs[d.cursor++];
+            const auto& pair = meta->pairs[pair_idx];
             const std::array<size_t, 2> entry_indices{pair.cam0_entry_idx, pair.cam1_entry_idx};
             const std::array<uint64_t, 2> pair_ts{pair.cam0_ts_ns, pair.cam1_ts_ns};
             std::array<uint64_t, 2> resolved_ts{pair.cam0_ts_ns, pair.cam1_ts_ns};
@@ -1077,12 +1089,12 @@ namespace lfs::slam {
                 try {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::vector<uint8_t> payload;
-                    const auto& loc = d.meta->cam_indices[lens].entries[entry_indices[lens]];
-                    if (!d.reader.readMessagePayload(loc, payload))
+                    const auto& loc = meta->cam_indices[lens].entries[entry_indices[lens]];
+                    if (!reader.readMessagePayload(loc, payload))
                         return;
                     uint64_t header_ts = 0;
                     std::span<const uint8_t> jpeg;
-                    const bool parsed = d.meta->cam_is_foxglove[lens]
+                    const bool parsed = meta->cam_is_foxglove[lens]
                                             ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, header_ts, jpeg)
                                             : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, header_ts, jpeg);
                     if (!parsed)
@@ -1105,7 +1117,7 @@ namespace lfs::slam {
                             core::free_image(px);
                         return;
                     }
-                    const int out_w = (d.processing_width > 0 && d.processing_width < w) ? d.processing_width : w;
+                    const int out_w = (processing_width > 0 && processing_width < w) ? processing_width : w;
                     const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
                     std::vector<uint8_t> rgb_tmp;
                     const uint8_t* rgb_src = px;
@@ -1120,27 +1132,31 @@ namespace lfs::slam {
                     }
                     auto& vf = output.cameras[lens];
                     vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
+                    core::free_image(px);
                     const int pw = std::min(640, out_w);
                     const int ph = std::max(2, (out_h * pw) / out_w);
-                    vf.preview_rgb = resize_rgb_bilinear(rgb_src, w, h, pw, ph);
-                    core::free_image(px);
+                    if (pw == out_w && ph == out_h) {
+                        vf.preview_rgb = vf.rgb;
+                    } else {
+                        vf.preview_rgb = resize_rgb_bilinear(vf.rgb.ptr<uint8_t>(), out_w, out_h, pw, ph);
+                    }
                     const uint64_t ts_use = resolved_ts[lens];
-                    vf.timestamp = std::max(0.0, double(int64_t(ts_use) - int64_t(d.meta->start_time_ns)) * 1e-9);
+                    vf.timestamp = std::max(0.0, double(int64_t(ts_use) - int64_t(meta->start_time_ns)) * 1e-9);
                     vf.source_pts = int64_t(pair_ts[lens]);
                     vf.source_time_base_num = 1;
                     vf.source_time_base_den = 1000000000;
                     vf.source_image_width = w;
                     vf.source_image_height = h;
                     vf.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                    vf.counters.decoded_frames = ++d.decoded_counts[lens];
-                    vf.counters.cpu_frames = d.decoded_counts[lens];
+                    vf.counters.decoded_frames = ++decoded_counts[lens];
+                    vf.counters.cpu_frames = decoded_counts[lens];
                     ok[lens] = true;
                 } catch (...) {
                     // LFS-CENSUS-OK(empty-catch): capture worker exception to rethrow after tbb::parallel_invoke
                     errs[lens] = std::current_exception();
                 }
             };
-            d.pair_arena.execute([&] {
+            pair_arena.execute([&] {
                 tbb::parallel_invoke([&] { decode_lens(0); }, [&] { decode_lens(1); });
             });
             if (errs[0])
@@ -1149,7 +1165,7 @@ namespace lfs::slam {
                 std::rethrow_exception(errs[1]);
             if (!ok[0] || !ok[1]) {
                 LOG_WARN("Skipping corrupt/unreadable VI-MCAP frame pair {} at t={:.3f}s", pair.pair_index, pair.timestamp_s);
-                continue;
+                return false;
             }
 
             output.pair_index = pair.pair_index;
@@ -1157,6 +1173,162 @@ namespace lfs::slam {
             output.timestamp = output.cameras[0].timestamp;
             output.source_in_rig_clock_ns = {int64_t(resolved_ts[0]), int64_t(resolved_ts[1])};
             output.pair_skew_ns = int64_t(resolved_ts[1]) - int64_t(resolved_ts[0]);
+            return true;
+        }
+
+        void prefetchLoop() {
+            std::stop_callback wake_on_stop(stop, [this] {
+                std::lock_guard lock(queue_mutex);
+                queue_cv.notify_all();
+            });
+            try {
+                for (;;) {
+                    size_t idx = 0;
+                    uint64_t epoch = 0;
+                    {
+                        std::unique_lock lock(queue_mutex);
+                        queue_cv.wait(lock, [this] {
+                            return worker_stop || stop.stop_requested() ||
+                                   (queue.size() < kPrefetchSlots && next_cursor < meta->pairs.size());
+                        });
+                        if (worker_stop || stop.stop_requested())
+                            break;
+                        if (next_cursor >= meta->pairs.size()) {
+                            eof = true;
+                            queue_cv.notify_all();
+                            continue;
+                        }
+                        idx = next_cursor++;
+                        epoch = seek_epoch;
+                    }
+
+                    RigVideoFrame decoded;
+                    if (!decodePairAt(idx, decoded)) {
+                        std::lock_guard lock(queue_mutex);
+                        if (epoch == seek_epoch && next_cursor >= meta->pairs.size()) {
+                            eof = true;
+                            queue_cv.notify_all();
+                        }
+                        continue;
+                    }
+
+                    {
+                        std::lock_guard lock(queue_mutex);
+                        if (epoch == seek_epoch) {
+                            queue.push_back(PrefetchedPair{idx, meta->pairs[idx].timestamp_s, std::move(decoded)});
+                            if (next_cursor >= meta->pairs.size())
+                                eof = true;
+                            queue_cv.notify_all();
+                        }
+                    }
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): propagate background prefetch exception cleanly to consumer next()
+                std::lock_guard lock(queue_mutex);
+                worker_error = std::current_exception();
+                worker_stop = true;
+                queue_cv.notify_all();
+            }
+        }
+
+        void ensureWorkerStartedLocked() {
+            if (worker_started)
+                return;
+            worker_started = true;
+            if (next_cursor >= meta->pairs.size()) {
+                eof = true;
+                return;
+            }
+            prefetch_thread = std::jthread([this] { prefetchLoop(); });
+        }
+    };
+
+    ViMcapRigReader::ViMcapRigReader(std::shared_ptr<const ViMcapMetadata> metadata,
+                                     const int processing_width_per_camera,
+                                     std::stop_token stop)
+        : impl_(std::make_unique<Impl>(std::move(metadata), processing_width_per_camera, std::move(stop))) {}
+
+    ViMcapRigReader::~ViMcapRigReader() = default;
+
+    void ViMcapRigReader::seek(const double timestamp) {
+        auto& d = *impl_;
+        const auto it = std::lower_bound(d.meta->pairs.begin(), d.meta->pairs.end(), timestamp,
+                                         [](const ViMcapFramePair& p, double t) { return p.timestamp_s < t; });
+        const size_t target = size_t(it - d.meta->pairs.begin());
+        {
+            std::lock_guard lock(d.queue_mutex);
+            ++d.seek_epoch;
+            d.queue.clear();
+            d.next_cursor = target;
+            d.eof = (target >= d.meta->pairs.size());
+        }
+        d.queue_cv.notify_all();
+    }
+
+    bool ViMcapRigReader::next(RigVideoFrame& output, const double minimum_timestamp) {
+        auto& d = *impl_;
+        std::stop_callback wake_on_stop(d.stop, [&d] {
+            std::lock_guard lock(d.queue_mutex);
+            d.queue_cv.notify_all();
+        });
+
+        for (;;) {
+            output = {};
+            if (d.stop.stop_requested())
+                return false;
+            std::unique_lock lock(d.queue_mutex);
+            if (!d.worker_started) {
+                while (d.next_cursor < d.meta->pairs.size() &&
+                       d.meta->pairs[d.next_cursor].timestamp_s < minimum_timestamp) {
+                    ++d.next_cursor;
+                }
+                d.ensureWorkerStartedLocked();
+            } else if (d.queue.empty() && d.next_cursor < d.meta->pairs.size() &&
+                       d.meta->pairs[d.next_cursor].timestamp_s < minimum_timestamp) {
+                while (d.next_cursor < d.meta->pairs.size() &&
+                       d.meta->pairs[d.next_cursor].timestamp_s < minimum_timestamp) {
+                    ++d.next_cursor;
+                }
+                if (d.next_cursor >= d.meta->pairs.size())
+                    d.eof = true;
+                d.queue_cv.notify_all();
+            }
+
+            d.queue_cv.wait(lock, [&d] {
+                return d.stop.stop_requested() || d.worker_error != nullptr || !d.queue.empty() || d.eof ||
+                       d.worker_stop;
+            });
+            if (d.stop.stop_requested())
+                return false;
+            if (d.worker_error) {
+                auto err = d.worker_error;
+                d.worker_error = nullptr;
+                std::rethrow_exception(err);
+            }
+            if (d.queue.empty())
+                return false;
+
+            auto item = std::move(d.queue.front());
+            d.queue.pop_front();
+            // If minimum_timestamp jumped past several queued/upcoming pairs, advance the producer cursor
+            // so skipped frames are never decoded needlessly.
+            if (item.pair_timestamp_s < minimum_timestamp) {
+                while (!d.queue.empty() && d.queue.front().pair_timestamp_s < minimum_timestamp)
+                    d.queue.pop_front();
+                if (d.queue.empty() && d.next_cursor < d.meta->pairs.size() &&
+                    d.meta->pairs[d.next_cursor].timestamp_s < minimum_timestamp) {
+                    while (d.next_cursor < d.meta->pairs.size() &&
+                           d.meta->pairs[d.next_cursor].timestamp_s < minimum_timestamp) {
+                        ++d.next_cursor;
+                    }
+                    if (d.next_cursor >= d.meta->pairs.size())
+                        d.eof = true;
+                }
+                d.queue_cv.notify_all();
+                continue;
+            }
+            d.queue_cv.notify_all();
+            output = std::move(item.frame);
             return true;
         }
     }

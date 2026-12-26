@@ -1289,8 +1289,13 @@ namespace lfs::app {
             slam_options.video = capture_path;
             slam_options.target_fps = std::clamp(params.slam_fps, 1.0, 60.0);
             slam_options.realtime = false;
+            slam_options.deterministic_ordered_mapping = params.slam_deterministic;
             slam_options.ordered_offline_reconstruction = true;
             slam_options.no_dense = params.slam_no_dense;
+            LOG_INFO("SLAM execution policy: mapping={}, pacing=offline, depth_admission={}, klt={}",
+                     slam_options.deterministic_ordered_mapping ? "ordered" : "async",
+                     slam_options.no_dense ? "disabled" : "final_map",
+                     slam_options.deterministic_ordered_mapping ? "off" : "adaptive");
             slam_options.render_live_preview = false;
             if (slam_options.no_dense) {
                 slam_options.bulk_publish_interval = 2.0;
@@ -1441,9 +1446,15 @@ namespace lfs::app {
                 }
             }
             progress_bar.complete();
-            LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
-                     final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
-                     final_snap->image_rmse, final_snap->message);
+            if (final_snap->reprojection_rms_px > 0.0) {
+                LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE (med={:.2f} px, {})",
+                         final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                         final_snap->reprojection_rms_px, final_snap->reprojection_median_px, final_snap->message);
+            } else {
+                LOG_INFO("SLAM finished: {} tracked frames, {} keyframes, {} map points, {:.2f} px RMSE ({})",
+                         final_snap->tracked_frames, final_snap->keyframes, final_snap->map_points,
+                         final_snap->image_rmse, final_snap->message);
+            }
             if (will_export_colmap) {
                 LOG_INFO("Exported COLMAP dataset to {}", lfs::core::path_to_utf8(params.dataset.output_path));
             }

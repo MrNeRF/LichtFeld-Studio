@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -216,11 +217,22 @@ namespace lfs::slam {
         bool klt_enabled = true;
         bool ordered_offline_reconstruction = false;
         std::atomic<bool> skip_eager_prepare{false};
-        std::unique_ptr<cuda::KltSe2Workspace> klt_workspace;
         cuda::GrayPyramidU8 klt_prev_pyr;
         cuda::GrayPyramidU8 klt_curr_pyr;
+        // Declared after klt_prev_pyr/klt_curr_pyr so C++ reverse destruction synchronizes and
+        // destroys the workspace stream BEFORE the pyramid tensor allocations are released.
+        std::unique_ptr<cuda::KltSe2Workspace> klt_workspace;
         bool klt_prev_valid = false;
         size_t klt_streak = 0;
+        bool klt_clip_disabled = false;
+        size_t klt_cooldown_remaining = 0;
+        size_t klt_consecutive_failures = 0;
+        size_t klt_probe_failures = 0;
+        size_t klt_failed_probes = 0;
+        size_t klt_cooldowns_entered = 0;
+        size_t klt_clip_accepted = 0;
+        uint32_t klt_recent_mask = 0;
+        size_t klt_recent_count = 0;
         size_t klt_frames_total = 0;
         size_t sift_frames_total = 0;
         size_t klt_skip_prepared = 0;
@@ -229,6 +241,21 @@ namespace lfs::slam {
         size_t klt_fail_pose = 0;
         size_t klt_fail_kf_due = 0;
         size_t klt_fail_warp = 0;
+
+        void resetKltClipState() {
+            klt_prev_valid = false;
+            klt_streak = 0;
+            klt_clip_disabled = false;
+            klt_cooldown_remaining = 0;
+            klt_consecutive_failures = 0;
+            klt_probe_failures = 0;
+            klt_failed_probes = 0;
+            klt_cooldowns_entered = 0;
+            klt_clip_accepted = 0;
+            klt_recent_mask = 0;
+            klt_recent_count = 0;
+            skip_eager_prepare.store(false, std::memory_order_release);
+        }
         std::map<double, core::Tensor> full_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_tracking_aperture_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_eroded_aperture_masks;
@@ -314,12 +341,6 @@ namespace lfs::slam {
         // Optional DINOv2-ViT-L (DA3METRIC-LARGE encoder) neural place recognition state.
         std::filesystem::path neural_place_weights;
         SlamGpuService::DepthModelLease neural_place_lease;
-        struct PlaceImage {
-            uint64_t frame;
-            uint8_t camera;
-            core::Tensor rgb;
-        };
-        std::deque<PlaceImage> place_rgb_ring;
 
         static std::optional<rig::RigFrontendOptions> selectInitialRigBody(
             const std::vector<rig::RigFrontendOptions>& bodies, const uint8_t initial_body) {
@@ -356,11 +377,11 @@ namespace lfs::slam {
             canonical_features = true;
             ordered_offline_reconstruction = options.ordered_offline_reconstruction;
             klt_enabled = !options.deterministic_ordered_mapping;
+            resetKltClipState();
             seedGpmfGravity(metadata, 0.0);
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
-            cfg.deterministic_ordered_mapping =
-                options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
+            cfg.deterministic_ordered_mapping = options.deterministic_ordered_mapping;
             cfg.allow_load_shedding = options.realtime && !cfg.deterministic_ordered_mapping;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
@@ -377,21 +398,12 @@ namespace lfs::slam {
                 if (!wpath.empty() && core::native_fs::is_regular_file(wpath, wec)) {
                     neural_place_weights = std::move(wpath);
                     neural_place_lease = SlamGpuService::instance().acquireDepthLease();
-                    engine->setNeuralPlaceCallback(
-                        [this](uint64_t fid, bool need_depth, engine::SlamEngine::NeuralPriorOutput& out) -> bool {
-                            if (stop_token.stop_requested() || neural_place_weights.empty())
+                    engine->setNeuralPlaceImageCallback(
+                        [this](uint64_t /*fid*/, const core::Tensor& rgb_in, uint8_t camera_index,
+                               bool need_depth, engine::SlamEngine::NeuralPriorOutput& out) -> bool {
+                            if (stop_token.stop_requested() || neural_place_weights.empty() || !rgb_in.is_valid())
                                 return false;
-                            core::Tensor rgb;
-                            uint8_t camera_index = 0;
-                            for (auto it = place_rgb_ring.rbegin(); it != place_rgb_ring.rend(); ++it) {
-                                if (it->frame == fid) {
-                                    rgb = it->rgb;
-                                    camera_index = it->camera;
-                                    break;
-                                }
-                            }
-                            if (!rgb.is_valid())
-                                return false;
+                            core::Tensor rgb = rgb_in;
                             const auto& cam_cal = engine->camera().monoCalibration(camera_index);
                             float fx = 0.0f, fy = 0.0f, cx = 0.0f, cy = 0.0f;
                             if (cam_cal.width > 0 && cam_cal.height > 0 && cam_cal.fx > 0.0 && cam_cal.fy > 0.0 &&
@@ -466,6 +478,15 @@ namespace lfs::slam {
         ~Impl() {
             if (engine)
                 engine->stopWorkers();
+            if (klt_workspace) {
+                try {
+                    klt_workspace->synchronize();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): destructor must not throw while draining KLT stream
+                }
+            }
+            klt_prev_pyr.reset();
+            klt_curr_pyr.reset();
             drainJpeg();
             drainHrLuma();
         }
@@ -1369,14 +1390,35 @@ namespace lfs::slam {
         }
         p.motion.resetForClip(time_offset, rig_metadata, p.rig_options ? &*p.rig_options : nullptr);
         p.seedGpmfGravity(rig_metadata, time_offset);
-        p.klt_prev_valid = false;
-        p.klt_streak = 0;
-        p.skip_eager_prepare.store(false, std::memory_order_release);
+        p.resetKltClipState();
         return mono_idx;
     }
 
     bool Tracker::shouldSkipEagerPrepare() const {
         return impl_->skip_eager_prepare.load(std::memory_order_acquire);
+    }
+
+    bool Tracker::isTrackingConfidently() const {
+        return impl_->engine && impl_->engine->isTrackingConfidently();
+    }
+
+    Tracker::KltDiagnostics Tracker::kltDiagnostics() const {
+        const auto& p = *impl_;
+        return {
+            p.klt_enabled,
+            p.klt_clip_disabled,
+            p.klt_cooldown_remaining,
+            p.klt_consecutive_failures,
+            p.klt_failed_probes,
+            p.klt_clip_accepted,
+            p.klt_frames_total,
+            p.sift_frames_total,
+            p.klt_fail_seed,
+            p.klt_fail_low_track,
+            p.klt_fail_pose,
+            p.klt_fail_kf_due,
+            p.klt_fail_warp,
+        };
     }
 
     void Tracker::setApertureMasks(const uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask) {
@@ -1537,47 +1579,104 @@ namespace lfs::slam {
         };
 
         // Hybrid CUDA fused SE(2) KLT fast-path for monocular non-keyframes:
-        // skips PopSIFT, CPU thumbnail readback, and local-map descriptor search on ~90%+ of frames
-        // while seamlessly falling back to full PopSIFT whenever a keyframe is due or tracks thin out.
+        // skips PopSIFT, CPU thumbnail readback, and local-map descriptor search on video streams
+        // and >=1280px image sequences while keeping overlapped PopSIFT active on low-res sequences
+        // (and auto-disabling on unordered high-res photo folders via the adaptive circuit breaker).
+        const bool is_image_seq = !frame.source_image_path.empty();
+        const bool low_res_image_seq = is_image_seq && std::max(active_cal.width, active_cal.height) < 1280;
         const bool klt_capable =
-            p.klt_enabled && p.rig_bodies.empty() && frame.source_image_path.empty() &&
+            p.klt_enabled && p.rig_bodies.empty() && !low_res_image_seq &&
             frame.rgb.is_valid() &&
             frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 && frame.rgb.dtype() == core::DataType::UInt8 &&
             frame.rgb.shape()[0] >= 32 && frame.rgb.shape()[1] >= 32 &&
             int(frame.rgb.shape()[1]) == active_cal.width && int(frame.rgb.shape()[0]) == active_cal.height;
+        const bool klt_allowed = klt_capable && !p.klt_clip_disabled && p.klt_cooldown_remaining == 0;
         bool curr_pyr_built = false;
+        bool entered_cooldown_this_frame = false;
+        bool klt_hit_kf_due_this_frame = false;
         double rejected_klt_ms = 0.0;
-        const bool allow_klt_over_prepared = !prepared || p.ordered_offline_reconstruction;
-        if (klt_capable && !allow_klt_over_prepared && p.klt_prev_valid)
+        float cached_sharpness = -1.0f;
+        auto record_klt_tracking_failure = [&]() {
+            ++p.klt_consecutive_failures;
+            ++p.klt_probe_failures;
+            p.klt_recent_mask = ((p.klt_recent_mask << 1) | 1u) & 0x3FFu;
+            if (p.klt_recent_count < 10)
+                ++p.klt_recent_count;
+            const size_t recent_fails = static_cast<size_t>(std::popcount(p.klt_recent_mask));
+            const bool high_fail_rate =
+                p.klt_clip_accepted == 0 ||
+                (p.klt_recent_count > 0 && recent_fails * 10 > p.klt_recent_count * 7);
+            const bool thrashing_window =
+                p.klt_recent_count >= 10 && recent_fails * 10 >= p.klt_recent_count * 4;
+            if ((p.klt_probe_failures >= 3 && high_fail_rate) || thrashing_window) {
+                if (p.klt_clip_accepted == 0)
+                    ++p.klt_failed_probes;
+                if (p.klt_cooldowns_entered > 0 && is_image_seq &&
+                    (p.klt_consecutive_failures >= 6 ||
+                     (p.klt_failed_probes >= 2 && p.klt_clip_accepted == 0))) {
+                    p.klt_clip_disabled = true;
+                    p.klt_cooldown_remaining = 0;
+                    p.klt_probe_failures = 0;
+                    LOG_INFO("Adaptive KLT disabled for image-sequence clip {} after {} consecutive tracking failures",
+                             frame.source_video_index, p.klt_consecutive_failures);
+                } else {
+                    ++p.klt_cooldowns_entered;
+                    p.klt_cooldown_remaining = 25;
+                    p.klt_probe_failures = 0;
+                    p.klt_recent_mask = 0;
+                    p.klt_recent_count = 0;
+                    entered_cooldown_this_frame = true;
+                }
+            }
+        };
+        const bool allow_klt_over_prepared = !prepared || p.ordered_offline_reconstruction || is_image_seq;
+        if (klt_allowed && !allow_klt_over_prepared && p.klt_prev_valid)
             ++p.klt_skip_prepared;
-        if (klt_capable && allow_klt_over_prepared && p.klt_prev_valid && p.klt_streak < 15 &&
+        if (klt_allowed && allow_klt_over_prepared && p.klt_prev_valid && p.klt_streak < 15 &&
             p.engine->canUseKltNonKeyframe(frame.source_video_index, cam_idx)) {
             const auto klt_begin = std::chrono::steady_clock::now();
-            if (!p.klt_workspace)
-                p.klt_workspace = std::make_unique<cuda::KltSe2Workspace>();
-            cuda::buildGrayPyramidU8(frame.rgb, p.klt_curr_pyr, p.klt_workspace->stream());
-            curr_pyr_built = true;
-            if (p.klt_curr_pyr.width == p.klt_prev_pyr.width &&
-                p.klt_curr_pyr.height == p.klt_prev_pyr.height) {
-                const auto fmotion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu,
-                                                    frame.attitude_is_gimbal, frame.attitude_is_stabilized);
-                engine::SlamEngine::KltSeedContext seed;
-                if (!p.engine->prepareKltSeed(frame.source_video_index, cam_idx, frame.timestamp, fmotion, seed, 384)) {
-                    ++p.klt_fail_seed;
-                } else {
+            const auto fmotion = p.motion.frame(frame.timestamp, frame.orientation, frame.gps_position_enu,
+                                                frame.attitude_is_gimbal, frame.attitude_is_stabilized);
+            engine::SlamEngine::KltSeedContext seed;
+            if (!p.engine->prepareKltSeed(frame.source_video_index, cam_idx, frame.timestamp, fmotion, seed, 384)) {
+                ++p.klt_fail_seed;
+                record_klt_tracking_failure();
+            } else {
+                if (!p.klt_workspace)
+                    p.klt_workspace = std::make_unique<cuda::KltSe2Workspace>();
+                const bool async_pyr =
+                    (frame.rgb.device() != core::Device::CUDA) || frame.rgb.is_contiguous();
+                cuda::buildGrayPyramidU8(frame.rgb, p.klt_curr_pyr, p.klt_workspace->stream(),
+                                         /*sync=*/!async_pyr, p.klt_workspace.get());
+                struct PyrSyncGuard {
+                    cudaStream_t stream = nullptr;
+                    bool armed = false;
+                    ~PyrSyncGuard() {
+                        if (armed && stream)
+                            (void)cudaStreamSynchronize(stream);
+                    }
+                } pyr_sync_guard{p.klt_workspace->stream(),
+                                 frame.rgb.device() == core::Device::CUDA && async_pyr};
+                curr_pyr_built = true;
+                if (p.klt_curr_pyr.width == p.klt_prev_pyr.width &&
+                    p.klt_curr_pyr.height == p.klt_prev_pyr.height) {
                     std::vector<cuda::KltPointInput> klt_in;
                     klt_in.reserve(seed.points.size());
                     for (const auto& sp : seed.points) {
                         klt_in.push_back({static_cast<float>(sp.prev_pixel.x()), static_cast<float>(sp.prev_pixel.y()),
-                                          static_cast<float>(sp.init_pixel.x()), static_cast<float>(sp.init_pixel.y())});
+                                          static_cast<float>(sp.init_pixel.x()), static_cast<float>(sp.init_pixel.y()),
+                                          sp.init_theta});
                     }
                     std::vector<cuda::KltPointResult> klt_out;
                     cuda::KltSe2Options klt_opts;
                     klt_opts.max_iterations = 5;
                     klt_opts.exit_step_px = 0.05f;
-                    klt_opts.max_fb_err_px = 0.50f;
+                    klt_opts.max_fb_err_px = seed.max_fb_err_px;
+                    klt_opts.max_pyramid_level =
+                        (seed.use_coarse_level || p.klt_consecutive_failures > 0) ? 3 : 2;
                     cuda::trackKltSe2ForwardBackward(p.klt_prev_pyr, p.klt_curr_pyr, klt_in, klt_out, klt_opts,
                                                      p.klt_workspace.get());
+                    pyr_sync_guard.armed = false;
                     const auto klt_done = std::chrono::steady_clock::now();
 
                     const size_t masked_before_klt = state.masked_keypoints_rejected;
@@ -1608,7 +1707,8 @@ namespace lfs::slam {
                     klt_fdata.source_image_width = frame.source_image_width;
                     klt_fdata.source_image_height = frame.source_image_height;
                     klt_fdata.motion = fmotion;
-                    klt_fdata.sharpness = computeOpticalSharpness(frame.rgb);
+                    cached_sharpness = computeOpticalSharpness(frame.rgb);
+                    klt_fdata.sharpness = cached_sharpness;
 
                     engine::TrackingMetrics metrics;
                     engine::SlamEngine::KltCommitStatus klt_status = engine::SlamEngine::KltCommitStatus::Accepted;
@@ -1618,6 +1718,14 @@ namespace lfs::slam {
                         std::swap(p.klt_prev_pyr, p.klt_curr_pyr);
                         ++p.klt_streak;
                         ++p.klt_frames_total;
+                        ++p.klt_clip_accepted;
+                        p.klt_consecutive_failures = 0;
+                        p.klt_probe_failures = 0;
+                        p.klt_failed_probes = 0;
+                        p.klt_cooldowns_entered = 0;
+                        p.klt_recent_mask = (p.klt_recent_mask << 1) & 0x3FFu;
+                        if (p.klt_recent_count < 10)
+                            ++p.klt_recent_count;
                         p.skip_eager_prepare.store(true, std::memory_order_release);
 
                         state.feature_ms = std::chrono::duration<double, std::milli>(klt_done - klt_begin).count();
@@ -1662,9 +1770,18 @@ namespace lfs::slam {
                     }
                     state.masked_keypoints_rejected = masked_before_klt;
                     switch (klt_status) {
-                    case engine::SlamEngine::KltCommitStatus::LowTracked: ++p.klt_fail_low_track; break;
-                    case engine::SlamEngine::KltCommitStatus::PoseRejected: ++p.klt_fail_pose; break;
-                    case engine::SlamEngine::KltCommitStatus::KeyframeDue: ++p.klt_fail_kf_due; break;
+                    case engine::SlamEngine::KltCommitStatus::LowTracked:
+                        ++p.klt_fail_low_track;
+                        record_klt_tracking_failure();
+                        break;
+                    case engine::SlamEngine::KltCommitStatus::PoseRejected:
+                        ++p.klt_fail_pose;
+                        record_klt_tracking_failure();
+                        break;
+                    case engine::SlamEngine::KltCommitStatus::KeyframeDue:
+                        ++p.klt_fail_kf_due;
+                        klt_hit_kf_due_this_frame = true;
+                        break;
                     case engine::SlamEngine::KltCommitStatus::WarpChanged: ++p.klt_fail_warp; break;
                     case engine::SlamEngine::KltCommitStatus::Accepted: break;
                     }
@@ -1744,9 +1861,11 @@ namespace lfs::slam {
         const uint8_t* tptr = have_thumb ? thumb.ptr<uint8_t>() : nullptr;
         // Compute unsaturated optical Laplacian sharpness at working/full resolution directly on
         // GPU or CPU (never on the tiny downsampled preview thumbnail unless full frame is absent).
-        if (frame.rgb.is_valid() && frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 &&
-            frame.rgb.dtype() == core::DataType::UInt8 &&
-            frame.rgb.shape()[1] >= 3 && frame.rgb.shape()[0] >= 3) {
+        if (cached_sharpness >= 0.0f) {
+            fdata.sharpness = cached_sharpness;
+        } else if (frame.rgb.is_valid() && frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 &&
+                   frame.rgb.dtype() == core::DataType::UInt8 &&
+                   frame.rgb.shape()[1] >= 3 && frame.rgb.shape()[0] >= 3) {
             fdata.sharpness = computeOpticalSharpness(frame.rgb);
         } else if (const auto it = p.full_frames.find(frame.timestamp);
                    it != p.full_frames.end() && it->second.is_valid() &&
@@ -1791,37 +1910,43 @@ namespace lfs::slam {
         const double pre_init_ref_ts = pre_live.ref_keyframe_id == 0 ? pre_live.ref_timestamp : -1.0;
 
         if (!p.neural_place_weights.empty()) {
-            const core::Tensor& place_img = have_thumb ? thumb : frame.rgb;
-            if (place_img.is_valid()) {
-                p.place_rgb_ring.push_back({fdata.frame_id, fdata.mono_camera_index, place_img});
-                while (p.place_rgb_ring.size() > 24) {
-                    const auto it = std::find_if(p.place_rgb_ring.begin(), p.place_rgb_ring.end(),
-                                                 [&](const auto& entry) { return !p.engine->needsInitializerImage(entry.frame); });
-                    if (it == p.place_rgb_ring.end())
-                        break;
-                    p.place_rgb_ring.erase(it);
-                }
+            if (have_thumb) {
+                fdata.neural_rgb = std::make_shared<const core::Tensor>(thumb);
+            } else if (frame.rgb.is_valid()) {
+                fdata.neural_rgb = std::make_shared<const core::Tensor>(frame.rgb.cpu().contiguous().clone());
             }
         }
 
         const auto metrics = p.engine->processFrame(fdata);
         ++p.sift_frames_total;
+        if (!entered_cooldown_this_frame && p.klt_cooldown_remaining > 0)
+            --p.klt_cooldown_remaining;
+        if (klt_hit_kf_due_this_frame && !metrics.inserted_keyframe && !p.klt_clip_disabled) {
+            // SIFT confirmed no keyframe is due yet despite KLT KeyframeDue; briefly pause KLT so
+            // overlapped SIFT runs instead of repeatedly rejecting KLT on borderline frames.
+            p.klt_cooldown_remaining = std::max<size_t>(p.klt_cooldown_remaining, 6);
+        }
+        const bool klt_allowed_next = klt_capable && !p.klt_clip_disabled && p.klt_cooldown_remaining == 0;
         const bool klt_supported =
-            klt_capable && p.engine->hasKltTrackingSupport(frame.source_video_index, cam_idx);
-        if (klt_supported) {
+            klt_allowed_next && p.engine->hasKltTrackingSupport(frame.source_video_index, cam_idx);
+        const bool klt_ready_next =
+            klt_supported && p.engine->canUseKltNonKeyframe(frame.source_video_index, cam_idx);
+        if (klt_ready_next) {
             if (!p.klt_workspace)
                 p.klt_workspace = std::make_unique<cuda::KltSe2Workspace>();
             if (curr_pyr_built)
                 std::swap(p.klt_prev_pyr, p.klt_curr_pyr);
             else
-                cuda::buildGrayPyramidU8(frame.rgb, p.klt_prev_pyr, p.klt_workspace->stream());
+                cuda::buildGrayPyramidU8(frame.rgb, p.klt_prev_pyr, p.klt_workspace->stream(),
+                                         /*sync=*/frame.rgb.device() == core::Device::CUDA,
+                                         p.klt_workspace.get());
             p.klt_prev_valid = p.klt_prev_pyr.valid();
             p.klt_streak = 0;
         } else {
             p.klt_prev_valid = false;
             p.klt_streak = 0;
         }
-        p.skip_eager_prepare.store(klt_supported && p.klt_prev_valid, std::memory_order_release);
+        p.skip_eager_prepare.store(klt_ready_next && p.klt_prev_valid, std::memory_order_release);
         if (frame.highres_luma.is_valid()) {
             if (metrics.inserted_keyframe) {
                 core::Tensor promoted_init;
@@ -1923,9 +2048,27 @@ namespace lfs::slam {
         else if (state.state == "Lost")
             ++state.lost_frames;
 
-        state.message = state.state == "Initializing" ? "Move sideways to establish depth"
-                        : state.state == "Lost"       ? "Searching the map for relocalization"
-                                                      : "Native SLAM tracking and loop detection active";
+        auto init_status_message = [](const engine::InitStatus st, const uint32_t sharp_promotions) -> const char* {
+            switch (st) {
+            case engine::InitStatus::WaitingForFeatures:
+                return "Waiting for a sharper, textured frame…";
+            case engine::InitStatus::RefPromotedSharper:
+                return "Sharper start frame found — updating anchor…";
+            case engine::InitStatus::WaitingForSharperCommit:
+                return "Waiting for a sharper frame to lock map…";
+            case engine::InitStatus::WaitingForMotion:
+                return sharp_promotions > 0 ? "Sharp start frame locked — move sideways to establish depth"
+                                            : "Move sideways to establish depth";
+            case engine::InitStatus::Initialized:
+            case engine::InitStatus::None:
+                return "Move sideways to establish depth";
+            }
+            return "Move sideways to establish depth";
+        };
+        state.message = state.state == "Initializing"
+                            ? init_status_message(metrics.init_status, metrics.init_sharp_promotions)
+                        : state.state == "Lost" ? "Searching the map for relocalization"
+                                                : "Native SLAM tracking and loop detection active";
 
         p.motion.observe(fdata.motion, metrics.pose_cw.R, metrics.pose_valid && metrics.status == engine::TrackingStatus::Tracking);
         state.orientation_status = p.motion.status();
@@ -2084,9 +2227,32 @@ namespace lfs::slam {
             out.rotation = metrics.pose_cw.R;
             out.center = metrics.pose_cw.center();
         }
-        out.reason = metrics.status == engine::TrackingStatus::Tracking ? "tracking"
-                     : metrics.status == engine::TrackingStatus::Lost   ? "lost"
-                                                                        : "initializing";
+        if (metrics.status == engine::TrackingStatus::Tracking) {
+            out.reason = "tracking";
+        } else if (metrics.status == engine::TrackingStatus::Lost) {
+            out.reason = "lost";
+        } else {
+            switch (metrics.init_status) {
+            case engine::InitStatus::WaitingForFeatures:
+                out.reason = "Waiting for a sharper, textured frame…";
+                break;
+            case engine::InitStatus::RefPromotedSharper:
+                out.reason = "Sharper start frame found — updating anchor…";
+                break;
+            case engine::InitStatus::WaitingForSharperCommit:
+                out.reason = "Waiting for a sharper frame to lock map…";
+                break;
+            case engine::InitStatus::WaitingForMotion:
+                out.reason = metrics.init_sharp_promotions > 0
+                                 ? "Sharp start frame locked — move sideways to establish depth"
+                                 : "Move sideways to establish depth";
+                break;
+            case engine::InitStatus::Initialized:
+            case engine::InitStatus::None:
+                out.reason = "Move sideways to establish depth";
+                break;
+            }
+        }
         return out;
     }
 
@@ -2567,7 +2733,11 @@ namespace lfs::slam {
         state.state = "Refining";
         state.message = "Finishing map optimization";
         publish();
-        p.place_rgb_ring.clear();
+        p.engine->drainMapping([&] {
+            if (!p.rig_options)
+                p.publishMonoSnapshot(state, false);
+            publish();
+        });
         p.neural_place_lease = {};
         p.drainHrLuma();
         p.clearPendingInitHrLuma();
@@ -3131,14 +3301,19 @@ namespace lfs::slam {
                 }
             }
             if (!reproj_errs.empty()) {
+                double sq_sum = 0.0;
+                for (const double e : reproj_errs)
+                    sq_sum += e * e;
+                const double rms_px = std::sqrt(sq_sum / double(reproj_errs.size()));
                 const size_t mid = reproj_errs.size() / 2;
                 std::nth_element(reproj_errs.begin(), reproj_errs.begin() + std::ptrdiff_t(mid), reproj_errs.end());
                 const double med_px = reproj_errs[mid];
                 state.reprojection_median_px = med_px;
+                state.reprojection_rms_px = rms_px;
                 state.rmse = med_px;
                 state.image_rmse = med_px;
-                LOG_INFO("Post-BA map reprojection median: {:.3f} px across {} observations",
-                         med_px, reproj_errs.size());
+                LOG_INFO("Post-BA map reprojection: med={:.3f} px, rms={:.3f} px across {} observations",
+                         med_px, rms_px, reproj_errs.size());
             }
         }
         if (!p.rig_options) {

@@ -193,7 +193,7 @@ namespace lfs::slam {
 #else
         return dotUint8x128Sse2(a, b);
 #endif
-#elif !defined(__CUDACC__) && defined(__ARM_NEON)
+#elif !defined(__CUDACC__) && defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
         uint32x4_t acc = vdupq_n_u32(0);
         for (size_t i = 0; i < kRootSiftDim; i += 16) {
             const uint8x16_t va = vld1q_u8(a + i);

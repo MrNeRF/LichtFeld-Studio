@@ -4811,6 +4811,7 @@
     "mask_overlay_hint": "Show or hide the mask overlay",
     "mask_overlay_opacity_hint": "Adjust mask overlay opacity.",
     "slam_fps_hint": "Target video frame rate fed into Visual SLAM tracking (up to the clip's max FPS). Lower values track faster; higher values help during fast motion.",
+    "slam_sharp_init_hint": "Blurry opening frames are automatically skipped to lock a sharp starting keyframe.",
     "lane_lens1_short": "L1",
     "lane_lens2_short": "L2",
     "mask_lane_hint": "Green: masked · Red: missing mask · White: manual edit or seed",

@@ -4811,6 +4811,7 @@
     "mask_overlay_hint": "Masken-Overlay ein- oder ausblenden",
     "mask_overlay_opacity_hint": "Deckkraft des Masken-Overlays anpassen.",
     "slam_fps_hint": "Ziel-Bildrate für das Visual-SLAM-Tracking (bis zur maximalen FPS des Clips). Niedrigere Werte tracken schneller; höhere helfen bei schnellen Bewegungen.",
+    "slam_sharp_init_hint": "Unscharfe Startbilder werden automatisch übersprungen, um ein scharfes Start-Schlüsselbild zu fixieren.",
     "lane_lens1_short": "L1",
     "lane_lens2_short": "L2",
     "mask_lane_hint": "Grün: maskiert · Rot: fehlende Maske · Weiß: manuelle Bearbeitung oder Seed",

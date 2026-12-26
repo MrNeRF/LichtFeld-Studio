@@ -42,7 +42,7 @@
 
 namespace lfs::slam {
     namespace {
-        constexpr size_t kMaxSiftBatch = 4;
+        constexpr size_t kMaxSiftBatch = 8;
         constexpr size_t kMaxDepthBatch = 4;
 
         void checkedCuda(const cudaError_t status) {
@@ -117,8 +117,10 @@ namespace lfs::slam {
                                const bool canonical_order,
                                SiftFingerprint* fingerprint,
                                const bool skip_physical_groups = false) {
-            if (features.getDroppedExtremaCount() != 0)
-                throw std::runtime_error("SIFT detector capacity exceeded");
+            if (features.getDroppedExtremaCount() != 0) {
+                LOG_WARN("SIFT detector capacity exceeded ({} extrema dropped); continuing with extracted features",
+                         features.getDroppedExtremaCount());
+            }
             points.clear();
             std::vector<const popsift::Descriptor*> rows;
             size_t extrema = 0;

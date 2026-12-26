@@ -236,12 +236,17 @@ namespace lfs::slam::cuda {
                                              const unsigned half_mask,
                                              const int max_iterations,
                                              const float exit_step_sq,
-                                             const float min_grad_det) {
+                                             const float min_grad_det,
+                                             const int max_pyramid_level) {
             constexpr float kInvN = 1.0f / float(kPatternSize);
-            constexpr float kScales[GrayPyramidU8::kLevels] = {1.0f, 0.5f, 0.25f};
-            constexpr float kShifts[GrayPyramidU8::kLevels] = {0.0f, -0.25f, -0.375f};
+            constexpr float kScales[GrayPyramidU8::kLevels] = {1.0f, 0.5f, 0.25f, 0.125f};
+            constexpr float kShifts[GrayPyramidU8::kLevels] = {0.0f, -0.25f, -0.375f, -0.4375f};
 
-            int top_lvl = GrayPyramidU8::kLevels - 1;
+            int top_lvl = max_pyramid_level;
+            if (top_lvl >= GrayPyramidU8::kLevels)
+                top_lvl = GrayPyramidU8::kLevels - 1;
+            if (top_lvl < 0)
+                top_lvl = 0;
             while (top_lvl > 0 && (src_pyr.lvl[top_lvl].w < 24 || src_pyr.lvl[top_lvl].h < 24))
                 --top_lvl;
 
@@ -370,7 +375,13 @@ namespace lfs::slam::cuda {
                 }
 
                 bool level_ok = true;
-                for (int it = 0; it < max_iterations; ++it) {
+                float best_sse = 1e30f;
+                float best_tx = lvl_start_tx;
+                float best_ty = lvl_start_ty;
+                float best_theta = lvl_start_theta;
+                bool has_best = false;
+                const int n_eval = (lvl > 0) ? (max_iterations + 1) : max_iterations;
+                for (int it = 0; it < n_eval; ++it) {
                     float i_val[kSamplesPerLane];
                     int dst_oob = 0;
                     float sum_i = 0.0f;
@@ -396,12 +407,35 @@ namespace lfs::slam::cuda {
                     const float inv_mean_i = 1.0f / mean_i;
 
                     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+                    float sse = 0.0f;
 #pragma unroll
                     for (int k = 0; k < kSamplesPerLane; ++k) {
                         const float r = i_val[k] * inv_mean_i - t_val[k];
                         b0 += j0[k] * r;
                         b1 += j1[k] * r;
                         b2 += j2[k] * r;
+                        sse += r * r;
+                    }
+                    if (lvl > 0) {
+                        sse = halfWarpSum(sse, half_mask);
+                        if (sse <= best_sse) {
+                            best_sse = sse;
+                            best_tx = tx;
+                            best_ty = ty;
+                            best_theta = theta;
+                            has_best = true;
+                        } else {
+                            // Coarse-level step increased photometric error (e.g. aliased texture):
+                            // restore the best iterate and hand off cleanly to the finer level.
+                            tx = best_tx;
+                            ty = best_ty;
+                            theta = best_theta;
+                            c = cosf(theta);
+                            s = sinf(theta);
+                            break;
+                        }
+                        if (it == max_iterations)
+                            break;
                     }
                     b0 = halfWarpSum(b0, half_mask);
                     b1 = halfWarpSum(b1, half_mask);
@@ -433,9 +467,9 @@ namespace lfs::slam::cuda {
                 if (!level_ok) {
                     if (lvl == 0)
                         return false;
-                    tx = lvl_start_tx;
-                    ty = lvl_start_ty;
-                    theta = lvl_start_theta;
+                    tx = has_best ? best_tx : lvl_start_tx;
+                    ty = has_best ? best_ty : lvl_start_ty;
+                    theta = has_best ? best_theta : lvl_start_theta;
                     c = cosf(theta);
                     s = sinf(theta);
                 }
@@ -461,7 +495,8 @@ namespace lfs::slam::cuda {
                                                          const int max_iterations,
                                                          const float exit_step_sq,
                                                          const float max_fb_err_sq,
-                                                         const float min_grad_det) {
+                                                         const float min_grad_det,
+                                                         const int max_pyramid_level) {
             const int pt_raw = int(blockIdx.x) * 16 + int(threadIdx.x >> 4);
             const int lane = int(threadIdx.x & 15);
             const unsigned half_mask = (threadIdx.x & 16u) ? 0xFFFF0000u : 0x0000FFFFu;
@@ -471,9 +506,10 @@ namespace lfs::slam::cuda {
 
             float fwd_x = in.init_x;
             float fwd_y = in.init_y;
-            float fwd_theta = 0.0f;
+            float fwd_theta = isfinite(in.init_theta) ? in.init_theta : 0.0f;
             bool ok = trackOneDirectionSe2(prev_pyr, curr_pyr, in.prev_x, in.prev_y, fwd_x, fwd_y, fwd_theta,
-                                           lane, half_mask, max_iterations, exit_step_sq, min_grad_det);
+                                           lane, half_mask, max_iterations, exit_step_sq, min_grad_det,
+                                           max_pyramid_level);
 
             float fb_err = 1e6f;
             if (ok) {
@@ -484,7 +520,8 @@ namespace lfs::slam::cuda {
                 float bwd_y = fwd_y - (in.init_y - in.prev_y);
                 float bwd_theta = -fwd_theta;
                 ok = trackOneDirectionSe2(curr_pyr, prev_pyr, fwd_x, fwd_y, bwd_x, bwd_y, bwd_theta,
-                                          lane, half_mask, max_iterations, exit_step_sq, min_grad_det);
+                                          lane, half_mask, max_iterations, exit_step_sq, min_grad_det,
+                                          max_pyramid_level);
                 if (ok) {
                     const float ex = bwd_x - in.prev_x;
                     const float ey = bwd_y - in.prev_y;
@@ -508,14 +545,22 @@ namespace lfs::slam::cuda {
 
     struct KltSe2Workspace::Impl {
         cudaStream_t stream = nullptr;
+        cudaEvent_t bridge_ev = nullptr;
+        cudaEvent_t stage_ev = nullptr;
         KltPointInput* d_in = nullptr;
         KltPointResult* d_out = nullptr;
         KltPointInput* h_in = nullptr;
         KltPointResult* h_out = nullptr;
         size_t capacity = 0;
+        uint8_t* h_img_stage = nullptr;
+        uint8_t* d_img_stage = nullptr;
+        size_t img_stage_bytes = 0;
+        bool img_stage_busy = false;
 
         Impl() {
             checkCuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+            checkCuda(cudaEventCreateWithFlags(&bridge_ev, cudaEventDisableTiming), "create bridge event");
+            checkCuda(cudaEventCreateWithFlags(&stage_ev, cudaEventDisableTiming), "create stage event");
         }
 
         ~Impl() {
@@ -523,6 +568,10 @@ namespace lfs::slam::cuda {
                 logCudaCleanup(cudaStreamSynchronize(stream), "sync stream");
                 logCudaCleanup(cudaStreamDestroy(stream), "destroy stream");
             }
+            if (stage_ev)
+                logCudaCleanup(cudaEventDestroy(stage_ev), "destroy stage event");
+            if (bridge_ev)
+                logCudaCleanup(cudaEventDestroy(bridge_ev), "destroy bridge event");
             if (d_in)
                 logCudaCleanup(cudaFree(d_in), "free d_in");
             if (d_out)
@@ -531,6 +580,38 @@ namespace lfs::slam::cuda {
                 logCudaCleanup(cudaFreeHost(h_in), "freeHost h_in");
             if (h_out)
                 logCudaCleanup(cudaFreeHost(h_out), "freeHost h_out");
+            if (d_img_stage)
+                logCudaCleanup(cudaFree(d_img_stage), "free d_img_stage");
+            if (h_img_stage)
+                logCudaCleanup(cudaFreeHost(h_img_stage), "freeHost h_img_stage");
+        }
+
+        void syncStream() {
+            if (stream)
+                checkCuda(cudaStreamSynchronize(stream), "sync klt workspace stream");
+            img_stage_busy = false;
+        }
+
+        void ensureImageStage(const size_t bytes) {
+            if (img_stage_busy) {
+                checkCuda(cudaEventSynchronize(stage_ev), "sync image stage event");
+                img_stage_busy = false;
+            }
+            if (bytes <= img_stage_bytes)
+                return;
+            const size_t next_bytes = std::max<size_t>(bytes, img_stage_bytes * 2u);
+            img_stage_bytes = 0;
+            if (d_img_stage) {
+                checkCuda(cudaFree(d_img_stage), "free d_img_stage");
+                d_img_stage = nullptr;
+            }
+            if (h_img_stage) {
+                checkCuda(cudaFreeHost(h_img_stage), "freeHost h_img_stage");
+                h_img_stage = nullptr;
+            }
+            checkCuda(cudaMalloc(&d_img_stage, next_bytes), "malloc d_img_stage");
+            checkCuda(cudaMallocHost(&h_img_stage, next_bytes), "mallocHost h_img_stage");
+            img_stage_bytes = next_bytes;
         }
 
         void ensureCapacity(const size_t n) {
@@ -569,12 +650,18 @@ namespace lfs::slam::cuda {
         return impl_ ? impl_->stream : nullptr;
     }
 
+    void KltSe2Workspace::synchronize() const {
+        if (impl_)
+            impl_->syncStream();
+    }
+
     void KltSe2Workspace::ensureCapacity(const size_t max_points) {
         if (impl_)
             impl_->ensureCapacity(max_points);
     }
 
-    void buildGrayPyramidU8(const core::Tensor& image, GrayPyramidU8& out, cudaStream_t stream) {
+    void buildGrayPyramidU8(const core::Tensor& image, GrayPyramidU8& out, cudaStream_t stream,
+                            const bool sync, KltSe2Workspace* workspace) {
         if (!image.is_valid() || image.dtype() != core::DataType::UInt8 ||
             (image.ndim() != 2 && !(image.ndim() == 3 && (image.shape()[2] == 3 || image.shape()[2] == 1)))) {
             throw std::invalid_argument("buildGrayPyramidU8 expects [H,W] or [H,W,3] UInt8 tensor");
@@ -583,10 +670,22 @@ namespace lfs::slam::cuda {
         const int w0 = static_cast<int>(image.shape()[1]);
         if (w0 < 32 || h0 < 32)
             throw std::invalid_argument("buildGrayPyramidU8 requires image dimensions >= 32x32");
+        if (workspace) {
+            const cudaStream_t ws_stream = workspace->stream();
+            if (stream != nullptr && stream != ws_stream)
+                throw std::invalid_argument("buildGrayPyramidU8: stream must match KltSe2Workspace::stream()");
+            stream = ws_stream;
+        }
 
         auto bridge_stream_to_klt = [&](cudaStream_t src_stream) {
             if (src_stream == stream)
                 return;
+            if (workspace) {
+                cudaEvent_t ev = workspace->impl().bridge_ev;
+                checkCuda(cudaEventRecord(ev, src_stream), "record bridge event");
+                checkCuda(cudaStreamWaitEvent(stream, ev, 0), "wait bridge event");
+                return;
+            }
             cudaEvent_t ready_ev = nullptr;
             checkCuda(cudaEventCreateWithFlags(&ready_ev, cudaEventDisableTiming), "create bridge event");
             const cudaError_t rec_err = cudaEventRecord(ready_ev, src_stream);
@@ -612,31 +711,71 @@ namespace lfs::slam::cuda {
         };
 
         const bool from_cpu = (image.device() != core::Device::CUDA);
-        core::Tensor cpu_contig; // Kept alive through final cudaStreamSynchronize(stream).
+        const bool is_gray_input = (image.ndim() == 2 || image.shape()[2] == 1);
+        core::Tensor cpu_contig; // Kept alive through final cudaStreamSynchronize(stream) if unpooled.
         core::Tensor gpu_img;
+        const uint8_t* gpu_src_ptr = nullptr;
+        bool used_workspace_stage = false;
+        // Exception-safety guard: if any CUDA call or allocation throws after async work reading
+        // from staging/input tensors has been enqueued, drain `stream` before stack unwinding frees them.
+        struct StreamSyncGuard {
+            cudaStream_t s = nullptr;
+            bool* stage_busy = nullptr;
+            bool active = false;
+            ~StreamSyncGuard() {
+                if (active && s) {
+                    (void)cudaStreamSynchronize(s);
+                    if (stage_busy)
+                        *stage_busy = false;
+                }
+            }
+        } sync_guard{stream, workspace ? &workspace->impl().img_stage_busy : nullptr, false};
+
         if (from_cpu) {
             cpu_contig = image.is_contiguous() ? image : image.contiguous();
-            gpu_img = core::Tensor::empty(cpu_contig.shape(), core::Device::CUDA, core::DataType::UInt8);
-            bridge_stream_to_klt(gpu_img.stream());
-            checkCuda(cudaMemcpyAsync(gpu_img.ptr<uint8_t>(), cpu_contig.ptr<uint8_t>(),
-                                      cpu_contig.numel(), cudaMemcpyHostToDevice, stream),
-                      "H2D pyramid input");
+            const size_t nbytes = cpu_contig.numel();
+            if (workspace) {
+                auto& ws = workspace->impl();
+                ws.ensureImageStage(nbytes);
+                std::memcpy(ws.h_img_stage, cpu_contig.ptr<uint8_t>(), nbytes);
+                checkCuda(cudaMemcpyAsync(ws.d_img_stage, ws.h_img_stage, nbytes,
+                                          cudaMemcpyHostToDevice, stream),
+                          "H2D pinned pyramid input");
+                sync_guard.active = true;
+                ws.img_stage_busy = true;
+                gpu_src_ptr = ws.d_img_stage;
+                used_workspace_stage = true;
+            } else {
+                gpu_img = core::Tensor::empty(cpu_contig.shape(), core::Device::CUDA, core::DataType::UInt8);
+                bridge_stream_to_klt(gpu_img.stream());
+                checkCuda(cudaMemcpyAsync(gpu_img.ptr<uint8_t>(), cpu_contig.ptr<uint8_t>(),
+                                          nbytes, cudaMemcpyHostToDevice, stream),
+                          "H2D pyramid input");
+                sync_guard.active = true;
+                gpu_src_ptr = gpu_img.ptr<uint8_t>();
+            }
         } else {
             gpu_img = image.is_contiguous() ? image : image.contiguous();
             bridge_stream_to_klt(gpu_img.stream());
+            gpu_src_ptr = gpu_img.ptr<uint8_t>();
         }
 
         uint8_t* dst0 = ensure_level(0, h0, w0);
-        if (gpu_img.ndim() == 2 || gpu_img.shape()[2] == 1) {
-            checkCuda(cudaMemcpyAsync(dst0, gpu_img.ptr<uint8_t>(),
+        if (is_gray_input) {
+            checkCuda(cudaMemcpyAsync(dst0, gpu_src_ptr,
                                       static_cast<size_t>(w0) * static_cast<size_t>(h0),
                                       cudaMemcpyDeviceToDevice, stream),
                       "copy gray L0");
         } else {
             const dim3 block(16, 16);
             const dim3 grid((w0 + 15) / 16, (h0 + 15) / 16);
-            rgbHwcToGrayU8Kernel<<<grid, block, 0, stream>>>(gpu_img.ptr<uint8_t>(), dst0, w0, h0);
+            rgbHwcToGrayU8Kernel<<<grid, block, 0, stream>>>(gpu_src_ptr, dst0, w0, h0);
             checkCuda(cudaGetLastError(), "rgbHwcToGrayU8Kernel launch");
+        }
+        sync_guard.active = true;
+        if (used_workspace_stage) {
+            // Once L0 conversion/copy finishes, neither h_img_stage nor d_img_stage is read by L1..L3.
+            checkCuda(cudaEventRecord(workspace->impl().stage_ev, stream), "record stage event");
         }
 
         int prev_w = w0;
@@ -654,9 +793,15 @@ namespace lfs::slam::cuda {
             prev_h = cur_h;
             prev_ptr = cur_ptr;
         }
-        // Ensure all reads from gpu_img complete before gpu_img or caller frame storage can be
-        // freed/reused on another stream (critical on SIFT fallback frames that don't invoke KLT).
-        checkCuda(cudaStreamSynchronize(stream), "sync pyramid build");
+        // Synchronize when requested or when temporary unpooled staging tensors must stay alive
+        // until all pyramid kernels finish reading from gpu_src_ptr.
+        const bool must_sync = sync || (from_cpu && !used_workspace_stage) || (!from_cpu && !image.is_contiguous());
+        if (must_sync) {
+            checkCuda(cudaStreamSynchronize(stream), "sync pyramid build");
+            if (used_workspace_stage)
+                workspace->impl().img_stage_busy = false;
+        }
+        sync_guard.active = false;
         out.width = w0;
         out.height = h0;
     }
@@ -703,16 +848,19 @@ namespace lfs::slam::cuda {
         const int n_points = static_cast<int>(inputs.size());
         const int blocks = (n_points + 15) / 16;
         const int max_iters = std::clamp(opts.max_iterations, 1, 15);
+        const int max_lvl = std::clamp(opts.max_pyramid_level, 0, GrayPyramidU8::kLevels - 1);
         const float exit_sq = opts.exit_step_px * opts.exit_step_px;
         const float max_fb_sq = opts.max_fb_err_px * opts.max_fb_err_px;
         kltTrackSe2ForwardBackwardKernel<<<blocks, 256, 0, ws.stream>>>(
-            prev_view, curr_view, ws.d_in, ws.d_out, n_points, max_iters, exit_sq, max_fb_sq, opts.min_grad_det);
+            prev_view, curr_view, ws.d_in, ws.d_out, n_points, max_iters, exit_sq, max_fb_sq,
+            opts.min_grad_det, max_lvl);
         checkCuda(cudaGetLastError(), "kltTrackSe2ForwardBackwardKernel launch");
 
         checkCuda(cudaMemcpyAsync(ws.h_out, ws.d_out, inputs.size() * sizeof(KltPointResult),
                                   cudaMemcpyDeviceToHost, ws.stream),
                   "D2H klt outputs");
         checkCuda(cudaStreamSynchronize(ws.stream), "sync klt stream");
+        ws.img_stage_busy = false;
 
         outputs.resize(inputs.size());
         std::memcpy(outputs.data(), ws.h_out, inputs.size() * sizeof(KltPointResult));

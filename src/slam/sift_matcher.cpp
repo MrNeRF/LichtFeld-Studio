@@ -10,29 +10,83 @@
 
 namespace lfs::slam {
     namespace {
-        std::mutex g_matcher_mutex;
-        std::unique_ptr<sfm::cuda::BatchedSiftMatcher> g_matcher;
+        struct MatcherPool {
+            std::mutex mutex;
+            std::vector<std::unique_ptr<sfm::cuda::BatchedSiftMatcher>> idle;
+            bool shutdown = false;
 
-        void teardownSiftMatcher() noexcept {
-            std::lock_guard lock(g_matcher_mutex);
-            g_matcher.reset();
-        }
-
-        const bool g_sift_matcher_teardown_registered = [] {
-            core::register_gpu_pre_shutdown_hook(teardownSiftMatcher);
-            return true;
-        }();
-
-        sfm::cuda::BatchedSiftMatcher& acquireMatcherLocked() {
-            (void)g_sift_matcher_teardown_registered;
-            if (!g_matcher) {
+            std::unique_ptr<sfm::cuda::BatchedSiftMatcher> checkout() {
+                {
+                    std::lock_guard lock(mutex);
+                    if (!idle.empty()) {
+                        auto matcher = std::move(idle.back());
+                        idle.pop_back();
+                        return matcher;
+                    }
+                }
                 int device = 0;
                 if (const cudaError_t err = cudaGetDevice(&device); err != cudaSuccess)
                     throw std::runtime_error(std::string("cudaGetDevice failed: ") + cudaGetErrorString(err));
-                g_matcher = std::make_unique<sfm::cuda::BatchedSiftMatcher>(device);
+                return std::make_unique<sfm::cuda::BatchedSiftMatcher>(device);
             }
-            return *g_matcher;
+
+            void checkin(std::unique_ptr<sfm::cuda::BatchedSiftMatcher> matcher) noexcept {
+                if (!matcher)
+                    return;
+                std::unique_ptr<sfm::cuda::BatchedSiftMatcher> discard;
+                {
+                    std::lock_guard lock(mutex);
+                    constexpr size_t kMaxPooledMatchers = 4;
+                    if (!shutdown && idle.size() < kMaxPooledMatchers)
+                        idle.push_back(std::move(matcher));
+                    else
+                        discard = std::move(matcher);
+                }
+            }
+
+            void clear(const bool mark_shutdown = false) noexcept {
+                std::vector<std::unique_ptr<sfm::cuda::BatchedSiftMatcher>> to_destroy;
+                {
+                    std::lock_guard lock(mutex);
+                    if (mark_shutdown)
+                        shutdown = true;
+                    to_destroy.swap(idle);
+                }
+            }
+        };
+
+        MatcherPool& matcherPool() {
+            static MatcherPool pool;
+            return pool;
         }
+
+        void teardownSiftMatcherPreShutdown() noexcept {
+            matcherPool().clear(/*mark_shutdown=*/true);
+        }
+
+        void teardownSiftMatcher() noexcept {
+            matcherPool().clear(/*mark_shutdown=*/false);
+        }
+
+        const bool g_sift_matcher_teardown_registered = [] {
+            core::register_gpu_pre_shutdown_hook(teardownSiftMatcherPreShutdown);
+            return true;
+        }();
+
+        struct CheckedOutMatcher {
+            std::unique_ptr<sfm::cuda::BatchedSiftMatcher> ptr;
+            CheckedOutMatcher() {
+                (void)g_sift_matcher_teardown_registered;
+                ptr = matcherPool().checkout();
+            }
+            ~CheckedOutMatcher() {
+                matcherPool().checkin(std::move(ptr));
+            }
+            CheckedOutMatcher(const CheckedOutMatcher&) = delete;
+            CheckedOutMatcher& operator=(const CheckedOutMatcher&) = delete;
+            sfm::cuda::BatchedSiftMatcher& operator*() const { return *ptr; }
+            sfm::cuda::BatchedSiftMatcher* operator->() const { return ptr.get(); }
+        };
 
         sfm::cuda::MatchOptions toCudaOptions(const SiftMatchConfig& cfg) {
             sfm::cuda::MatchOptions opts;
@@ -75,10 +129,12 @@ namespace lfs::slam {
         if (requests.empty())
             return output;
 
-        std::lock_guard lock(g_matcher_mutex);
-        auto& matcher = acquireMatcherLocked();
-        matcher.upload_descriptors(inputs);
-        const auto batch = matcher.match(requests, toCudaOptions(config));
+        // Each concurrent caller (tracking/rig frontend, mapper, loop closer) checks out its own
+        // BatchedSiftMatcher with an independent non-blocking CUDA stream so GPU matching never
+        // serializes foreground tracking behind background mapping or loop closure.
+        CheckedOutMatcher matcher;
+        matcher->upload_descriptors(inputs);
+        const auto batch = matcher->match(requests, toCudaOptions(config));
         for (size_t i = 0; i < batch.pairs.size(); ++i) {
             auto& dst = output[request_to_output[i]];
             const auto& src = batch.pairs[i].matches;

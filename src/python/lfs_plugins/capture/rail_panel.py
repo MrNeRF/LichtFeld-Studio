@@ -297,6 +297,13 @@ class CaptureRailPanel(Panel):
         ))
         b("track_progress", self._track_progress)
         b("slam_msg", self._slam_msg)
+        b("show_slam_init_hint", lambda: (
+            st().source_kind not in ("lidar_rig_mcap", "tersus_mcap")
+            and (
+                st().slam_phase in ("ready", "stopped")
+                or str(st().snap.get("state", "")).lower().startswith("initializing")
+            )
+        ))
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
         b("mask_audit_text", self._mask_audit_text)
         b("imu_badge_text", self._imu_badge_text)

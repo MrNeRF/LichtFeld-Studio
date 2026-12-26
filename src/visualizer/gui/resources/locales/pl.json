@@ -4811,6 +4811,7 @@
     "mask_overlay_hint": "Pokaż lub ukryj nakładkę maski",
     "mask_overlay_opacity_hint": "Dostosuj krycie nakładki maski.",
     "slam_fps_hint": "Docelowa liczba klatek na sekundę podawana do śledzenia Visual SLAM (do maks. FPS klipu). Niższe wartości przyspieszają śledzenie; wyższe pomagają przy szybkim ruchu.",
+    "slam_sharp_init_hint": "Rozmyte klatki początkowe są automatycznie pomijane, aby zablokować ostrą klatkę kluczową startu.",
     "lane_lens1_short": "L1",
     "lane_lens2_short": "L2",
     "mask_lane_hint": "Zielony: zamaskowane · Czerwony: brak maski · Biały: ręczna edycja lub punkt startowy",

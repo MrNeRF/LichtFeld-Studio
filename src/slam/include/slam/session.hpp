@@ -553,6 +553,7 @@ namespace lfs::slam {
         double progress_start_time = 0.0, progress_end_time = -1.0;
         double lidar_rmse_m = 0;
         double reprojection_median_px = 0;
+        double reprojection_rms_px = 0;
         double feature_ms = 0, tracking_ms = 0, publish_ms = 0;
         double decode_ms = 0, conversion_ms = 0, map_lock_wait_ms = 0, jpeg_ms = 0;
         double jpeg_ms_median = 0, jpeg_ms_mean = 0, jpeg_ms_p95 = 0;

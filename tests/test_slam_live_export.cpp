@@ -6738,3 +6738,274 @@ TEST(SlamColmapExport, TwoLensNarrowOpposingPinholeRigIsNotTreatedAs360Omnidirec
     }
     EXPECT_GE(stationary_pairs.size(), 2u);
 }
+
+TEST(SlamColmapExport, ForwardFacingDualFisheyeStereoIsNotOmnidirectionalDuringExport) {
+    using namespace lfs::slam;
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_test_fwd_fisheye_stereo_export";
+    std::filesystem::create_directories(tmp);
+    const auto fake_video = tmp / "fwd_fisheye_stereo.mp4";
+    {
+        std::ofstream out(fake_video, std::ios::binary);
+        out << "dummy";
+    }
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp};
+
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.fisheye = true;
+    snap.image_width = 1280;
+    snap.image_height = 720;
+    snap.fx = 600.0;
+    snap.fy = 600.0;
+    snap.cx = 640.0;
+    snap.cy = 360.0;
+    snap.source_video_path = fake_video;
+    const auto dummy_img = lfs::core::Tensor::full({8, 8, 3}, uint8_t(128), lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+    // 4 stationary yaw poses at 0, 90, 180, 270 deg with 2 forward-facing fisheye stereo lenses
+    // (parallel optical axes along +Z, 0.11m baseline), plus a moving tail.
+    // Because both lenses face forward (non-opposing), rotating 90/180 deg reveals unseen geometry
+    // and must NOT be discarded as a 360-degree omnidirectional sphere.
+    uint32_t next_id = 1;
+    for (uint64_t p = 0; p < 8; ++p) {
+        const double yaw = (p < 4) ? (double(p) * 0.5 * std::numbers::pi) : 0.0;
+        const double x = (p < 4) ? 0.0 : double(p - 3) * 3.0;
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        for (unsigned lens = 0; lens < 2; ++lens) {
+            const double baseline_x = (lens == 0) ? -0.055 : 0.055;
+            CameraSample cam;
+            cam.id = next_id++;
+            cam.pair_index = p;
+            cam.lens_index = lens;
+            cam.timestamp = double(p) * 0.5;
+            cam.is_slam_keyframe = true;
+            cam.image_width = 1280;
+            cam.image_height = 720;
+            cam.colmap_model_id = 5; // OPENCV_FISHEYE
+            cam.colmap_width = 1280;
+            cam.colmap_height = 720;
+            cam.colmap_params = {600.0, 600.0, 640.0, 360.0, 0.0, 0.0, 0.0, 0.0};
+            cam.fx = 600.0;
+            cam.fy = 600.0;
+            cam.cx = 640.0;
+            cam.cy = 360.0;
+            cam.image_rgb = dummy_img;
+            cam.sharpness = 100.0f;
+            cam.rotation = glm::dmat3(
+                glm::dvec3(c, 0.0, -s),
+                glm::dvec3(0.0, 1.0, 0.0),
+                glm::dvec3(s, 0.0, c));
+            cam.center = glm::dvec3(x + baseline_x * c, 0.0, -baseline_x * s);
+            snap.cameras.push_back(std::move(cam));
+        }
+    }
+
+    DatasetFrameSelectionOptions opts;
+    opts.enabled = true;
+    opts.sharp_only = false;
+    opts.spatial_select = true;
+    opts.max_overlap_pct = 75.0f;
+    opts.target_max_frames = 0;
+    opts.target_export_fps = -1.0f;
+
+    const auto prop = proposeDatasetKeyframes(snap, opts);
+    std::unordered_set<uint64_t> stationary_pairs;
+    for (const uint32_t id : prop.selected_camera_ids) {
+        const auto& cam = snap.cameras[id - 1];
+        if (cam.pair_index < 4)
+            stationary_pairs.insert(cam.pair_index);
+    }
+    EXPECT_GE(stationary_pairs.size(), 2u);
+}
+
+TEST(SlamHybridKlt, AdaptiveCircuitBreakerDisablesUnorderedImageSequenceAndResetsOnNewClip) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required";
+
+    using namespace lfs::slam;
+    constexpr int kW = 1280, kH = 720;
+    Calibration cal;
+    cal.width = kW;
+    cal.height = kH;
+    cal.fx = 1040.0;
+    cal.fy = 1040.0;
+    cal.cx = 640.0;
+    cal.cy = 360.0;
+
+    Options opts;
+    opts.no_dense = true;
+    opts.deterministic_ordered_mapping = false;
+    opts.ordered_offline_reconstruction = true;
+    opts.final_sparse_ba_budget_seconds = 0.0;
+    opts.bulk_publish_interval = 10.0;
+
+    // 0. Verify low-resolution (<1280px) image sequences stay off KLT by default (overlapped SIFT path).
+    {
+        Calibration low_cal;
+        low_cal.width = 640;
+        low_cal.height = 480;
+        low_cal.fx = 520.0;
+        low_cal.fy = 520.0;
+        low_cal.cx = 320.0;
+        low_cal.cy = 240.0;
+        std::stop_source low_stop;
+        Tracker low_tracker(low_cal, opts, low_stop.get_token());
+        Snapshot low_state;
+        auto render_low = [&](double cam_x) {
+            auto img = lfs::core::Tensor::empty({480u, 640u, 3u}, lfs::core::Device::CPU,
+                                                lfs::core::DataType::UInt8);
+            uint8_t* ptr = img.ptr<uint8_t>();
+            for (int y = 0; y < 480; ++y) {
+                const double wy = (double(y) - 240.0) * 3.0 / 520.0;
+                for (int x = 0; x < 640; ++x) {
+                    const double wx = (double(x) - 320.0) * 3.0 / 520.0 + cam_x;
+                    const double w1 = std::sin(7.3 * wx + 2.1 * wy) * std::cos(6.7 * wy - 1.9 * wx);
+                    const double w2 = std::cos(15.1 * wx - 11.7 * wy);
+                    const double checker = ((int(std::floor(wx * 4.0)) + int(std::floor(wy * 4.0))) & 1) ? 28.0 : -28.0;
+                    const uint8_t u = static_cast<uint8_t>(std::clamp(128.0 + 42.0 * w1 + 26.0 * w2 + checker, 10.0, 245.0));
+                    const size_t idx = (size_t(y) * 640u + size_t(x)) * 3u;
+                    ptr[idx + 0] = u;
+                    ptr[idx + 1] = u;
+                    ptr[idx + 2] = u;
+                }
+            }
+            return img.to(lfs::core::Device::CUDA);
+        };
+        for (int i = 0; i < 12; ++i) {
+            VideoFrame vf;
+            vf.timestamp = double(i) / 30.0;
+            vf.source_local_timestamp = vf.timestamp;
+            vf.source_video_index = 0;
+            vf.source_image_path = std::filesystem::path(std::format("/synthetic/low_{:04}.png", i));
+            vf.source_image_width = 640;
+            vf.source_image_height = 480;
+            vf.rgb = render_low(0.06 * double(i));
+            low_tracker.process(vf, low_state);
+        }
+        EXPECT_FALSE(low_tracker.shouldSkipEagerPrepare());
+        EXPECT_EQ(low_tracker.kltDiagnostics().frames_total, 0u);
+    }
+
+    std::stop_source stop;
+    Tracker tracker(cal, opts, stop.get_token());
+    Snapshot state;
+
+    // During initialization (before KLT can run), skip_eager_prepare stays false so the decoder
+    // can overlap PopSIFT; once tracking initializes with KLT support, it flips to true.
+    EXPECT_FALSE(tracker.shouldSkipEagerPrepare());
+
+    // Render a rich synthetic textured wall projected through a known pinhole camera at varying poses.
+    auto render_planar_scene = [&](double cam_x, double cam_y, uint64_t seed_salt) {
+        auto img = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3u}, lfs::core::Device::CPU,
+                                            lfs::core::DataType::UInt8);
+        uint8_t* ptr = img.ptr<uint8_t>();
+        const double z = 3.0;
+        const double salt_x = double((seed_salt * 97u) % 500u);
+        const double salt_y = double((seed_salt * 193u) % 500u);
+        for (int y = 0; y < kH; ++y) {
+            const double wy = (double(y) - cal.cy) * z / cal.fy + cam_y + salt_y;
+            for (int x = 0; x < kW; ++x) {
+                const double wx = (double(x) - cal.cx) * z / cal.fx + cam_x + salt_x;
+                const double w1 = std::sin(7.3 * wx + 2.1 * wy) * std::cos(6.7 * wy - 1.9 * wx);
+                const double w2 = std::cos(15.1 * wx - 11.7 * wy);
+                const double w3 = std::sin(23.3 * wx + 19.1 * wy);
+                const double checker = ((int(std::floor(wx * 4.0)) + int(std::floor(wy * 4.0))) & 1) ? 28.0 : -28.0;
+                const double val = std::clamp(128.0 + 42.0 * w1 + 26.0 * w2 + 18.0 * w3 + checker, 10.0, 245.0);
+                const uint8_t u = static_cast<uint8_t>(std::lround(val));
+                const size_t idx = (size_t(y) * size_t(kW) + size_t(x)) * 3u;
+                ptr[idx + 0] = u;
+                ptr[idx + 1] = static_cast<uint8_t>(std::clamp(int(u) + int(12.0 * w2), 0, 255));
+                ptr[idx + 2] = static_cast<uint8_t>(std::clamp(int(u) - int(12.0 * w1), 0, 255));
+            }
+        }
+        return img.to(lfs::core::Device::CUDA);
+    };
+
+    auto make_seq_frame = [&](int idx, double cam_x, double cam_y, uint64_t salt) {
+        VideoFrame vf;
+        vf.timestamp = double(idx) / 30.0;
+        vf.source_local_timestamp = vf.timestamp;
+        vf.source_video_index = 0;
+        vf.source_image_path = std::filesystem::path(std::format("/synthetic/frame_{:04}.png", idx));
+        vf.source_image_width = kW;
+        vf.source_image_height = kH;
+        vf.rgb = render_planar_scene(cam_x, cam_y, salt);
+        return vf;
+    };
+
+    // 1. Feed sequential panning image-sequence frames to initialize the map.
+    int frame_idx = 0;
+    double cur_x = 0.0;
+    bool initialized = false;
+    for (int i = 0; i < 16; ++i) {
+        cur_x += 0.06;
+        auto vf = make_seq_frame(frame_idx++, cur_x, 0.0, 0);
+        tracker.process(vf, state);
+        if (state.state == "Tracking") {
+            initialized = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(initialized);
+    // Immediately after the initializing keyframe, the next frame still requires SIFT, so eager
+    // preparation stays enabled until one post-KF SIFT frame unlocks KLT non-keyframe tracking.
+    EXPECT_FALSE(tracker.shouldSkipEagerPrepare());
+    cur_x += 0.02;
+    auto post_kf = make_seq_frame(frame_idx++, cur_x, 0.0, 0);
+    tracker.process(post_kf, state);
+    EXPECT_TRUE(tracker.shouldSkipEagerPrepare());
+
+    // 2. Feed unordered image-sequence frames with non-overlapping visual content so KLT probes fail
+    //    consecutively: after 3 failures -> 25-frame cooldown (skip_eager_prepare == false), and after
+    //    cooldown fails again on image sequence -> auto-disables KLT for the clip.
+    bool saw_cooldown = false;
+    bool saw_disabled = false;
+    for (int i = 0; i < 80; ++i) {
+        // Alternate between slightly shifted copies of a known view (so SIFT stays tracking cleanly)
+        // and completely unrelated scenes, OR feed large rapid jumps + salt shifts so KLT fails while
+        // we verify the circuit breaker trips and disables cleanly.
+        const uint64_t salt = (i % 2 == 0) ? uint64_t(i + 1) : uint64_t(0);
+        const double x_use = (salt == 0) ? (cur_x + 0.005 * double(i % 3)) : (cur_x + 5.0 * double(i + 1));
+        auto vf = make_seq_frame(frame_idx++, x_use, 0.0, salt);
+        tracker.process(vf, state);
+        const auto diag = tracker.kltDiagnostics();
+        if (diag.cooldown_remaining > 0) {
+            saw_cooldown = true;
+            EXPECT_FALSE(tracker.shouldSkipEagerPrepare());
+        }
+        if (diag.clip_disabled) {
+            saw_disabled = true;
+            EXPECT_FALSE(tracker.shouldSkipEagerPrepare());
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_cooldown);
+    EXPECT_TRUE(saw_disabled);
+
+    // Once disabled, further frames must not accumulate additional KLT failure overhead.
+    const auto diag_at_disable = tracker.kltDiagnostics();
+    const size_t fails_at_disable =
+        diag_at_disable.fail_seed + diag_at_disable.fail_low_track + diag_at_disable.fail_pose;
+    for (int i = 0; i < 6; ++i) {
+        auto vf = make_seq_frame(frame_idx++, cur_x + 0.01 * double(i), 0.0, uint64_t(i + 100));
+        tracker.process(vf, state);
+    }
+    const auto diag_after = tracker.kltDiagnostics();
+    const size_t fails_after = diag_after.fail_seed + diag_after.fail_low_track + diag_after.fail_pose;
+    EXPECT_EQ(fails_after, fails_at_disable);
+
+    // 3. beginNewClip must cleanly reset the circuit breaker and re-enable KLT for the next clip.
+    tracker.beginNewClip(1);
+    const auto diag_reset = tracker.kltDiagnostics();
+    EXPECT_FALSE(diag_reset.clip_disabled);
+    EXPECT_EQ(diag_reset.cooldown_remaining, 0u);
+    EXPECT_EQ(diag_reset.consecutive_failures, 0u);
+    EXPECT_FALSE(tracker.shouldSkipEagerPrepare());
+}

@@ -231,6 +231,7 @@
           <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step3_has_progress"></progress>
         </div>
         <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
+        <span class="cs-readout" data-if="show_slam_init_hint">@tr:capture.slam_sharp_init_hint</span>
         <span class="cs-readout" data-if="slam_started &amp;&amp; imu_badge_text != ''">{{imu_badge_text}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>
         <div class="cs-chips" data-if="show_slam_no_dense">
