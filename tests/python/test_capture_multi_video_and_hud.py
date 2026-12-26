@@ -89,6 +89,9 @@ def test_close_capture_cancels_native_source_open(capture_modules):
 @pytest.mark.parametrize(("indices", "full_range", "excluded", "missing"), [
     ([0, 0, 2], True, set(), ["b/take.mov"]),
     ([0, 1, 2], True, set(), []),
+    ([0, None, 2], True, set(), []),
+    ([0, -1, 2], True, set(), []),
+    ([0, 3, 2], True, set(), []),
     ([0, 2], False, set(), []),
     ([0, 2], True, {1}, []),
     ([], True, set(), []),
