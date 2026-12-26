@@ -298,7 +298,11 @@ namespace lfs::slam {
                                                     const engine::SlamMap& sub_map,
                                                     const std::vector<PooledSeamPairInput>& pairs,
                                                     const SubmapMergeOptions& opts,
-                                                    const double reproj_thresh_px) {
+                                                    const double reproj_thresh_px,
+                                                    const double max_scale_ratio = 20.0) {
+            const auto valid_scale = [max_scale_ratio](const double scale) {
+                return scale >= 1.0 / max_scale_ratio && scale <= max_scale_ratio;
+            };
             struct PooledCorr3D {
                 size_t pair_idx = 0;
                 uint32_t sub_lm_id = 0;
@@ -416,7 +420,7 @@ namespace lfs::slam {
                 const std::array<Eigen::Vector3d, 3> src = {corrs[i0].p_sub, corrs[i1].p_sub, corrs[i2].p_sub};
                 const std::array<Eigen::Vector3d, 3> dst = {corrs[i0].p_target, corrs[i1].p_target, corrs[i2].p_target};
                 const auto cand = engine::solveUmeyamaSim3(src, dst, opts.fix_scale);
-                if (!cand || !std::isfinite(cand->s) || cand->s < 0.05 || cand->s > 20.0)
+                if (!cand || !valid_scale(cand->s))
                     continue;
                 const engine::Sim3 inv_cand = cand->inverse();
 
@@ -474,7 +478,7 @@ namespace lfs::slam {
             }
             if (inl_src.size() >= 3) {
                 if (const auto refined = engine::solveUmeyamaSim3(inl_src, inl_dst, opts.fix_scale);
-                    refined && std::isfinite(refined->s) && refined->s >= 0.05 && refined->s <= 20.0) {
+                    refined && valid_scale(refined->s)) {
                     best_S = *refined;
                 }
             }
@@ -2190,6 +2194,14 @@ namespace lfs::slam {
                                 auto pooled_seams = verifyPooledSeam(
                                     target_camera, sub.camera, target_map, sub_map,
                                     pooled_inputs, options, pooled_thresh);
+                                // Independent monocular initializations can use very different units.
+                                // Only retry failed multi-view consensus, with the strict pixel gate.
+                                if (pooled_seams.empty() && !options.fix_scale && !have_gps_prior &&
+                                    !target_camera.isRig() && !sub.camera.isRig()) {
+                                    pooled_seams = verifyPooledSeam(
+                                        target_camera, sub.camera, target_map, sub_map,
+                                        pooled_inputs, options, options.reprojection_threshold_px, 50.0);
+                                }
                                 if (!pooled_seams.empty() && seam_consistent_with_gps(pooled_seams.front())) {
                                     best_seam = pooled_seams.front();
                                     all_seams = std::move(pooled_seams);

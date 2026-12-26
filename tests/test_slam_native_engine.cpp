@@ -13015,41 +13015,50 @@ TEST(SubmapMerge, PooledMultiPairSeamRescuesWideBaselineSubmapAndRejectsDisjoint
         }
     }
 
-    Sim3 S_b_from_world;
-    S_b_from_world.s = 1.45;
-    S_b_from_world.R = expSO3(Eigen::Vector3d(0.08, -0.15, 0.05));
-    S_b_from_world.t = Eigen::Vector3d(2.3, -1.1, 0.9);
+    // Independent monocular reconstructions can have very different units in either direction.
+    for (const double scale : {1.45, 40.0, 1.0 / 40.0, 80.0, 1.0 / 80.0}) {
+        SCOPED_TRACE(scale);
+        Sim3 S_b_from_world;
+        S_b_from_world.s = scale;
+        S_b_from_world.R = expSO3(Eigen::Vector3d(0.08, -0.15, 0.05));
+        S_b_from_world.t = Eigen::Vector3d(2.3, -1.1, 0.9);
 
-    std::vector<TrackedSubmap> submaps;
-    submaps.push_back(build_station_submap(0, poses_a, sh_pts, loc_a, uniq_a_descs, shared_descs, Sim3{}));
-    submaps.push_back(build_station_submap(1, poses_b, sh_pts, loc_b, uniq_b_descs, shared_descs, S_b_from_world));
-    submaps.push_back(build_station_submap(2, poses_b, sh_pts, loc_b, disjoint_descs, disjoint_descs, S_b_from_world));
+        std::vector<TrackedSubmap> submaps;
+        submaps.push_back(build_station_submap(0, poses_a, sh_pts, loc_a, uniq_a_descs, shared_descs, Sim3{}));
+        submaps.push_back(build_station_submap(1, poses_b, sh_pts, loc_b, uniq_b_descs, shared_descs, S_b_from_world));
+        submaps.push_back(build_station_submap(2, poses_b, sh_pts, loc_b, disjoint_descs, disjoint_descs, S_b_from_world));
 
-    SlamMap merged_map;
-    CameraModel merged_cam = cam;
-    SubmapMergeOptions mopts;
-    mopts.fix_scale = false;
-    mopts.min_place_score = 0.99f; // Force relaxed retrieval + pooled multi-pair seam rescue.
-    mopts.min_inliers = 14;        // Strictly above any single station pair's 7 shared landmarks!
-    mopts.run_global_ba = false;
+        SlamMap merged_map;
+        CameraModel merged_cam = cam;
+        SubmapMergeOptions mopts;
+        mopts.fix_scale = false;
+        mopts.min_place_score = 0.99f; // Force relaxed retrieval + pooled multi-pair seam rescue.
+        mopts.min_inliers = 14;        // Strictly above any single station pair's 7 shared landmarks!
+        mopts.run_global_ba = false;
 
-    const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
-    EXPECT_EQ(report.submaps_merged, 2u);
-    EXPECT_EQ(report.submaps_disconnected, 1u);
-
-    // Check that submap 1's merged keyframe centers match ground-truth world poses_b accurately.
-    std::lock_guard lock(merged_map.mutex);
-    size_t checked_b = 0;
-    for (const uint32_t kid : merged_map.keyframe_order) {
-        const auto kf = merged_map.getKeyframe(kid);
-        if (!kf || kf->clip_id != 1)
+        const auto report = mergeSubmaps(merged_map, merged_cam, submaps, mopts);
+        if (scale == 80.0 || scale == 1.0 / 80.0) {
+            EXPECT_EQ(report.submaps_merged, 1u);
+            EXPECT_EQ(report.submaps_disconnected, 2u);
             continue;
-        const size_t station = size_t(kf->frame_id & 0xFFFFFFFFu);
-        ASSERT_LT(station, poses_b.size());
-        EXPECT_LT((kf->pose_cw.center() - poses_b[station].center()).norm(), 0.05);
-        ++checked_b;
+        }
+        EXPECT_EQ(report.submaps_merged, 2u);
+        EXPECT_EQ(report.submaps_disconnected, 1u);
+
+        // Check that submap 1's merged keyframe centers match ground-truth world poses_b accurately.
+        std::lock_guard lock(merged_map.mutex);
+        size_t checked_b = 0;
+        for (const uint32_t kid : merged_map.keyframe_order) {
+            const auto kf = merged_map.getKeyframe(kid);
+            if (!kf || kf->clip_id != 1)
+                continue;
+            const size_t station = size_t(kf->frame_id & 0xFFFFFFFFu);
+            ASSERT_LT(station, poses_b.size());
+            EXPECT_LT((kf->pose_cw.center() - poses_b[station].center()).norm(), 0.05);
+            ++checked_b;
+        }
+        EXPECT_EQ(checked_b, poses_b.size());
     }
-    EXPECT_EQ(checked_b, poses_b.size());
 }
 
 TEST(SubmapMerge, SecondaryClusterConsolidationBridgesMultiClipPass) {
