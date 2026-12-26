@@ -23,6 +23,7 @@
 #include <core/nn/ops.hpp>
 #include <core/path_utils.hpp>
 #include <core/point_cloud.hpp>
+#include <core/progress.hpp>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -304,13 +305,20 @@ namespace lfs::slam {
             std::unordered_map<uint32_t, ExportedCameraMaskEntry> by_camera_id;
         };
 
+        void throwIfExportCancelled(const std::stop_token& stop) {
+            if (stop.stop_requested())
+                throw core::OperationCancelled();
+        }
+
         template <typename MetaFn, typename DirFn>
         ExportedStaticCameraMasks exportStaticCameraMasksForCameras(
             const Snapshot& state,
             const std::vector<ColmapImage>& images,
             MetaFn&& camera_meta,
             DirFn&& ensure_camera_masks_dir,
-            const bool strict_write) {
+            const bool strict_write,
+            const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             ExportedStaticCameraMasks out;
             struct GroupInfo {
                 int width = 0;
@@ -320,6 +328,8 @@ namespace lfs::slam {
             };
             std::map<uint32_t, GroupInfo> groups;
             for (size_t i = 0; i < images.size(); ++i) {
+                if ((i & 255u) == 0u)
+                    throwIfExportCancelled(stop);
                 const auto [cam_id, w, h] = camera_meta(i);
                 if (cam_id == 0 || w <= 0 || h <= 0)
                     continue;
@@ -354,6 +364,7 @@ namespace lfs::slam {
             std::filesystem::path dir_path;
             const bool single_camera = groups.size() == 1;
             for (const auto& [cam_id, g] : groups) {
+                throwIfExportCancelled(stop);
                 if (!g.uniform || g.indices.empty())
                     continue;
                 const auto& rep = images[g.indices[0]];
@@ -380,6 +391,7 @@ namespace lfs::slam {
                 if (!static_uniform)
                     continue;
                 const auto rendered = renderStaticCameraMask(rep, rep_src_lens, g.width, g.height);
+                throwIfExportCancelled(stop);
                 if (rendered.empty())
                     continue;
 
@@ -439,15 +451,21 @@ namespace lfs::slam {
         // Per-frame masks are never shared between images, so they are rendered concurrently.
         void writeFrameMasks(const std::vector<ColmapImage>& images, const std::vector<FrameMaskJob>& jobs,
                              const std::function<void()>& on_written = {},
-                             const bool allow_in_memory_fallback = false) {
+                             const bool allow_in_memory_fallback = false,
+                             const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             if (jobs.empty())
                 return;
             constexpr int kMaskWorkers = 8;
             tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, kMaskWorkers));
             arena.execute([&] {
                 tbb::parallel_for(size_t{0}, jobs.size(), [&](const size_t i) {
+                    if (stop.stop_requested())
+                        return;
                     const auto& job = jobs[i];
                     auto mask = renderValidMask(images[job.image], job.width, job.height);
+                    if (stop.stop_requested())
+                        return;
                     if (mask.empty())
                         mask.assign(static_cast<size_t>(job.width) * static_cast<size_t>(job.height), 255);
                     if (!core::save_png(job.path, mask.data(), job.width, job.height, 1, 8, 1)) {
@@ -464,10 +482,11 @@ namespace lfs::slam {
                             throw std::runtime_error("Cannot write mask " + core::path_to_utf8(job.path));
                         }
                     }
-                    if (on_written)
+                    if (on_written && !stop.stop_requested())
                         on_written();
                 });
             });
+            throwIfExportCancelled(stop);
         }
 
         core::Tensor nativeLensView(const core::Tensor& frame, const Snapshot& state, const unsigned lens) {
@@ -478,7 +497,8 @@ namespace lfs::slam {
         }
 
         using ExportUndistortion = std::vector<std::optional<core::UndistortParams>>;
-        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras);
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras,
+                                                  const std::stop_token& stop = {});
 
         void undistortExportedDataset(
             const std::filesystem::path& images_dir,
@@ -487,7 +507,8 @@ namespace lfs::slam {
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
             const DatasetExportProgress& progress,
-            const std::vector<ExportedCameraMaskEntry>& camera_masks = {});
+            const std::vector<ExportedCameraMaskEntry>& camera_masks = {},
+            const std::stop_token& stop = {});
 
         struct ColmapPoint3D {
             uint64_t id = 0;
@@ -519,7 +540,9 @@ namespace lfs::slam {
             const glm::dvec3& ref_centroid,
             const double scene_ref_radius,
             const PointCloudPruneOptions& opts,
-            PruneCandidateMetrics* out_metrics = nullptr) {
+            PruneCandidateMetrics* out_metrics = nullptr,
+            const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             const size_t n = candidates.size();
             std::vector<size_t> all_idx(n);
             for (size_t i = 0; i < n; ++i)
@@ -531,6 +554,8 @@ namespace lfs::slam {
                     std::vector<size_t> strided;
                     strided.reserve(opts.target_max_points);
                     for (size_t k = 0; k < opts.target_max_points; ++k) {
+                        if ((k & 4095u) == 0u)
+                            throwIfExportCancelled(stop);
                         const size_t idx = std::min(
                             n - 1,
                             static_cast<size_t>((double(k) * double(n)) / double(opts.target_max_points)));
@@ -566,6 +591,8 @@ namespace lfs::slam {
             std::unordered_map<uint64_t, CoarseVoxelStats> coarse_map;
             coarse_map.reserve(n / 2 + 64);
             for (size_t i = 0; i < n; ++i) {
+                if ((i & 2047u) == 0u)
+                    throwIfExportCancelled(stop);
                 const auto& pt = candidates[i];
                 const int64_t ix = static_cast<int64_t>(std::floor((pt.xyz[0] - ref_centroid.x) * inv_coarse));
                 const int64_t iy = static_cast<int64_t>(std::floor((pt.xyz[1] - ref_centroid.y) * inv_coarse));
@@ -607,6 +634,8 @@ namespace lfs::slam {
             best_detail_rep.reserve(n / 2 + 64);
 
             for (size_t i = 0; i < n; ++i) {
+                if ((i & 2047u) == 0u)
+                    throwIfExportCancelled(stop);
                 const auto& pt = candidates[i];
                 const auto& cv = coarse_map[coarse_keys[i]];
                 const double inv_cnt = 1.0 / double(std::max<uint32_t>(1u, cv.count));
@@ -651,6 +680,7 @@ namespace lfs::slam {
                 }
             }
 
+            throwIfExportCancelled(stop);
             size_t primary_count = 0;
             for (const auto& [k, rep] : best_flat_rep) {
                 (void)k;
@@ -663,6 +693,7 @@ namespace lfs::slam {
                     ++primary_count;
                 ranked[rep.first].tier = 2;
             }
+            throwIfExportCancelled(stop);
 
             std::vector<size_t> kept;
             if (opts.target_max_points == 0) {
@@ -752,6 +783,7 @@ namespace lfs::slam {
                 }
             }
 
+            throwIfExportCancelled(stop);
             std::sort(kept.begin(), kept.end());
             return kept;
         }
@@ -786,7 +818,9 @@ namespace lfs::slam {
         void savePointCloudPly(const std::filesystem::path& path,
                                const std::vector<ColmapPoint3D>& points,
                                const bool include_normals,
-                               const bool include_reflectivity = false) {
+                               const bool include_reflectivity = false,
+                               const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             const size_t n = points.size();
             auto means = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::Float32);
             auto colors = core::Tensor::empty({n, 3}, core::Device::CPU, core::DataType::UInt8);
@@ -802,6 +836,8 @@ namespace lfs::slam {
             float* n_ptr = include_normals ? normals.ptr<float>() : nullptr;
             float* r_ptr = include_reflectivity ? reflectivity.ptr<float>() : nullptr;
             for (size_t i = 0; i < n; ++i) {
+                if ((i & 4095u) == 0u)
+                    throwIfExportCancelled(stop);
                 const auto& pt = points[i];
                 m_ptr[3 * i + 0] = static_cast<float>(pt.xyz[0]);
                 m_ptr[3 * i + 1] = static_cast<float>(pt.xyz[1]);
@@ -819,12 +855,20 @@ namespace lfs::slam {
                 }
             }
 
+            throwIfExportCancelled(stop);
             core::PointCloud pc(std::move(means), std::move(colors));
             if (include_normals)
                 pc.normals = std::move(normals);
             if (include_reflectivity)
                 pc.reflectivity = std::move(reflectivity);
-            const auto res = io::save_ply(pc, io::PlySaveOptions{.output_path = path, .binary = true});
+            io::PlySaveOptions save_opts{.output_path = path, .binary = true};
+            if (stop.stop_possible()) {
+                save_opts.progress_callback = [&stop](float, const std::string&) {
+                    return !stop.stop_requested();
+                };
+            }
+            const auto res = io::save_ply(pc, save_opts);
+            throwIfExportCancelled(stop);
             if (!res)
                 throw std::runtime_error(res.error().format());
         }
@@ -922,7 +966,9 @@ namespace lfs::slam {
                                       const size_t total_budget,
                                       const size_t sparse_budget,
                                       const bool output_has_normals,
-                                      std::vector<ColmapPoint3D>& points) {
+                                      std::vector<ColmapPoint3D>& points,
+                                      const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             if (sparse_budget == 0 || !state.points.is_valid() || state.points.ndim() != 2 ||
                 state.points.shape()[1] != 3 || state.points.shape()[0] == 0 ||
                 state.points.dtype() != core::DataType::Float32) {
@@ -945,7 +991,10 @@ namespace lfs::slam {
 
             std::unordered_set<uint64_t> dense_voxels;
             dense_voxels.reserve(points.size() / 4 + 16);
-            for (const auto& point : points) {
+            for (size_t pi = 0; pi < points.size(); ++pi) {
+                if ((pi & 4095u) == 0u)
+                    throwIfExportCancelled(stop);
+                const auto& point = points[pi];
                 dense_voxels.insert(packVoxelKey(
                     static_cast<int64_t>(std::floor((point.xyz[0] - camera_centroid.x) * inv_occ_cell)),
                     static_cast<int64_t>(std::floor((point.xyz[1] - camera_centroid.y) * inv_occ_cell)),
@@ -994,6 +1043,8 @@ namespace lfs::slam {
             std::unordered_map<uint64_t, uint32_t> cluster_counts;
             cluster_counts.reserve(sparse_count / 2 + 16);
             for (size_t index = 0; index < sparse_count; ++index) {
+                if ((index & 2047u) == 0u)
+                    throwIfExportCancelled(stop);
                 const int32_t track_length = tracks_i32 ? tracks_i32[index] : 0;
                 const float parallax = parallax_f32 ? parallax_f32[index] : 0.0f;
                 // Two-frame matches and near-zero parallax seed floaters; far background keeps long tracks.
@@ -1118,7 +1169,10 @@ namespace lfs::slam {
 
             std::vector<SparseCandidate> accepted;
             accepted.reserve(candidates.size());
-            for (const auto& candidate : candidates) {
+            for (size_t ci = 0; ci < candidates.size(); ++ci) {
+                if ((ci & 2047u) == 0u)
+                    throwIfExportCancelled(stop);
+                const auto& candidate = candidates[ci];
                 uint32_t neighbors = 0;
                 for (int64_t dz = -1; dz <= 1 && neighbors < 2; ++dz)
                     for (int64_t dy = -1; dy <= 1 && neighbors < 2; ++dy)
@@ -1173,7 +1227,9 @@ namespace lfs::slam {
                                           const glm::dmat3& R_align,
                                           const std::vector<ColmapPoint3D>& lidar_points,
                                           const std::filesystem::path& sparse_dir,
-                                          const DatasetPlacement& placement) {
+                                          const DatasetPlacement& placement,
+                                          const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             if (!state.visual_points.is_valid() || state.visual_points.ndim() != 2 ||
                 state.visual_points.shape()[1] != 3 || state.visual_points.shape()[0] == 0 ||
                 state.visual_points.dtype() != core::DataType::Float32) {
@@ -1191,7 +1247,10 @@ namespace lfs::slam {
             };
             std::unordered_set<uint64_t> lidar_voxels;
             lidar_voxels.reserve(lidar_points.size() / 2 + 16);
-            for (const auto& pt : lidar_points) {
+            for (size_t pi = 0; pi < lidar_points.size(); ++pi) {
+                if ((pi & 4095u) == 0u)
+                    throwIfExportCancelled(stop);
+                const auto& pt = lidar_points[pi];
                 lidar_voxels.insert(pack_key(pt.xyz[0], pt.xyz[1], pt.xyz[2]));
             }
             const auto vpts_cpu = state.visual_points.cpu().contiguous();
@@ -1205,6 +1264,8 @@ namespace lfs::slam {
             std::vector<ColmapPoint3D> visual_exported;
             visual_exported.reserve(vn);
             for (size_t k = 0; k < vn; ++k) {
+                if ((k & 4095u) == 0u)
+                    throwIfExportCancelled(stop);
                 const float rx = vp[3 * k + 0];
                 const float ry = vp[3 * k + 1];
                 const float rz = vp[3 * k + 2];
@@ -1230,8 +1291,9 @@ namespace lfs::slam {
                 visual_exported.push_back(pt);
             }
             if (!visual_exported.empty()) {
+                throwIfExportCancelled(stop);
                 placement.apply(visual_exported);
-                savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false);
+                savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false, false, stop);
             }
             return visual_exported.size();
         }
@@ -1952,7 +2014,9 @@ namespace lfs::slam {
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,
         std::unordered_map<uint32_t, float>* sharpness_cache,
-        const DatasetExportProgress& progress) {
+        const DatasetExportProgress& progress,
+        const std::stop_token stop) {
+        throwIfExportCancelled(stop);
         DatasetFrameProposal proposal;
         const auto candidate_storage = buildExportCandidatePool(state, options);
         const auto candidates = collectEligibleExportSamples(state, candidate_storage);
@@ -2115,6 +2179,8 @@ namespace lfs::slam {
                 tbb::blocked_range<size_t>(0, uncached_indices.size()),
                 [&](const tbb::blocked_range<size_t>& r) {
                     for (size_t k = r.begin(); k < r.end(); ++k) {
+                        if (stop.stop_requested())
+                            return;
                         const size_t idx = uncached_indices[k];
                         const auto* s = candidates[idx];
                         float score = 0.0f;
@@ -2139,6 +2205,7 @@ namespace lfs::slam {
                     }
                 });
 
+            throwIfExportCancelled(stop);
             if (!need_video_indices.empty()) {
                 std::map<std::pair<std::string, int>, VideoExtractGroup> groups;
                 for (const size_t idx : need_video_indices) {
@@ -2186,21 +2253,26 @@ namespace lfs::slam {
                     extractNativeVideoBatches(
                         std::move(batches), cm,
                         [&](uint64_t user_id, const core::Tensor& rgb_frame) {
+                            if (stop.stop_requested())
+                                return;
                             const size_t idx = size_t(user_id);
                             if (idx < sample_scores.size()) {
                                 sample_scores[idx] = computeTensorSharpness(
                                     nativeLensView(rgb_frame, state, candidates[idx]->lens_index));
                             }
-                            if (progress) {
+                            if (progress && !stop.stop_requested()) {
                                 std::lock_guard lock(progress_mutex);
                                 report_prep(++scored_count);
                             }
                         },
-                        {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true, 0,
+                        stop, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true, 0,
                         state.tracking_color, state.resolved_video_colors);
+                } catch (const core::OperationCancelled&) {
+                    throw;
                 } catch (const std::exception& e) {
                     LOG_WARN("Frame sharpness fallback extraction failed: {}", e.what());
                 }
+                throwIfExportCancelled(stop);
             }
             report_prep(total_uncached);
 
@@ -2674,7 +2746,10 @@ namespace lfs::slam {
                     };
 
                     add_choice_fast(seed);
+                    size_t heap_iters = 0;
                     while (budgeted.size() < desired_budget && !heap.empty()) {
+                        if ((++heap_iters & 255u) == 0u)
+                            throwIfExportCancelled(stop);
                         const auto top = heap.top();
                         heap.pop();
                         const size_t j = top.idx;
@@ -2720,6 +2795,7 @@ namespace lfs::slam {
                     };
                     add_choice(seed);
                     while (budgeted.size() < desired_budget) {
+                        throwIfExportCancelled(stop);
                         size_t best_j = sharp_count;
                         float best_cost = std::numeric_limits<float>::infinity();
                         const bool enforce_overlap = !explicit_target && budgeted.size() >= 2;
@@ -2779,7 +2855,8 @@ namespace lfs::slam {
 
             const float overlap_pct = std::clamp(options.max_overlap_pct, 0.0f, 100.0f);
             auto picked_local = core::camera_selection::distinct_ordered(
-                sub_cams, sharp_order, overlap_pct, [] { return false; }, [](float) {});
+                sub_cams, sharp_order, overlap_pct, [&stop] { return stop.stop_requested(); }, [](float) {});
+            throwIfExportCancelled(stop);
             if (picked_local.size() < 2) {
                 picked_local.clear();
                 picked_local.push_back(sharp_order[0]);
@@ -2815,26 +2892,35 @@ namespace lfs::slam {
                                  const std::vector<io::ColmapBinaryCameraRecord>& cameras,
                                  const std::vector<io::ColmapBinaryImageRecord>& images,
                                  const std::vector<ColmapPoint3D>& points, const bool binary,
-                                 const bool has_normals, const bool has_reflectivity) {
+                                 const bool has_normals, const bool has_reflectivity,
+                                 const std::stop_token& stop = {}) {
+        throwIfExportCancelled(stop);
         lfs::core::native_fs::create_directories(sparse_dir);
         const auto point_at = [&](const size_t index) {
+            if ((index & 2047u) == 0u)
+                throwIfExportCancelled(stop);
             const auto& pt = points[index];
             return io::ColmapBinaryPoint3DRecord{.point3D_id = pt.id, .xyz = pt.xyz, .rgb = pt.rgb};
         };
         if (binary) {
+            throwIfExportCancelled(stop);
             if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
                 throw std::runtime_error(res.error().format());
+            throwIfExportCancelled(stop);
             if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", images); !res)
                 throw std::runtime_error(res.error().format());
+            throwIfExportCancelled(stop);
             if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", points.size(), point_at); !res)
                 throw std::runtime_error(res.error().format());
         } else {
+            throwIfExportCancelled(stop);
             io::write_colmap_sparse_text(sparse_dir, cameras, images, points.size(), point_at);
         }
 
+        throwIfExportCancelled(stop);
         if (!points.empty() && (has_normals || has_reflectivity)) {
             savePointCloudPly(sparse_dir / "points3D.ply", points, has_normals,
-                              has_reflectivity);
+                              has_reflectivity, stop);
         }
     }
 
@@ -2842,7 +2928,9 @@ namespace lfs::slam {
         const Snapshot& state,
         const std::filesystem::path& output_dir,
         const bool reject_root_redirect,
-        const std::span<const std::filesystem::path> extra_protected_sources = {}) {
+        const std::span<const std::filesystem::path> extra_protected_sources = {},
+        const std::stop_token& stop = {}) {
+        throwIfExportCancelled(stop);
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
         const auto absolute = [](const std::filesystem::path& path) {
@@ -2921,7 +3009,10 @@ namespace lfs::slam {
             }
         };
         const auto check_samples = [&](const auto& samples) {
+            size_t count = 0;
             for (const auto& sample : samples) {
+                if ((++count & 255u) == 0u)
+                    throwIfExportCancelled(stop);
                 check(sample.source_image_path);
                 check(sample.source_mask_path);
                 check(sample.source_video_path);
@@ -3035,9 +3126,11 @@ namespace lfs::slam {
                              std::unordered_map<uint32_t, float>* sharpness_cache,
                              const DatasetExportOptions& options,
                              std::vector<core::param::CameraMaskSpec>* out_camera_masks) {
+        const std::stop_token& stop = options.stop;
+        throwIfExportCancelled(stop);
         const DatasetPlacement placement(options.output_transform);
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
-            if (options.progress)
+            if (options.progress && !stop.stop_requested())
                 options.progress(phase, done, total);
         };
         const bool has_explicit_color_override = options.color.has_value();
@@ -3075,7 +3168,7 @@ namespace lfs::slam {
                 "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
         }
         if (frame_selection.enabled && candidates.size() > 2) {
-            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, options.progress);
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, options.progress, stop);
             std::unordered_set<uint32_t> keep_ids(
                 proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
             std::vector<const CameraSample*> filtered;
@@ -3356,6 +3449,7 @@ namespace lfs::slam {
         std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
 
         for (size_t idx = 0; idx < images.size(); ++idx) {
+            throwIfExportCancelled(stop);
             const auto& img = images[idx];
             if (file_exists(img.source_image_path)) {
                 materialization_plan[idx] = ExportImageAction::CopySourceImage;
@@ -3424,20 +3518,22 @@ namespace lfs::slam {
             }
         }
         for (const auto& [group_key, group] : video_extract_groups) {
+            throwIfExportCancelled(stop);
             (void)group_key;
             const std::optional<int> stream_opt =
                 group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
             preflightVideoColorStream(group.video_path, stream_opt, requested_color, export_resolved_colors);
         }
 
-        const auto undistortion = options.undistort ? planExportUndistortion(cameras) : ExportUndistortion{};
+        const auto undistortion = options.undistort ? planExportUndistortion(cameras, stop) : ExportUndistortion{};
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto camera_masks_dir = output_dir / "camera_masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
         // Direct export historically accepts a root alias. Managed children may
         // still be cleared, so reject redirects there and check resolved overlaps.
-        validateExportDestination(state, output_dir, false);
+        validateExportDestination(state, output_dir, false, {}, stop);
+        throwIfExportCancelled(stop);
         clearDirectoryEntries(images_dir);
         clearDirectoryEntries(masks_dir);
         clearDirectoryEntries(camera_masks_dir);
@@ -3451,10 +3547,12 @@ namespace lfs::slam {
         lfs::core::native_fs::create_directories(sparse_dir);
 
         // Execute the preflighted materialization plan.
+        throwIfExportCancelled(stop);
         size_t materialized = 0;
         report(DatasetExportPhase::Images, 0, images.size());
         std::vector<uint8_t> image_materialized(images.size(), 0);
         for (size_t idx = 0; idx < images.size(); ++idx) {
+            throwIfExportCancelled(stop);
             const auto& img = images[idx];
             const auto dest = images_dir / core::utf8_to_path(img.name);
             if (materialization_plan[idx] == ExportImageAction::CopySourceImage) {
@@ -3479,6 +3577,7 @@ namespace lfs::slam {
             const size_t writer_workers =
                 std::clamp<size_t>(std::thread::hardware_concurrency() / 4, 4, 8);
             BoundedImageWriter writer(writer_workers, writer_workers * 2, 95);
+            std::stop_callback writer_stop_cb(stop, [&] { writer.cancel(); });
             std::vector<NativeVideoExtractBatch> batches;
             batches.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
@@ -3498,6 +3597,8 @@ namespace lfs::slam {
             extractNativeVideoBatches(
                 std::move(batches), cm,
                 [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                    if (stop.stop_requested())
+                        return;
                     const size_t idx = size_t(user_id);
                     if (idx >= images.size() || !rgb_cpu.is_valid())
                         return;
@@ -3511,9 +3612,10 @@ namespace lfs::slam {
                     ++materialized;
                     report(DatasetExportPhase::Images, materialized, images.size());
                 },
-                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
+                stop, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
                 requested_color, export_resolved_colors);
             writer.finish();
+            throwIfExportCancelled(stop);
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());
         }
@@ -3523,6 +3625,7 @@ namespace lfs::slam {
             std::vector<ColmapImage> kept;
             kept.reserve(images.size());
             for (size_t idx = 0; idx < images.size(); ++idx) {
+                throwIfExportCancelled(stop);
                 if (!image_materialized[idx])
                     continue;
                 if (!file_exists(images_dir / core::utf8_to_path(images[idx].name)))
@@ -3550,7 +3653,7 @@ namespace lfs::slam {
                 return {img.camera_id, static_cast<int>(cam.width), static_cast<int>(cam.height)};
             },
             [&] { return camera_masks_dir; },
-            /*strict_write=*/true);
+            /*strict_write=*/true, stop);
 
         // Materialize native masks lazily (O(1) temporary RAM): prefer direct source_mask_path
         // (zero re-encode) when no secondary valid_mask is attached, else cache generated mask PNGs
@@ -3573,6 +3676,7 @@ namespace lfs::slam {
             report(DatasetExportPhase::Masks, 0, images.size());
         std::vector<FrameMaskJob> frame_masks;
         for (const auto& img : images) {
+            throwIfExportCancelled(stop);
             const auto& cam = cameras[img.camera_id - 1];
             const int target_w = static_cast<int>(cam.width);
             const int target_h = static_cast<int>(cam.height);
@@ -3697,13 +3801,14 @@ namespace lfs::slam {
             mask_cache.emplace(key, mask_dest);
             advance_mask_progress();
         }
-        writeFrameMasks(images, frame_masks, advance_mask_progress);
+        writeFrameMasks(images, frame_masks, advance_mask_progress, false, stop);
 
         // If any exported view required a validity mask, also emit an all-valid (255) mask
         // for full-FOV views (e.g., rectified front cube faces) so masked evaluation includes 100% of views.
         if (created_masks_dir) {
             std::unordered_map<uint64_t, std::filesystem::path> white_mask_cache;
             for (const auto& img : images) {
+                throwIfExportCancelled(stop);
                 const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
                 const auto mask_dest = masks_dir / mask_name;
                 std::error_code ec;
@@ -3724,7 +3829,8 @@ namespace lfs::slam {
 
         if (!undistortion.empty())
             undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress,
-                                     exported_static_masks.entries);
+                                     exported_static_masks.entries, stop);
+        throwIfExportCancelled(stop);
         if (out_camera_masks) {
             out_camera_masks->clear();
             out_camera_masks->reserve(exported_static_masks.entries.size());
@@ -3845,11 +3951,14 @@ namespace lfs::slam {
                 }
 
                 // Collect valid candidates and apply geometry/confidence-aware pruning instead of blind striding.
+                throwIfExportCancelled(stop);
                 std::vector<ColmapPoint3D> candidates;
                 std::vector<float> confidence_boost;
                 candidates.reserve(total);
                 confidence_boost.reserve(total);
                 for (size_t idx = 0; idx < total; ++idx) {
+                    if ((idx & 2047u) == 0u)
+                        throwIfExportCancelled(stop);
                     const float rx = p_ptr[3 * idx + 0];
                     const float ry = p_ptr[3 * idx + 1];
                     const float rz = p_ptr[3 * idx + 2];
@@ -3939,10 +4048,13 @@ namespace lfs::slam {
                 const double scene_ref_r = std::max({dense_p98_r, cam_span, 1e-2});
                 PruneCandidateMetrics pmetrics;
                 const auto kept_indices = selectGeometryAwareIndices(
-                    candidates, confidence_boost, cam_centroid, scene_ref_r, prune_opts, &pmetrics);
+                    candidates, confidence_boost, cam_centroid, scene_ref_r, prune_opts, &pmetrics, stop);
+                throwIfExportCancelled(stop);
                 exported_points.reserve(kept_indices.size() + (visual_hybrid_export ? 32768 : 0));
-                for (const size_t idx : kept_indices) {
-                    auto pt = candidates[idx];
+                for (size_t ki = 0; ki < kept_indices.size(); ++ki) {
+                    if ((ki & 4095u) == 0u)
+                        throwIfExportCancelled(stop);
+                    auto pt = candidates[kept_indices[ki]];
                     pt.id = static_cast<uint64_t>(exported_points.size() + 1);
                     exported_points.push_back(pt);
                 }
@@ -3963,7 +4075,7 @@ namespace lfs::slam {
                     const size_t supplemented = appendSparseSupplement(
                         state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
                         visual_hybrid_export, effective_max_points, sparse_budget,
-                        exported_any_normals, exported_points);
+                        exported_any_normals, exported_points, stop);
                     if (supplemented > 0) {
                         LOG_INFO("COLMAP export: supplemented {} uncovered sparse background landmarks",
                                  supplemented);
@@ -3976,12 +4088,14 @@ namespace lfs::slam {
 
         // The sidecar de-duplicates against the unplaced LiDAR points, just as
         // geometry pruning above works in the original metric output coordinates.
+        throwIfExportCancelled(stop);
         if (use_depth && state.visual_points.is_valid()) {
-            const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, exported_points, sparse_dir, placement);
+            const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, exported_points, sparse_dir, placement, stop);
             if (n_vis > 0) {
                 LOG_INFO("COLMAP export: wrote {} Zone-B visual landmarks to points3D_visual.ply", n_vis);
             }
         }
+        throwIfExportCancelled(stop);
         std::vector<io::ColmapBinaryImageRecord> image_records;
         image_records.reserve(images.size());
         for (auto& img : images) {
@@ -3990,7 +4104,7 @@ namespace lfs::slam {
         }
         placement.apply(exported_points);
         writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
-                         exported_any_normals, exported_any_reflectivity);
+                         exported_any_normals, exported_any_reflectivity, stop);
     }
 
     PrunedPointCloud prunePointCloudGeometryAware(
@@ -4232,9 +4346,12 @@ namespace lfs::slam {
             return d;
         }
         void undistortExportedImage(const std::filesystem::path& path,
-                                    const core::UndistortParams& params, const bool mask) {
+                                    const core::UndistortParams& params, const bool mask,
+                                    const std::stop_token& stop = {}) {
+            throwIfExportCancelled(stop);
             auto input = mask ? io::load_mask_image_cpu_decoded(path, {})
                               : io::load_rgb_image_cpu_decoded(path, {});
+            throwIfExportCancelled(stop);
             if (input.shape()[1] != size_t(params.src_height) || input.shape()[2] != size_t(params.src_width)) {
                 if (!mask)
                     throw std::runtime_error("Image does not match the COLMAP camera grid: " + core::path_to_utf8(path));
@@ -4245,16 +4362,20 @@ namespace lfs::slam {
 
             auto output = mask ? core::undistort_mask_area(input, params, input.stream())
                                : core::undistort_image(input, params, input.stream());
+            throwIfExportCancelled(stop);
             // Staged originals can be hard links. Publish the replacement as a new file.
             io::ScopedAtomicOutputFile staged(path, io::AtomicOutputTempName::PreserveExtension);
             core::save_image(staged.temp_path(), std::move(output));
+            throwIfExportCancelled(stop);
             if (auto committed = staged.commit(); !committed)
                 throw std::runtime_error(committed.error().format());
         }
 
-        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras) {
+        ExportUndistortion planExportUndistortion(const std::vector<io::ColmapBinaryCameraRecord>& cameras,
+                                                  const std::stop_token& stop) {
             ExportUndistortion maps(cameras.size());
             for (size_t i = 0; i < cameras.size(); ++i) {
+                throwIfExportCancelled(stop);
                 const auto& camera = cameras[i];
                 if (camera.model_id == 0 || camera.model_id == 1)
                     continue;
@@ -4280,7 +4401,9 @@ namespace lfs::slam {
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
             const DatasetExportProgress& progress,
-            const std::vector<ExportedCameraMaskEntry>& camera_masks) {
+            const std::vector<ExportedCameraMaskEntry>& camera_masks,
+            const std::stop_token& stop) {
+            throwIfExportCancelled(stop);
             for (size_t i = 0; i < cameras.size(); ++i) {
                 if (const auto& params = maps[i]) {
                     auto& camera = cameras[i];
@@ -4296,24 +4419,27 @@ namespace lfs::slam {
             };
             const size_t total = std::count_if(images.begin(), images.end(), requires_undistortion);
             size_t done = 0;
-            if (progress && total)
+            if (progress && total && !stop.stop_requested())
                 progress(DatasetExportPhase::Undistort, 0, total);
             for (const auto& image : images) {
+                throwIfExportCancelled(stop);
                 if (const auto& params = maps[image.camera_id - 1]) {
                     const auto name = core::utf8_to_path(image.name);
-                    undistortExportedImage(images_dir / name, *params, false);
+                    undistortExportedImage(images_dir / name, *params, false, stop);
+                    throwIfExportCancelled(stop);
                     const auto mask_path = masks_dir / name.stem().concat(".png");
                     if (lfs::core::native_fs::is_regular_file(mask_path))
-                        undistortExportedImage(mask_path, *params, true);
-                    if (progress)
+                        undistortExportedImage(mask_path, *params, true, stop);
+                    if (progress && !stop.stop_requested())
                         progress(DatasetExportPhase::Undistort, ++done, total);
                 }
             }
             for (const auto& entry : camera_masks) {
+                throwIfExportCancelled(stop);
                 if (entry.camera_id >= 1 && entry.camera_id <= maps.size()) {
                     if (const auto& params = maps[entry.camera_id - 1]) {
                         if (lfs::core::native_fs::is_regular_file(entry.file))
-                            undistortExportedImage(entry.file, *params, true);
+                            undistortExportedImage(entry.file, *params, true, stop);
                     }
                 }
             }
@@ -4327,7 +4453,9 @@ namespace lfs::slam {
         const DatasetFrameSelectionOptions& frame_selection,
         std::unordered_map<uint32_t, float>* sharpness_cache,
         const DatasetExportProgress& progress, const bool persist_dataset,
-        const std::optional<glm::dmat4>& output_transform) {
+        const std::optional<glm::dmat4>& output_transform,
+        const std::stop_token stop) {
+        throwIfExportCancelled(stop);
         const DatasetPlacement placement(output_transform);
         if (persist_dataset) {
             std::error_code ec;
@@ -4339,7 +4467,7 @@ namespace lfs::slam {
         }
         const auto began = std::chrono::steady_clock::now();
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
-            if (progress)
+            if (progress && !stop.stop_requested())
                 progress(phase, done, total);
         };
         report(DatasetExportPhase::Preparing);
@@ -4354,7 +4482,7 @@ namespace lfs::slam {
         const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
         auto candidates = collectEligibleExportSamples(state, candidate_storage, /*require_panorama_faces=*/true);
         if (frame_selection.enabled && candidates.size() > 2) {
-            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, progress);
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, progress, stop);
             std::unordered_set<uint32_t> keep_ids(
                 proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
             std::vector<const CameraSample*> filtered;
@@ -4654,6 +4782,7 @@ namespace lfs::slam {
         report(DatasetExportPhase::Images, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
+            throwIfExportCancelled(stop);
             const auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
             const int expected_w = static_cast<int>(cam_rec.width);
@@ -4662,6 +4791,7 @@ namespace lfs::slam {
             const int expected_raw_h = (img.rotate_cw_turns % 2 != 0) ? expected_w : expected_h;
 
             if (file_exists(img.source_image_path)) {
+                throwIfExportCancelled(stop);
                 if (img.rotate_cw_turns == 0) {
                     resolved_image_paths[i] = img.source_image_path;
                 } else {
@@ -4703,6 +4833,7 @@ namespace lfs::slam {
             }
 
             if (staged_is_native) {
+                throwIfExportCancelled(stop);
                 if (img.rotate_cw_turns == 0) {
                     resolved_image_paths[i] = img.staged_path;
                     resolved_widths[i] = staged_w;
@@ -4728,6 +4859,7 @@ namespace lfs::slam {
         }
 
         // Pass 2: materialize native-resolution video frames into the handoff cache (still zero COLMAP/PLY I/O).
+        throwIfExportCancelled(stop);
         if (!video_extract_groups.empty()) {
             const auto images_dir = ensure_cache_dir() / "images";
             lfs::core::native_fs::create_directories(images_dir);
@@ -4735,6 +4867,7 @@ namespace lfs::slam {
             const size_t writer_workers =
                 std::clamp<size_t>(std::thread::hardware_concurrency() / 4, 4, 8);
             BoundedImageWriter writer(writer_workers, writer_workers * 2, 95);
+            std::stop_callback writer_stop_cb(stop, [&] { writer.cancel(); });
             std::vector<NativeVideoExtractBatch> batches;
             batches.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
@@ -4754,6 +4887,8 @@ namespace lfs::slam {
             extractNativeVideoBatches(
                 std::move(batches), cm,
                 [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                    if (stop.stop_requested())
+                        return;
                     const size_t idx = size_t(user_id);
                     if (idx >= images.size() || !rgb_cpu.is_valid())
                         return;
@@ -4770,9 +4905,10 @@ namespace lfs::slam {
                     ++materialized;
                     report(DatasetExportPhase::Images, materialized, images.size());
                 },
-                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
+                stop, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
                 state.tracking_color, state.resolved_video_colors);
             writer.finish();
+            throwIfExportCancelled(stop);
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());
         }
@@ -4811,6 +4947,7 @@ namespace lfs::slam {
         std::vector<uint32_t> resolved_camera_ids(images.size(), 0);
         std::map<std::tuple<uint32_t, int, int>, uint32_t> unified_camera_ids;
         for (size_t i = 0; i < images.size(); ++i) {
+            throwIfExportCancelled(stop);
             const auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
             const auto& resolved_image_path = resolved_image_paths[i];
@@ -4853,7 +4990,7 @@ namespace lfs::slam {
                 return {resolved_camera_ids[idx], resolved_widths[idx], resolved_heights[idx]};
             },
             [&] { return ensure_cache_dir() / "camera_masks"; },
-            /*strict_write=*/persist_dataset);
+            /*strict_write=*/persist_dataset, stop);
         result.camera_masks.reserve(exported_static_masks.entries.size());
         for (const auto& entry : exported_static_masks.entries) {
             result.camera_masks.push_back(core::param::CameraMaskSpec{
@@ -4863,6 +5000,7 @@ namespace lfs::slam {
         }
 
         for (size_t i = 0; i < images.size(); ++i) {
+            throwIfExportCancelled(stop);
             if (!image_ready[i])
                 continue;
             auto& img = images[i];
@@ -5056,6 +5194,7 @@ namespace lfs::slam {
             }
 
             if (persist_dataset) {
+                throwIfExportCancelled(stop);
                 const auto& root = ensure_cache_dir();
                 const auto image_dir = root / "images";
                 lfs::core::native_fs::create_directories(image_dir);
@@ -5126,12 +5265,13 @@ namespace lfs::slam {
                 advance_handoff_mask_progress();
         }
         writeFrameMasks(images, frame_masks, advance_handoff_mask_progress,
-                        /*allow_in_memory_fallback=*/!persist_dataset);
+                        /*allow_in_memory_fallback=*/!persist_dataset, stop);
 
         if (persist_dataset && result.mask_count > 0) {
             const auto masks_dir = ensure_cache_dir() / "masks";
             std::unordered_map<uint64_t, std::filesystem::path> white_mask_cache;
             for (const auto& camera : out_cameras) {
+                throwIfExportCancelled(stop);
                 if (camera->has_mask())
                     continue;
                 auto mask_name = core::utf8_to_path(camera->image_name()).filename().replace_extension(".png");
@@ -5143,6 +5283,7 @@ namespace lfs::slam {
                 advance_handoff_mask_progress();
             }
         }
+        throwIfExportCancelled(stop);
         if (report_masks) {
             const std::lock_guard lock(handoff_mask_progress_mutex);
             if (handoff_completed_masks < images.size()) {
@@ -5246,6 +5387,8 @@ namespace lfs::slam {
             bool any_normals = false;
             bool any_reflectivity = false;
             for (size_t idx = 0; idx < n_pts; ++idx) {
+                if ((idx & 2047u) == 0u)
+                    throwIfExportCancelled(stop);
                 const float rx = p_ptr[3 * idx + 0];
                 const float ry = p_ptr[3 * idx + 1];
                 const float rz = p_ptr[3 * idx + 2];
@@ -5334,11 +5477,15 @@ namespace lfs::slam {
             }
             PruneCandidateMetrics pmetrics;
             const auto kept_indices = selectGeometryAwareIndices(
-                candidates, confidence_boost, cam_centroid, scene_ref_r, effective_prune_options, &pmetrics);
+                candidates, confidence_boost, cam_centroid, scene_ref_r, effective_prune_options, &pmetrics, stop);
+            throwIfExportCancelled(stop);
             std::vector<ColmapPoint3D> selected;
             selected.reserve(kept_indices.size() + 32768);
-            for (const size_t idx : kept_indices)
-                selected.push_back(candidates[idx]);
+            for (size_t ki = 0; ki < kept_indices.size(); ++ki) {
+                if ((ki & 4095u) == 0u)
+                    throwIfExportCancelled(stop);
+                selected.push_back(candidates[kept_indices[ki]]);
+            }
             if (is_lidar_cloud) {
                 LOG_INFO("In-memory SLAM handoff: kept {} / {} metric LiDAR surfels (uniform stride)",
                          selected.size(), candidates.size());
@@ -5346,7 +5493,7 @@ namespace lfs::slam {
                     state.visual_points.shape()[1] == 3 && state.visual_points.shape()[0] > 0) {
                     const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
                     lfs::core::native_fs::create_directories(sparse_dir);
-                    const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, selected, sparse_dir, placement);
+                    const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, selected, sparse_dir, placement, stop);
                     if (n_vis > 0) {
                         LOG_INFO("In-memory SLAM handoff: wrote {} Zone-B visual landmarks to points3D_visual.ply",
                                  n_vis);
@@ -5364,20 +5511,22 @@ namespace lfs::slam {
                         : std::min(max_budget / 2, std::max<size_t>(25'000, max_budget / 4));
                 const size_t supplemented = appendSparseSupplement(
                     state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
-                    visual_dense_auto_seed, max_budget, sparse_budget, any_normals, selected);
+                    visual_dense_auto_seed, max_budget, sparse_budget, any_normals, selected, stop);
                 if (supplemented > 0) {
                     LOG_INFO("In-memory SLAM handoff: supplemented {} uncovered sparse background landmarks",
                              supplemented);
                 }
             }
 
+            throwIfExportCancelled(stop);
             placement.apply(selected);
             if (persist_dataset && !selected.empty()) {
                 for (size_t i = 0; i < selected.size(); ++i)
                     selected[i].id = static_cast<uint64_t>(i + 1);
                 writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
-                                 selected, true, any_normals, any_reflectivity);
+                                 selected, true, any_normals, any_reflectivity, stop);
             }
+            throwIfExportCancelled(stop);
             const size_t m = selected.size();
             if (m > 0) {
                 pc->means = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
@@ -5391,6 +5540,8 @@ namespace lfs::slam {
                 float* np = any_normals ? pc->normals.ptr<float>() : nullptr;
                 float* rp = any_reflectivity ? pc->reflectivity.ptr<float>() : nullptr;
                 for (size_t k = 0; k < m; ++k) {
+                    if ((k & 4095u) == 0u)
+                        throwIfExportCancelled(stop);
                     const auto& pt = selected[k];
                     mp[3 * k + 0] = static_cast<float>(pt.xyz[0]);
                     mp[3 * k + 1] = static_cast<float>(pt.xyz[1]);
@@ -5413,9 +5564,10 @@ namespace lfs::slam {
 
         if (persist_dataset && result.point_count == 0) {
             writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
-                             {}, true, false, false);
+                             {}, true, false, false, stop);
         }
 
+        throwIfExportCancelled(stop);
         const auto placed_centroid = placement.point(cam_centroid);
         auto scene_center = core::Tensor::from_vector(
             {static_cast<float>(placed_centroid.x), static_cast<float>(placed_centroid.y), static_cast<float>(placed_centroid.z)},

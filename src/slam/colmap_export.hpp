@@ -7,6 +7,7 @@
 #include <io/loader.hpp>
 #include <slam/session.hpp>
 #include <span>
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 
@@ -59,7 +60,8 @@ namespace lfs::slam {
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
-        const DatasetExportProgress& progress = {});
+        const DatasetExportProgress& progress = {},
+        std::stop_token stop = {});
 
     // Collects the eligible dataset candidate cameras in the exact ID space returned by
     // proposeDatasetKeyframes().selected_camera_ids.
@@ -99,5 +101,6 @@ namespace lfs::slam {
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
         const DatasetExportProgress& progress = {},
         bool persist_dataset = false,
-        const std::optional<glm::dmat4>& output_transform = std::nullopt);
+        const std::optional<glm::dmat4>& output_transform = std::nullopt,
+        std::stop_token stop = {});
 } // namespace lfs::slam

@@ -203,7 +203,7 @@ class CaptureRailPanel(Panel):
         b("busy1", lambda: st().loading)
         b("error1", lambda: st().status[1] == "error")
         b("running4", lambda: st().slam_phase in ("starting", "running", "finishing"))
-        b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("busy5", lambda: st().handoff_phase in ("exporting", "loading", "settling", "cancelling"))
         b("sum1", self._sum1)
         b("sum2", self._sum2)
         b("sum3", lambda: st().mask_summary(all_clips=True) if st().capture_path else "")
@@ -392,7 +392,8 @@ class CaptureRailPanel(Panel):
                    lambda v: st().set_frame_sel_export_fps_index(float(v)))
         b("fs_export_fps_text", self._export_fps_text)
         b("proposal_text", self._proposal_text)
-        b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling"))
+        b("handoff_busy", lambda: st().handoff_phase in ("exporting", "loading", "settling", "cancelling"))
+        b("can_cancel_handoff", lambda: st().can_cancel_handoff())
         b("handoff_progress", self._handoff_progress)
         b("handoff_progress_pct", self._handoff_progress_pct)
         b("export_in_progress", lambda: st().handoff_phase == "exporting")
@@ -494,6 +495,7 @@ class CaptureRailPanel(Panel):
             "cycle_camera_color_mode": lambda: st().cycle_camera_color_mode(),
             "train": lambda: st().train(choose_destination=True),
             "export_dataset": lambda: st().export_dataset(),
+            "cancel_handoff": lambda: st().cancel_handoff(),
             "open_training_tab": lambda: st().open_training_tab(),
         }
         for name, fn in events.items():
@@ -524,18 +526,19 @@ class CaptureRailPanel(Panel):
 
     def on_visibility_changed(self, visible):
         if not visible:
-            s = controller_mod.get()
-            if hasattr(s, "set_hovered_legend_bucket"):
+            s = controller_mod.get_existing()
+            if s is not None and hasattr(s, "set_hovered_legend_bucket"):
                 s.set_hovered_legend_bucket(None)
 
     def on_unmount(self, doc):
-        s = controller_mod.get()
-        if hasattr(s, "set_hovered_legend_bucket"):
-            s.set_hovered_legend_bucket(None)
-        if s.rail_handle is self._handle:
-            s.rail_handle = None
-        if s.rail_doc is doc:
-            s.rail_doc = None
+        s = controller_mod.get_existing()
+        if s is not None:
+            if hasattr(s, "set_hovered_legend_bucket"):
+                s.set_hovered_legend_bucket(None)
+            if s.rail_handle is self._handle:
+                s.rail_handle = None
+            if s.rail_doc is doc:
+                s.rail_doc = None
         doc.remove_data_model(MODEL)
         self._handle = None
         self._doc = None
@@ -1816,6 +1819,8 @@ class CaptureRailPanel(Panel):
             return f"{label} · {pct}" if pct else label
         if s.handoff_phase == "handed_off":
             return "Training tab active"
+        if s.handoff_phase == "cancelling":
+            return _tr("runtime.task_cancelling", "Cancelling…")
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return "Preparing…"
         return ""
@@ -1998,6 +2003,8 @@ class CaptureRailPanel(Panel):
     @classmethod
     def _handoff_text(cls) -> str:
         s = controller_mod.get()
+        if s.handoff_phase == "cancelling":
+            return _tr("runtime.task_cancelling", "Cancelling…")
         shown = getattr(s, "_shown_export_progress", None)
         if s.handoff_phase == "exporting" or (s.handoff_phase == "loading" and shown is not None):
             phase, completed, total = shown or (0, 0, 0)
@@ -2075,6 +2082,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _train_label() -> str:
         s = controller_mod.get()
+        if s.handoff_phase == "cancelling":
+            return _tr("runtime.task_cancelling", "Cancelling…")
         if s.handoff_phase in ("exporting", "loading", "settling"):
             return lf.ui.tr("capture.exporting_scene")
         return lf.ui.tr("capture.prepare_training")

@@ -351,6 +351,7 @@
             <span class="cs-step-v cs-dataset-export-pct">{{handoff_progress_pct}}</span>
           </div>
           <progress class="cs-step-progress cs-export-progress" max="1" data-attr-value="handoff_progress"></progress>
+          <button class="btn btn--secondary cs-primary" data-if="can_cancel_handoff" data-event-click="cancel_handoff">@tr:common.cancel</button>
         </div>
         <span class="cs-slam-msg" data-if="!handoff_busy &amp;&amp; handoff_text != ''">{{handoff_text}}</span>
         <div class="cs-visuals" data-if="can_train || handoff_busy">

@@ -37,12 +37,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <core/camera_types.h>
+#include <core/crash_handler.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
 #include <core/native_fs.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/nn/models/da3_default.hpp>
 #include <core/path_utils.hpp>
+#include <core/progress.hpp>
 #include <core/slam_capture_path.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <core/tensor/internal/memory_pool.hpp>
@@ -92,6 +94,113 @@ namespace lfs::slam {
             (void)name;
 #endif
         }
+        struct SessionWorkerControl {
+            std::mutex mutex;
+            std::condition_variable_any condition;
+            std::condition_variable join_cv;
+            std::jthread worker;
+            std::thread::id worker_tid{};
+            bool starting = false;
+            bool joining = false;
+            bool cancel_pending_start = false;
+        };
+
+        std::mutex& activeSessionControlsMutex() {
+            static std::mutex m;
+            return m;
+        }
+
+        std::vector<std::weak_ptr<SessionWorkerControl>>& activeSessionControls() {
+            static std::vector<std::weak_ptr<SessionWorkerControl>> controls;
+            return controls;
+        }
+
+        std::atomic<bool>& slamProcessTeardownRequested() {
+            static std::atomic<bool> flag{false};
+            return flag;
+        }
+
+        void stopSessionWorkerControl(const std::shared_ptr<SessionWorkerControl>& control) {
+            if (!control)
+                return;
+            const auto self_tid = std::this_thread::get_id();
+            std::unique_lock lock(control->mutex);
+            while (control->starting || control->joining) {
+                if (control->starting)
+                    control->cancel_pending_start = true;
+                if (control->worker_tid == self_tid ||
+                    (control->worker.joinable() && control->worker.get_id() == self_tid)) {
+                    if (control->worker.joinable())
+                        control->worker.request_stop();
+                    control->condition.notify_all();
+                    return;
+                }
+                control->join_cv.wait(lock, [&] { return !control->starting && !control->joining; });
+            }
+            if (!control->worker.joinable())
+                return;
+            control->worker.request_stop();
+            control->condition.notify_all();
+            if (control->worker.get_id() == self_tid || control->worker_tid == self_tid)
+                return;
+            control->worker_tid = control->worker.get_id();
+            std::jthread to_join = std::move(control->worker);
+            control->joining = true;
+            lock.unlock();
+            try {
+                to_join.join();
+            } catch (...) {
+                lock.lock();
+                control->worker_tid = std::thread::id{};
+                control->joining = false;
+                control->join_cv.notify_all();
+                throw;
+            }
+            lock.lock();
+            control->worker_tid = std::thread::id{};
+            control->joining = false;
+            control->join_cv.notify_all();
+        }
+
+        void stopAllActiveSlamSessions() noexcept {
+            slamProcessTeardownRequested().store(true, std::memory_order_release);
+            try {
+                std::vector<std::shared_ptr<SessionWorkerControl>> live;
+                {
+                    std::lock_guard lock(activeSessionControlsMutex());
+                    auto& controls = activeSessionControls();
+                    live.reserve(controls.size());
+                    std::erase_if(controls, [&](const std::weak_ptr<SessionWorkerControl>& weak) {
+                        if (auto locked = weak.lock()) {
+                            live.push_back(std::move(locked));
+                            return false;
+                        }
+                        return true;
+                    });
+                }
+                for (const auto& control : live) {
+                    try {
+                        stopSessionWorkerControl(control);
+                    } catch (...) {
+                        // LFS-CENSUS-OK(empty-catch): GPU pre-shutdown hooks must not escape.
+                    }
+                }
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): GPU pre-shutdown hooks must not escape on allocation failure.
+            }
+        }
+
+        void registerSlamSessionControl(const std::shared_ptr<SessionWorkerControl>& control) {
+            static std::once_flag hook_once;
+            std::call_once(hook_once, [] {
+                core::register_gpu_pre_shutdown_hook(&stopAllActiveSlamSessions);
+            });
+            std::lock_guard lock(activeSessionControlsMutex());
+            auto& controls = activeSessionControls();
+            std::erase_if(controls, [](const std::weak_ptr<SessionWorkerControl>& weak) { return weak.expired(); });
+            controls.emplace_back(control);
+        }
+
         using Clock = std::chrono::steady_clock;
         uint64_t ns(Clock::time_point time = Clock::now()) {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
@@ -205,8 +314,8 @@ namespace lfs::slam {
     }
     struct Session::Impl {
         mutable std::mutex mutex;
-        std::condition_variable_any condition;
-        std::jthread worker;
+        std::shared_ptr<SessionWorkerControl> worker_control = std::make_shared<SessionWorkerControl>();
+        std::condition_variable_any& condition = worker_control->condition;
         std::atomic<bool> paused{false};
         std::atomic<int> followed_submap_index{-1};
         std::atomic<uint64_t> follow_change_seq{0};
@@ -232,8 +341,34 @@ namespace lfs::slam {
         mutable std::mutex sharpness_cache_mutex;
         mutable std::unordered_map<uint32_t, float> sharpness_cache;
         mutable std::mutex sharpness_compute_mutex;
+        mutable std::condition_variable_any sharpness_compute_cv;
+        mutable bool sharpness_computing = false;
         mutable std::mutex sharpness_progress_mutex;
         mutable std::vector<const DatasetExportProgress*> sharpness_progress_waiters;
+
+        struct SharpnessComputeGuard {
+            const Impl* impl = nullptr;
+            bool locked = false;
+            SharpnessComputeGuard(const Impl* i, const std::stop_token& stop) : impl(i) {
+                std::unique_lock lock(impl->sharpness_compute_mutex);
+                impl->sharpness_compute_cv.wait(lock, stop, [&] { return !impl->sharpness_computing; });
+                if (stop.stop_requested())
+                    throw core::OperationCancelled();
+                impl->sharpness_computing = true;
+                locked = true;
+            }
+            ~SharpnessComputeGuard() {
+                if (!locked || !impl)
+                    return;
+                {
+                    std::lock_guard lock(impl->sharpness_compute_mutex);
+                    impl->sharpness_computing = false;
+                }
+                impl->sharpness_compute_cv.notify_one();
+            }
+            SharpnessComputeGuard(const SharpnessComputeGuard&) = delete;
+            SharpnessComputeGuard& operator=(const SharpnessComputeGuard&) = delete;
+        };
 
         struct SharpnessProgressGuard {
             const Impl* impl = nullptr;
@@ -266,9 +401,14 @@ namespace lfs::slam {
         std::pair<DatasetFrameProposal, std::unordered_map<uint32_t, float>> runCachedProposal(
             const Snapshot& state,
             const DatasetFrameSelectionOptions& options,
-            const DatasetExportProgress& progress = {}) const {
+            const DatasetExportProgress& progress = {},
+            const std::stop_token stop = {}) const {
+            if (stop.stop_requested())
+                throw core::OperationCancelled();
             SharpnessProgressGuard guard(this, progress ? &progress : nullptr);
-            std::lock_guard compute_lock(sharpness_compute_mutex);
+            SharpnessComputeGuard compute_guard(this, stop);
+            if (stop.stop_requested())
+                throw core::OperationCancelled();
             std::unordered_map<uint32_t, float> cache_copy;
             {
                 std::lock_guard cache_lock(sharpness_cache_mutex);
@@ -278,7 +418,9 @@ namespace lfs::slam {
                 [this](const DatasetExportPhase phase, const size_t done, const size_t total) {
                     broadcastSharpnessProgress(phase, done, total);
                 };
-            auto proposal = lfs::slam::proposeDatasetKeyframes(state, options, &cache_copy, fanout);
+            auto proposal = lfs::slam::proposeDatasetKeyframes(state, options, &cache_copy, fanout, stop);
+            if (stop.stop_requested())
+                throw core::OperationCancelled();
             if (!cache_copy.empty()) {
                 std::lock_guard cache_lock(sharpness_cache_mutex);
                 for (const auto& [k, v] : cache_copy)
@@ -4264,7 +4406,9 @@ namespace lfs::slam {
         }
         throw std::invalid_argument("Invalid surface consolidation mode");
     }
-    Session::Session() : impl_(std::make_unique<Impl>()) {}
+    Session::Session() : impl_(std::make_unique<Impl>()) {
+        registerSlamSessionControl(impl_->worker_control);
+    }
     Session::~Session() {
         stop();
         if (impl_)
@@ -4414,6 +4558,31 @@ namespace lfs::slam {
         if (snapshot()->running)
             throw std::runtime_error("Stop the current tracking session first");
         stop();
+
+        struct StartReservationGuard {
+            std::shared_ptr<SessionWorkerControl> control;
+            bool active = false;
+            ~StartReservationGuard() {
+                if (!active || !control)
+                    return;
+                std::lock_guard lock(control->mutex);
+                control->starting = false;
+                control->cancel_pending_start = false;
+                control->join_cv.notify_all();
+            }
+        } start_guard{impl_->worker_control, false};
+
+        {
+            std::unique_lock worker_lock(impl_->worker_control->mutex);
+            impl_->worker_control->join_cv.wait(worker_lock, [&] { return !impl_->worker_control->joining; });
+            if (impl_->worker_control->starting || impl_->worker_control->worker.joinable())
+                throw std::runtime_error("Stop the current tracking session first");
+            if (slamProcessTeardownRequested().load(std::memory_order_acquire) || core::gpu_process_teardown_started())
+                return;
+            impl_->worker_control->starting = true;
+            impl_->worker_control->cancel_pending_start = false;
+            start_guard.active = true;
+        }
         {
             std::lock_guard lock(impl_->mutex);
             impl_->timings.clear();
@@ -4447,14 +4616,40 @@ namespace lfs::slam {
             std::lock_guard cache_lock(impl_->sharpness_cache_mutex);
             impl_->sharpness_cache.clear();
         }
-        Snapshot opening;
-        opening.running = true;
-        opening.phase = SlamPhase::Opening;
-        opening.state = "Opening";
-        impl_->publish(opening);
-        impl_->worker = std::jthread([this, options, multi_rig = std::move(multi_rig), configured_camera_directory](std::stop_token token) {
-            impl_->run(options, multi_rig, configured_camera_directory, token);
-        });
+        std::function<void()> start_notify;
+        {
+            std::lock_guard worker_lock(impl_->worker_control->mutex);
+            if (impl_->worker_control->cancel_pending_start ||
+                slamProcessTeardownRequested().load(std::memory_order_acquire) ||
+                core::gpu_process_teardown_started()) {
+                Snapshot stopped;
+                stopped.running = false;
+                stopped.phase = SlamPhase::Stopped;
+                stopped.state = "Stopped";
+                start_notify = impl_->publishNoNotify(stopped);
+                impl_->worker_control->starting = false;
+                impl_->worker_control->cancel_pending_start = false;
+                start_guard.active = false;
+                impl_->worker_control->join_cv.notify_all();
+            } else {
+                Snapshot opening;
+                opening.running = true;
+                opening.phase = SlamPhase::Opening;
+                opening.state = "Opening";
+                start_notify = impl_->publishNoNotify(opening);
+                impl_->worker_control->worker =
+                    std::jthread([this, options, multi_rig = std::move(multi_rig), configured_camera_directory](std::stop_token token) {
+                        impl_->run(options, multi_rig, configured_camera_directory, token);
+                    });
+                impl_->worker_control->worker_tid = impl_->worker_control->worker.get_id();
+                impl_->worker_control->starting = false;
+                impl_->worker_control->cancel_pending_start = false;
+                start_guard.active = false;
+                impl_->worker_control->join_cv.notify_all();
+            }
+        }
+        if (start_notify)
+            start_notify();
     }
     void Session::pause(bool paused) {
         std::function<void()> on_update;
@@ -4500,11 +4695,9 @@ namespace lfs::slam {
         return impl_->followed_submap_index.load(std::memory_order_relaxed);
     }
     void Session::stop() {
-        if (impl_->worker.joinable()) {
-            impl_->worker.request_stop();
-            impl_->condition.notify_all();
-            impl_->worker.join();
-        }
+        if (!impl_ || !impl_->worker_control)
+            return;
+        stopSessionWorkerControl(impl_->worker_control);
     }
     bool Session::interruptFinalDrain(int signal) {
         std::lock_guard lock(impl_->mutex);
@@ -4769,14 +4962,16 @@ namespace lfs::slam {
                                const DatasetFrameSelectionOptions& frame_selection,
                                const DatasetExportOptions& options,
                                std::vector<core::param::CameraMaskSpec>* out_camera_masks) const {
+        if (options.stop.stop_requested())
+            throw core::OperationCancelled();
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available to export");
         std::unordered_map<uint32_t, float> cache_copy;
         if (frame_selection.enabled) {
-            if (options.progress)
+            if (options.progress && !options.stop.stop_requested())
                 options.progress(DatasetExportPhase::Preparing, 0, 0);
-            cache_copy = impl_->runCachedProposal(*state, frame_selection, options.progress).second;
+            cache_copy = impl_->runCachedProposal(*state, frame_selection, options.progress, options.stop).second;
         }
         exportColmapDataset(*state, output_dir, max_points, frame_selection,
                             frame_selection.enabled ? &cache_copy : nullptr, options, out_camera_masks);
@@ -4787,7 +4982,10 @@ namespace lfs::slam {
         const DatasetFrameSelectionOptions& frame_selection,
         const DatasetExportProgress& progress,
         const bool persist_dataset,
-        const std::optional<glm::dmat4>& output_transform) const {
+        const std::optional<glm::dmat4>& output_transform,
+        const std::stop_token stop) const {
+        if (stop.stop_requested())
+            throw core::OperationCancelled();
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
@@ -4795,13 +4993,13 @@ namespace lfs::slam {
         prune_opts.target_max_points = max_points;
         std::unordered_map<uint32_t, float> cache_copy;
         if (frame_selection.enabled) {
-            if (progress)
+            if (progress && !stop.stop_requested())
                 progress(DatasetExportPhase::Preparing, 0, 0);
-            cache_copy = impl_->runCachedProposal(*state, frame_selection, progress).second;
+            cache_copy = impl_->runCachedProposal(*state, frame_selection, progress, stop).second;
         }
         auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts, frame_selection,
                                                   frame_selection.enabled ? &cache_copy : nullptr, progress, persist_dataset,
-                                                  output_transform);
+                                                  output_transform, stop);
         return InMemoryDatasetResult{
             .load_result = std::move(built.load_result),
             .camera_count = built.camera_count,

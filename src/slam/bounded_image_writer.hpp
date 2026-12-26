@@ -25,11 +25,11 @@ namespace lfs::slam {
         mutable std::mutex mutex;
         std::condition_variable cv;
         std::deque<Job> queue;
-        std::vector<std::jthread> workers;
         std::exception_ptr first_error;
         bool stop = false;
         size_t capacity = 8;
         int quality = 95;
+        std::vector<std::jthread> workers;
 
         explicit BoundedImageWriter(size_t num_workers = 4, size_t max_in_flight = 8, int q = 95)
             : capacity(max_in_flight), quality(q) {
@@ -57,11 +57,18 @@ namespace lfs::slam {
             cv.notify_all();
         }
 
+        void cancel() {
+            {
+                std::lock_guard lock(mutex);
+                stop = true;
+                queue.clear();
+            }
+            cv.notify_all();
+        }
+
         void finish() {
             {
                 std::lock_guard lock(mutex);
-                if (stop)
-                    return;
                 stop = true;
             }
             cv.notify_all();

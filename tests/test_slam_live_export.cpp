@@ -27,6 +27,7 @@ extern "C" {
 #include <core/camera.hpp>
 #include <core/image_io.hpp>
 #include <core/point_cloud.hpp>
+#include <core/progress.hpp>
 #include <core/slam_capture_path.hpp>
 #include <cstdint>
 #include <cstdlib>
@@ -5834,6 +5835,111 @@ TEST(SlamColmapExport, ProgressReportsAreMonotonicForColmapAndInMemoryHandoff) {
         });
     EXPECT_EQ(handoff.camera_count, 2u);
     verify_monotonic(handoff_events);
+}
+
+TEST(SlamColmapExport, CooperativeCancellationStopsColmapExportAndInMemoryHandoff) {
+    using namespace lfs;
+    const test::licht::TemporaryDirectory temporary("lfs-slam-export-cancel");
+    const auto& root = temporary.path;
+    constexpr int width = 32;
+    constexpr int height = 24;
+    const std::vector<uint8_t> rgb(width * height * 3, 120);
+    std::vector<uint8_t> alpha(width * height, 255);
+    std::fill_n(alpha.begin(), width * 4, 0);
+
+    const auto img1 = root / "f1.png";
+    const auto img2 = root / "f2.png";
+    const auto img3 = root / "f3.png";
+    const auto msk1 = root / "m1.png";
+    ASSERT_TRUE(core::save_png(img1, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(img2, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(img3, rgb.data(), width, height, 3, 8, 1));
+    ASSERT_TRUE(core::save_png(msk1, alpha.data(), width, height, 1, 8, 1));
+
+    slam::Snapshot state;
+    state.image_width = width;
+    state.image_height = height;
+    state.fx = 28.0;
+    state.fy = 28.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+    for (uint32_t i = 0; i < 3; ++i) {
+        slam::CameraSample cam;
+        cam.id = i + 1;
+        cam.source_image_path = (i == 0) ? img1 : ((i == 1) ? img2 : img3);
+        cam.source_mask_path = msk1;
+        cam.image_width = width;
+        cam.image_height = height;
+        cam.rotation = glm::dmat3(1.0);
+        cam.center = glm::dvec3(0.2 * double(i), 0.0, 0.0);
+        state.cameras.push_back(std::move(cam));
+    }
+
+    // 1. Pre-cancelled token throws OperationCancelled without touching an existing directory.
+    {
+        const auto existing_out = root / "pre_cancelled";
+        std::filesystem::create_directories(existing_out / "sparse" / "0");
+        const auto sentinel = existing_out / "sparse" / "0" / "keep.txt";
+        {
+            std::ofstream out(sentinel);
+            out << "untouched";
+        }
+        std::stop_source stop;
+        stop.request_stop();
+        slam::DatasetExportOptions opts;
+        opts.binary = true;
+        opts.stop = stop.get_token();
+        EXPECT_THROW(slam::exportColmapDataset(state, existing_out, 100, {}, nullptr, opts),
+                     core::OperationCancelled);
+        EXPECT_TRUE(std::filesystem::is_regular_file(sentinel));
+    }
+
+    // 2. Mid-flight cancellation during disk export progress aborts promptly with OperationCancelled.
+    {
+        std::stop_source stop;
+        slam::DatasetExportOptions opts;
+        opts.binary = true;
+        opts.stop = stop.get_token();
+        opts.progress = [&](slam::DatasetExportPhase phase, size_t done, size_t) {
+            if (phase == slam::DatasetExportPhase::Images && done >= 1)
+                stop.request_stop();
+        };
+        const auto mid_out = root / "mid_cancelled";
+        EXPECT_THROW(slam::exportColmapDataset(state, mid_out, 100, {}, nullptr, opts),
+                     core::OperationCancelled);
+        EXPECT_FALSE(std::filesystem::exists(mid_out / "sparse" / "0" / "cameras.bin"));
+    }
+
+    // 3. Mid-flight cancellation during persistent in-memory handoff aborts promptly with OperationCancelled.
+    {
+        const auto handoff_dir = root / "handoff_cancel";
+        std::filesystem::create_directories(handoff_dir);
+        std::stop_source stop;
+        EXPECT_THROW(
+            (void)slam::buildLoadedSceneFromSnapshot(
+                state, handoff_dir, {}, {}, nullptr,
+                [&](slam::DatasetExportPhase phase, size_t done, size_t) {
+                    if (phase == slam::DatasetExportPhase::Images && done >= 1)
+                        stop.request_stop();
+                },
+                /*persist_dataset=*/true, std::nullopt, stop.get_token()),
+            core::OperationCancelled);
+        EXPECT_FALSE(std::filesystem::exists(handoff_dir / "sparse" / "0" / "cameras.bin"));
+    }
+
+    // 4. Mid-flight cancellation during transient in-memory handoff aborts promptly with OperationCancelled.
+    {
+        std::stop_source stop;
+        EXPECT_THROW(
+            (void)slam::buildLoadedSceneFromSnapshot(
+                state, root / "handoff_transient_cancel", {}, {}, nullptr,
+                [&](slam::DatasetExportPhase phase, size_t done, size_t) {
+                    if (phase == slam::DatasetExportPhase::Images && done >= 1)
+                        stop.request_stop();
+                },
+                /*persist_dataset=*/false, std::nullopt, stop.get_token()),
+            core::OperationCancelled);
+    }
 }
 
 TEST(SlamLiveExportTest, ExportColmapResizesWorkingResolutionNativeMaskToCameraSize) {
