@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <memory>
+#include <optional>
 #include <vulkan/vulkan.h>
 
 namespace lfs::vis {
@@ -59,7 +60,8 @@ namespace lfs::vis {
         void prepare(const VulkanDepthBlitParams& params, std::size_t frame_slot);
         void clearFrameBinding(std::size_t frame_slot);
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
-                    std::size_t frame_slot);
+                    std::size_t frame_slot,
+                    std::optional<VkRect2D> scissor_override = std::nullopt);
         void recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
                                 std::size_t frame_slot, const VulkanSurfaceHover& hover);
         void shutdown();

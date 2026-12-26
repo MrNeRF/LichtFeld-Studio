@@ -114,17 +114,6 @@ float calculate_shadow(vec3 world_pos) {
 }
 
 void main() {
-    if (u_light.depth_view.x > 0.5) {
-        float hi = u_light.depth_view.z;
-        const float lo = u_light.depth_view.y;
-        if (hi <= lo + 1.0e-5) hi = lo + 1.0;
-        const float depth = dot(inWorldPos - u_light.camera_pos.xyz, u_light.camera_forward.xyz);
-        const bool orthographic = u_light.camera_forward.w > 0.5;
-        const float near_t = 1.0 - normalizedDepth(depth, lo, hi, orthographic);
-        const vec3 color = u_light.depth_view.w > 0.5 ? vec3(near_t) : depthPalette(near_t);
-        outColor = vec4(color, 1.0);
-        return;
-    }
     vec4 albedo = u_material.base_color;
     if (u_material.roughness_flags.y > 0.5) {
         albedo *= texture(u_albedo, inTexcoord);
@@ -137,6 +126,17 @@ void main() {
             discard;
         }
         albedo.a = 1.0;
+    }
+    if (u_light.depth_view.x > 0.5) {
+        float hi = u_light.depth_view.z;
+        const float lo = u_light.depth_view.y;
+        if (hi <= lo + 1.0e-5) hi = lo + 1.0;
+        const float depth = dot(inWorldPos - u_light.camera_pos.xyz, u_light.camera_forward.xyz);
+        const bool orthographic = u_light.camera_forward.w > 0.5;
+        const float near_t = 1.0 - normalizedDepth(depth, lo, hi, orthographic);
+        const vec3 color = u_light.depth_view.w > 0.5 ? vec3(near_t) : depthPalette(near_t);
+        outColor = vec4(color, 1.0);
+        return;
     }
 
     float metallic = u_material.emissive_metallic.w;

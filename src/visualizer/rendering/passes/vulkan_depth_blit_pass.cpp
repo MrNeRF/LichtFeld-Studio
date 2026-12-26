@@ -986,11 +986,15 @@ namespace lfs::vis {
             }
             if (uploadDepth(*params.depth)) {
                 rebindDescriptor(descriptor, image_view);
+            } else {
+                descriptor.bound_view = VK_NULL_HANDLE;
+                descriptor.bound_generation = 0;
             }
         }
 
         void record(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,
-                    const std::size_t frame_slot, const VulkanSurfaceHover* hover = nullptr) {
+                    const std::size_t frame_slot, const VulkanSurfaceHover* hover = nullptr,
+                    const std::optional<VkRect2D> scissor_override = std::nullopt) {
             const auto& descriptor = descriptorForFrame(frame_slot);
             if (cb == VK_NULL_HANDLE || descriptor.set == VK_NULL_HANDLE) [[unlikely]] {
                 throw std::logic_error(std::format(
@@ -1015,7 +1019,10 @@ namespace lfs::vis {
             vp.height = static_cast<float>(rect.extent.height);
             vp.minDepth = 0.0f;
             vp.maxDepth = 1.0f;
-            VkRect2D sc = rect;
+            VkRect2D sc = scissor_override.value_or(rect);
+            if (sc.extent.width == 0 || sc.extent.height == 0) {
+                return;
+            }
             if (hover) {
                 const auto min = glm::max(glm::ivec2(glm::floor(hover->center - hover->radius)),
                                           glm::ivec2(rect.offset.x, rect.offset.y));
@@ -1092,9 +1099,10 @@ namespace lfs::vis {
 
     void VulkanDepthBlitPass::record(VkCommandBuffer cb, VkRect2D rect,
                                      const VulkanDepthBlitParams& params,
-                                     const std::size_t frame_slot) {
+                                     const std::size_t frame_slot,
+                                     const std::optional<VkRect2D> scissor_override) {
         if (impl_)
-            impl_->record(cb, rect, params, frame_slot);
+            impl_->record(cb, rect, params, frame_slot, nullptr, scissor_override);
     }
 
     void VulkanDepthBlitPass::recordSurfaceHover(VkCommandBuffer cb, VkRect2D rect, const VulkanDepthBlitParams& params,

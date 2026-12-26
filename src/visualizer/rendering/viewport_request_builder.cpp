@@ -741,6 +741,16 @@ namespace lfs::vis {
                              std::any_of(ctx.scene_state.selected_node_mask.begin(), ctx.scene_state.selected_node_mask.end(),
                                          [](bool selected) { return selected; });
 
+        // Request exact per-pixel HiGS depth replay when the world grid is visible in AlphaBlend
+        // transparency mode so grid occlusion does not inherit approximate macro-batch depth.
+        // Stochastic / Steady Splats are excluded so showing the grid never disables them.
+        const bool grid_needs_exact_depth =
+            ctx.settings.show_grid &&
+            !splitViewUsesComparisonPanels(ctx.settings.split_view_mode) &&
+            !ctx.settings.equirectangular &&
+            ctx.settings.grid_opacity > 0.0f &&
+            ctx.settings.transparency_mode == lfs::rendering::GaussianTransparencyMode::AlphaBlend;
+
         lfs::rendering::ViewportRenderRequest request{
             .frame_view = frame_view,
             .deterministic_export = ctx.deterministic_export,
@@ -808,7 +818,8 @@ namespace lfs::vis {
                           !(splitViewUsesGTComparison(ctx.settings.split_view_mode) &&
                             gtComparisonShowsLoss(ctx.settings.gt_comparison_mode)),
             .normal_view = normalViewEnabled(ctx.settings),
-            .require_exact_depth = normalViewEnabled(ctx.settings) || ctx.exact_surface_picking || ctx.settings.show_camera_frustums ||
+            .require_exact_depth = normalViewEnabled(ctx.settings) || ctx.exact_surface_picking ||
+                                   ctx.settings.show_camera_frustums || grid_needs_exact_depth ||
                                    std::any_of(ctx.scene_state.meshes.begin(), ctx.scene_state.meshes.end(),
                                                [](const auto& mesh) { return mesh.mesh != nullptr; }),
             .depth_view_min = ctx.settings.depth_view_min,
@@ -828,7 +839,7 @@ namespace lfs::vis {
         request.frame_view.subregion_origin = subregion_origin;
         request.frame_view.subregion_full_size = subregion_full_size;
         // Align can sample anywhere, including away from camera overlays.
-        if (!ctx.exact_surface_picking && ctx.settings.show_camera_frustums && !request.gut && !request.depth_view && !request.normal_view &&
+        if (!ctx.exact_surface_picking && !grid_needs_exact_depth && ctx.settings.show_camera_frustums && !request.gut && !request.depth_view && !request.normal_view &&
             ctx.settings.split_view_mode == SplitViewMode::Disabled &&
             !render_panel && (!source_viewport || source_viewport == &ctx.viewport) &&
             std::none_of(ctx.scene_state.meshes.begin(), ctx.scene_state.meshes.end(),

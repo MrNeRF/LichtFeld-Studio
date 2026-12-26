@@ -2285,7 +2285,7 @@ namespace lfs::vis {
                 idx_dtype == cache.cached_transform_indices_dtype;
             const bool indices_changed =
                 has_indices
-                    ? (!idx_same_identity || cache.cached_transform_indices_count != n_points)
+                    ? (req.force_full_upload || !idx_same_identity || cache.cached_transform_indices_count != n_points)
                     : (cache.cached_transform_indices_count != 0);
 
             const void* pos_key = req.positions->ptr<float>();
@@ -3009,9 +3009,10 @@ namespace lfs::vis {
                                                      VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
 
             VkClearValue color_clear{};
-            color_clear.color = {{req.background_color.r, req.background_color.g,
-                                  req.background_color.b,
-                                  req.transparent_background ? 0.0f : 1.0f}};
+            color_clear.color = req.transparent_background
+                                    ? VkClearColorValue{{0.0f, 0.0f, 0.0f, 0.0f}}
+                                    : VkClearColorValue{{req.background_color.r, req.background_color.g,
+                                                         req.background_color.b, 1.0f}};
             VkClearValue depth_clear{};
             depth_clear.depthStencil = {1.0f, 0};
 
