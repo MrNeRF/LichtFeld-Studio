@@ -213,6 +213,20 @@ TEST(Gravity, LevelHorizonsRecoverVerticalAcrossChangingPitchAndDisplayRotation)
         ASSERT_TRUE(g.available);
         EXPECT_LT(glm::length(g.rotation * expected - glm::dvec3(0, 1, 0)), 1e-8);
         EXPECT_EQ(g.samples, poses.size());
+
+        GravityAlignment current;
+        current.available = true;
+        current.source = GravitySource::VisualNormals;
+        current.down_map = expected;
+        EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees, current).available);
+        current.down_map = tilt * glm::dvec3(1, 0, 0);
+        const auto corrected = estimateGravityFromLevelHorizons(poses, degrees, current);
+        ASSERT_TRUE(corrected.available);
+        EXPECT_LT(glm::length(corrected.down_map - expected), 1e-8);
+        for (auto source : {GravitySource::Gps, GravitySource::Imu, GravitySource::VisualTrajectory}) {
+            current.source = source;
+            EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees, current).available);
+        }
         poses.front().rotation[0].x = NAN;
         EXPECT_FALSE(estimateGravityFromLevelHorizons(poses, degrees).available);
     }

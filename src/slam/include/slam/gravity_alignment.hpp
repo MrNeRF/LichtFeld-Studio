@@ -425,7 +425,10 @@ namespace lfs::slam {
     // When pitch varies widely, a stabilized camera can still keep its display
     // horizontal axis level across many headings. Fit a plane through the origin.
     template <typename Poses>
-    inline GravityAlignment estimateGravityFromLevelHorizons(const Poses& poses, int display_rotation) {
+    inline GravityAlignment estimateGravityFromLevelHorizons(
+        const Poses& poses, int display_rotation, const GravityAlignment& current = {}) {
+        if (current.available && current.source != GravitySource::VisualNormals)
+            return {};
         if (poses.size() < 10)
             return {};
         const auto display_axes = [display_rotation](const auto& pose) {
@@ -461,15 +464,24 @@ namespace lfs::slam {
         if (glm::dot(vertical, down_sum) < 0.4 * count)
             return {};
 
+        // Dense normals can select a wall instead of the floor. Keep the surface
+        // estimate unless it is nearly orthogonal and inverts many cameras.
+        if (current.available && std::abs(glm::dot(vertical, current.down_map)) > 0.17364818) // sin(10 degrees)
+            return {};
+        size_t inverted = 0;
         std::vector<double> errors;
         errors.reserve(poses.size());
         for (const auto& pose : poses) {
             const auto [r, d] = display_axes(pose);
             if (glm::dot(vertical, d) < -0.1)
                 return {};
+            if (current.available && glm::dot(current.down_map, d) < 0.0)
+                ++inverted;
             const double tilt = glm::dot(vertical, r);
             errors.push_back(glm::degrees(std::asin(std::min(1.0, std::abs(tilt)))));
         }
+        if (current.available && inverted * 3 < poses.size())
+            return {};
         GravityAlignment result;
         result.down_map = vertical;
         result.rotation = gravityShortestArc(vertical);
