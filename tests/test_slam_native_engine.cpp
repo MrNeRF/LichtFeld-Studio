@@ -5880,6 +5880,39 @@ TEST(SubmapMerge, PreScanAutoOrdersOverlappingClipsAndDetectsSimultaneousCameras
         EXPECT_GE(res.overlap_edges[i - 1].combined_score, res.overlap_edges[i].combined_score);
 }
 
+TEST(SubmapMerge, CountsLostFramesAcrossChunksAndClearsPreviousLoss) {
+    using lfs::slam::engine::TrackingStatus;
+    SubmapTrackingCounts first;
+    first.record(TrackingStatus::Initializing);
+    first.record(TrackingStatus::Tracking);
+    first.record(TrackingStatus::Lost);
+    EXPECT_EQ(first.tracked, 1u);
+    EXPECT_EQ(first.lost, 1u);
+
+    SubmapTrackingCounts second;
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Lost);
+    second.record(TrackingStatus::Tracking);
+    ParallelSubmapResult result;
+    result.merged_map = std::make_unique<lfs::slam::engine::SlamMap>();
+    result.addChunkCounts(3, first);
+    result.addChunkCounts(3, second);
+    Snapshot snap;
+    populateSnapshotFromMergedMap(result, snap);
+    EXPECT_EQ(snap.frames, 6u);
+    EXPECT_EQ(snap.lost_frames, 3u);
+
+    ParallelSubmapResult recovered;
+    SubmapTrackingCounts clean;
+    clean.record(TrackingStatus::Initializing);
+    clean.record(TrackingStatus::Tracking);
+    recovered.merged_map = std::move(result.merged_map);
+    recovered.addChunkCounts(2, clean);
+    populateSnapshotFromMergedMap(recovered, snap);
+    EXPECT_EQ(snap.frames, 2u);
+    EXPECT_EQ(snap.lost_frames, 0u);
+}
+
 TEST(SubmapMerge, WorkerSelectionRespectsRangeAndExplicitSplits) {
     using lfs::slam::submapWorkers;
     lfs::io::CaptureRange range;
