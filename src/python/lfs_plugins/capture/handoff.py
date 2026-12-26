@@ -161,6 +161,7 @@ class SlamHandoffMixin:
         operator_mask_in_slam = bool(operator_mask_enabled and not self.operator_mask_has_result())
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
+            "realtime": False,
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
             "operator_mask": operator_mask_in_slam,
@@ -168,9 +169,6 @@ class SlamHandoffMixin:
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
-        if operator_mask_enabled:
-            # Dual-fisheye operator masking uses an offline non-causal pipeline.
-            start_kwargs["realtime"] = False
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
         if work_directory:

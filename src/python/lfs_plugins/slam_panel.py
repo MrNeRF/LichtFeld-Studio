@@ -1042,7 +1042,7 @@ class SlamPanel(Panel):
                 calibration,
                 int(self._width),
                 target_fps,
-                True,
+                False,
                 self._use_orientation,
                 not tracking_only,
                 progressive_depth=self._live_dense and not tracking_only,

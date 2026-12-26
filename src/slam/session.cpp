@@ -1597,7 +1597,9 @@ namespace lfs::slam {
 
             engine::EngineConfig ecfg;
             ecfg.enable_loop_closure = true;
-            ecfg.deterministic_ordered_mapping = !options.realtime;
+            ecfg.deterministic_ordered_mapping =
+                options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
+            ecfg.allow_load_shedding = options.realtime && !ecfg.deterministic_ordered_mapping;
             ecfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             ecfg.enable_soft_rig_refinement = !panorama;
             engine::SlamEngine eng(cam_model, ecfg, stop);

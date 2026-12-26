@@ -3534,14 +3534,34 @@ namespace lfs::slam::engine {
                     local_kfs.insert(id);
             }
 
-            std::unordered_set<uint32_t> seen_lm;
+            constexpr uint32_t kMaxFlatSeenLmId = 4'000'000u;
+            if (++local_map_seen_gen_ == 0) {
+                std::fill(local_map_seen_lm_gen_.begin(), local_map_seen_lm_gen_.end(), 0u);
+                local_map_seen_gen_ = 1u;
+            }
+            const uint32_t seen_gen = local_map_seen_gen_;
+            std::unordered_set<uint32_t> seen_lm_overflow;
+            const auto mark_seen = [&](const uint32_t lm_id) -> bool {
+                if (lm_id < kMaxFlatSeenLmId) {
+                    if (lm_id >= local_map_seen_lm_gen_.size()) {
+                        const size_t next_sz = std::min<size_t>(
+                            kMaxFlatSeenLmId, std::max<size_t>(size_t(lm_id) + 1024u, local_map_seen_lm_gen_.size() * 2u));
+                        local_map_seen_lm_gen_.resize(next_sz, 0u);
+                    }
+                    if (local_map_seen_lm_gen_[lm_id] == seen_gen)
+                        return false;
+                    local_map_seen_lm_gen_[lm_id] = seen_gen;
+                    return true;
+                }
+                return seen_lm_overflow.insert(lm_id).second;
+            };
             if (active_sensors <= 1u) {
-                seen_lm = already_matched;
+                for (const uint32_t lm_id : already_matched)
+                    (void)mark_seen(lm_id);
             } else {
-                seen_lm.reserve(already_matched.size());
                 for (const auto& [lm_id, cnt] : matched_sensor_count) {
                     if (cnt >= active_sensors)
-                        seen_lm.insert(lm_id);
+                        (void)mark_seen(lm_id);
                 }
             }
             candidates.reserve(2500);
@@ -3550,7 +3570,7 @@ namespace lfs::slam::engine {
                 if (!kf)
                     continue;
                 for (const uint32_t lm_id : kf->landmark_ids) {
-                    if (lm_id == 0 || !seen_lm.insert(lm_id).second)
+                    if (lm_id == 0 || !mark_seen(lm_id))
                         continue;
                     if (const auto lm = map_.getLandmark(lm_id)) {
                         candidates.push_back({lm_id, lm->position, lm->mean_normal, lm->descriptor,
@@ -3573,65 +3593,108 @@ namespace lfs::slam::engine {
         // low-texture corners cannot corrupt an accurate 9-15 inlier PnP estimate.
         const int32_t min_match_dot = kStrictMatchDot;
         const double ratio_thresh = 0.80;
-        std::unordered_map<uint32_t, std::pair<uint32_t, int32_t>> new_matches; // obs_idx -> (lm_id, dot)
+        const size_t n_obs = frame.observations.size();
+        if (local_map_obs_lm_.size() < n_obs) {
+            local_map_obs_lm_.resize(n_obs, 0u);
+            local_map_obs_cand_.resize(n_obs, 0u);
+            local_map_obs_dot_.resize(n_obs, 0);
+        }
+        local_map_touched_obs_.clear();
         std::vector<uint32_t> visible_lms;
         visible_lms.reserve(candidates.size() / 2);
 
         const auto [s_begin, s_end] = camera_.activeSensorRange(frame.mono_camera_index);
-        for (const auto& cand : candidates) {
-            const Eigen::Vector3d p_rig = frame.pose_cw * cand.pos;
-            bool projected_any = false;
-            for (unsigned s = s_begin; s < s_end; ++s) {
-                if (!camera_.usesSensor(s))
-                    continue;
-                if (active_sensors > 1u && already_matched_ls.contains((uint64_t(cand.id) << 8) | uint64_t(s)))
-                    continue;
-                Eigen::Vector2d uv;
-                if (!camera_.projectRig(s, p_rig, uv, true, 4.0))
-                    continue;
-                const Eigen::Vector3d sensor_w = T_wc * camera_.sensorOriginInRig(s);
-                const Eigen::Vector3d view_vec = cand.pos - sensor_w;
-                const double dist = view_vec.norm();
-                if (dist < 0.35 * cand.min_dist || dist > 2.8 * cand.max_dist)
-                    continue;
-                if ((view_vec / dist).dot(cand.normal) < 0.30)
-                    continue;
-                projected_any = true;
+        const auto match_candidate_range = [&](const size_t c_begin, const size_t c_end, LocalMapPartitionScratch& out) {
+            out.matches.clear();
+            out.visible_lms.clear();
+            for (size_t ci = c_begin; ci < c_end; ++ci) {
+                const auto& cand = candidates[ci];
+                const Eigen::Vector3d p_rig = frame.pose_cw * cand.pos;
+                bool projected_any = false;
+                for (unsigned s = s_begin; s < s_end; ++s) {
+                    if (!camera_.usesSensor(s))
+                        continue;
+                    if (active_sensors > 1u && already_matched_ls.contains((uint64_t(cand.id) << 8) | uint64_t(s)))
+                        continue;
+                    Eigen::Vector2d uv;
+                    if (!camera_.projectRig(s, p_rig, uv, true, 4.0))
+                        continue;
+                    const Eigen::Vector3d sensor_w = T_wc * camera_.sensorOriginInRig(s);
+                    const Eigen::Vector3d view_vec = cand.pos - sensor_w;
+                    const double dist = view_vec.norm();
+                    if (dist < 0.35 * cand.min_dist || dist > 2.8 * cand.max_dist)
+                        continue;
+                    if ((view_vec / dist).dot(cand.normal) < 0.30)
+                        continue;
+                    projected_any = true;
 
-                int32_t dot = 0;
-                const int idx = searchGridForDescriptor(
-                    frame, camera_.isRig() ? s : 0u, uv, search_radius, cand.desc.data(), min_match_dot, ratio_thresh, true, &dot);
-                if (idx >= 0) {
-                    auto it = new_matches.find(uint32_t(idx));
-                    if (it == new_matches.end() || dot > it->second.second)
-                        new_matches[uint32_t(idx)] = {cand.id, dot};
+                    int32_t dot = 0;
+                    const int idx = searchGridForDescriptor(
+                        frame, camera_.isRig() ? s : 0u, uv, search_radius, cand.desc.data(), min_match_dot,
+                        ratio_thresh, true, &dot);
+                    if (idx >= 0)
+                        out.matches.push_back({uint32_t(idx), cand.id, dot, uint32_t(ci)});
+                }
+                if (projected_any && !already_matched.contains(cand.id))
+                    out.visible_lms.push_back(cand.id);
+            }
+        };
+
+        const size_t n_cands = candidates.size();
+        const size_t parts = (n_cands >= 192) ? std::min<size_t>(8, (n_cands + 95) / 96) : 1u;
+        if (local_map_partitions_.size() < parts)
+            local_map_partitions_.resize(parts);
+        if (parts > 1u) {
+            tbb::parallel_for(size_t(0), parts, [&](const size_t part) {
+                match_candidate_range(part * n_cands / parts, (part + 1) * n_cands / parts,
+                                      local_map_partitions_[part]);
+            });
+        } else {
+            match_candidate_range(0, n_cands, local_map_partitions_[0]);
+        }
+        for (size_t part = 0; part < parts; ++part) {
+            const auto& out = local_map_partitions_[part];
+            visible_lms.insert(visible_lms.end(), out.visible_lms.begin(), out.visible_lms.end());
+            for (const auto& m : out.matches) {
+                if (local_map_obs_lm_[m.obs_idx] == 0u) {
+                    local_map_touched_obs_.push_back(m.obs_idx);
+                    local_map_obs_lm_[m.obs_idx] = m.lm_id;
+                    local_map_obs_dot_[m.obs_idx] = m.dot;
+                    local_map_obs_cand_[m.obs_idx] = m.cand_idx;
+                } else if (m.dot > local_map_obs_dot_[m.obs_idx]) {
+                    local_map_obs_lm_[m.obs_idx] = m.lm_id;
+                    local_map_obs_dot_[m.obs_idx] = m.dot;
+                    local_map_obs_cand_[m.obs_idx] = m.cand_idx;
                 }
             }
-            if (projected_any && !already_matched.contains(cand.id))
-                visible_lms.push_back(cand.id);
         }
+        std::sort(local_map_touched_obs_.begin(), local_map_touched_obs_.end());
 
         // Attach new matches with 1-to-1 (landmark, sensor) uniqueness so cross-lens stereo constraints survive.
-        std::unordered_map<uint64_t, std::pair<uint32_t, int32_t>> lm_best;
-        for (const auto& [obs_idx, lm_dot] : new_matches) {
-            const uint64_t key = (uint64_t(lm_dot.first) << 8) | uint64_t(frame.observations[obs_idx].sensor);
+        struct BestObsForLm {
+            uint32_t obs_idx = 0;
+            int32_t dot = 0;
+            uint32_t cand_idx = 0;
+        };
+        std::unordered_map<uint64_t, BestObsForLm> lm_best;
+        lm_best.reserve(local_map_touched_obs_.size());
+        for (const uint32_t obs_idx : local_map_touched_obs_) {
+            const uint32_t lm_id = local_map_obs_lm_[obs_idx];
+            const int32_t dot = local_map_obs_dot_[obs_idx];
+            const uint32_t cand_idx = local_map_obs_cand_[obs_idx];
+            local_map_obs_lm_[obs_idx] = 0u;
+            const uint64_t key = (uint64_t(lm_id) << 8) | uint64_t(frame.observations[obs_idx].sensor);
             if (already_matched_ls.contains(key))
                 continue;
             auto it = lm_best.find(key);
-            if (it == lm_best.end() || lm_dot.second > it->second.second)
-                lm_best[key] = {obs_idx, lm_dot.second};
+            if (it == lm_best.end() || dot > it->second.dot)
+                lm_best[key] = {obs_idx, dot, cand_idx};
         }
-        for (const auto& [key, obs_dot] : lm_best) {
-            frame.landmark_ids[obs_dot.first] = static_cast<uint32_t>(key >> 8);
-        }
-        // Build position map for newly added landmarks too.
-        std::unordered_map<uint32_t, Eigen::Vector3d> cand_pos;
-        cand_pos.reserve(new_matches.size() + matched_lm_pos.size());
-        for (const auto& [id, p] : matched_lm_pos)
-            cand_pos[id] = p;
-        for (const auto& c : candidates) {
-            if (already_matched.empty() || !cand_pos.contains(c.id))
-                cand_pos[c.id] = c.pos;
+        local_map_touched_obs_.clear();
+        for (const auto& [key, best] : lm_best) {
+            const uint32_t lm_id = static_cast<uint32_t>(key >> 8);
+            frame.landmark_ids[best.obs_idx] = lm_id;
+            matched_lm_pos.try_emplace(lm_id, candidates[best.cand_idx].pos);
         }
 
         std::vector<PoseOnlyObs> pose_obs;
@@ -3643,8 +3706,8 @@ namespace lfs::slam::engine {
             const uint32_t lm_id = frame.landmark_ids[i];
             if (lm_id == 0)
                 continue;
-            const auto it = cand_pos.find(lm_id);
-            if (it == cand_pos.end()) {
+            const auto it = matched_lm_pos.find(lm_id);
+            if (it == matched_lm_pos.end()) {
                 frame.landmark_ids[i] = 0;
                 continue;
             }
@@ -4022,7 +4085,7 @@ namespace lfs::slam::engine {
             return false;
         // Avoid overwhelming mapper queue on realtime high-support KFs, but NEVER drop KFs
         // in offline mode or when tracking support is thin.
-        if (!config_.deterministic_ordered_mapping && inliers >= 65) {
+        if (config_.allow_load_shedding && inliers >= 65) {
             std::lock_guard lock(const_cast<std::mutex&>(map_queue_mutex_));
             if (map_queue_.size() >= 3)
                 return false;
@@ -4077,7 +4140,7 @@ namespace lfs::slam::engine {
         // when moving so multi-view track lengths, dark-corridor loop connectivity, and post-BA VI
         // triplet preintegration operate cleanly without starving Global BA.
         const bool dense_vi_rig =
-            camera_.isRig() && config_.deterministic_ordered_mapping &&
+            camera_.isRig() && !config_.allow_load_shedding &&
             frame.motion.source && frame.motion.source->has_calibrated_accel;
         if (dense_vi_rig) {
             if (inliers < 45 && (trans > 0.015 * median_depth || rot_deg > 7.0))
@@ -4337,9 +4400,9 @@ namespace lfs::slam::engine {
         seedMonocularDepthLandmarks(kf_id);
         fuseWithNeighbors(kf_id);
 
-        // Shed Local BA only if mapping queue has >= 3 waiting keyframes!
+        // Shed Local BA only under realtime causal load-shedding when queue backs up.
         size_t queued = 0;
-        if (!config_.deterministic_ordered_mapping) {
+        if (config_.allow_load_shedding) {
             std::lock_guard lock(map_queue_mutex_);
             queued = map_queue_.size();
         }
@@ -6907,7 +6970,7 @@ namespace lfs::slam::engine {
                         min_dt = std::min(min_dt, std::abs(other->timestamp - nb->timestamp));
                 }
                 const double min_keep_dt =
-                    (camera_.isRig() && config_.deterministic_ordered_mapping &&
+                    (camera_.isRig() && !config_.allow_load_shedding &&
                      nb->motion.source && nb->motion.source->has_calibrated_accel)
                         ? 0.18
                         : 0.35;
@@ -13611,27 +13674,29 @@ namespace lfs::slam::engine {
             for (;;) {
                 bool done = false;
                 {
-                    std::lock_guard lock(map_queue_mutex_);
-                    done = (map_queue_.empty() && !mapper_busy_) || mapper_stop_;
+                    std::unique_lock lock(map_queue_mutex_);
+                    done = map_queue_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                        return (map_queue_.empty() && !mapper_busy_) || mapper_stop_;
+                    });
                 }
                 if (done)
                     break;
                 if (on_progress)
                     on_progress();
-                std::this_thread::sleep_for(std::chrono::milliseconds(30));
             }
             if (config_.enable_loop_closure) {
                 for (;;) {
                     bool done = false;
                     {
-                        std::lock_guard lock(loop_queue_mutex_);
-                        done = (loop_queue_.empty() && reloc_bridge_queue_.empty() && !loop_busy_) || loop_stop_;
+                        std::unique_lock lock(loop_queue_mutex_);
+                        done = loop_queue_cv_.wait_for(lock, std::chrono::milliseconds(100), [&] {
+                            return (loop_queue_.empty() && reloc_bridge_queue_.empty() && !loop_busy_) || loop_stop_;
+                        });
                     }
                     if (done)
                         break;
                     if (on_progress)
                         on_progress();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
                 }
             }
         }

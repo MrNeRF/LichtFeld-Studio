@@ -35,6 +35,7 @@ namespace lfs::slam::engine {
     struct EngineConfig {
         bool enable_loop_closure = true;
         bool deterministic_ordered_mapping = false;
+        bool allow_load_shedding = false; // Shed keyframes/Local BA under backpressure (live causal replay only).
         double final_global_ba_budget_seconds = 10.0;
         bool enable_inertial_recovery = false;
         size_t max_local_ba_keyframes = 14;
@@ -550,6 +551,24 @@ namespace lfs::slam::engine {
             Eigen::Vector3d accel_bias = Eigen::Vector3d::Zero();
             Eigen::Vector3d gravity_world = Eigen::Vector3d(0.0, 0.0, -9.80665);
         };
+        struct LocalMapMatchEntry {
+            uint32_t obs_idx = 0;
+            uint32_t lm_id = 0;
+            int32_t dot = 0;
+            uint32_t cand_idx = 0;
+        };
+        struct LocalMapPartitionScratch {
+            std::vector<LocalMapMatchEntry> matches;
+            std::vector<uint32_t> visible_lms;
+        };
+        std::vector<LocalMapPartitionScratch> local_map_partitions_;
+        std::vector<uint32_t> local_map_obs_lm_;
+        std::vector<uint32_t> local_map_obs_cand_;
+        std::vector<int32_t> local_map_obs_dot_;
+        std::vector<uint32_t> local_map_touched_obs_;
+        std::vector<uint32_t> local_map_seen_lm_gen_;
+        uint32_t local_map_seen_gen_ = 0;
+
         LiveViState live_vi_state_;
     };
 

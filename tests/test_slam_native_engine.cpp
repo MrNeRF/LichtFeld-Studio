@@ -16683,3 +16683,39 @@ TEST(DepthFusionConsolidation, ValidatedDepthCorrectionAcceptsWithFarAerialHoriz
     EXPECT_LT(report.val_error_after, 0.015);
     EXPECT_GT(std::abs(report.inv_depth_shift), 0.01);
 }
+
+TEST(SlamNativeEngine, DotUint8x128SimdMatchesScalar) {
+    using namespace lfs::slam;
+    std::array<uint8_t, kRootSiftDim + 7> buf_a{};
+    std::array<uint8_t, kRootSiftDim + 7> buf_b{};
+
+    // All zeros and all 255s (maximum possible sum = 128 * 255 * 255 = 8,323,200).
+    EXPECT_EQ(dotUint8x128(buf_a.data(), buf_b.data()), 0);
+    buf_a.fill(255u);
+    buf_b.fill(255u);
+    EXPECT_EQ(dotUint8x128(buf_a.data(), buf_b.data()), 128 * 255 * 255);
+    EXPECT_EQ(dotUint8x128(buf_a.data() + 1, buf_b.data() + 3), 128 * 255 * 255);
+
+    // Deterministic pseudo-random vectors at misaligned byte offsets.
+    uint32_t state = 0x12345678u;
+    auto next_u8 = [&]() -> uint8_t {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<uint8_t>(state >> 24);
+    };
+    for (int trial = 0; trial < 200; ++trial) {
+        for (auto& v : buf_a)
+            v = next_u8();
+        for (auto& v : buf_b)
+            v = next_u8();
+        const size_t off_a = static_cast<size_t>(trial % 7);
+        const size_t off_b = static_cast<size_t>((trial * 3) % 7);
+        const int32_t simd = dotUint8x128(buf_a.data() + off_a, buf_b.data() + off_b);
+        const int32_t scalar = dotUint8x128Scalar(buf_a.data() + off_a, buf_b.data() + off_b);
+        EXPECT_EQ(simd, scalar) << "trial=" << trial;
+    }
+
+    // Default Session::Options decouples wall-clock causal replay from deterministic mapping.
+    const lfs::slam::Options defaults;
+    EXPECT_FALSE(defaults.realtime);
+    EXPECT_FALSE(defaults.deterministic_ordered_mapping);
+}

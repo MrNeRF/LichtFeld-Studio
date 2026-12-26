@@ -211,8 +211,10 @@ namespace lfs::slam {
             core::Tensor source_ref;
             core::Tensor eroded;
         } mono_mask_cache;
+        bool canonical_features = false;
         std::map<double, core::Tensor> full_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_tracking_aperture_masks;
+        std::unordered_map<uint32_t, core::Tensor> clip_eroded_aperture_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_encodes{0};
@@ -334,10 +336,12 @@ namespace lfs::slam {
             if (rig_bodies.empty()) {
                 extractor = std::make_unique<TensorSift>();
             }
+            canonical_features = options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
             seedGpmfGravity(metadata, 0.0);
             engine::EngineConfig cfg;
             cfg.enable_loop_closure = true;
-            cfg.deterministic_ordered_mapping = !options.realtime;
+            cfg.deterministic_ordered_mapping = canonical_features;
+            cfg.allow_load_shedding = options.realtime && !cfg.deterministic_ordered_mapping;
             cfg.final_global_ba_budget_seconds = options.final_sparse_ba_budget_seconds;
             cfg.enable_inertial_recovery = (metadata != nullptr && metadata->vi_mcap != nullptr);
             if (options.ordered_offline_reconstruction && cfg.deterministic_ordered_mapping && rig_bodies.empty() &&
@@ -1349,10 +1353,13 @@ namespace lfs::slam {
     }
 
     void Tracker::setApertureMasks(const uint32_t clip_id, core::Tensor tracking_mask, core::Tensor native_mask) {
-        if (tracking_mask.is_valid())
+        if (tracking_mask.is_valid()) {
+            impl_->clip_eroded_aperture_masks[clip_id] = erodeBinaryMaskU8(tracking_mask, 7);
             impl_->clip_tracking_aperture_masks[clip_id] = std::move(tracking_mask);
-        else
+        } else {
             impl_->clip_tracking_aperture_masks.erase(clip_id);
+            impl_->clip_eroded_aperture_masks.erase(clip_id);
+        }
         if (native_mask.is_valid())
             impl_->clip_native_valid_masks[clip_id] = std::move(native_mask);
         else
@@ -1389,7 +1396,7 @@ namespace lfs::slam {
         prepared->feature_started = std::chrono::steady_clock::now();
         {
             std::lock_guard lock(p.extractor_mutex);
-            p.extractor->extract(frame.rgb, prepared->keypoints, prepared->descriptors, true);
+            p.extractor->extract(frame.rgb, prepared->keypoints, prepared->descriptors, p.canonical_features);
         }
         prepared->feature_ready = std::chrono::steady_clock::now();
         return prepared;
@@ -1431,15 +1438,15 @@ namespace lfs::slam {
                 throw std::invalid_argument("Prepared RootSIFT features do not match the video frame");
             if (prepared->consumed.exchange(true))
                 throw std::logic_error("Prepared RootSIFT features were consumed more than once");
-            keypoints = prepared->keypoints;
-            descriptors = prepared->descriptors;
+            keypoints = std::move(prepared->keypoints);
+            descriptors = std::move(prepared->descriptors);
             state.feature_ms = prepared->feature_ms();
             extracted = std::chrono::steady_clock::now();
         } else {
             const auto begin = std::chrono::steady_clock::now();
             {
                 std::lock_guard lock(p.extractor_mutex);
-                p.extractor->extract(frame.rgb, keypoints, descriptors, true);
+                p.extractor->extract(frame.rgb, keypoints, descriptors, p.canonical_features);
             }
             extracted = std::chrono::steady_clock::now();
             state.feature_ms = std::chrono::duration<double, std::milli>(extracted - begin).count();
@@ -1448,21 +1455,44 @@ namespace lfs::slam {
         const auto thumb = frame.preview_rgb.is_valid() ? frame.preview_rgb : cameraThumbnail(frame.rgb);
         p.thumbnails[frame.timestamp] = thumb;
         const uint8_t* mask_ptr = nullptr;
+        bool mask_pre_eroded = false;
         int mask_w = 0, mask_h = 0;
         if (frame.mask.is_valid() && frame.mask.device() == core::Device::CPU &&
             frame.mask.dtype() == core::DataType::UInt8 && frame.mask.ndim() == 2 &&
             frame.mask.shape()[0] > 0 && frame.mask.shape()[1] > 0) {
             p.full_masks[frame.timestamp] = frame.mask;
-            mask_ptr = frame.mask.ptr<uint8_t>();
+            const bool same_static_mask =
+                p.mono_mask_cache.source_ref.is_valid() &&
+                p.mono_mask_cache.source_ref.ptr<uint8_t>() == frame.mask.ptr<uint8_t>() &&
+                p.mono_mask_cache.source_ref.shape() == frame.mask.shape();
+            if (same_static_mask) {
+                if (!p.mono_mask_cache.eroded.is_valid())
+                    p.mono_mask_cache.eroded = erodeBinaryMaskU8(frame.mask, 7);
+                mask_ptr = p.mono_mask_cache.eroded.ptr<uint8_t>();
+                mask_pre_eroded = true;
+            } else {
+                p.mono_mask_cache.source_ref = frame.mask;
+                p.mono_mask_cache.eroded = {};
+                mask_ptr = frame.mask.ptr<uint8_t>();
+            }
             mask_h = int(frame.mask.shape()[0]);
             mask_w = int(frame.mask.shape()[1]);
         }
         const uint8_t* aperture_ptr = nullptr;
+        bool aperture_pre_eroded = false;
         int aperture_w = 0, aperture_h = 0;
-        if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
-            ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
-            ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
-            ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
+        if (const auto eit = p.clip_eroded_aperture_masks.find(frame.source_video_index);
+            eit != p.clip_eroded_aperture_masks.end() && eit->second.is_valid() &&
+            eit->second.device() == core::Device::CPU && eit->second.dtype() == core::DataType::UInt8 &&
+            eit->second.ndim() == 2 && eit->second.shape()[0] > 0 && eit->second.shape()[1] > 0) {
+            aperture_ptr = eit->second.ptr<uint8_t>();
+            aperture_pre_eroded = true;
+            aperture_h = int(eit->second.shape()[0]);
+            aperture_w = int(eit->second.shape()[1]);
+        } else if (const auto ait = p.clip_tracking_aperture_masks.find(frame.source_video_index);
+                   ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
+                   ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
+                   ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
             aperture_ptr = ait->second.ptr<uint8_t>();
             aperture_h = int(ait->second.shape()[0]);
             aperture_w = int(ait->second.shape()[1]);
@@ -1530,7 +1560,13 @@ namespace lfs::slam {
             if (aperture_ptr && active_cal.width > 0 && active_cal.height > 0) {
                 const int ax = int(std::lround((px.x() + 0.5) * double(aperture_w) / double(active_cal.width) - 0.5));
                 const int ay = int(std::lround((px.y() + 0.5) * double(aperture_h) / double(active_cal.height) - 0.5));
-                if (!maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7)) {
+                const bool clear =
+                    aperture_pre_eroded
+                        ? (ax >= 0 && ay >= 0 && ax < aperture_w && ay < aperture_h &&
+                           aperture_ptr[static_cast<size_t>(ay) * static_cast<size_t>(aperture_w) +
+                                        static_cast<size_t>(ax)] != 0)
+                        : maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7);
+                if (!clear) {
                     ++state.masked_keypoints_rejected;
                     continue;
                 }
@@ -1538,7 +1574,13 @@ namespace lfs::slam {
             if (mask_ptr && active_cal.width > 0 && active_cal.height > 0) {
                 const int mx = int(std::lround((px.x() + 0.5) * double(mask_w) / double(active_cal.width) - 0.5));
                 const int my = int(std::lround((px.y() + 0.5) * double(mask_h) / double(active_cal.height) - 0.5));
-                if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7)) {
+                const bool clear =
+                    mask_pre_eroded
+                        ? (mx >= 0 && my >= 0 && mx < mask_w && my < mask_h &&
+                           mask_ptr[static_cast<size_t>(my) * static_cast<size_t>(mask_w) +
+                                    static_cast<size_t>(mx)] != 0)
+                        : maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7);
+                if (!clear) {
                     ++state.masked_keypoints_rejected;
                     continue;
                 }

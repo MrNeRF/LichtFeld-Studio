@@ -1334,9 +1334,11 @@ namespace lfs::slam {
             live_depth_enabled = liveDepthInventoryEnabled(options);
             std::vector<rig::RigFrontendOptions> all_body_cams;
             all_body_cams.reserve(bodies.size());
+            const bool canonical_order =
+                options.deterministic_ordered_mapping || options.ordered_offline_reconstruction;
             for (size_t b = 0; b < bodies.size(); ++b) {
                 auto& body = bodies[b];
-                body.cameras.canonical_features = true;
+                body.cameras.canonical_features = canonical_order;
                 for (unsigned lens = 0; lens < 2; ++lens) {
                     if (body.cameras.uses_camera(lens)) {
                         body.native_colmap[lens] = rigLensToNativeColmapCamera(
