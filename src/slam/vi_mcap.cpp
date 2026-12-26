@@ -31,6 +31,20 @@
 namespace lfs::slam {
     namespace {
 
+        constexpr int kMaxViFrameDim = 16384;
+        constexpr uint64_t kMaxViFrameBytes = 256ULL * 1024ULL * 1024ULL;
+
+        std::string to_lower_ascii(std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char ch) { return char(std::tolower(ch)); });
+            return s;
+        }
+
+        bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+            return s.size() >= suffix.size() &&
+                   s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        }
+
         // Minimal protobuf wire-format decoder for Foxglove messages.
         struct ProtoField {
             uint32_t field_number = 0;
@@ -142,7 +156,6 @@ namespace lfs::slam {
             return any;
         }
 
-        // foxglove.CompressedImage: 1=timestamp, 2=data, 3=format, 4=frame_id.
         bool decode_foxglove_compressed_image_proto(std::span<const uint8_t> payload,
                                                     uint64_t fallback_log_ns,
                                                     uint64_t& timestamp_ns_out,
@@ -163,23 +176,66 @@ namespace lfs::slam {
             return !image_bytes_out.empty();
         }
 
-        // foxglove.CameraCalibration: 1=timestamp, 2=width(fixed32), 3=height(fixed32),
-        // 4=distortion_model, 5=D, 6=K, 9=frame_id.
+        bool populate_camera_calibration(ViCameraCalibration& out,
+                                         const int width, const int height,
+                                         const std::string& distortion_model,
+                                         const std::string& frame_id,
+                                         const std::vector<double>& D,
+                                         const std::array<double, 9>& K,
+                                         const bool allow_pinhole) {
+            if (width <= 0 || height <= 0 || width > kMaxViFrameDim || height > kMaxViFrameDim ||
+                !std::isfinite(K[0]) || !std::isfinite(K[4]) || !std::isfinite(K[2]) || !std::isfinite(K[5]) ||
+                !(K[0] > 0.0) || !(K[4] > 0.0)) {
+                return false;
+            }
+            const std::string dm_lower = to_lower_ascii(distortion_model);
+            const bool is_equidistant =
+                dm_lower.empty() || dm_lower == "equidistant" || dm_lower == "kannala_brandt" ||
+                dm_lower == "fisheye" || dm_lower == "opencv_fisheye";
+            const bool is_pinhole =
+                dm_lower == "plumb_bob" || dm_lower == "radtan" || dm_lower == "rational_polynomial" ||
+                dm_lower == "pinhole" || dm_lower == "none";
+            if (!is_equidistant && !(allow_pinhole && is_pinhole)) {
+                LOG_WARN("Unsupported VI camera distortion_model '{}'", distortion_model);
+                return false;
+            }
+            out.width = width;
+            out.height = height;
+            out.fx = K[0];
+            out.fy = K[4];
+            out.cx = K[2];
+            out.cy = K[5];
+            out.distortion_model = distortion_model;
+            out.frame_id = frame_id;
+            out.is_fisheye = is_equidistant && !(allow_pinhole && is_pinhole);
+            out.k = {0.0, 0.0, 0.0, 0.0};
+            for (size_t i = 0; i < std::min<size_t>(4, D.size()); ++i) {
+                if (!std::isfinite(D[i]))
+                    return false;
+                out.k[i] = D[i];
+            }
+            out.has_intrinsics = true;
+            return true;
+        }
+
         bool decode_foxglove_camera_calibration_proto(std::span<const uint8_t> payload,
-                                                      ViCameraCalibration& out) {
+                                                      ViCameraCalibration& out,
+                                                      const bool allow_pinhole) {
+            int width = 0, height = 0;
+            std::string dist_model, frame_id;
             std::vector<double> D;
             std::vector<double> K;
             size_t pos = 0;
             ProtoField f;
             while (next_proto_field(payload, pos, f)) {
                 if (f.field_number == 2 && (f.wire_type == 5 || f.wire_type == 0)) {
-                    out.width = int(f.wire_type == 5 ? f.fixed32 : f.varint);
+                    width = int(f.wire_type == 5 ? f.fixed32 : f.varint);
                 } else if (f.field_number == 3 && (f.wire_type == 5 || f.wire_type == 0)) {
-                    out.height = int(f.wire_type == 5 ? f.fixed32 : f.varint);
+                    height = int(f.wire_type == 5 ? f.fixed32 : f.varint);
                 } else if (f.field_number == 4 && f.wire_type == 2) {
-                    out.distortion_model.assign(reinterpret_cast<const char*>(f.bytes.data()), f.bytes.size());
+                    dist_model.assign(reinterpret_cast<const char*>(f.bytes.data()), f.bytes.size());
                 } else if (f.field_number == 9 && f.wire_type == 2) {
-                    out.frame_id.assign(reinterpret_cast<const char*>(f.bytes.data()), f.bytes.size());
+                    frame_id.assign(reinterpret_cast<const char*>(f.bytes.data()), f.bytes.size());
                 } else if (f.field_number == 5) {
                     if (f.wire_type == 1) {
                         D.push_back(bits_to_double(f.fixed64));
@@ -202,33 +258,11 @@ namespace lfs::slam {
                     }
                 }
             }
-            if (out.width <= 0 || out.height <= 0 || K.size() < 9 ||
-                !std::isfinite(K[0]) || !std::isfinite(K[4]) || !std::isfinite(K[2]) || !std::isfinite(K[5]) ||
-                !(K[0] > 0.0) || !(K[4] > 0.0))
+            if (K.size() < 9)
                 return false;
-            out.fx = K[0];
-            out.fy = K[4];
-            out.cx = K[2];
-            out.cy = K[5];
-            out.k = {0.0, 0.0, 0.0, 0.0};
-            std::string dm_lower = out.distortion_model;
-            std::transform(dm_lower.begin(), dm_lower.end(), dm_lower.begin(),
-                           [](unsigned char ch) { return char(std::tolower(ch)); });
-            const bool supported_equidistant =
-                dm_lower.empty() || dm_lower == "equidistant" || dm_lower == "kannala_brandt" ||
-                dm_lower == "fisheye" || dm_lower == "opencv_fisheye";
-            if (!supported_equidistant) {
-                LOG_WARN("Unsupported VI-MCAP camera distortion_model '{}' (expected equidistant/kannala_brandt/fisheye)",
-                         out.distortion_model);
-                return false;
-            }
-            for (size_t i = 0; i < std::min<size_t>(4, D.size()); ++i) {
-                if (!std::isfinite(D[i]))
-                    return false;
-                out.k[i] = D[i];
-            }
-            out.has_intrinsics = true;
-            return true;
+            std::array<double, 9> Karr{};
+            std::copy_n(K.begin(), 9, Karr.begin());
+            return populate_camera_calibration(out, width, height, dist_model, frame_id, D, Karr, allow_pinhole);
         }
 
         struct DecodedFrameTransform {
@@ -238,7 +272,6 @@ namespace lfs::slam {
             std::array<double, 4> quat_xyzw{0.0, 0.0, 0.0, 1.0};
         };
 
-        // foxglove.FrameTransform: 2=parent_frame_id, 3=child_frame_id, 4=translation, 5=rotation.
         bool decode_foxglove_frame_transform_proto(std::span<const uint8_t> payload,
                                                    DecodedFrameTransform& out) {
             size_t pos = 0;
@@ -257,7 +290,6 @@ namespace lfs::slam {
             return !out.parent_frame.empty() && !out.child_frame.empty() && has_t && has_q;
         }
 
-        // foxglove.PoseInFrame: 1=timestamp, 2=frame_id, 3=pose (1=position, 2=orientation).
         bool decode_foxglove_pose_in_frame_proto(std::span<const uint8_t> payload,
                                                  uint64_t fallback_log_ns,
                                                  ViPoseStamped& out) {
@@ -289,7 +321,6 @@ namespace lfs::slam {
             return has_pose;
         }
 
-        // Minimal ROS 2 CDR (little-endian, 4-byte encapsulation header) reader.
         struct CdrReader {
             std::span<const uint8_t> buf;
             size_t pos = 4;
@@ -324,7 +355,6 @@ namespace lfs::slam {
                                               uint64_t fallback_log_ns,
                                               uint64_t& timestamp_ns_out,
                                               std::span<const uint8_t>& image_bytes_out) noexcept {
-            // Require standard ROS 2 CDR little-endian encapsulation header (0x00, 0x01).
             if (payload.size() < 24 || payload[0] != 0x00 || payload[1] != 0x01)
                 return false;
             CdrReader r{payload, 4};
@@ -346,7 +376,6 @@ namespace lfs::slam {
 
         bool decode_ros2_imu_cdr(std::span<const uint8_t> payload, uint64_t fallback_log_ns,
                                  ViImuSample& out, std::string* frame_id_out = nullptr) noexcept {
-            // Require standard ROS 2 CDR little-endian encapsulation header (0x00, 0x01).
             if (payload.size() < 120 || payload[0] != 0x00 || payload[1] != 0x01)
                 return false;
             CdrReader r{payload, 4};
@@ -412,15 +441,14 @@ namespace lfs::slam {
                         header_ns = uint64_t(sec) * 1'000'000'000ULL + nsec;
                 } else if (it->is_number_unsigned()) {
                     const uint64_t raw = it->get<uint64_t>();
-                    if (raw >= 100'000'000'000'000'000ULL) {
-                        header_ns = raw; // nanoseconds
-                    } else if (raw >= 100'000'000'000'000ULL) {
-                        header_ns = raw * 1'000ULL; // microseconds
-                    } else if (raw >= 100'000'000'000ULL) {
-                        header_ns = raw * 1'000'000ULL; // milliseconds
-                    } else if (raw > 0 && raw < 9'000'000'000ULL) {
-                        header_ns = raw * 1'000'000'000ULL; // integer seconds
-                    }
+                    if (raw >= 100'000'000'000'000'000ULL)
+                        header_ns = raw;
+                    else if (raw >= 100'000'000'000'000ULL)
+                        header_ns = raw * 1'000ULL;
+                    else if (raw >= 100'000'000'000ULL)
+                        header_ns = raw * 1'000'000ULL;
+                    else if (raw > 0 && raw < 9'000'000'000ULL)
+                        header_ns = raw * 1'000'000'000ULL;
                 } else if (it->is_number_float()) {
                     const double t_val = it->get<double>();
                     if (std::isfinite(t_val) && t_val > 0.0) {
@@ -444,57 +472,545 @@ namespace lfs::slam {
                    std::isfinite(out.gyro_radps[1]) && std::isfinite(out.gyro_radps[2]);
         }
 
+        core::Tensor convert_raw_image_to_rgb(const io::RosRawImage& raw) {
+            if (raw.width == 0 || raw.height == 0 || raw.width > uint32_t(kMaxViFrameDim) ||
+                raw.height > uint32_t(kMaxViFrameDim) ||
+                uint64_t(raw.width) * uint64_t(raw.height) * 3ULL > kMaxViFrameBytes) {
+                return {};
+            }
+            const std::string enc = to_lower_ascii(raw.encoding);
+            const uint32_t w = raw.width;
+            const uint32_t h = raw.height;
+            const uint32_t min_bpp = (enc == "mono8" || enc == "8uc1")                     ? 1u
+                                     : (enc == "rgb8" || enc == "bgr8" || enc == "8uc3")   ? 3u
+                                     : (enc == "rgba8" || enc == "bgra8" || enc == "8uc4") ? 4u
+                                                                                           : 0u;
+            if (min_bpp == 0 || raw.step < w * min_bpp ||
+                uint64_t(raw.step) * uint64_t(h) > raw.data.size()) {
+                return {};
+            }
+            auto rgb = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = rgb.ptr<uint8_t>();
+            for (uint32_t y = 0; y < h; ++y) {
+                const uint8_t* srow = raw.data.data() + size_t(y) * size_t(raw.step);
+                uint8_t* drow = dst + size_t(y) * size_t(w) * 3;
+                if (enc == "rgb8" || enc == "8uc3") {
+                    std::memcpy(drow, srow, size_t(w) * 3);
+                } else if (enc == "bgr8") {
+                    for (uint32_t x = 0; x < w; ++x) {
+                        drow[3 * x + 0] = srow[3 * x + 2];
+                        drow[3 * x + 1] = srow[3 * x + 1];
+                        drow[3 * x + 2] = srow[3 * x + 0];
+                    }
+                } else if (enc == "mono8" || enc == "8uc1") {
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const uint8_t g = srow[x];
+                        drow[3 * x + 0] = g;
+                        drow[3 * x + 1] = g;
+                        drow[3 * x + 2] = g;
+                    }
+                } else if (enc == "rgba8" || enc == "8uc4") {
+                    for (uint32_t x = 0; x < w; ++x) {
+                        drow[3 * x + 0] = srow[4 * x + 0];
+                        drow[3 * x + 1] = srow[4 * x + 1];
+                        drow[3 * x + 2] = srow[4 * x + 2];
+                    }
+                } else if (enc == "bgra8") {
+                    for (uint32_t x = 0; x < w; ++x) {
+                        drow[3 * x + 0] = srow[4 * x + 2];
+                        drow[3 * x + 1] = srow[4 * x + 1];
+                        drow[3 * x + 2] = srow[4 * x + 0];
+                    }
+                }
+            }
+            return rgb;
+        }
+
+        bool extract_image_header_ts(std::span<const uint8_t> payload,
+                                     const ViImageEncoding encoding,
+                                     const uint64_t fallback_log_ns,
+                                     uint64_t& header_ts_out) noexcept {
+            header_ts_out = fallback_log_ns;
+            if (encoding == ViImageEncoding::FoxgloveProto) {
+                std::span<const uint8_t> jpeg;
+                return decode_foxglove_compressed_image_proto(payload, fallback_log_ns, header_ts_out, jpeg);
+            }
+            if (encoding == ViImageEncoding::Ros2CompressedCdr) {
+                std::span<const uint8_t> jpeg;
+                return decode_ros2_compressed_image_cdr(payload, fallback_log_ns, header_ts_out, jpeg);
+            }
+            if (encoding == ViImageEncoding::Ros1Compressed) {
+                io::Ros1CompressedImage img;
+                if (!io::decodeRos1CompressedImage(payload, false, img))
+                    return false;
+                if (img.timestamp_ns > 0)
+                    header_ts_out = img.timestamp_ns;
+                return true;
+            }
+            if (encoding == ViImageEncoding::Ros2RawCdr) {
+                io::RosRawImage raw;
+                if (!io::decodeRos2RawImageCdr(payload, fallback_log_ns, raw))
+                    return false;
+                header_ts_out = raw.timestamp_ns;
+                return true;
+            }
+            if (encoding == ViImageEncoding::Ros1Raw) {
+                io::RosRawImage raw;
+                if (!io::decodeRos1RawImage(payload, fallback_log_ns, raw))
+                    return false;
+                header_ts_out = raw.timestamp_ns;
+                return true;
+            }
+            return false;
+        }
+
+        bool decode_vi_image_to_rgb(std::span<const uint8_t> payload,
+                                    const ViImageEncoding encoding,
+                                    const uint64_t fallback_log_ns,
+                                    uint64_t& header_ts_out,
+                                    core::Tensor& rgb_out,
+                                    int& w_out,
+                                    int& h_out) {
+            header_ts_out = fallback_log_ns;
+            if (encoding == ViImageEncoding::Ros2RawCdr || encoding == ViImageEncoding::Ros1Raw) {
+                io::RosRawImage raw;
+                const bool ok = encoding == ViImageEncoding::Ros2RawCdr
+                                    ? io::decodeRos2RawImageCdr(payload, fallback_log_ns, raw)
+                                    : io::decodeRos1RawImage(payload, fallback_log_ns, raw);
+                if (!ok)
+                    return false;
+                header_ts_out = raw.timestamp_ns;
+                rgb_out = convert_raw_image_to_rgb(raw);
+                if (!rgb_out.is_valid())
+                    return false;
+                w_out = int(raw.width);
+                h_out = int(raw.height);
+                return true;
+            }
+
+            std::span<const uint8_t> encoded;
+            io::Ros1CompressedImage ros1_img;
+            if (encoding == ViImageEncoding::FoxgloveProto) {
+                if (!decode_foxglove_compressed_image_proto(payload, fallback_log_ns, header_ts_out, encoded))
+                    return false;
+            } else if (encoding == ViImageEncoding::Ros2CompressedCdr) {
+                if (!decode_ros2_compressed_image_cdr(payload, fallback_log_ns, header_ts_out, encoded))
+                    return false;
+            } else if (encoding == ViImageEncoding::Ros1Compressed) {
+                if (!io::decodeRos1CompressedImage(payload, false, ros1_img))
+                    return false;
+                header_ts_out = ros1_img.timestamp_ns > 0 ? ros1_img.timestamp_ns : fallback_log_ns;
+                encoded = ros1_img.data;
+            } else {
+                return false;
+            }
+
+            unsigned char* px = nullptr;
+            int w = 0, h = 0, ch = 0;
+            try {
+                std::tie(px, w, h, ch) = core::load_image_from_memory(encoded.data(), encoded.size());
+            } catch (const std::exception& e) {
+                LOG_WARN("VI image decode failed: {}", e.what());
+                return false;
+            }
+            if (!px || w <= 0 || h <= 0 || w > kMaxViFrameDim || h > kMaxViFrameDim ||
+                uint64_t(w) * uint64_t(h) * 3ULL > kMaxViFrameBytes) {
+                if (px)
+                    core::free_image(px);
+                return false;
+            }
+            rgb_out = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
+            if (ch == 3) {
+                std::memcpy(rgb_out.ptr<uint8_t>(), px, size_t(w) * size_t(h) * 3);
+            } else {
+                uint8_t* dst = rgb_out.ptr<uint8_t>();
+                for (size_t i = 0, n = size_t(w) * size_t(h); i < n; ++i) {
+                    dst[3 * i + 0] = px[i * size_t(ch) + 0];
+                    dst[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
+                    dst[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+                }
+            }
+            core::free_image(px);
+            w_out = w;
+            h_out = h;
+            return true;
+        }
+
+        enum class CalibEncoding : uint8_t { FoxgloveProto = 0,
+                                             Ros2Cdr = 1,
+                                             Ros1 = 2 };
+        enum class TfEncoding : uint8_t { FoxgloveProto = 0,
+                                          Ros2Cdr = 1,
+                                          Ros1 = 2 };
+        enum class ImuEncoding : uint8_t { Json = 0,
+                                           Ros2Cdr = 1,
+                                           Ros1 = 2 };
+        enum class OdomEncoding : uint8_t { Ros2Cdr = 0,
+                                            Ros1 = 1 };
+
         struct ViChannelLayout {
             bool valid = false;
-            std::array<uint16_t, 2> cam_ids{0, 0};
-            std::array<bool, 2> cam_foxglove{true, true};
-            uint16_t imu_id = 0;
-            bool imu_json = false;
-            std::optional<uint16_t> calib0_id;
-            std::optional<uint16_t> calib1_id;
-            std::optional<uint16_t> tf_id;
-            std::optional<uint16_t> floorplan_pose_id;
+            size_t camera_count = 0; // 1 or 2
+            std::array<uint32_t, 2> cam_ids{0, 0};
+            std::array<ViImageEncoding, 2> cam_encodings{ViImageEncoding::FoxgloveProto, ViImageEncoding::FoxgloveProto};
+            std::optional<uint32_t> imu_id;
+            ImuEncoding imu_encoding = ImuEncoding::Ros2Cdr;
+            std::array<std::optional<uint32_t>, 2> calib_ids;
+            std::array<CalibEncoding, 2> calib_encodings{CalibEncoding::FoxgloveProto, CalibEncoding::FoxgloveProto};
+            std::vector<std::pair<uint32_t, TfEncoding>> tf_channels;
+            std::optional<uint32_t> odom_id;
+            OdomEncoding odom_encoding = OdomEncoding::Ros2Cdr;
+            std::optional<uint32_t> floorplan_pose_id;
         };
 
-        ViChannelLayout detect_vi_channels(const io::McapSummary& summary) {
+        std::string topic_prefix_of(const std::string& topic) {
+            const auto pos = topic.rfind('/');
+            if (pos == std::string::npos || pos == 0)
+                return {};
+            return topic.substr(0, pos);
+        }
+
+        ViChannelLayout detect_mcap_channels(const io::McapSummary& summary) {
             ViChannelLayout out;
-            // Reject LiDAR point-cloud MCAPs (handled by the LiDAR-Inertial SLAM pipeline).
             if (summary.findChannelBySchemaSuffix("CustomMsg") ||
                 summary.findChannelBySchemaSuffix("PointCloud2") ||
                 summary.findChannelBySchemaSuffix("PointCloud")) {
                 return out;
             }
-            const auto fg0 = summary.findChannelByTopic("/cam0");
-            const auto fg1 = summary.findChannelByTopic("/cam1");
-            const auto r0 = summary.findChannelByTopic("/cam0/image_raw/compressed");
-            const auto r1 = summary.findChannelByTopic("/cam1/image_raw/compressed");
-            if (fg0 && fg1) {
-                out.cam_ids = {*fg0, *fg1};
-                out.cam_foxglove = {true, true};
-            } else if (r0 && r1) {
-                out.cam_ids = {*r0, *r1};
-                out.cam_foxglove = {false, false};
+
+            auto classify_image_encoding = [&](const uint16_t cid) -> std::optional<ViImageEncoding> {
+                const auto& ch = summary.channels.at(cid);
+                const std::string schema = summary.channelSchemaName(cid);
+                if (ends_with(schema, "CompressedImage")) {
+                    // Respect message_encoding first so foxglove_msgs/CompressedImage encoded
+                    // as ROS1 or ROS2 CDR is never misclassified as protobuf.
+                    if (ch.message_encoding == "protobuf")
+                        return ViImageEncoding::FoxgloveProto;
+                    if (ch.message_encoding == "ros1")
+                        return ViImageEncoding::Ros1Compressed;
+                    if (ch.message_encoding == "cdr")
+                        return ViImageEncoding::Ros2CompressedCdr;
+                    return std::nullopt;
+                }
+                if (ends_with(schema, "/Image") || schema == "sensor_msgs/Image" ||
+                    schema == "sensor_msgs/msg/Image") {
+                    if (ch.message_encoding == "ros1")
+                        return ViImageEncoding::Ros1Raw;
+                    if (ch.message_encoding == "cdr")
+                        return ViImageEncoding::Ros2RawCdr;
+                }
+                return std::nullopt;
+            };
+
+            auto logical_camera_id = [](const std::string& topic) {
+                std::string t = to_lower_ascii(topic);
+                while (t.size() > 1 && t.back() == '/')
+                    t.pop_back();
+                bool stripped = true;
+                while (stripped) {
+                    stripped = false;
+                    for (const std::string_view suffix : {
+                             std::string_view("/compressed"),
+                             std::string_view("/compresseddepth"),
+                             std::string_view("/theora"),
+                             std::string_view("/image_rect_color"),
+                             std::string_view("/image_rect"),
+                             std::string_view("/image_raw"),
+                             std::string_view("/image_color"),
+                             std::string_view("/image_mono"),
+                             std::string_view("/image"),
+                         }) {
+                        if (t.size() > suffix.size() && ends_with(t, suffix)) {
+                            t.resize(t.size() - suffix.size());
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+                return t;
+            };
+
+            auto encoding_preference = [](const ViImageEncoding enc) -> int {
+                switch (enc) {
+                case ViImageEncoding::FoxgloveProto: return 4;
+                case ViImageEncoding::Ros2CompressedCdr:
+                case ViImageEncoding::Ros1Compressed: return 3;
+                case ViImageEncoding::Ros2RawCdr:
+                case ViImageEncoding::Ros1Raw: return 2;
+                }
+                return 0;
+            };
+
+            // Classify all image channels strictly by schema + encoding, then deduplicate transports
+            // belonging to the same logical camera (e.g. /cam0/image_raw and /cam0/image_raw/compressed).
+            struct CameraCandidate {
+                std::string logical_id;
+                std::string topic;
+                uint16_t channel_id = 0;
+                ViImageEncoding encoding = ViImageEncoding::FoxgloveProto;
+            };
+            std::map<std::string, CameraCandidate> grouped_cams;
+            for (const auto& [cid, ch] : summary.channels) {
+                const std::string low_topic = to_lower_ascii(ch.topic);
+                if (low_topic.find("depth") != std::string::npos || low_topic.find("mask") != std::string::npos)
+                    continue;
+                const auto enc = classify_image_encoding(cid);
+                if (!enc)
+                    continue;
+                const std::string lid = logical_camera_id(ch.topic);
+                CameraCandidate cand{lid, ch.topic, cid, *enc};
+                auto it = grouped_cams.find(lid);
+                if (it == grouped_cams.end() ||
+                    encoding_preference(cand.encoding) > encoding_preference(it->second.encoding) ||
+                    (encoding_preference(cand.encoding) == encoding_preference(it->second.encoding) &&
+                     cand.topic < it->second.topic)) {
+                    grouped_cams[lid] = std::move(cand);
+                }
+            }
+
+            std::vector<CameraCandidate> cams;
+            cams.reserve(grouped_cams.size());
+            // Prefer canonical /cam0 and /cam1 pair order when both exist.
+            const auto it_cam0 = grouped_cams.find("/cam0");
+            const auto it_cam1 = grouped_cams.find("/cam1");
+            if (it_cam0 != grouped_cams.end() && it_cam1 != grouped_cams.end()) {
+                cams.push_back(it_cam0->second);
+                cams.push_back(it_cam1->second);
+            } else {
+                for (const auto& [_, cand] : grouped_cams)
+                    cams.push_back(cand);
+            }
+
+            std::array<std::string, 2> cam_topics;
+            if (cams.size() == 1) {
+                out.camera_count = 1;
+                out.cam_ids[0] = cams[0].channel_id;
+                out.cam_encodings[0] = cams[0].encoding;
+                cam_topics[0] = cams[0].topic;
+            } else if (cams.size() >= 2) {
+                out.camera_count = 2;
+                out.cam_ids = {cams[0].channel_id, cams[1].channel_id};
+                out.cam_encodings = {cams[0].encoding, cams[1].encoding};
+                cam_topics = {cams[0].topic, cams[1].topic};
             } else {
                 return out;
             }
 
+            // IMU channel (optional for monocular+odometry, required when legacy dual-camera lacks odometry).
+            auto pick_imu_encoding = [&](const uint16_t cid) -> ImuEncoding {
+                const auto& ch = summary.channels.at(cid);
+                if (ch.message_encoding == "json")
+                    return ImuEncoding::Json;
+                if (ch.message_encoding == "ros1")
+                    return ImuEncoding::Ros1;
+                return ImuEncoding::Ros2Cdr;
+            };
             if (const auto imu_plot = summary.findChannelByTopic("/imu.plot")) {
                 out.imu_id = *imu_plot;
-                out.imu_json = true;
+                out.imu_encoding = ImuEncoding::Json;
             } else if (const auto imu_ros = summary.findChannelByTopic("/imu/data_raw")) {
                 out.imu_id = *imu_ros;
-                out.imu_json = false;
+                out.imu_encoding = pick_imu_encoding(*imu_ros);
+            } else if (const auto imu_data = summary.findChannelByTopic("/imu/data")) {
+                out.imu_id = *imu_data;
+                out.imu_encoding = pick_imu_encoding(*imu_data);
             } else if (const auto imu_alt = summary.findChannelByTopic("/imu")) {
                 out.imu_id = *imu_alt;
-                out.imu_json = (summary.channels.at(*imu_alt).message_encoding == "json");
+                out.imu_encoding = pick_imu_encoding(*imu_alt);
+            } else if (const auto imu_schema = summary.findChannelBySchemaSuffix("/Imu")) {
+                out.imu_id = *imu_schema;
+                out.imu_encoding = pick_imu_encoding(*imu_schema);
+            }
+
+            // Odometry channel.
+            if (const auto odom_cid = summary.findChannelBySchemaSuffix("Odometry")) {
+                out.odom_id = *odom_cid;
+                out.odom_encoding = summary.channels.at(*odom_cid).message_encoding == "ros1"
+                                        ? OdomEncoding::Ros1
+                                        : OdomEncoding::Ros2Cdr;
+            }
+
+            // Camera calibration / CameraInfo channels.
+            auto classify_calib = [&](const uint16_t cid) -> CalibEncoding {
+                const auto& ch = summary.channels.at(cid);
+                if (ch.message_encoding == "protobuf")
+                    return CalibEncoding::FoxgloveProto;
+                if (ch.message_encoding == "ros1")
+                    return CalibEncoding::Ros1;
+                return CalibEncoding::Ros2Cdr;
+            };
+            if (const auto c0 = summary.findChannelByTopic("/cam0-calibration")) {
+                out.calib_ids[0] = *c0;
+                out.calib_encodings[0] = classify_calib(*c0);
+            }
+            if (out.camera_count == 2) {
+                if (const auto c1 = summary.findChannelByTopic("/cam1-calibration")) {
+                    out.calib_ids[1] = *c1;
+                    out.calib_encodings[1] = classify_calib(*c1);
+                }
+            }
+            std::vector<std::pair<std::string, uint16_t>> cam_infos;
+            for (const auto& [cid, ch] : summary.channels) {
+                const std::string schema = summary.channelSchemaName(cid);
+                if (ends_with(schema, "CameraInfo") || ends_with(schema, "CameraCalibration"))
+                    cam_infos.emplace_back(ch.topic, cid);
+            }
+            std::sort(cam_infos.begin(), cam_infos.end());
+            for (size_t lens = 0; lens < out.camera_count; ++lens) {
+                if (out.calib_ids[lens])
+                    continue;
+                const std::string pref = topic_prefix_of(cam_topics[lens]);
+                for (const auto& [topic, cid] : cam_infos) {
+                    if (!pref.empty() && topic.starts_with(pref)) {
+                        out.calib_ids[lens] = cid;
+                        out.calib_encodings[lens] = classify_calib(cid);
+                        break;
+                    }
+                }
+                if (!out.calib_ids[lens] && lens < cam_infos.size()) {
+                    out.calib_ids[lens] = cam_infos[lens].second;
+                    out.calib_encodings[lens] = classify_calib(cam_infos[lens].second);
+                }
+            }
+
+            // TF & TF static channels.
+            for (const auto& [cid, ch] : summary.channels) {
+                const std::string schema = summary.channelSchemaName(cid);
+                if (ch.topic == "/tf" || ch.topic == "/tf_static" ||
+                    ends_with(schema, "TFMessage") || ends_with(schema, "tfMessage") ||
+                    ends_with(schema, "FrameTransform")) {
+                    TfEncoding enc = TfEncoding::Ros2Cdr;
+                    if (ch.message_encoding == "protobuf")
+                        enc = TfEncoding::FoxgloveProto;
+                    else if (ch.message_encoding == "ros1")
+                        enc = TfEncoding::Ros1;
+                    out.tf_channels.emplace_back(cid, enc);
+                }
+            }
+            out.floorplan_pose_id = summary.findChannelByTopic("/floorplan-pose");
+            out.valid = true;
+            return out;
+        }
+
+        ViChannelLayout detect_rosbag_channels(const io::RosbagSummary& summary) {
+            ViChannelLayout out;
+            if (summary.findConnectionByTypeSuffix("CustomMsg") ||
+                summary.findConnectionByTypeSuffix("PointCloud2") ||
+                summary.findConnectionByTypeSuffix("PointCloud")) {
+                return out;
+            }
+            auto logical_camera_id = [](const std::string& topic) {
+                std::string t = to_lower_ascii(topic);
+                while (t.size() > 1 && t.back() == '/')
+                    t.pop_back();
+                bool stripped = true;
+                while (stripped) {
+                    stripped = false;
+                    for (const std::string_view suffix : {
+                             std::string_view("/compressed"),
+                             std::string_view("/compresseddepth"),
+                             std::string_view("/theora"),
+                             std::string_view("/image_rect_color"),
+                             std::string_view("/image_rect"),
+                             std::string_view("/image_raw"),
+                             std::string_view("/image_color"),
+                             std::string_view("/image_mono"),
+                             std::string_view("/image"),
+                         }) {
+                        if (t.size() > suffix.size() && ends_with(t, suffix)) {
+                            t.resize(t.size() - suffix.size());
+                            stripped = true;
+                            break;
+                        }
+                    }
+                }
+                return t;
+            };
+            struct RosbagCamCandidate {
+                std::string topic;
+                uint32_t conn_id = 0;
+                ViImageEncoding encoding = ViImageEncoding::Ros1Raw;
+            };
+            std::map<std::string, RosbagCamCandidate> grouped_cams;
+            for (const auto& [cid, conn] : summary.connections) {
+                const std::string low_topic = to_lower_ascii(conn.topic);
+                if (low_topic.find("depth") != std::string::npos || low_topic.find("mask") != std::string::npos)
+                    continue;
+                std::optional<ViImageEncoding> enc;
+                if (ends_with(conn.type, "CompressedImage"))
+                    enc = ViImageEncoding::Ros1Compressed;
+                else if (ends_with(conn.type, "/Image") || conn.type == "sensor_msgs/Image")
+                    enc = ViImageEncoding::Ros1Raw;
+                if (!enc)
+                    continue;
+                const std::string lid = logical_camera_id(conn.topic);
+                const bool prefer_new = !grouped_cams.contains(lid) ||
+                                        (*enc == ViImageEncoding::Ros1Compressed &&
+                                         grouped_cams[lid].encoding != ViImageEncoding::Ros1Compressed);
+                if (prefer_new)
+                    grouped_cams[lid] = {conn.topic, cid, *enc};
+            }
+            std::vector<RosbagCamCandidate> cams;
+            cams.reserve(grouped_cams.size());
+            const auto it_c0 = grouped_cams.find("/cam0");
+            const auto it_c1 = grouped_cams.find("/cam1");
+            if (it_c0 != grouped_cams.end() && it_c1 != grouped_cams.end()) {
+                cams.push_back(it_c0->second);
+                cams.push_back(it_c1->second);
+            } else {
+                for (const auto& [_, cand] : grouped_cams)
+                    cams.push_back(cand);
+            }
+            std::array<std::string, 2> cam_topics;
+            if (cams.size() == 1) {
+                out.camera_count = 1;
+                out.cam_ids[0] = cams[0].conn_id;
+                out.cam_encodings[0] = cams[0].encoding;
+                cam_topics[0] = cams[0].topic;
+            } else if (cams.size() >= 2) {
+                out.camera_count = 2;
+                out.cam_ids = {cams[0].conn_id, cams[1].conn_id};
+                out.cam_encodings = {cams[0].encoding, cams[1].encoding};
+                cam_topics = {cams[0].topic, cams[1].topic};
             } else {
                 return out;
             }
 
-            out.calib0_id = summary.findChannelByTopic("/cam0-calibration");
-            out.calib1_id = summary.findChannelByTopic("/cam1-calibration");
-            out.tf_id = summary.findChannelByTopic("/tf");
-            out.floorplan_pose_id = summary.findChannelByTopic("/floorplan-pose");
+            if (const auto imu_cid = summary.findConnectionByTypeSuffix("/Imu")) {
+                out.imu_id = *imu_cid;
+                out.imu_encoding = ImuEncoding::Ros1;
+            }
+            if (const auto odom_cid = summary.findConnectionByTypeSuffix("Odometry")) {
+                out.odom_id = *odom_cid;
+                out.odom_encoding = OdomEncoding::Ros1;
+            }
+
+            std::vector<std::pair<std::string, uint32_t>> cam_infos;
+            for (const auto& [cid, conn] : summary.connections) {
+                if (ends_with(conn.type, "CameraInfo"))
+                    cam_infos.emplace_back(conn.topic, cid);
+            }
+            std::sort(cam_infos.begin(), cam_infos.end());
+            for (size_t lens = 0; lens < out.camera_count; ++lens) {
+                const std::string pref = topic_prefix_of(cam_topics[lens]);
+                for (const auto& [topic, cid] : cam_infos) {
+                    if (!pref.empty() && topic.starts_with(pref)) {
+                        out.calib_ids[lens] = cid;
+                        out.calib_encodings[lens] = CalibEncoding::Ros1;
+                        break;
+                    }
+                }
+                if (!out.calib_ids[lens] && lens < cam_infos.size()) {
+                    out.calib_ids[lens] = cam_infos[lens].second;
+                    out.calib_encodings[lens] = CalibEncoding::Ros1;
+                }
+            }
+            for (const auto& [cid, conn] : summary.connections) {
+                if (conn.topic == "/tf" || conn.topic == "/tf_static" ||
+                    ends_with(conn.type, "TFMessage") || ends_with(conn.type, "tfMessage")) {
+                    out.tf_channels.emplace_back(cid, TfEncoding::Ros1);
+                }
+            }
             out.valid = true;
             return out;
         }
@@ -546,17 +1062,80 @@ namespace lfs::slam {
             return out;
         }
 
+        // Abstraction over MCAP vs ROS1 bag random frame payload reads.
+        struct UnifiedFrameReader {
+            bool is_rosbag = false;
+            std::unique_ptr<io::McapRandomReader> mcap;
+            std::unique_ptr<io::RosbagRandomReader> rosbag;
+
+            explicit UnifiedFrameReader(const ViMcapMetadata& meta) : is_rosbag(meta.isRosbag()) {
+                if (is_rosbag)
+                    rosbag = std::make_unique<io::RosbagRandomReader>(meta.path, meta.rosbag_summary);
+                else
+                    mcap = std::make_unique<io::McapRandomReader>(meta.path, meta.summary);
+            }
+
+            bool readPayload(const ViMcapMetadata& meta, const size_t lens, const size_t entry_idx,
+                             std::vector<uint8_t>& payload_out, uint64_t& log_ts_out) const {
+                if (is_rosbag) {
+                    const auto& entries = meta.rosbag_cam_indices[lens].entries;
+                    if (entry_idx >= entries.size())
+                        return false;
+                    log_ts_out = entries[entry_idx].log_time_ns;
+                    return rosbag->readMessagePayload(entries[entry_idx], payload_out);
+                }
+                const auto& entries = meta.cam_indices[lens].entries;
+                if (entry_idx >= entries.size())
+                    return false;
+                log_ts_out = entries[entry_idx].log_time_ns;
+                return mcap->readMessagePayload(entries[entry_idx], payload_out);
+            }
+        };
+
+        uint64_t resolve_frame_timestamp_ns(const uint64_t header_ts, const uint64_t log_ts) noexcept {
+            const uint64_t diff = header_ts >= log_ts ? (header_ts - log_ts) : (log_ts - header_ts);
+            return (header_ts > 0 && diff <= 5'000'000'000ULL) ? header_ts : log_ts;
+        }
+
+        double safe_signed_diff_seconds(const uint64_t ts_ns, const uint64_t origin_ns) noexcept {
+            return ts_ns >= origin_ns
+                       ? static_cast<double>(ts_ns - origin_ns) * 1e-9
+                       : -static_cast<double>(origin_ns - ts_ns) * 1e-9;
+        }
+
+        int64_t safe_signed_diff_ns(const uint64_t a, const uint64_t b) noexcept {
+            constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            if (a >= b) {
+                const uint64_t d = a - b;
+                return static_cast<int64_t>(std::min(d, kMaxI64));
+            }
+            const uint64_t d = b - a;
+            return -static_cast<int64_t>(std::min(d, kMaxI64));
+        }
+
+        int64_t clamp_u64_to_i64(const uint64_t v) noexcept {
+            constexpr uint64_t kMaxI64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+            return static_cast<int64_t>(std::min(v, kMaxI64));
+        }
+
     } // namespace
 
     bool isViMcapCapture(const std::filesystem::path& path) noexcept {
         try {
             std::error_code ec;
-            if (!core::native_fs::is_regular_file(path, ec) || !io::isMcapFile(path))
+            if (!core::native_fs::is_regular_file(path, ec))
                 return false;
-            const auto summary = io::readMcapSummary(path);
-            return detect_vi_channels(summary).valid;
+            if (io::isMcapFile(path)) {
+                const auto summary = io::readMcapSummary(path);
+                return detect_mcap_channels(summary).valid;
+            }
+            if (io::isRosbagFile(path)) {
+                const auto summary = io::readRosbagSummary(path);
+                return detect_rosbag_channels(summary).valid;
+            }
+            return false;
         } catch (...) {
-            // LFS-CENSUS-OK(empty-catch): noexcept format probe returns false on malformed or unreadable MCAP
+            // LFS-CENSUS-OK(empty-catch): noexcept format probe returns false on malformed or unreadable container
             return false;
         }
     }
@@ -566,32 +1145,46 @@ namespace lfs::slam {
                                          const std::stop_token stop) {
         auto vi = std::make_shared<ViMcapMetadata>();
         vi->path = path;
-        vi->summary = io::readMcapSummary(path);
-        const auto layout = detect_vi_channels(vi->summary);
+
+        ViChannelLayout layout;
+        if (io::isRosbagFile(path)) {
+            vi->container_kind = ViContainerKind::Rosbag;
+            vi->rosbag_summary = io::readRosbagSummary(path);
+            layout = detect_rosbag_channels(vi->rosbag_summary);
+        } else {
+            vi->container_kind = ViContainerKind::Mcap;
+            vi->summary = io::readMcapSummary(path);
+            layout = detect_mcap_channels(vi->summary);
+        }
         if (!layout.valid)
-            throw std::runtime_error("MCAP file is not a supported dual-camera visual-inertial recording");
-        vi->cam_is_foxglove = layout.cam_foxglove;
+            throw std::runtime_error("Container is not a supported visual or visual-inertial MCAP/bag recording");
 
-        // Build fast random-access channel indices for both cameras (reads MessageIndex records only).
-        for (size_t lens = 0; lens < 2; ++lens)
-            vi->cam_indices[lens] = io::buildMcapChannelIndex(path, vi->summary, layout.cam_ids[lens]);
-        if (vi->cam_indices[0].entries.size() < 2 || vi->cam_indices[1].entries.size() < 2)
-            throw std::runtime_error("Visual-inertial MCAP contains fewer than 2 frames per camera");
+        vi->camera_count = layout.camera_count;
+        vi->cam_encodings = layout.cam_encodings;
+        vi->cam_is_foxglove = {layout.cam_encodings[0] == ViImageEncoding::FoxgloveProto,
+                               layout.cam_encodings[1] == ViImageEncoding::FoxgloveProto};
 
-        // Stream calibration, TF, IMU, and optional floorplan initial pose in one pass.
-        // Note: ground-truth channels are intentionally never subscribed.
-        std::vector<uint16_t> wanted;
-        wanted.push_back(layout.imu_id);
-        if (layout.calib0_id)
-            wanted.push_back(*layout.calib0_id);
-        if (layout.calib1_id)
-            wanted.push_back(*layout.calib1_id);
-        if (layout.tf_id)
-            wanted.push_back(*layout.tf_id);
-        if (layout.floorplan_pose_id)
-            wanted.push_back(*layout.floorplan_pose_id);
+        // Build random-access frame indices for active cameras.
+        std::array<std::vector<uint64_t>, 2> cam_timestamps;
+        for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+            if (vi->isRosbag()) {
+                vi->rosbag_cam_indices[lens] =
+                    io::buildRosbagChannelIndex(path, vi->rosbag_summary, layout.cam_ids[lens]);
+                cam_timestamps[lens].reserve(vi->rosbag_cam_indices[lens].entries.size());
+                for (const auto& e : vi->rosbag_cam_indices[lens].entries)
+                    cam_timestamps[lens].push_back(e.log_time_ns);
+            } else {
+                vi->cam_indices[lens] =
+                    io::buildMcapChannelIndex(path, vi->summary, uint16_t(layout.cam_ids[lens]));
+                cam_timestamps[lens].reserve(vi->cam_indices[lens].entries.size());
+                for (const auto& e : vi->cam_indices[lens].entries)
+                    cam_timestamps[lens].push_back(e.log_time_ns);
+            }
+            if (cam_timestamps[lens].size() < 2)
+                throw std::runtime_error("Visual-inertial container contains fewer than 2 frames for camera stream");
+        }
 
-        vi->imu.reserve(size_t(vi->summary.channelMessageCount(layout.imu_id)) + 16);
+        // Collect TF graph, calibration, IMU, odometry, and optional floorplan pose in one streaming pass.
         struct TfEdge {
             std::string to;
             Eigen::Matrix3d R_from_to;
@@ -601,78 +1194,215 @@ namespace lfs::slam {
         std::unordered_map<std::string, std::string> tf_parent;
         std::unordered_set<std::string> tf_nodes;
         std::string imu_frame_id;
-        io::streamMcapMessages(
-            path, vi->summary, wanted,
-            [&](const io::McapMessageView& msg) -> bool {
-                if (stop.stop_requested())
-                    return false;
-                if (msg.channel_id == layout.imu_id) {
-                    ViImuSample sample;
-                    const bool ok = layout.imu_json
-                                        ? decode_json_imu(msg.data, msg.log_time_ns, sample)
-                                        : decode_ros2_imu_cdr(msg.data, msg.log_time_ns, sample, &imu_frame_id);
-                    if (ok)
-                        vi->imu.push_back(sample);
-                } else if (layout.calib0_id && msg.channel_id == *layout.calib0_id && !vi->cameras[0].has_intrinsics) {
-                    decode_foxglove_camera_calibration_proto(msg.data, vi->cameras[0]);
-                } else if (layout.calib1_id && msg.channel_id == *layout.calib1_id && !vi->cameras[1].has_intrinsics) {
-                    decode_foxglove_camera_calibration_proto(msg.data, vi->cameras[1]);
-                } else if (layout.tf_id && msg.channel_id == *layout.tf_id) {
-                    DecodedFrameTransform tf;
-                    if (decode_foxglove_frame_transform_proto(msg.data, tf)) {
-                        const Eigen::Quaterniond q_p_c(tf.quat_xyzw[3], tf.quat_xyzw[0], tf.quat_xyzw[1], tf.quat_xyzw[2]);
-                        const Eigen::Vector3d t_p_c(tf.translation[0], tf.translation[1], tf.translation[2]);
-                        if (q_p_c.coeffs().allFinite() && q_p_c.squaredNorm() > 1e-12 && t_p_c.allFinite()) {
-                            const Eigen::Matrix3d R_p_c = q_p_c.normalized().toRotationMatrix();
-                            const Eigen::Matrix3d R_c_p = R_p_c.transpose();
-                            const Eigen::Vector3d t_c_p = -R_c_p * t_p_c;
-                            auto upsert_edge = [&](const std::string& from, const std::string& to,
-                                                   const Eigen::Matrix3d& R, const Eigen::Vector3d& t) {
-                                auto& adj = tf_graph[from];
-                                for (auto& e : adj) {
-                                    if (e.to == to) {
-                                        e.R_from_to = R;
-                                        e.t_from_to = t;
-                                        return;
-                                    }
-                                }
-                                adj.push_back({to, R, t});
-                            };
-                            upsert_edge(tf.parent_frame, tf.child_frame, R_p_c, t_p_c);
-                            upsert_edge(tf.child_frame, tf.parent_frame, R_c_p, t_c_p);
-                            tf_parent[tf.child_frame] = tf.parent_frame;
-                            tf_nodes.insert(tf.parent_frame);
-                            tf_nodes.insert(tf.child_frame);
+        const bool allow_pinhole_calib = vi->isMonocular();
+
+        auto insert_tf = [&](const std::string& parent, const std::string& child,
+                             const std::array<double, 3>& t, const std::array<double, 4>& q) {
+            const Eigen::Quaterniond q_p_c(q[3], q[0], q[1], q[2]);
+            const Eigen::Vector3d t_p_c(t[0], t[1], t[2]);
+            if (!q_p_c.coeffs().allFinite() || q_p_c.squaredNorm() <= 1e-12 || !t_p_c.allFinite())
+                return;
+            const Eigen::Matrix3d R_p_c = q_p_c.normalized().toRotationMatrix();
+            const Eigen::Matrix3d R_c_p = R_p_c.transpose();
+            const Eigen::Vector3d t_c_p = -R_c_p * t_p_c;
+            auto upsert_edge = [&](const std::string& from, const std::string& to,
+                                   const Eigen::Matrix3d& R, const Eigen::Vector3d& tr) {
+                auto& adj = tf_graph[from];
+                for (auto& e : adj) {
+                    if (e.to == to) {
+                        e.R_from_to = R;
+                        e.t_from_to = tr;
+                        return;
+                    }
+                }
+                adj.push_back({to, R, tr});
+            };
+            upsert_edge(parent, child, R_p_c, t_p_c);
+            upsert_edge(child, parent, R_c_p, t_c_p);
+            tf_parent[child] = parent;
+            tf_nodes.insert(parent);
+            tf_nodes.insert(child);
+        };
+
+        std::unordered_map<uint32_t, TfEncoding> tf_channel_map;
+        for (const auto& [cid, enc] : layout.tf_channels)
+            tf_channel_map.emplace(cid, enc);
+
+        std::array<std::unordered_map<uint64_t, std::deque<uint64_t>>, 2> streamed_ts_by_log;
+
+        auto handle_aux_message = [&](const uint32_t cid, const uint64_t log_ns,
+                                      std::span<const uint8_t> data) -> bool {
+            if (stop.stop_requested())
+                return false;
+            for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+                if (cid == layout.cam_ids[lens]) {
+                    uint64_t hdr_ts = 0;
+                    const bool has_hdr = extract_image_header_ts(data, vi->cam_encodings[lens], log_ns, hdr_ts);
+                    streamed_ts_by_log[lens][log_ns].push_back(
+                        has_hdr ? resolve_frame_timestamp_ns(hdr_ts, log_ns) : log_ns);
+                    return true;
+                }
+            }
+            if (layout.imu_id && cid == *layout.imu_id) {
+                ViImuSample sample;
+                bool ok = false;
+                if (layout.imu_encoding == ImuEncoding::Json) {
+                    ok = decode_json_imu(data, log_ns, sample);
+                } else if (layout.imu_encoding == ImuEncoding::Ros2Cdr) {
+                    ok = decode_ros2_imu_cdr(data, log_ns, sample, &imu_frame_id);
+                } else {
+                    io::Ros1ImuSample r1;
+                    ok = io::decodeRos1Imu(data, r1, &imu_frame_id);
+                    if (ok) {
+                        sample.timestamp_ns = r1.timestamp_ns > 0 ? r1.timestamp_ns : log_ns;
+                        sample.gyro_radps = r1.gyro;
+                        sample.accel_mps2 = r1.accel;
+                    }
+                }
+                if (ok)
+                    vi->imu.push_back(sample);
+            } else if (layout.odom_id && cid == *layout.odom_id) {
+                io::RosOdometrySample odom;
+                const bool ok = layout.odom_encoding == OdomEncoding::Ros1
+                                    ? io::decodeRos1Odometry(data, log_ns, odom)
+                                    : io::decodeRos2OdometryCdr(data, log_ns, odom);
+                if (ok) {
+                    ViOdometrySample s;
+                    s.timestamp_ns = odom.timestamp_ns;
+                    s.frame_id = std::move(odom.frame_id);
+                    s.child_frame_id = std::move(odom.child_frame_id);
+                    s.position = odom.position;
+                    s.quat_xyzw = odom.quat_xyzw;
+                    s.linear_vel = odom.linear_vel;
+                    s.angular_vel = odom.angular_vel;
+                    vi->odometry.push_back(std::move(s));
+                }
+            } else if (layout.floorplan_pose_id && cid == *layout.floorplan_pose_id &&
+                       !vi->floorplan_init_pose.has_value()) {
+                ViPoseStamped pose;
+                if (decode_foxglove_pose_in_frame_proto(data, log_ns, pose))
+                    vi->floorplan_init_pose = pose;
+            } else {
+                for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+                    if (layout.calib_ids[lens] && cid == *layout.calib_ids[lens] &&
+                        !vi->cameras[lens].has_intrinsics) {
+                        const auto enc = layout.calib_encodings[lens];
+                        if (enc == CalibEncoding::FoxgloveProto) {
+                            decode_foxglove_camera_calibration_proto(data, vi->cameras[lens], allow_pinhole_calib);
+                        } else {
+                            io::RosCameraInfo info;
+                            const bool ok = enc == CalibEncoding::Ros1
+                                                ? io::decodeRos1CameraInfo(data, log_ns, info)
+                                                : io::decodeRos2CameraInfoCdr(data, log_ns, info);
+                            if (ok) {
+                                populate_camera_calibration(vi->cameras[lens], int(info.width), int(info.height),
+                                                            info.distortion_model, info.frame_id, info.D, info.K,
+                                                            allow_pinhole_calib);
+                            }
                         }
                     }
-                } else if (layout.floorplan_pose_id && msg.channel_id == *layout.floorplan_pose_id &&
-                           !vi->floorplan_init_pose.has_value()) {
-                    ViPoseStamped pose;
-                    if (decode_foxglove_pose_in_frame_proto(msg.data, msg.log_time_ns, pose))
-                        vi->floorplan_init_pose = pose;
                 }
-                return true;
-            },
-            stop);
+                if (const auto tf_it = tf_channel_map.find(cid); tf_it != tf_channel_map.end()) {
+                    if (tf_it->second == TfEncoding::FoxgloveProto) {
+                        DecodedFrameTransform tf;
+                        if (decode_foxglove_frame_transform_proto(data, tf))
+                            insert_tf(tf.parent_frame, tf.child_frame, tf.translation, tf.quat_xyzw);
+                    } else {
+                        std::vector<io::RosTransformStamped> tfs;
+                        const bool ok = tf_it->second == TfEncoding::Ros1
+                                            ? io::decodeRos1TfMessage(data, log_ns, tfs)
+                                            : io::decodeRos2TfMessageCdr(data, log_ns, tfs);
+                        if (ok) {
+                            for (const auto& tf : tfs)
+                                insert_tf(tf.parent_frame, tf.child_frame, tf.translation, tf.quat_xyzw);
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+
+        if (vi->isRosbag()) {
+            std::vector<uint32_t> wanted;
+            for (size_t l = 0; l < vi->camera_count; ++l)
+                wanted.push_back(layout.cam_ids[l]);
+            if (layout.imu_id)
+                wanted.push_back(*layout.imu_id);
+            if (layout.odom_id)
+                wanted.push_back(*layout.odom_id);
+            for (size_t l = 0; l < vi->camera_count; ++l) {
+                if (layout.calib_ids[l])
+                    wanted.push_back(*layout.calib_ids[l]);
+            }
+            for (const auto& [cid, _] : layout.tf_channels)
+                wanted.push_back(cid);
+            if (!wanted.empty()) {
+                io::streamRosbagMessages(
+                    path, vi->rosbag_summary, wanted,
+                    [&](const io::RosbagMessageView& msg) {
+                        return handle_aux_message(msg.conn_id, msg.log_time_ns, msg.data);
+                    },
+                    stop);
+            }
+        } else {
+            std::vector<uint16_t> wanted;
+            for (size_t l = 0; l < vi->camera_count; ++l)
+                wanted.push_back(uint16_t(layout.cam_ids[l]));
+            if (layout.imu_id) {
+                wanted.push_back(uint16_t(*layout.imu_id));
+                vi->imu.reserve(size_t(vi->summary.channelMessageCount(uint16_t(*layout.imu_id))) + 16);
+            }
+            if (layout.odom_id)
+                wanted.push_back(uint16_t(*layout.odom_id));
+            for (size_t l = 0; l < vi->camera_count; ++l) {
+                if (layout.calib_ids[l])
+                    wanted.push_back(uint16_t(*layout.calib_ids[l]));
+            }
+            for (const auto& [cid, _] : layout.tf_channels)
+                wanted.push_back(uint16_t(cid));
+            if (layout.floorplan_pose_id)
+                wanted.push_back(uint16_t(*layout.floorplan_pose_id));
+            if (!wanted.empty()) {
+                io::streamMcapMessages(
+                    path, vi->summary, wanted,
+                    [&](const io::McapMessageView& msg) {
+                        return handle_aux_message(msg.channel_id, msg.log_time_ns, msg.data);
+                    },
+                    stop);
+            }
+        }
+
+        // Associate resolved header-vs-log timestamps with each index entry by exact log_time_ns
+        // key (never by position alone) and persist them on ViMcapMetadata so pairing, indexing,
+        // seeking, decoding, and native frame extraction all share one consistent clock.
+        for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+            auto& resolved_vec = vi->cam_resolved_timestamps_ns[lens];
+            resolved_vec.clear();
+            resolved_vec.reserve(cam_timestamps[lens].size());
+            auto& by_log = streamed_ts_by_log[lens];
+            for (const uint64_t log_ts : cam_timestamps[lens]) {
+                uint64_t resolved = log_ts;
+                if (const auto it = by_log.find(log_ts); it != by_log.end() && !it->second.empty()) {
+                    resolved = it->second.front();
+                    it->second.pop_front();
+                }
+                resolved_vec.push_back(resolved);
+            }
+            cam_timestamps[lens] = resolved_vec;
+        }
 
         if (stop.stop_requested())
-            throw std::runtime_error("Visual-inertial MCAP inspection cancelled");
+            throw std::runtime_error("Visual-inertial container inspection cancelled");
 
-        // Resolve camera<-IMU extrinsics via shortest-path BFS across the /tf graph so multi-hop
-        // transform chains and alternate frame names (e.g. cam0_optical, imu_link) compose cleanly.
+        // Resolve camera<-IMU extrinsics via shortest-path BFS across the /tf graph.
         if (!tf_graph.empty()) {
-            auto to_lower = [](std::string s) {
-                std::transform(s.begin(), s.end(), s.begin(),
-                               [](unsigned char ch) { return char(std::tolower(ch)); });
-                return s;
-            };
             auto find_frame = [&](const std::string& exact, const std::vector<std::string>& prefixes) -> std::string {
                 if (!exact.empty() && tf_nodes.contains(exact))
                     return exact;
-                const std::string exact_l = to_lower(exact);
+                const std::string exact_l = to_lower_ascii(exact);
                 if (!exact_l.empty()) {
                     for (const auto& n : tf_nodes) {
-                        if (to_lower(n) == exact_l)
+                        if (to_lower_ascii(n) == exact_l)
                             return n;
                     }
                 }
@@ -682,7 +1412,7 @@ namespace lfs::slam {
                 }
                 for (const auto& pref : prefixes) {
                     for (const auto& n : tf_nodes) {
-                        const std::string nl = to_lower(n);
+                        const std::string nl = to_lower_ascii(n);
                         if (nl == pref || nl.starts_with(pref + "_") || nl.starts_with(pref + "/") ||
                             nl.ends_with("/" + pref))
                             return n;
@@ -690,23 +1420,21 @@ namespace lfs::slam {
                 }
                 for (const auto& pref : prefixes) {
                     for (const auto& n : tf_nodes) {
-                        if (to_lower(n).find(pref) != std::string::npos)
+                        if (to_lower_ascii(n).find(pref) != std::string::npos)
                             return n;
                     }
                 }
                 return {};
             };
             std::array<std::string, 2> cam_nodes;
-            for (size_t lens = 0; lens < 2; ++lens) {
+            for (size_t lens = 0; lens < vi->camera_count; ++lens) {
                 const std::vector<std::string> prefixes =
-                    lens == 0 ? std::vector<std::string>{"cam0", "camera0", "cam_0"}
+                    lens == 0 ? std::vector<std::string>{"cam0", "camera0", "cam_0", "camera", "cam"}
                               : std::vector<std::string>{"cam1", "camera1", "cam_1"};
                 cam_nodes[lens] = find_frame(vi->cameras[lens].frame_id, prefixes);
             }
             std::string imu_node = find_frame(imu_frame_id, {"imu", "imu_link", "imu0"});
-            if (imu_node.empty() && !cam_nodes[0].empty() && !cam_nodes[1].empty()) {
-                // Fall back to the cameras' lowest common parent in the /tf tree when the IMU
-                // stream carries no frame_id and the body frame is not named "imu*".
+            if (imu_node.empty() && vi->camera_count == 2 && !cam_nodes[0].empty() && !cam_nodes[1].empty()) {
                 std::unordered_set<std::string> ancestors0;
                 std::string cur = cam_nodes[0];
                 for (size_t depth = 0; depth < tf_nodes.size(); ++depth) {
@@ -728,7 +1456,6 @@ namespace lfs::slam {
                     cur = it->second;
                 }
                 if (imu_node.empty()) {
-                    // Fallback to direct common neighbor in undirected graph if edges were inverted.
                     const auto it0 = tf_graph.find(cam_nodes[0]);
                     const auto it1 = tf_graph.find(cam_nodes[1]);
                     if (it0 != tf_graph.end() && it1 != tf_graph.end()) {
@@ -781,7 +1508,7 @@ namespace lfs::slam {
                 }
                 return false;
             };
-            for (size_t lens = 0; lens < 2; ++lens) {
+            for (size_t lens = 0; lens < vi->camera_count; ++lens) {
                 Eigen::Matrix3d R_cam_imu = Eigen::Matrix3d::Identity();
                 Eigen::Vector3d t_cam_imu = Eigen::Vector3d::Zero();
                 if (compose_tf(cam_nodes[lens], imu_node, R_cam_imu, t_cam_imu)) {
@@ -800,135 +1527,170 @@ namespace lfs::slam {
                                   }),
                       vi->imu.end());
 
-        // Pair cam0 and cam1 frames by nearest timestamp (<= 15 ms tolerance) and record all cam0 timestamps.
-        const auto& e0 = vi->cam_indices[0].entries;
-        const auto& e1 = vi->cam_indices[1].entries;
-        vi->all_cam0_timestamps_ns.reserve(e0.size());
-        for (const auto& entry : e0)
-            vi->all_cam0_timestamps_ns.push_back(entry.log_time_ns);
+        std::sort(vi->odometry.begin(), vi->odometry.end(),
+                  [](const ViOdometrySample& a, const ViOdometrySample& b) { return a.timestamp_ns < b.timestamp_ns; });
+        vi->odometry.erase(std::unique(vi->odometry.begin(), vi->odometry.end(),
+                                       [](const ViOdometrySample& a, const ViOdometrySample& b) {
+                                           return a.timestamp_ns == b.timestamp_ns;
+                                       }),
+                           vi->odometry.end());
 
-        // Strict monotonic one-to-one two-pointer pairing (<= 15 ms tolerance) so no frame can pair twice.
-        constexpr uint64_t kMaxPairSkewNs = 15'000'000ULL;
-        auto abs_diff = [](uint64_t a, uint64_t b) { return a >= b ? (a - b) : (b - a); };
-        vi->pairs.reserve(std::min(e0.size(), e1.size()));
-        size_t i = 0, j = 0;
-        while (i < e0.size() && j < e1.size()) {
-            const uint64_t t0 = e0[i].log_time_ns;
-            const uint64_t t1 = e1[j].log_time_ns;
-            const uint64_t d = abs_diff(t0, t1);
-            if (d <= kMaxPairSkewNs) {
-                // If the next frame on either stream is a strictly tighter match for the current partner,
-                // advance the leading stream first to preserve globally optimal 1-to-1 alignment.
-                if (j + 1 < e1.size() && abs_diff(t0, e1[j + 1].log_time_ns) < d) {
-                    ++j;
-                    continue;
-                }
-                if (i + 1 < e0.size() && abs_diff(e0[i + 1].log_time_ns, t1) < d) {
-                    ++i;
-                    continue;
-                }
-                ViMcapFramePair pair;
-                pair.pair_index = vi->pairs.size();
-                pair.cam0_ts_ns = t0;
-                pair.cam1_ts_ns = t1;
-                pair.cam0_entry_idx = i;
-                pair.cam1_entry_idx = j;
-                vi->pairs.push_back(pair);
-                ++i;
-                ++j;
-            } else if (t0 < t1) {
-                ++i;
-            } else {
-                ++j;
+        // Sort each camera stream by resolved timestamp (with stable log-time tie-breaking)
+        // BEFORE stereo pairing so out-of-order header timestamps never discard valid synchronized pairs.
+        struct IndexedCamFrame {
+            uint64_t resolved_ts_ns = 0;
+            uint64_t log_ts_ns = 0;
+            size_t entry_idx = 0;
+        };
+        std::array<std::vector<IndexedCamFrame>, 2> sorted_cams;
+        for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+            const size_t n = cam_timestamps[lens].size();
+            sorted_cams[lens].reserve(n);
+            for (size_t k = 0; k < n; ++k) {
+                const uint64_t raw_log = vi->isRosbag()
+                                             ? vi->rosbag_cam_indices[lens].entries[k].log_time_ns
+                                             : vi->cam_indices[lens].entries[k].log_time_ns;
+                sorted_cams[lens].push_back({cam_timestamps[lens][k], raw_log, k});
             }
+            std::stable_sort(sorted_cams[lens].begin(), sorted_cams[lens].end(),
+                             [](const IndexedCamFrame& a, const IndexedCamFrame& b) {
+                                 if (a.resolved_ts_ns != b.resolved_ts_ns)
+                                     return a.resolved_ts_ns < b.resolved_ts_ns;
+                                 return a.log_ts_ns < b.log_ts_ns;
+                             });
         }
-        if (vi->pairs.size() < 2)
-            throw std::runtime_error("Visual-inertial MCAP has fewer than 2 synchronized dual-camera pairs");
 
-        // Zero-origin log elapsed times for pacing/seek, and anchor start_time_ns at pair 0's resolved
-        // header timestamp (when in the same clock domain) so header-clock and log-clock timestamps share
-        // the exact same zero origin with no constant transport latency bias and no negative timestamps.
-        const uint64_t log_origin_ns = vi->pairs.front().cam0_ts_ns;
-        vi->start_time_ns = log_origin_ns;
-        for (auto& pair : vi->pairs)
-            pair.timestamp_s = pair.cam0_ts_ns >= log_origin_ns ? double(pair.cam0_ts_ns - log_origin_ns) * 1e-9 : 0.0;
+        const auto& sc0 = sorted_cams[0];
+        vi->all_cam0_timestamps_ns.clear();
+        vi->all_cam0_timestamps_ns.reserve(sc0.size());
+        for (const auto& f : sc0)
+            vi->all_cam0_timestamps_ns.push_back(f.resolved_ts_ns);
+
+        auto abs_diff = [](uint64_t a, uint64_t b) { return a >= b ? (a - b) : (b - a); };
+        if (vi->camera_count == 1) {
+            vi->pairs.reserve(sc0.size());
+            for (size_t i = 0; i < sc0.size(); ++i) {
+                ViMcapFramePair pair;
+                pair.pair_index = i;
+                pair.cam0_ts_ns = sc0[i].resolved_ts_ns;
+                pair.cam1_ts_ns = sc0[i].resolved_ts_ns;
+                pair.cam0_entry_idx = sc0[i].entry_idx;
+                pair.cam1_entry_idx = 0;
+                vi->pairs.push_back(pair);
+            }
+        } else {
+            const auto& sc1 = sorted_cams[1];
+            constexpr uint64_t kMaxPairSkewNs = 15'000'000ULL;
+            vi->pairs.reserve(std::min(sc0.size(), sc1.size()));
+            size_t i = 0, j = 0;
+            while (i < sc0.size() && j < sc1.size()) {
+                const uint64_t t0 = sc0[i].resolved_ts_ns;
+                const uint64_t t1 = sc1[j].resolved_ts_ns;
+                const uint64_t d = abs_diff(t0, t1);
+                if (d <= kMaxPairSkewNs) {
+                    if (j + 1 < sc1.size() && abs_diff(t0, sc1[j + 1].resolved_ts_ns) < d) {
+                        ++j;
+                        continue;
+                    }
+                    if (i + 1 < sc0.size() && abs_diff(sc0[i + 1].resolved_ts_ns, t1) < d) {
+                        ++i;
+                        continue;
+                    }
+                    ViMcapFramePair pair;
+                    pair.pair_index = vi->pairs.size();
+                    pair.cam0_ts_ns = t0;
+                    pair.cam1_ts_ns = t1;
+                    pair.cam0_entry_idx = sc0[i].entry_idx;
+                    pair.cam1_entry_idx = sc1[j].entry_idx;
+                    vi->pairs.push_back(pair);
+                    ++i;
+                    ++j;
+                } else if (t0 < t1) {
+                    ++i;
+                } else {
+                    ++j;
+                }
+            }
+            if (vi->pairs.size() < 2)
+                throw std::runtime_error("Visual-inertial container has fewer than 2 synchronized dual-camera pairs");
+        }
+
+        // Sort pairs by resolved cam0 timestamp so seek() binary search and sequential playback agree.
+        std::stable_sort(vi->pairs.begin(), vi->pairs.end(),
+                         [](const ViMcapFramePair& a, const ViMcapFramePair& b) {
+                             return a.cam0_ts_ns < b.cam0_ts_ns;
+                         });
+        vi->start_time_ns = vi->pairs.front().cam0_ts_ns;
+        for (size_t idx = 0; idx < vi->pairs.size(); ++idx) {
+            vi->pairs[idx].pair_index = idx;
+            vi->pairs[idx].timestamp_s =
+                std::max(0.0, safe_signed_diff_seconds(vi->pairs[idx].cam0_ts_ns, vi->start_time_ns));
+        }
 
         {
-            io::McapRandomReader probe_reader(path, vi->summary);
-            const auto& first_cam0_loc = vi->cam_indices[0].entries[vi->pairs.front().cam0_entry_idx];
+            UnifiedFrameReader probe_reader(*vi);
             std::vector<uint8_t> payload;
-            if (probe_reader.readMessagePayload(first_cam0_loc, payload)) {
-                uint64_t hdr_ts = 0;
-                std::span<const uint8_t> jpeg;
-                const bool ok = vi->cam_is_foxglove[0]
-                                    ? decode_foxglove_compressed_image_proto(payload, first_cam0_loc.log_time_ns, hdr_ts, jpeg)
-                                    : decode_ros2_compressed_image_cdr(payload, first_cam0_loc.log_time_ns, hdr_ts, jpeg);
-                if (ok && hdr_ts > 0 && abs_diff(hdr_ts, first_cam0_loc.log_time_ns) <= 5'000'000'000ULL)
-                    vi->start_time_ns = hdr_ts;
-            }
-            // Probe first frame dimensions if camera calibration messages were absent.
-            if (!vi->cameras[0].has_intrinsics || !vi->cameras[1].has_intrinsics) {
-                for (size_t lens = 0; lens < 2; ++lens) {
-                    if (vi->cameras[lens].width > 0 && vi->cameras[lens].height > 0)
-                        continue;
-                    payload.clear();
-                    if (probe_reader.readMessagePayload(vi->cam_indices[lens].entries.front(), payload)) {
-                        uint64_t ts = 0;
-                        std::span<const uint8_t> jpeg;
-                        const bool ok = vi->cam_is_foxglove[lens]
-                                            ? decode_foxglove_compressed_image_proto(payload, 0, ts, jpeg)
-                                            : decode_ros2_compressed_image_cdr(payload, 0, ts, jpeg);
-                        if (ok) {
-                            try {
-                                auto [px, w, h, ch] = core::load_image_from_memory(jpeg.data(), jpeg.size());
-                                if (px) {
-                                    if (w > 0 && h > 0) {
-                                        vi->cameras[lens].width = w;
-                                        vi->cameras[lens].height = h;
-                                    }
-                                    core::free_image(px);
-                                }
-                            } catch (const std::exception& e) {
-                                LOG_WARN("Failed to probe VI-MCAP cam{} frame dimensions: {}", lens, e.what());
-                            }
-                        }
+            for (size_t lens = 0; lens < vi->camera_count; ++lens) {
+                if (vi->cameras[lens].width > 0 && vi->cameras[lens].height > 0)
+                    continue;
+                payload.clear();
+                uint64_t log_ts = 0;
+                if (probe_reader.readPayload(*vi, lens, 0, payload, log_ts)) {
+                    uint64_t ts = 0;
+                    core::Tensor rgb;
+                    int w = 0, h = 0;
+                    if (decode_vi_image_to_rgb(payload, vi->cam_encodings[lens], log_ts, ts, rgb, w, h)) {
+                        vi->cameras[lens].width = w;
+                        vi->cameras[lens].height = h;
                     }
                 }
             }
+        }
+
+        for (auto& o : vi->odometry) {
+            o.timestamp_s = safe_signed_diff_seconds(o.timestamp_ns, vi->start_time_ns);
         }
 
         vi->duration_seconds = vi->pairs.back().timestamp_s;
         if (vi->duration_seconds > 1e-3)
             vi->native_fps = std::clamp(double(vi->pairs.size() - 1) / vi->duration_seconds, 1.0, 120.0);
 
-        LOG_INFO("VI-MCAP metadata: {} pairs ({:.2f}s @ {:.2f} fps), {} IMU samples, calib=[{},{}], tf=[{},{}], fp_init={}",
-                 vi->pairs.size(), vi->duration_seconds, vi->native_fps, vi->imu.size(),
-                 vi->cameras[0].has_intrinsics, vi->cameras[1].has_intrinsics,
-                 vi->cameras[0].has_extrinsics, vi->cameras[1].has_extrinsics,
-                 vi->floorplan_init_pose.has_value());
+        LOG_INFO("VI {} metadata: {} cams, {} frames ({:.2f}s @ {:.2f} fps), {} IMU, {} odometry",
+                 vi->isRosbag() ? "ROSBAG" : "MCAP",
+                 vi->camera_count, vi->pairs.size(), vi->duration_seconds, vi->native_fps,
+                 vi->imu.size(), vi->odometry.size());
 
         RecordingMetadata result;
         result.source = path;
         result.detected_vendor = vendor;
         result.vi_mcap = vi;
         const int fps_num = std::max(1, int(std::llround(vi->native_fps * 1000.0)));
+        const bool dual = vi->isDualCamera();
+        const bool dual_calib_ready = dual && vi->cameras[0].has_intrinsics && vi->cameras[1].has_intrinsics;
+        const bool dual_tf_ready = dual && vi->cameras[0].has_extrinsics && vi->cameras[1].has_extrinsics;
         result.report = {
             {"requested_vendor", cameraVendorName(vendor)},
-            {"vendor", "vi_mcap"},
-            {"product", "Dual-Fisheye Visual-Inertial MCAP"},
-            {"input_kind", "vi_rig_mcap"},
+            {"vendor", vi->isRosbag() ? "vi_rosbag" : "vi_mcap"},
+            {"product", dual ? (vi->isRosbag() ? "Dual-Camera Visual-Inertial ROS1 Bag"
+                                               : "Dual-Fisheye Visual-Inertial MCAP")
+                             : (vi->isRosbag() ? "Monocular Visual-Inertial ROS1 Bag"
+                                               : "Monocular Visual-Inertial MCAP")},
+            {"input_kind", dual ? (vi->isRosbag() ? "vi_rig_rosbag" : "vi_rig_mcap")
+                                : (vi->isRosbag() ? "vi_mono_rosbag" : "vi_mono_mcap")},
             {"frame_count", vi->pairs.size()},
             {"imu_samples", vi->imu.size()},
+            {"has_odometry", !vi->odometry.empty()},
+            {"odometry_samples", vi->odometry.size()},
             {"video_tracks", nlohmann::json::array()},
             {"auxiliary_video_tracks", nlohmann::json::array()},
-            {"calibration_profiles", (vi->cameras[0].has_intrinsics && vi->cameras[1].has_intrinsics) ? 2 : 0},
-            {"tracking_calibration_ready", vi->cameras[0].has_intrinsics && vi->cameras[1].has_intrinsics},
-            {"self_calibration_supported", !(vi->cameras[0].has_intrinsics && vi->cameras[1].has_intrinsics &&
-                                             vi->cameras[0].has_extrinsics && vi->cameras[1].has_extrinsics)},
-            {"rig_extrinsics_validated", vi->cameras[0].has_extrinsics && vi->cameras[1].has_extrinsics},
-            {"status", "Synchronized dual-fisheye visual-inertial MCAP ready."},
+            {"calibration_profiles", dual ? (dual_calib_ready ? 2 : 0) : (vi->cameras[0].has_intrinsics ? 1 : 0)},
+            {"tracking_calibration_ready", dual ? dual_calib_ready : (vi->cameras[0].width > 0 && vi->cameras[0].height > 0)},
+            {"self_calibration_supported", dual ? !(dual_calib_ready && dual_tf_ready) : false},
+            {"rig_extrinsics_validated", dual ? dual_tf_ready : vi->cameras[0].has_extrinsics},
+            {"status", dual ? "Synchronized dual-camera visual-inertial container ready."
+                            : "Monocular visual-inertial container ready."},
         };
-        for (size_t lens = 0; lens < 2; ++lens) {
+        for (size_t lens = 0; lens < vi->camera_count; ++lens) {
             result.report["video_tracks"].push_back({
                 {"stream_index", int(lens)},
                 {"name", lens == 0 ? "cam0" : "cam1"},
@@ -940,7 +1702,74 @@ namespace lfs::slam {
                 {"duration_seconds", vi->duration_seconds},
             });
         }
+        if (!dual && vi->cameras[0].width > 0 && vi->cameras[0].height > 0) {
+            const auto& c0 = vi->cameras[0];
+            Calibration cal;
+            cal.width = c0.width;
+            cal.height = c0.height;
+            if (c0.has_intrinsics) {
+                const bool has_radial = (std::abs(c0.k[0]) > 1e-12 || std::abs(c0.k[1]) > 1e-12 ||
+                                         std::abs(c0.k[2]) > 1e-12 || std::abs(c0.k[3]) > 1e-12);
+                cal.model = c0.is_fisheye ? Calibration::Model::Fisheye
+                                          : (has_radial ? Calibration::Model::RadialTangential
+                                                        : Calibration::Model::Pinhole);
+                cal.fx = c0.fx;
+                cal.fy = c0.fy;
+                cal.cx = c0.cx;
+                cal.cy = c0.cy;
+                if (c0.is_fisheye) {
+                    cal.k = c0.k;
+                } else {
+                    cal.k = {c0.k[0], c0.k[1], 0.0, 0.0};
+                    cal.p1 = c0.k[2];
+                    cal.p2 = c0.k[3];
+                }
+                cal.source = "Embedded CameraInfo calibration";
+            } else {
+                cal.model = Calibration::Model::Pinhole;
+                const double focal = 0.60 * std::hypot(double(c0.width), double(c0.height));
+                cal.fx = focal;
+                cal.fy = focal;
+                cal.cx = 0.5 * double(c0.width);
+                cal.cy = 0.5 * double(c0.height);
+                cal.centered_principal_point = true;
+                cal.source = "Automatic pinhole estimate";
+            }
+            result.tracking_calibration = cal;
+        }
         return result;
+    }
+
+    core::Tensor decodeViMcapPreviewFrame(const ViMcapMetadata& metadata,
+                                          const size_t lens,
+                                          const size_t frame_index,
+                                          const int max_dim) {
+        if (lens >= metadata.camera_count || frame_index >= metadata.pairs.size())
+            return {};
+        UnifiedFrameReader reader(metadata);
+        const size_t entry_idx = lens == 0 ? metadata.pairs[frame_index].cam0_entry_idx
+                                           : metadata.pairs[frame_index].cam1_entry_idx;
+        std::vector<uint8_t> payload;
+        uint64_t log_ts = 0;
+        if (!reader.readPayload(metadata, lens, entry_idx, payload, log_ts))
+            return {};
+        uint64_t hdr_ts = 0;
+        core::Tensor rgb;
+        int w = 0, h = 0;
+        if (!decode_vi_image_to_rgb(payload, metadata.cam_encodings[lens], log_ts, hdr_ts, rgb, w, h))
+            return {};
+        const int dim = std::max(32, max_dim);
+        if (std::max(w, h) <= dim)
+            return rgb;
+        int dw = w, dh = h;
+        if (w >= h) {
+            dw = dim;
+            dh = std::max(2, int(std::lround(double(h) * double(dim) / double(w))));
+        } else {
+            dh = dim;
+            dw = std::max(2, int(std::lround(double(w) * double(dim) / double(h))));
+        }
+        return resize_rgb_bilinear(rgb.ptr<uint8_t>(), w, h, dw, dh);
     }
 
     void extractNativeViMcapFrames(
@@ -951,23 +1780,34 @@ namespace lfs::slam {
         const std::stop_token stop) {
         if (requests.empty())
             return;
-        const auto summary = io::readMcapSummary(source);
-        const auto layout = detect_vi_channels(summary);
-        if (!layout.valid)
-            throw std::runtime_error("Cannot extract native frames from non-VI MCAP file");
-        const size_t lens = (video_stream_index && *video_stream_index == 1) ? 1 : 0;
-        const auto index = io::buildMcapChannelIndex(source, summary, layout.cam_ids[lens]);
-        if (index.entries.empty())
-            return;
-        uint64_t start_ns = index.entries.front().log_time_ns;
-        if (lens != 0) {
-            const auto cam0_index = io::buildMcapChannelIndex(source, summary, layout.cam_ids[0]);
-            if (!cam0_index.entries.empty())
-                start_ns = cam0_index.entries.front().log_time_ns;
-        }
-        io::McapRandomReader reader(source, summary);
+        const auto meta_rec = readViMcapMetadata(source, CameraVendor::Auto, stop);
+        if (!meta_rec.vi_mcap)
+            throw std::runtime_error("Cannot extract native frames from non-VI container");
+        const auto& vi = *meta_rec.vi_mcap;
+        const size_t lens = (video_stream_index && *video_stream_index == 1 && vi.camera_count == 2) ? 1 : 0;
 
-        // Sort requests by target timestamp so chunk LRU stays hot.
+        std::vector<uint64_t> entry_ts;
+        const size_t index_count = vi.isRosbag() ? vi.rosbag_cam_indices[lens].entries.size()
+                                                 : vi.cam_indices[lens].entries.size();
+        if (vi.cam_resolved_timestamps_ns[lens].size() == index_count) {
+            entry_ts = vi.cam_resolved_timestamps_ns[lens];
+        } else if (vi.isRosbag()) {
+            entry_ts.reserve(index_count);
+            for (const auto& e : vi.rosbag_cam_indices[lens].entries)
+                entry_ts.push_back(e.log_time_ns);
+        } else {
+            entry_ts.reserve(index_count);
+            for (const auto& e : vi.cam_indices[lens].entries)
+                entry_ts.push_back(e.log_time_ns);
+        }
+        if (entry_ts.empty())
+            return;
+        const bool entry_ts_sorted = std::is_sorted(entry_ts.begin(), entry_ts.end());
+        const uint64_t start_ns = vi.start_time_ns > 0
+                                      ? vi.start_time_ns
+                                      : (vi.pairs.empty() ? entry_ts.front() : vi.pairs.front().cam0_ts_ns);
+        UnifiedFrameReader reader(vi);
+
         std::sort(requests.begin(), requests.end(),
                   [](const NativeFrameRequest& a, const NativeFrameRequest& b) {
                       return a.timestamp < b.timestamp;
@@ -979,52 +1819,38 @@ namespace lfs::slam {
             uint64_t target_ns = start_ns + uint64_t(std::max(0.0, req.timestamp) * 1e9);
             if (req.source_pts != std::numeric_limits<int64_t>::min() && req.source_pts > 0)
                 target_ns = uint64_t(req.source_pts);
-            auto it = std::lower_bound(index.entries.begin(), index.entries.end(), target_ns,
-                                       [](const io::McapMessageLocation& loc, uint64_t t) {
-                                           return loc.log_time_ns < t;
-                                       });
-            size_t idx = (it == index.entries.end()) ? (index.entries.size() - 1)
-                                                     : size_t(it - index.entries.begin());
-            if (idx > 0 && it != index.entries.end()) {
-                const uint64_t d_hi = index.entries[idx].log_time_ns - target_ns;
-                const uint64_t d_lo = target_ns - index.entries[idx - 1].log_time_ns;
-                if (d_lo < d_hi)
-                    --idx;
-            }
-            if (!reader.readMessagePayload(index.entries[idx], payload))
-                continue;
-            uint64_t ts = 0;
-            std::span<const uint8_t> jpeg;
-            const bool ok = layout.cam_foxglove[lens]
-                                ? decode_foxglove_compressed_image_proto(payload, index.entries[idx].log_time_ns, ts, jpeg)
-                                : decode_ros2_compressed_image_cdr(payload, index.entries[idx].log_time_ns, ts, jpeg);
-            if (!ok)
-                continue;
-            unsigned char* px = nullptr;
-            int w = 0, h = 0, ch = 0;
-            try {
-                std::tie(px, w, h, ch) = core::load_image_from_memory(jpeg.data(), jpeg.size());
-            } catch (const std::exception& e) {
-                LOG_WARN("Skipping corrupt native VI-MCAP frame for request {}: {}", req.user_id, e.what());
-                continue;
-            }
-            if (!px || w <= 0 || h <= 0) {
-                if (px)
-                    core::free_image(px);
-                continue;
-            }
-            auto rgb = core::Tensor::empty({size_t(h), size_t(w), 3}, core::Device::CPU, core::DataType::UInt8);
-            if (ch == 3) {
-                std::memcpy(rgb.ptr<uint8_t>(), px, size_t(w) * size_t(h) * 3);
+            size_t idx = 0;
+            if (entry_ts_sorted) {
+                auto it = std::lower_bound(entry_ts.begin(), entry_ts.end(), target_ns);
+                idx = (it == entry_ts.end()) ? (entry_ts.size() - 1) : size_t(it - entry_ts.begin());
+                if (idx > 0 && it != entry_ts.end()) {
+                    const uint64_t d_hi = entry_ts[idx] - target_ns;
+                    const uint64_t d_lo = target_ns - entry_ts[idx - 1];
+                    if (d_lo < d_hi)
+                        --idx;
+                }
             } else {
-                uint8_t* dst = rgb.ptr<uint8_t>();
-                for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-                    dst[3 * i + 0] = px[i * size_t(ch) + 0];
-                    dst[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
-                    dst[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
+                uint64_t best_diff = std::numeric_limits<uint64_t>::max();
+                for (size_t i = 0; i < entry_ts.size(); ++i) {
+                    const uint64_t diff = entry_ts[i] >= target_ns
+                                              ? (entry_ts[i] - target_ns)
+                                              : (target_ns - entry_ts[i]);
+                    if (diff < best_diff) {
+                        best_diff = diff;
+                        idx = i;
+                        if (diff == 0)
+                            break;
+                    }
                 }
             }
-            core::free_image(px);
+            uint64_t log_ts = 0;
+            if (!reader.readPayload(vi, lens, idx, payload, log_ts))
+                continue;
+            uint64_t ts = 0;
+            core::Tensor rgb;
+            int w = 0, h = 0;
+            if (!decode_vi_image_to_rgb(payload, vi.cam_encodings[lens], log_ts, ts, rgb, w, h))
+                continue;
             on_frame(req.user_id, rgb);
         }
     }
@@ -1039,7 +1865,7 @@ namespace lfs::slam {
         };
 
         std::shared_ptr<const ViMcapMetadata> meta;
-        io::McapRandomReader reader;
+        UnifiedFrameReader reader;
         int processing_width = 1920;
         std::stop_token stop;
         tbb::task_arena pair_arena{2};
@@ -1058,7 +1884,7 @@ namespace lfs::slam {
 
         Impl(std::shared_ptr<const ViMcapMetadata> m, int proc_w, std::stop_token st)
             : meta(std::move(m)),
-              reader(meta->path, meta->summary),
+              reader(*meta),
               processing_width(proc_w),
               stop(std::move(st)) {}
 
@@ -1089,60 +1915,32 @@ namespace lfs::slam {
                 try {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::vector<uint8_t> payload;
-                    const auto& loc = meta->cam_indices[lens].entries[entry_indices[lens]];
-                    if (!reader.readMessagePayload(loc, payload))
+                    uint64_t log_ts_actual = 0;
+                    if (!reader.readPayload(*meta, lens, entry_indices[lens], payload, log_ts_actual))
                         return;
                     uint64_t header_ts = 0;
-                    std::span<const uint8_t> jpeg;
-                    const bool parsed = meta->cam_is_foxglove[lens]
-                                            ? decode_foxglove_compressed_image_proto(payload, loc.log_time_ns, header_ts, jpeg)
-                                            : decode_ros2_compressed_image_cdr(payload, loc.log_time_ns, header_ts, jpeg);
-                    if (!parsed)
+                    core::Tensor full_rgb;
+                    int w = 0, h = 0;
+                    if (!decode_vi_image_to_rgb(payload, meta->cam_encodings[lens], log_ts_actual,
+                                                header_ts, full_rgb, w, h)) {
                         return;
-                    // Use sensor header timestamp when present and in the same clock domain as log_time_ns.
-                    const uint64_t log_ts = pair_ts[lens];
-                    const uint64_t ts_diff = header_ts >= log_ts ? (header_ts - log_ts) : (log_ts - header_ts);
-                    resolved_ts[lens] = (header_ts > 0 && ts_diff <= 5'000'000'000ULL) ? header_ts : log_ts;
+                    }
+                    resolved_ts[lens] = resolve_frame_timestamp_ns(header_ts, log_ts_actual);
 
-                    unsigned char* px = nullptr;
-                    int w = 0, h = 0, ch = 0;
-                    try {
-                        std::tie(px, w, h, ch) = core::load_image_from_memory(jpeg.data(), jpeg.size());
-                    } catch (const std::exception& e) {
-                        LOG_WARN("VI-MCAP cam{} image decode failed on pair {}: {}", lens, pair.pair_index, e.what());
-                        return;
-                    }
-                    if (!px || w <= 0 || h <= 0) {
-                        if (px)
-                            core::free_image(px);
-                        return;
-                    }
                     const int out_w = (processing_width > 0 && processing_width < w) ? processing_width : w;
                     const int out_h = (out_w == w) ? h : std::max(2, (h * out_w) / w);
-                    std::vector<uint8_t> rgb_tmp;
-                    const uint8_t* rgb_src = px;
-                    if (ch != 3) {
-                        rgb_tmp.resize(size_t(w) * size_t(h) * 3);
-                        for (size_t i = 0; i < size_t(w) * size_t(h); ++i) {
-                            rgb_tmp[3 * i + 0] = px[i * size_t(ch) + 0];
-                            rgb_tmp[3 * i + 1] = px[i * size_t(ch) + (ch >= 3 ? 1 : 0)];
-                            rgb_tmp[3 * i + 2] = px[i * size_t(ch) + (ch >= 3 ? 2 : 0)];
-                        }
-                        rgb_src = rgb_tmp.data();
-                    }
                     auto& vf = output.cameras[lens];
-                    vf.rgb = resize_rgb_bilinear(rgb_src, w, h, out_w, out_h);
-                    core::free_image(px);
+                    vf.rgb = (out_w == w && out_h == h)
+                                 ? std::move(full_rgb)
+                                 : resize_rgb_bilinear(full_rgb.ptr<uint8_t>(), w, h, out_w, out_h);
                     const int pw = std::min(640, out_w);
                     const int ph = std::max(2, (out_h * pw) / out_w);
-                    if (pw == out_w && ph == out_h) {
-                        vf.preview_rgb = vf.rgb;
-                    } else {
-                        vf.preview_rgb = resize_rgb_bilinear(vf.rgb.ptr<uint8_t>(), out_w, out_h, pw, ph);
-                    }
+                    vf.preview_rgb = (pw == out_w && ph == out_h)
+                                         ? vf.rgb
+                                         : resize_rgb_bilinear(vf.rgb.ptr<uint8_t>(), out_w, out_h, pw, ph);
                     const uint64_t ts_use = resolved_ts[lens];
-                    vf.timestamp = std::max(0.0, double(int64_t(ts_use) - int64_t(meta->start_time_ns)) * 1e-9);
-                    vf.source_pts = int64_t(pair_ts[lens]);
+                    vf.timestamp = std::max(0.0, safe_signed_diff_seconds(ts_use, meta->start_time_ns));
+                    vf.source_pts = clamp_u64_to_i64(ts_use);
                     vf.source_time_base_num = 1;
                     vf.source_time_base_den = 1000000000;
                     vf.source_image_width = w;
@@ -1164,15 +1962,15 @@ namespace lfs::slam {
             if (errs[1])
                 std::rethrow_exception(errs[1]);
             if (!ok[0] || !ok[1]) {
-                LOG_WARN("Skipping corrupt/unreadable VI-MCAP frame pair {} at t={:.3f}s", pair.pair_index, pair.timestamp_s);
+                LOG_WARN("Skipping corrupt/unreadable VI frame pair {} at t={:.3f}s", pair.pair_index, pair.timestamp_s);
                 return false;
             }
 
             output.pair_index = pair.pair_index;
             output.reader_source_frame_index = pair.pair_index;
             output.timestamp = output.cameras[0].timestamp;
-            output.source_in_rig_clock_ns = {int64_t(resolved_ts[0]), int64_t(resolved_ts[1])};
-            output.pair_skew_ns = int64_t(resolved_ts[1]) - int64_t(resolved_ts[0]);
+            output.source_in_rig_clock_ns = {clamp_u64_to_i64(resolved_ts[0]), clamp_u64_to_i64(resolved_ts[1])};
+            output.pair_skew_ns = safe_signed_diff_ns(resolved_ts[1], resolved_ts[0]);
             return true;
         }
 
@@ -1310,8 +2108,6 @@ namespace lfs::slam {
 
             auto item = std::move(d.queue.front());
             d.queue.pop_front();
-            // If minimum_timestamp jumped past several queued/upcoming pairs, advance the producer cursor
-            // so skipped frames are never decoded needlessly.
             if (item.pair_timestamp_s < minimum_timestamp) {
                 while (!d.queue.empty() && d.queue.front().pair_timestamp_s < minimum_timestamp)
                     d.queue.pop_front();
@@ -1332,5 +2128,112 @@ namespace lfs::slam {
             return true;
         }
     }
+
+    struct ViMcapMonoReader::Impl {
+        std::shared_ptr<const ViMcapMetadata> meta;
+        UnifiedFrameReader reader;
+        size_t lens = 0;
+        int out_width = 0;
+        int out_height = 0;
+        int preview_max_width = 640;
+        bool retain_cpu_preview = true;
+        std::stop_token stop;
+        size_t cursor = 0;
+        uint64_t decoded_count = 0;
+
+        Impl(std::shared_ptr<const ViMcapMetadata> m, const size_t l, const int max_w,
+             const int preview_w, const bool retain_preview, std::stop_token st)
+            : meta(std::move(m)),
+              reader(*meta),
+              lens(l < meta->camera_count ? l : 0),
+              preview_max_width(std::max(32, preview_w)),
+              retain_cpu_preview(retain_preview),
+              stop(std::move(st)) {
+            const int src_w = meta->cameras[lens].width;
+            const int src_h = meta->cameras[lens].height;
+            out_width = (max_w > 0 && src_w > max_w) ? max_w : src_w;
+            out_height = (out_width == src_w || src_w <= 0)
+                             ? src_h
+                             : std::max(2, int(std::lround(double(src_h) * double(out_width) / double(src_w))));
+        }
+    };
+
+    ViMcapMonoReader::ViMcapMonoReader(std::shared_ptr<const ViMcapMetadata> metadata,
+                                       const size_t lens,
+                                       const int max_width,
+                                       const int preview_max_width,
+                                       const bool retain_cpu_preview,
+                                       std::stop_token stop)
+        : impl_(std::make_unique<Impl>(std::move(metadata), lens, max_width,
+                                       preview_max_width, retain_cpu_preview, std::move(stop))) {}
+
+    ViMcapMonoReader::~ViMcapMonoReader() = default;
+
+    void ViMcapMonoReader::seek(const double timestamp) {
+        auto& d = *impl_;
+        const auto it = std::lower_bound(d.meta->pairs.begin(), d.meta->pairs.end(), timestamp,
+                                         [](const ViMcapFramePair& p, double t) { return p.timestamp_s < t; });
+        d.cursor = size_t(it - d.meta->pairs.begin());
+    }
+
+    bool ViMcapMonoReader::next(VideoFrame& output, const double minimum_timestamp) {
+        auto& d = *impl_;
+        output = {};
+        std::vector<uint8_t> payload;
+        while (!d.stop.stop_requested() && d.cursor < d.meta->pairs.size()) {
+            const size_t idx = d.cursor++;
+            const auto& pair = d.meta->pairs[idx];
+            if (pair.timestamp_s + 1e-6 < minimum_timestamp)
+                continue;
+            const auto t0 = std::chrono::steady_clock::now();
+            const size_t entry_idx = d.lens == 0 ? pair.cam0_entry_idx : pair.cam1_entry_idx;
+            uint64_t log_ts = 0;
+            if (!d.reader.readPayload(*d.meta, d.lens, entry_idx, payload, log_ts))
+                continue;
+            uint64_t header_ts = 0;
+            core::Tensor full_rgb;
+            int w = 0, h = 0;
+            if (!decode_vi_image_to_rgb(payload, d.meta->cam_encodings[d.lens], log_ts,
+                                        header_ts, full_rgb, w, h)) {
+                continue;
+            }
+            const int target_w = d.out_width > 0 ? d.out_width : w;
+            const int target_h = d.out_height > 0 ? d.out_height : h;
+            output.rgb = (target_w == w && target_h == h)
+                             ? std::move(full_rgb)
+                             : resize_rgb_bilinear(full_rgb.ptr<uint8_t>(), w, h, target_w, target_h);
+            if (d.retain_cpu_preview) {
+                const int pw = std::min(d.preview_max_width, target_w);
+                const int ph = std::max(2, (target_h * pw) / std::max(1, target_w));
+                output.preview_rgb = (pw == target_w && ph == target_h)
+                                         ? output.rgb
+                                         : resize_rgb_bilinear(output.rgb.ptr<uint8_t>(), target_w, target_h, pw, ph);
+            }
+            const uint64_t resolved = resolve_frame_timestamp_ns(header_ts, log_ts);
+            output.timestamp = std::max(0.0, safe_signed_diff_seconds(resolved, d.meta->start_time_ns));
+            if (output.timestamp + 1e-6 < minimum_timestamp)
+                continue;
+            const int64_t pts_i64 = clamp_u64_to_i64(resolved);
+            output.source_pts = pts_i64;
+            output.source_best_effort_pts = pts_i64;
+            output.source_dts = pts_i64;
+            output.source_time_base_num = 1;
+            output.source_time_base_den = 1000000000;
+            output.source_stream_index = int(d.lens);
+            output.source_image_width = w;
+            output.source_image_height = h;
+            output.reader_source_frame_index = pair.pair_index;
+            output.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            output.counters.decoded_frames = ++d.decoded_count;
+            output.counters.cpu_frames = d.decoded_count;
+            return true;
+        }
+        return false;
+    }
+
+    int ViMcapMonoReader::width() const noexcept { return impl_->out_width; }
+    int ViMcapMonoReader::height() const noexcept { return impl_->out_height; }
+    double ViMcapMonoReader::fps() const noexcept { return impl_->meta->native_fps; }
+    double ViMcapMonoReader::duration() const noexcept { return impl_->meta->duration_seconds; }
 
 } // namespace lfs::slam

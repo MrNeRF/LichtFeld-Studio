@@ -12,6 +12,7 @@
 #include "rig_video.hpp"
 #include "slam/recording_playback.hpp"
 #include "tersus_mvp_s1.hpp"
+#include "vi_mcap.hpp"
 #include "video.hpp"
 #include <core/event_bridge/localization_manager.hpp>
 
@@ -192,6 +193,9 @@ namespace lfs::slam {
         std::unique_ptr<McapRandomReader> mcap_reader;
         std::vector<McapChannelIndex> mcap_channels;
 
+        // Visual-inertial MCAP / ROS1 bag backend
+        std::shared_ptr<const ViMcapMetadata> vi_mcap;
+
         // Image folder backend
         std::optional<ImageSequenceInfo> image_seq;
 
@@ -287,6 +291,7 @@ namespace lfs::slam {
                     clip.source = std::move(raw.source);
                     clip.detected_vendor = raw.detected_vendor;
                     clip.tracking_calibration = std::move(raw.tracking_calibration);
+                    clip.vi_mcap = std::move(raw.vi_mcap);
                     clip.split_insv_companion = std::move(raw.split_insv_companion);
                     clip.dji_identity = std::move(raw.dji_identity);
                     clip.clip_previews.push_back(recordingPreviewInfo(raw));
@@ -449,6 +454,64 @@ namespace lfs::slam {
 
             report["folder_bytes"] = total_bytes;
             duration_s = total_duration;
+            if (meta.vi_mcap) {
+                vi_mcap = meta.vi_mcap;
+                start_time_ns = meta.vi_mcap->start_time_ns;
+                if (meta.vi_mcap->odometry.size() >= 2) {
+                    CaptureOdometryData od;
+                    const auto& samples = meta.vi_mcap->odometry;
+                    od.times_s.reserve(samples.size());
+                    od.positions_world.reserve(samples.size());
+                    od.positions_dataset.reserve(samples.size());
+                    od.yaws_rad.reserve(samples.size());
+                    od.speeds_mps.reserve(samples.size());
+                    const auto& p0 = samples.front().position;
+                    bool in_rest = false;
+                    double rest_start = 0.0;
+                    for (size_t i = 0; i < samples.size(); ++i) {
+                        const auto& s = samples[i];
+                        const double t = s.timestamp_s;
+                        const std::array<double, 3> pw = s.position;
+                        const std::array<double, 3> pd = {pw[0] - p0[0], pw[1] - p0[1], pw[2] - p0[2]};
+                        const double qx = s.quat_xyzw[0], qy = s.quat_xyzw[1];
+                        const double qz = s.quat_xyzw[2], qw = s.quat_xyzw[3];
+                        const double yaw = std::atan2(2.0 * (qw * qz + qx * qy),
+                                                      1.0 - 2.0 * (qy * qy + qz * qz));
+                        double speed = std::hypot(s.linear_vel[0], s.linear_vel[1], s.linear_vel[2]);
+                        if (i > 0) {
+                            const double dx = pw[0] - samples[i - 1].position[0];
+                            const double dy = pw[1] - samples[i - 1].position[1];
+                            const double dz = pw[2] - samples[i - 1].position[2];
+                            const double step = std::hypot(dx, dy, dz);
+                            if (std::isfinite(step))
+                                od.path_length_m += step;
+                            const double dt = t - samples[i - 1].timestamp_s;
+                            if (!(speed > 0.0) && dt > 1e-6)
+                                speed = step / dt;
+                        }
+                        if (!std::isfinite(speed))
+                            speed = 0.0;
+                        if (speed < 0.05) {
+                            if (!in_rest) {
+                                in_rest = true;
+                                rest_start = t;
+                            }
+                        } else if (in_rest) {
+                            if (t - rest_start >= 0.5)
+                                od.at_rest_spans.emplace_back(rest_start, t);
+                            in_rest = false;
+                        }
+                        od.times_s.push_back(t);
+                        od.positions_world.push_back(pw);
+                        od.positions_dataset.push_back(pd);
+                        od.yaws_rad.push_back(std::isfinite(yaw) ? yaw : 0.0);
+                        od.speeds_mps.push_back(speed);
+                    }
+                    if (in_rest && !od.times_s.empty() && od.times_s.back() - rest_start >= 0.5)
+                        od.at_rest_spans.emplace_back(rest_start, od.times_s.back());
+                    odometry = std::move(od);
+                }
+            }
             metadata_json = report.dump();
         }
     };
@@ -846,6 +909,10 @@ namespace lfs::slam {
             std::memcpy(out.ptr<uint8_t>(), ptr, size_t(w) * size_t(h) * 3);
             core::free_image(ptr);
             return out;
+        }
+
+        if (impl_->vi_mcap && lens < impl_->vi_mcap->camera_count) {
+            return decodeViMcapPreviewFrame(*impl_->vi_mcap, lens, frame_index, dim);
         }
 
         // Video random seek via RecordingPlayback (reused lazily across scrubs, switching clip on demand).

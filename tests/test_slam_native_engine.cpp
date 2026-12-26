@@ -57,6 +57,12 @@
 #include <thread>
 #include <vector>
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+}
+
 namespace {
     using namespace lfs::slam;
     using namespace lfs::slam::engine;
@@ -13435,16 +13441,118 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     EXPECT_THROW(readInsvMetadata(truncated), std::runtime_error);
     EXPECT_THROW(readInsvMetadata(oversized), std::runtime_error);
 
-    const auto primary = dir / "VID_20200101_010101_00_001.insv";
-    const auto secondary = dir / "VID_20200101_010101_10_001.insv";
+    // Fail closed when container probes fail (unreadable non-container stubs are never rewritten/deduplicated).
+    const auto stub_primary = dir / "VID_20200101_010101_00_001.insv";
+    const auto stub_secondary = dir / "VID_20200101_010101_10_001.insv";
     {
-        std::ofstream file(lfs::core::native_fs::native_path(secondary), std::ios::binary);
+        std::ofstream file(lfs::core::native_fs::native_path(stub_secondary), std::ios::binary);
         file.put('x');
         ASSERT_TRUE(file);
     }
-    writeMinimalInsvTrailer(primary, maker, true, 0, 1);
+    writeMinimalInsvTrailer(stub_primary, maker, true);
+    EXPECT_EQ(resolveRecordingVideoPaths({stub_secondary}, CameraVendor::Auto), (std::vector{stub_secondary}));
+    EXPECT_EQ(resolveRecordingVideoPaths({stub_primary, stub_secondary}, CameraVendor::Auto),
+              (std::vector{stub_primary, stub_secondary}));
+
+    // With valid compatible single-track containers, oversized primary trailer is rejected
+    // while valid primary trailer resolves the companion to the primary.
+    const auto write_tiny_mp4 = [](const std::filesystem::path& path) -> bool {
+        const AVCodec* enc_codec = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+        if (!enc_codec)
+            enc_codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+        if (!enc_codec)
+            return false;
+        AVFormatContext* fmt = nullptr;
+        if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", path.string().c_str()) < 0 || !fmt)
+            return false;
+        auto close_fmt = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt_guard(fmt, close_fmt);
+        AVCodecContext* enc = avcodec_alloc_context3(enc_codec);
+        if (!enc)
+            return false;
+        auto close_enc = [](AVCodecContext* c) { avcodec_free_context(&c); };
+        std::unique_ptr<AVCodecContext, decltype(close_enc)> enc_guard(enc, close_enc);
+        enc->width = 64;
+        enc->height = 64;
+        enc->pix_fmt = (enc_codec->id == AV_CODEC_ID_MJPEG) ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
+        enc->time_base = {1, 30};
+        enc->framerate = {30, 1};
+        if (fmt->oformat->flags & AVFMT_GLOBALHEADER)
+            enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (avcodec_open2(enc, enc_codec, nullptr) < 0)
+            return false;
+        AVStream* st = avformat_new_stream(fmt, nullptr);
+        if (!st)
+            return false;
+        st->time_base = enc->time_base;
+        if (avcodec_parameters_from_context(st->codecpar, enc) < 0)
+            return false;
+        if (avio_open(&fmt->pb, path.string().c_str(), AVIO_FLAG_WRITE) < 0)
+            return false;
+        if (avformat_write_header(fmt, nullptr) < 0)
+            return false;
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        auto cleanup_fp = [&]() {
+            av_packet_free(&pkt);
+            av_frame_free(&frame);
+        };
+        frame->format = enc->pix_fmt;
+        frame->width = enc->width;
+        frame->height = enc->height;
+        if (av_frame_get_buffer(frame, 0) < 0) {
+            cleanup_fp();
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            av_frame_make_writable(frame);
+            std::memset(frame->data[0], 128, static_cast<size_t>(frame->linesize[0]) * frame->height);
+            std::memset(frame->data[1], 128, static_cast<size_t>(frame->linesize[1]) * (frame->height / 2));
+            std::memset(frame->data[2], 128, static_cast<size_t>(frame->linesize[2]) * (frame->height / 2));
+            frame->pts = i;
+            if (avcodec_send_frame(enc, frame) < 0) {
+                cleanup_fp();
+                return false;
+            }
+            while (avcodec_receive_packet(enc, pkt) == 0) {
+                av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+                pkt->stream_index = st->index;
+                av_interleaved_write_frame(fmt, pkt);
+                av_packet_unref(pkt);
+            }
+        }
+        avcodec_send_frame(enc, nullptr);
+        while (avcodec_receive_packet(enc, pkt) == 0) {
+            av_packet_rescale_ts(pkt, enc->time_base, st->time_base);
+            pkt->stream_index = st->index;
+            av_interleaved_write_frame(fmt, pkt);
+            av_packet_unref(pkt);
+        }
+        cleanup_fp();
+        return av_write_trailer(fmt) >= 0;
+    };
+    const auto primary = dir / "VID_20200101_010101_00_002.insv";
+    const auto secondary = dir / "VID_20200101_010101_10_002.insv";
+    const auto trailer_tmp = dir / "trailer.bin";
+    ASSERT_TRUE(write_tiny_mp4(secondary));
+    auto append_trailer_to = [&](const std::filesystem::path& dst, uint32_t extra_trailer_len) {
+        ASSERT_TRUE(write_tiny_mp4(dst));
+        writeMinimalInsvTrailer(trailer_tmp, maker, true, 0, extra_trailer_len);
+        std::ifstream tin(lfs::core::native_fs::native_path(trailer_tmp), std::ios::binary);
+        std::vector<char> tbytes((std::istreambuf_iterator<char>(tin)), {});
+        std::ofstream dout(lfs::core::native_fs::native_path(dst), std::ios::binary | std::ios::app);
+        dout.write(tbytes.data(), static_cast<std::streamsize>(tbytes.size()));
+        ASSERT_TRUE(dout.good());
+    };
+    append_trailer_to(primary, 1);
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{secondary}));
-    writeMinimalInsvTrailer(primary, maker, true);
+    append_trailer_to(primary, 0);
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
 }
 

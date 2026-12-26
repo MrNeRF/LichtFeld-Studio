@@ -18,6 +18,7 @@ add_library(lfs_slam STATIC
     rig_self_calibration.cpp
     insv_metadata.cpp
     gpmf_metadata.cpp
+    companion_telemetry.cpp
     osmo_metadata.cpp
     srt_metadata.cpp
     tersus_mvp_s1.cpp

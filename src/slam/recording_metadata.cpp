@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "recording_metadata.hpp"
+#include "companion_telemetry.hpp"
 #include "dji_wire.hpp"
 #include "image_sequence.hpp"
 #include "io/video/log_detection.hpp"
@@ -83,10 +84,7 @@ namespace lfs::slam {
         }
 
         bool isSupportedSplitInsv(const InsvMetadata& metadata) {
-            if (metadata.trailer_version != 3 || !metadata.maker)
-                return false;
-            const auto& model = metadata.maker->camera_type;
-            return model == "Insta360 ONE X2" || model == "Insta360 X3";
+            return metadata.trailer_version == 3 && metadata.maker.has_value();
         }
 
         struct ReadBudget {
@@ -335,8 +333,7 @@ namespace lfs::slam {
                 if (isSupportedSplitInsv(*result.insta360) && report["video_tracks"].size() == 1) {
                     const auto& companion_path = result.split_insv_companion = potentialSplitInsvCompanionPath(video);
                     std::error_code companion_ec;
-                    if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec) &&
-                        !has_insta_trailer(companion_path)) {
+                    if (!companion_path.empty() && core::native_fs::is_regular_file(companion_path, companion_ec)) {
                         auto companion = readRecordingMetadataImpl(companion_path, CameraVendor::Auto, stop, false, true);
                         const auto& tracks = companion.report.at("video_tracks");
                         if (tracks.size() != 1)
@@ -346,11 +343,17 @@ namespace lfs::slam {
                         const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
                         const double primary_duration = primary.at("duration_seconds").get<double>();
                         const double secondary_duration = secondary.at("duration_seconds").get<double>();
+                        const bool has_primary_pts = primary.contains("start_pts");
+                        const bool has_secondary_pts = secondary.contains("start_pts");
+                        // Missing-timestamp policy: both tracks must provide start_pts and match,
+                        // or both must omit it identically (one-sided omission is rejected).
+                        const int64_t primary_start_pts = primary.value("start_pts", int64_t{0});
+                        const int64_t secondary_start_pts = secondary.value("start_pts", int64_t{0});
                         if (rate[0] <= 0 || rate[1] <= 0 ||
                             primary.at("average_frame_rate") != secondary.at("average_frame_rate") ||
                             primary.at("time_base") != secondary.at("time_base") ||
-                            primary.value("start_pts", int64_t{-1}) != 0 ||
-                            secondary.value("start_pts", int64_t{-1}) != 0 ||
+                            has_primary_pts != has_secondary_pts ||
+                            (has_primary_pts && primary_start_pts != secondary_start_pts) ||
                             primary.at("width") != secondary.at("width") ||
                             primary.at("height") != secondary.at("height") ||
                             primary.value("display_rotation", 0) != secondary.value("display_rotation", 0) ||
@@ -362,7 +365,7 @@ namespace lfs::slam {
                         secondary["duration_seconds"] = shared_duration;
                         primary["source_path"] = core::path_to_utf8(video);
                         secondary["source_path"] = core::path_to_utf8(companion_path);
-                        // The synchronized INSV pair uses the same zero-based media clock.
+                        // The synchronized INSV pair shares an identical media start timestamp.
                         primary["source_to_rig_offset_ns"] = 0;
                         secondary["source_to_rig_offset_ns"] = 0;
                         report["video_tracks"].push_back(std::move(secondary));
@@ -391,6 +394,40 @@ namespace lfs::slam {
                     if (report["product"].get<std::string>().empty() && !gpmf->device_name.empty())
                         report["product"] = gpmf->device_name;
                     result.gpmf = std::make_shared<const GpmfMetadata>(std::move(*gpmf));
+                }
+            }
+            if (!result.gpmf || !result.gpmf->usableGyro()) {
+                int disp_rot = 0;
+                int track_w = 0;
+                int track_h = 0;
+                double track_fps = 0.0;
+                double track_dur = 0.0;
+                if (!report["video_tracks"].empty()) {
+                    const auto& t0 = report["video_tracks"][0];
+                    disp_rot = t0.value("display_rotation", 0);
+                    track_w = t0.value("width", 0);
+                    track_h = t0.value("height", 0);
+                    track_dur = t0.value("duration_seconds", 0.0);
+                    if (t0.contains("average_frame_rate") && t0["average_frame_rate"].is_array() &&
+                        t0["average_frame_rate"].size() == 2) {
+                        const double num = t0["average_frame_rate"][0].get<double>();
+                        const double den = t0["average_frame_rate"][1].get<double>();
+                        if (num > 0.0 && den > 0.0)
+                            track_fps = num / den;
+                    }
+                }
+                if (auto comp = readCompanionTelemetry(video, disp_rot, track_w, track_h, track_fps, track_dur, stop)) {
+                    report["telemetry_format"] = comp->format;
+                    report["has_gyroscope"] = comp->gpmf.usableGyro();
+                    report["has_accelerometer"] = comp->gpmf.accelerometer.size() >= 20;
+                    report["has_gravity"] = !comp->gpmf.gravity.empty() || comp->gpmf.accelerometer.size() >= 20;
+                    report["has_gps"] = comp->gpmf.gps.size() >= 2;
+                    report["stabilization_off"] = comp->gpmf.stabilization_off;
+                    nlohmann::json comp_paths = nlohmann::json::array();
+                    for (const auto& sp : comp->source_paths)
+                        comp_paths.push_back(core::path_to_utf8(sp));
+                    report["companion_telemetry_paths"] = std::move(comp_paths);
+                    result.gpmf = std::make_shared<const GpmfMetadata>(std::move(comp->gpmf));
                 }
             }
             if (!result.gpmf || result.gpmf->gps.size() < 2) {
@@ -593,19 +630,73 @@ namespace lfs::slam {
                                                                   const CameraVendor vendor, const std::stop_token stop) {
         if (vendor != CameraVendor::Auto && vendor != CameraVendor::Insta360)
             return paths;
+        auto split_tracks_compatible = [](const nlohmann::json& primary_tracks,
+                                          const nlohmann::json& secondary_tracks) -> bool {
+            if (!primary_tracks.is_array() || !secondary_tracks.is_array() ||
+                primary_tracks.size() != 1 || secondary_tracks.size() != 1) {
+                return false;
+            }
+            const auto& primary = primary_tracks.front();
+            const auto& secondary = secondary_tracks.front();
+            const auto rate = primary.at("average_frame_rate").get<std::array<int, 2>>();
+            const double primary_duration = primary.at("duration_seconds").get<double>();
+            const double secondary_duration = secondary.at("duration_seconds").get<double>();
+            const bool has_primary_pts = primary.contains("start_pts");
+            const bool has_secondary_pts = secondary.contains("start_pts");
+            const int64_t primary_start_pts = primary.value("start_pts", int64_t{0});
+            const int64_t secondary_start_pts = secondary.value("start_pts", int64_t{0});
+            return rate[0] > 0 && rate[1] > 0 &&
+                   primary.at("average_frame_rate") == secondary.at("average_frame_rate") &&
+                   primary.at("time_base") == secondary.at("time_base") &&
+                   has_primary_pts == has_secondary_pts &&
+                   (!has_primary_pts || primary_start_pts == secondary_start_pts) &&
+                   primary.at("width") == secondary.at("width") &&
+                   primary.at("height") == secondary.at("height") &&
+                   primary.value("display_rotation", 0) == secondary.value("display_rotation", 0) &&
+                   primary_duration > 0 && secondary_duration > 0 &&
+                   std::abs(primary_duration - secondary_duration) <= 2.0 * rate[1] / rate[0];
+        };
         auto resolved = paths;
         bool changed = false;
         for (auto& path : resolved) {
             const auto primary = io::video::splitInsvPairedPath(path, "_10_", "_00_");
             std::error_code ec;
-            if (primary.empty() || !core::native_fs::is_regular_file(path, ec) || has_insta_trailer(path) ||
+            if (primary.empty() || !core::native_fs::is_regular_file(path, ec) ||
                 !has_insta_trailer(primary))
                 continue;
             try {
-                if (isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true}))) {
-                    path = primary;
-                    changed = true;
+                if (!isSupportedSplitInsv(readInsvMetadata(primary, {.stop = stop, .maker_only = true})))
+                    continue;
+                // Complete pair validation before rewriting/deduplicating any companion path.
+                std::optional<RecordingMetadata> primary_probe;
+                std::optional<RecordingMetadata> secondary_probe;
+                try {
+                    primary_probe = readRecordingMetadataImpl(primary, CameraVendor::Auto, stop, false, true);
+                } catch (const std::exception& probe_err) {
+                    if (stop.stop_requested())
+                        throw;
+                    LOG_DEBUG("Split INSV primary container probe skipped for '{}': {}",
+                              core::path_to_utf8(primary), probe_err.what());
                 }
+                try {
+                    secondary_probe = readRecordingMetadataImpl(path, CameraVendor::Auto, stop, false, true);
+                } catch (const std::exception& probe_err) {
+                    if (stop.stop_requested())
+                        throw;
+                    LOG_DEBUG("Split INSV companion container probe skipped for '{}': {}",
+                              core::path_to_utf8(path), probe_err.what());
+                }
+                if (!primary_probe.has_value() || !secondary_probe.has_value()) {
+                    // Fail closed when container metadata cannot be verified for both files:
+                    // never rewrite or deduplicate an unverified companion path.
+                    continue;
+                }
+                if (!split_tracks_compatible(primary_probe->report.at("video_tracks"),
+                                             secondary_probe->report.at("video_tracks"))) {
+                    continue;
+                }
+                path = primary;
+                changed = true;
             } catch (const std::runtime_error& error) {
                 if (stop.stop_requested())
                     throw;
@@ -952,11 +1043,12 @@ namespace lfs::slam {
             const double time_base = av_q2d(stream->time_base);
             const double start_time = stream->start_time == AV_NOPTS_VALUE ? 0.0 : stream->start_time * time_base;
 
+            constexpr size_t kMaxPanoramaFrames = 1'000'000u;
             std::vector<double> times;
             int result = AVERROR_EOF;
             while (!stop.stop_requested() && (result = av_read_frame(raw, packet.get())) >= 0) {
                 if (packet->stream_index == video_stream && !(packet->flags & AV_PKT_FLAG_DISCARD)) {
-                    if (packet->pts == AV_NOPTS_VALUE)
+                    if (packet->pts == AV_NOPTS_VALUE || times.size() >= kMaxPanoramaFrames)
                         throw fail();
                     const double time = packet->pts * time_base - start_time;
                     if (time >= -1e-6)
