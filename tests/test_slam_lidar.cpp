@@ -1757,6 +1757,56 @@ TEST(LidarDenseAccumulationTest, LiveDenseCloudFiltersNoiseStreamsIncrementallyA
     EXPECT_GT(cloud.emittedCount(), after_coarsen);
 }
 
+TEST(LidarDenseAccumulationTest, LiveDenseCloudIncrementalPublishUpdatesSparseReservoirAndRevisitPoints) {
+    // Use identity rotation so dataset coordinates == world coordinates for direct assertions.
+    LiveDenseCloud cloud(0.10, /*max_voxels=*/10000, Eigen::Matrix3d::Identity());
+    Snapshot snap;
+
+    // 1. First wall patch at x in [0, 0.9] -> published and reflected in snap.points.
+    std::vector<Eigen::Vector3d> wall1;
+    for (int x = 0; x < 10; ++x)
+        for (int z = 0; z < 10; ++z)
+            wall1.emplace_back(0.10 * double(x), 4.0, 0.10 * double(z));
+    cloud.insertScan(wall1, Eigen::Vector3d::Zero(), nullptr, false);
+    cloud.publishToSnapshot(snap);
+    const uint64_t rev1 = snap.depth_revision;
+    ASSERT_TRUE(snap.points.is_valid());
+    EXPECT_GT(snap.points.shape()[0], 0u);
+
+    auto hasPointNearX = [](const lfs::core::Tensor& pts, float target_x, float tol) {
+        if (!pts.is_valid() || pts.ndim() != 2 || pts.shape()[1] != 3)
+            return false;
+        const auto cpu = pts.device() == lfs::core::Device::CPU ? pts.contiguous() : pts.cpu().contiguous();
+        const float* p = cpu.ptr<float>();
+        for (size_t i = 0; i < cpu.shape()[0]; ++i) {
+            if (std::abs(p[i * 3] - target_x) <= tol)
+                return true;
+        }
+        return false;
+    };
+    EXPECT_TRUE(hasPointNearX(snap.points, 0.9f, 0.15f));
+
+    // 2. Second wall patch at x in [20.0, 20.9] -> incremental append MUST keep depth_revision
+    // unchanged while updating snap.points so live sighting rays reach newly scanned geometry.
+    std::vector<Eigen::Vector3d> wall2;
+    for (int x = 0; x < 10; ++x)
+        for (int z = 0; z < 10; ++z)
+            wall2.emplace_back(20.0 + 0.10 * double(x), 4.0, 0.10 * double(z));
+    cloud.insertScan(wall2, Eigen::Vector3d(20.0, 0.0, 0.0), nullptr, false);
+    cloud.publishToSnapshot(snap);
+    EXPECT_EQ(snap.depth_revision, rev1);
+    EXPECT_TRUE(hasPointNearX(snap.points, 20.9f, 0.15f));
+
+    // 3. Revisit already-emitted voxels at x in [0, 0.9] (0 new voxels emitted) ->
+    // recent observations MUST still refresh snap.points without bumping depth_revision.
+    const size_t emitted_before = cloud.emittedCount();
+    cloud.insertScan(wall1, Eigen::Vector3d::Zero(), nullptr, false);
+    EXPECT_EQ(cloud.emittedCount(), emitted_before);
+    cloud.publishToSnapshot(snap);
+    EXPECT_EQ(snap.depth_revision, rev1);
+    EXPECT_TRUE(hasPointNearX(snap.points, 0.5f, 0.25f));
+}
+
 TEST(LidarDenseAccumulationTest, ExportVoxelCloudsToSnapshotFiltersIsolatedFloatingSpecks) {
     std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash> near_voxels;
     std::unordered_map<uint64_t, ColorVoxel, VoxelKeyHash> far_voxels;

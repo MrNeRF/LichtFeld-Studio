@@ -7139,9 +7139,19 @@ namespace lfs::python {
             return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
         };
         bridge.cleanup = []() {
-            auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
-            if (!observer.is_none())
-                observer.attr("shutdown")();
+            auto sys_modules = nb::module_::import_("sys").attr("modules");
+            const auto run_module_shutdown = [&](const char* module_name) {
+                try {
+                    auto mod = sys_modules.attr("get")(module_name);
+                    if (!mod.is_none() && nb::hasattr(mod, "shutdown"))
+                        mod.attr("shutdown")();
+                } catch (const std::exception& e) {
+                    LOG_WARN("Python cleanup shutdown failed for {}: {}", module_name, e.what());
+                }
+            };
+            run_module_shutdown("lfs_plugins.external_training");
+            run_module_shutdown("lfs_plugins.capture.controller");
+            run_module_shutdown("lfs_plugins.slam_panel");
             PyPanelRegistry::instance().unregister_all();
             PyUIHookRegistry::instance().clear_all();
             PyTickCallbackRegistry::instance().clear_all();

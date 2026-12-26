@@ -279,15 +279,15 @@ class CaptureTimelinePanel(Panel):
         self._playhead_left = None
 
     def stop_transport(self, *, restore_frame: bool = False):
-        s = controller_mod.get()
+        s = controller_mod.get_existing()
         should_restore = (
-            restore_frame and self._transport is not None
+            s is not None and restore_frame and self._transport is not None
             and s.source is self._transport_source and not s.loading
             and s.displayed[0] != s.frame
         )
         self._close_transport()
         self._playing = False
-        if should_restore:
+        if should_restore and s is not None:
             s.request_frame_decode(s.frame)
 
     def _sync_controller_timeline_closed(self, s) -> None:
@@ -305,20 +305,23 @@ class CaptureTimelinePanel(Panel):
             pass
 
     def on_visibility_changed(self, visible):
-        s = controller_mod.get()
         if not visible:
+            s = controller_mod.get_existing()
             self._hide_match_hover()
-            if hasattr(s, "set_timeline_hover_time"):
-                s.set_timeline_hover_time(None)
-            if hasattr(s, "set_hovered_loop_arc"):
-                s.set_hovered_loop_arc(None)
+            if s is not None:
+                if hasattr(s, "set_timeline_hover_time"):
+                    s.set_timeline_hover_time(None)
+                if hasattr(s, "set_hovered_loop_arc"):
+                    s.set_hovered_loop_arc(None)
             if self.expanded_preview is not None:
                 self.expanded_preview.release_surfaces()
                 lf.ui.set_panel_enabled("lfs.capture_preview", False)
             self.stop_transport(restore_frame=True)
-            self._finish_drag(s, commit=False)
-            self._sync_controller_timeline_closed(s)
+            if s is not None:
+                self._finish_drag(s, commit=False)
+                self._sync_controller_timeline_closed(s)
         else:
+            s = controller_mod.get()
             if not getattr(s, "timeline_visible", True) or getattr(s, "_applied_timeline", None) is not True:
                 s.timeline_visible = True
                 s._applied_timeline = True
@@ -334,22 +337,26 @@ class CaptureTimelinePanel(Panel):
         if self.expanded_preview is not None:
             self.expanded_preview.release_surfaces()
             lf.ui.set_panel_enabled("lfs.capture_preview", False)
-        s = controller_mod.get()
+        s = controller_mod.get_existing()
         self._hide_match_hover()
-        if hasattr(s, "set_timeline_hover_time"):
-            s.set_timeline_hover_time(None)
-        if hasattr(s, "set_hovered_loop_arc"):
-            s.set_hovered_loop_arc(None)
+        if s is not None:
+            if hasattr(s, "set_timeline_hover_time"):
+                s.set_timeline_hover_time(None)
+            if hasattr(s, "set_hovered_loop_arc"):
+                s.set_hovered_loop_arc(None)
         self.stop_transport(restore_frame=True)
         self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
-        s.review_preview_dim = 0
+        if s is not None:
+            s.review_preview_dim = 0
         self._panorama_active = False
         self._panorama_key = None
-        self._finish_drag(s, commit=False)
+        if s is not None:
+            self._finish_drag(s, commit=False)
         self._set_interval_tool(None)
-        self._sync_controller_timeline_closed(s)
+        if s is not None:
+            self._sync_controller_timeline_closed(s)
         self._reset_film()
-        if s.timeline_doc is doc:
+        if s is not None and s.timeline_doc is doc:
             s.timeline_doc = None
             s.timeline_handle = None
         for tex in list(self._tex.values()) + [t for t in self._well_tex if t is not None]:
@@ -1802,11 +1809,12 @@ class CaptureTimelinePanel(Panel):
         self._hide_match_hover()
 
     def _hide_match_hover(self):
-        s = controller_mod.get()
-        if hasattr(s, "set_timeline_hover_time"):
-            s.set_timeline_hover_time(None)
-        if hasattr(s, "set_hovered_loop_arc"):
-            s.set_hovered_loop_arc(None)
+        s = controller_mod.get_existing()
+        if s is not None:
+            if hasattr(s, "set_timeline_hover_time"):
+                s.set_timeline_hover_time(None)
+            if hasattr(s, "set_hovered_loop_arc"):
+                s.set_hovered_loop_arc(None)
         if not self._hover_active or self._doc is None:
             return
         self._hover_active = False
@@ -2355,13 +2363,22 @@ class CaptureTimelinePanel(Panel):
                      or s.stage == 3 and s.timeline_mode == "mask" and s.slam_phase == "ready"))
 
     def _close_transport(self):
-        if self._transport is not None:
-            self._transport.pause()
-            controller_mod.get().pool.submit(self._transport.close)
+        transport = self._transport
         self._transport = self._transport_source = self._transport_clip = None
         self._transport_color = None
         self._transport_snapshot = None
         self._awaiting_exact = False
+        if transport is not None:
+            transport.pause()
+            s = controller_mod.get_existing()
+            pool = getattr(s, "pool", None) if s is not None and not getattr(s, "_shutting_down", False) else None
+            if pool is not None:
+                try:
+                    pool.submit(transport.close)
+                except RuntimeError:
+                    transport.close()
+            else:
+                transport.close()
 
     def _seek_transport(self, s, seconds, *, scrubbing=False):
         s.seek(seconds, decode_preview=False)

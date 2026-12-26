@@ -48,21 +48,30 @@ namespace lfs::core {
 #ifndef LFS_UNICODE_TEST_STANDALONE
     namespace {
         constexpr int kMaxGpuPreShutdownHooks = 32;
+        std::mutex g_gpu_pre_shutdown_mutex;
         std::array<GpuPreShutdownHook, kMaxGpuPreShutdownHooks> g_gpu_pre_shutdown_hooks{};
-        std::atomic<int> g_gpu_pre_shutdown_hook_count{0};
-        std::atomic<bool> g_gpu_pre_shutdown_hooks_ran{false};
+        int g_gpu_pre_shutdown_hook_count = 0;
+        bool g_gpu_pre_shutdown_hooks_ran = false;
         std::atomic<bool> g_gpu_process_teardown_started{false};
         std::atomic<bool> g_gpu_pre_shutdown_overflow_logged{false};
 
         void run_gpu_pre_shutdown_hooks_once() noexcept {
-            bool expected = false;
-            if (!g_gpu_pre_shutdown_hooks_ran.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel)) {
-                return;
+            std::array<GpuPreShutdownHook, kMaxGpuPreShutdownHooks> hooks{};
+            int count = 0;
+            {
+                std::lock_guard lock(g_gpu_pre_shutdown_mutex);
+                if (g_gpu_pre_shutdown_hooks_ran) {
+                    return;
+                }
+                g_gpu_pre_shutdown_hooks_ran = true;
+                g_gpu_process_teardown_started.store(true, std::memory_order_release);
+                count = std::min(g_gpu_pre_shutdown_hook_count, kMaxGpuPreShutdownHooks);
+                for (int i = 0; i < count; ++i) {
+                    hooks[static_cast<size_t>(i)] = g_gpu_pre_shutdown_hooks[static_cast<size_t>(i)];
+                }
             }
-            const int n = g_gpu_pre_shutdown_hook_count.load(std::memory_order_acquire);
-            for (int i = 0; i < n && i < kMaxGpuPreShutdownHooks; ++i) {
-                if (GpuPreShutdownHook hook = g_gpu_pre_shutdown_hooks[static_cast<size_t>(i)]) {
+            for (int i = 0; i < count; ++i) {
+                if (const GpuPreShutdownHook hook = hooks[static_cast<size_t>(i)]) {
                     try {
                         hook();
                     } catch (...) {
@@ -78,19 +87,32 @@ namespace lfs::core {
         if (!hook) {
             return;
         }
-        const int index = g_gpu_pre_shutdown_hook_count.fetch_add(1, std::memory_order_acq_rel);
-        if (index < 0 || index >= kMaxGpuPreShutdownHooks) {
-            if (!g_gpu_pre_shutdown_overflow_logged.exchange(true, std::memory_order_relaxed)) {
-                try {
-                    LOG_ERROR("register_gpu_pre_shutdown_hook: capacity {} exceeded; "
-                              "hook dropped during static/TLS release",
-                              kMaxGpuPreShutdownHooks);
-                } catch (...) {
+        bool overflow = false;
+        {
+            std::lock_guard lock(g_gpu_pre_shutdown_mutex);
+            if (g_gpu_pre_shutdown_hooks_ran || g_gpu_process_teardown_started.load(std::memory_order_acquire)) {
+                return;
+            }
+            for (int i = 0; i < g_gpu_pre_shutdown_hook_count; ++i) {
+                if (g_gpu_pre_shutdown_hooks[static_cast<size_t>(i)] == hook) {
+                    return;
                 }
             }
-            return;
+            if (g_gpu_pre_shutdown_hook_count >= kMaxGpuPreShutdownHooks) {
+                overflow = true;
+            } else {
+                g_gpu_pre_shutdown_hooks[static_cast<size_t>(g_gpu_pre_shutdown_hook_count++)] = hook;
+            }
         }
-        g_gpu_pre_shutdown_hooks[static_cast<size_t>(index)] = hook;
+        if (overflow && !g_gpu_pre_shutdown_overflow_logged.exchange(true, std::memory_order_relaxed)) {
+            try {
+                LOG_ERROR("register_gpu_pre_shutdown_hook: capacity {} exceeded; "
+                          "hook dropped during static/TLS release",
+                          kMaxGpuPreShutdownHooks);
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): logging inside noexcept registration must not throw.
+            }
+        }
     }
 
     bool gpu_process_teardown_started() noexcept {
@@ -102,6 +124,7 @@ namespace lfs::core {
         try {
             Logger::get().flush();
         } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): diagnostic flush must not throw during exit.
         }
     }
 

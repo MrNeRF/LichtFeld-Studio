@@ -2703,3 +2703,138 @@ TEST(SlamScenePublisherTest, StationaryDuplicatePoseTroubleRespectsInclusiveEdge
     EXPECT_EQ(run_case({0.0, 1.0, 1.0, 2.0}, 3), (std::vector<uint8_t>{0u, 1u}));
     EXPECT_EQ(run_case({0.0, 1.0, 1.0}, 2), (std::vector<uint8_t>{1u}));
 }
+
+TEST(SlamScenePublisherTest, TrackingLostOrGhostSuppressesActiveLandmarksAndSightingRays) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    auto make_tracked = [&](uint64_t seq, bool running, const std::string& state, bool ghost) {
+        auto s = makeSnapshot(seq, 0, {}, 0);
+        s->running = running;
+        s->state = state;
+        s->live_camera_is_ghost = ghost;
+        lfs::slam::CameraSample cam;
+        cam.id = UINT32_MAX;
+        cam.lens_index = 0;
+        cam.center = {0.0, 0.0, 0.0};
+        cam.rotation = glm::dmat3(1.0);
+        s->cameras = {cam};
+        for (uint32_t i = 0; i < 16; ++i) {
+            const float ang = static_cast<float>(i) * 0.39f;
+            s->active_tracked_landmarks.push_back({
+                .id = 500 + i,
+                .position = {std::cos(ang) * 0.5f, std::sin(ang) * 0.4f, 3.0f},
+                .lens_index = 0,
+                .track_length = 6,
+                .parallax_deg = 4.0f,
+            });
+        }
+        return s;
+    };
+
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(1, true, "Tracking", false), scene, false));
+    auto ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov.active_landmarks.empty());
+    EXPECT_FALSE(ov.sighting_rays.empty());
+
+    // Lost tracking MUST suppress landmarks and sighting rays so stale rays never radiate from ghost poses.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(2, true, "Lost", false), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+
+    // Ghost pose MUST also suppress landmarks and sighting rays.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(3, true, "Tracking", true), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+
+    // Finished (!running) MUST also suppress live sighting rays.
+    ASSERT_NO_THROW(publisher.publishSnapshot(make_tracked(4, false, "Finished", false), scene, false));
+    ov = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_TRUE(ov.active_landmarks.empty());
+    EXPECT_TRUE(ov.sighting_rays.empty());
+}
+
+TEST(SlamScenePublisherTest, DualLensSightingRaysInterleaveLensesAndFallbackWhenTrackedOutOfFov) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+
+    // 1. Opposed dual-lens rig: lens 0 faces +Z, lens 1 faces -Z.
+    //    Both lenses supply 16 in-FOV tracked landmarks -> round-robin MUST serve BOTH lenses.
+    auto s1 = makeSnapshot(1, 0, {}, 0);
+    s1->running = true;
+    lfs::slam::CameraSample cam0;
+    cam0.id = UINT32_MAX;
+    cam0.lens_index = 0;
+    cam0.center = {0.0, 0.0, 0.0};
+    cam0.rotation = glm::dmat3(1.0);
+    lfs::slam::CameraSample cam1 = cam0;
+    cam1.id = UINT32_MAX - 1;
+    cam1.lens_index = 1;
+    // Rotate 180 deg about Y so lens 1 optical axis (+Z col) points along -Z.
+    cam1.rotation = glm::dmat3(-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -1.0);
+    s1->lens_count = 2;
+    s1->cameras = {cam0, cam1};
+    for (uint32_t i = 0; i < 16; ++i) {
+        const float ang = static_cast<float>(i) * 0.39f;
+        s1->active_tracked_landmarks.push_back({
+            .id = 100 + i,
+            .position = {std::cos(ang) * 0.6f, std::sin(ang) * 0.4f, 3.0f},
+            .lens_index = 0,
+            .track_length = 8,
+            .parallax_deg = 5.0f,
+        });
+        s1->active_tracked_landmarks.push_back({
+            .id = 200 + i,
+            .position = {std::cos(ang) * 0.6f, std::sin(ang) * 0.4f, -3.0f},
+            .lens_index = 1,
+            .track_length = 8,
+            .parallax_deg = 5.0f,
+        });
+    }
+    ASSERT_NO_THROW(publisher.publishSnapshot(s1, scene, false));
+    const auto ov1 = lfs::vis::getSlamLiveOverlayData(scene);
+    size_t lens0_rays = 0;
+    size_t lens1_rays = 0;
+    for (const auto& r : ov1.sighting_rays) {
+        if (r.lens_index == 0)
+            ++lens0_rays;
+        else if (r.lens_index == 1)
+            ++lens1_rays;
+    }
+    EXPECT_GT(lens0_rays, 0u);
+    EXPECT_GT(lens1_rays, 0u);
+
+    // 2. Single lens facing +Z with tracked associations behind the camera (-Z) and valid sparse points in +Z:
+    //    out-of-FOV tracked landmarks must be rejected and fallback sparse points must produce sighting rays.
+    auto s2 = makeSnapshot(2, 0, {}, 0);
+    s2->running = true;
+    s2->cameras = {cam0};
+    for (uint32_t i = 0; i < 8; ++i) {
+        s2->active_tracked_landmarks.push_back({
+            .id = 300 + i,
+            .position = {0.1f * static_cast<float>(i), 0.0f, -4.0f}, // behind +Z camera
+            .lens_index = 0,
+            .track_length = 6,
+            .parallax_deg = 4.0f,
+        });
+    }
+    std::vector<float> sparse_xyz;
+    for (int i = 0; i < 12; ++i) {
+        const float ang = static_cast<float>(i) * 0.52f;
+        sparse_xyz.push_back(std::cos(ang) * 0.8f);
+        sparse_xyz.push_back(std::sin(ang) * 0.6f);
+        sparse_xyz.push_back(3.5f);
+    }
+    s2->points = lfs::core::Tensor::from_vector(sparse_xyz, {12, 3}, lfs::core::Device::CPU);
+    s2->map_points = 12;
+    ASSERT_NO_THROW(publisher.publishSnapshot(s2, scene, false));
+    const auto ov2 = lfs::vis::getSlamLiveOverlayData(scene);
+    EXPECT_FALSE(ov2.sighting_rays.empty());
+    for (const auto& r : ov2.sighting_rays) {
+        EXPECT_FALSE(r.tracked_association);
+        // Dataset +Z maps to visualizer -Z under the default dataset-to-visualizer transform.
+        EXPECT_LT(r.target.z, 0.0f);
+    }
+}

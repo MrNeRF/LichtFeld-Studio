@@ -551,8 +551,19 @@ namespace lfs::slam::lidar {
                 v.nrm_sum += (view_dir / view_norm).cast<float>();
             if (sample_color && v.emitted_index == kUnemitted)
                 sample_color(pw, v.col_sum, v.col_weight, v.best_footprint_m);
-            if (v.emitted_index == kUnemitted)
+            if (v.emitted_index == kUnemitted) {
                 touched_.emplace_back(v_idx, ckey);
+            } else if (recent_obs_pts_.size() < kMaxIncrementalSparsePoints * 3) {
+                const Eigen::Vector3f pd = R_dw_f_ * pw.cast<float>();
+                const Eigen::Vector3f col =
+                    v.col_weight > 1e-4f ? (v.col_sum / v.col_weight) : Eigen::Vector3f(0.65f, 0.65f, 0.65f);
+                recent_obs_pts_.push_back(pd.x());
+                recent_obs_pts_.push_back(pd.y());
+                recent_obs_pts_.push_back(pd.z());
+                recent_obs_cols_.push_back(std::clamp(col.x(), 0.0f, 1.0f));
+                recent_obs_cols_.push_back(std::clamp(col.y(), 0.0f, 1.0f));
+                recent_obs_cols_.push_back(std::clamp(col.z(), 0.0f, 1.0f));
+            }
         }
 
         // Pass 2: promote voxels backed by multi-scan observations or coarse neighborhood support.
@@ -673,12 +684,16 @@ namespace lfs::slam::lidar {
         voxels_.swap(kept);
     }
 
-    void LiveDenseCloud::growStorage(const size_t min_capacity, const size_t keep_count) {
+    bool LiveDenseCloud::growStorage(const size_t min_capacity, const size_t keep_count) {
         const size_t new_cap = std::max(min_capacity, std::max<size_t>(storage_capacity_ * 2, 65536));
         const core::Device dev = use_cuda_ ? core::Device::CUDA : core::Device::CPU;
         auto new_pts = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
         auto new_cols = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
         auto new_nrms = core::Tensor::empty({new_cap, size_t{3}}, dev, core::DataType::Float32);
+        if (!new_pts.is_valid() || !new_cols.is_valid() || !new_nrms.is_valid()) {
+            LOG_ERROR("LiveDenseCloud: failed to allocate storage for {} points", new_cap);
+            return false;
+        }
 
         if (keep_count > 0 && pts_storage_.is_valid() && cols_storage_.is_valid() && nrms_storage_.is_valid()) {
             const size_t bytes = keep_count * 3 * sizeof(float);
@@ -690,9 +705,12 @@ namespace lfs::slam::lidar {
                                                        cudaMemcpyDeviceToDevice, stream);
                 const cudaError_t e3 = cudaMemcpyAsync(new_nrms.ptr<float>(), nrms_storage_.ptr<float>(), bytes,
                                                        cudaMemcpyDeviceToDevice, stream);
-                if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
-                    LOG_ERROR("LiveDenseCloud: device-to-device grow copy failed ({}, {}, {})",
-                              cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3));
+                const cudaError_t es = cudaStreamSynchronize(stream);
+                if (e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess || es != cudaSuccess) {
+                    LOG_ERROR("LiveDenseCloud: device-to-device grow copy failed ({}, {}, {}, sync={})",
+                              cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3),
+                              cudaGetErrorString(es));
+                    return false;
                 }
             } else {
                 std::memcpy(new_pts.ptr<float>(), pts_storage_.ptr<float>(), bytes);
@@ -705,16 +723,19 @@ namespace lfs::slam::lidar {
         cols_storage_ = std::move(new_cols);
         nrms_storage_ = std::move(new_nrms);
         storage_capacity_ = new_cap;
+        return true;
     }
 
-    void LiveDenseCloud::uploadRange(
+    bool LiveDenseCloud::uploadRange(
         const size_t dst_offset,
         const float* const pts,
         const float* const cols,
         const float* const nrms,
         const size_t count) {
         if (count == 0)
-            return;
+            return true;
+        if (!pts_storage_.is_valid() || !cols_storage_.is_valid() || !nrms_storage_.is_valid())
+            return false;
         const size_t elem_off = dst_offset * 3;
         const size_t bytes = count * 3 * sizeof(float);
         if (use_cuda_) {
@@ -730,12 +751,14 @@ namespace lfs::slam::lidar {
                 LOG_ERROR("LiveDenseCloud: host-to-device upload failed ({}, {}, {}, sync={})",
                           cudaGetErrorString(e1), cudaGetErrorString(e2), cudaGetErrorString(e3),
                           cudaGetErrorString(es));
+                return false;
             }
         } else {
             std::memcpy(pts_storage_.ptr<float>() + elem_off, pts, bytes);
             std::memcpy(cols_storage_.ptr<float>() + elem_off, cols, bytes);
             std::memcpy(nrms_storage_.ptr<float>() + elem_off, nrms, bytes);
         }
+        return true;
     }
 
     void LiveDenseCloud::attachNativeSnapshot(Snapshot& state, const size_t count) const {
@@ -752,21 +775,74 @@ namespace lfs::slam::lidar {
         state.depth_normals = wrap(nrms_storage_);
     }
 
-    void LiveDenseCloud::writeSparseSnapshot(
-        Snapshot& state, const float* const pts, const float* const cols, const size_t n) {
+    void LiveDenseCloud::rebuildSparseReservoir(
+        const float* const pts, const float* const cols, const size_t n) {
+        sparse_pts_.clear();
+        sparse_cols_.clear();
         if (n == 0)
             return;
-        const size_t sp_stride = std::max<size_t>(1, n / kMaxSparsePoints);
-        const size_t n_sp = (n + sp_stride - 1) / sp_stride;
+        const size_t n_sp = std::min(kMaxSparsePoints, n);
+        sparse_pts_.resize(n_sp * 3);
+        sparse_cols_.resize(n_sp * 3);
+        for (size_t k = 0; k < n_sp; ++k) {
+            const size_t idx = (n_sp == 1) ? (n - 1) : ((k * (n - 1)) / (n_sp - 1));
+            std::memcpy(sparse_pts_.data() + 3 * k, pts + 3 * idx, 3 * sizeof(float));
+            std::memcpy(sparse_cols_.data() + 3 * k, cols + 3 * idx, 3 * sizeof(float));
+        }
+    }
+
+    void LiveDenseCloud::appendSparseReservoir(
+        const float* const pts, const float* const cols, const size_t n) {
+        if (n == 0)
+            return;
+        const size_t add_n = std::min(kMaxIncrementalSparsePoints, n);
+        const size_t prev_n = sparse_pts_.size() / 3;
+        // Endpoint-inclusive stratified thinning on the historical prefix while preserving recent frontier density.
+        if (prev_n + add_n > kMaxSparsePoints && prev_n > 0) {
+            const size_t keep_recent = std::min(prev_n, kMaxSparsePoints / 4);
+            const size_t old_n = prev_n - keep_recent;
+            const size_t target_old =
+                (kMaxSparsePoints > keep_recent + add_n) ? (kMaxSparsePoints - keep_recent - add_n) : size_t{0};
+            const size_t keep_old = std::min(old_n, target_old);
+            for (size_t k = 0; k < keep_old; ++k) {
+                const size_t src = (keep_old == 1) ? (old_n - 1) : ((k * (old_n - 1)) / (keep_old - 1));
+                if (k != src) {
+                    std::memcpy(sparse_pts_.data() + 3 * k, sparse_pts_.data() + 3 * src, 3 * sizeof(float));
+                    std::memcpy(sparse_cols_.data() + 3 * k, sparse_cols_.data() + 3 * src, 3 * sizeof(float));
+                }
+            }
+            if (keep_recent > 0) {
+                std::memmove(sparse_pts_.data() + 3 * keep_old, sparse_pts_.data() + 3 * old_n,
+                             keep_recent * 3 * sizeof(float));
+                std::memmove(sparse_cols_.data() + 3 * keep_old, sparse_cols_.data() + 3 * old_n,
+                             keep_recent * 3 * sizeof(float));
+            }
+            sparse_pts_.resize((keep_old + keep_recent) * 3);
+            sparse_cols_.resize((keep_old + keep_recent) * 3);
+        }
+        const size_t room =
+            kMaxSparsePoints > (sparse_pts_.size() / 3) ? (kMaxSparsePoints - (sparse_pts_.size() / 3)) : 0;
+        const size_t actual_add = std::min(add_n, room);
+        if (actual_add == 0)
+            return;
+        const size_t base = sparse_pts_.size() / 3;
+        sparse_pts_.resize((base + actual_add) * 3);
+        sparse_cols_.resize((base + actual_add) * 3);
+        for (size_t k = 0; k < actual_add; ++k) {
+            const size_t idx = (actual_add == 1) ? (n - 1) : ((k * (n - 1)) / (actual_add - 1));
+            std::memcpy(sparse_pts_.data() + 3 * (base + k), pts + 3 * idx, 3 * sizeof(float));
+            std::memcpy(sparse_cols_.data() + 3 * (base + k), cols + 3 * idx, 3 * sizeof(float));
+        }
+    }
+
+    void LiveDenseCloud::publishSparseReservoir(Snapshot& state) {
+        const size_t n_sp = sparse_pts_.size() / 3;
+        if (n_sp == 0)
+            return;
         auto sp_pts = core::Tensor::empty({n_sp, size_t{3}}, core::Device::CPU, core::DataType::Float32);
         auto sp_cols = core::Tensor::empty({n_sp, size_t{3}}, core::Device::CPU, core::DataType::Float32);
-        float* spp = sp_pts.ptr<float>();
-        float* scp = sp_cols.ptr<float>();
-        size_t sp_idx = 0;
-        for (size_t i = 0; i < n && sp_idx < n_sp; i += sp_stride, ++sp_idx) {
-            std::memcpy(spp + 3 * sp_idx, pts + 3 * i, 3 * sizeof(float));
-            std::memcpy(scp + 3 * sp_idx, cols + 3 * i, 3 * sizeof(float));
-        }
+        std::memcpy(sp_pts.ptr<float>(), sparse_pts_.data(), n_sp * 3 * sizeof(float));
+        std::memcpy(sp_cols.ptr<float>(), sparse_cols_.data(), n_sp * 3 * sizeof(float));
         state.points = std::move(sp_pts);
         state.colors = std::move(sp_cols);
         ++state.bulk_revision;
@@ -777,6 +853,12 @@ namespace lfs::slam::lidar {
             return;
 
         if (!full_rebuild_needed_ && emitted_count_ == uploaded_count_) {
+            if (!recent_obs_pts_.empty()) {
+                appendSparseReservoir(recent_obs_pts_.data(), recent_obs_cols_.data(), recent_obs_pts_.size() / 3);
+                recent_obs_pts_.clear();
+                recent_obs_cols_.clear();
+                publishSparseReservoir(state);
+            }
             state.map_points = emitted_count_;
             state.depth_point_count = emitted_count_;
             return;
@@ -791,14 +873,26 @@ namespace lfs::slam::lidar {
 
         if (can_incremental) {
             const size_t delta = emitted_count_ - uploaded_count_;
-            if (emitted_count_ > storage_capacity_)
-                growStorage(emitted_count_, uploaded_count_);
-            uploadRange(uploaded_count_, pending_pts_.data(), pending_cols_.data(), pending_nrms_.data(), delta);
+            if (emitted_count_ > storage_capacity_ && !growStorage(emitted_count_, uploaded_count_)) {
+                full_rebuild_needed_ = true;
+                return;
+            }
+            if (!uploadRange(uploaded_count_, pending_pts_.data(), pending_cols_.data(), pending_nrms_.data(), delta)) {
+                full_rebuild_needed_ = true;
+                return;
+            }
+            appendSparseReservoir(pending_pts_.data(), pending_cols_.data(), delta);
+            if (!recent_obs_pts_.empty()) {
+                appendSparseReservoir(recent_obs_pts_.data(), recent_obs_cols_.data(), recent_obs_pts_.size() / 3);
+                recent_obs_pts_.clear();
+                recent_obs_cols_.clear();
+            }
             uploaded_count_ = emitted_count_;
             pending_pts_.clear();
             pending_cols_.clear();
             pending_nrms_.clear();
 
+            publishSparseReservoir(state);
             attachNativeSnapshot(state, emitted_count_);
             // Keep state.depth_revision unchanged so SlamScenePublisher takes the O(delta) append path.
             ++state.depth_updates;
@@ -834,15 +928,24 @@ namespace lfs::slam::lidar {
 
             // Allocate fresh storage on full rebuild so any older Snapshot owner stays immutable.
             storage_capacity_ = 0;
-            growStorage(emitted_count_ + emitted_count_ / 2, 0);
-            uploadRange(0, host_pts.data(), host_cols.data(), host_nrms.data(), emitted_count_);
+            if (!growStorage(emitted_count_ + emitted_count_ / 2, 0)) {
+                full_rebuild_needed_ = true;
+                return;
+            }
+            if (!uploadRange(0, host_pts.data(), host_cols.data(), host_nrms.data(), emitted_count_)) {
+                full_rebuild_needed_ = true;
+                return;
+            }
             uploaded_count_ = emitted_count_;
             full_rebuild_needed_ = false;
             pending_pts_.clear();
             pending_cols_.clear();
             pending_nrms_.clear();
+            recent_obs_pts_.clear();
+            recent_obs_cols_.clear();
 
-            writeSparseSnapshot(state, host_pts.data(), host_cols.data(), emitted_count_);
+            rebuildSparseReservoir(host_pts.data(), host_cols.data(), emitted_count_);
+            publishSparseReservoir(state);
             attachNativeSnapshot(state, emitted_count_);
             ++state.depth_revision;
             ++state.depth_updates;
@@ -873,6 +976,14 @@ namespace lfs::slam::lidar {
         pending_cols_.shrink_to_fit();
         pending_nrms_.clear();
         pending_nrms_.shrink_to_fit();
+        sparse_pts_.clear();
+        sparse_pts_.shrink_to_fit();
+        sparse_cols_.clear();
+        sparse_cols_.shrink_to_fit();
+        recent_obs_pts_.clear();
+        recent_obs_pts_.shrink_to_fit();
+        recent_obs_cols_.clear();
+        recent_obs_cols_.shrink_to_fit();
         pts_storage_ = {};
         cols_storage_ = {};
         nrms_storage_ = {};
